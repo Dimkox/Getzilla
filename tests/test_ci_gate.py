@@ -611,7 +611,8 @@ class SourceWorkflowSmokeTests(unittest.TestCase):
         self.assertNotIn('unittest discover', script)
         self.assertNotIn('continue-on-error', core)
         self.assertEqual(core['env'], {'GETZILLA_TEST_CPU_RESERVE': '0', 'SHARD_INDEX': '${{ matrix.shard }}',
-                                       'SHARD_COUNT': '${{ strategy.job-total }}'})
+                                       'SHARD_COUNT': '${{ strategy.job-total }}',
+                                       'GETZILLA_EXPECTED_HEAD': '${{ github.event.pull_request.head.sha || github.sha }}'})
         self.assertFalse(jobs['linux-core-tests']['strategy']['fail-fast'])
         names = [step['name'] for step in steps]
         clean = steps[names.index('Require core tests to leave the exact checkout clean')]
@@ -622,6 +623,8 @@ class SourceWorkflowSmokeTests(unittest.TestCase):
         self.assertTrue(retain['uses'].startswith('actions/upload-artifact@'))
         # The log artifact must not match the evidence pattern the linux admission downloads.
         self.assertNotIn('-evidence-', retain['with']['name'])
+        self.assertEqual(retain['with']['path'].splitlines(), [
+            '${{ runner.temp }}/core-tests.log', '${{ runner.temp }}/core-module-timings.json'])
 
     @unittest.skipUnless(importlib.util.find_spec('yaml'), 'PyYAML is not installed')
     def test_macos_installer_runs_once_and_gates_the_aggregate_with_every_shard(self) -> None:
@@ -707,7 +710,7 @@ class SourceWorkflowSmokeTests(unittest.TestCase):
                     "    raise SystemExit(0)\n"
                     "if source:\n"
                     "    raise SystemExit(int(os.environ['PREFLIGHT_RC']))\n"
-                    "expected = ['scripts/getzilla_cli.py', 'test', '--require-parallel', 'tests/test_a.py', 'tests/test_b.py', '--max-worker-restart=0', '--durations=20', '-ra']\n"
+                    "expected = ['scripts/getzilla_cli.py', 'test', '--require-parallel', 'tests/test_a.py', 'tests/test_b.py', '--max-worker-restart=0', '--durations=20', '-ra', '-p', 'scripts.pytest_module_timings', '--getzilla-module-timings', str(pathlib.Path(os.environ['RUNNER_TEMP']) / 'core-module-timings.json')]\n"
                     "if sys.argv[1:] != expected:\n"
                     "    raise SystemExit(91)\n"
                     "raise SystemExit(int(os.environ['RUNNER_RC']))\n", encoding='utf-8')
