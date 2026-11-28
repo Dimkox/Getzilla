@@ -18,7 +18,8 @@ from unittest.mock import patch
 ROOT = Path(__file__).resolve().parents[1]
 
 
-@unittest.skipUnless(importlib.util.find_spec('pytest') and shutil.which('git'), 'requires pytest and Git')
+@unittest.skipUnless(importlib.util.find_spec('pytest') and importlib.util.find_spec('xdist')
+                     and shutil.which('git'), 'requires pytest, pytest-xdist and Git')
 class ModuleTimingsTests(unittest.TestCase):
     def setUp(self):
         self.plugin = importlib.import_module('scripts.pytest_module_timings')
@@ -134,7 +135,6 @@ class ModuleTimingsTests(unittest.TestCase):
         (self.root / 'tests/test_a.py').write_text('# Changed source.\n', encoding='utf-8')
         self.assertFalse(self.result(changed, 'changed')['complete'])
 
-    @unittest.skipUnless(importlib.util.find_spec('xdist'), 'requires pytest-xdist')
     def test_real_xdist_collects_once_without_journal_and_preserves_failure_exit(self):
         (self.root / 'tests/test_a.py').write_text('''import os
 import unittest
