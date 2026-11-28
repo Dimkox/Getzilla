@@ -25,7 +25,7 @@ from _pytest.subtests import SubtestReport
 def source_identity(root):
     def git(*args):
         return subprocess.run(['git', *args], cwd=root, check=True, capture_output=True,
-                              text=True, timeout=10).stdout.strip()
+                              text=True, encoding='utf-8', timeout=10).stdout.strip()
     head, tree = git('rev-parse', 'HEAD', 'HEAD^{tree}').splitlines()
     return {'head': head, 'tree': tree, 'clean': not git('status', '--porcelain', '--untracked-files=all')}
 
