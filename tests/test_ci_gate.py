@@ -655,26 +655,45 @@ class SourceWorkflowSmokeTests(unittest.TestCase):
         import yaml
         jobs = yaml.safe_load((ROOT / ci_gate.SOURCE_WORKFLOW_PATH).read_text(encoding='utf-8'))['jobs']
         modules = sorted(path.relative_to(ROOT).as_posix() for path in (ROOT / 'tests').rglob('test*.py'))
-        for job_name, step_name, marker in (('linux-core-tests', 'Core tests', "<<'SHARD'"),
-                                            ('macos-core', 'Core tests on macOS', "<<'PYTEST'")):
-            job = jobs[job_name]
-            count = len(job['strategy']['matrix']['shard'])
-            self.assertGreaterEqual(count, 2, job_name)
-            script = next(step for step in job['steps'] if step['name'] == step_name)['run']
-            code = script.split(marker, 1)[1].split('\n', 1)[1]
-            code = code.split('\n' + marker.strip("<'") + '\n', 1)[0]
-            if job_name == 'macos-core':
-                code = code.split('failed = []', 1)[0] + '\nprint("\\n".join(p.as_posix() for p in selected))\n'
-            seen = []
-            for index in range(count):
-                with self.subTest(job=job_name, shard=index):
-                    result = subprocess.run([sys.executable, '-I', '-c', code], cwd=ROOT, capture_output=True,
-                                            text=True, timeout=60, check=True,
-                                            env={**os.environ, 'SHARD_INDEX': str(index), 'SHARD_COUNT': str(count)})
-                    selected = [line for line in result.stdout.splitlines() if line.startswith('tests/')]
-                    self.assertTrue(selected)
-                    seen.extend(selected)
-            self.assertEqual(sorted(seen), modules, job_name)
+        anchors = modules[:4]
+        with tempfile.TemporaryDirectory() as directory:
+            fixture = Path(directory)
+            for module in modules:
+                path = fixture / module
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.touch()
+            data = fixture / '.github/ci'
+            data.mkdir(parents=True)
+            # Opposite dominant costs expose a selector reading the other OS's measurements.
+            for platform, order in (('linux', anchors), ('macos', anchors[::-1])):
+                seconds = dict.fromkeys(modules[:-1], 1)
+                seconds.update(zip(order, (1000000, 900000, 800000, 700000)))
+                (data / f'{platform}-test-seconds.json').write_text(
+                    json.dumps({'schema_version': 1, 'source': 'controlled OS costs', 'seconds': seconds}),
+                    encoding='utf-8')
+            for job_name, step_name, marker, order in (
+                    ('linux-core-tests', 'Core tests', "<<'SHARD'", anchors),
+                    ('macos-core', 'Core tests on macOS', "<<'PYTEST'", anchors[::-1])):
+                job = jobs[job_name]
+                count = len(job['strategy']['matrix']['shard'])
+                self.assertEqual(count, len(anchors), job_name)
+                script = next(step for step in job['steps'] if step['name'] == step_name)['run']
+                code = script.split(marker, 1)[1].split('\n', 1)[1]
+                code = code.split('\n' + marker.strip("<'") + '\n', 1)[0]
+                if job_name == 'macos-core':
+                    code = code.split('failed = []', 1)[0] + '\nprint("\\n".join(p.as_posix() for p in selected))\n'
+                seen = []
+                for index in range(count):
+                    with self.subTest(job=job_name, shard=index):
+                        result = subprocess.run([sys.executable, '-I', '-c', code], cwd=fixture, capture_output=True,
+                                                text=True, encoding='utf-8', timeout=60, check=True,
+                                                env={**os.environ, 'SHARD_INDEX': str(index), 'SHARD_COUNT': str(count)})
+                        selected = [line for line in result.stdout.splitlines() if line.startswith('tests/')]
+                        self.assertTrue(selected)
+                        seen.extend(selected)
+                        self.assertEqual([module for module in selected if module in anchors], [order[index]])
+                # List equality checks coverage and uniqueness, including the module without a weight.
+                self.assertEqual(sorted(seen), modules, job_name)
 
     @unittest.skipUnless(importlib.util.find_spec('yaml'), 'PyYAML is not installed')
     def test_only_pull_request_runs_cancel_their_outdated_run(self) -> None:
