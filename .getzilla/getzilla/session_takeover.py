@@ -13,6 +13,8 @@ def release(root):
     if not route or route.get("session_id") != state.current_session() or route.get("status") in continuity.TERMINAL:
         return
     route = continuity.normalize_route(root, route)
+    if route.get("ended_session_binding") == _binding(route):
+        return
     for agent, worker in continuity._active_workers(root).items():
         if (worker["route_id"], worker["task_id"], worker.get("authority_epoch", 0)) == (
                 route["route_id"], route["logical_task_id"], route["authority_epoch"]):
