@@ -24,6 +24,25 @@ Its closed focused inventory admits the named docs/state paths, tracked `package
 
 Record exact base/head, dirty paths, profile/reason, changed-path digest and all skipped checks. Do not call skips passes or reuse: references to prior component evidence must retain their original exact Git identities and scope and be explicitly marked historical/reused; they grant no additional skips or current completion. `--full-scope` forces full. After exact delegated UNVERIFIED branch transport, the single final local gate and required external exact-head checks (public Actions or private Trust CI) can run in parallel; required approvals and protected PR delivery remain mandatory. Ten minutes is an unconfirmed target, and Core/PostgreSQL overlap is not implemented; see [the complete startup rule](AGENTS.md#second-mandatory-startup-step-select-verification-scope-before-heavy-work).
 
+## Startup preflight: check OSV freshness
+
+At the start of each development session, after CPU discovery and before heavy verification, run the native OSV checker from the Getzilla checkout. For an inventory-bound query snapshot, select the controlled local store and keep the same settings for later verification commands:
+
+```bash
+export GETZILLA_OSV_DB="${GETZILLA_OSV_DB:-$PWD/.getzilla/runtime/security-inputs/osv}"
+export GETZILLA_OSV_ONLINE=1
+python3 scripts/getzilla_vulns.py
+```
+
+This check reads the configured snapshot without network access. It uses verified acquisition time with an inclusive 72-hour limit and validates source, bytes, dependency inventory and store custody. If the query snapshot is missing, stale or bound to a different inventory, refresh it explicitly from the official OSV API and repeat the read-only check:
+
+```bash
+python3 scripts/getzilla_vulns.py --online --db "$GETZILLA_OSV_DB"
+python3 scripts/getzilla_vulns.py
+```
+
+Investigate a failed refresh, an invalid store or blocking advisories before treating OSV as ready. For a store configured with ecosystem catalogs, keep that source mode and follow the [catalog refresh and custody rules](docs/osv-snapshots.md#acquisition-and-layout).
+
 ## Current project state
 
 The release commit is `bf82ca5c7c26331baa7e86d947057d56179cc753`. Release PR #425 and PRs #393 and #318 are merged. PR #411 was closed as absorbed into the release. The issue inventory contains 68 unique issues, including #433–#436. The historical private check was `adaptive-trust-ci/verified@06ecf1c875bc` (App ID `<redacted-app-id>`).
