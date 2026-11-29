@@ -173,7 +173,7 @@ python3 scripts/getzilla_architecture.py fitness --base <40-char-sha> --head <40
 
 ### Optional workflow artifact convergence
 
-Create an explicit `.getzilla/runtime/changes/<active-id>/workflow/manifest.json` listing allowlisted GitHub Spec Kit, BMAD, or Superpowers files (accepted shapes and the known-unparsed list live in [docs/superpowers/specs/2026-09-15-workflow-artifact-adapters-upstream-amendment.md](docs/superpowers/specs/2026-09-15-workflow-artifact-adapters-upstream-amendment.md)). Inspect without writing first:
+Create an explicit `.getzilla/runtime/changes/<active-id>/workflow/manifest.json` listing allowlisted GitHub Spec Kit, BMAD, or Superpowers files (accepted shapes and the known-unparsed list live in [docs/superpowers/specs/2026-09-15-workflow-artifact-adapters-upstream-amendment.md](https://github.com/Dimkox/Getzilla/blob/99a7ad5ad04d2ea21361eb2acb531c92e0d100a8/docs/superpowers/specs/2026-09-15-workflow-artifact-adapters-upstream-amendment.md)). Inspect without writing first:
 
 ```bash
 python3 scripts/getzilla_artifacts.py import --change-id <active-id>

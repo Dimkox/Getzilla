@@ -17,9 +17,8 @@ ROOT = Path(__file__).resolve().parents[1]
 ROOT_ENTRIES = frozenset(
     {
         ".agents", ".claude", ".codex", ".coveragerc", ".cursor", ".gemini", ".gitattributes", ".github", ".gitignore", ".getzilla", ".grok",
-        ".entire", ".qwen", ".specify", ".superpowers",
-        "AGENTS.md", "CHANGELOG.md", "DARK_FACTORY_ROADMAP.md", "GROK_BUILD_HANDOFF.md",
-        "FACTORY_TZ_v1.5_ADDENDUM_BB-01.md", "FACTORY_TZ_v1.5_ADDENDUM_QG-01.md",
+        ".entire", ".qwen", ".specify",
+        "AGENTS.md", "CHANGELOG.md", "DARK_FACTORY_ROADMAP.md",
         "LICENSE", "Makefile", "PROJECT_STATE.json", "PSScriptAnalyzerSettings.psd1", "QUICKSTART.md", "README.md", "RELEASE_STATE.json", "SECURITY.md",
         "START_HERE.md", "VERSION", "architecture", "bandit.yaml", "bin", "decisions.md",
         "delivery", "docs", "engineering", "examples", "factory", "governance",
@@ -30,46 +29,6 @@ ROOT_ENTRIES = frozenset(
 
 
 class StructureTests(unittest.TestCase):
-    def test_cancelled_preflight_public_projection_preserves_scope_without_home_paths(self) -> None:
-        path = ROOT / 'engineering/changes/20261004-trust-ci-public-operator-documentation-bindings-e5372e/evidence/scope-preflight-cancelled.json'
-        raw = path.read_text(encoding='utf-8')
-        self.assertFalse(bool(re.search(r'/home/[^/\s"]+/', raw)), 'cancelled historical report contains an operator-home path')
-        report = json.loads(raw)
-        note = report.pop('public_projection')
-        self.assertEqual(set(note), {'record_scope', 'source_commit', 'source_git_blob', 'private_original', 'redacted_field', 'receipt_authority', 'current_verification', 'complete_verification'})
-        self.assertEqual(note['record_scope'], 'historical_cancelled_public_projection')
-        self.assertEqual(note['source_commit'], '6dbbc7dbe81812d919851c2300db6f4917033d43')
-        self.assertEqual(note['source_git_blob'], '6334c167ac00bf35bafa37e441f087d4de685c33')
-        self.assertEqual(note['private_original'], {'sha256': '4350077c2590c484ac063fca91decb6e1b9b503e1bfa8149f3e1c9f3b0e30096', 'bytes': 25603, 'private_content_persisted': True, 'publicly_dereferenceable': False})
-        self.assertEqual(note['redacted_field'], 'checks[13].command[23]')
-        for field in ('receipt_authority', 'current_verification', 'complete_verification'):
-            self.assertIs(note[field], False)
-        self.assertEqual(report['status'], 'fail')
-        self.assertEqual(report['terminal_state'], 'cancelled')
-        self.assertEqual(report['check_status'], 'incomplete')
-        self.assertEqual(report['checks'][13]['command'][23], '--cov-config=<local-project-path>/.coveragerc')
-        # Pin every original scope/identity/result/log value, changing only that argv.
-        canonical = json.dumps(report, ensure_ascii=True, sort_keys=True, separators=(',', ':'), allow_nan=False).encode()
-        self.assertEqual(hashlib.sha256(canonical).hexdigest(), 'e6d8aac7464caec8fa20e8def25db074ec377a5fdf35c2a42cc3b2e9326d2ab3')
-
-    def test_historical_source_audit_remains_parseable_after_path_redaction(self) -> None:
-        import ast
-
-        path = ROOT / 'engineering/changes/20260913-l5-split-c-compatible-provider-evidence-v2-reade-00652f/evidence/split-c-source-audit.py'
-        tree = ast.parse(path.read_text(encoding='utf-8'), filename=path.name)
-        commands = [
-            node.args[0]
-            for node in ast.walk(tree)
-            if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute)
-            and node.func.attr == 'run' and node.args and isinstance(node.args[0], ast.List)
-        ]
-        self.assertTrue(any(
-            len(command.elts) >= 2 and isinstance(command.elts[0], ast.Constant)
-            and command.elts[0].value == 'ruff' and isinstance(command.elts[1], ast.Constant)
-            and command.elts[1].value == 'check'
-            for command in commands
-        ))
-
     def test_repository_root_holds_only_canonical_entries(self):
         tracked = subprocess.run(
             ("git", "ls-tree", "--name-only", "HEAD"),
@@ -99,46 +58,6 @@ class StructureTests(unittest.TestCase):
         self.assertEqual(
             hashlib.sha1(git_blob, usedforsecurity=False).hexdigest(),
             "78365e2367c31b22fbdcab16133ff0973f4460b5",
-        )
-
-    def test_m3_route_binds_exact_reviewed_m2_fingerprint(self) -> None:
-        route_path = (
-            ROOT
-            / "engineering/changes/20260826-m3-m9-production-delivery-continuation-355689/route.json"
-        )
-        route = json.loads(
-            route_path.read_text(encoding="utf-8")
-        )
-        expected_commit = "635c9ddf2d63c1ea823074106976a8f3de6299a9"
-        expected_fingerprint = (
-            "6b4212f06a6c095db1a9e9c6eeb8c51d731dfa900e596bc915f98c012a4ac59c"
-        )
-
-        self.assertEqual(route["base_commit"], expected_commit)
-        self.assertEqual(len(route["base_fingerprint"]), 64)
-        self.assertEqual(route["base_fingerprint"], expected_fingerprint)
-        self.assertEqual(
-            route["base_fingerprint"],
-            hashlib.sha256(expected_commit.encode("ascii")).hexdigest(),
-        )
-        package = route_path.parent
-        state = json.loads((package / "state.json").read_text(encoding="utf-8"))
-        change_spec = json.loads(
-            (package / "change-spec.yaml").read_text(encoding="utf-8")
-        )
-        expected_change_id = package.name
-        self.assertEqual(route["change_id"], expected_change_id)
-        self.assertEqual(state["change_id"], expected_change_id)
-        self.assertEqual(change_spec["change_id"], expected_change_id)
-
-        roadmap = (ROOT / "DARK_FACTORY_ROADMAP.md").read_text(encoding="utf-8")
-        self.assertIn(
-            "Require independent review and explicit human approval before promotion to `active`.",
-            roadmap,
-        )
-        self.assertNotIn(
-            "Require independent review or explicit human approval before promotion to `active`.",
-            roadmap,
         )
 
     def test_frozen_m2_handoff_digests_match_canonical_summary(self) -> None:
@@ -938,21 +857,6 @@ class StructureTests(unittest.TestCase):
         readme = (ROOT / "docs/REFERENCE.md").read_text(encoding="utf-8")
         quickstart = (ROOT / "QUICKSTART.md").read_text(encoding="utf-8")
         roadmap = (ROOT / "DARK_FACTORY_ROADMAP.md").read_text(encoding="utf-8")
-        package = ROOT / "engineering/changes/20260826-m2-executable-architecture-015603"
-        architecture = (package / "architecture.md").read_text(encoding="utf-8")
-        release = (package / "release.md").read_text(encoding="utf-8")
-        test_plan = (package / "test-plan.md").read_text(encoding="utf-8")
-        package_text = "\n".join(
-            (package / name).read_text(encoding="utf-8")
-            for name in (
-                "architecture.md",
-                "requirements.md",
-                "test-plan.md",
-                "tasks.md",
-                "release.md",
-                "rollback.md",
-            )
-        )
 
         for text in (readme, quickstart):
             self.assertIn("scripts/install_into.py --plan /path/to/your/repo", text)
@@ -982,52 +886,12 @@ class StructureTests(unittest.TestCase):
             ):
                 self.assertIsNone(re.search(pattern, text, re.I), pattern)
 
-        for surface in (architecture, release):
-            self.assertIn("Linux", surface)
-            self.assertIn("descriptor-relative", surface)
-            self.assertIn("renameat2(RENAME_NOREPLACE)", surface)
-            self.assertIn("fails closed", surface)
-            self.assertIn("no fallback", surface)
-            self.assertIn("--plan", surface)
-            self.assertIn("normal reviewed source-change", surface)
-
-        reviewed_head = "<reviewed-40-character-head-sha>"
-        adoption_base = "25bfbe59ea188d9687b20a9caad19e7db3d031f8"
-        # The M2 change package is a frozen record and names the predecessor CLI.
-        architecture_cli = "python3 scripts/grok_architecture.py"  # predecessor-record
-        self.assertIn(f"{architecture_cli} summary --json", test_plan)
-        self.assertIn(
-            f"{architecture_cli} diff --base {adoption_base} "
-            f"--head {reviewed_head} --json",
-            test_plan,
-        )
-        self.assertIn(
-            f"{architecture_cli} fitness --base {adoption_base} "
-            f"--head {reviewed_head} --pre-risk red --json",
-            test_plan,
-        )
-        self.assertIn("replace the placeholder", test_plan.lower())
-        self.assertIn("never use `head` or `--worktree`", test_plan.lower())
-
-        self.assertIn(
-            "docs/superpowers/specs/2026-08-27-m2a-queue-installer-pivot-design.md",
-            readme,
-        )
-        self.assertIn(
-            "docs/superpowers/plans/2026-08-27-m2a-queue-installer-pivot.md",
-            readme,
-        )
         self.assertNotIn(
             "copies the local stack and installs missing required tools",
             readme,
         )
         self.assertNotIn("installs the stack and missing required tools", quickstart)
         self.assertIn("bounded abstract interpreter", roadmap.lower())
-        self.assertIn("bounded abstract interpreter", package_text.lower())
-        self.assertIn("manual cleanup required: installer ownership is unresolved", package_text)
-        self.assertIn("AC-007 remains open", package_text)
-        self.assertIn("M2-B", package_text)
-        self.assertIn("App-owned", package_text)
 
     def test_github_actions_workflows_are_pinned_and_read_only(self) -> None:
         import re
@@ -1172,15 +1036,6 @@ class StructureTests(unittest.TestCase):
         else:
             commands = policy["commands"]
         self.assertTrue(all(command.get("required") is True for command in commands))
-
-    def test_l5_runtime_observation_marks_provider_probes_non_rederivable(self) -> None:
-        runbook = (ROOT / "engineering/runbooks/l5-runtime-observation-2026-09-15.md").read_text(
-            encoding="utf-8"
-        )
-        self.assertIn("operator-attested observations", runbook)
-        self.assertIn("not durable job rows", runbook)
-        self.assertIn("not re-derivable by local verification", runbook)
-        self.assertIn("Durable artifact jobs and their source digests are recorded separately", runbook)
 
     def test_hook_registration_has_required_lifecycle_events(self) -> None:
         hooks = json.loads((ROOT / ".getzilla/config/hooks.json").read_text(encoding="utf-8"))["hooks"]

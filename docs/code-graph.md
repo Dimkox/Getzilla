@@ -183,5 +183,5 @@ and `resolved_files` separately.
 
 This is a Python MVP. JavaScript, Go, PHP and other languages are reported, not analysed; a
 repository with them is never described as fully analysed. Call resolution is deliberately
-bounded and not a sound whole-program analysis. Measurements are in
-`engineering/audit-remediation/2026-10-16/m3-acceptance.md`; there is no performance SLA.
+bounded and not a sound whole-program analysis. Historical measurements are in the
+[M3 acceptance record](https://github.com/Dimkox/Getzilla/blob/99a7ad5ad04d2ea21361eb2acb531c92e0d100a8/engineering/audit-remediation/2026-10-16/m3-acceptance.md); there is no performance SLA.

@@ -62,7 +62,7 @@ It is not full factory or Trust CI coverage.
 Issue72 recorded 1559 Core tests and 2 skips at `89b131e7b20afeafc02bf859131e449fa618c702`.
 That is historical evidence, not this candidate's test count or PASS.
 Read the final exact-source verifier report for current counts, scope and skipped checks.
-Mutation reports live in the active `engineering/changes/<id>/evidence/` package or `engineering/reviews/`.
+Mutation reports live in the active `.getzilla/runtime/changes/<id>/evidence/` package or `.getzilla/runtime/reviews/<route-id>/`.
 Count only executed probes. A surviving mutant is a finding or stated limit.
 Current combined all-issues qualifying run: NOT_RUN in this leaf.
 

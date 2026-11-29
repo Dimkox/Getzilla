@@ -2183,6 +2183,56 @@ class VerificationTests(unittest.TestCase):
 
 
 
+class DeletedHistoricalSpecTests(unittest.TestCase):
+    REL = 'engineering/changes/20260826-old/change-spec.yaml'
+
+    @contextlib.contextmanager
+    def _tracked_spec(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary).resolve()
+            subprocess.run(['git', 'init', '-q', '--initial-branch=main'], cwd=root, check=True)
+            spec = root / self.REL
+            spec.parent.mkdir(parents=True)
+            spec.write_text('schema_version: 1\nchange_id: 20260826-old\n')
+            subprocess.run(['git', 'add', self.REL], cwd=root, check=True)
+            subprocess.run(['git', '-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.invalid',
+                            'commit', '-qm', 'historical package'], cwd=root, check=True)
+            base = subprocess.check_output(['git', 'rev-parse', 'HEAD'], cwd=root, text=True).strip()
+            subprocess.run(['git', 'checkout', '-qb', 'candidate'], cwd=root, check=True)
+            route = {'base_commit': base, 'delivery_expected': True,
+                     'risk': 'low', 'complexity': 'micro', 'light_diff': {'admitted': True}}
+            yield root, route
+
+    @staticmethod
+    def _codes(check):
+        return {item['code'] for item in check.details}
+
+    def test_staged_and_committed_deletions_are_not_missing_specs(self):
+        for committed in (False, True):
+            with self.subTest(committed=committed), self._tracked_spec() as (root, route):
+                subprocess.run(['git', 'rm', '-q', self.REL], cwd=root, check=True)
+                if committed:
+                    subprocess.run(['git', '-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.invalid',
+                                    'commit', '-qm', 'remove historical package'], cwd=root, check=True)
+                ranges = verification_module._git_range_selection(root, route, 'pr')
+                check, metadata = _change_specs(root, [self.REL], route, 'pr', ranges=ranges)
+                self.assertNotIn('spec-missing', self._codes(check), check.details)
+                self.assertEqual(metadata['deleted_historical_specs'], [self.REL])
+                self.assertEqual(metadata['specs'], [])
+
+    def test_unstaged_or_unknown_absence_stays_a_missing_spec(self):
+        with self._tracked_spec() as (root, route):
+            (root / self.REL).unlink()
+            check, metadata = _change_specs(root, [self.REL], route, 'pr')
+            self.assertIn('spec-missing', self._codes(check))
+            self.assertEqual(metadata['deleted_historical_specs'], [])
+        with self._tracked_spec() as (root, route):
+            unknown = 'engineering/changes/20260826-never/change-spec.yaml'
+            check, metadata = _change_specs(root, [unknown], route, 'pr')
+            self.assertIn('spec-missing', self._codes(check))
+            self.assertEqual(metadata['deleted_historical_specs'], [])
+
+
 class TrustedHistoricalRangeTests(unittest.TestCase):
     @contextlib.contextmanager
     def _history(self):

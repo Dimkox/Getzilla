@@ -23,6 +23,18 @@ from tests._support import activate_owned_route
 from getzilla.workflow_artifacts import load_runtime_authority
 from tests._support import project_copy
 
+ISSUE_155_TASK = (
+    'Fix issue #155: guards inside the semantic_bind_repair_child PostgreSQL function return a bare NULL, '
+    'so bind_repair_child cannot distinguish a deadline or precondition rejection from a malformed payload '
+    'and surfaces a misleading invalid_object ContractError; the mandatory disposable-exit PostgreSQL '
+    'evidence run consequently flakes about one run in three under host load. Give each guard a '
+    'machine-readable rejection reason or a distinct SQLSTATE, map it to typed StoreError reason codes '
+    'while keeping invalid_object for genuinely malformed payloads, keep shipped migration history '
+    'immutable by replacing the function in a new versioned resource, and make the affected integration '
+    'fixture independent of wall-clock scheduling. Do not weaken the contract schema, the evidence gate, '
+    'or the disposable-exit run.'
+)
+
 
 class RepoDetectionTests(unittest.TestCase):
     def test_detects_bitrix(self) -> None:
@@ -46,8 +58,8 @@ class RepoDetectionTests(unittest.TestCase):
 
 class RouteRecordTests(unittest.TestCase):
     def test_issue_155_guard_task_does_not_select_frontend(self) -> None:
-        historical = ROOT / 'engineering/changes/20260920-fix-issue-155-guards-inside-the-semantic-bind-re-c4e47e/route.json'
-        task = json.loads(historical.read_text(encoding='utf-8'))['task']
+        # Task text of the historical issue #155 route record, kept verbatim.
+        task = ISSUE_155_TASK
         with project_copy() as root:
             route = build_route(root, task, 'issue-155')
             self.assertEqual(set(route.task_domains), {'data', 'integration'})
