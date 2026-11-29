@@ -163,7 +163,7 @@ def _reap_command(root: Path, event: dict[str, Any], directory: Path | None) -> 
     if (command != ' '.join(argv) or len(argv) not in {11, 13}
             or argv[:3] != ['python3', 'scripts/getzilla_agent.py', 'reap']
             or argv[3:11:2] != ['--agent-id', '--generation', '--route-id', '--task-id']
-            or any(token == 'unknown' or not IDENTITY.fullmatch(token) for token in argv[4:11:2])):
+            or any(identifier == 'unknown' or not IDENTITY.fullmatch(identifier) for identifier in argv[4:11:2])):
         return False
     return len(argv) == 11 or (argv[11] == '--heartbeat-seconds' and len(argv[12]) <= 5
                               and argv[12].isascii() and argv[12].isdigit() and 1 <= int(argv[12]) <= 86400)

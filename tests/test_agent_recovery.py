@@ -247,6 +247,9 @@ class AgentRecoveryTests(unittest.TestCase):
         before = self.state.get_agent_state(self.root)
         for status, cleanup, outcome in (('running', 'pending', 'not_applicable'),
                                          ('orphaned', 'unconfirmed', 'unknown'),
+                                         ('succeeded', 'unconfirmed', 'confirmed_applied'),
+                                         ('failed', 'failed', 'confirmed_not_applied'),
+                                         ('cancelled', 'pending', 'not_applicable'),
                                          ('failed', 'confirmed', 'unknown')):
             with self.subTest(status=status, cleanup=cleanup, outcome=outcome):
                 registry = copy.deepcopy(saved)
