@@ -20,11 +20,13 @@ from .component_state import BoundRoot, ComponentStateError, component_transacti
 from .latest_releases import github_release, metadata
 from .managed_runtime import directory as managed_directory
 from .policy import evaluate_pre_tool
+from .release_transport import ReleaseUpstreamHTTPError
 from .skill_pinned_sources import read_pinned_tree
 from .skill_preflight import canonical, digest, parse_json
 from .skill_sandbox import MAX_FILES, MAX_FILE_BYTES, MAX_TOTAL_BYTES, OUTPUT_PREFIXES
 
 _SCOPE = contextvars.ContextVar('getzilla_current_workflow_payloads', default=())
+_WORKFLOW_COMPONENTS = ('superpowers', 'bmad', 'spec-kit')
 
 _BMAD_V7 = ('v7.0.0', '43f13e1fb9ac9b7207dcb3d4472b7df36e1c69d9')
 _BMAD_NOTICES = ('LICENSE', 'CONTRIBUTORS.md', 'TRADEMARK.md')
@@ -247,7 +249,7 @@ def _git_failure_reason(stderr):
 
 def _source(home, repo, commit, prefixes, *, version='unknown'):
     component = next((name for name, spec in components().items()
-                      if name in {'superpowers', 'bmad', 'spec-kit'} and spec['repository'] == repo), 'unknown')
+                      if name in _WORKFLOW_COMPONENTS and spec['repository'] == repo), 'unknown')
     version = version if isinstance(version, str) and len(version) <= 64 and re.fullmatch(r'[0-9]+(?:\.[0-9]+){1,3}', version) else 'unknown'
     identity = commit if isinstance(commit, str) and re.fullmatch('[a-f0-9]{40}', commit) else 'unknown'
 
@@ -291,9 +293,15 @@ def _acquire(home, agent, fetch, *, windows=False):
         raise ValueError('unknown workflow agent')
     result = {}
     for component, spec in components().items():
-        release = github_release(spec['repository'], fetch)
-        tag = release['tag_name']
-        commit = _commit(spec['repository'], tag, fetch)
+        try:
+            phase = 'release-resolution'
+            release = github_release(spec['repository'], fetch)
+            tag = release['tag_name']
+            phase = 'tag-resolution'
+            commit = _commit(spec['repository'], tag, fetch)
+        except ReleaseUpstreamHTTPError as exc:
+            label = component if component in _WORKFLOW_COMPONENTS else 'unknown'
+            raise ValueError(f'component={label} phase={phase}: {exc}') from None
         identity = dict(version=release['version'], tag=tag, commit=commit,
                         metadata_sha256=release['metadata_sha256'])
         if commit == spec['pinned_commit'] and (component != 'bmad' or tag == spec['upstream_tag']):
