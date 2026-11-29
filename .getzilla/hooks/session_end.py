@@ -6,7 +6,7 @@ import sys
 sys.dont_write_bytecode = True
 
 try:
-    from _lib import emit, read_payload, root_from, run_hook
+    from _lib import emit, harness, read_payload, root_from, run_hook
     from getzilla.util import dump_json, now_utc, runtime_dir
 except Exception:
     if os.name != 'nt':
@@ -21,6 +21,9 @@ except Exception:
 def main() -> None:
     payload = read_payload()
     root = root_from(payload)
+    if harness() == "codex" and payload.get("hook_event_name") == "SessionEnd":
+        from getzilla.session_takeover import release
+        release(root)
     from getzilla.state import get_active_route
     from getzilla.route_metrics import record
     route = get_active_route(root) or {}
