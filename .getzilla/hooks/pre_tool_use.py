@@ -697,21 +697,18 @@ except Exception as _lib_error:
 
 _DENIAL_WINDOW_SECONDS = 15 * 60
 _DENIAL_MAX_ENTRIES = 128
+_CIRCUIT_BREAKER_GUIDANCE = (
+    'Do not retry blindly or invent grants. Mark only this operation objective BLOCKED; '
+    'stop dependent agents/checks. Continue independent permitted work under policy. '
+    'Report dependencies and the missing condition. Block the task only if it requires this operation '
+    'and no independent work remains. After the owner or a recorded grant changes that condition, '
+    'make one fresh policy attempt; denial stops it. Cosmetic changes or ledger clearing do not qualify.'
+)
 _EXACT_CIRCUIT_BREAKER_GUIDANCE = (
-    'Circuit breaker: this exact tool invocation was denied again. Do not retry it, mutate it cosmetically, '
-    'or create a speculative grant. Mark only this operation objective BLOCKED and stop only subagents and '
-    'checks that require it. Continue independent permitted work under normal policy. '
-    'Report the denied operation, its actual dependencies and the missing condition; '
-    'do not declare the whole task blocked while independent permitted work remains. '
-    'Changing tools, sessions or routes, or clearing the denial ledger, does not authorize a retry.'
+    'Circuit breaker: this exact tool invocation was denied again. ' + _CIRCUIT_BREAKER_GUIDANCE
 )
 _OBJECTIVE_CIRCUIT_BREAKER_GUIDANCE = (
-    'Circuit breaker: the rewritten invocation was denied for the same objective. Do not retry this objective '
-    'again or create a speculative grant. Mark only this operation objective BLOCKED and stop only subagents '
-    'and checks that require it. Continue independent permitted work under normal policy. '
-    'Report the denied operation, its actual dependencies and the missing condition; '
-    'do not declare the whole task blocked while independent permitted work remains. '
-    'Changing tools, sessions or routes, or clearing the denial ledger, does not authorize a retry.'
+    'Circuit breaker: the rewritten invocation was denied for the same objective. ' + _CIRCUIT_BREAKER_GUIDANCE
 )
 _CONTROL_PLANE_BATCH_GUIDANCE = (
     'Create one exact protected-path grant covering every target, then use Edit/Write/apply_patch. '
@@ -761,6 +758,30 @@ def _grants_digest(context: RootContext) -> str | None:
         return None
 
 
+def _owned_authority(context: RootContext) -> dict[str, Any] | None:
+    from getzilla import state
+    from getzilla.continuity import has_task_context
+
+    root = context.ledger_root
+    if root is None:
+        return None
+    route = state.get_active_route(root, raise_on_torn_read=True)
+    if route is None:
+        if state.route_authority_present(root):
+            raise ValueError('expected canonical task authority is unavailable')
+        return None
+    if not has_task_context(route):
+        # Legacy routes have no epoch; observing a denial must not migrate their authority.
+        return None
+    state.require_route_owner(root, route)
+    return {
+        'route_id': route['route_id'],
+        'owner_session_id': route['session_id'],
+        'authority_epoch': route['authority_epoch'],
+        'state_revision': route['state_revision'],
+    }
+
+
 def _denial_fingerprints(
     session: str,
     tool: str,
@@ -775,6 +796,7 @@ def _denial_fingerprints(
         'resolution_status': context.resolution_status,
         # A grant recorded after a denial makes the retry a new attempt, not a blind repeat.
         'grants_sha256': _grants_digest(context),
+        'owned_authority': _owned_authority(context),
     }
     exact = _fingerprint({
         'session_id': session,

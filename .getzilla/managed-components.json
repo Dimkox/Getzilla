@@ -157,7 +157,7 @@
         },
         ".claude/skills/getzilla-delivery/SKILL.md": {
           "mode": 420,
-          "sha256": "53f556b0089e5bcb2871aacea607ffcc5324db1fb8e9e835a26fecc61bedbe34"
+          "sha256": "6aefee2243239c606779d35154479c471b65724ba2ce7bd357195142b381f5bd"
         },
         ".claude/skills/incident-response/SKILL.md": {
           "mode": 420,
@@ -434,7 +434,7 @@
         },
         ".cursor/rules/getzilla/50-agent-runtime.mdc": {
           "mode": 420,
-          "sha256": "86650ff72d945b377ba0e8e81db7a03109e28d314ce0d2e0113972c4aea1a139"
+          "sha256": "6c6f31e43a082ad4ba5590f80301298e2095bdd6879c5d4c9ba787ed1695b822"
         },
         ".cursor/rules/getzilla/60-frontend.mdc": {
           "mode": 420,
@@ -621,7 +621,7 @@
         },
         ".gemini/skills/getzilla-delivery/SKILL.md": {
           "mode": 420,
-          "sha256": "53f556b0089e5bcb2871aacea607ffcc5324db1fb8e9e835a26fecc61bedbe34"
+          "sha256": "6aefee2243239c606779d35154479c471b65724ba2ce7bd357195142b381f5bd"
         },
         ".gemini/skills/incident-response/SKILL.md": {
           "mode": 420,
@@ -797,7 +797,7 @@
         },
         ".grok/skills/getzilla-delivery/SKILL.md": {
           "mode": 420,
-          "sha256": "53f556b0089e5bcb2871aacea607ffcc5324db1fb8e9e835a26fecc61bedbe34"
+          "sha256": "6aefee2243239c606779d35154479c471b65724ba2ce7bd357195142b381f5bd"
         },
         ".grok/skills/incident-response/SKILL.md": {
           "mode": 420,
@@ -968,7 +968,7 @@
         },
         ".qwen/skills/getzilla-delivery/SKILL.md": {
           "mode": 420,
-          "sha256": "53f556b0089e5bcb2871aacea607ffcc5324db1fb8e9e835a26fecc61bedbe34"
+          "sha256": "6aefee2243239c606779d35154479c471b65724ba2ce7bd357195142b381f5bd"
         },
         ".qwen/skills/incident-response/SKILL.md": {
           "mode": 420,
