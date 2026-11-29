@@ -6304,12 +6304,19 @@ class FreshClusterArtifactAttestorMigrationTests(unittest.TestCase):
         with psycopg.connect(FRESH_CLUSTER_DATABASE_URL, autocommit=True) as connection:
             connection.execute("DROP ROLE factory_artifact_attestor")
 
-        applied = PostgresMigrator(FRESH_CLUSTER_DATABASE_URL).apply()
+        migrator = PostgresMigrator(FRESH_CLUSTER_DATABASE_URL)
+        migrations = discover_migrations()
+        with mock.patch("getzilla_factory.migrations.discover_migrations", return_value=migrations[:-1]):
+            applied = migrator.apply()
         self.assertEqual(
             [(item.version, item.name) for item in applied],
-            [(item.version, item.name) for item in discover_migrations()[14:]],
+            [(item.version, item.name) for item in migrations[14:-1]],
         )
-        self.assertEqual(PostgresMigrator(FRESH_CLUSTER_DATABASE_URL).apply(), ())
+        prefix = migrator.status()
+        self.assertEqual(prefix[-1].version, 30)
+        self.assertEqual(migrator.apply(), (migrations[-1],))
+        self.assertEqual(migrator.status()[:-1], prefix)
+        self.assertEqual(migrator.apply(), ())
         with psycopg.connect(FRESH_CLUSTER_DATABASE_URL) as connection:
             with connection.cursor() as cursor:
                 cursor.execute(

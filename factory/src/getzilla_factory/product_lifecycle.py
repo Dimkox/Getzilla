@@ -1,54 +1,94 @@
 """Fold confirmed Factory lifecycle events; callers supply trusted journal rows only."""
-from copy import deepcopy
+
+
+_IDENTITY_FIELDS = frozenset({"kind", "expected_revision", "key", "root", "intent", "target"})
+_REFERENCE_FIELDS = {
+    "child_usage": ("child",),
+    "acceptance": ("release", "acceptance_ref"),
+    "target_observed": ("release", "observation_ref"),
+    "product_failure": ("release", "observation_ref"),
+}
+_VALUE_FIELDS = {
+    "child_usage": {"cost"},
+    "target_observed": {"checks_passed"},
+}
+
+
+def _is_reference(value):
+    return isinstance(value, str) and bool(value.strip()) and value == value.strip()
+
+
+def _validate_event(event):
+    if not isinstance(event, dict) or not isinstance(event.get("kind"), str):
+        raise ValueError("invalid lifecycle event")
+    references = _REFERENCE_FIELDS.get(event["kind"])
+    if references is None:
+        raise ValueError("unsupported lifecycle event")
+    if event.keys() != _IDENTITY_FIELDS.union(references, _VALUE_FIELDS.get(event["kind"], ())):
+        raise ValueError("invalid lifecycle event fields")
+    if not all(_is_reference(event[name]) for name in ("key", "root", "intent", "target", *references)):
+        raise ValueError("invalid lifecycle event reference")
+    if type(event["expected_revision"]) is not int or event["expected_revision"] < 0:
+        raise ValueError("invalid expected product revision")
+    if event["kind"] == "child_usage" and (type(event["cost"]) is not int or event["cost"] < 0):
+        raise ValueError("invalid child budget charge")
+    if event["kind"] == "target_observed" and event["checks_passed"] is not True:
+        raise ValueError("current target observations required")
 
 
 def project_product_lifecycle(root, intent, target, budget, events, *, legacy_state=None):
-    if not all(isinstance(item, str) and item for item in (root, intent, target)):
+    """Fold one target's confirmed journal. Legacy task state cannot set readiness."""
+    if not all(_is_reference(item) for item in (root, intent, target)):
         raise ValueError("missing product identity")
     if type(budget) is not int or budget < 0:
         raise ValueError("invalid root budget")
     result = dict(schema_version=1, root_task_id=root, intent_revision=intent, target=target,
                   revision=0, phase="received", operational_health="unavailable",
-                  last_accepted_release=None, remaining_budget=budget)
+                  active_release=None, last_accepted_release=None, remaining_budget=budget)
     seen = {}
+    acceptance_refs = set()
+    observation_refs = set()
     pending_release = None
     for event in events:
-        key = event.get("key")
-        if not isinstance(key, str) or not key:
-            raise ValueError("missing event identity")
+        _validate_event(event)
+        key = event["key"]
         if key in seen:
             if seen[key] != event:
                 raise ValueError("conflicting event replay")
             continue
-        if (event.get("root"), event.get("intent"), event.get("target")) != (root, intent, target):
+        if (event["root"], event["intent"], event["target"]) != (root, intent, target):
             raise ValueError("product identity changed")
-        if type(event.get("expected_revision")) is not int or event["expected_revision"] != result["revision"]:
+        if event["expected_revision"] != result["revision"]:
             raise ValueError("stale product revision")
-        kind = event.get("kind")
+        kind = event["kind"]
+        if "observation_ref" in event:
+            if event["observation_ref"] in observation_refs:
+                raise ValueError("observation was already recorded")
+            observation_refs.add(event["observation_ref"])
         if kind == "child_usage":
-            cost = event.get("cost")
-            if not event.get("child") or type(cost) is not int or not 0 <= cost <= result["remaining_budget"]:
+            cost = event["cost"]
+            if cost > result["remaining_budget"]:
                 raise ValueError("invalid child budget charge")
             result["remaining_budget"] -= cost
         elif kind == "acceptance":
-            if not event.get("release") or not event.get("acceptance_ref"):
-                raise ValueError("missing release acceptance")
+            if event["acceptance_ref"] in acceptance_refs:
+                raise ValueError("acceptance was already recorded")
+            acceptance_refs.add(event["acceptance_ref"])
             pending_release = event["release"]
             result["phase"] = "observing"
         elif kind == "target_observed":
-            if (not pending_release or event.get("release") != pending_release
-                    or not event.get("observation_ref") or event.get("checks_passed") is not True):
+            if event["release"] != pending_release:
                 raise ValueError("current target observations required")
-            result.update(phase="ready", operational_health="healthy", last_accepted_release=pending_release)
+            result.update(phase="ready", operational_health="healthy", active_release=pending_release,
+                          last_accepted_release=pending_release)
         elif kind == "product_failure":
-            if not event.get("observation_ref") or not event.get("release") or event["release"] != result["last_accepted_release"]:
+            if event["release"] != result["active_release"]:
                 raise ValueError("failure does not identify the accepted release")
-            pending_release = None
+            if pending_release == event["release"]:
+                pending_release = None
             result.update(phase="observing", operational_health="degraded")
-        else:
-            raise ValueError("unsupported lifecycle event")
         result["revision"] += 1
-        seen[key] = deepcopy(event)
+        seen[key] = event.copy()
     return result
 
 

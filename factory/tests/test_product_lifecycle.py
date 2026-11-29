@@ -53,3 +53,38 @@ class ProductLifecycleTests(unittest.TestCase):
         self.assertNotEqual(result["phase"], "ready")
         self.assertEqual(result["operational_health"], "degraded")
         self.assertEqual(result["last_accepted_release"], "v1")
+
+    def test_malformed_events_are_rejected_even_when_the_key_matches(self):
+        event = self.event("child_usage", child="task-2", cost=1)
+        for fields in ({"expected_revision": False}, {"cost": True}, {"unknown": 1}):
+            with self.subTest(fields=fields), self.assertRaises(ValueError):
+                self.project(event, event | fields)
+        with self.assertRaises(ValueError):
+            self.project(self.acceptance() | {"acceptance_ref": ["proof-1"]})
+
+    def test_recovery_requires_fresh_acceptance_and_observation(self):
+        history = (self.acceptance(), self.observation(),
+                   self.event("product_failure", 2, release="v1", observation_ref="probe-2"))
+        acceptance = self.event("acceptance", 3, release="v1", acceptance_ref="proof-2")
+        observation = self.event("target_observed", 4, release="v1", observation_ref="probe-3",
+                                 checks_passed=True)
+        with self.assertRaises(ValueError):
+            self.project(*history, acceptance | {"acceptance_ref": "proof-1"})
+        with self.assertRaises(ValueError):
+            self.project(*history, acceptance, observation | {"observation_ref": "probe-1"})
+        result = self.project(*history, acceptance, observation)
+        self.assertEqual((result["phase"], result["operational_health"]), ("ready", "healthy"))
+
+    def test_failure_of_active_release_preserves_pending_new_release(self):
+        acceptance = self.event("acceptance", 2, release="v2", acceptance_ref="proof-2")
+        failure = self.event("product_failure", 3, release="v1", observation_ref="probe-2")
+        observation = self.event("target_observed", 4, release="v2", observation_ref="probe-3",
+                                 checks_passed=True)
+        history = (self.acceptance(), self.observation(), acceptance, failure)
+        degraded = self.project(*history)
+        self.assertEqual(degraded["active_release"], "v1")
+        self.assertEqual(degraded["last_accepted_release"], "v1")
+        self.assertEqual(degraded["operational_health"], "degraded")
+        recovered = self.project(*history, observation)
+        self.assertEqual(recovered["active_release"], "v2")
+        self.assertEqual(recovered["phase"], "ready")
