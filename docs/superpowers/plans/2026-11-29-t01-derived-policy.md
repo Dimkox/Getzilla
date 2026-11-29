@@ -1,17 +1,16 @@
-# T01 story 1.2a — bind approval authority to policy identity
+# T01 stories 1.2a and 1.2b — private policy identity and source
 
-> Implement with Superpowers TDD. Follow each checkbox in order.
+**Story 1.2a shipped in PR 606.** Private jobs bind approval-rule authority into the effective policy digest. Omitted and explicit human authority retain the historical V1 digest and check name. An explicit V2 marker changes the job epoch. Both values still require existing human approvals.
 
-**Goal.** A private CI job records which approval-rule authority its policy names. A policy that omits the authority keeps its historical check name and can replay V1 signed results.
+**Story 1.2b, first candidate.** A context-managed POSIX file reader pins the effective operator directory and reads at most 1 MiB. The process can observe an atomic replacement of a regular child file while the original directory remains in place. This candidate has filesystem controls only. API and Worker still use startup policy snapshots.
 
-**Spec.** [Accepted authority inventory and ADR](2026-11-29-t01-authority-inventory.md) · [Proposed L5 contracts](../specs/2026-11-29-l5-contracts.md)
+**Next deliveries, in order**
 
-**Architecture.** The existing Python dataclass `ApprovalRule` serializes into `Policy.digest`. Catalog selection, check names, job deduplication and runner mismatch checks already consume that digest. The tests use Python unittest, the in-memory store and the offline runner fixture.
+1. Select the real file source at private API startup only for an opted-in exact single-repository legacy profile. Strictly parse current bytes per webhook, approval, readiness or metrics operation. Prove rotation, old-epoch approval refusal and fixed V1/injection behavior. Close the source with the application lifespan.
+2. Connect the Worker to the same source. Validate image, holdout and job binding on every fresh policy.
+3. Prepare a dedicated read-only policy-directory mount. Qualify ownership and host replacement visibility at D4.
+4. Check the authenticated parent at use and release, and enforce revocation. Open machine admission only after these controls qualify.
 
-- [ ] Pin omitted and explicit human authority to the existing golden digest. Exercise catalog selection, real job deduplication and stale-job rejection in `test_delegation_policy_identity.py` and `test_runner.py`.
-- [ ] In `trust-ci/src/adaptive_trust_ci/policy.py`, add the trailing `ApprovalRule.authority_source` field. Accept exactly `human-signed-v1` and `operator-standing-delegation-v2`. Omit the human default on serialization. Reject malformed explicit input at construction.
-- [ ] Run the affected policy, store, runner and admission tests. Reconcile the committed diff, obtain all selected independent reviews including security, and run the required external checks on the exact commit.
+The runner calls `ensure_check_run` before its policy-digest guard and can use GitHub App credentials there. The guard precedes the explicit checkout-token request, workspace preparation and commands.
 
-**Review focus.** Verify that a stale job publishes a failed check before checkout, token use or commands. Verify that an exact replay reuses the job and a change in authority creates another. Both source values retain required human approvals.
-
-**Remaining work.** Story 1.2 still needs the operational policy model, standing-delegation parsing and derived grants. Story 1.3 must recheck parent freshness and revocation before reading, applying an effect and releasing the result.
+[Accepted authority inventory and ADR](2026-11-29-t01-authority-inventory.md) · [Proposed L5 contracts](../specs/2026-11-29-l5-contracts.md)
