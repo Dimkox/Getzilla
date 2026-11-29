@@ -119,6 +119,7 @@ def submit(root: Path, text: str, session_id: str | None = None, *, new_task: bo
             updated = continuity._changed(route)
             updated['handoff'] = {'request_id': request_id, 'from_session': route['session_id'], 'to_session': session,
                                   'from_epoch': expected_epoch, 'from_revision': expected_revision}
+            updated.pop('ended_session_binding', None)
             updated['session_id'] = session
             updated['authority_epoch'] += 1
             updated['context']['legacy_compatible'] = False

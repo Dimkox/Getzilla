@@ -222,6 +222,8 @@ class CommandBranchImportTests(unittest.TestCase):
                 self.assertEqual(result, 0, stderr.getvalue())
                 self.assertEqual(imported, expected_imports)
                 self.assertIn(expected_effect, effects)
+                if name == 'worker':
+                    self.assertEqual(effects[-3:], ['worker.install_signal_handlers', 'worker.run', 'worker.close'])
 
         self.assertFalse((self.workspace / 'unused-private.pem').exists())
         self.assertFalse((self.workspace / 'unused-public.pem').exists())
@@ -258,6 +260,9 @@ class CommandBranchImportTests(unittest.TestCase):
                 event('signer.write_keypair')
 
         class FakeWorker:
+            def close(self):
+                event('worker.close')
+
             def run(self, *, once: bool) -> int:
                 return int(event('worker.run', 0))
 

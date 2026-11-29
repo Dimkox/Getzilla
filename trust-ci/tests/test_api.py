@@ -3,17 +3,21 @@ from __future__ import annotations
 import hashlib
 import hmac
 import json
+import os
 import tempfile
 import unittest
 from datetime import timedelta
 from pathlib import Path
+from unittest.mock import patch
 
 from fastapi.testclient import TestClient
 
-from _support import now, policy_data, sha
+from _support import now, policy_data, sha, standing_parent
+from test_policy import catalog_data
 from adaptive_trust_ci.api import create_app
 from adaptive_trust_ci.models import ApprovalPayload, AttestationEnvelope, AttestationPayload, CommandResult, JobRequest, utc_now
 from adaptive_trust_ci.policy import Policy, PolicyCatalog
+from adaptive_trust_ci.operator_policy_file import OperatorPolicyFile
 from adaptive_trust_ci.settings import ApiSettings, CommonSettings
 from adaptive_trust_ci.signing import Signer, TrustStore, sign_approval, sign_attestation, verify_attestation
 from adaptive_trust_ci.store import MemoryStore
@@ -112,6 +116,125 @@ class ApiTests(unittest.TestCase):
         if changed:
             data['repository_profiles'][0]['commands'][0]['name'] = 'unit-v2'
         return PolicyCatalog.from_dict(data)
+
+    def operator_document(self):
+        if os.name != 'posix':
+            self.skipTest('live operator source requires POSIX directory descriptors')
+        data = policy_data()
+        data['approval_rules'][0]['authority_source'] = 'operator-standing-delegation-v2'
+        return data
+
+    def file_client(self, data):
+        self.common.policy_path.write_text(json.dumps(data), encoding='utf-8')
+        return TestClient(create_app(self.settings, store=self.store, trust_store=self.trust_store))
+
+    def deliver(self, client, action='opened'):
+        body = self.webhook_body(action)
+        return client.post('/webhooks/github', content=body, headers=self.headers(body))
+
+    def test_parent_revision_rotates_live_job_identity(self):
+        data = self.operator_document()
+        parent = standing_parent()
+        data['standing_delegations'] = [parent]
+        path = self.common.policy_path
+        with self.file_client(data) as client:
+            old = self.store.get_job(self.deliver(client).json()['job_id'])
+            parent['revision'] += 1
+            replacement = path.with_suffix('.next')
+            replacement.write_text(json.dumps(data), encoding='utf-8')
+            replacement.replace(path)
+            new = self.store.get_job(self.deliver(client).json()['job_id'])
+            self.assertNotEqual(new.job_id, old.job_id)
+            self.assertNotEqual(new.policy_digest, old.policy_digest)
+            self.assertEqual(self.store.get_job(old.job_id), old)
+            self.assertEqual(self.deliver(client).json()['job_id'], new.job_id)
+            self.assertEqual(client.get('/health/ready').json()['policy_digest'], new.policy_digest)
+            self.assertIn(Policy.from_dict(data).check_name, client.get('/metrics', headers=self.read_headers).text)
+            del data['standing_delegations']
+            replacement.write_text(json.dumps(data), encoding='utf-8')
+            replacement.replace(path)
+            removed = self.store.get_job(self.deliver(client).json()['job_id'])
+            self.assertEqual(removed.policy_digest, Policy.from_dict(data).digest)
+            self.assertNotIn(removed.job_id, (old.job_id, new.job_id))
+
+    def test_malformed_parent_refuses_webhook_before_enqueue(self):
+        data = self.operator_document()
+        with self.file_client(data) as client, patch.object(self.store, 'enqueue', wraps=self.store.enqueue) as enqueue:
+            data['standing_delegations'] = [{**standing_parent(), 'revision': True}]
+            self.common.policy_path.write_text(json.dumps(data), encoding='utf-8')
+            self.assertEqual(self.deliver(client).status_code, 503)
+            enqueue.assert_not_called()
+
+    def test_current_file_rotates_jobs_and_metadata(self):
+        data = self.operator_document()
+        path = self.common.policy_path
+        with self.file_client(data) as client:
+            old = self.store.get_job(self.deliver(client).json()['job_id'])
+            data['max_attempts'] = 4
+            replacement = path.with_suffix('.next')
+            replacement.write_text(json.dumps(data), encoding='utf-8')
+            replacement.replace(path)
+            new = self.store.get_job(self.deliver(client).json()['job_id'])
+            self.assertNotEqual(old.job_id, new.job_id)
+            self.assertNotEqual(old.policy_digest, new.policy_digest)
+            self.assertEqual((old.max_attempts, new.max_attempts), (3, 4))
+            self.assertEqual(self.store.get_job(old.job_id).status, 'queued')
+            self.assertEqual(self.deliver(client).json()['job_id'], new.job_id)
+            self.assertEqual(client.get('/health/ready').json()['policy_digest'], new.policy_digest)
+            labels = f'check_name="{Policy.from_dict(data).check_name}",policy_epoch="{new.policy_digest[:12]}"'
+            self.assertIn(labels, client.get('/metrics', headers=self.read_headers).text)
+
+    def test_invalid_live_source_refuses_writes_and_metadata(self):
+        data = self.operator_document()
+        path = self.common.policy_path
+        raw = json.dumps(data).encode()
+        documents = [None, b'{', b'\xff', b'[' * 1500 + b']' * 1500, raw + b' ' * 1048576,
+                     json.dumps(policy_data()).encode(), json.dumps({**data, 'allowed_repositories': ['Org/other']}).encode()]
+        for token in (b'{"x":1,"x":2}', b'NaN', b'1e999'):
+            documents.append(b'{"ignored":' + token + b',' + raw[1:])
+        with tempfile.TemporaryDirectory() as retired, self.file_client(data) as client:
+            for index, document in enumerate(documents):
+                with self.subTest(case=index):
+                    path.unlink(missing_ok=True)
+                    if document is not None:
+                        path.write_bytes(document)
+                    for response in (self.deliver(client), self.deliver(client, 'closed'), client.get('/health/ready'),
+                                     client.get('/metrics', headers=self.read_headers)):
+                        self.assertEqual(response.status_code, 503)
+                        self.assertEqual(response.json(), {'detail': 'operator policy unavailable'})
+                    self.assertIsNone(self.store.get_job_for_sha('Dimkox/Getzilla', sha('b')))
+            path.write_bytes(raw)
+            self.assertEqual(self.deliver(client).status_code, 200)
+            path.parent.rename(Path(retired) / 'original')
+            path.parent.mkdir()
+            path.write_bytes(raw)
+            self.assertEqual(self.deliver(client, 'closed').status_code, 503)
+            self.assertEqual(self.store.get_job_for_sha('Dimkox/Getzilla', sha('b')).status, 'queued')
+
+    def test_unsupported_marked_sources_refuse_startup(self):
+        data = self.operator_document()
+        catalog = catalog_data()
+        catalog['approval_rules'] = data['approval_rules']
+        profile = catalog['repository_profiles'][0]
+        owner = {'owner': 'Dimkox', 'commands': profile['commands'], 'holdout': profile['holdout']}
+        owners = {**catalog, 'repository_profiles': [], 'owner_profiles': [owner]}
+        for source in (catalog, owners, {**data, 'allowed_repositories': ['Org/one', 'Org/two']},
+                       {**data, 'allowed_repositories': data['allowed_repositories'] * 2}):
+            with self.subTest(keys=list(source)), self.assertRaises(ValueError), self.file_client(source):
+                self.fail('unsupported marked source started')
+
+    def test_fixed_file_v1_and_injected_marked_snapshots(self):
+        data = policy_data()
+        with self.file_client(data) as client:
+            data['approval_rules'][0]['authority_source'] = 'operator-standing-delegation-v2'
+            self.common.policy_path.write_text(json.dumps(data), encoding='utf-8')
+            self.assertEqual(client.get('/health/ready').json()['policy_digest'], self.policy.digest)
+        self.common.policy_path.unlink()
+        marked = Policy.from_dict(data)
+        for fixed in (marked, PolicyCatalog.from_policy(marked)):
+            app = create_app(self.settings, policy=fixed, store=self.store, trust_store=self.trust_store)
+            with TestClient(app) as client:
+                self.assertEqual(client.get('/health/ready').json()['policy_digest'], marked.digest)
 
     def test_health_reports_policy_digest_and_worker_publisher(self) -> None:
         response = self.client.get('/health/ready')
@@ -261,7 +384,7 @@ class ApiTests(unittest.TestCase):
         self.assertEqual(response.status_code, 200)
         self.assertEqual(response.json()['cancelled_jobs'], 1)
 
-    def test_signed_approval_requeues_matching_waiting_job(self) -> None:
+    def waiting_approval(self):
         request = JobRequest(
             repository='Dimkox/Getzilla',
             pr_number=15,
@@ -293,6 +416,35 @@ class ApiTests(unittest.TestCase):
             reason='reviewed exact SHA',
             now=utc_now(),
         )
+        return job, payload
+
+    def test_waiting_approval_uses_one_live_snapshot(self):
+        data = self.operator_document()
+        self.policy = Policy.from_dict(data)
+        job, payload = self.waiting_approval()
+        signed = sign_approval(payload, self.human).to_dict()
+        path = self.common.policy_path
+        with patch.object(OperatorPolicyFile, 'read', autospec=True, side_effect=OperatorPolicyFile.read) as reads:
+            with self.file_client(data) as client:
+                path.write_text(json.dumps({**data, 'max_attempts': 4}), encoding='utf-8')
+                self.assertEqual(client.post('/approvals', json=signed).status_code, 409)
+                path.unlink()
+                self.assertEqual(client.post('/approvals', json=signed).status_code, 503)
+                path.write_text(json.dumps(data), encoding='utf-8')
+                self.assertFalse(self.store.has_valid_approval(job.repository, job.pr_number, job.base_sha,
+                                                              job.head_sha, job.policy_digest, payload.scope, utc_now()))
+                self.assertEqual(self.store.get_job(job.job_id).status, 'needs_approval')
+                self.assertEqual(reads.call_count, 3)
+                for index, operation in enumerate((lambda: self.deliver(client), lambda: client.get('/health/ready'),
+                                                   lambda: client.get('/metrics', headers=self.read_headers)), 4):
+                    self.assertEqual(operation().status_code, 200)
+                    self.assertEqual(reads.call_count, index)
+                source = reads.call_args.args[0]
+        with self.assertRaises(ValueError):
+            source.read()
+
+    def test_signed_approval_requeues_matching_waiting_job(self) -> None:
+        job, payload = self.waiting_approval()
         response = self.client.post('/approvals', json=sign_approval(payload, self.human).to_dict())
         self.assertEqual(response.status_code, 200)
         self.assertEqual(response.json()['requeued_jobs'], 1)

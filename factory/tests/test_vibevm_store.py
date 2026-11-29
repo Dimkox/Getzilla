@@ -4,6 +4,7 @@ import json
 import multiprocessing
 import os
 from pathlib import Path
+import re
 import stat
 import tempfile
 import threading
@@ -47,7 +48,24 @@ def publish_process(root, item, lock, queue):
     try:
         queue.put(store.materialize(lock, "owner\n", "managed"))
     except Exception as error:
-        queue.put(type(error).__name__)
+        queue.put(_publish_failure(error))
+
+
+def _publish_failure(error):
+    return (type(error).__name__, error.code if isinstance(error, VibeVMStoreError) else None)
+
+
+def _convergence_outcome(value):
+    if isinstance(value, str) and re.fullmatch(r"[0-9a-f]{64}", value):
+        return {"kind": "generation", "digest": value}
+    if isinstance(value, tuple) and len(value) == 2:
+        name, code = value
+        safe_name = name if isinstance(name, str) and re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]{0,63}", name) else "redacted"
+        # Codes may contain input data; only this fixture's coordinates are public.
+        safe_code = code if code is None or (isinstance(code, str) and re.fullmatch(
+            r"[a-z_]{1,64}(?::rules@1|:rule[.]md)?", code)) else "redacted"
+        return {"kind": "error", "type": safe_name, "code": safe_code}
+    return {"kind": "invalid"}
 
 
 class CallbackRegistry(StaticPackageRegistry):
@@ -446,7 +464,7 @@ class VibeVMStoreTests(unittest.TestCase):
             try:
                 outcomes.append(self.store.materialize(lock, "owner\n", "managed"))
             except Exception as error:
-                outcomes.append(type(error).__name__)
+                outcomes.append(_publish_failure(error))
 
         with mock.patch("getzilla_factory.vibevm_store.os.replace", side_effect=synchronized):
             threads = [threading.Thread(target=publish_thread) for _ in range(2)]
@@ -454,17 +472,35 @@ class VibeVMStoreTests(unittest.TestCase):
                 thread.start()
             for thread in threads:
                 thread.join()
-        self.assertEqual(len(outcomes), 2)
-        self.assertEqual(len(set(outcomes)), 1)
-        context, queue = multiprocessing.get_context("fork"), multiprocessing.get_context("fork").Queue()
-        processes = [context.Process(target=publish_process, args=(self.base, item, lock, queue)) for _ in range(2)]
-        for process in processes:
-            process.start()
-        process_outcomes = {queue.get(timeout=5), queue.get(timeout=5)}
-        for process in processes:
-            process.join(5)
-            self.assertFalse(process.is_alive())
-        self.assertEqual(process_outcomes, {outcomes[0]})
+        processes, process_results = [], []
+        try:
+            self.assertEqual(len(outcomes), 2)
+            self.assertEqual(len(set(outcomes)), 1)
+            self.assertIsInstance(outcomes[0], str)
+            self.assertRegex(outcomes[0], r"\A[0-9a-f]{64}\Z")
+            context, queue = multiprocessing.get_context("fork"), multiprocessing.get_context("fork").Queue()
+            processes = [context.Process(target=publish_process, args=(self.base, item, lock, queue)) for _ in range(2)]
+            for process in processes:
+                process.start()
+            process_results.append(queue.get(timeout=5))
+            process_results.append(queue.get(timeout=5))
+            process_outcomes = set(process_results)
+            for process in processes:
+                process.join(5)
+                self.assertFalse(process.is_alive())
+            self.assertEqual(process_outcomes, {outcomes[0]})
+        except Exception:
+            # The live suite suppresses assertion operands; stdout retains safe fixture facts.
+            try:
+                print("VIBEVM_CONVERGENCE_DIAGNOSTICS " + json.dumps({
+                    "thread_outcomes": [_convergence_outcome(value) for value in outcomes[:2]],
+                    "process_outcomes": [_convergence_outcome(value) for value in process_results[:2]],
+                    "child_exit_codes": [process.exitcode for process in processes[:2]],
+                }, sort_keys=True, separators=(",", ":")), flush=True)
+            except Exception:
+                # Diagnostic output must not replace the original test failure.
+                pass
+            raise
         stale = self.store.generations / ".generation-stale"
         stale.mkdir()
         self.assertEqual(self.store.reconcile(), 1)

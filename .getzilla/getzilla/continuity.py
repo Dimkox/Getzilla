@@ -115,6 +115,14 @@ def _validate_ack(route: dict[str, Any], ack: Any) -> None:
 def validate_route(root: Path, route: dict[str, Any], *, anchor=None) -> None:
     if not isinstance(route, dict):
         raise ValueError('invalid task envelope')
+    if 'ended_session_binding' in route:
+        ended = route['ended_session_binding']
+        if (not has_task_context(route) or not isinstance(ended, list) or len(ended) != 4
+                or ended[:2] != [route.get('session_id'), route.get('logical_task_id')]
+                or not all(_integer(value) for value in ended[2:])
+                or not _integer(route.get('state_revision'))
+                or ended[2] != route.get('authority_epoch') or ended[3] > route['state_revision']):
+            raise ValueError('invalid session release binding')
     if 'intent_state' in route:
         from .task_intent import validate_intent
         validate_intent(route['intent_state'])

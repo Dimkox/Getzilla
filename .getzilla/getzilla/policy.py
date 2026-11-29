@@ -159,7 +159,14 @@ def _evaluate_pre_tool(
         route = _legacy.get_active_route(root)
         if route is None and state.route_authority_present(root):
             if event.get('tool_name') not in {'Read', 'Glob', 'Grep', 'LS', 'ListDirectory'}:
-                return False, 'execution_store_unavailable: canonical task authority cannot be observed.'
+                found = state.discovered_route(root) or {}
+                return False, (
+                    'execution_store_unavailable: canonical task authority cannot be observed. '
+                    f"Observed session={event.get('session_id', 'unknown')!r}, "
+                    f"effective identity={state.current_session()!r}, "
+                    f"route={found.get('route_id')!r}, owner={found.get('session_id')!r}. "
+                    "Inspect from the owner terminal: python3 scripts/getzilla_route.py --show --json"
+                )
         if route and 'execution_store_required' in route:
             from .execution import hook_stop_reason
             stopped = hook_stop_reason(root, event)

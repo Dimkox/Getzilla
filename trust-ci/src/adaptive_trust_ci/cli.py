@@ -6,6 +6,7 @@ import os
 import sys
 import urllib.error
 import urllib.request
+from contextlib import closing, nullcontext
 from pathlib import Path
 
 
@@ -139,11 +140,12 @@ def main(argv: list[str] | None = None) -> int:
         if args.enable_public or args.public_config is not None:
             if not args.enable_public or args.public_config is None:
                 raise ValueError('public mode requires --enable-public and --public-config')
-            worker = Worker.build_public(args.public_config)
+            lifetime = nullcontext(Worker.build_public(args.public_config))
         else:
-            worker = Worker.build(WorkerSettings.load())
-        install_signal_handlers(worker)
-        return worker.run(once=args.once)
+            lifetime = closing(Worker.build(WorkerSettings.load()))
+        with lifetime as worker:
+            install_signal_handlers(worker)
+            return worker.run(once=args.once)
 
     if args.command == 'public-preflight':
         import time

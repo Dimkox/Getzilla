@@ -20,11 +20,19 @@ from .component_state import BoundRoot, ComponentStateError, component_transacti
 from .latest_releases import github_release, metadata
 from .managed_runtime import directory as managed_directory
 from .policy import evaluate_pre_tool
+from .release_transport import ReleaseUpstreamHTTPError
 from .skill_pinned_sources import read_pinned_tree
 from .skill_preflight import canonical, digest, parse_json
 from .skill_sandbox import MAX_FILES, MAX_FILE_BYTES, MAX_TOTAL_BYTES, OUTPUT_PREFIXES
 
 _SCOPE = contextvars.ContextVar('getzilla_current_workflow_payloads', default=())
+_WORKFLOW_COMPONENTS = ('superpowers', 'bmad', 'spec-kit')
+
+_BMAD_V7 = ('v7.0.0', '43f13e1fb9ac9b7207dcb3d4472b7df36e1c69d9')
+_BMAD_NOTICES = ('LICENSE', 'CONTRIBUTORS.md', 'TRADEMARK.md')
+_BMAD_DEFAULT_SOURCES = ('skills/core-tools/', 'skills/method/', 'skills/toolsmith/', *_BMAD_NOTICES)
+_BMAD_SKILL_DIRS = {'claude': '.claude/skills', 'qwen': '.qwen/skills', 'grok': '.grok/skills',
+                    'codex': '.agents/skills', 'gemini': '.agents/skills', 'copilot': '.agents/skills'}
 
 
 def _payload(component, agent, files, identity):
@@ -45,6 +53,23 @@ def _payload(component, agent, files, identity):
     inventory = tuple((name, body, mode) for name, (body, mode) in sorted(files.items()))
     fingerprint = digest(canonical({'source': identity, 'files': [[n, digest(b), m] for n, b, m in inventory]}))
     return baseline_assets.AssetPayload(component, agent, fingerprint, inventory)
+
+
+def _bmad_v7_payload(source, agent, identity):
+    # All skill-relative resources, including scripts and nested samples, are source data.
+    inventory = [[path, digest(body)] for path, body in sorted(source.items())]
+    if digest(canonical(inventory)) != 'dfa741372cb56eab3f6c02432ecd39a04900fa323df1ce1743d75849b5e87b5d':
+        raise ValueError('unqualified BMAD source inventory')
+    prefix = _BMAD_SKILL_DIRS[agent]
+    files = {}
+    for path, body in source.items():
+        if path in _BMAD_NOTICES:
+            relative = 'bmad/upstream-notices/'+path
+        else:
+            _, _, relative = path.split('/', 2)
+        mode = 0o755 if path == 'skills/core-tools/bmad/scripts/resolve_customization.py' else 0o644
+        files[prefix+'/'+relative] = (body, mode)
+    return _payload('bmad', agent, files, identity)
 
 
 _SPEC_COMMANDS = frozenset({'analyze', 'checklist', 'clarify', 'constitution', 'converge',
@@ -224,7 +249,7 @@ def _git_failure_reason(stderr):
 
 def _source(home, repo, commit, prefixes, *, version='unknown'):
     component = next((name for name, spec in components().items()
-                      if name in {'superpowers', 'bmad', 'spec-kit'} and spec['repository'] == repo), 'unknown')
+                      if name in _WORKFLOW_COMPONENTS and spec['repository'] == repo), 'unknown')
     version = version if isinstance(version, str) and len(version) <= 64 and re.fullmatch(r'[0-9]+(?:\.[0-9]+){1,3}', version) else 'unknown'
     identity = commit if isinstance(commit, str) and re.fullmatch('[a-f0-9]{40}', commit) else 'unknown'
 
@@ -268,13 +293,22 @@ def _acquire(home, agent, fetch, *, windows=False):
         raise ValueError('unknown workflow agent')
     result = {}
     for component, spec in components().items():
-        release = github_release(spec['repository'], fetch)
-        tag = release['tag_name']
-        commit = _commit(spec['repository'], tag, fetch)
+        try:
+            phase = 'release-resolution'
+            release = github_release(spec['repository'], fetch)
+            tag = release['tag_name']
+            phase = 'tag-resolution'
+            commit = _commit(spec['repository'], tag, fetch)
+        except ReleaseUpstreamHTTPError as exc:
+            label = component if component in _WORKFLOW_COMPONENTS else 'unknown'
+            raise ValueError(f'component={label} phase={phase}: {exc}') from None
         identity = dict(version=release['version'], tag=tag, commit=commit,
                         metadata_sha256=release['metadata_sha256'])
-        if commit == spec['pinned_commit']:
+        if commit == spec['pinned_commit'] and (component != 'bmad' or tag == spec['upstream_tag']):
             payload = baseline_assets.load(component, agent, windows=windows)
+        elif component == 'bmad' and (tag, commit) == _BMAD_V7:
+            source = _source(home, spec['repository'], commit, _BMAD_DEFAULT_SOURCES, version=release['version'])
+            payload = _bmad_v7_payload(source, agent, identity)
         elif component == 'superpowers':
             source = _source(home, spec['repository'], commit, ('skills/', 'LICENSE'), version=release['version'])
             files = {}
@@ -328,7 +362,8 @@ def _publish(project, payload):
             # A legacy installation is adopted only by exact reviewed source bytes,
             # never by mere marker presence or a self-asserted source hash.
             legacy = baseline_assets.load(payload.component, payload.agent, windows=os.name == 'nt')
-            prior = {n: dict(sha256=digest(b), mode=m) for n, b, m in legacy.files}
+            prior = {n: dict(sha256=digest(b), mode=m)
+                     for n, b, m in baseline_assets.render_for_project(project, legacy)}
         snapshots = {}
         for name in set(desired) | set(prior):
             item = transaction.read(name)
