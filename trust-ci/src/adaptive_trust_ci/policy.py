@@ -3,12 +3,16 @@ from __future__ import annotations
 import fnmatch
 import hashlib
 import json
+import math
 import re
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Iterable, Mapping
+from typing import TYPE_CHECKING, Any, Iterable, Mapping
 
 from .models import canonical_json, require_digest, require_repository
+
+if TYPE_CHECKING:
+    from .operator_policy_file import OperatorPolicyFile
 
 _IMAGE_DIGEST_RE = re.compile(r"^(?:sha256:[0-9a-f]{64}|.+@sha256:[0-9a-f]{64})$")
 _MAX_POLICY_PATH_BYTES = 4096
@@ -509,6 +513,41 @@ class PolicyCatalog:
         if profile.digest != expected:
             raise PolicyError('job policy binding is not active')
         return profile
+
+
+def live_repository(catalog: PolicyCatalog) -> str | None:
+    if not any(rule.authority_source == 'operator-standing-delegation-v2'
+               for profile in catalog.profiles for rule in profile.approval_rules):
+        return None
+    profile = catalog.profiles[0]
+    if catalog.mode != 'legacy' or profile.owner_scope is not None or len(profile.allowed_repositories) != 1:
+        raise PolicyError('live policy requires one exact legacy repository')
+    return require_repository(profile.allowed_repositories[0])
+
+
+def _unique_pairs(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    result = dict(pairs)
+    if len(result) != len(pairs):
+        raise PolicyError('duplicate policy key')
+    return result
+
+
+def _finite_number(token: str) -> float:
+    value = float(token)
+    if not math.isfinite(value):
+        raise PolicyError('nonfinite policy number')
+    return value
+
+
+def read_operator_catalog(source: OperatorPolicyFile, repository: str) -> PolicyCatalog:
+    data = json.loads(source.read().decode('utf-8'), object_pairs_hook=_unique_pairs,
+                      parse_float=_finite_number, parse_constant=_finite_number)
+    if not isinstance(data, dict) or data.get('allowed_repositories') != [repository]:
+        raise PolicyError('operator repository binding changed')
+    catalog = PolicyCatalog.from_dict(data)
+    if live_repository(catalog) != repository:
+        raise PolicyError('operator profile binding changed')
+    return catalog
 
 
 def _glob_match(path: str, pattern: str) -> bool:
