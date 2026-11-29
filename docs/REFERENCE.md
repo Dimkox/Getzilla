@@ -73,7 +73,7 @@ The [ADLC handoff map](adlc-handoffs.md) records phases, owners, existing artifa
 - `.getzilla/`: local routing, verification, architecture, governance and receipt code.
 - `factory/`, `delivery/`, `pilot/`: default-off factory, staged delivery and pilot boundaries.
 - `trust-ci/`: separately deployed merge authority for private repositories. Public repositories use GitHub Actions; local installation does not deploy either service.
-- `.getzilla/runtime/changes/` and `.getzilla/runtime/reviews/`: ignored local task packages and evidence. Historical tracked `engineering/changes/` records stay unchanged; `decisions.md` and `mistakes.md` retain durable lessons.
+- `.getzilla/runtime/changes/` and `.getzilla/runtime/reviews/`: ignored local task packages and evidence. Historical `engineering/changes/` records were removed on 2026-11-30 and stay in Git history; `decisions.md` and `mistakes.md` retain durable lessons.
 
 ## What this is not
 
@@ -461,7 +461,7 @@ The first run above is intentionally small. These subsystems exist for teams tha
 
 - Zero-context handoff through `START_HERE.md` and `PROJECT_STATE.json`.
 - Task routing plus domain skills for Bitrix, API/events, data, frontend, security, incidents and releases.
-- New change packages under `.getzilla/runtime/changes/`; tracked `engineering/changes/` packages remain history.
+- New change packages under `.getzilla/runtime/changes/`; historical `engineering/changes/` packages stay in Git history.
 - Typed change intent with stable criterion/evidence IDs and deterministic spec fingerprints.
 - Executable architecture checks with deterministic digests, exact-state diff, drift, fitness and projection-only diagrams.
 - Governance checks for candidate-owned inputs, reviewed lifecycle, exact evidence digests, canonical examples and intentional-debt records.

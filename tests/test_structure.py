@@ -60,6 +60,17 @@ class StructureTests(unittest.TestCase):
             "78365e2367c31b22fbdcab16133ff0973f4460b5",
         )
 
+    def test_roadmap_requires_review_and_human_approval_before_active(self) -> None:
+        roadmap = (ROOT / "DARK_FACTORY_ROADMAP.md").read_text(encoding="utf-8")
+        self.assertIn(
+            "Require independent review and explicit human approval before promotion to `active`.",
+            roadmap,
+        )
+        self.assertNotIn(
+            "Require independent review or explicit human approval before promotion to `active`.",
+            roadmap,
+        )
+
     def test_frozen_m2_handoff_digests_match_canonical_summary(self) -> None:
         frozen = ROOT / 'tests/fixtures/frozen-m2-635c9dd'
         manifest = json.loads((frozen / 'manifest.json').read_text(encoding='utf-8'))

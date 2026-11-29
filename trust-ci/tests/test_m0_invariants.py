@@ -73,6 +73,15 @@ class M0InvariantTests(unittest.TestCase):
         self.assertIn("adaptive-trust-ci/verified@6737355947c2", bind)
         self.assertIn("revoke", bind.lower())
 
+    def test_reference_does_not_revive_the_bootstrap_exception(self) -> None:
+        readme = README.read_text(encoding="utf-8")
+        self.assertNotIn(
+            "The App-owned check is not live in this release; merge of PR #2 is a bootstrap exception",
+            readme,
+        )
+        current_state = readme.split("## Current state", 1)[1].split("## Read first", 1)[0].lower()
+        self.assertNotIn("main is unprotected", current_state)
+
 
 if __name__ == "__main__":
     unittest.main()

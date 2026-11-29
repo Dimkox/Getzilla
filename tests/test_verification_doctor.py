@@ -2232,6 +2232,73 @@ class DeletedHistoricalSpecTests(unittest.TestCase):
             self.assertIn('spec-missing', self._codes(check))
             self.assertEqual(metadata['deleted_historical_specs'], [])
 
+    def test_active_spec_is_never_retired(self):
+        with self._tracked_spec() as (root, route):
+            subprocess.run(['git', 'rm', '-q', self.REL], cwd=root, check=True)
+            active = {'path': str(Path(self.REL).parent), 'change_id': '20260826-old'}
+            with patch.object(verification_module, 'get_active_change', return_value=active):
+                check, metadata = _change_specs(root, [self.REL], route, 'pr')
+            self.assertIn('spec-missing', self._codes(check))
+            self.assertEqual(metadata['deleted_historical_specs'], [])
+
+    def test_a_path_present_in_the_worktree_is_not_retired(self):
+        with self._tracked_spec() as (root, route):
+            subprocess.run(['git', 'rm', '-q', '--cached', self.REL], cwd=root, check=True)
+            _, metadata = _change_specs(root, [self.REL], route, 'pr')
+            self.assertEqual(metadata['deleted_historical_specs'], [])
+            self.assertEqual([item['path'] for item in metadata['specs']], [self.REL])
+        if os.name != 'nt':
+            with self._tracked_spec() as (root, route):
+                subprocess.run(['git', 'rm', '-q', self.REL], cwd=root, check=True)
+                (root / self.REL).parent.mkdir(parents=True, exist_ok=True)
+                (root / self.REL).symlink_to(root / 'absent-target.yaml')
+                check, metadata = _change_specs(root, [self.REL], route, 'pr')
+                self.assertIn('spec-missing', self._codes(check))
+                self.assertEqual(metadata['deleted_historical_specs'], [])
+
+    def test_unavailable_index_inventory_fails_closed(self):
+        with self._tracked_spec() as (root, route):
+            subprocess.run(['git', 'rm', '-q', self.REL], cwd=root, check=True)
+            actual = verification_module._git
+
+            def no_index(selected_root, arguments, **kwargs):
+                if arguments[:1] == ['ls-files']:
+                    return None
+                return actual(selected_root, arguments, **kwargs)
+
+            with patch.object(verification_module, '_git', side_effect=no_index):
+                check, metadata = _change_specs(root, [self.REL], route, 'pr')
+            self.assertIn('spec-missing', self._codes(check))
+            self.assertEqual(metadata['deleted_historical_specs'], [])
+
+            def git_error(selected_root, arguments, **kwargs):
+                if arguments[:1] == ['ls-tree']:
+                    raise architecture_module.ArchitectureError('Git object operation is unavailable', code='git')
+                return actual(selected_root, arguments, **kwargs)
+
+            with patch.object(verification_module, '_git', side_effect=git_error):
+                check, metadata = _change_specs(root, [self.REL], route, 'pr')
+            self.assertTrue({'deleted-spec-inventory-unavailable', 'spec-missing'} <= self._codes(check), check.details)
+            self.assertEqual(metadata['deleted_historical_specs'], [])
+
+    def test_untrusted_comparison_base_is_not_evidence(self):
+        with self._tracked_spec() as (root, route):
+            tracked_base = route['base_commit']
+            subprocess.run(['git', 'rm', '-q', self.REL], cwd=root, check=True)
+            subprocess.run(['git', '-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.invalid',
+                            'commit', '-qm', 'remove historical package'], cwd=root, check=True)
+            head = subprocess.check_output(['git', 'rev-parse', 'HEAD'], cwd=root, text=True).strip()
+            # Only the untrusted range base holds the path; HEAD and the route base do not.
+            route = {**route, 'base_commit': head}
+            untrusted = verification_module.GitRangeSelection(
+                bases=[verification_module.GitRangeBase('route', 'route.base_commit', head, tracked_base)],
+                findings=[{'severity': 'error', 'code': 'range-untrusted', 'path': 'git', 'message': 'fixture'}],
+                head_sha=head)
+            deleted = verification_module._deleted_historical_specs(root, {self.REL}, route, untrusted)
+            self.assertEqual(deleted, set())
+            trusted = verification_module.GitRangeSelection(bases=untrusted.bases, head_sha=head)
+            self.assertEqual(verification_module._deleted_historical_specs(root, {self.REL}, route, trusted), {self.REL})
+
 
 class TrustedHistoricalRangeTests(unittest.TestCase):
     @contextlib.contextmanager
