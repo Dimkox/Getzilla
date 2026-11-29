@@ -171,10 +171,13 @@ def start_agent(root: Path, agent_id: str, agent_type: str, *, now: datetime | N
             raise ValueError('writer-already-active')
         if route.get('allowed_agents') and agent_type not in route['allowed_agents']:
             raise ValueError('agent-outside-route')
+        from .agent_recovery import assert_generation_available
+        next_generation = _identity(generation or secrets.token_hex(16))
+        assert_generation_available(state, next_generation)
         record = {
             'agent_type': agent_type, 'route_id': route_id, 'task_id': task_id,
             'authority_epoch': route.get('authority_epoch', 0),
-            'workspace': str(root.resolve()), 'generation': _identity(generation or secrets.token_hex(16)),
+            'workspace': str(root.resolve()), 'generation': next_generation,
             'generation_number': 1 + max((item.get('generation_number', 1)
                 for item in state.get('history', []) if item.get('agent_id') == agent_id), default=0),
             'lifecycle': 'running', 'activity': 'idle',
@@ -475,16 +478,24 @@ def watchdog(root: Path, *, now: datetime | None = None, heartbeat_seconds: int 
     active = state.get('active', {})
     agents = [_diagnose(agent_id, record, current, heartbeat_seconds, progress_seconds)
               for agent_id, record in sorted(active.items())]
+    from .agent_recovery import reap_block_reason
+    for observed in agents:
+        reason = reap_block_reason(root, active[observed['agent_id']], heartbeat_seconds=heartbeat_seconds, now=current)
+        observed['recovery'] = {'eligible': reason is None, 'reason': reason}
+        if reason is None:
+            observed['classification'] = 'abandoned-candidate'
     terminal = []
     seen = set()
     for record in reversed(state.get('history', [])):
-        identity = (record.get('agent_id'), record.get('generation'))
-        if record.get('event') != 'stop' or identity in seen:
+        abandoned = record.get('event') == 'abandoned'
+        identity = (record.get('agent_id'), record.get('abandoned_generation') if abandoned else record.get('generation'))
+        if record.get('event') not in {'stop', 'abandoned'} or identity in seen:
             continue
         seen.add(identity)
         result = record.get('result')
         terminal.append({'agent_id': identity[0], 'generation': identity[1],
-                         'classification': 'terminal-' + result if result in RESULTS else 'terminal-report-missing'})
+                         'classification': 'terminal-abandoned' if abandoned else
+                         'terminal-' + result if result in RESULTS else 'terminal-report-missing'})
     return {'schema_version': 1, 'observed_at': current.isoformat(timespec='seconds'),
             'control': 'local-observation-only', 'budgets': {'heartbeat_seconds': heartbeat_seconds,
             'progress_seconds': progress_seconds}, 'agents': agents, 'terminal': terminal}
