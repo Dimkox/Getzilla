@@ -6,16 +6,21 @@ import tempfile
 import threading
 import unittest
 from dataclasses import replace
+from functools import partial
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 
 from _support import now, policy_data, sha
+from test_runner import FakeExecutor, FakeGitHub, FakeWorkspace, result
 from adaptive_trust_ci import worker as module
+from adaptive_trust_ci.holdout import bundle_digest
 from adaptive_trust_ci.operator_policy_file import OperatorPolicyFile
 from adaptive_trust_ci.models import JobRequest
 from adaptive_trust_ci.policy import Policy, PolicyCatalog, PolicyError
 from adaptive_trust_ci.settings import CommonSettings, SettingsError, WorkerSettings, _trusted_root
+from adaptive_trust_ci.runner import JobRunner
+from adaptive_trust_ci.signing import Signer, verify_attestation
 from adaptive_trust_ci.store import MemoryStore
 from adaptive_trust_ci.worker import Worker
 
@@ -91,6 +96,57 @@ class WorkerTests(unittest.TestCase):
         request = JobRequest('Dimkox/Getzilla', 15, sha('a'), sha('b'), 'feat/x', 'main')
         return self.store.enqueue(request, policy.digest, policy.max_attempts, now=now())[0]
 
+    def rotate_file(self):
+        changed = {**self.data, 'max_attempts': 4, 'lease_seconds': 120}
+        next_path = self.path.with_suffix('.next')
+        next_path.write_text(json.dumps(changed), encoding='utf-8')
+        next_path.replace(self.path)
+        return Policy.from_dict(changed)
+
+    def test_built_worker_runs_and_signs_rotated_epoch(self):
+        self.prepare_file()
+        holdout = self.settings.holdout_path
+        (holdout / 'validate.py').write_text('fixture', encoding='utf-8')
+        self.data['holdout']['digest'] = bundle_digest(holdout)
+        self.path.write_text(json.dumps(self.data), encoding='utf-8')
+        signer = Signer.generate()
+        self.key_loader.return_value = signer
+        self.token.return_value = 'fixture'
+        github = FakeGitHub()
+        self.enterContext(patch.object(module, 'GitHubClient', return_value=github))
+        executor = FakeExecutor([result('external-holdout'), result('unit'), result('compile')])
+        self.runner.side_effect = partial(
+            JobRunner, workspace_factory=partial(FakeWorkspace, changed_files=['README.md']),
+            executor_factory=lambda sandbox: executor, now_fn=now,
+        )
+        worker = Worker.build(self.settings)
+        self.addCleanup(worker.close)
+        current = self.rotate_file()
+        job = self.enqueue(current)
+        with patch.object(self.store, 'claim', wraps=self.store.claim) as claim:
+            worker.run(once=True)
+        self.assertEqual(claim.call_args.args[1], 120)
+        self.assertEqual(self.store.get_job(job.job_id).status, 'passed')
+        signed = verify_attestation(self.store.get_attestation(job.job_id), signer.public_key_pem())
+        self.assertEqual((signed.job_id, signed.head_sha, signed.policy_digest, signed.status),
+                         (job.job_id, job.head_sha, current.digest, 'passed'))
+        self.assertEqual(github.ensured[0][2]['name'], current.check_name)
+        self.assertEqual(github.completed[-1][2]['conclusion'], 'success')
+
+    def test_stale_job_after_rotation_records_current_digest(self):
+        self.prepare_file()
+        worker = Worker.build(self.settings)
+        self.addCleanup(worker.close)
+        old = self.enqueue(Policy.from_dict(self.data))
+        current = self.rotate_file()
+        worker.run(once=True)
+        failed = self.store.get_job(old.job_id)
+        self.assertEqual((failed.status, failed.attempts, failed.failure_code), ('failed', 1, 'policy-binding-unavailable'))
+        self.assertEqual(failed.result, {'expected_policy_digest': current.digest, 'job_policy_digest': old.policy_digest})
+        self.assertIsNone(self.store.get_attestation(old.job_id))
+        self.runner.assert_not_called()
+        self.token.assert_not_called()
+
     def test_live_preclaim_refusals_and_recovery(self):
         self.prepare_file()
         worker = Worker.build(self.settings)
@@ -98,7 +154,7 @@ class WorkerTests(unittest.TestCase):
         job = self.enqueue(Policy.from_dict(self.data))
         valid = self.path.read_bytes()
         holdout = self.data['holdout']
-        variants = [None, b'{', json.dumps({**self.data, 'max_attempts': 4}).encode(), json.dumps({**self.data, 'sandbox': {**self.data['sandbox'], 'image': 'runner@sha256:' + 'b' * 64}}).encode()]
+        variants = [None, b'{', json.dumps({**self.data, 'sandbox': {**self.data['sandbox'], 'image': 'runner@sha256:' + 'b' * 64}}).encode()]
         for override in ({'path': str(self.settings.workspace_root)}, {'host_path': '/other'},
                          {'path': str(self.settings.holdout_path / '..' / 'holdout')}):
             variants.append(json.dumps({**self.data, 'holdout': {**holdout, **override}}).encode())

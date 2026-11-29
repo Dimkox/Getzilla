@@ -42,7 +42,7 @@ class FakeWorkspace:
         self.kwargs = kwargs
         self.job = job
         self.changed_files = tuple(changed_files)
-        self.path = Path(tempfile.mkdtemp())
+        self.path = Path(tempfile.mkdtemp(dir=kwargs.get('base_directory')))
         (self.path / '.git').mkdir()
         for rel, content in (workspace_files or {}).items():
             target = self.path / rel

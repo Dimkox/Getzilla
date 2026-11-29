@@ -8,7 +8,7 @@
 
 **Next deliveries, in order**
 
-1. The private Worker pins the operator directory at startup and validates the source, runner image and holdout paths before each claim and again before dispatch. This intermediate Worker accepts only its strict startup epoch. Restart it after a valid rotation. A missing source after claim fails the job with an unknown expected digest. The next delivery allows a running Worker to adopt a valid new epoch and verifies the resulting signed attestation.
+1. The private Worker pins the operator directory at startup and validates the source, runner image and holdout paths before each claim and again before dispatch. A valid rotation binds a new job without a restart. A claimed stale job records the current expected digest. Source loss after claim records an unknown expected digest. The fixture verifies the real Runner’s signed completion for a matching new job.
 2. Prepare a dedicated read-only policy-directory mount. Qualify ownership and host replacement visibility at D4.
 3. Check the authenticated parent at use and release, and enforce revocation. Open machine admission only after these controls qualify.
 
