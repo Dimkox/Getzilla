@@ -10,11 +10,11 @@ Retain V1 grants, human gates and human signatures with their current meanings. 
 
 | Path and consumer | Check today | T01 work |
 | --- | --- | --- |
-| Core human_gates.py → state.py and _policy_legacy.py | Route, gate, transition, exact action and resource | Keep human-only decisions; identify routine gate transitions eligible for a derived grant |
+| Core human_gates.py → state.py and _policy_legacy.py | Route-bound decision flags and gate status; explicit live-paid gate. Ordinary production/external-write flags alone do not block operations | Keep human-only decisions; identify routine gate transitions eligible for a derived grant |
 | Core grant_authoring.py → local grant consumers | Route owner, operation, repository, target, validity and revision bindings | Preserve existing local grants and exact resource checks |
 | Factory owner_autonomy.py → OwnerRuntime.admit | Rechecks status, expiry, revocation, activation context and allowed action. Decision explicitly has no external authority | Introduce a separate V2 derivation path; retain the existing V1 ceiling |
-| Factory access_authority.py → authorize | Context-bound access to a source version and scope | Enforce both read authority and permitted destination audience before transfer |
-| Public Trust CI public_merge.py → snapshot, commit_once, lookup | Admission snapshot, exact operation ticket and receipt reconciliation | Bind V2 authorization to the actual operation; re-evaluate before publication and on resume |
+| Factory access_authority.py → authorize | _release_binding checks source:release, destination and all recipients; _queue_cut revalidates before effect | Bind the V2 parent to these existing checks and preserve recipient filtering |
+| Public Trust CI public_merge.py → execute and reconcile | Current public owner signature and producer evidence; snapshot, commit_once and lookup form an AtomicBackend protocol. Test backends implement commit_once; live writer qualification is outstanding | Bind V2 authorization to the actual operation; re-evaluate before publication and on resume |
 | Private Trust CI policy.py, signing.py, api.py → store.py | Operator policy selects approval scopes; API checks signed approvals before recording | Define a distinct machine child under external standing policy. Preserve human approval rules |
 | Private runner.py → worker execution, publication and attestation recovery | Verifies existing attestation against the job; normal execution separately checks stored approvals | Require fresh parent and exact job at each V2 consumer. Retain V1 replay behavior |
 
