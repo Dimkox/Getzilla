@@ -2235,7 +2235,7 @@ class DeletedHistoricalSpecTests(unittest.TestCase):
     def test_active_spec_is_never_retired(self):
         with self._tracked_spec() as (root, route):
             subprocess.run(['git', 'rm', '-q', self.REL], cwd=root, check=True)
-            active = {'path': str(Path(self.REL).parent), 'change_id': '20260826-old'}
+            active = {'path': Path(self.REL).parent.as_posix(), 'change_id': '20260826-old'}
             with patch.object(verification_module, 'get_active_change', return_value=active):
                 check, metadata = _change_specs(root, [self.REL], route, 'pr')
             self.assertIn('spec-missing', self._codes(check))
@@ -2280,6 +2280,34 @@ class DeletedHistoricalSpecTests(unittest.TestCase):
                 check, metadata = _change_specs(root, [self.REL], route, 'pr')
             self.assertTrue({'deleted-spec-inventory-unavailable', 'spec-missing'} <= self._codes(check), check.details)
             self.assertEqual(metadata['deleted_historical_specs'], [])
+
+    def test_head_or_route_base_alone_is_evidence(self):
+        with self._tracked_spec() as (root, route):
+            subprocess.run(['git', 'rm', '-q', self.REL], cwd=root, check=True)
+            # Staged deletion: only HEAD holds the path.
+            self.assertEqual(verification_module._deleted_historical_specs(root, {self.REL}, None, None), {self.REL})
+        with self._tracked_spec() as (root, route):
+            subprocess.run(['git', 'rm', '-q', self.REL], cwd=root, check=True)
+            subprocess.run(['git', '-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.invalid',
+                            'commit', '-qm', 'remove historical package'], cwd=root, check=True)
+            # Committed deletion without comparison ranges: only the route base holds the path.
+            self.assertEqual(verification_module._deleted_historical_specs(root, {self.REL}, route, None), {self.REL})
+            self.assertEqual(verification_module._deleted_historical_specs(root, {self.REL}, None, None), set())
+
+    def test_route_base_must_be_an_exact_known_commit(self):
+        with self._tracked_spec() as (root, route):
+            unknown = 'engineering/changes/20260826-never/change-spec.yaml'
+            absent_base = {**route, 'base_commit': '0' * 40}
+            check, metadata = _change_specs(root, [unknown], absent_base, 'pr')
+            self.assertIn('spec-missing', self._codes(check))
+            self.assertEqual(metadata['deleted_historical_specs'], [])
+        with self._tracked_spec() as (root, route):
+            subprocess.run(['git', 'rm', '-q', self.REL], cwd=root, check=True)
+            subprocess.run(['git', '-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.invalid',
+                            'commit', '-qm', 'remove historical package'], cwd=root, check=True)
+            # A revision expression is not an exact base, so only HEAD is evidence here.
+            expression = {**route, 'base_commit': 'HEAD~1'}
+            self.assertEqual(verification_module._deleted_historical_specs(root, {self.REL}, expression, None), set())
 
     def test_untrusted_comparison_base_is_not_evidence(self):
         with self._tracked_spec() as (root, route):
