@@ -26,7 +26,7 @@ SECRET_PATTERNS = {
 # Reviewed test inputs for #461. The file digest also binds multiline PEM context.
 _REVIEWED_SECRET_INPUTS = {
     ('factory/tests/test_retrieval_access.py',
-     'b93d7b3bc60976803f1751a6934f372c5a8f8c4d1646e12a651c5689073de66c'): {
+     '05d8f72f706fa38449abeff6f0325b7a6273b96e99f9462b1f21126c11ffc21d'): {
         (100, 19, 'generic-secret'): (
             'fe7e066ecc72e9e9b970e6980b1039358e34128dcc9a2c3d80c559258a807cf4',
             'test-fixture', 'Test input for redaction before retrieval ranking.'),
