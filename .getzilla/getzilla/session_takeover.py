@@ -1,6 +1,5 @@
 """Release an exact route generation at session shutdown and consume it at startup."""
 from . import continuity, state
-from .agent_lifecycle import stop_agent
 
 
 def _binding(route):
@@ -15,11 +14,8 @@ def release(root):
     route = continuity.normalize_route(root, route)
     if route.get("ended_session_binding") == _binding(route):
         return
-    for agent, worker in continuity._active_workers(root).items():
-        if (worker["route_id"], worker["task_id"], worker.get("authority_epoch", 0)) == (
-                route["route_id"], route["logical_task_id"], route["authority_epoch"]):
-            if not stop_agent(root, agent, worker["agent_type"], generation=worker["generation"], final=True):
-                raise ValueError("worker generation changed during release")
+    # SessionEnd does not prove that a native worker has stopped.
+    continuity._ensure_idle(root)
     updated = continuity._changed(route)
     updated["ended_session_binding"] = _binding(updated)
     state._commit_route(root, updated, expected=route)

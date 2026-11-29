@@ -56,9 +56,11 @@ A new agent must be able to continue from GitHub alone. Before you end a session
 
 ## Session takeover
 
-Codex identifies each launch with its hook `session_id`. Close the owning
-session normally. SessionEnd releases its exact route revision and closes
-its worker generations. Start Codex in the same checkout. SessionStart
-takes the released route through the existing epoch-checked handoff.
-A live owner's route stays assigned. Stop ends a turn and does not release it.
-After an abrupt exit with no recorded release, automatic takeover stays blocked.
+Codex identifies each launch with its hook `session_id`. Confirm native worker
+termination and record it before closing the owning session. SessionEnd releases
+its exact route revision only when the worker registry is idle; running,
+interrupt-requested, interrupted or unreadable workers block release and remain
+registered. SessionStart in the same checkout consumes the release through the
+existing epoch-checked handoff. A live owner's route stays assigned. Stop ends a
+turn and does not release it. After an abrupt exit without a recorded release,
+automatic takeover stays blocked.

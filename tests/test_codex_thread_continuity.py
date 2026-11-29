@@ -1,3 +1,4 @@
+import os
 import unittest
 
 from tests._support import project_copy, run_hook
@@ -23,6 +24,11 @@ class CodexRestartTests(unittest.TestCase):
 
             event("session_start.py", "SessionStart", "session-B")
             self.assertTrue(denied(pre(root, "session-B", "Write", write)))
+            # The controller records native termination before releasing ownership.
+            self.assertTrue(agent_lifecycle.stop_agent(
+                root, "test-worker", worker["agent_type"],
+                generation=worker["generation"], final=True,
+            ))
             event("session_end.py", "SessionEnd", "session-A")
             released = state.get_active_route(root)
             event("session_end.py", "SessionEnd", "session-A")
@@ -35,3 +41,36 @@ class CodexRestartTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "agent-not-active"):
                 agent_lifecycle.update_agent(root, "test-worker", worker["generation"],
                                              worker["route_id"], worker["task_id"], "heartbeat")
+
+    def test_session_end_preserves_workers_without_native_termination(self):
+        self.addCleanup(state.bind_session, None)
+        for lifecycle in ("running", "interrupt-requested", "interrupted"):
+            with self.subTest(lifecycle=lifecycle), project_copy(git=True) as root:
+                prompt(root, "session-A", "Fix the timeout in the local parser")
+                state.bind_session("session-A")
+                route = state.get_active_route(root)
+                worker = agent_lifecycle.start_agent(root, "test-worker", route["analysis_agents"][0])
+                identity = (root, "test-worker", worker["generation"], worker["route_id"], worker["task_id"])
+                if lifecycle != "running":
+                    worker = agent_lifecycle.update_agent(*identity, "interrupt-request")
+                if lifecycle == "interrupted":
+                    agent_lifecycle.update_agent(
+                        *identity, "interrupt-ack", request_id=worker["interrupt_request"]["request_id"],
+                    )
+                ledger = state.get_agent_state(root)
+                self.assertEqual(ledger["active"]["test-worker"]["lifecycle"], lifecycle)
+                for script, name, session in (
+                    ("session_end.py", "SessionEnd", "session-A"),
+                    ("session_start.py", "SessionStart", "session-B"),
+                ):
+                    code, _, err = run_hook(root, script, {
+                        "cwd": str(root), "hook_event_name": name, "session_id": session,
+                    }, harness="codex")
+                    self.assertEqual(code, (0 if os.name == "nt" else 1) if name == "SessionEnd" else 0, err)
+                    if name == "SessionEnd":
+                        self.assertIn("active or interrupted worker prevents task handoff", err)
+                    self.assertEqual(state.get_agent_state(root), ledger)
+                    self.assertEqual(state.get_active_route(root), route)
+                    self.assertNotIn("ended_session_binding", state.get_active_route(root))
+                write = {"file_path": str(root / "parser.py"), "content": "value = 1"}
+                self.assertTrue(denied(pre(root, "session-B", "Write", write)))
