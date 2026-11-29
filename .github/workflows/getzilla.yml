@@ -503,6 +503,7 @@ jobs:
           GETZILLA_TEST_CPU_RESERVE: "0"
           SHARD_INDEX: ${{ matrix.shard }}
           SHARD_COUNT: ${{ strategy.job-total }}
+          GETZILLA_EXPECTED_HEAD: ${{ github.event.pull_request.head.sha || github.sha }}
         run: |
           set -euo pipefail
           python - <<'PY'
@@ -537,7 +538,7 @@ jobs:
           while IFS= read -r module; do selected+=("$module"); done < "$RUNNER_TEMP/core-shard-files.txt"
           test "${#selected[@]}" -gt 0
           echo "shard ${SHARD_INDEX}/${SHARD_COUNT}: ${#selected[@]} modules"
-          python scripts/getzilla_cli.py test --require-parallel "${selected[@]}" --max-worker-restart=0 --durations=20 -ra 2>&1 | tee "$RUNNER_TEMP/core-tests.log"
+          python scripts/getzilla_cli.py test --require-parallel "${selected[@]}" --max-worker-restart=0 --durations=20 -ra -p scripts.pytest_module_timings --getzilla-module-timings "$RUNNER_TEMP/core-module-timings.json" 2>&1 | tee "$RUNNER_TEMP/core-tests.log"
       - name: Require core tests to leave the exact checkout clean
         if: (success() || failure()) && steps.source_checkout.outcome == 'success'
         env:
@@ -556,7 +557,9 @@ jobs:
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: getzilla-core-tests-log-shard-${{ matrix.shard }}-${{ github.run_id }}-${{ github.run_attempt }}
-          path: ${{ runner.temp }}/core-tests.log
+          path: |
+            ${{ runner.temp }}/core-tests.log
+            ${{ runner.temp }}/core-module-timings.json
           retention-days: 30
           if-no-files-found: ignore
       - name: Annotate failing core tests
