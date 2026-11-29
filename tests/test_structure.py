@@ -1288,5 +1288,76 @@ class CommunicationRuleTests(unittest.TestCase):
             self.assertIn(phrase, text)
 
 
+STARTUP_DOCUMENTS = (
+    "AGENTS.md",
+    "START_HERE.md",
+    "engineering/runbooks/agent-procedures.md",
+    "engineering/runbooks/domain-rules.md",
+    "engineering/runbooks/start-here-history.md",
+)
+
+
+def _heading_slugs(text: str) -> set[str]:
+    slugs = set()
+    for line in text.splitlines():
+        match = re.match(r"^#{1,6} (.+)$", line)
+        if match:
+            slug = re.sub(r"[^\w\- ]", "", match.group(1).strip().lower())
+            slugs.add(slug.replace(" ", "-"))
+    return slugs
+
+
+class StartupContextBudgetTests(unittest.TestCase):
+    def test_always_loaded_startup_files_stay_inside_client_budgets(self) -> None:
+        # Codex stops reading project instructions after project_doc_max_bytes (32 KiB by
+        # default); a longer AGENTS.md silently loses its tail. START_HERE is read on every
+        # fresh start, so history belongs in the linked snapshot instead.
+        self.assertLessEqual(len((ROOT / "AGENTS.md").read_bytes()), 32 * 1024)
+        self.assertLessEqual(len((ROOT / "START_HERE.md").read_bytes()), 6 * 1024)
+
+    def test_startup_documents_link_to_existing_files_and_headings(self) -> None:
+        for relative in STARTUP_DOCUMENTS:
+            source = ROOT / relative
+            text = source.read_text(encoding="utf-8")
+            for target in re.findall(r"\]\(([^)\s]+)\)", text):
+                if re.match(r"^[a-z]+://", target) or target.startswith("mailto:"):
+                    continue
+                path_part, _, anchor = target.partition("#")
+                resolved = (source.parent / path_part).resolve() if path_part else source
+                with self.subTest(document=relative, target=target):
+                    self.assertTrue(resolved.exists(), target)
+                    if anchor and resolved.suffix == ".md":
+                        self.assertIn(anchor, _heading_slugs(resolved.read_text(encoding="utf-8")))
+
+    def test_moved_procedures_keep_their_complete_text(self) -> None:
+        procedures = (ROOT / "engineering/runbooks/agent-procedures.md").read_text(encoding="utf-8")
+        for phrase in (
+            "taskset -c 0-27 nproc",
+            "conservatively round quota capacity down, with one worker minimum",
+            "docs_state_scope.evidence_kind",
+            "`GETZILLA_VERIFY_FORCE_FULL=1`",
+            "getzilla cleanup snapshot --remove <path>",
+            "reviewed-context-digest: <64 lowercase hex>",
+            "Legacy tracked report-only deltas",
+            "at most 50 added plus deleted code lines",
+            "an inclusive 72-hour limit",
+            "`adaptive_trust_ci.customers`",
+            "Installed projects generate only their selected adapters.",
+            "Both old and new callers reject pre-handoff grants",
+        ):
+            self.assertIn(phrase, procedures)
+        domain = (ROOT / "engineering/runbooks/domain-rules.md").read_text(encoding="utf-8")
+        for phrase in ("## Bitrix rules", "Prefer D7 APIs", "outbox", "Destructive migrations require",
+                       "## AI engineering rules"):
+            self.assertIn(phrase, domain)
+        skill = (ROOT / ".agents/skills/getzilla-delivery/SKILL.md").read_text(encoding="utf-8")
+        self.assertIn("Pending scope is bounded to 16 entries", skill)
+        self.assertIn("--expected-epoch N --expected-revision N --request-id ID", skill)
+        agents = (ROOT / "AGENTS.md").read_text(encoding="utf-8")
+        for target in ("engineering/runbooks/agent-procedures.md", "engineering/runbooks/domain-rules.md",
+                       ".agents/skills/getzilla-delivery/SKILL.md#unfinished-task-and-scope"):
+            self.assertIn(target, agents)
+
+
 if __name__ == "__main__":
     unittest.main()
