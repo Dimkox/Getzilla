@@ -129,8 +129,11 @@ class SandboxRepairTests(unittest.TestCase):
     def test_running_cancellation_kills_and_reaps_owned_process(self):
         with tempfile.TemporaryDirectory() as directory:
             marker = Path(directory) / 'started'
+            # Cancellation can observe the marker only after its PID is complete.
             command = [sys.executable, '-c',
-                       'import os,sys,time; from pathlib import Path; Path(sys.argv[1]).write_text(str(os.getpid())); time.sleep(30)',
+                       'import os,sys,time; from pathlib import Path; '
+                       'marker = Path(sys.argv[1]); staged = marker.with_suffix(".tmp"); '
+                       'staged.write_text(str(os.getpid()), encoding="utf-8"); staged.replace(marker); time.sleep(30)',
                        str(marker)]
             started = time.monotonic()
             result = bounded_process(command, {}, timeout=5, output_limit=1024, cancellation=marker.exists)
@@ -143,7 +146,10 @@ class SandboxRepairTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             marker = Path(directory) / 'started'
             command = [sys.executable, '-c',
-                       'import os,sys,time; from pathlib import Path; os.close(1); os.close(2); time.sleep(.1); Path(sys.argv[1]).write_text(str(os.getpid())); time.sleep(30)', str(marker)]
+                       'import os,sys,time; from pathlib import Path; os.close(1); os.close(2); time.sleep(.1); '
+                       'marker = Path(sys.argv[1]); staged = marker.with_suffix(".tmp"); '
+                       'staged.write_text(str(os.getpid()), encoding="utf-8"); staged.replace(marker); time.sleep(30)',
+                       str(marker)]
             started = time.monotonic()
             result = bounded_process(command, {}, timeout=1, output_limit=1024, cancellation=marker.exists)
             self.assertEqual(result.status, 'CANCELLED')
