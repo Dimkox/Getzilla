@@ -697,26 +697,18 @@ except Exception as _lib_error:
 
 _DENIAL_WINDOW_SECONDS = 15 * 60
 _DENIAL_MAX_ENTRIES = 128
+_CIRCUIT_BREAKER_GUIDANCE = (
+    'Do not retry blindly or invent grants. Mark only this operation objective BLOCKED; '
+    'stop dependent agents/checks. Continue independent permitted work under policy. '
+    'Report dependencies and the missing condition. Block the task only if it requires this operation '
+    'and no independent work remains. After the owner or a recorded grant changes that condition, '
+    'make one fresh policy attempt; denial stops it. Cosmetic changes or ledger clearing do not qualify.'
+)
 _EXACT_CIRCUIT_BREAKER_GUIDANCE = (
-    'Circuit breaker: this exact tool invocation was denied again. Do not repeat it under unchanged '
-    'conditions, mutate it cosmetically, '
-    'or create a speculative grant. Mark only this operation objective BLOCKED and stop only subagents and '
-    'checks that require it. Continue independent permitted work under normal policy. '
-    'Report the denied operation, its actual dependencies and the missing condition; '
-    'do not declare the whole task blocked while independent permitted work remains. '
-    'After the owner or a recorded grant changes the missing condition, make one fresh policy attempt; '
-    'a new denial stops this objective again. Cosmetic tool, session or route changes and clearing the '
-    'denial ledger do not satisfy that condition.'
+    'Circuit breaker: this exact tool invocation was denied again. ' + _CIRCUIT_BREAKER_GUIDANCE
 )
 _OBJECTIVE_CIRCUIT_BREAKER_GUIDANCE = (
-    'Circuit breaker: the rewritten invocation was denied for the same objective. Do not retry this objective '
-    'under unchanged conditions or create a speculative grant. Mark only this operation objective BLOCKED and stop only subagents '
-    'and checks that require it. Continue independent permitted work under normal policy. '
-    'Report the denied operation, its actual dependencies and the missing condition; '
-    'do not declare the whole task blocked while independent permitted work remains. '
-    'After the owner or a recorded grant changes the missing condition, make one fresh policy attempt; '
-    'a new denial stops this objective again. Cosmetic tool, session or route changes and clearing the '
-    'denial ledger do not satisfy that condition.'
+    'Circuit breaker: the rewritten invocation was denied for the same objective. ' + _CIRCUIT_BREAKER_GUIDANCE
 )
 _CONTROL_PLANE_BATCH_GUIDANCE = (
     'Create one exact protected-path grant covering every target, then use Edit/Write/apply_patch. '
