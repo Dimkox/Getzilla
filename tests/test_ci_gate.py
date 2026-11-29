@@ -707,18 +707,19 @@ class SourceWorkflowSmokeTests(unittest.TestCase):
 
     @unittest.skipUnless(os.name == 'posix' and importlib.util.find_spec('yaml') and shutil.which('bash'),
                          'requires POSIX, YAML and bash')
-    def test_required_linux_core_preserves_preflight_and_parallel_failure_status(self) -> None:
+    def test_required_linux_core_dispatches_worksteal_and_preserves_failure_status(self) -> None:
         import yaml
         steps = yaml.safe_load((ROOT / ci_gate.SOURCE_WORKFLOW_PATH).read_text())['jobs']['linux-core-tests']['steps']
         script = next(step for step in steps if step.get('name') == 'Core tests')['run']
-        # Execute only an inert public shim, never the represented repository tests.
+        # Exercise the workflow and real CLI; intercept the represented pytest child.
         for preflight, runner, expected, calls in ((7, 0, 7, 1), (0, 0, 0, 3),
                 (0, 1, 1, 3), (0, 2, 2, 3), (0, 3, 3, 3), (0, 5, 5, 3)):
             with self.subTest(preflight=preflight, runner=runner), tempfile.TemporaryDirectory() as tmp:
                 root = Path(tmp)
+                (root / '.getzilla').mkdir()
                 shim = root / 'python'
                 shim.write_text(f'#!{sys.executable}\n' +
-                    "import os, pathlib, sys\n"
+                    "import importlib.util, json, os, pathlib, subprocess, sys\n"
                     "source = sys.stdin.read() if sys.argv[1:] == ['-'] else ''\n"
                     "selection = 'SHARD_COUNT' in source\n"
                     "with pathlib.Path(os.environ['CALL_LOG']).open('a') as stream:\n"
@@ -729,20 +730,43 @@ class SourceWorkflowSmokeTests(unittest.TestCase):
                     "    raise SystemExit(0)\n"
                     "if source:\n"
                     "    raise SystemExit(int(os.environ['PREFLIGHT_RC']))\n"
-                    "expected = ['scripts/getzilla_cli.py', 'test', '--require-parallel', 'tests/test_a.py', 'tests/test_b.py', '--max-worker-restart=0', '--durations=20', '-ra', '-p', 'scripts.pytest_module_timings', '--getzilla-module-timings', str(pathlib.Path(os.environ['RUNNER_TEMP']) / 'core-module-timings.json')]\n"
-                    "if sys.argv[1:] != expected:\n"
+                    "if sys.argv[1] != 'scripts/getzilla_cli.py':\n"
                     "    raise SystemExit(91)\n"
-                    "raise SystemExit(int(os.environ['RUNNER_RC']))\n", encoding='utf-8')
+                    "spec = importlib.util.spec_from_file_location('getzilla_test_dispatch', os.environ['TEST_CLI_SOURCE'])\n"
+                    "cli = importlib.util.module_from_spec(spec)\n"
+                    "spec.loader.exec_module(cli)\n"
+                    "real_run = subprocess.run\n"
+                    "def run(command, **kwargs):\n"
+                    "    if command[1:] == ['-c', 'import pytest, xdist']:\n"
+                    "        return subprocess.CompletedProcess(command, 0, b'', b'')\n"
+                    "    if command[1:3] == ['-m', 'pytest']:\n"
+                    "        pathlib.Path(os.environ['TEST_PYTEST_COMMAND']).write_text(json.dumps(command), encoding='utf-8')\n"
+                    "        return subprocess.CompletedProcess(command, int(os.environ['RUNNER_RC']))\n"
+                    "    return real_run(command, **kwargs)\n"
+                    "subprocess.run = run\n"
+                    "raise SystemExit(cli.main(sys.argv[2:]))\n", encoding='utf-8')
                 shim.chmod(0o755)
                 log = root / 'calls'
+                dispatched = root / 'pytest-command.json'
                 environment = {**os.environ, 'PATH': str(root) + os.pathsep + os.defpath,
                     'RUNNER_TEMP': str(root), 'CALL_LOG': str(log),
                     'PREFLIGHT_RC': str(preflight), 'RUNNER_RC': str(runner),
+                    'TEST_CLI_SOURCE': str(ROOT / 'scripts/getzilla_cli.py'),
+                    'TEST_PYTEST_COMMAND': str(dispatched), 'GETZILLA_TEST_CPU_RESERVE': '0',
                     'SHARD_INDEX': '0', 'SHARD_COUNT': '4'}
-                result = subprocess.run(['bash', '-c', script], cwd=ROOT, env=environment,
+                result = subprocess.run(['bash', '-c', script], cwd=root, env=environment,
                                         capture_output=True, timeout=5)
-                self.assertEqual(result.returncode, expected)
+                self.assertEqual(result.returncode, expected, result.stdout + result.stderr)
                 self.assertEqual(log.read_text().splitlines(), ['preflight', 'select', 'runner'][:calls])
+                self.assertEqual(dispatched.exists(), preflight == 0)
+                if preflight == 0:
+                    command = json.loads(dispatched.read_text(encoding='utf-8'))
+                    self.assertEqual(command[1:3], ['-m', 'pytest'])
+                    self.assertGreater(int(command[command.index('-n') + 1]), 0)
+                    self.assertEqual(command[command.index('-n') + 2:], [
+                        'tests/test_a.py', 'tests/test_b.py', '--max-worker-restart=0', '--durations=20',
+                        '--dist=worksteal', '-ra', '-p', 'scripts.pytest_module_timings',
+                        '--getzilla-module-timings', str(root / 'core-module-timings.json')])
 
     @unittest.skipUnless(importlib.util.find_spec('yaml') and shutil.which('bash'), 'requires YAML and bash')
     def test_required_linux_status_fails_for_missing_or_cancelled_platform_results(self) -> None:
