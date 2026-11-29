@@ -1,27 +1,34 @@
 import unittest
 
 from tests._support import project_copy, run_hook
-from tests.test_control_plane_sessions import denied
+from tests.test_control_plane_sessions import denied, pre, prompt
+from getzilla import agent_lifecycle, state
 
 
-class CodexThreadContinuityTests(unittest.TestCase):
-    def test_three_turns_share_one_task(self):
+class CodexRestartTests(unittest.TestCase):
+    def test_restart_waits_for_owner_release(self):
         with project_copy(git=True) as root:
-            common = {"cwd": str(root), "thread_id": "fixture-thread"}
-            code, _, err = run_hook(root, "user_prompt_submit.py", {
-                **common, "session_id": "turn-one", "hook_event_name": "UserPromptSubmit",
-                "prompt": "Fix the timeout in the local parser",
-            })
-            self.assertEqual(code, 0, err)
-            for turn, thread, expected_denial in (
-                ("turn-two", "fixture-thread", False),
-                ("turn-three", "fixture-thread", False),
-                ("other-turn", "another-thread", True),
-            ):
-                code, reply, err = run_hook(root, "pre_tool_use.py", {
-                    **common, "thread_id": thread, "session_id": turn,
-                    "hook_event_name": "PreToolUse", "tool_name": "Write",
-                    "tool_input": {"file_path": str(root / "parser.py"), "content": "x = 1"},
-                })
+            prompt(root, "session-A", "Fix the timeout in the local parser")
+            state.bind_session("session-A")
+            self.addCleanup(state.bind_session, None)
+            route = state.get_active_route(root)
+            worker = agent_lifecycle.start_agent(root, "test-worker", route["analysis_agents"][0])
+            write = {"file_path": str(root / "parser.py"), "content": "value = 1"}
+
+            def event(script, name, session):
+                code, _, err = run_hook(root, script, {
+                    "cwd": str(root), "hook_event_name": name, "session_id": session,
+                }, harness="codex")
                 self.assertEqual(code, 0, err)
-                self.assertEqual(denied(reply), expected_denial, reply)
+
+            event("session_start.py", "SessionStart", "session-B")
+            self.assertTrue(denied(pre(root, "session-B", "Write", write)))
+            event("session_end.py", "SessionEnd", "session-A")
+            event("session_start.py", "SessionStart", "session-B")
+            self.assertFalse(denied(pre(root, "session-B", "Write", write)))
+            self.assertTrue(denied(pre(root, "session-A", "Write", write)))
+            state.bind_session("session-B")
+            self.assertFalse(state.get_agent_state(root)["active"])
+            with self.assertRaisesRegex(ValueError, "agent-not-active"):
+                agent_lifecycle.update_agent(root, "test-worker", worker["generation"],
+                                             worker["route_id"], worker["task_id"], "heartbeat")

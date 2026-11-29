@@ -42,6 +42,9 @@ def _capacity_note(root) -> str | None:
 def main() -> None:
     payload = read_payload()
     root = root_from(payload)
+    if harness() == "codex" and payload.get("hook_event_name") == "SessionStart":
+        from getzilla.session_takeover import acquire
+        acquire(root)
     route = get_active_route(root)
     from getzilla.route_metrics import record
     record(root, 'session_start', (route or {}).get('route_id'))

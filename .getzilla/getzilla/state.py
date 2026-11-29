@@ -709,7 +709,7 @@ def update_route(root: Path, *, expected_route: dict[str, Any] | None = None, **
         from .continuity import assert_finishable
         assert_finishable(root, route, cancel=updates['status'] == 'cancelled')
     immutable = {'route_id', 'task', 'logical_task_id', 'origin_session_id', 'session_id', 'workspace',
-                 'task_context_version', 'authority_epoch', 'state_revision', 'context', 'handoff',
+                 'task_context_version', 'authority_epoch', 'state_revision', 'context', 'handoff', 'ended_session_binding',
                  'intent_state', 'sprint', 'observation_publication'}
     if has_task_context(route) and any(key in updates and updates[key] != route.get(key) for key in immutable | {'change_id'}):
         raise ValueError('immutable task authority requires an explicit task transition')

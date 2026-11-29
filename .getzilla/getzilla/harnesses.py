@@ -34,7 +34,7 @@ CURSOR_BUDGET = {True: 4096, False: 8192}  # bytes per always-applied core / per
 # may not contain a comma, brace list, quote or whitespace; a leading `!` (a YAML tag,
 # negation is undocumented) is rejected too.
 _CURSOR_GLOB = re.compile(r'(?![/!])(?!.*(?:^|/)\.\.(?:/|$))[A-Za-z0-9_.*?/!\[\]-]+')
-CODEX_HOOK_EVENTS = ('SessionStart', 'UserPromptSubmit', 'PreToolUse', 'PostToolUse', 'Stop')
+CODEX_HOOK_EVENTS = ('SessionEnd', 'SessionStart', 'UserPromptSubmit', 'PreToolUse', 'PostToolUse', 'Stop')
 GEMINI_EVENTS = {
     'SessionStart': 'SessionStart',
     'UserPromptSubmit': 'BeforeAgent',

@@ -56,12 +56,9 @@ A new agent must be able to continue from GitHub alone. Before you end a session
 
 ## Session takeover
 
-Codex CLI can report one session in `/status` and send another in a tool hook.
-When the harness supplies top-level `thread_id`, the hooks select the same
-task identity across turns. A different thread must acquire its own authority.
-
-From the owner terminal, inspect the route with
-`python3 scripts/getzilla_route.py --show --json`. For an idle, versioned
-route, use the existing handoff with its current epoch and revision:
-`python3 scripts/getzilla_route.py --continue ROUTE --session NEW_OWNER --expected-epoch E --expected-revision R --request-id REQUEST --json`.
-Legacy routes and running workers require separate recovery.
+Codex identifies each launch with its hook `session_id`. Close the owning
+session normally. SessionEnd releases its exact route revision and closes
+its worker generations. Start Codex in the same checkout. SessionStart
+takes the released route through the existing epoch-checked handoff.
+A live owner's route stays assigned. Stop ends a turn and does not release it.
+After an abrupt exit with no recorded release, automatic takeover stays blocked.

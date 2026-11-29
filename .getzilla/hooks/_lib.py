@@ -1172,10 +1172,6 @@ def _root_context(payload: dict[str, Any], input_data: dict[str, Any], tool: str
 
 
 def session_id(payload: dict[str, Any]) -> str:
-    # Only top-level harness metadata identifies a thread. Tool input is caller data.
-    thread = payload.get('thread_id')
-    if isinstance(thread, str) and re.fullmatch(r'[A-Za-z0-9_-]{1,100}', thread):
-        return 'codex-thread-' + thread
     return str(first(payload.get('session_id'), payload.get('sessionId'), 'manual'))
 
 
