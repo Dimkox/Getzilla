@@ -3397,9 +3397,7 @@
       "id": "NODE-CHANGE-SPEC-EVIDENCE",
       "owner": "repository engineering",
       "public_contracts": [],
-      "repository_paths": [
-        "engineering/changes"
-      ],
+      "repository_paths": [],
       "runtime": {
         "evidence": "source_described",
         "kind": "none",

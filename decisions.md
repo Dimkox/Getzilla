@@ -1218,3 +1218,7 @@ Pin cases and grading rules in one contract digest, and declare model, prompt, t
 ### 2026-11-04 — Neutral hook root discovery
 
 Require the engine initializer when a launcher selects an installed hook root. After shared hooks move into `.getzilla`, checking only that directory also accepts a planted hook-only subtree; the regression must use the neutral path.
+
+## 2026-11-30 — Remove historical change packages, old plans and reports from Git
+
+Owner decision: tracked `engineering/changes/` packages, root TZ addenda, Aug–Oct `docs/superpowers` plans and specs, `.superpowers/sdd` reports, old review, audit and dated runbook reports leave the tree; Git history at `99a7ad5ad04d2ea21361eb2acb531c92e0d100a8` keeps them, and moved links point there. New packages already live in ignored `.getzilla/runtime/changes/`, so the verifier treats a staged or committed deletion of a tracked historical spec as retirement, not `spec-missing`. Benchmarks stay: retrieval and history code read their data.

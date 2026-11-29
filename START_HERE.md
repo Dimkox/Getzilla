@@ -50,6 +50,8 @@ Dated snapshot from 2026-11-26. Verify it before you rely on it.
 
 A clean clone holds all source, contracts, roadmap, durable change artifacts, runbooks, public operational facts and the agent handoff. It does not hold secrets or machine-local runtime material: `.env` files and credentials, GitHub App and human approval private keys, Trust CI signing keys and trust-store private material, PostgreSQL runtime state, new task packages, reviews, approvals and receipts under ignored runtime directories, or host-local deployment scratch. Do not reconstruct missing secrets from repository history or chat.
 
+Historical change packages under `engineering/changes/`, old plans and old reports were removed on 2026-11-30. `PROJECT_STATE.json` still names some of them as historical records. Read them in Git history at commit [`99a7ad5`](https://github.com/Dimkox/Getzilla/tree/99a7ad5ad04d2ea21361eb2acb531c92e0d100a8).
+
 ## No chat dependency
 
 A new agent must be able to continue from GitHub alone. Before you end a session, commit each decision, blocker, milestone handoff or non-secret operational fact that the next agent needs to the repository or the active pull request. Chat is the lowest-priority source of truth.

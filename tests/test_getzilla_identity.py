@@ -17,9 +17,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 
 HISTORICAL_PREFIXES = (
-    "engineering/changes/",
     "docs/superpowers/",
-    ".superpowers/",
     "tests/fixtures/",
     "factory/tests/fixtures/",
     "trust-ci/tests/fixtures/",
@@ -33,8 +31,6 @@ HISTORICAL_FILES = frozenset(
         "mistakes.md",
         "decisions.md",
         "DARK_FACTORY_ROADMAP.md",
-        "FACTORY_UNIFIED_UPGRADE_TZ_v1.5_FINAL.md",
-        "FACTORY_TZ_v1.5_ADDENDUM_BB-01.md",
         "PROJECT_STATE.json",
     }
 )
