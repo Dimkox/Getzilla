@@ -62,15 +62,7 @@ class _ReleaseRedirect(urllib.request.HTTPRedirectHandler):
 _RELEASE_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}), _ReleaseRedirect())
 
 
-def _release_refusal(error, origin):
-    values = {}
-    get_all = getattr(error.headers, 'get_all', None)
-    for header, field in (('X-RateLimit-Remaining', 'remaining'), ('X-RateLimit-Reset', 'reset'),
-                          ('Retry-After', 'retry_after')):
-        rows = get_all(header) if callable(get_all) else None
-        if (type(rows) is list and len(rows) == 1 and type(rows[0]) is str
-                and re.fullmatch(r'[0-9]{1,19}', rows[0]) and int(rows[0]) < 2**63):
-            values[field] = int(rows[0])
+def _release_endpoint(origin):
     source = 'github-api' if origin.netloc == 'api.github.com' else 'official-release'
     repository = r'/repos/[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+'
     kinds = (('latest-release', repository + r'/releases/latest'),
@@ -81,6 +73,28 @@ def _release_refusal(error, origin):
     if (origin.netloc == 'github.com' and re.fullmatch(
             r'/[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+/releases/download/[^/]+/[^/]+', origin.path)):
         endpoint = 'release-asset'
+    return source, endpoint
+
+
+class ReleaseUpstreamHTTPError(ValueError):
+    """HTTP 502 at an official requested endpoint, without upstream response data."""
+
+    def __init__(self, origin):
+        source, endpoint = _release_endpoint(origin)
+        super().__init__(f'official release request failed: source={source} status=502 '
+                         f'reason=upstream-http-error endpoint={endpoint}')
+
+
+def _release_refusal(error, origin):
+    source, endpoint = _release_endpoint(origin)
+    values = {}
+    get_all = getattr(error.headers, 'get_all', None)
+    for header, field in (('X-RateLimit-Remaining', 'remaining'), ('X-RateLimit-Reset', 'reset'),
+                          ('Retry-After', 'retry_after')):
+        rows = get_all(header) if callable(get_all) else None
+        if (type(rows) is list and len(rows) == 1 and type(rows[0]) is str
+                and re.fullmatch(r'[0-9]{1,19}', rows[0]) and int(rows[0]) < 2**63):
+            values[field] = int(rows[0])
     reason = ('quota-exhausted' if values.get('remaining') == 0 else
               'rate-limited' if error.code == 429 else 'forbidden')
     detail = f'official release request refused: source={source} status={error.code} reason={reason} endpoint={endpoint}'
@@ -106,13 +120,14 @@ def _release_fetch(url: str) -> bytes:
     try:
         response = _RELEASE_OPENER.open(request, timeout=20)  # nosec B310
     except HTTPError as exc:
-        if exc.code not in {403, 429}:
+        if exc.code not in {403, 429, 502}:
             raise
         try:
-            detail = _release_refusal(exc, origin)
+            if exc.code == 502:
+                raise ReleaseUpstreamHTTPError(origin) from None
+            raise ValueError(_release_refusal(exc, origin)) from None
         finally:
             exc.close()
-        raise ValueError(detail) from None
     with response:
         _release_origin(response.geturl())
         encoding = response.headers.get('Content-Encoding', 'identity')
