@@ -887,6 +887,20 @@ class RunnerTests(unittest.TestCase):
         replayed_payload = verify_attestation(self.store.get_attestation(old_job.job_id), self.signer.public_key_pem())
         self.assertEqual(replayed_payload.policy_digest, old_policy.digest)
 
+    def test_authority_change_rejects_existing_job_before_checkout(self) -> None:
+        data = policy_data(holdout_path=str(self.holdout), holdout_digest=self.holdout_digest)
+        data['approval_rules'][0]['authority_source'] = 'operator-standing-delegation-v2'
+        self.policy = Policy.from_dict(data)
+        github = FakeGitHub()
+        runner, executor, workspaces, tokens = self.build_runner(github=github)
+        outcome = runner.process(self.job, 'worker-1')
+        self.assertEqual(outcome.status, 'failed')
+        self.assertEqual(self.store.get_job(self.job.job_id).failure_code, 'policy-digest-mismatch')
+        self.assertEqual(workspaces, [])
+        self.assertEqual(tokens, [])
+        self.assertEqual(executor.calls, [])
+        self.assertEqual(github.completed[-1][2]['conclusion'], 'failure')
+
     def test_policy_digest_mismatch_fails_without_checkout(self) -> None:
         self.job.policy_digest = 'd' * 64
         github = FakeGitHub()

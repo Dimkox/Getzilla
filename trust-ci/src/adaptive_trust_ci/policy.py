@@ -67,6 +67,13 @@ class CommandSpec:
 class ApprovalRule:
     scope: str
     globs: tuple[str, ...]
+    authority_source: str = 'human-signed-v1'
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.authority_source, str) or self.authority_source not in (
+            'human-signed-v1', 'operator-standing-delegation-v2',
+        ):
+            raise PolicyError('approval rule authority_source must be human-signed-v1 or operator-standing-delegation-v2')
 
     @classmethod
     def from_dict(cls, data: Mapping[str, Any]) -> 'ApprovalRule':
@@ -78,10 +85,13 @@ class ApprovalRule:
             _validated_repo_relative(item, label=f'approval rule {scope!r} glob')
             for item in globs_raw
         )
-        return cls(scope=scope, globs=globs)
+        return cls(scope=scope, globs=globs, authority_source=data.get('authority_source', 'human-signed-v1'))
 
     def to_dict(self) -> dict[str, Any]:
-        return {'scope': self.scope, 'globs': list(self.globs)}
+        data = {'scope': self.scope, 'globs': list(self.globs)}
+        if self.authority_source != 'human-signed-v1':
+            data['authority_source'] = self.authority_source
+        return data
 
 
 @dataclass(frozen=True)
