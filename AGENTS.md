@@ -197,10 +197,10 @@ The complete rule is in the [delivery skill](.agents/skills/getzilla-delivery/SK
 
 ## Tool-denial circuit breaker
 
-- Never repeat an identical denied invocation.
-- One semantic rewrite is allowed: split a compound command, remove unnecessary temporary output, use a structured tool, or follow the exact denial guidance.
-- If the rewritten invocation is denied for the same objective, mark only that operation `BLOCKED`. Stop only subagents and checks that require it. Continue independent permitted work and its checks under normal policy. Report the denied operation, its actual dependencies and the missing condition. Mark the whole task blocked only when the required outcome depends on that operation and no independent permitted work remains.
-- Switching tools, sessions or routes, or clearing the denial ledger, does not authorize another attempt at the blocked operation.
+- Do not repeat an identical denied invocation while its recorded conditions are unchanged.
+- One semantic rewrite is allowed: split the command, use a structured tool, or follow the denial guidance.
+- If that also fails, mark only the operation `BLOCKED`. Stop dependent agents and checks; continue independent permitted work. Report the operation, its dependencies and missing condition. Block the whole task only if its required outcome depends on that operation and no independent permitted work remains.
+- A recorded change to the missing condition, such as an exact grant or canonical route authority, permits one fresh attempt under normal policy. Cosmetic tool/session/route switches and clearing denial state do not qualify.
 - Request a protected-path grant only when the hook names at least one exact repository-relative protected target. An opaque denial requires explicit targets, not a speculative grant.
 - Put agent working files (bundles, drafts, intermediate output) in `.getzilla/runtime/scratch/`; it needs no grant. Receipts, routes, grants and other runtime state stay protected.
 - A shell command that runs inline interpreter code (`python3 -c`, `php -r`, `node -e`, a heredoc into `python3`) is denied, because the hook cannot see which paths it touches. Write the program to `.getzilla/runtime/scratch/<name>.py` (no grant needed) and run it as a file.
