@@ -24,7 +24,7 @@ class Worker:
     catalog: PolicyCatalog
     runner_factory: Callable[[Policy, str], JobRunner]
     stop_event: threading.Event
-    _binding: tuple[OperatorPolicyFile, str, str] | None = field(default=None, init=False, repr=False)
+    _binding: tuple[OperatorPolicyFile, str] | None = field(default=None, init=False, repr=False)
     _lifetime: ExitStack = field(default_factory=ExitStack, init=False, repr=False)
 
     @classmethod
@@ -45,7 +45,7 @@ class Worker:
             source = pending.enter_context(OperatorPolicyFile.open(path))
             catalog = cls._read_live(settings, source, repository)
             worker = cls._build(settings, catalog)
-            worker._binding = (source, repository, catalog.profiles[0].digest)
+            worker._binding = (source, repository)
             worker._lifetime = pending.pop_all()
             return worker
 
@@ -128,11 +128,7 @@ class Worker:
     def _current_catalog(self) -> PolicyCatalog:
         if self._binding is None:
             return self.catalog
-        source, repository, startup_digest = self._binding
-        current = self._read_live(self.settings, source, repository)
-        if current.profiles[0].digest != startup_digest:
-            raise PolicyError('operator policy changed since worker startup')
-        return current
+        return self._read_live(self.settings, *self._binding)
 
     def close(self) -> None:
         self._lifetime.close()
