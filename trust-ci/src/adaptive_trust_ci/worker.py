@@ -2,13 +2,15 @@ from __future__ import annotations
 
 import signal
 import threading
-from dataclasses import dataclass
+from contextlib import ExitStack
+from dataclasses import dataclass, field
 from typing import Callable
 
 from .github import GitHubClient
 from .github_app import GitHubAppAuth
 from .models import utc_now
-from .policy import Policy, PolicyCatalog, PolicyError
+from .operator_policy_file import OperatorPolicyFile
+from .policy import Policy, PolicyCatalog, PolicyError, live_repository, read_operator_catalog
 from .runner import JobRunner
 from .settings import SettingsError, WorkerSettings
 from .signing import Signer
@@ -22,6 +24,8 @@ class Worker:
     catalog: PolicyCatalog
     runner_factory: Callable[[Policy, str], JobRunner]
     stop_event: threading.Event
+    _binding: tuple[OperatorPolicyFile, str, str] | None = field(default=None, init=False, repr=False)
+    _lifetime: ExitStack = field(default_factory=ExitStack, init=False, repr=False)
 
     @classmethod
     def build_public(cls, config_path):
@@ -31,6 +35,22 @@ class Worker:
     @classmethod
     def build(cls, settings: WorkerSettings) -> 'Worker':
         catalog = PolicyCatalog.load(settings.common.policy_path)
+        repository = live_repository(catalog)
+        if repository is None:
+            return cls._build(settings, catalog)
+        path = settings.common.policy_path
+        if path.parent.is_relative_to(settings.workspace_root.resolve()):
+            raise SettingsError('operator policy directory must be outside the workspace')
+        with ExitStack() as pending:
+            source = pending.enter_context(OperatorPolicyFile.open(path))
+            catalog = cls._read_live(settings, source, repository)
+            worker = cls._build(settings, catalog)
+            worker._binding = (source, repository, catalog.profiles[0].digest)
+            worker._lifetime = pending.pop_all()
+            return worker
+
+    @classmethod
+    def _build(cls, settings: WorkerSettings, catalog: PolicyCatalog) -> 'Worker':
         cls._validate_catalog_paths(settings, catalog)
         for policy in catalog.profiles:
             if policy.sandbox.image != settings.runner_image:
@@ -88,6 +108,35 @@ class Worker:
                 raise SettingsError('catalog holdout local and host path suffixes must match')
 
 
+    @staticmethod
+    def _read_live(settings: WorkerSettings, source: OperatorPolicyFile, repository: str) -> PolicyCatalog:
+        try:
+            catalog = read_operator_catalog(source, repository)
+            policy = catalog.profiles[0]
+            local = policy.holdout.path
+            host = policy.holdout.host_path or settings.holdout_host_path
+            if '..' in local.parts or '..' in host.parts:
+                raise PolicyError('holdout path contains parent traversal')
+            resolved = local.resolve()
+            if (resolved != settings.holdout_path or resolved.is_relative_to(settings.workspace_root)
+                    or host != settings.holdout_host_path or policy.sandbox.image != settings.runner_image):
+                raise PolicyError('operator policy does not match worker resources')
+            return catalog
+        except (OSError, ValueError, TypeError, OverflowError, RuntimeError) as exc:
+            raise PolicyError('operator policy unavailable') from exc
+
+    def _current_catalog(self) -> PolicyCatalog:
+        if self._binding is None:
+            return self.catalog
+        source, repository, startup_digest = self._binding
+        current = self._read_live(self.settings, source, repository)
+        if current.profiles[0].digest != startup_digest:
+            raise PolicyError('operator policy changed since worker startup')
+        return current
+
+    def close(self) -> None:
+        self._lifetime.close()
+
     def run(self, *, once: bool = False) -> int:
         self.store.ping()
         while not self.stop_event.is_set():
@@ -98,7 +147,7 @@ class Worker:
                 continue
             job = self.store.claim(
                 self.settings.worker_id,
-                self.catalog.lease_seconds,
+                self._current_catalog().lease_seconds,
                 now=utc_now(),
             )
             if job is None:
@@ -106,8 +155,10 @@ class Worker:
                     return 0
                 self.stop_event.wait(self.settings.poll_interval_seconds)
                 continue
+            current = None
             try:
-                selected = self.catalog.resolve_bound(job.repository, job.policy_digest)
+                current = self._current_catalog()
+                selected = current.resolve_bound(job.repository, job.policy_digest)
             except PolicyError:
                 try:
                     self.store.finish(
@@ -115,8 +166,8 @@ class Worker:
                         self.settings.worker_id,
                         'failed',
                         {
-                            'expected_policy_digest': self.catalog.resolve_repository(job.repository).digest
-                            if any(p.allows_repository(job.repository) for p in self.catalog.profiles)
+                            'expected_policy_digest': current.resolve_repository(job.repository).digest
+                            if current is not None and any(p.allows_repository(job.repository) for p in current.profiles)
                             else None,
                             'job_policy_digest': job.policy_digest,
                         },
