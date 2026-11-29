@@ -4327,6 +4327,7 @@
       "owner": "repository engineering; local validation only, no App, DB or mandatory observer",
       "public_contracts": [],
       "repository_paths": [
+        "trust-ci/src/adaptive_trust_ci/operator_policy_file.py",
         "trust-ci/src/adaptive_trust_ci/public_admission.py",
         "trust-ci/src/adaptive_trust_ci/security_bundle.py"
       ],
