@@ -12,7 +12,7 @@ from unittest.mock import patch
 
 from fastapi.testclient import TestClient
 
-from _support import now, policy_data, sha
+from _support import now, policy_data, sha, standing_parent
 from test_policy import catalog_data
 from adaptive_trust_ci.api import create_app
 from adaptive_trust_ci.models import ApprovalPayload, AttestationEnvelope, AttestationPayload, CommandResult, JobRequest, utc_now
@@ -131,6 +131,39 @@ class ApiTests(unittest.TestCase):
     def deliver(self, client, action='opened'):
         body = self.webhook_body(action)
         return client.post('/webhooks/github', content=body, headers=self.headers(body))
+
+    def test_parent_revision_rotates_live_job_identity(self):
+        data = self.operator_document()
+        parent = standing_parent()
+        data['standing_delegations'] = [parent]
+        path = self.common.policy_path
+        with self.file_client(data) as client:
+            old = self.store.get_job(self.deliver(client).json()['job_id'])
+            parent['revision'] += 1
+            replacement = path.with_suffix('.next')
+            replacement.write_text(json.dumps(data), encoding='utf-8')
+            replacement.replace(path)
+            new = self.store.get_job(self.deliver(client).json()['job_id'])
+            self.assertNotEqual(new.job_id, old.job_id)
+            self.assertNotEqual(new.policy_digest, old.policy_digest)
+            self.assertEqual(self.store.get_job(old.job_id), old)
+            self.assertEqual(self.deliver(client).json()['job_id'], new.job_id)
+            self.assertEqual(client.get('/health/ready').json()['policy_digest'], new.policy_digest)
+            self.assertIn(Policy.from_dict(data).check_name, client.get('/metrics', headers=self.read_headers).text)
+            del data['standing_delegations']
+            replacement.write_text(json.dumps(data), encoding='utf-8')
+            replacement.replace(path)
+            removed = self.store.get_job(self.deliver(client).json()['job_id'])
+            self.assertEqual(removed.policy_digest, Policy.from_dict(data).digest)
+            self.assertNotIn(removed.job_id, (old.job_id, new.job_id))
+
+    def test_malformed_parent_refuses_webhook_before_enqueue(self):
+        data = self.operator_document()
+        with self.file_client(data) as client, patch.object(self.store, 'enqueue', wraps=self.store.enqueue) as enqueue:
+            data['standing_delegations'] = [{**standing_parent(), 'revision': True}]
+            self.common.policy_path.write_text(json.dumps(data), encoding='utf-8')
+            self.assertEqual(self.deliver(client).status_code, 503)
+            enqueue.assert_not_called()
 
     def test_current_file_rotates_jobs_and_metadata(self):
         data = self.operator_document()

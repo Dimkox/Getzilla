@@ -24,7 +24,7 @@ class RoutineJobFixture:
         raw["standing_delegations"] = [{
             "policy_id": "fixture-doc-review",
             "revision": 1,
-            "principal": "fixture-reviewer",
+            "principal": fixture.signer.key_id,
             "scope": "routine-doc-review",
             "repository": "Dimkox/Getzilla",
             "pr_number": 9,

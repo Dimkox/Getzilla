@@ -9,8 +9,9 @@
 **Next deliveries, in order**
 
 1. The private Worker pins the operator directory at startup and validates the source, runner image and holdout paths before each claim and again before dispatch. A valid rotation binds a new job without a restart. A claimed stale job records the current expected digest. Source loss after claim records an unknown expected digest. The fixture verifies the real Runner’s signed completion for a matching new job.
-2. Prepare a dedicated read-only policy-directory mount. Qualify ownership and host replacement visibility at D4.
-3. Check the authenticated parent at use and release, and enforce revocation. Open machine admission only after these controls qualify.
+2. Bind validated standing delegations to the private policy digest so a parent revision or removal creates a distinct job for the same commit. Existing human approvals still govern execution.
+3. Prepare a dedicated read-only policy-directory mount. Qualify ownership and host replacement visibility at D4.
+4. Check the authenticated parent at use and release, and enforce revocation. Open machine admission only after these controls qualify.
 
 The runner calls `ensure_check_run` before its policy-digest guard and can use GitHub App credentials there. The guard precedes the explicit checkout-token request, workspace preparation and commands.
 
