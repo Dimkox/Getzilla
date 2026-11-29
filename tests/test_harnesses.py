@@ -629,8 +629,13 @@ class CursorRuleTests(unittest.TestCase):
     def test_core_rule_forbids_what_agents_md_forbids(self) -> None:
         core = render(ROOT)[f'{CURSOR_OUTPUT}/00-core.mdc'].decode('utf-8')
         for required in ('`.env`', '`*.pem`', '`*.key`', 'push to `main`', 'force-push', 'merge',
-                         'humans merge', 'production', 'external write'):
+                         'production', 'external write'):
             self.assertIn(required, core)
+        self.assertIn(
+            '- Merge only with exact owner authorization, green required exact-head checks, '
+            'independent review and resolved threads; otherwise never merge.', core,
+        )
+        self.assertNotIn('humans merge', core)
 
     def test_security_rule_keeps_the_dangerous_flow_checklist(self) -> None:
         security = render(ROOT)[f'{CURSOR_OUTPUT}/10-security.mdc'].decode('utf-8')

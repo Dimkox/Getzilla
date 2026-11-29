@@ -287,7 +287,7 @@
         },
         ".codex/hooks.json": {
           "mode": 420,
-          "sha256": "6faa9119532d2ff6744bad478fe92e98b25133db463eca85d939a33ba9b82997"
+          "sha256": "b10b334ab0341d1a7f4ed4a55996db00ec9caca0029a07b7b4402df89312e46c"
         }
       }
     },
@@ -414,7 +414,7 @@
       "owned": {
         ".cursor/rules/getzilla/00-core.mdc": {
           "mode": 420,
-          "sha256": "882cfc515161119cb58b94abcd6967270aa56ad4c2d016a51b03f2fd8c8c19e3"
+          "sha256": "f96710db62b4975adfc6f8ad517bad8ac263fa9f3daf6d4c49a9a534c984e6ee"
         },
         ".cursor/rules/getzilla/10-security.mdc": {
           "mode": 420,
