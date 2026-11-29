@@ -110,7 +110,14 @@ def submit(root: Path, text: str, session_id: str | None = None, *, new_task: bo
                     and prior_owner != session):
                 raise ValueError('legacy foreign task cannot be silently adopted')
             route = continuity.normalize_route(root, route)
-        if route['session_id'] != session:
+        from . import workspace_lease
+        if workspace_lease.load(root) is not None or workspace_lease.MARKER in route:
+            continuity.state.require_route_owner(root, route)
+            if ((expected_epoch is not None and expected_epoch != route['authority_epoch'])
+                    or (expected_revision is not None and expected_revision != route['state_revision'])):
+                raise ValueError('stale task continuation')
+            continuity.state._publish_route_projections(root, route)
+        elif route['session_id'] != session:
             if not continuity._integer(expected_epoch) or not continuity._integer(expected_revision) or not continuity._identifier(request_id):
                 raise ValueError('handoff requires exact --expected-epoch, --expected-revision and --request-id')
             if (route['authority_epoch'], route['state_revision']) != (expected_epoch, expected_revision):
@@ -159,6 +166,7 @@ def submit(root: Path, text: str, session_id: str | None = None, *, new_task: bo
             route['context']['revision'] = 1
             route['context']['rejected'] = continuity._rejection(raw, event_id, 'original-bytes')
         continuity.state.set_active_route(root, route)
+        route = continuity.state.canonical_route(root, route['route_id'])
         if overflow:
             raise ValueError('scope_sync_required: original task exceeds UTF-8 byte limit; resupply exact bytes')
         return route

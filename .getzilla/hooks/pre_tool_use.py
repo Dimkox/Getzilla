@@ -790,16 +790,24 @@ def _denial_fingerprints(
     context: RootContext,
     action: str,
 ) -> tuple[str, str]:
+    authority = _owned_authority(context)
+    principal = session
+    if authority is not None and context.ledger_root is not None:
+        from getzilla.workspace_lease import load
+        lease = load(context.ledger_root)
+        if lease is not None:
+            principal = {'workspace': lease['workspace'], 'generation': lease['generation'],
+                         'epoch': lease['epoch'], 'owner': lease['owner']}
     roots = {
         'session_root': str(context.session_root) if context.session_root else None,
         'effective_root': str(context.effective_root) if context.effective_root else None,
         'resolution_status': context.resolution_status,
         # A grant recorded after a denial makes the retry a new attempt, not a blind repeat.
         'grants_sha256': _grants_digest(context),
-        'owned_authority': _owned_authority(context),
+        'owned_authority': authority,
     }
     exact = _fingerprint({
-        'session_id': session,
+        'session_id': principal,
         'tool_name': tool,
         'tool_input': input_data,
         'reason': _ledger_reason(action),
@@ -807,7 +815,7 @@ def _denial_fingerprints(
         'root_context': roots,
     })
     objective_material = {
-        'session_id': session,
+        'session_id': principal,
         'tool_name': tool,
         'reason': reason,
         'action': action,
@@ -1226,6 +1234,13 @@ def main() -> None:
         root = context.effective_root or context.session_root
         if root is not None:
             try:
+                from getzilla.agent_lifecycle import authorize_tool
+                authorize_tool(root, agent_id(payload), agent_generation(payload))
+            except Exception:
+                _deny(payload, current_tool, current_input, 'Worker authority is stale or unavailable.',
+                      context=context, action='worker-authority')
+                return
+            try:
                 from getzilla.agent_lifecycle import observe_tool
                 observe_tool(root, agent_id(payload), agent_generation(payload))
             except Exception:
@@ -1251,6 +1266,13 @@ def main() -> None:
                 else:
                     raise
         if allowed:
+            if root is not None:
+                try:
+                    from getzilla.workspace_lease import heartbeat
+                    heartbeat(root)
+                except (OSError, ValueError):
+                    # Read-only diagnostics may run without lease authority.
+                    pass
             miss = (_path_miss(current_tool, current_input, payload, root)
                     or _unread_edit(current_tool, current_input, payload, root)
                     or _serial_batch(current_tool, current_input, payload, root)

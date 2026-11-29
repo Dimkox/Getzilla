@@ -15,7 +15,8 @@ from typing import Any
 
 from . import fsx
 from .state import agent_state_path, get_active_route, get_agent_state, runtime_lock, serialized_task, route_authority_present
-from .util import dump_json, runtime_dir
+from .state import durable_json
+from .util import runtime_dir
 
 ACTIVITIES = {'idle', 'tool', 'polling', 'waiting', 'test', 'analysis', 'io', 'model'}
 CHECKPOINTS = {'contract', 'evidence', 'implementation', 'test-result', 'review-result', 'handoff'}
@@ -108,7 +109,7 @@ def _save(root: Path, state: dict, event: str, agent_id: str, record: dict, now:
         'workspace': record.get('workspace'), 'authority_epoch': record.get('authority_epoch', 0),
     })
     state['history'] = state['history'][-200:]
-    dump_json(agent_state_path(root), state)
+    durable_json(root, agent_state_path(root), state)
     return copy.deepcopy(record)
 
 
@@ -120,6 +121,21 @@ def _owned_route(root: Path) -> dict:
             raise ValueError('task authority unavailable; explicit --session with --continue is required')
         return {}
     return normalize_route(root, route)
+
+
+@serialized_task
+def authorize_tool(root: Path, agent_id: str, generation: str | None) -> None:
+    """Native child identity is a fence, separate from advisory tool activity."""
+    from . import workspace_lease
+    if agent_id == 'unknown' and generation is None:
+        return
+    if workspace_lease.load(root) is None:
+        return
+    from .continuity import _active_workers
+    record = _active_workers(root).get(agent_id)
+    if not record or not generation or record.get('lifecycle') != 'running':
+        raise ValueError('worker generation is missing or not running')
+    _matching(root, record, generation, record['route_id'], record['task_id'])
 
 
 @serialized_task
@@ -391,7 +407,7 @@ def record_terminal_report(root: Path, agent_id: str, generation: str, route_id:
                 _matching(root, record, generation, route_id, task_id)
                 record['result'] = result
                 record['reported_at'] = _now(now).isoformat(timespec='seconds')
-                dump_json(agent_state_path(root), state)
+                durable_json(root, agent_state_path(root), state)
                 return
         raise ValueError('terminal-instance-not-found')
 

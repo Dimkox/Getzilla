@@ -8,6 +8,9 @@ def _binding(route):
 
 @state.serialized_task
 def release(root):
+    from . import workspace_lease
+    if workspace_lease.release(root):
+        return
     route = state.get_active_route(root)
     if not route or route.get("session_id") != state.current_session() or route.get("status") in continuity.TERMINAL:
         return
@@ -25,6 +28,9 @@ def release(root):
 def acquire(root):
     session = state.current_session()
     if not session:
+        return
+    from . import workspace_lease
+    if workspace_lease.acquire(root):
         return
     owned = state.get_active_route(root)
     route = owned or state.discovered_route(root)
