@@ -7,6 +7,29 @@ from getzilla import agent_lifecycle, state
 
 
 class CodexRestartTests(unittest.TestCase):
+    def test_restart_rejects_release_from_an_older_route_revision(self):
+        with project_copy(git=True) as root:
+            prompt(root, "session-A", "Fix the timeout in the local parser")
+            state.bind_session("session-A")
+            self.addCleanup(state.bind_session, None)
+            code, _, err = run_hook(root, "session_end.py", {
+                "cwd": str(root), "hook_event_name": "SessionEnd", "session_id": "session-A",
+            }, harness="codex")
+            self.assertEqual(code, 0, err)
+            released = state.get_active_route(root)
+            updated = state.update_route(root, status="implementing")
+            self.assertEqual(updated["state_revision"], released["state_revision"] + 1)
+            self.assertEqual(updated["ended_session_binding"], released["ended_session_binding"])
+
+            code, _, err = run_hook(root, "session_start.py", {
+                "cwd": str(root), "hook_event_name": "SessionStart", "session_id": "session-B",
+            }, harness="codex")
+            self.assertEqual(code, 0, err)
+            self.assertEqual(state.get_active_route(root), updated)
+            self.assertEqual(updated["authority_epoch"], released["authority_epoch"])
+            write = {"file_path": str(root / "parser.py"), "content": "value = 1"}
+            self.assertTrue(denied(pre(root, "session-B", "Write", write)))
+
     def test_restart_waits_for_owner_release(self):
         with project_copy(git=True) as root:
             prompt(root, "session-A", "Fix the timeout in the local parser")
