@@ -33,10 +33,16 @@ def parser() -> argparse.ArgumentParser:
     start.add_argument('--generation')
     start.add_argument('--requirement', action='append', help='Stable typed ID of this independent implementation scope')
     for action in ('heartbeat', 'progress', 'activity', 'status-request', 'status-ack',
-                   'interrupt-request', 'interrupt-ack', 'resume', 'terminated', 'report'):
+                   'interrupt-request', 'interrupt-ack', 'resume', 'terminated', 'report', 'bind-native', 'reap'):
         command = commands.add_parser(action)
         for field in ('agent-id', 'generation', 'route-id', 'task-id'):
             command.add_argument('--' + field, required=True)
+        if action == 'bind-native':
+            command.add_argument('--owner-pid', type=int, required=True)
+            command.add_argument('--worker-pid', type=int, required=True)
+            command.add_argument('--observation-id', required=True)
+        if action == 'reap':
+            command.add_argument('--heartbeat-seconds', type=int, default=180)
         if action == 'progress':
             command.add_argument('--checkpoint', required=True, choices=sorted(CHECKPOINTS))
         if action == 'activity':
@@ -94,6 +100,14 @@ def run(args: argparse.Namespace, root: Path) -> dict | None:
     if args.action == 'start':
         scope = {'requirement_ids': tuple(args.requirement)} if args.requirement else {}
         return record_agent_start(root, args.agent_id, args.agent_type, generation=args.generation, **scope)
+    if args.action == 'bind-native':
+        from getzilla.agent_recovery import bind_native
+        return bind_native(root, args.agent_id, args.generation, args.route_id, args.task_id,
+                           owner_pid=args.owner_pid, worker_pid=args.worker_pid, observation_id=args.observation_id)
+    if args.action == 'reap':
+        from getzilla.agent_recovery import reap
+        return reap(root, args.agent_id, args.generation, args.route_id, args.task_id,
+                    heartbeat_seconds=args.heartbeat_seconds)
     if args.action == 'report':
         record_terminal_report(root, args.agent_id, args.generation, args.route_id, args.task_id, args.result,
                                report_path=args.report_path, dataset_sha256=args.dataset_sha256, dataset_path=args.dataset_path)
@@ -117,7 +131,8 @@ def main() -> int:
     try:
         root = args.root.resolve() if args.root else find_root()
         response = run(args, root)
-        if args.action not in {'watchdog', 'watch', 'progress-inspect'}:
+        # A successor may reap an abandoned instance without owning its route.
+        if args.action not in {'watchdog', 'watch', 'progress-inspect', 'reap'}:
             route_id = getattr(args, 'route_id', None) or (response or {}).get('route_id')
             if route_id:
                 from getzilla.sprint_lifecycle import flush_after_scope

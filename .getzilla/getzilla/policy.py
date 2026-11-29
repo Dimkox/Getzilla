@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from pathlib import Path
+import shlex
 from typing import Any
 
 from . import _policy_legacy as _legacy
@@ -144,6 +145,30 @@ def _shell_mutation(
     return protected_targets, opaque
 
 
+def _reap_command(root: Path, event: dict[str, Any], directory: Path | None) -> bool:
+    """Admit only a literal recovery invocation; the API rechecks all mutable evidence."""
+    from .agent_lifecycle import IDENTITY
+    value = event.get('tool_input')
+    if (event.get('tool_name') != 'Bash' or directory != root or not state.current_session()
+            or not isinstance(value, dict) or not isinstance(value.get('command'), str)):
+        return False
+    command = value['command']
+    if len(command) > 1024:
+        return False
+    try:
+        argv = shlex.split(command)
+    except ValueError:
+        return False
+    # Raw equality excludes quotes, escapes, wrappers and whitespace shell syntax.
+    if (command != ' '.join(argv) or len(argv) not in {11, 13}
+            or argv[:3] != ['python3', 'scripts/getzilla_agent.py', 'reap']
+            or argv[3:11:2] != ['--agent-id', '--generation', '--route-id', '--task-id']
+            or any(token == 'unknown' or not IDENTITY.fullmatch(token) for token in argv[4:11:2])):
+        return False
+    return len(argv) == 11 or (argv[11] == '--heartbeat-seconds' and len(argv[12]) <= 5
+                              and argv[12].isascii() and argv[12].isdigit() and 1 <= int(argv[12]) <= 86400)
+
+
 def _evaluate_pre_tool(
     root: Path, event: dict[str, Any], *, execution_cwd: object = _UNSPECIFIED_CWD,
 ) -> tuple[bool, str | None]:
@@ -155,10 +180,11 @@ def _evaluate_pre_tool(
     trusted, reason = check_tool_trust(root, event)
     if not trusted:
         return False, reason
+    recovery_control = _reap_command(root, event, directory)
     try:
         route = _legacy.get_active_route(root)
         if route is None and state.route_authority_present(root):
-            if event.get('tool_name') not in {'Read', 'Glob', 'Grep', 'LS', 'ListDirectory'}:
+            if event.get('tool_name') not in {'Read', 'Glob', 'Grep', 'LS', 'ListDirectory'} and not recovery_control:
                 found = state.discovered_route(root) or {}
                 return False, (
                     'execution_store_unavailable: canonical task authority cannot be observed. '
@@ -167,7 +193,7 @@ def _evaluate_pre_tool(
                     f"route={found.get('route_id')!r}, owner={found.get('session_id')!r}. "
                     "Inspect from the owner terminal: python3 scripts/getzilla_route.py --show --json"
                 )
-        if route and 'execution_store_required' in route:
+        if route and 'execution_store_required' in route and not recovery_control:
             from .execution import hook_stop_reason
             stopped = hook_stop_reason(root, event)
             if stopped is not None:
@@ -265,6 +291,8 @@ def _intake_effect(root: Path, event: dict[str, Any], execution_cwd: object) -> 
         targets,opaque = _shell_mutation(root,command,['*'],execution_cwd=_execution_directory(root,execution_cwd))
         if targets or opaque:
             return True
+        if _reap_command(root, event, _execution_directory(root, execution_cwd)):
+            return False
         commands = _legacy._simple_commands(command)
         if len(commands)==1 and commands[0]:
             argv = commands[0]

@@ -578,6 +578,28 @@ def _control_view(registry, route):
             'evidence_authority': False}
 
 
+def reap_block_reason(root, route):
+    """Read known attempts without clearing stop or asserting global quiescence."""
+    try:
+        try:
+            registry = store.load_registry(root)
+        except store.RegistryError as error:
+            if error.code == 'registry_not_found' and 'execution_store_required' not in route:
+                return None
+            raise
+        if 'execution_store_required' in route:
+            _required_registry(root, route, registry)
+        for record in registry['records'].values():
+            if record['owner']['logical_task_id'] == continuity.task_identity(route) and (
+                    record['execution_status'] not in store.TERMINAL
+                    or record['cleanup_status'] not in {'confirmed', 'not_required'}
+                    or record['operation_outcome'] == 'unknown'):
+                return 'execution-cleanup-unconfirmed'
+        return None
+    except (OSError, ValueError, KeyError, TypeError):
+        return 'execution-store-unavailable'
+
+
 @state.serialized_task
 def control_status(root, caller):
     route = _controller(root, caller)
