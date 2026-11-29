@@ -6,6 +6,7 @@ import json
 import os
 from pathlib import Path
 import sys
+import time
 import unittest
 from unittest import mock
 
@@ -229,7 +230,7 @@ class EconomicsProtectedReaderTests(unittest.TestCase):
                 self.assertEqual(result["decision"], "indeterminate")
 
     def test_canonical_conflict_is_not_counted_and_concurrent_census_change_refuses(self):
-        from getzilla.economics_reader import local_report_reader, is_protected_report
+        from getzilla.economics_reader import local_report_reader, is_protected_report, ProtectedReport
 
         with project_copy(git=True, minimal_runtime=True) as root:
             route = self.fixture.setup_native(root)
@@ -241,9 +242,28 @@ class EconomicsProtectedReaderTests(unittest.TestCase):
             with (root / ".getzilla/runtime/metrics.jsonl").open("a") as output:
                 output.write(json.dumps(changed) + "\n")
             with local_report_reader(root) as handle:
+                started = time.monotonic()
                 result = route_metrics.read_report(query, handle=handle)
-                self.assertTrue(is_protected_report(result, handle=handle))
-                value = result.as_dict()
+                read_seconds = time.monotonic() - started
+                value = result.as_dict() if type(result) in (ProtectedReport, route_metrics.ReportResult) else {}
+                reason = value.get("reason")
+                if reason not in {"input_limit", "input_unavailable", "snapshot_unavailable",
+                                  "protected_read_unavailable", "invalid_report_query"}:
+                    reason = "unclassified"
+                self.assertTrue(
+                    type(result) is ProtectedReport
+                    and value.get("qualification") == "native_local_protected_read"
+                    and value.get("report", {}).get("status") == "partial",
+                    f"stage=initial-read reason={reason} read_s={read_seconds:.6f}",
+                )
+                started = time.monotonic()
+                protected = is_protected_report(result, handle=handle)
+                recheck_seconds = time.monotonic() - started
+                self.assertTrue(
+                    protected,
+                    f"stage=fresh-recheck reason=unclassified read_s={read_seconds:.6f} "
+                    f"recheck_s={recheck_seconds:.6f}",
+                )
                 self.assertIn("conflicted", value["source_coverage"]["gaps"])
                 self.assertFalse(value["report"]["coverage"]["complete"])
                 self.assertFalse(value["report"]["tasks"][0]["usage"])
