@@ -17,12 +17,12 @@ KEY = 'workspace_lease'
 MARKER = 'workspace_lease_required'
 
 
-def _ledger(root, *, anchor=None):
+def _ledger(root, *, anchor=None, private=True):
     path = state.agent_state_path(root)
-    if not state._present(root, path, anchor):
+    if not state._present(root, path, anchor, private=private):
         return {'active': {}, 'history': []}
     try:
-        value = state._route_document(root, path, anchor=anchor)
+        value = state._route_document(root, path, anchor=anchor, private=private)
         if not isinstance(value.get('active'), dict) or not isinstance(value.get('history'), list):
             raise ValueError('invalid worker ledger')
         return value
@@ -60,9 +60,25 @@ def _validate(root, lease, *, anchor=None):
         _matches(lease, pending['target'])
 
 
-def load(root, *, anchor=None):
-    ledger = _ledger(root, anchor=anchor)
+def load(root, *, anchor=None, private=True):
+    ledger = _ledger(root, anchor=anchor, private=private)
     if KEY not in ledger:
+        # The workspace projection and its canonical route retain the monotone
+        # requirement when the worker ledger disappears. An older session
+        # pointer must never restore the preceding unleased protocol.
+        path = state._runtime(root) / 'active-route.json'
+        if state._present(root, path, anchor, private=private):
+            locator = state._route_document(root, path, anchor=anchor, private=private)
+            if MARKER in locator:
+                raise ValueError('required workspace lease is missing')
+            route_id = locator.get('route_id')
+            if not isinstance(route_id, str) or not state._ROUTE_ID.fullmatch(route_id):
+                raise ValueError('workspace lease discovery unavailable')
+            canonical = state._runtime(root) / 'routes' / f'{route_id}.json'
+            if state._present(root, canonical, anchor, private=private):
+                route = state.canonical_route(root, route_id, anchor=anchor, private=private)
+                if MARKER in route:
+                    raise ValueError('required workspace lease is missing')
         return None
     lease = ledger[KEY]
     _validate(root, lease, anchor=anchor)
@@ -77,9 +93,7 @@ def _matches(lease, route):
         raise ValueError('workspace lease route or epoch changed')
 
 
-def require_current(root, route, *, anchor=None):
-    """Fence a captured task generation without granting any caller authority."""
-    lease = load(root, anchor=anchor)
+def _current(lease, route):
     if lease is None:
         if MARKER in route:
             raise ValueError('required workspace lease is missing')
@@ -90,6 +104,11 @@ def require_current(root, route, *, anchor=None):
     return lease
 
 
+def require_current(root, route, *, anchor=None):
+    """Fence a captured task generation without granting any caller authority."""
+    return _current(load(root, anchor=anchor), route)
+
+
 def require_owner(root, route, *, anchor=None):
     """Return whether native lease authority applies; never use session text as proof."""
     lease = require_current(root, route, anchor=anchor)
@@ -98,6 +117,18 @@ def require_owner(root, route, *, anchor=None):
     if not _same_holder(lease, native_owner.observe(root)):
         raise ValueError(f"workspace owned by {lease['owner']['name']}; current holder proof required")
     return True
+
+
+def initial_owner(root, anchor):
+    """Admit only owner initialization before private runtime modes exist."""
+    lease = load(root, anchor=anchor, private=False)
+    if lease is None:
+        return None
+    route = state.canonical_route(root, lease['route_id'], anchor=anchor, private=False)
+    _current(lease, route)
+    if not _same_holder(lease, native_owner.observe(root)):
+        raise ValueError(f"workspace owned by {lease['owner']['name']}; current holder proof required")
+    return route
 
 
 def selected(root, lease, *, anchor=None):

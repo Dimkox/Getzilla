@@ -841,11 +841,17 @@ def submit(root: Path, caller: CallerContext, request: SubmitRequest, *, backend
         provisioned, control = _required_registry(root, route)
         if control['stopped']:
             raise ExecutionError('execution_stopped')
+        from .workspace_lease import MARKER
+        # A transport rotation retains the same effect namespace and deadline.
+        # The diagnostic session remains the session that submitted the work.
+        principal = caller.session_id
+        if MARKER in route:
+            principal = _digest(['lease', route[MARKER]['generation'], caller.authority_epoch])
         owner = {'workspace': caller.workspace, 'project': hashlib.sha256(caller.workspace.encode()).hexdigest(),
                  'session_id': caller.session_id, 'route_id': caller.route_id, 'logical_task_id': caller.logical_task_id,
                  'change_id': route.get('change_id'), 'authority_epoch': caller.authority_epoch,
                  'principal_kind': 'agent' if caller.agent_id else 'session',
-                 'principal_id': caller.agent_id or caller.session_id, 'agent_id': caller.agent_id,
+                 'principal_id': caller.agent_id or principal, 'agent_id': caller.agent_id,
                  'agent_generation': caller.agent_generation, 'run_id': None}
         intent = _digest([owner['workspace'], owner['principal_kind'], owner['principal_id'],
                           owner['logical_task_id'], request.intent_key])

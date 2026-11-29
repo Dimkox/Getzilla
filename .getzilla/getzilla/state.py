@@ -432,12 +432,12 @@ def serialized_task(function):
     return wrapped
 
 
-def _route_document(root: Path, path: Path, *, limit: int = 1_048_576, anchor=None) -> dict[str, Any]:
+def _route_document(root: Path, path: Path, *, limit: int = 1_048_576, anchor=None, private=True) -> dict[str, Any]:
     from .package_status import read_package_file
     from .spec import _pairs_object, _reject_constant
     if anchor is not None:
         anchor.check_root(root)
-    raw = (anchor.read(path.relative_to(root).as_posix(), limit) if anchor is not None
+    raw = (anchor.read(path.relative_to(root).as_posix(), limit, private=private) if anchor is not None
            else read_package_file(root, path.relative_to(root).as_posix(), limit=limit))
     from .native_state_snapshot import metadata_limit,decode
     allocated = metadata_limit(path.relative_to(root))
@@ -449,21 +449,21 @@ def _route_document(root: Path, path: Path, *, limit: int = 1_048_576, anchor=No
     return value
 
 
-def canonical_route(root: Path, route_id: str, *, anchor=None) -> dict[str, Any]:
+def canonical_route(root: Path, route_id: str, *, anchor=None, private=True) -> dict[str, Any]:
     from .continuity import validate_route
     if not isinstance(route_id, str) or not _ROUTE_ID.fullmatch(route_id):
         raise ValueError('invalid-route-id')
-    route = _route_document(root, _runtime(root) / 'routes' / f'{route_id}.json', anchor=anchor)
+    route = _route_document(root, _runtime(root) / 'routes' / f'{route_id}.json', anchor=anchor, private=private)
     if route.get('route_id') != route_id:
         raise ValueError('canonical-route-mismatch')
     validate_route(root, route, anchor=anchor)
     return route
 
 
-def _present(root, path, anchor=None):
+def _present(root, path, anchor=None, *, private=True):
     if anchor is not None:
         anchor.check_root(root)
-    return anchor.exists(path.relative_to(root)) if anchor is not None else path.exists() or path.is_symlink()
+    return anchor.exists(path.relative_to(root), private=private) if anchor is not None else path.exists() or path.is_symlink()
 
 
 def _torn_route_read(error: BaseException) -> bool:

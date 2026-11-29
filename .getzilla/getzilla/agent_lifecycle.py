@@ -124,10 +124,10 @@ def _owned_route(root: Path) -> dict:
 
 
 @serialized_task
-def authorize_tool(root: Path, agent_id: str, generation: str | None) -> None:
+def authorize_tool(root: Path, agent_id: str, generation: str | None, *, child=False) -> None:
     """Native child identity is a fence, separate from advisory tool activity."""
     from . import workspace_lease
-    if agent_id == 'unknown' and generation is None:
+    if agent_id == 'unknown' and generation is None and not child:
         return
     if workspace_lease.load(root) is None:
         return

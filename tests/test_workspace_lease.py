@@ -10,6 +10,8 @@ import subprocess
 import json
 import unittest
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import chdir
+from functools import partial
 from threading import Barrier
 from unittest.mock import patch
 
@@ -293,9 +295,10 @@ class WorkspaceLeaseTests(unittest.TestCase):
             self.acquire()
         self.assertEqual(self.canonical()['task'], changed['task'])
 
-    def _hook_write(self, worker=None, generation=None):
-        sys.path.insert(0, str(PROJECT / '.getzilla/hooks'))
-        self.addCleanup(sys.path.remove, str(PROJECT / '.getzilla/hooks'))
+    def _hook_write(self, worker=None, generation=None, **identity):
+        self.enterContext(patch.dict(sys.modules))
+        sys.modules.pop('_lib', None)
+        self.enterContext(patch.object(sys, 'path', [str(PROJECT / '.getzilla/hooks'), *sys.path]))
         spec = importlib.util.spec_from_file_location('lease_pre_tool', PROJECT / '.getzilla/hooks/pre_tool_use.py')
         module = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(module)
@@ -305,6 +308,7 @@ class WorkspaceLeaseTests(unittest.TestCase):
             payload['agent_id'] = worker
         if generation is not None:
             payload['agent_generation'] = generation
+        payload.update(identity)
         emitted = []
         with patch.object(module, '_read_tool_payload', return_value=payload), patch.object(module, 'emit', side_effect=emitted.append):
             module.main()
@@ -337,18 +341,47 @@ class WorkspaceLeaseTests(unittest.TestCase):
         agent_lifecycle.start_agent(self.root, 'worker-1', 'general_implementer')
         self.assertEqual(self._hook_write('worker-1'), 'deny')
 
-    def test_worker_epoch_fences_heartbeat_ack_resume_and_terminal_report(self):
+    def test_child_role_without_identity_never_becomes_root(self):
         self.acquire()
-        worker = agent_lifecycle.start_agent(self.root, 'worker-1', 'repo_explorer')
-        identity = (self.root, 'worker-1', worker['generation'], worker['route_id'], worker['task_id'])
-        worker = agent_lifecycle.update_agent(*identity, 'interrupt-request')
+        agent_lifecycle.start_agent(self.root, 'worker-1', 'general_implementer')
         self._epoch_only_fence()
         before = state.agent_state_path(self.root).read_bytes()
-        for action in ('heartbeat', 'interrupt-ack', 'resume'):
+        for key in ('agent_type', 'agentType', 'subagent_type', 'subagentType'):
+            with self.subTest(key=key):
+                self.assertEqual(self._hook_write(**{key: 'general_implementer'}), 'deny')
+                self.assertEqual(state.agent_state_path(self.root).read_bytes(), before)
+
+    def test_worker_epoch_fences_heartbeat_ack_resume_and_terminal_report(self):
+        self.acquire()
+        operations = []
+        for action in ('heartbeat', 'interrupt-ack', 'resume', 'report'):
+            name = 'worker-' + action
+            worker = agent_lifecycle.start_agent(self.root, name, 'repo_explorer')
+            identity = (self.root, name, worker['generation'], worker['route_id'], worker['task_id'])
+            arguments = {}
+            if action in {'interrupt-ack', 'resume'}:
+                requested = agent_lifecycle.update_agent(*identity, 'interrupt-request')
+                arguments = {'request_id': requested['interrupt_request']['request_id']}
+                if action == 'resume':
+                    agent_lifecycle.update_agent(*identity, 'interrupt-ack', **arguments)
+                    arguments = {}
+            if action == 'report':
+                self.assertTrue(agent_lifecycle.stop_agent(self.root, name, 'repo_explorer',
+                                                           generation=worker['generation'], final=True))
+                operation = partial(agent_lifecycle.record_terminal_report, *identity, result='completed')
+            else:
+                operation = partial(agent_lifecycle.update_agent, *identity, action, **arguments)
+            # Prove each operation is valid, then restore that exact fixture so
+            # the epoch is the only changed precondition in the refusal check.
+            before = state.get_agent_state(self.root)
+            operation()
+            state.durable_json(self.root, state.agent_state_path(self.root), before)
+            operations.append((action, operation))
+        self._epoch_only_fence()
+        before = state.agent_state_path(self.root).read_bytes()
+        for action, operation in operations:
             with self.subTest(action=action), self.assertRaises(ValueError):
-                agent_lifecycle.update_agent(*identity, action, request_id=worker['interrupt_request']['request_id'])
-        with self.assertRaises(ValueError):
-            agent_lifecycle.record_terminal_report(*identity, result='completed')
+                operation()
         self.assertEqual(state.agent_state_path(self.root).read_bytes(), before)
 
     def test_execution_survives_transport_rotation_and_records_real_transport(self):
@@ -366,7 +399,54 @@ class WorkspaceLeaseTests(unittest.TestCase):
         self.assertEqual(execution.get(self.root, renewed, view['execution_id'])['execution_id'], view['execution_id'])
         self.assertEqual(execution.get(self.root, caller, view['execution_id'])['execution_id'], view['execution_id'])
         self.assertEqual(execution.restore(self.root)['unavailable'], 0)
+        repeated = execution.submit(self.root, execution.trusted_caller(self.root), request, backend=backend)
+        self.assertEqual(repeated['execution_id'], view['execution_id'])
+        self.assertEqual(repeated['deadline'], view['deadline'])
+        self.assertEqual(repeated['owner']['session_id'], 'transport-A')
+        from getzilla.execution_store import load_registry
+        self.assertEqual(len(load_registry(self.root)['records']), 1)
         self.assertEqual(backend.calls, 1)
+
+    def test_missing_ledger_cannot_reactivate_a_prior_unleased_route(self):
+        old = copy.deepcopy(self.route)
+        self.observer.return_value = None
+        state.bind_session('transport-B')
+        other = copy.deepcopy(self.route)
+        other.update(route_id='second-route', logical_task_id='task:second',
+                     session_id='transport-B', origin_session_id='transport-B')
+        state.set_active_route(self.root, other)
+        self.acquire(self.b)
+        state.agent_state_path(self.root).unlink()
+        state.bind_session('transport-A')
+        self.observer.return_value = None
+        before = state.canonical_route(self.root, old['route_id'])
+        self.assertIsNone(state.get_active_route(self.root))
+        with self.assertRaises(ValueError):
+            state.require_route_owner(self.root, old)
+        with self.assertRaises(ValueError):
+            state.update_route(self.root, status='ready')
+        self.assertEqual(state.canonical_route(self.root, old['route_id']), before)
+        self.assertFalse(state.agent_state_path(self.root).exists())
+
+    @unittest.skipUnless(os.name == 'posix', 'native private initialization is POSIX-only')
+    def test_initial_owner_can_initialize_normal_modes_without_admitting_private_reads(self):
+        from getzilla.observation_privacy import initial_owner
+        from getzilla.trace_storage import native_root
+        self.observer.return_value = None
+        self.route['route_id'] = '123456789abc'
+        activate_owned_route(self.root, self.route)
+        for leased in (False, True):
+            if leased:
+                self.acquire()
+            else:
+                self.observer.return_value = None
+            runtime = self.root / '.getzilla/runtime'
+            runtime.chmod(0o755)
+            with self.subTest(leased=leased), chdir(self.root), native_root(self.root) as anchor:
+                self.assertEqual(initial_owner(self.root, anchor), self.canonical())
+                with self.assertRaises(ValueError):
+                    state.require_route_owner(self.root, anchor=anchor)
+            self.observer.return_value = self.a
 
     def test_worker_execution_never_refreshes_generation_from_agent_name(self):
         from getzilla import execution
@@ -416,8 +496,9 @@ class WorkspaceLeaseTests(unittest.TestCase):
 
     def test_circuit_breaker_does_not_reset_on_transport_rotation(self):
         self.acquire()
-        sys.path.insert(0, str(PROJECT / '.getzilla/hooks'))
-        self.addCleanup(sys.path.remove, str(PROJECT / '.getzilla/hooks'))
+        self.enterContext(patch.dict(sys.modules))
+        sys.modules.pop('_lib', None)
+        self.enterContext(patch.object(sys, 'path', [str(PROJECT / '.getzilla/hooks'), *sys.path]))
         spec = importlib.util.spec_from_file_location('lease_breaker_hook', PROJECT / '.getzilla/hooks/pre_tool_use.py')
         module = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(module)
