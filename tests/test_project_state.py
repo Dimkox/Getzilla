@@ -11,6 +11,8 @@ from pathlib import Path
 
 
 ROOT = Path(__file__).resolve().parents[1]
+# The previous full START_HERE.md, kept as dated history when the entrypoint was shortened.
+START_HERE_HISTORY = ROOT / "engineering/runbooks/start-here-history.md"
 # This module also runs alone under isolated unittest discovery in Trust CI.
 sys.path.insert(0, str(ROOT / "factory" / "src"))
 CURRENT_CHECK = "adaptive-trust-ci/verified@06ecf1c875bc"
@@ -197,7 +199,7 @@ class ProjectStateTests(unittest.TestCase):
             self.assertIn('exact-head', document)
             self.assertIn('engineering/changes/20261004-task-b25860', readme)
         self.assertNotIn('20261002-assemble-2-1-1', active_line)
-        self.assertIn('Historical core observation', start)
+        self.assertIn('Historical core observation', START_HERE_HISTORY.read_text(encoding='utf-8'))
         self.assertIn('Historical pre-publication core observation', readme)
 
     def test_historical_published_v211_preserves_observed_remote_release(self) -> None:
@@ -271,8 +273,24 @@ class ProjectStateTests(unittest.TestCase):
         reconciliation = continuation['issue_reconciliation']
         self.assertEqual((reconciliation['closed'], reconciliation['open']), (17, 51))
         self.assertEqual(reconciliation['closed'] + reconciliation['open'], len(continuation['issues']))
-        for issue in ('#461', '#477', '#450', '#478'):
-            self.assertIn(issue, continuation['next_action'])
+        # The snapshot route went stale once (#461/#477/#450/#478 closed after it was written).
+        # Current work now comes from a named live source, with an explicit unreadable outcome.
+        live = continuation['live_work_source']
+        self.assertEqual((live['kind'], live['issue']), ('github_issue', 563))
+        self.assertEqual(live['url'], 'https://github.com/Dimkox/Getzilla/issues/563')
+        self.assertIn('unconfirmed', live['if_unreadable'])
+        self.assertIn('live_work_source', continuation['next_action'])
+        self.assertIn('unconfirmed', continuation['next_action'])
+        superseded = continuation['superseded_snapshot_route']
+        self.assertEqual(superseded['issues'], [461, 477, 450, 478])
+        self.assertTrue(superseded['status'].startswith('Superseded.'))
+        start = (ROOT / 'START_HERE.md').read_text(encoding='utf-8')
+        current_work = _section(start, 'Find the current work')
+        for needle in ('live_work_source', '#563', 'unconfirmed'):
+            self.assertIn(needle, current_work)
+        for issue in superseded['issues']:
+            self.assertNotIn(f'#{issue}', continuation['next_action'])
+            self.assertNotIn(f'#{issue}', start)
         finished = state['historical_pr79_continuation']
         self.assertEqual((finished['issue'], finished['pull_request'], finished['route_id']), (72, 79, '43786cadd549'))
         self.assertTrue((ROOT / finished['change_package'] / 'brief.md').is_file())
@@ -283,7 +301,7 @@ class ProjectStateTests(unittest.TestCase):
         packages = (ROOT / 'packages/README.md').read_text()
         reference = (ROOT / 'docs/REFERENCE.md').read_text()
         roadmap = (ROOT / 'DARK_FACTORY_ROADMAP.md').read_text()
-        self.assertIn('`historical_v2_1_1_published_release`: PR #238', bootstrap)
+        self.assertIn('`historical_v2_1_1_published_release`: PR #238', START_HERE_HISTORY.read_text())
         self.assertIn('Published `2.0.18` uses its immutable entry in `prior_published_releases`', packages)
         self.assertIn('## Bounded local M8', reference)
         self.assertIn('docs/REFERENCE.md#bounded-local-m8', bootstrap)
@@ -824,6 +842,7 @@ class ProjectStateTests(unittest.TestCase):
         surfaces = (
             'docs/REFERENCE.md',
             'START_HERE.md',
+            'engineering/runbooks/start-here-history.md',
             'packages/README.md',
             'PROJECT_STATE.json',
             'DARK_FACTORY_ROADMAP.md',
@@ -894,6 +913,7 @@ class ProjectStateTests(unittest.TestCase):
             ROOT / "engineering/changes/20260831-implement-a-new-m4-application-feature-on-exact-b7f288/brief.md",
             ROOT / "engineering/changes/20260831-implement-a-new-m4-application-feature-on-exact-b7f288/release.md",
             ROOT / "engineering/changes/20260831-implement-a-new-m4-application-feature-on-exact-b7f288/rollback.md",
+            START_HERE_HISTORY,
         ]
         for path in current_docs:
             text = path.read_text(encoding="utf-8")
@@ -1067,9 +1087,11 @@ class ProjectStateTests(unittest.TestCase):
             self.assertNotIn("adaptive-trust-ci/verified@6737355947c2", section)
 
         start_here = (ROOT / "START_HERE.md").read_text(encoding="utf-8")
-        self.assertIn("PR #19", start_here)
-        self.assertIn("delivered", start_here)
-        self.assertNotRegex(start_here, r"open PRs[^.;\n]*#19")
+        history = START_HERE_HISTORY.read_text(encoding="utf-8")
+        self.assertIn("PR #19", history)
+        self.assertIn("delivered", history)
+        for document in (start_here, history):
+            self.assertNotRegex(document, r"open PRs[^.;\n]*#19")
 
     def test_runtime_observations_are_source_bound_without_promoting_qualification(self) -> None:
         state = self.state

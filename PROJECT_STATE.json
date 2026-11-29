@@ -111,7 +111,26 @@
       "reason": "The L5 runtime is not installed. There is no separate server and paid provider calls are not needed."
     },
     "delivered_since_published_release": "Release PR #425 is published. The remaining 51 issues are prioritized backlog.",
-    "next_action": "Triage the 20 secret matches (#461), require changed-file secret scanning in Linux (#477), present the source-hash design for owner decision (#450), then align local PR verification with hosted CI (#478).",
+    "next_action": "Do not act on this dated snapshot alone. Fetch main and read the live work source named in live_work_source (L5 program #563). Take its first unchecked T-task whose issue is open, and report the source, the time read, the branch or PR, the next step and any blocker. If the live source cannot be read, report observed_at and treat the next work as unconfirmed.",
+    "live_work_source": {
+      "kind": "github_issue",
+      "issue": 563,
+      "url": "https://github.com/Dimkox/Getzilla/issues/563",
+      "selection_rule": "first unchecked T-task whose issue is open; check open pull requests and drafts for it",
+      "if_unreadable": "Say that the live source could not be read, give the snapshot observed_at date, mark the next work as unconfirmed and ask the owner before starting unrequested work.",
+      "recorded_at": "2026-11-29",
+      "recorded_from_main_sha": "8b83b97aab11ee24f4f4546d8cf2db4a81275daf"
+    },
+    "superseded_snapshot_route": {
+      "next_action": "Triage the 20 secret matches (#461), require changed-file secret scanning in Linux (#477), present the source-hash design for owner decision (#450), then align local PR verification with hosted CI (#478).",
+      "issues": [
+        461,
+        477,
+        450,
+        478
+      ],
+      "status": "Superseded. The 2026-11-29 harness handoff reported all four issues closed on 2026-11-26. Re-check them on GitHub before citing their state."
+    },
     "checked_head": "c20dbf39779212eb995b7389079769d1644157e7",
     "merge_commit": "bf82ca5c7c26331baa7e86d947057d56179cc753",
     "release_published": true,
