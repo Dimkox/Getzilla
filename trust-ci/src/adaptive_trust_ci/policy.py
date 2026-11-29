@@ -5,11 +5,11 @@ import hashlib
 import json
 import math
 import re
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass, fields
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Iterable, Mapping
 
-from .models import canonical_json, require_digest, require_repository
+from .models import canonical_json, parse_datetime, require_digest, require_repository
 
 if TYPE_CHECKING:
     from .operator_policy_file import OperatorPolicyFile
@@ -204,6 +204,55 @@ class HoldoutSpec:
 
 
 @dataclass(frozen=True)
+class _StandingDelegation:
+    policy_id: str
+    scope: str
+    revision: int
+    pr_number: int
+    principal: str
+    repository: str
+    base_sha: str
+    head_sha: str
+    action: str
+    expires_at: str
+
+    @classmethod
+    def parse(cls, raw: Any, repository: str) -> '_StandingDelegation':
+        if not isinstance(raw, Mapping) or raw.keys() != {field.name for field in fields(cls)}:
+            raise PolicyError('standing delegation requires exactly the supported fields')
+        token = r'[A-Za-z0-9._:-]{1,128}'
+        for key, pattern in (('policy_id', token), ('scope', token), ('principal', r'[0-9a-f]{16}'),
+                             ('base_sha', r'[0-9a-f]{40}'), ('head_sha', r'[0-9a-f]{40}')):
+            if not isinstance(raw[key], str) or not re.fullmatch(pattern, raw[key]):
+                raise PolicyError(f'invalid standing delegation {key}')
+        for key in ('revision', 'pr_number'):
+            if type(raw[key]) is not int or not 1 <= raw[key] <= 2147483647:
+                raise PolicyError(f'invalid standing delegation {key}')
+        repo = raw['repository']
+        if not isinstance(repo, str) or len(repo) > 256 or repo != repository:
+            raise PolicyError('invalid standing delegation repository')
+        if type(raw['action']) is not str or raw['action'] != 'review':
+            raise PolicyError('standing delegation action must be review')
+        stamp = raw['expires_at']
+        if not isinstance(stamp, str) or len(stamp) > 64:
+            raise PolicyError('invalid standing delegation expiry')
+        try:
+            if require_repository(repo) != repo or len(stamp.encode('utf-8')) > 64:
+                raise ValueError('invalid repository or expiry')
+            expiry = parse_datetime(stamp).isoformat()
+        except (ValueError, OverflowError) as exc:
+            raise PolicyError('invalid standing delegation repository or expiry') from exc
+        return cls(**{**raw, 'expires_at': expiry})
+
+
+def _parent_list(data: Mapping[str, Any]) -> list[Any]:
+    parents = data.get('standing_delegations', [])
+    if type(parents) is not list or len(parents) > 16:
+        raise PolicyError('standing_delegations must be a list of at most 16 parents')
+    return parents
+
+
+@dataclass(frozen=True)
 class Policy:
     schema_version: int
     allowed_repositories: tuple[str, ...]
@@ -222,6 +271,7 @@ class Policy:
     digest: str
     # Set only for catalog owner profiles: every repository of this owner.
     owner_scope: str | None = None
+    standing_delegations: tuple[_StandingDelegation, ...] = ()
 
     @classmethod
     def load(cls, path: Path) -> 'Policy':
@@ -263,6 +313,15 @@ class Policy:
         parsed_rules = tuple(ApprovalRule.from_dict(item) for item in rules_raw if isinstance(item, Mapping))
         if len(parsed_rules) != len(rules_raw):
             raise PolicyError('every approval rule must be an object')
+        raw_parents = _parent_list(data)
+        if raw_parents and (len(repositories) != 1 or owner_scope is not None
+                            or 'repository_profiles' in data or 'owner_profiles' in data
+                            or not any(rule.authority_source == 'operator-standing-delegation-v2' for rule in parsed_rules)):
+            raise PolicyError('standing delegations require one explicitly marked legacy repository')
+        parents = sorted((_StandingDelegation.parse(raw, repositories[0]) for raw in raw_parents),
+                         key=lambda parent: parent.policy_id)
+        if len({parent.policy_id for parent in parents}) != len(parents):
+            raise PolicyError('standing delegation policy IDs must be unique')
         holdout = HoldoutSpec.from_dict(holdout_raw)
         all_names = [item.name for item in parsed_commands] + [item.name for item in holdout.commands]
         if len(set(all_names)) != len(all_names):
@@ -294,6 +353,9 @@ class Policy:
             'holdout': holdout.to_dict(),
             'approval_rules': [item.to_dict() for item in parsed_rules],
         }
+        # Historical policies never included an empty parent list in their digest.
+        if parents:
+            normalized['standing_delegations'] = [asdict(parent) for parent in parents]
         all_commands = (*parsed_commands, *holdout.commands)
         if any(command.attest_argv for command in all_commands):
             environment_names = set(normalized['allowed_environment'])
@@ -318,6 +380,7 @@ class Policy:
             approval_rules=parsed_rules,
             digest=digest,
             owner_scope=owner_scope,
+            standing_delegations=tuple(parents),
         )
 
     @property
@@ -382,6 +445,8 @@ class PolicyCatalog:
         if 'repository_profiles' not in data and 'owner_profiles' not in data:
             return cls.from_policy(Policy.from_dict(data))
 
+        if _parent_list(data):
+            raise PolicyError('standing delegations cannot be inherited by catalog profiles')
         if any(key in data for key in ('allowed_repositories', 'commands', 'holdout')):
             raise PolicyError('mixed legacy and repository profile policy forms are forbidden')
         profiles_raw = data.get('repository_profiles', [])
