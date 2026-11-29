@@ -53,3 +53,15 @@ A clean clone holds all source, contracts, roadmap, durable change artifacts, ru
 ## No chat dependency
 
 A new agent must be able to continue from GitHub alone. Before you end a session, commit each decision, blocker, milestone handoff or non-secret operational fact that the next agent needs to the repository or the active pull request. Chat is the lowest-priority source of truth.
+
+## Session takeover
+
+Codex CLI can report one session in `/status` and send another in a tool hook.
+When the harness supplies top-level `thread_id`, the hooks select the same
+task identity across turns. A different thread must acquire its own authority.
+
+From the owner terminal, inspect the route with
+`python3 scripts/getzilla_route.py --show --json`. For an idle, versioned
+route, use the existing handoff with its current epoch and revision:
+`python3 scripts/getzilla_route.py --continue ROUTE --session NEW_OWNER --expected-epoch E --expected-revision R --request-id REQUEST --json`.
+Legacy routes and running workers require separate recovery.
