@@ -428,6 +428,8 @@ class SourceWorkflowSmokeTests(unittest.TestCase):
         self.assertEqual(job['runs-on'], 'windows-latest')
         step = next(item for item in job['steps'] if item.get('name') == 'Windows-ported tests')
         modules = set(step['run'].split())
+        late_registry = 'tests.test_execution_store.LateRegistryObservationTests'
+        self.assertEqual(step['run'].split().count(late_registry), 1)
         existing = {'tests.test_fsx', 'tests.test_install_scripts', 'tests.test_workflow_sources',
                     'tests.test_ci_gate', 'tests.test_review_source', 'tests.test_neutral_hooks'}
         native = {'tests.test_windows_snapshot_store', 'tests.test_windows_hook_launchers',
