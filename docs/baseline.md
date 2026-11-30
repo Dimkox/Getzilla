@@ -2,14 +2,16 @@
 
 Every Getzilla install has the same baseline, with no option to skip any part of it:
 
-| Part | What | Pinned by |
-|---|---|---|
-| Security | OSV CVE database, OpenGrep scanner with Getzilla rules | OpenGrep version and SHA-256 in `updater.py` |
-| Superpowers | skills for brainstorming, plans, TDD, debugging, review | tag + commit in `toolchain.json` |
-| BMAD | `_bmad/` method files and the agent's BMAD skills | full source commit, dependency lock, fixed generation command and asset hash |
-| Spec Kit | `.specify/` and the agent's `/speckit-*` skills | full source commit, hashed dependency closure, sh/ps variant and asset hash |
+| Part | What | Online install (every installer run) | Offline mirror and fixtures |
+|---|---|---|---|
+| Security | OSV CVE database, OpenGrep scanner with Getzilla rules | current OSV data; current OpenGrep release with official integrity | OpenGrep version and SHA-256 in `updater.py` |
+| Superpowers | skills for brainstorming, plans, TDD, debugging, review | latest stable release, exact tag and commit, bounded data payload | tag + commit in `toolchain.json` |
+| BMAD | `_bmad/` method files and the agent's BMAD skills | latest stable release only when its exact tag, commit and source inventory are qualified (now 7.0.0, 7.0.1, 7.1.0); otherwise the step fails | full source commit, dependency lock, fixed generation command and asset hash |
+| Spec Kit | `.specify/` and the agent's `/speckit-*` skills | latest stable release, exact tag and commit, bounded data payload | full source commit, hashed dependency closure, sh/ps variant and asset hash |
 
-The stable workflow baseline observed on 2026-11-09 is Superpowers 7.0.2,
+The online path never falls back to older assets. When the latest release commit equals the pin in `toolchain.json`, the shipped generated assets are used. No upstream installer, `npx` or ambient `specify` runs. The resolved identities are stored in `~/.getzilla/workflow-current.json` (or under `GETZILLA_STATE_HOME`). When that file exists, `getzilla baseline status` rederives the official source and reports `freshness` as `fresh-official-source` or `incomplete`; the file itself grants no authority.
+
+The pinned workflow baseline observed on 2026-11-09 is Superpowers 7.0.2,
 BMAD Method 6.12.4 and GitHub Spec Kit 1.3.2. Exact commits, source archive hashes,
 locked dependency hashes and all 24 selected-agent manifests are bound in
 `toolchain.json`. The source archives were checked against their exact Git trees;
@@ -23,17 +25,19 @@ generation environment. Ordinary project onboarding still copies fixed assets.
 
 1. Agent runtimes remain separate from workflow asset installation.
 2. Ordinary project onboarding requires neither an ambient BMAD/Spec Kit executable nor Bubblewrap.
-3. `scripts/getzilla_update.py --only baseline`: each source is cloned at its pinned tag into
-   `~/.getzilla/baseline/<id>` and must resolve to the pinned commit (`PINNED_COMMIT_MISMATCH` otherwise),
-   and the shipped generated asset hashes are checked. This step does not install a `specify` CLI.
+3. `scripts/getzilla_update.py --only baseline` (online, the same step as `--only sources`) resolves the latest
+   stable release of each source with its exact tag and commit and builds a bounded data payload, as the
+   table above says. BMAD accepts only a qualified exact identity. This step does not install a `specify` CLI.
 
 If any step fails, the installer stops with an error and the command to retry. A new project
 (`GETZILLA_NEW_PROJECT`) is connected right after it is created.
 
-Updating to newer upstream versions is separate: `scripts/getzilla_update.py --only agents --only sources`
-fetches the latest releases for observation; a new version becomes the baseline only when
-`toolchain.json` (`pinned`, `upstream_tag`, `pinned_commit`, `asset_inputs`, `generated_assets`) and the
-bound assets are updated and reviewed together. A Git pin alone is not semantic approval.
+The pins in `toolchain.json` (`pinned`, `upstream_tag`, `pinned_commit`, `asset_inputs`, `generated_assets`)
+still bind the shipped generated assets, the offline mirror below and the test fixtures. With
+`GETZILLA_UPDATE_MIRROR` set, each source is cloned at its pinned tag into `~/.getzilla/baseline/<id>` and
+must resolve to the pinned commit (`PINNED_COMMIT_MISMATCH` otherwise), and the result adds
+`freshness: fail` because an offline snapshot cannot establish current official targets. A Git pin alone
+is not semantic approval.
 
 ## Offline mirror
 
