@@ -13,7 +13,7 @@ These changes merged into `main` after the v2.3.1 tag (`bf82ca5c`). No published
   - The OSV budget message names the real budget (it said 90 s for an 80 s limit).
   - One lifetime lock keeps ownership of an update run (#632). A failed or closed output stream no longer loses the completed update record (#649, #659).
 - Installer and managed tools:
-  - BMAD 7.0.0, 7.0.1 and 7.1.0 sources are qualified by exact commit and complete source inventory (#610, #632, #647).
+  - BMAD 7.0.0, 7.0.1 and 7.1.0 sources are qualified by exact commit and complete source inventory (#610, #632, #647). The published v2.3.1 installer accepts only the pinned BMAD 6.12.4, so a fresh v2.3.1 install now stops at the workflow-baseline step; this fix is not released yet.
   - jscpd 5.x installs and its clone reports are supported (#665).
   - Codex installs resolve the npm platform alias and select only applicable native artifacts (#670).
   - Managed agent CLIs report their real installed version (#485). Concurrent installs retry an interrupted skill ownership read (#530).
