@@ -2045,9 +2045,68 @@ def _shutdown_constant_socket_imports(tree: ast.AST) -> set[str]:
 from .architecture_metadata import _constructor_only_urllib_imports as _constructor_only_urllib_imports
 
 
+def _capability_only_socket_imports(tree: ast.AST) -> set[str]:
+    """Prove every socket use is an inert literal builtin capability query."""
+    if not namespace_is_closed(tree, allow_instrumentation=True):
+        return set()
+    nodes = tuple(ast.walk(tree))
+    guarded = {'socket', 'unittest', 'mock', 'pytest', '_pytest'}
+    declarations = {}
+    for node in nodes:
+        if isinstance(node, ast.ImportFrom) and (node.module or '').split('.')[0] in guarded:
+            return set()
+        if not isinstance(node, ast.Import):
+            continue
+        for alias in node.names:
+            name = alias.name.split('.')[0]
+            if name not in guarded:
+                continue
+            if (name not in {'socket', 'unittest'} or alias.name != name or alias.asname is not None
+                    or node not in getattr(tree, 'body', ()) or name in declarations):
+                return set()
+            declarations[name] = node
+    if 'socket' not in declarations:
+        return set()
+    events = binding_events(tree)
+    if any(event.name == 'hasattr' for event in events):
+        return set()
+    for name in ('socket', 'unittest'):
+        bindings = [event for event in events if event.name == name]
+        declaration = declarations.get(name)
+        if declaration is None:
+            if bindings:
+                return set()
+        elif len(bindings) != 1 or bindings[0].node is not declaration:
+            return set()
+    parents = {child: node for node in nodes for child in ast.iter_child_nodes(node)}
+    runner_members = {'FunctionTestCase', 'TestSuite', 'TextTestResult', 'TestLoader', 'TextTestRunner'}
+    used = False
+    for node in nodes:
+        if isinstance(node, (ast.Global, ast.Nonlocal)) and set(node.names) & {'socket', 'hasattr', 'unittest'}:
+            return set()
+        if not isinstance(node, ast.Name):
+            continue
+        if node.id == 'unittest':
+            # Runner declarations are inert here; arbitrary instrumentation is not.
+            member = parents.get(node)
+            if ('unittest' not in declarations or not isinstance(node.ctx, ast.Load)
+                    or not isinstance(member, ast.Attribute) or member.value is not node
+                    or not isinstance(member.ctx, ast.Load) or member.attr not in runner_members):
+                return set()
+        elif node.id == 'socket':
+            call = parents.get(node)
+            if (not isinstance(node.ctx, ast.Load) or not isinstance(call, ast.Call)
+                    or not isinstance(call.func, ast.Name) or call.func.id != 'hasattr'
+                    or len(call.args) != 2 or call.args[0] is not node or call.keywords
+                    or not isinstance(call.args[1], ast.Constant) or call.args[1].value != 'SO_PEERCRED'):
+                return set()
+            used = True
+    return {'socket'} if used else set()
+
+
 def _non_client_imports(tree: ast.AST) -> set[str]:
     return (_byte_only_http_imports(tree) | _shutdown_constant_socket_imports(tree)
-            | _constructor_only_urllib_imports(tree))
+            | _constructor_only_urllib_imports(tree) | _capability_only_socket_imports(tree))
 
 
 def _network_clients(
