@@ -16,7 +16,7 @@ from unittest import mock
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / '.getzilla'))
 
-from getzilla import fsx, updater
+from getzilla import fsx, state, updater
 
 
 def hold_lock(root: Path, ready: Path) -> None:
@@ -147,6 +147,174 @@ class UpdaterLockTests(unittest.TestCase):
         self.assertFalse((self.root / updater.LOCK_FILE).exists())
         with updater.update_lock(self.root, time.time()) as acquired:
             self.assertTrue(acquired)
+
+
+    def test_marker_write_failure_preserves_a_replacement(self):
+        marker = self.root / updater.LOCK_FILE
+        replaced = False
+
+        def replace_during_write(descriptor, data):
+            nonlocal replaced
+            incoming = self.root / 'replacement'
+            incoming.write_bytes(b'')
+            try:
+                os.replace(incoming, marker)
+            except PermissionError:
+                self.assertEqual(os.name, 'nt')
+                self.assertEqual(marker.stat().st_ino, os.fstat(descriptor).st_ino)
+            else:
+                replaced = True
+            raise OSError(errno.EIO, 'marker write failed')
+
+        with mock.patch.object(os, 'write', side_effect=replace_during_write):
+            with self.assertRaisesRegex(OSError, 'marker write failed'):
+                with updater.update_lock(self.root, time.time()):
+                    self.fail('unwritten marker admitted the update')
+        if replaced:
+            self.assertTrue(marker.exists(), 'cleanup removed a replacement marker')
+            self.assertEqual(marker.read_bytes(), b'')
+        else:
+            self.assertFalse(marker.exists(), 'cleanup left its own failed marker')
+
+    def test_short_marker_write_does_not_admit_an_update(self):
+        write = os.write
+        with mock.patch.object(os, 'write', side_effect=lambda fd, data: write(fd, data[:1])):
+            with self.assertRaisesRegex(OSError, 'incomplete updater marker'):
+                with updater.update_lock(self.root, time.time()):
+                    self.fail('a partial marker admitted the update')
+        self.assertFalse((self.root / updater.LOCK_FILE).exists())
+
+
+class UpdateLockTests(unittest.TestCase):
+    def setUp(self):
+        scratch = ROOT / '.getzilla/runtime/scratch'
+        scratch.mkdir(parents=True, exist_ok=True)
+        temporary = tempfile.TemporaryDirectory(prefix='updater-lock-', dir=scratch)
+        self.addCleanup(temporary.cleanup)
+        self.root = Path(temporary.name)
+
+    def test_live_owner_outlives_the_largest_transfer_budget(self):
+        now = time.time()
+        budget = 4176  # The planned 1 GiB transfer budget exceeds the legacy one-hour marker age.
+        with updater.update_lock(self.root, now) as first:
+            self.assertTrue(first)
+            with updater.update_lock(self.root, now + budget + 3600) as second:
+                self.assertFalse(second, 'a live updater lost exclusive ownership')
+            self.assertTrue((self.root / updater.LOCK_FILE).exists())
+
+    def test_release_does_not_remove_a_replaced_marker(self):
+        path = self.root / updater.LOCK_FILE
+        with updater.update_lock(self.root, time.time()) as acquired:
+            self.assertTrue(acquired)
+            path.write_text('different owner', encoding='utf-8')
+        self.assertTrue(path.exists(), 'cleanup removed another owner marker')
+        self.assertEqual(path.read_text(encoding='utf-8'), 'different owner')
+
+    def test_guard_keeps_ownership_after_marker_removal_attempt(self):
+        with updater.update_lock(self.root, time.time()) as first:
+            self.assertTrue(first)
+            marker = self.root / updater.LOCK_FILE
+            try:
+                marker.unlink()
+            except PermissionError:
+                self.assertEqual(os.name, 'nt')
+                self.assertTrue(marker.exists())
+            else:
+                self.assertFalse(marker.exists())
+            with updater.update_lock(self.root, time.time()) as second:
+                self.assertFalse(second)
+
+    def test_crashed_owner_is_recovered_without_waiting_for_an_age_limit(self):
+        code = ('import os, sys, time; from pathlib import Path; '
+                'sys.path.insert(0, sys.argv[1]); from getzilla.updater import update_lock\n'
+                'with update_lock(Path(sys.argv[2]), time.time()) as acquired:\n'
+                '    os._exit(0 if acquired else 3)\n')
+        subprocess.run([sys.executable, '-B', '-c', code, str(ROOT / '.getzilla'), str(self.root)],
+                       check=True, timeout=10, capture_output=True)
+        self.assertTrue((self.root / updater.LOCK_FILE).exists())
+        with updater.update_lock(self.root, time.time()) as acquired:
+            self.assertTrue(acquired, 'a dead process still owns the updater lock')
+        self.assertFalse((self.root / updater.LOCK_FILE).exists())
+
+    def test_a_live_legacy_pid_marker_is_not_removed_after_the_age_limit(self):
+        path = self.root / updater.LOCK_FILE
+        path.write_text(str(os.getpid()), encoding='utf-8')
+        old = time.time() - 7200
+        os.utime(path, (old, old))
+        with updater.update_lock(self.root, time.time()) as acquired:
+            self.assertFalse(acquired)
+        self.assertEqual(path.read_text(encoding='utf-8'), str(os.getpid()))
+
+    @unittest.skipIf(os.name == 'nt', 'POSIX process observation')
+    def test_unknown_legacy_owner_does_not_allow_recovery(self):
+        path = self.root / updater.LOCK_FILE
+        previous = str(os.getpid()).encode()
+        path.write_bytes(previous)
+        os.utime(path, (time.time() - 7200,) * 2)
+        with mock.patch.object(state.os, 'kill', side_effect=OSError(errno.EIO, 'unavailable')):
+            with updater.update_lock(self.root, time.time()) as acquired:
+                self.assertFalse(acquired)
+        self.assertEqual(path.read_bytes(), previous)
+
+    def test_replaced_dead_marker_is_preserved(self):
+        path = self.root / updater.LOCK_FILE
+        previous = b'2147483646'
+        for replacement in (str(os.getpid()).encode(), previous):
+            with self.subTest(replacement=replacement):
+                path.write_bytes(previous)
+
+                def replace_marker(pid):
+                    self.assertEqual(pid, int(previous))
+                    incoming = self.root / 'incoming'
+                    incoming.write_bytes(replacement)
+                    os.replace(incoming, path)
+                    return False
+
+                with mock.patch.object(state, '_process_alive', side_effect=replace_marker):
+                    with updater.update_lock(self.root, time.time()) as acquired:
+                        self.assertFalse(acquired)
+                self.assertEqual(path.read_bytes(), replacement)
+
+    def test_windows_owner_observation_fails_closed(self):
+        import ctypes
+
+        kernel = mock.Mock()
+        kernel.OpenProcess.return_value = 0
+        with mock.patch.object(ctypes, 'WinDLL', return_value=kernel, create=True), \
+                mock.patch.object(ctypes, 'get_last_error', create=True) as error:
+            for code, alive in ((5, True), (6, True), (8, True)):
+                with self.subTest(error=code):
+                    error.return_value = code
+                    self.assertIs(state._windows_process_alive(1234), alive)
+            error.return_value = 87
+            cases = ((4321, 1, True, False), (1234, 1, True, True),
+                     (4321, 4096, True, True), (4321, 1, False, True), (4321, 0.5, True, True))
+            for listed, count, success, alive in cases:
+                with self.subTest(listed=listed, count=count, success=success):
+                    def enumerate_processes(pids, capacity, needed):
+                        pids[0] = listed
+                        needed._obj.value = int(count * ctypes.sizeof(pids._type_))
+                        return success
+
+                    kernel.K32EnumProcesses.side_effect = enumerate_processes
+                    self.assertIs(state._windows_process_alive(1234), alive)
+            del kernel.K32EnumProcesses
+            self.assertTrue(state._windows_process_alive(1234))
+            kernel.OpenProcess.return_value = 42
+            kernel.GetExitCodeProcess.return_value = False
+            self.assertTrue(state._windows_process_alive(1234))
+            kernel.CloseHandle.assert_called_once_with(42)
+
+    def test_unreadable_legacy_marker_blocks_recovery(self):
+        path = self.root / updater.LOCK_FILE
+        previous = b'2147483646'
+        path.write_bytes(previous)
+        with mock.patch.object(state, '_process_alive', return_value=False), \
+                mock.patch.object(Path, 'open', side_effect=OSError(errno.EIO, 'unavailable')):
+            with updater.update_lock(self.root, time.time()) as acquired:
+                self.assertFalse(acquired)
+        self.assertEqual(path.read_bytes(), previous)
+
 
 
 if __name__ == '__main__':
