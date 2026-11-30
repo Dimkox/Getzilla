@@ -81,6 +81,10 @@ def initial_owner(root, anchor):
     from . import state
     from .continuity import has_task_context, validate_route
     from .spec import _pairs_object, _reject_constant
+    from .workspace_lease import initial_owner as lease_initial_owner
+    leased = lease_initial_owner(root, anchor)
+    if leased is not None:
+        return leased
     session = state.current_session()
     if not isinstance(session, str) or not state._SESSION_ID.fullmatch(session):
         raise ValueError('native_initialization_owner_required')

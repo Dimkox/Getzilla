@@ -112,3 +112,66 @@ This repository uses an adaptive, task-routed workflow for Grok Build, Qwen Code
 ## Grant binding
 
 Every new grant names explicit actions/resources and binds the exact route, stable logical task, real owner session and authority epoch. `GETZILLA_SESSION_ID` takes precedence over `CLAUDE_CODE_SESSION_ID` for CLI callers. Protected-path grants additionally bind repository, change, full branch ref, anchor ancestry, unchanged files outside the grant set and TTL. Approved-file commits may retain the grant within the same task/epoch; a new task, handoff, branch change or out-of-scope edit invalidates it. Both old and new callers reject pre-handoff grants; unbound discovery never consumes them. Production/external grants retain exact HEAD/tree binding. Legacy records apply only to proven unchanged, unamended legacy authority without handoff; do not copy or upgrade grants.
+
+## Workspace lease and session takeover
+
+The worktree has one `workspace_lease` in the existing durable agent ledger.
+It selects one canonical route and task, with a monotone epoch, owner identity,
+heartbeat and startup correlation. The route keeps a required lease generation;
+missing or damaged authority blocks writes. Session and active-route pointers
+remain discovery data. Starting another task also increases the workspace epoch.
+
+Codex SessionStart automatically takes a released lease or one whose former
+native owner is proven absent. Ordinary `codex` needs no launcher to perform this
+transfer. Without a native claim, the new lease records `owner.process: null` and
+uses the current harness session only to correlate this already acquired holder.
+It never invents a PID. Another session cannot take this unobserved holder's lease
+by timeout. Its matching SessionEnd must release it. A session ID is not native
+process evidence and cannot take a live native lease, even when the ID matches.
+
+A controller that needs reliable process identity calls
+`native_owner.prepare_environment(root, name)` before directly executing the
+client with `exec`, preserving its PID and start time. Hooks validate the explicit
+claim, boot and PID namespace, full live process identity and bounded actual
+ancestry. A guessed hook PID or parent PID is not an owner. This native mode lets
+one real controller keep its epoch across transport session changes. Ordinary
+unobserved holders retain only their current session correlation. Unsupported or
+uncertain native observations never prove death. Heartbeat age alone does not
+allow transfer; proven owner absence needs no worker timeout when no worker exists.
+
+SessionEnd releases only the latest startup correlation. Running,
+interrupt-requested and interrupted workers remain in the registry and block
+release or transfer. Known execution attempts must be terminal, with known
+outcome and confirmed or unnecessary cleanup, even if no worker remains. A lost
+required execution store also blocks transfer. STOP is preserved. The separate
+dead-worker recovery rules still require their recorded native absence and stale
+heartbeat; a new owner never silently marks workers stopped.
+
+Publication holds the existing task transition. It saves an exact pending target
+in the worker ledger, fences ordinary admission, pins its generation in the
+monotone `workspace-lease-required.json` marker, and publishes the canonical route
+and discovery projections, and finalizes the lease. Retry completes that exact
+intent without another epoch increase. Changed scope or damaged intent blocks
+repair. The marker survives a lost ledger without making global discovery an
+authority source; readers never create or repair it.
+
+Accepted native SubagentStart atomically enrolls its CLI harness, session and
+child ID in the worker ledger. Tool, post and stop hooks resolve that fixed issued
+generation; native payloads need no manual generation field. Resume or epoch
+changes cannot refresh the enrollment, and a replayed Start cannot reuse its
+tuple. Stop retains tombstones; the map refuses new starts at 512 entries or
+256 KiB without evicting old bindings. Its required retained-entry count rejects
+a missing, empty or shortened map. This is local consistency checking, not proof
+against an actor able to rewrite all local state. Generated Codex hooks include
+Getzilla SubagentStart and SubagentStop alongside the optional Entire callbacks,
+as supported by the [Codex hook contract](https://learn.chatgpt.com/docs/hooks).
+Explicit manual workflows keep their supplied generation. Old-epoch heartbeat,
+ACK, resume, terminal reports and execution events are refused.
+Execution callers retain their real transport diagnostic. Existing grants survive
+native transport rotation but remain bound to task, epoch, source, resources and
+TTL; adoption invalidates the previous epoch's grants.
+
+Unleased legacy routes keep their existing release protocol. Automatic legacy
+migration and dead-pointer cleanup follow in #619, the emergency adopt command in
+#620, and the Claw supervisor in #621. Local process and hook tests do not qualify
+the live three-restart/kill acceptance in #595 or the unattended run in #568.

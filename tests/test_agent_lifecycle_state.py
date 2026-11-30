@@ -35,6 +35,7 @@ class AgentLifecycleTests(unittest.TestCase):
                         self.assertEqual(run_hook(root, 'pre_tool_use.py', {**payload, 'tool_name': tool, 'tool_input': values})[1]['decision'], 'deny')
             # Inject arbitrary observer Exceptions at the actual hook boundary;
             # policy evaluation and hook output remain real.
+            dump_json(root / '.getzilla/runtime/agent-state.json', {'active': {}, 'history': []})
             import runpy
             from getzilla import agent_lifecycle
             with patch.object(sys, 'path', [str(root / '.getzilla/hooks'), *sys.path]):

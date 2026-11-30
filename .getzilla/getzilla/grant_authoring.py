@@ -177,7 +177,11 @@ def _extension_parent_shape(parent: dict) -> None:
 def _extension_current(root: Path, parent: dict, context: dict, route: dict,
                        *, combined: list[str] | None = None) -> str:
     # Revalidate the captured record without consulting a store that may now contain its tombstone.
-    if any(parent[key] != context[key] for key in context if key not in {'git_head', 'scope_binding'}):
+    from .workspace_lease import require_owner
+    ignored = {'git_head', 'scope_binding'}
+    if require_owner(root, route):
+        ignored.add('session_id')
+    if any(parent[key] != context[key] for key in context if key not in ignored):
         raise state.GrantExtensionError('EXTENSION_AUTHORITY_MISMATCH')
     now = state.datetime.now(state.timezone.utc)
     if not state._grant_time(parent['created_at']) <= now < state._grant_time(parent['expires_at']):

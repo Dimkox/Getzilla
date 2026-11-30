@@ -436,6 +436,7 @@ class HarnessTests(unittest.TestCase):
             self.assertEqual(drift(source), [], 'run: python3 scripts/getzilla_harness.py --repository-all --write')
 
     def test_every_harness_runs_every_canonical_hook_script(self) -> None:
+        self.assertTrue({'SubagentStart', 'SubagentStop'} <= set(CODEX_HOOK_EVENTS))
         grok = json.loads((ROOT / '.getzilla/config/hooks.json').read_text(encoding='utf-8'))['hooks']
         for rel, events in (
             ('.qwen/settings.json', set(grok)),
