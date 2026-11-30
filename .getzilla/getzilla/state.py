@@ -995,7 +995,19 @@ def approval_record_kind(value: Any) -> str:
     if type(value) is not dict:
         raise ValueError('unsupported grant record')
     if type(value.get('schema_version')) is int and value['schema_version'] == 2:
-        if 'kind' in value or 'status' in value:
+        if value.get('kind') == 'operator-operational-grant-v2':
+            if (value.get('authorization') != 'delegated-operational-grant'
+                    or value.get('source') != 'operator-policy-v2' or value.get('scope') != 'external-write'
+                    or {'status', 'extension', 'binding'} & value.keys()
+                    or not _grant_hex(value.get('id'), 16) or not _grant_hex(value.get('context_digest'), 64)
+                    or not all(type(value.get(key)) is list and len(value[key]) == 1
+                               and type(value[key][0]) is str for key in ('actions', 'resources'))
+                    or type(value.get('operational_binding')) is not dict):
+                raise ValueError('unsupported operator grant')
+            return 'operational'
+        if {'kind', 'status', 'operational_binding', 'context_digest'} & value.keys() or (
+            value.get('source') == 'operator-policy-v2'
+        ):
             raise ValueError('unsupported grant kind or status')
         if 'extension' in value:
             _extension_metadata(value['extension'])
@@ -1101,10 +1113,12 @@ def add_approval(
     actions: list[str] | tuple[str, ...] | set[str] | None = None,
     resources: list[str] | tuple[str, ...] | set[str] | None = None,
     source: str = 'standing-user-consent',
+    policy_id: str | None = None,
 ) -> dict[str, Any]:
     """Bind protected edits to a branch/file set; other actions retain exact source binding."""
     from .grant_authoring import add_approval
-    return add_approval(root, scope, reason, ttl_minutes, actions=actions, resources=resources, source=source)
+    operator = {'policy_id': policy_id} if policy_id is not None else {}
+    return add_approval(root, scope, reason, ttl_minutes, actions=actions, resources=resources, source=source, **operator)
 
 
 def _extension_context(root: Path) -> tuple[dict, dict]:
@@ -1205,16 +1219,24 @@ def has_valid_approval(
     now = datetime.now(timezone.utc)
     normalized_resource = resource.replace('\\', '/') if resource else None
     for approval in approvals:
-        if approval_record_kind(approval) != 'active':
+        kind = approval_record_kind(approval)
+        if kind not in {'active', 'operational'}:
             continue
         query = {**bindings, '_query': (scope, action, normalized_resource)}
-        if _approval_matches(root, approval, route, query, head, now, strict='extension' in approval):
+        if kind == 'active':
+            if _approval_matches(root, approval, route, query, head, now, strict='extension' in approval):
+                return True
+            continue
+        from .operational_admission import admits
+
+        if (_approval_matches(root, approval, route, query, head, now, operational=True)
+                and admits(root, route, approval, now, action, normalized_resource)):
             return True
     return False
 
 
 def _approval_matches(root: Path, approval: dict, route: dict, bindings: dict, head: str,
-                      now: datetime, *, strict: bool = False) -> bool:
+                      now: datetime, *, strict: bool = False, operational: bool = False) -> bool:
     from .continuity import has_task_context, legacy_evidence_allowed, task_identity
     from .workspace_lease import require_owner
     scope, action, normalized_resource = bindings['_query']
@@ -1229,11 +1251,12 @@ def _approval_matches(root: Path, approval: dict, route: dict, bindings: dict, h
         expires = datetime.fromisoformat(str(approval['expires_at']))
     except (KeyError, TypeError, ValueError):
         return False
-    if expires < now:
+    if expires.tzinfo is None or expires < now:
         return False
     if approval.get('schema_version') != 2:
         return False
-    if approval.get('authorization') != 'delegated-local-grant':
+    expected_authorization = 'delegated-operational-grant' if operational else 'delegated-local-grant'
+    if approval.get('authorization') != expected_authorization:
         return False
     if approval.get('scope') != scope:
         return False

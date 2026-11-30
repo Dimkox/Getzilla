@@ -12,6 +12,14 @@ from typing import Any
 from . import state
 
 
+def require_factory_transition_target(actions, resources) -> None:
+    if 'factory-product-transition' in actions and (
+        len(actions) != 1 or len(resources) != 1
+        or not re.fullmatch(r'factory:root-task:[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}', resources[0])
+    ):
+        raise ValueError('factory-product-transition requires one exact root task resource')
+
+
 @state.serialized_task
 def add_approval(
     root: Path,
@@ -22,6 +30,7 @@ def add_approval(
     actions: list[str] | tuple[str, ...] | set[str] | None = None,
     resources: list[str] | tuple[str, ...] | set[str] | None = None,
     source: str = 'standing-user-consent',
+    policy_id: str | None = None,
 ) -> dict[str, Any]:
     """Bind protected edits to a branch/file set; other actions retain exact source binding."""
     from .continuity import normalize_route, task_identity
@@ -61,11 +70,7 @@ def add_approval(
         )
     if normalized_scope in {'external-write', 'protected-path'} and not normalized_resources:
         raise ValueError(f'{normalized_scope} grants require explicit resources')
-    if 'factory-product-transition' in normalized_actions:
-        if (len(normalized_actions) != 1 or len(normalized_resources) != 1
-                or not re.fullmatch(r'factory:root-task:[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}',
-                                    normalized_resources[0])):
-            raise ValueError('factory-product-transition requires one exact root task resource')
+    require_factory_transition_target(normalized_actions, normalized_resources)
 
     from .human_gates import gate_block_reason
 
@@ -119,6 +124,10 @@ def add_approval(
         'expires_at': (now + state.timedelta(minutes=ttl_minutes)).isoformat(timespec='seconds'),
     }
     with state.runtime_lock(root, 'approvals'):
+        if policy_id is not None:
+            from .operational_admission import materialize
+
+            approval = materialize(root, route, approval, policy_id)
         from .component_state import BoundRoot
         with BoundRoot(root) as binding:
             _snapshot, approvals = state._read_approvals(root, binding)
