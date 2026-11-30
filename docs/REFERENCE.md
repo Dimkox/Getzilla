@@ -118,6 +118,20 @@ The usable cutoff is fixed before client creation at20 seconds; equality expires
 
 The expected candidate pair is a comparison operand, not proof of local Git custody. Even equal head/base facts confer no empty-comparison credit. Native invocation binding, cost selection, live flags and receipts remain separate; this library changes no verifier path and does not qualify real provider HTTP or external merge authority.
 
+## Native PR invocation binding
+
+`cost_pr_binding` is a private, inert prerequisite. Its constructor accepts only a closed `CostPRIntent`, root and requested PR/release mode/profiles. Native capture occurs when one early or final window opens; there is no public graph, owner, transport or prevalidated-plan input.
+
+Each window retains the actual owned physical CWD, controller, task context, original route/base, exact HEAD/tree, complete ranges and required plan. Every new qualifying Git read shares one anchored20-second native scope. SHA1, nonshallow admitted stores, exact objects and one provider-derived merge-base are required; uncertainty refuses without fetch or fallback.
+
+A HEAD-contained graph requires the existing completed native non-HEAD witness, revalidated in both windows. The selected cost operand never replaces the full original review/live union, plan inventory or obligations. Detached bindings are copied values.
+
+Only explicit early acceptance followed by successful teardown enables final. Failure, cancellation or duplicate use consumes the invocation. The two fresh C1 observations compare ten semantic facts, independently retaining each original expiry and the earlier native cutoff. At most two sessions and ten GETs can occur.
+
+The final callback checks local currentness without opening another C2 window or HTTP session. Existing plan/witness readers retain their own internal read boundaries. Checked teardown and both original cutoffs remain part of success; a future consumer must close inside its receipt failure boundary.
+
+No CLI, verifier, live-state or receipt consumer uses this library yet. Native Windows refuses before worker creation. The owned Linux fixture runs a real current-source producer with HTTP-only worker fixtures; this does not qualify real provider networking, hosted Windows success or external merge authority.
+
 ## Advanced startup baseline
 
 **Step zero, before all other startup work:** [measure resources](../AGENTS.md#mandatory-startup-algorithm-measure-then-dispatch)—physical/online logical CPUs, process affinity, effective cpuset and finite cgroup quotas; try a bounded child-only affinity expansion when appropriate, derive verified effective capacity and record the snapshot. Only then inspect backlog/routes, build dependencies and dispatch all independent route-permitted work in parallel, spreading eligible heavy work across that capacity. Isolated writer ownership comes next, followed by verification/delivery gates. Remeasure every startup: the September 26 observation of **14 physical / 28 logical CPUs**, with default affinity exposing 22 and a verified `taskset -c 0-27` child exposing 28, is not a permanent guarantee.

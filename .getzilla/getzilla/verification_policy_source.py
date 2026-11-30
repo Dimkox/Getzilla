@@ -59,6 +59,7 @@ def implementation_source_binding() -> dict:
         'retrieval/study_native_entry.py', 'retrieval/study_worker_dispatch.py', 'retrieval/lines.py',
         'security_source_delivery.py', 'security_deliveries.py',
         'closed_loader_source.py', 'github_metadata.py', 'cost_pr_observer.py',
+        'cost_pr_binding.py', 'trace_storage.py', 'git_read_view.py',
         'response_deadline.py',
     ):
         identity = name[:-3].replace('/', '.')
