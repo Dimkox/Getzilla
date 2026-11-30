@@ -436,6 +436,9 @@ class SourceWorkflowSmokeTests(unittest.TestCase):
                   'tests.test_installer_cache_cleanup', 'tests.test_installer_windows_current',
                   'tests.test_installer_windows_nonadmin', 'tests.test_managed_pyyaml',
                   'tests.test_local_grants', 'tests.test_workflow_baseline_fresh_install',
+                  'tests.test_duplicates',
+                  'tests.test_installer_managed_npm.ManagedNpmTests.test_jscpd_windows_activation_publishes_probed_native_bytes',
+                  'tests.test_installer_software_join.SoftwareJoinTests.test_jscpd_qualified_latest_install_and_final_native_probe',
                   'tests.test_native_lifecycle_ci',
                   'tests.test_release_deadline', 'tests.test_updater_progress', 'tests.test_updater_output'}
         self.assertTrue(existing <= modules)

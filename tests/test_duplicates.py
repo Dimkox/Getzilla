@@ -89,8 +89,8 @@ class DuplicateTests(unittest.TestCase):
         def execute(argv, cwd, report=None, timeout=120):
             if '--version' in argv:
                 return 0, banner + '\n'
-            payload = {'duplicates': [{'firstFile': {'name': str(cwd / 'source/a.py'), 'start': 1, 'end': 2},
-                                       'secondFile': {'name': str(cwd / 'source/b.py'), 'start': 1, 'end': 2},
+            payload = {'duplicates': [{'firstFile': {'name': (cwd / 'source/a.py').as_posix(), 'start': 1, 'end': 2},
+                                       'secondFile': {'name': (cwd / 'source/b.py').as_posix(), 'start': 1, 'end': 2},
                                        'tokens': 0}]}
             if banner.startswith(('cpd 5.', 'jscpd 5.')):
                 payload['statistics'] = {'total': {'clones': 1}}
