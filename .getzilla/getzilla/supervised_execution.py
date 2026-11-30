@@ -16,6 +16,7 @@ import selectors
 import subprocess
 import stat
 import sys
+import threading
 import time
 
 from . import STACK_DIR, execution, execution_store as store, fsx, managed_execution as managed, state
@@ -23,6 +24,7 @@ from . import STACK_DIR, execution, execution_store as store, fsx, managed_execu
 PROFILE = "linux-pinned-local-v1"
 MAX_HANDOFF = 8192
 _HANDLES = {}
+_HANDLES_LOCK = threading.Lock()
 
 
 def _host_identity(pid):
@@ -32,10 +34,18 @@ def _host_identity(pid):
     return raw[19].decode("ascii")
 
 
+def _retire(identity, process):
+    if process.poll() is not None:
+        with _HANDLES_LOCK:
+            if _HANDLES.get(identity) is process:
+                del _HANDLES[identity]
+
+
 def reap():
-    for identity, process in list(_HANDLES.items()):
-        if process.poll() is not None:
-            del _HANDLES[identity]
+    with _HANDLES_LOCK:
+        handles = list(_HANDLES.items())
+    for identity, process in handles:
+        _retire(identity, process)
 
 
 def is_live(value):
@@ -122,7 +132,8 @@ class Backend(managed.Backend):
                 stdout=subprocess.PIPE,
                 stderr=subprocess.DEVNULL,
             )
-            _HANDLES[admission.execution_id] = process
+            with _HANDLES_LOCK:
+                _HANDLES[admission.execution_id] = process
             supervisor = {"profile": PROFILE, "host_pid": process.pid, "start_ticks": _host_identity(process.pid)}
             envelope = {
                 "root": str(root.resolve()),
@@ -193,9 +204,10 @@ def cancel(root, execution_id):
 
 
 def observe(root, execution_id, *, wait_seconds=None):
-    process = _HANDLES.get(execution_id)
-    if process is not None and process.poll() is not None:
-        del _HANDLES[execution_id]
+    with _HANDLES_LOCK:
+        process = _HANDLES.get(execution_id)
+    if process is not None:
+        _retire(execution_id, process)
     caller = execution.trusted_caller(root, execution_id=execution_id)
     return (
         execution.get(root, caller, execution_id)
