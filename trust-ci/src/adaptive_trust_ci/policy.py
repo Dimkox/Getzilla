@@ -412,10 +412,14 @@ class Policy:
                 scopes.add(rule.scope)
         return scopes
 
-    def review_grants(self, job: Job, scopes: set[str], principal: str, now: datetime) -> list[dict]:
-        if self.digest != job.policy_digest:
+    def require_operator_review(self, job: Job, scopes: set[str], principal: str, now: datetime, *,
+                                issued_at: datetime | None = None) -> None:
+        issued_at = issued_at if issued_at is not None else now
+        if not scopes or self.digest != job.policy_digest:
             raise PolicyError('job policy binding changed')
-        parents = {}
+        if not issued_at <= now < issued_at + timedelta(seconds=self.max_approval_ttl_seconds):
+            raise PolicyError('operator review grant expired')
+        matched = set()
         for parent in self.standing_delegations:
             if parent.scope in scopes and (
                 parent.repository, parent.pr_number, parent.base_sha, parent.head_sha,
@@ -423,21 +427,11 @@ class Policy:
             ) == (
                 job.repository, job.pr_number, job.base_sha, job.head_sha, 'review', principal,
             ) and now < parse_datetime(parent.expires_at):
-                if parent.scope in parents:
+                if parent.scope in matched:
                     raise PolicyError('ambiguous exact parent')
-                parents[parent.scope] = parent
-        if parents.keys() != scopes:
+                matched.add(parent.scope)
+        if matched != scopes:
             raise PolicyError('no unique active exact parent')
-        deadline = now + timedelta(seconds=self.max_approval_ttl_seconds)
-        grants = []
-        for scope in sorted(scopes):
-            parent = parents[scope]
-            grants.append({
-                **asdict(parent), 'schema_version': 2, 'policy_digest': job.policy_digest,
-                'issued_at': now.isoformat(),
-                'expires_at': min(deadline, parse_datetime(parent.expires_at)).isoformat(),
-            })
-        return grants
 
 
 @dataclass(frozen=True)

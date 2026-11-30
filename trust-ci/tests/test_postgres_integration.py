@@ -146,6 +146,7 @@ class PostgresIntegrationTests(unittest.TestCase):
                 self.assertEqual(github.completed[-1][2]['conclusion'], 'action_required' if revoked else 'success')
                 envelope = self.store.get_attestation(job.job_id)
                 signed = verify_attestation(envelope, signer.public_key_pem())
+                self.assertTrue(signed.operator_review)
                 self.assertEqual((signed.policy_digest, signed.approved_scopes), (policy.digest, ()))
 
                 api_settings = ApiSettings(settings.common, 'fixture', root / 'unused-trust', 'fixture')

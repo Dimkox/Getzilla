@@ -5,7 +5,6 @@ import json
 import os
 import re
 import stat
-import uuid
 from dataclasses import dataclass, replace
 from datetime import datetime
 from pathlib import Path
@@ -14,7 +13,7 @@ from typing import Any, Callable, Protocol
 from .github import GitHubClient
 from .holdout import HoldoutError, verify_bundle
 from .lease import LeaseKeeper
-from .models import AttestationPayload, CommandResult, Job, RunOutcome, utc_now
+from .models import AttestationPayload, CommandResult, Job, RunOutcome, new_attestation_id, parse_datetime, utc_now
 from .policy import CommandSpec, Policy, PolicyCatalog
 from .sandbox import ContainerExecutor
 from .signing import Signer, sign_attestation, verify_attestation
@@ -280,14 +279,15 @@ class JobRunner:
     executor_factory: Callable[..., ContainerExecutor] = ContainerExecutor
     operator_catalog: Callable[[], PolicyCatalog] | None = None
 
-    def _check_standing(self, job: Job, scopes: set[str]) -> list[dict]:
+    def _check_standing(self, job: Job, scopes: set[str], *,
+                        issued_at: datetime | None = None) -> None:
         if not scopes:
-            return []
+            return
         try:
             if self.operator_catalog is None:
                 raise ValueError('no bound operator source')
             current = self.operator_catalog().resolve_bound(job.repository, job.policy_digest)
-            return current.review_grants(job, scopes, self.signer.key_id, self.now_fn())
+            current.require_operator_review(job, scopes, self.signer.key_id, self.now_fn(), issued_at=issued_at)
         except (OSError, ValueError, TypeError, RuntimeError) as exc:
             raise _StandingApprovalRequired from exc
 
@@ -356,7 +356,9 @@ class JobRunner:
             self._validate_existing_attestation(job, payload)
             operator_scopes = self.policy.required_scopes(
                 payload.changed_files, authority_source='operator-standing-delegation-v2')
-            operator_grants = self._check_standing(job, operator_scopes)
+            if bool(operator_scopes) != payload.operator_review:
+                raise _StandingApprovalRequired
+            self._check_standing(job, operator_scopes, issued_at=parse_datetime(payload.completed_at))
             if operator_scopes and not self.policy.required_scopes(
                 payload.changed_files, authority_source='human-signed-v1'
             ).issubset(payload.approved_scopes):
@@ -379,7 +381,6 @@ class JobRunner:
                     'replayed': True,
                     'check_run_id': check_run_id,
                     'holdout_digest': verified_holdout_digest,
-                    **({'operator_review_grants': operator_grants} if operator_grants else {}),
                 },
                 failure_code=None if payload.status == 'passed' else 'verification-failed',
                 now=self.now_fn(),
@@ -515,11 +516,12 @@ class JobRunner:
                     item.status == 'pass' for item in command_results
                 ) else 'failed'
                 completed_at = self.now_fn()
+                self._check_standing(job, operator_scopes, issued_at=completed_at)
                 payload = AttestationPayload(
-                    schema_version=2 if any(
+                    schema_version=2 if operator_scopes or any(
                         command.attest_argv for command in (*self.policy.commands, *self.policy.holdout.commands)
                     ) else 1,
-                    attestation_id=str(uuid.uuid4()),
+                    attestation_id=new_attestation_id(operator_review=bool(operator_scopes)),
                     job_id=job.job_id,
                     repository=job.repository,
                     pr_number=job.pr_number,
@@ -536,21 +538,19 @@ class JobRunner:
                     spec_digest=spec_digest,
                     criterion_coverage=spec_coverage,
                 )
-                self._check_standing(job, operator_scopes)
                 envelope = sign_attestation(payload, self.signer)
-                self._check_standing(job, operator_scopes)
+                self._check_standing(job, operator_scopes, issued_at=completed_at)
                 self.store.record_attestation(job.job_id, envelope)
                 summary = '\n'.join(
                     f'{item.name}: {item.status} (exit {item.exit_code})' for item in command_results
                 )
                 summary += f'\nattestation={payload.attestation_id}; signer={payload.key_id}'
-                operator_grants = self._check_standing(job, operator_scopes)
+                self._check_standing(job, operator_scopes, issued_at=completed_at)
                 self._complete_check(job, check_run_id, status, summary=summary)
                 details = {
                     'attestation': envelope.to_dict(),
                     'check_run_id': check_run_id,
                     'holdout_digest': verified_holdout_digest,
-                    **({'operator_review_grants': operator_grants} if operator_grants else {}),
                     'commands': [
                         {
                             **item.attestation_dict(),

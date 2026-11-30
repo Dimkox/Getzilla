@@ -123,7 +123,6 @@ class RoutineDelegationAdmissionTests(RoutineJobFixture, unittest.TestCase):
         self.assertEqual(executor.calls, [])
         self.assertEqual(github.completed[-1][2]["conclusion"], "action_required")
 
-
 class ActiveRoutineDelegationTests(RoutineJobFixture, unittest.TestCase):
     def setUp(self):
         self.observed = self.arrange("docs/example.md")
@@ -133,6 +132,4 @@ class ActiveRoutineDelegationTests(RoutineJobFixture, unittest.TestCase):
         signed = verify_attestation(self.fixture.store.get_attestation(self.job.job_id),
                                     self.fixture.signer.public_key_pem())
         self.assertEqual(signed.approved_scopes, ())
-        grant, = self.fixture.store.get_job(self.job.job_id).result["operator_review_grants"]
-        self.assertEqual((grant["scope"], grant["principal"], grant["policy_digest"]),
-                         ("routine-doc-review", signed.key_id, signed.policy_digest))
+        self.assertTrue(signed.operator_review)
