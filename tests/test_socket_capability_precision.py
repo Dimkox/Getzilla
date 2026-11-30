@@ -11,6 +11,16 @@ from tests.test_batch_composition_joins import pure
 ROOT = Path(__file__).resolve().parents[1]
 CAPABILITY = "hasattr(socket, 'SO_PEERCRED')"
 SOURCE = 'import socket\n' + CAPABILITY + '\n'
+MAPPING_USES = (
+    'namespace[{name!r}] = replacement', 'del namespace[{name!r}]',
+    'namespace[{name!r}]: object = replacement', 'namespace[{name!r}] += replacement',
+    'namespace.update({{{name!r}: replacement}})', 'namespace.update(**{{{name!r}: replacement}})',
+    'namespace.__setitem__({name!r}, replacement)', 'namespace.__delitem__({name!r})',
+    'namespace.pop({name!r}, None)', 'namespace.setdefault({name!r}, replacement)',
+    'namespace |= {{{name!r}: replacement}}', 'namespace.update({name}=replacement)',
+    'namespace.__init__({name}=replacement)', 'observed = dict({name}=replacement)',
+    'observed = {name!r}',
+)
 
 
 class SocketCapabilityPrecisionTests(unittest.TestCase):
@@ -159,6 +169,29 @@ class SocketCapabilityPrecisionTests(unittest.TestCase):
         for use in uses:
             with self.subTest(use=use):
                 self.assert_client('import unittest\n' + SOURCE + use + '\n', base=SOURCE)
+
+    def mapping_source(self, use=''):
+        return ('import socket\nimport unittest\ndef probe(namespace, replacement, value):\n'
+                + ('    ' + use + '\n' if use else '')
+                + '    return ' + CAPABILITY + ' and isinstance(value, unittest.TestSuite)\n')
+
+    def test_explicit_builtin_mapping_keys_and_keywords_keep_client_classification(self):
+        for name in ('hasattr', 'isinstance'):
+            for form in MAPPING_USES:
+                with self.subTest(name=name, form=form):
+                    self.assert_client(self.mapping_source(form.format(name=name)), base=self.mapping_source())
+        self.assert_client(self.mapping_source("namespace['hasattr'] = lambda obj, member: "
+                           "obj.create_connection(('fixture.invalid', 443))"), base=self.mapping_source())
+
+    def test_ordinary_mapping_keys_remain_eligible(self):
+        for name in ('ordinary', 'hasattr_hint', 'isinstance_of'):
+            for form in MAPPING_USES:
+                with self.subTest(name=name, form=form):
+                    families, result, trigger = self.observe(self.mapping_source(form.format(name=name)),
+                                                             base=self.mapping_source())
+                    self.assertNotIn('socket', families)
+                    self.assertEqual(result.status, 'not_applicable', result.findings)
+                    self.assertFalse(trigger)
 
     def test_unknown_instrumentation_cannot_patch_away_the_builtin_proof(self):
         instrumentation = [

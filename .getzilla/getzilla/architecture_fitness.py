@@ -2046,7 +2046,7 @@ from .architecture_metadata import _constructor_only_urllib_imports as _construc
 
 
 def _capability_only_socket_imports(tree: ast.AST) -> set[str]:
-    """Prove every socket use is an inert literal builtin capability query."""
+    """Recognize literal socket capability queries within a bounded source proof."""
     if not namespace_is_closed(tree, allow_instrumentation=True):
         return set()
     nodes = tuple(ast.walk(tree))
@@ -2083,6 +2083,10 @@ def _capability_only_socket_imports(tree: ast.AST) -> set[str]:
     runner_members = {'FunctionTestCase', 'TestSuite', 'TextTestResult', 'TestLoader', 'TextTestRunner'}
     used = False
     for node in nodes:
+        # Exact spellings can name builtin entries through mappings or keyword updates.
+        if ((isinstance(node, ast.Constant) and isinstance(node.value, str) and node.value in builtins)
+                or isinstance(node, ast.keyword) and node.arg in builtins):
+            return set()
         if isinstance(node, (ast.Global, ast.Nonlocal)) and set(node.names) & ({'socket', 'unittest'} | builtins):
             return set()
         if (isinstance(node, ast.Attribute) and node.attr in builtins
