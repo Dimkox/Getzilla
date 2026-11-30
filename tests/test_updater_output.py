@@ -112,6 +112,7 @@ class CLIOutputTests(unittest.TestCase):
         self.assertIs(observation['error'], observation['output_failure'])
         self.assertEqual(str(observation['error']), 'output temporarily unavailable')
         self.assertIsNone(observation['code'])
+        self.assertEqual(observation['lines'], [])
         self.assert_complete(observation)
 
     def test_quiet_mode_reports_only_failures_after_persistence(self):
