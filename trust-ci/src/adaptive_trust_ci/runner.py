@@ -6,15 +6,15 @@ import os
 import re
 import stat
 import uuid
-from dataclasses import asdict, dataclass, replace
-from datetime import datetime, timedelta
+from dataclasses import dataclass, replace
+from datetime import datetime
 from pathlib import Path
 from typing import Any, Callable, Protocol
 
 from .github import GitHubClient
 from .holdout import HoldoutError, verify_bundle
 from .lease import LeaseKeeper
-from .models import AttestationPayload, CommandResult, Job, RunOutcome, parse_datetime, utc_now
+from .models import AttestationPayload, CommandResult, Job, RunOutcome, utc_now
 from .policy import CommandSpec, Policy, PolicyCatalog
 from .sandbox import ContainerExecutor
 from .signing import Signer, sign_attestation, verify_attestation
@@ -287,30 +287,7 @@ class JobRunner:
             if self.operator_catalog is None:
                 raise ValueError('no bound operator source')
             current = self.operator_catalog().resolve_bound(job.repository, job.policy_digest)
-            now = self.now_fn()
-            parents = {}
-            for parent in current.standing_delegations:
-                if parent.scope in scopes and (
-                    parent.repository, parent.pr_number, parent.base_sha, parent.head_sha,
-                    parent.action, parent.principal,
-                ) == (
-                    job.repository, job.pr_number, job.base_sha, job.head_sha, 'review', self.signer.key_id,
-                ) and now < parse_datetime(parent.expires_at):
-                    if parent.scope in parents:
-                        raise ValueError('ambiguous exact parent')
-                    parents[parent.scope] = parent
-            if parents.keys() != scopes:
-                raise ValueError('no unique active exact parent')
-            deadline = now + timedelta(seconds=current.max_approval_ttl_seconds)
-            grants = []
-            for scope in sorted(scopes):
-                parent = parents[scope]
-                grants.append({
-                    **asdict(parent), 'schema_version': 2, 'policy_digest': job.policy_digest,
-                    'issued_at': now.isoformat(),
-                    'expires_at': min(deadline, parse_datetime(parent.expires_at)).isoformat(),
-                })
-            return grants
+            return current.review_grants(job, scopes, self.signer.key_id, self.now_fn())
         except (OSError, ValueError, TypeError, RuntimeError) as exc:
             raise _StandingApprovalRequired from exc
 

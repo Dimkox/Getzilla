@@ -6,10 +6,11 @@ import json
 import math
 import re
 from dataclasses import asdict, dataclass, fields
+from datetime import datetime, timedelta
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Iterable, Mapping
 
-from .models import canonical_json, parse_datetime, require_digest, require_repository
+from .models import Job, canonical_json, parse_datetime, require_digest, require_repository
 
 if TYPE_CHECKING:
     from .operator_policy_file import OperatorPolicyFile
@@ -410,6 +411,33 @@ class Policy:
             ):
                 scopes.add(rule.scope)
         return scopes
+
+    def review_grants(self, job: Job, scopes: set[str], principal: str, now: datetime) -> list[dict]:
+        if self.digest != job.policy_digest:
+            raise PolicyError('job policy binding changed')
+        parents = {}
+        for parent in self.standing_delegations:
+            if parent.scope in scopes and (
+                parent.repository, parent.pr_number, parent.base_sha, parent.head_sha,
+                parent.action, parent.principal,
+            ) == (
+                job.repository, job.pr_number, job.base_sha, job.head_sha, 'review', principal,
+            ) and now < parse_datetime(parent.expires_at):
+                if parent.scope in parents:
+                    raise PolicyError('ambiguous exact parent')
+                parents[parent.scope] = parent
+        if parents.keys() != scopes:
+            raise PolicyError('no unique active exact parent')
+        deadline = now + timedelta(seconds=self.max_approval_ttl_seconds)
+        grants = []
+        for scope in sorted(scopes):
+            parent = parents[scope]
+            grants.append({
+                **asdict(parent), 'schema_version': 2, 'policy_digest': job.policy_digest,
+                'issued_at': now.isoformat(),
+                'expires_at': min(deadline, parse_datetime(parent.expires_at)).isoformat(),
+            })
+        return grants
 
 
 @dataclass(frozen=True)

@@ -54,12 +54,15 @@ class PostgresIntegrationTests(unittest.TestCase):
         from unittest.mock import patch
 
         from _support import policy_data
+        from fastapi.testclient import TestClient
         from adaptive_trust_ci import worker as worker_module
+        from adaptive_trust_ci.api import create_app
         from adaptive_trust_ci.holdout import bundle_digest
         from adaptive_trust_ci.models import utc_now
         from adaptive_trust_ci.policy import Policy
         from adaptive_trust_ci.runner import JobRunner
-        from adaptive_trust_ci.settings import CommonSettings, WorkerSettings
+        from adaptive_trust_ci.settings import ApiSettings, CommonSettings, WorkerSettings
+        from adaptive_trust_ci.signing import TrustStore
         from test_runner import FakeGitHub, FakeWorkspace, result
 
         root = Path(self.enterContext(tempfile.TemporaryDirectory()))
@@ -115,10 +118,15 @@ class PostgresIntegrationTests(unittest.TestCase):
                             raise AssertionError('unexpected disposable probe command')
                         output = subprocess.run(argv, timeout=10, check=True, capture_output=True, text=True)
                         executed.append(output.stdout.strip())
-                        if revoked:
-                            raw['standing_delegations'] = []
-                            publish_policy()
                         return result(command.name)
+
+                record = PostgresStore.record_attestation
+
+                def persist(store, *args):
+                    record(store, *args)
+                    if revoked:
+                        raw['standing_delegations'] = []
+                        publish_policy()
 
                 # Replace only the external transport and sandbox with owned local fixtures.
                 runner = partial(JobRunner, workspace_factory=partial(FakeWorkspace, changed_files=['docs/input.md']),
@@ -126,23 +134,31 @@ class PostgresIntegrationTests(unittest.TestCase):
                 with patch.object(worker_module.Signer, 'from_private_file', return_value=signer), \
                         patch.object(worker_module.GitHubAppAuth, 'token_for', return_value='fixture'), \
                         patch.object(worker_module, 'GitHubClient', return_value=github), \
-                        patch.object(worker_module, 'JobRunner', side_effect=runner):
+                        patch.object(worker_module, 'JobRunner', side_effect=runner), \
+                        patch.object(PostgresStore, 'record_attestation', autospec=True, side_effect=persist):
                     worker = worker_module.Worker.build(settings)
                     try:
                         worker.run(once=True)
                     finally:
                         worker.close()
-                expected_count, expected_status = (1, 'needs_approval') if revoked else (3, 'passed')
+                expected_status = 'needs_approval' if revoked else 'passed'
                 completed = self.store.get_job(job.job_id)
                 self.assertEqual(completed.status, expected_status, completed.result)
-                self.assertEqual(executed, ['review command completed'] * expected_count)
+                self.assertEqual(executed, ['review command completed'] * 3)
                 self.assertEqual(github.completed[-1][2]['conclusion'], 'action_required' if revoked else 'success')
                 envelope = self.store.get_attestation(job.job_id)
-                if revoked:
-                    self.assertIsNone(envelope)
-                else:
-                    signed = verify_attestation(envelope, signer.public_key_pem())
-                    self.assertEqual((signed.policy_digest, signed.approved_scopes), (policy.digest, ()))
+                signed = verify_attestation(envelope, signer.public_key_pem())
+                self.assertEqual((signed.policy_digest, signed.approved_scopes), (policy.digest, ()))
+
+                api_settings = ApiSettings(settings.common, 'fixture', root / 'unused-trust', 'fixture')
+                api_store = PostgresStore(os.environ.get('TRUST_CI_TEST_API_DATABASE_URL', DATABASE_URL))
+                app = create_app(api_settings, store=api_store, trust_store=TrustStore({}))
+                headers = {'Authorization': 'Bearer fixture'}
+                with TestClient(app) as client:
+                    attestation = client.get(f'/attestations/{job.job_id}', headers=headers)
+                    public_job = client.get(f'/jobs/{job.job_id}', headers=headers)
+                    self.assertEqual(attestation.status_code, 404 if revoked else 200)
+                    self.assertEqual('attestation' in public_job.json()['result'], not revoked)
 
     def test_migration_registry_is_current_and_idempotent(self) -> None:
         first = self.migrator.status()
