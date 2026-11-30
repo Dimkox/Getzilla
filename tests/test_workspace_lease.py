@@ -125,12 +125,28 @@ class WorkspaceLeaseTests(unittest.TestCase):
             state.require_route_owner(self.root, self.canonical())
 
     def test_session_end_releases_lease_and_successor_consumes_once(self):
+        self.maxDiff = None
+        clock = self.enterContext(patch.object(
+            workspace_lease, 'now_utc', return_value='2026-11-30T09:34:36+00:00',
+        ))
         old = self.acquire()
         session_takeover.release(self.root)
         lease = self.acquire(self.b, 'transport-B')
         self.assertIsInstance(lease, dict, 'release must transfer the native lease')
         self.assertEqual(lease['epoch'], old['epoch'] + 1)
-        self.assertEqual(self.acquire(), lease)
+        self.assertEqual(lease['owner'], self.b)
+        self.assertEqual(lease['heartbeat_at'], clock.return_value)
+        canonical = self.canonical()
+        clock.return_value = '2026-11-30T09:34:37+00:00'
+        repeated = self.acquire()
+        expected = {
+            **lease, 'heartbeat_at': clock.return_value,
+            'revision': lease['revision'] + 1,
+        }
+        self.assertEqual(repeated, expected)
+        self.assertEqual(self.canonical(), canonical)
+        self.assertEqual(self.acquire(), expected)
+        self.assertEqual(self.canonical(), canonical)
 
     def test_delayed_session_end_cannot_release_newer_transport(self):
         self.acquire()
