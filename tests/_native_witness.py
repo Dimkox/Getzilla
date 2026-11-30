@@ -49,11 +49,15 @@ def native_witness_project(source, run_parent):
                  'loaded source model differs')
 
     loaded_source()
-    from getzilla import architecture, architecture_diagrams, change, continuity, native_owner
-    from getzilla import receipts, review_plan, session_takeover, spec, state, verification
-    from getzilla import verification_plan, workspace_lease
-    from getzilla.architecture_diff import _run_capped
-    from tests import test_architecture_model as model_source
+    import_path = sys.path[:]
+    try:
+        from getzilla import architecture, architecture_diagrams, change, continuity, native_owner
+        from getzilla import receipts, review_plan, session_takeover, spec, state, verification
+        from getzilla import verification_plan, workspace_lease
+        from getzilla.architecture_diff import _run_capped
+        from tests import test_architecture_model as model_source
+    finally:
+        sys.path[:] = import_path
 
     loaded_source()
     parent_stat = run_parent.stat()

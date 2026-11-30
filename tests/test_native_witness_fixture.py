@@ -175,6 +175,12 @@ def _child(mode, run):
     def released(root):
         assert workspace_lease.load(root)['state'] == 'released'
 
+    def restored(before):
+        after = process_state()
+        names = ('session', 'cwd', 'environment', 'umask', 'import_path', 'bytecode_policy')
+        changed = [name for name, prior, current in zip(names, before, after) if prior != current]
+        assert not changed, 'process state changed: ' + ', '.join(changed)
+
     outcomes, facts, cleanup_failures = [], None, []
     os.environ.pop('GIT_CONFIG_GLOBAL', None)
     os.environ['CLAUDE_CODE_SESSION_ID'] = ''
@@ -213,7 +219,7 @@ def _child(mode, run):
             assert git_ranges._qualified_architecture_comparison(facts['root'], route, facts['head']) is None
             outcomes.append('invalidated')
         clock.return_value = time.monotonic() + 100
-    assert process_state() == before
+    restored(before)
     released(facts['root'])
     if mode == 'policy':
         probe = subprocess.run([sys.executable, '--version'], capture_output=True, timeout=3, check=True)
@@ -234,7 +240,7 @@ def _child(mode, run):
                 assert str(error) == 'body failure'
             else:
                 raise AssertionError('body cancellation was suppressed')
-            assert process_state() == before
+            restored(before)
             released(body['root'])
             outcomes.append('body-released')
         finally:
@@ -262,7 +268,8 @@ def _child(mode, run):
                     assert error is failure and isinstance(error.__context__, LookupError)
                 else:
                     assert str(error) == 'submit published then failed'
-            assert len(published) == 1 and process_state() == before
+            assert len(published) == 1
+            restored(before)
             if release_error:
                 lease_state = workspace_lease.load(published[0])['state']
                 assert lease_state != 'released'
