@@ -434,6 +434,7 @@ class SourceWorkflowSmokeTests(unittest.TestCase):
                   'tests.test_installer_cache_cleanup', 'tests.test_installer_windows_current',
                   'tests.test_installer_windows_nonadmin', 'tests.test_managed_pyyaml',
                   'tests.test_local_grants', 'tests.test_workflow_baseline_fresh_install',
+                  'tests.test_native_lifecycle_ci',
                   'tests.test_release_deadline'}
         self.assertTrue(existing <= modules)
         self.assertTrue(native <= modules, sorted(native-modules))

@@ -295,9 +295,18 @@ class WorkspaceLeaseTests(unittest.TestCase):
             self.acquire()
         self.assertEqual(self.canonical()['task'], changed['task'])
 
+    def _isolate_hook_lib(self):
+        missing = object()
+        previous = sys.modules.pop('_lib', missing)
+        def restore():
+            if previous is missing:
+                sys.modules.pop('_lib', None)
+            else:
+                sys.modules['_lib'] = previous
+        self.addCleanup(restore)
+
     def _hook_write(self, worker=None, generation=None, **identity):
-        self.enterContext(patch.dict(sys.modules))
-        sys.modules.pop('_lib', None)
+        self._isolate_hook_lib()
         self.enterContext(patch.object(sys, 'path', [str(PROJECT / '.getzilla/hooks'), *sys.path]))
         spec = importlib.util.spec_from_file_location('lease_pre_tool', PROJECT / '.getzilla/hooks/pre_tool_use.py')
         module = importlib.util.module_from_spec(spec)
@@ -554,8 +563,7 @@ class WorkspaceLeaseTests(unittest.TestCase):
 
     def test_circuit_breaker_does_not_reset_on_transport_rotation(self):
         self.acquire()
-        self.enterContext(patch.dict(sys.modules))
-        sys.modules.pop('_lib', None)
+        self._isolate_hook_lib()
         self.enterContext(patch.object(sys, 'path', [str(PROJECT / '.getzilla/hooks'), *sys.path]))
         spec = importlib.util.spec_from_file_location('lease_breaker_hook', PROJECT / '.getzilla/hooks/pre_tool_use.py')
         module = importlib.util.module_from_spec(spec)
