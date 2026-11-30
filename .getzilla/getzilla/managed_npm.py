@@ -18,6 +18,43 @@ from .managed_runtime import directory as managed_directory, entries, install
 from .skill_sandbox import validate_npm_lock
 from .toolchain import native_jscpd_version, verify_tool_probe
 
+MAX_AGENT_ARTIFACT_BYTES = 128*1024*1024
+MAX_AGENT_CLOSURE_BYTES = 512*1024*1024
+
+
+def _platform_applicable(axes, node, npm, stage, run, env):
+    if any(not (type(value) is str or type(value) is list and all(type(v) is str for v in value))
+           for value in axes.values()):
+        raise ValueError('invalid npm platform constraints')
+    checks = npm.parent.parent/'node_modules/npm-install-checks'
+    if not checks.is_dir() or is_link(checks.lstat()):
+        raise ValueError('verified npm platform checker is unavailable/linked')
+    program = '''const c=require(process.argv[1]), p=JSON.parse(process.argv[2]);
+const os=c.currentEnv.os(), cpu=c.currentEnv.cpu();
+if(typeof os!=='string'||!os||typeof cpu!=='string'||!cpu)throw Error('unknown npm host');
+try {
+  c.checkPlatform({os:p.os,cpu:p.cpu},false,{os,cpu});
+  const libc=p.libc?c.currentEnv.libc(os):undefined;
+  if(p.libc&&(typeof libc!=='string'||!libc))throw Error('unknown npm host libc');
+  c.checkPlatform(p,false,{os,cpu,libc});
+  console.log('compatible');
+} catch(e) {if(e.code!=='EBADPLATFORM')throw e;console.log('incompatible');}'''
+    result = run([str(node), '-e', program, str(checks), json.dumps(axes)], stage, env=env)
+    verdict = (result.stdout or '').strip()
+    if result.returncode or verdict not in {'compatible', 'incompatible'}:
+        raise ValueError('verified npm platform probe failed or is inconclusive')
+    return verdict == 'compatible'
+
+
+def _codex_native_alias(target, name, selected, row, declarations):
+    match = re.fullmatch(r'node_modules/(@openai/codex-(darwin|linux|win32)-(arm64|x64))', name)
+    axes = selected.requirements['platform']
+    return (target.component == '@openai/codex' and selected.component == target.component
+            and row.get('optional') is True and match is not None
+            and selected.version == target.version+'-'+match[2]+'-'+match[3]
+            and declarations.get(match[1]) == 'npm:@openai/codex@'+selected.version
+            and axes.get('os') == [match[2]] and axes.get('cpu') == [match[3]])
+
 
 def _node_engine(target, node, npm, node_version, run, *, environment=None):
     constraint = target.requirements.get('node')
@@ -185,16 +222,17 @@ def install_agent(target: Target, root: Path, node: Path, npm: Path, *, command:
     validate_npm_lock(lock)
     if lock['packages'].get('', {}).get('dependencies') != package['dependencies']:
         raise ValueError('agent lock selected a different direct target')
-    direct = lock['packages'].get('node_modules/'+target.component, {})
+    direct_name = 'node_modules/'+target.component
+    direct = lock['packages'].get(direct_name, {})
     if (direct.get('name', target.component) != target.component or direct.get('version') != target.version
             or direct.get('resolved') != target.url or direct.get('integrity') != target.integrity):
         raise ValueError('agent direct lock identity/integrity differs from fresh target')
     artifacts = stage/'verified-tarballs'
     artifacts.mkdir(mode=0o700)
     total = 0
-    for i, (name, row) in enumerate(lock['packages'].items()):
-        if name == '':
-            continue
+    declarations = {}
+    rows = [(direct_name, direct), *((n, r) for n, r in lock['packages'].items() if n not in ('', direct_name))]
+    for i, (name, row) in enumerate(rows):
         package_name = row.get('name', name.rsplit('node_modules/', 1)[-1])
         version = row.get('version')
         if type(package_name) is not str or type(version) is not str or not version:
@@ -202,11 +240,25 @@ def install_agent(target: Target, root: Path, node: Path, npm: Path, *, command:
         selected = npm_release(package_name, fetch, version=version)
         if selected.url != row.get('resolved') or selected.integrity != row.get('integrity'):
             raise ValueError('agent dependency origin/integrity differs from official exact registry metadata')
+        axes = selected.requirements['platform']
+        if axes != {key: row[key] for key in ('os', 'cpu', 'libc') if key in row}:
+            raise ValueError('agent dependency platform differs from official exact registry metadata')
+        if name != direct_name and row.get('optional') is True and axes:
+            if not _platform_applicable(axes, node, npm, stage, run, env):
+                continue
         raw = fetch(selected.url)
         selected.verify(raw)
         total += len(raw)
-        if len(raw) > 128*1024*1024 or total > 512*1024*1024:
+        limit = MAX_AGENT_CLOSURE_BYTES if _codex_native_alias(target, name, selected, row, declarations) else MAX_AGENT_ARTIFACT_BYTES
+        if len(raw) > limit or total > MAX_AGENT_CLOSURE_BYTES:
             raise ValueError('agent artifact byte bound exceeded')
+        if name == direct_name and target.component == '@openai/codex':
+            files, _ = entries(selected, raw)
+            wrapper = json.loads(files.get('package.json', (b'{}',))[0])
+            if (type(wrapper) is not dict or wrapper.get('name') != target.component
+                    or wrapper.get('version') != target.version or type(wrapper.get('optionalDependencies', {})) is not dict):
+                raise ValueError('verified Codex wrapper identity/declarations differ')
+            declarations = wrapper.get('optionalDependencies', {})
         path = artifacts/(str(i)+'.tgz')
         path.write_bytes(raw)
         checked(['cache', 'add', str(path), '--ignore-scripts', '--offline', *common], 'seed verified artifact cache')
