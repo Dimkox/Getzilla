@@ -58,6 +58,19 @@ class ReplayTests(unittest.TestCase):
                         workspace_lease._finish(self.root, self.lease)
                 self.assert_complete()
 
+    def test_missing_original_marker_refuses_ready_checks_without_repair(self):
+        ready = self.ready()
+        marker = state._runtime(self.root) / workspace_lease.REQUIRED_FILE
+        for target in (False, True):
+            for operation in (lambda: workspace_lease.validate_publication(self.root, self.target, self.before),
+                              lambda: state._commit_route(self.root, self.target, expected=self.before, lease_publication=True),
+                              lambda: workspace_lease._finish(self.root, self.lease), self.replay):
+                with self.subTest(target=target, operation=operation):
+                    self.restore(ready, target=target)
+                    marker.unlink(missing_ok=True)
+                    self.refused('marker', operation)
+                    self.assertFalse(marker.exists())
+
     def test_two_originals_converge_without_changing_proof_or_generations(self):
         with patch.object(agent_recovery, 'reap', wraps=agent_recovery.reap) as reaper:
             self.replay()
