@@ -124,7 +124,6 @@ class ProductLifecyclePostgresTests(unittest.TestCase):
     def test_replay_has_one_transition(self):
         from unittest.mock import Mock
         from getzilla_factory.store import AuthorityError, StoreError
-
         first = self.command()
         self.assertEqual(self.command(), first)
         with self.assertRaises(StoreError):
