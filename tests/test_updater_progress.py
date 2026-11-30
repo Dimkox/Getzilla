@@ -488,11 +488,12 @@ class BootstrapEntrypointTests(unittest.TestCase):
                        if key not in {'GETZILLA_NO_VENV', 'GETZILLA_UPDATE_MIRROR'}}
         environment.update(GETZILLA_STATE_HOME=str(self.base / 'state'), GETZILLA_HOME=str(self.home))
         processes = []
-        with (self.base / 'process.log').open('w', encoding='utf-8') as log:
+        with contextlib.ExitStack() as stack:
             try:
                 def start():
-                    process = subprocess.Popen([sys.executable, '-I', '-B', '-c', probe], env=environment,
-                                               stdout=log, stderr=log)
+                    process = stack.enter_context(subprocess.Popen(
+                        [sys.executable, '-I', '-B', '-c', probe], env=environment,
+                        stdout=subprocess.PIPE, stderr=subprocess.PIPE))
                     processes.append(process)
                     return process
 
@@ -512,12 +513,14 @@ class BootstrapEntrypointTests(unittest.TestCase):
                 self.assertEqual(second.poll(), 1, 'retry must refuse the live installer lock')
             finally:
                 release.touch()
+                # Orphan fixtures inherit stderr; drain it before removing their
+                # directory, including while Windows still owns process handles.
                 for process in processes:
                     try:
-                        process.wait(timeout=10)
+                        process.communicate(timeout=10)
                     except subprocess.TimeoutExpired:
                         process.kill()
-                        process.wait(timeout=10)
+                        process.communicate(timeout=10)
                 deadline = time.monotonic() + 10
                 while any(not item.with_suffix('.finished').exists() for item in self.base.glob('*.started')):
                     if time.monotonic() >= deadline:
