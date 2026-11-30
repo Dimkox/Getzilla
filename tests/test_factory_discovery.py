@@ -34,6 +34,11 @@ class FactoryDiscoveryTests(unittest.TestCase):
         cases = ['factory.tests.' + group + '.test_database' for group in groups]
         cases.append('factory.tests.test_landing_failover_cli.UnixCallerTests.'
                      'test_absent_primary_real_unix_secondary_lost_post_recovers_existing_winner')
+        lifecycle_group = 'factory.tests.test_product_lifecycle_postgres.ProductLifecyclePostgresTests.'
+        cases.extend(lifecycle_group + method for method in (
+            'test_history_survives_controller_reconnect',
+            'test_rejects_missing_or_mismatched_command_pair',
+        ))
         for identifier in cases:
             with self.subTest(identifier=identifier):
                 allowed = factory_tests.skip_allowance(identifier, {'unit_database_bindings': 'scrubbed'})
