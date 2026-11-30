@@ -62,7 +62,8 @@ def _validate(root, lease, *, anchor=None):
     pending = lease['pending']
     if pending is not None:
         if (not isinstance(pending, dict)
-                or set(pending) != {'operation_id', 'before_digest', 'target_digest', 'target'}
+                or set(pending) not in ({'operation_id', 'before_digest', 'target_digest', 'target'},
+                                       {'operation_id', 'before_digest', 'target_digest', 'target', 'recovery'})
                 or not continuity._identifier(pending['operation_id'])
                 or pending['before_digest'] is not None and not continuity._hex(pending['before_digest'])
                 or not continuity._hex(pending['target_digest'])
@@ -70,6 +71,9 @@ def _validate(root, lease, *, anchor=None):
             raise ValueError('invalid pending workspace lease publication')
         continuity.validate_route(root, pending['target'], anchor=anchor)
         _matches(lease, pending['target'])
+        if 'recovery' in pending:
+            from .lease_recovery import validate
+            validate(root, lease, anchor=anchor)
 
 
 def load(root, *, anchor=None, private=True):
@@ -145,6 +149,11 @@ def _replace(root, expected, lease):
         ledger = _ledger(root)
         if ledger.get(KEY) != expected:
             raise ValueError('workspace lease changed before publication')
+        if expected and expected['pending'] is not None and 'recovery' in expected['pending']:
+            raise ValueError('pending recovery is immutable until a replay executor exists')
+        if lease['pending'] is not None and 'recovery' in lease['pending']:
+            from .lease_recovery import admit
+            admit(root, ledger, expected, lease)
         ledger[KEY] = copy.deepcopy(lease)
         state.durable_json(root, state.agent_state_path(root), ledger)
 
@@ -180,6 +189,8 @@ def _finish(root, lease):
     pending = lease['pending']
     if pending is None:
         return lease
+    if 'recovery' in pending:
+        raise ValueError('recovery replay is unavailable; pending proof retained')
     # The pending ledger already fences writes. Pin its generation before a
     # canonical route can make the lease authoritative, and never replace it.
     required = _required(root)
@@ -207,12 +218,14 @@ def _finish(root, lease):
 def validate_publication(root, route, expected):
     lease = load(root)
     pending = lease and lease['pending']
+    if pending and 'recovery' in pending:
+        raise ValueError('recovery replay is unavailable; publication refused')
     if (not pending or route != pending['target']
             or pending['before_digest'] != (continuity.digest(expected) if expected is not None else None)):
         raise ValueError('workspace lease publication does not match its durable intent')
 
 
-def _publish(root, prior, owner, route, expected):
+def _publish(root, prior, owner, route, expected, *, recovery=None):
     generation = prior['generation'] if prior else secrets.token_hex(16)
     legacy = expected is not None and not continuity.has_task_context(expected)
     epoch = 0 if legacy else max(prior['epoch'] if prior else -1, route['authority_epoch']) + 1
@@ -236,8 +249,10 @@ def _publish(root, prior, owner, route, expected):
              'pending': {'operation_id': operation_id,
                          'before_digest': continuity.digest(expected) if expected is not None else None,
                          'target_digest': continuity.digest(target), 'target': target}}
+    if recovery is not None:
+        lease['pending']['recovery'] = copy.deepcopy(recovery)
     _replace(root, prior, lease)
-    return _finish(root, lease)
+    return lease if recovery is not None else _finish(root, lease)
 
 
 def _initial_route(root):
