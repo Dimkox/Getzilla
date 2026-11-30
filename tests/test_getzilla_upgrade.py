@@ -904,6 +904,80 @@ class ProjectSyncTests(unittest.TestCase):
         self._keep_agents(b"# Local bytes\n\xff\n")
         self._assert_agents_budget_refusal("UTF-8")
 
+    def test_agents_budget_accepts_kept_exact_boundary_without_ownership(self) -> None:
+        from getzilla.component_state import read_state
+        content = b"# raw\r\n" + ("я" * 15868).encode("utf-8") + b"x"
+        self.assertEqual(len(content), 31744)
+        self._keep_agents(content)
+        path = self.project / "AGENTS.md"
+        before = path.stat()
+        head = git(self.project, "rev-parse", "HEAD")
+        upgrade.sync_project(self.source_home, self.project)
+        after = path.stat()
+        self.assertEqual(path.read_bytes(), content)
+        self.assertEqual((after.st_ino, after.st_mtime_ns), (before.st_ino, before.st_mtime_ns))
+        self.assertNotEqual(git(self.project, "rev-parse", "HEAD"), head)
+        self.assertEqual(git(self.project, "diff", "--name-only", head, "HEAD", "--", "AGENTS.md"), "")
+        self.assertTrue((self.project / "scripts/getzilla_route.py").is_file())
+        records = read_state(self.project).manifest["components"].values()
+        self.assertFalse(any("AGENTS.md" in record.get("owned", {}) for record in records))
+
+    def test_agents_budget_rejects_oversized_kept_agents_on_actual_noop(self) -> None:
+        from getzilla.component_state import MANIFEST
+        self._keep_agents(b"# Current kept instructions\n")
+        upgrade.sync_project(self.source_home, self.project)
+        current = git(self.project, "rev-parse", "HEAD")
+        self.assertIn("up to date", upgrade.sync_project(self.source_home, self.project))
+        self.assertEqual(git(self.project, "rev-parse", "HEAD"), current)
+        content = ("я" * 15872 + "x").encode("utf-8")
+        self.assertEqual(len(content), 31745)
+        self._keep_agents(content)
+        installer = upgrade.load_installer(self.source_home)
+        self.assertEqual(upgrade.planned_changes(installer, self.source_home, self.project), [])
+        head, branches = git(self.project, "rev-parse", "HEAD"), git(self.project, "branch", "--list")
+        manifest = (self.project / MANIFEST).read_bytes()
+        with mock.patch.object(publication, "commit_changes", wraps=publication.commit_changes) as publish:
+            with self.assertRaisesRegex(upgrade.UpdateError, r"AGENTS\.md.*31744"):
+                upgrade.sync_project(self.source_home, self.project)
+            publish.assert_not_called()
+        self.assertEqual(git(self.project, "rev-parse", "HEAD"), head)
+        self.assertEqual(git(self.project, "branch", "--list"), branches)
+        self.assertEqual(git(self.project, "status", "--porcelain"), "")
+        self.assertEqual((self.project / MANIFEST).read_bytes(), manifest)
+        self.assertEqual((self.project / "AGENTS.md").read_bytes(), content)
+
+    def test_agents_budget_retained_mutation_after_validation_refuses_publication(self) -> None:
+        content, changed = b"# Kept valid instructions\n", b"# Concurrent retained edit\n"
+        self._keep_agents(content)
+        path = self.project / "AGENTS.md"
+        git(self.project, "rm", "--cached", "--quiet", "--", "AGENTS.md")
+        with (self.project / ".git/info/exclude").open("a", encoding="utf-8") as exclusions:
+            exclusions.write("\n/AGENTS.md\n")
+        self.commit("retain ignored AGENTS outside the index")
+        self.assertEqual(git(self.project, "ls-files", "--", "AGENTS.md"), "")
+        self.assertEqual(git(self.project, "check-ignore", "AGENTS.md"), "AGENTS.md")
+        self.assertEqual(git(self.project, "status", "--porcelain"), "")
+        head, branches = git(self.project, "rev-parse", "HEAD"), git(self.project, "branch", "--list")
+        validate, observed = upgrade.validate_agents_budget, []
+
+        def mutate_after_validation(actual: bytes) -> None:
+            validate(actual)
+            observed.append(actual)
+            # Git remains clean, so the retained snapshot check must detect this edit.
+            path.write_bytes(changed)
+
+        with mock.patch.object(upgrade, "validate_agents_budget", side_effect=mutate_after_validation):
+            with mock.patch.object(publication, "commit_changes", wraps=publication.commit_changes) as publish:
+                with self.assertRaisesRegex(upgrade.UpdateError, r"project file changed during the update: AGENTS\.md"):
+                    upgrade.sync_project(self.source_home, self.project)
+                publish.assert_not_called()
+        self.assertEqual(observed, [content])
+        self.assertEqual(path.read_bytes(), changed)
+        self.assertEqual(git(self.project, "rev-parse", "HEAD"), head)
+        self.assertEqual(git(self.project, "branch", "--list"), branches)
+        self.assertEqual(git(self.project, "status", "--porcelain"), "")
+        self.assertFalse((self.project / "scripts").exists())
+
     def test_kept_local_paths_are_left_alone(self) -> None:
         local = (self.project / 'ruff.toml').read_bytes()
         record = {'schema_version': 1, 'kept_local': ['ruff.toml'],
