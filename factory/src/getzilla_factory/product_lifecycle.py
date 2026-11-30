@@ -129,8 +129,7 @@ def resolve_native_product_usage(scope, cursor, evidence_ref):
     from uuid import UUID
 
     repository, _, target, children = scope
-    observation_id = UUID(evidence_ref)
-    if str(observation_id) != evidence_ref:
+    if str(UUID(evidence_ref)) != evidence_ref:
         return None
     cursor.execute("""
         SELECT observed.task_id, observed.cost_usd_micros
@@ -139,6 +138,6 @@ def resolve_native_product_usage(scope, cursor, evidence_ref):
         JOIN factory.tasks t ON t.task_id=r.task_id
         JOIN factory.accepted_intents i ON i.intent_id=t.intent_id AND i.repository_id=t.repository_id
         WHERE i.repository_id=%s AND t.task_id=ANY(%s::uuid[]) AND observed.observation_id=%s
-    """, (repository, list(children), observation_id))
+    """, (repository, list(children), evidence_ref))
     row = cursor.fetchone()
     return dict(target=target, child=str(row[0]), cost=row[1]) if row else None

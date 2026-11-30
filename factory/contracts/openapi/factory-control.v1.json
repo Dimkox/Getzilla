@@ -5117,7 +5117,7 @@
     "/v1/transitions": {
       "post": {
         "operationId": "proposeTaskPhaseTransition",
-        "description": "Required scope: task:release. Advances one current fenced worker phase or records a verified product lifecycle transition. Lifecycle targets require expected_revision, evidence_ref, and the exact host grant.",
+        "description": "Required scope: task:release. Advances one current fenced worker phase idempotently.",
         "security": [
           {
             "bearerAuth": []
@@ -5214,16 +5214,10 @@
                       "analyzing",
                       "implementing",
                       "verifying",
-                      "reviewing",
-                      "child_usage", "acceptance", "target_observed", "product_failure"
+                      "reviewing"
                     ]
-                  },
-                  "expected_revision": {"type": "integer", "minimum": 0, "maximum": 9223372036854775807},
-                  "evidence_ref": {"type": "string", "minLength": 1, "maxLength": 256}
+                  }
                 },
-                "if": {"properties": {"target": {"enum": ["child_usage", "acceptance", "target_observed", "product_failure"]}}},
-                "then": {"required": ["expected_revision", "evidence_ref"]},
-                "else": {"properties": {"expected_revision": false, "evidence_ref": false}},
                 "required": [
                   "grant",
                   "target"
@@ -5235,7 +5229,7 @@
         },
         "responses": {
           "200": {
-            "description": "Accepted task phase or recorded product transition.",
+            "description": "Accepted task phase.",
             "headers": {
               "X-Correlation-ID": {
                 "description": "Stable request correlation identifier.",
@@ -5259,12 +5253,9 @@
                         "analyzing",
                         "implementing",
                         "verifying",
-                        "reviewing",
-                        "received", "observing", "ready"
+                        "reviewing"
                       ]
-                    },
-                    "revision": {"type": "integer"},
-                    "remaining_budget": {"type": "integer"}
+                    }
                   },
                   "required": [
                     "status"

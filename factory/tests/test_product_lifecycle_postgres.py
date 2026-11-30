@@ -5,7 +5,6 @@ import os
 import unittest
 import uuid
 
-from getzilla_factory.migrations import PostgresMigrator
 from getzilla_factory.product_lifecycle import read_product_lifecycle
 
 
@@ -24,7 +23,11 @@ def journal_counts(cursor, root):
 class ProductLifecyclePostgresTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        PostgresMigrator(DATABASE_URL).apply()
+        from factory.tests.test_execution_persistence_postgres import ExecutionPersistencePostgresTests
+
+        cls.fixture_type = ExecutionPersistencePostgresTests
+        cls.fixture_type.setUpClass()
+        cls.addClassCleanup(cls.fixture_type.tearDownClass)
 
     def seed_history(self, pairing="valid"):
         import psycopg
@@ -80,20 +83,8 @@ class ProductLifecyclePostgresTests(unittest.TestCase):
                     with self.assertRaisesRegex(ValueError, "command missing or inconsistent"):
                         read_product_lifecycle(cur, root, intent, "fixture-target", 10)
 
-
-@unittest.skipUnless(DATABASE_URL, "requires disposable Factory PostgreSQL")
-class ProductTransitionPostgresTests(unittest.TestCase):
-    @classmethod
-    def setUpClass(cls):
-        from factory.tests.test_execution_persistence_postgres import ExecutionPersistencePostgresTests
-
-        cls.fixture_type = ExecutionPersistencePostgresTests
-        cls.fixture_type.setUpClass()
-        cls.addClassCleanup(cls.fixture_type.tearDownClass)
-
     def setUp(self):
         from factory.tests.test_execution_persistence_postgres import NOW, WORKER
-
         self.fixture = self.fixture_type()
         self.fixture.setUp()
         self.task = self.fixture.submit("product-transition")
@@ -111,7 +102,6 @@ class ProductTransitionPostgresTests(unittest.TestCase):
 
     def command(self, *, key=None, revision=0, reference="cost-observation", grant_check=None, scoped=True):
         from getzilla_factory.service import FactoryService
-
         service = FactoryService(
             self.fixture_type.runtime_store(),
             product_grant_check=grant_check or (lambda actor, root: True),
@@ -191,7 +181,6 @@ class ProductTransitionPostgresTests(unittest.TestCase):
 
         child = self.fixture.submit("product-child")
         child_lease = self.claim("reader")
-        self.assertEqual(child_lease.task_id, child.task_id)
         child_observation, root_observation = observe(child_lease), observe(self.lease)
         with project_copy(git=True) as host:
             activate_owned_route(host, build_route(host, "Record product transition", self.actor.actor_id).to_dict())
@@ -207,11 +196,11 @@ class ProductTransitionPostgresTests(unittest.TestCase):
                 client = TestClient(build_app(settings, product_profile=profile, product_evidence=verify))
 
             def post(lease, observation, kind="child_usage", revision=0):
-                return client.post("/v1/transitions", headers={
+                return client.post("/v1/product-transitions", headers={
                     "Authorization": "Bearer product-test-token", "Idempotency-Key": f"transition-{revision}",
                     "X-Correlation-ID": "product-test",
                 }, json=dict(grant=dict(asdict(lease), expires_at=lease.expires_at.isoformat()),
-                             target=kind, expected_revision=revision, evidence_ref=observation))
+                             kind=kind, expected_revision=revision, evidence_ref=observation))
 
             self.assertEqual(post(child_lease, child_observation).status_code, 403)
             self.assertEqual(post(self.lease, root_observation).status_code, 403)

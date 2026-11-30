@@ -543,7 +543,7 @@ def _assert_decision_replay(control, database_url, task, grant, worker, now, key
              "restart decision replay was not exact and idempotent")
 
 
-def _product_transition_worker(output, runtime_url, lease, actor):
+def _product_transition_worker(runtime_url, lease, actor):
     control = FactoryService(
         PostgresFactoryStore(runtime_url), product_grant_check=lambda actor, root: True,
         product_scope=("probe/repository", lease.task_id, "disposable", ()),
@@ -555,23 +555,12 @@ def _product_transition_worker(output, runtime_url, lease, actor):
     )
     with control.store._transaction() as cursor:
         _require(journal_counts(cursor, lease.task_id) == (1, 1), "expected one lifecycle event and command")
-    output.put(result)
+    return result
 
 
 def transition_in_fresh_process(runtime_url, lease, actor):
-    context = get_context("spawn")
-    output = context.Queue()
-    process = context.Process(target=_product_transition_worker, args=(output, runtime_url, lease, actor))
-    try:
-        process.start()
-        process.join(30)
-        _require(process.exitcode == 0, "disposable lifecycle controller failed")
-        return output.get(timeout=1)
-    finally:
-        if process.is_alive():
-            process.kill()
-            process.join()
-        output.close()
+    with get_context("spawn").Pool(1) as controller:
+        return controller.apply_async(_product_transition_worker, (runtime_url, lease, actor)).get(timeout=30)
 
 
 def _selection(workspace_handle: str) -> ExecutionSelectionV1:

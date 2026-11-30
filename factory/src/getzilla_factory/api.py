@@ -21,7 +21,6 @@ from starlette.concurrency import run_in_threadpool
 from .brokers import BrokerError, secret_free_identity
 from .contracts import ContractError, canonical_digest
 from .workflow import WorkflowCandidate, WorkflowRejected
-from .product_lifecycle import PRODUCT_TRANSITION_KINDS
 from .execution_contracts import ExecutionContractError
 from .landing_contracts import MAX_INPUT_BYTES, MEDIA_TYPES
 from .landing_service import LandingApplicationService, LandingServiceError
@@ -1204,6 +1203,26 @@ def create_app(
             headers={"X-Correlation-ID": correlation},
         )
 
+    def product_transition(
+        payload: dict, authorization: str | None = Header(None),
+        idempotency_key: str | None = Header(None), x_correlation_id: str | None = Header(None),
+    ):
+        actor = authenticator.authenticate(authorization, "task:release")
+        key = _command_key(idempotency_key)
+        correlation = _request_id(x_correlation_id, "X-Correlation-ID")
+        payload = _closed(payload, {"grant", "kind", "expected_revision", "evidence_ref"})
+        result = service.record_product_transition(
+            _grant(payload["grant"]), actor=actor, idempotency_key=key, kind=_text(payload["kind"], "kind"),
+            expected_revision=_integer(payload["expected_revision"], "expected_revision", 0, 2**63 - 1),
+            evidence_ref=_text(payload["evidence_ref"], "evidence_ref", maximum=256),
+        )
+        return JSONResponse(dict(status=result["phase"], revision=result["revision"],
+                                 remaining_budget=result["remaining_budget"]),
+                            headers={"X-Correlation-ID": correlation})
+
+    if getattr(service, "product_scope", None):
+        app.post("/v1/product-transitions", tags=["worker"], operation_id="recordProductTransition")(product_transition)
+
     @app.post("/v1/transitions", tags=["worker"])
     def transition_phase(
         payload: dict,
@@ -1214,16 +1233,6 @@ def create_app(
         actor = authenticator.authenticate(authorization, "task:release")
         key = _command_key(idempotency_key)
         correlation = _request_id(x_correlation_id, "X-Correlation-ID")
-        if isinstance(payload.get("target"), str) and payload["target"] in PRODUCT_TRANSITION_KINDS:
-            payload = _closed(payload, {"grant", "target", "expected_revision", "evidence_ref"})
-            result = service.record_product_transition(
-                _grant(payload["grant"]), actor=actor, idempotency_key=key, kind=payload["target"],
-                expected_revision=_integer(payload["expected_revision"], "expected_revision", 0, 2**63 - 1),
-                evidence_ref=_text(payload["evidence_ref"], "evidence_ref", maximum=256),
-            )
-            return JSONResponse(dict(status=result["phase"], revision=result["revision"],
-                                     remaining_budget=result["remaining_budget"]),
-                                headers={"X-Correlation-ID": correlation})
         payload = _closed(payload, {"grant", "target"})
         try:
             target = TaskStatus(payload["target"])

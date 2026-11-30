@@ -1,0 +1,28 @@
+{
+  "openapi": "3.1.0", "info": {"title": "Getzilla Factory Product Lifecycle", "version": "1.0.0"},
+  "components": {"securitySchemes": {"bearerAuth": {"type": "http", "scheme": "bearer"}}},
+  "paths": {"/v1/product-transitions": {"post": {
+    "operationId": "recordProductTransition", "x-required-scope": "task:release",
+    "security": [{"bearerAuth": []}],
+    "parameters": [
+      {"$ref": "./factory-control.v1.json#/paths/~1v1~1transitions/post/parameters/0"},
+      {"$ref": "./factory-control.v1.json#/paths/~1v1~1transitions/post/parameters/1"}
+    ],
+    "requestBody": {"required": true, "content": {"application/json": {"schema": {
+      "type": "object", "additionalProperties": false, "required": ["grant", "kind", "expected_revision", "evidence_ref"],
+      "properties": {
+        "grant": {"$ref": "./factory-control.v1.json#/paths/~1v1~1transitions/post/requestBody/content/application~1json/schema/properties/grant"},
+        "kind": {"enum": ["child_usage", "acceptance", "target_observed", "product_failure"]},
+        "expected_revision": {"type": "integer", "minimum": 0, "maximum": 9223372036854775807},
+        "evidence_ref": {"type": "string", "minLength": 1, "maxLength": 256}
+      }
+    }}}},
+    "responses": {
+      "200": {"description": "Recorded lifecycle projection or exact replay.", "content": {"application/json": {"schema": {
+        "type": "object", "required": ["status", "revision", "remaining_budget"], "additionalProperties": false,
+        "properties": {"status": {"enum": ["received", "observing", "ready"]}, "revision": {"type": "integer"}, "remaining_budget": {"type": "integer"}}
+      }}}},
+      "default": {"$ref": "./factory-control.v1.json#/paths/~1v1~1transitions/post/responses/500"}
+    }
+  }}}
+}

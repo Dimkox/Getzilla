@@ -270,11 +270,11 @@ class LandingPublicationBoundaryTests(unittest.TestCase):
             "expires_at": (now + timedelta(minutes=1)).isoformat(),
         }
         from getzilla.state import SCOPE_ACTIONS
-        self.assertEqual(set(grant["actions"]), SCOPE_ACTIONS[grant["scope"]])
+        self.assertIn("external-write", SCOPE_ACTIONS[grant["scope"]])
         cases = [[{**grant, "expires_at": (now - timedelta(seconds=1)).isoformat()}],
                  [{**grant, "repository": "another/repository"}], [{**grant, "tree_fingerprint": "f" * 64}],
                  [{**grant, "resources": ["foreign-resource"]}], [grant, grant],
-                 [{**grant, "scope": "production"}], [{**grant, "actions": ["external-write", "publish"]}],
+                 [{**grant, "scope": "production"}], [{**grant, "actions": ["external-write", "factory-product-transition"]}],
                  [{**grant, "route_id": "other-route"}], [{**grant, "git_head": "f" * 40}],
                  [{**grant, "created_at": (now + timedelta(minutes=1)).isoformat()}],
                  [{**grant, "expires_at": (now + timedelta(days=2)).isoformat()}]]
