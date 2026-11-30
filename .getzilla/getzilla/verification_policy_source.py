@@ -50,6 +50,7 @@ def implementation_source_binding() -> dict:
         'retrieval/contracts.py', 'retrieval/budget.py',
         'retrieval/evaluation_inputs.py', 'retrieval/evaluation_inputs_io.py',
         'execution.py', 'execution_store.py', 'execution_output.py', 'optional_modules.py',
+        'supervised_execution.py',
         'retrieval/study_driver.py', 'retrieval/study_plan.py', 'retrieval/study_results.py',
         'retrieval/study_run_artifacts.py', 'retrieval/study_inspection_manifest.py',
         'security_corresponding_source.py', 'retrieval/study_codec.py',
@@ -58,6 +59,7 @@ def implementation_source_binding() -> dict:
         'retrieval/study_native_entry.py', 'retrieval/study_worker_dispatch.py', 'retrieval/lines.py',
         'security_source_delivery.py', 'security_deliveries.py',
         'closed_loader_source.py',
+        'response_deadline.py',
     ):
         identity = name[:-3].replace('/', '.')
         module = importlib.import_module('.' + identity, __package__)
