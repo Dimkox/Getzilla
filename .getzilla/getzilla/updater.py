@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import argparse
 import contextlib
+import errno
 import hashlib
 import hmac
 import json
@@ -33,7 +34,8 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Callable, Mapping
 
-from . import STACK_DIR
+from . import STACK_DIR, fsx
+from .state import _open_lock_guard
 from .release_transport import (  # noqa: F401 compatibility exports preserve exact release contract
     Result,
     _replace_bytes,
@@ -415,6 +417,32 @@ def is_due(root: Path, now: float, environ: dict[str, str] | None = None) -> boo
 @contextlib.contextmanager
 def update_lock(root: Path, now: float):
     root.mkdir(parents=True, exist_ok=True)
+    # Retain this inode so every updater locks the same object across releases.
+    descriptor = _open_lock_guard(root / (LOCK_FILE + '.guard'))
+    locked = False
+    try:
+        try:
+            fsx.lock_file(descriptor, exclusive=True, blocking=False)
+        except OSError as error:
+            if not (isinstance(error, BlockingIOError)
+                    or (fsx.WINDOWS and error.errno in {errno.EACCES, errno.EDEADLK})):
+                raise
+            yield False
+            return
+        locked = True
+        with _update_marker(root, now) as acquired:
+            yield acquired
+    finally:
+        try:
+            if locked:
+                fsx.unlock_file(descriptor)
+        finally:
+            os.close(descriptor)
+
+
+@contextlib.contextmanager
+def _update_marker(root: Path, now: float):
+    """Preserve legacy marker recovery while the OS guard excludes other owners."""
     path = root / LOCK_FILE
     with contextlib.suppress(OSError):
         if now - path.stat().st_mtime > LOCK_STALE_SECONDS:
@@ -425,8 +453,10 @@ def update_lock(root: Path, now: float):
         yield False
         return
     try:
-        os.write(descriptor, str(os.getpid()).encode())
-        os.close(descriptor)
+        try:
+            os.write(descriptor, str(os.getpid()).encode())
+        finally:
+            os.close(descriptor)
         yield True
     finally:
         with contextlib.suppress(OSError):
