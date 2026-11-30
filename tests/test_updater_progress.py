@@ -1,0 +1,240 @@
+"""Updater progress, size-aware deadlines and a bounded per-run URL cache."""
+import builtins
+import contextlib
+import io
+import json
+import os
+import runpy
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+from unittest import mock
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / '.getzilla'))
+from getzilla import release_transport, updater  # noqa: E402
+
+NODE = 'https://nodejs.org/dist/v1.0.0/node-v1.0.0-linux-x64.tar.gz'
+MIB = 1024 * 1024
+
+
+class Response(io.BytesIO):
+    def __init__(self, raw, headers, url):
+        super().__init__(raw)
+        self.headers, self.url = headers, url
+
+    def geturl(self):
+        return self.url
+
+
+def clock(*values, then):
+    """A monotonic clock that returns ``values`` and then ``then`` forever."""
+    items = iter(values)
+    return lambda: next(items, then)
+
+
+class DeadlineTests(unittest.TestCase):
+    def fetch(self, headers, now, url=NODE, body=b'archive bytes'):
+        response = Response(body, headers, url)
+        with mock.patch.object(updater._RELEASE_OPENER, 'open', return_value=response), \
+                mock.patch.object(release_transport.time, 'monotonic', side_effect=clock(0, then=now)):
+            return updater._release_fetch(url)
+
+    def test_deadline_is_fixed_without_a_declared_length(self):
+        self.assertEqual(release_transport.transfer_deadline(60, None), 60.0)
+        with self.assertRaisesRegex(ValueError, r'exceeded total deadline: 0\.0 MiB in 60 s'):
+            self.fetch({'Content-Encoding': 'identity'}, 61)
+
+    def test_declared_archive_gets_time_at_the_floor_rate(self):
+        declared = 50 * MIB
+        deadline = release_transport.transfer_deadline(60, declared)
+        self.assertEqual(deadline, 60 + declared / release_transport.MIN_TRANSFER_RATE)
+        headers = {'Content-Encoding': 'identity', 'Content-Length': str(declared)}
+        # 100 s is past the old fixed 60 s, but inside the time for a 50 MiB body.
+        self.assertEqual(self.fetch(headers, 100), b'archive bytes')
+        with self.assertRaisesRegex(ValueError, rf'exceeded total deadline: 0\.0 of 50\.0 MiB in {deadline:.0f} s'):
+            self.fetch(headers, deadline + 1)
+
+    def test_declared_length_above_the_byte_bound_is_refused_before_reading(self):
+        url = 'https://registry.npmjs.org/owned'
+        headers = {'Content-Encoding': 'identity', 'Content-Length': str(3 * MIB)}
+        with self.assertRaisesRegex(ValueError, 'wire byte bound exceeded'):
+            self.fetch(headers, 0, url=url)
+
+    def test_invalid_declared_length_keeps_the_fixed_deadline(self):
+        for raw in ('-1', '1e9', ' 5', ''):
+            with self.subTest(raw=raw):
+                self.assertIsNone(release_transport.declared_length({'Content-Length': raw}))
+
+    def test_security_download_budget_scales_with_its_declared_length(self):
+        from getzilla import security_acquisition as module
+        url = 'https://osv-vulnerabilities.storage.googleapis.com/npm/all.zip'
+        payload = b'\0' * (8 * MIB)
+        budget = release_transport.transfer_deadline(module.SECURITY_DEADLINE_SECONDS, len(payload))
+
+        class Security(Response):
+            status = 200
+
+        for now, ok in ((100, True), (budget + 1, False)):
+            response = Security(payload, {'Content-Length': str(len(payload))}, url)
+            with self.subTest(now=now), mock.patch.object(module.urllib.request, 'build_opener') as build, \
+                    mock.patch.object(module.time, 'monotonic', side_effect=clock(0, then=now)):
+                build.return_value.open.return_value = response
+                if ok:
+                    self.assertEqual(module.fetch_public(url).body, payload)
+                else:
+                    with self.assertRaisesRegex(module.SecurityDataError, rf'{budget:.0f}-second budget: 0\.0 of 8\.0 MiB'):
+                        module.fetch_public(url)
+
+    def test_incomplete_security_body_reports_failure_without_success(self):
+        from getzilla import security_acquisition as module
+        url = 'https://osv-vulnerabilities.storage.googleapis.com/npm/all.zip'
+
+        class Security(Response):
+            status = 200
+
+        response = Security(b'x', {'Content-Length': '2'}, url)
+        stream = io.StringIO()
+        progress = release_transport.TransferProgress(stream, clock=clock(0, then=3))
+        with release_transport.reporting(progress), \
+                mock.patch.object(module.urllib.request, 'build_opener') as build:
+            build.return_value.open.return_value = response
+            with self.assertRaisesRegex(module.SecurityDataError, 'incomplete'):
+                module.fetch_public(url)
+        self.assertIn('     !! ', stream.getvalue())
+        self.assertNotIn('     ok ', stream.getvalue())
+
+
+class ProgressTests(unittest.TestCase):
+    def test_transfer_shows_ticks_and_the_end_of_a_long_download(self):
+        stream, now = io.StringIO(), [0.0]
+        progress = release_transport.TransferProgress(stream, interval=5, clock=lambda: now[0])
+        transfer = progress.transfer(NODE, 10 * MIB, 100)
+        for second in (1, 6, 7, 12):
+            now[0] = second
+            transfer.advance(MIB)
+        transfer.finish()
+        lines = stream.getvalue().splitlines()
+        self.assertEqual(lines, [
+            '     .. nodejs.org node-v1.0.0-linux-x64.tar.gz 2.0/10.0 MiB, 0.33 MiB/s, 6 s, limit 100 s',
+            '     .. nodejs.org node-v1.0.0-linux-x64.tar.gz 4.0/10.0 MiB, 0.33 MiB/s, 12 s, limit 100 s',
+            '     ok nodejs.org node-v1.0.0-linux-x64.tar.gz 4.0/10.0 MiB, 0.33 MiB/s, 12 s',
+        ])
+
+    def test_quick_success_is_silent_and_a_stop_is_shown(self):
+        stream, now = io.StringIO(), [0.0]
+        progress = release_transport.TransferProgress(stream, clock=lambda: now[0])
+        progress.transfer(NODE, None, 60).finish()
+        self.assertEqual(stream.getvalue(), '')
+        progress.transfer(NODE, None, 60).finish('deadline')
+        self.assertTrue(stream.getvalue().startswith('     !! nodejs.org node-v1.0.0-linux-x64.tar.gz 0.0 MiB'))
+        self.assertTrue(stream.getvalue().rstrip().endswith(': deadline'))
+
+    def test_steps_print_only_while_reporting(self):
+        stream = io.StringIO()
+        release_transport.progress_step('silent')
+        with release_transport.reporting(release_transport.TransferProgress(stream)):
+            release_transport.progress_step('agent:qwen')
+        release_transport.progress_step('silent again')
+        self.assertRegex(stream.getvalue(), r'^\d\d:\d\d:\d\d -> agent:qwen\n$')
+
+
+class OncePerRunTests(unittest.TestCase):
+    def test_success_and_failure_are_requested_once(self):
+        calls = []
+
+        def fetch(url):
+            calls.append(url)
+            if url.endswith('slow'):
+                raise ValueError('upstream release response exceeded total deadline')
+            return b'body'
+
+        once = updater._OncePerRun(fetch)
+        self.assertEqual([once('https://x/ok'), once('https://x/ok')], [b'body', b'body'])
+        for _ in range(2):
+            with self.assertRaisesRegex(ValueError, 'deadline'):
+                once('https://x/slow')
+        self.assertEqual(calls, ['https://x/ok', 'https://x/slow'])
+
+    def test_large_bodies_are_not_kept(self):
+        fetch = mock.Mock(return_value=b'12345')
+        once = updater._OncePerRun(fetch)
+        with mock.patch.object(updater._OncePerRun, 'MAX_BODY', 4):
+            once('https://x/big')
+            once('https://x/big')
+        self.assertEqual(fetch.call_count, 2)
+
+    def test_run_all_shares_one_transport_between_steps(self):
+        seen = []
+        record = lambda *a, fetch=None, **k: seen.append(fetch) or []  # noqa: E731
+        with mock.patch.object(updater, 'update_agents', side_effect=record), \
+                mock.patch.object(updater, 'update_sources', side_effect=record), \
+                mock.patch.object(updater, 'update_jscpd', side_effect=record), \
+                mock.patch.object(updater, 'update_osv', return_value=[]), \
+                mock.patch.object(updater, 'update_opengrep', side_effect=lambda fetch, *a, **k: seen.append(fetch) or []):
+            updater.run_all(Path(tempfile.gettempdir()))
+        self.assertEqual(len(seen), 4)
+        self.assertIsInstance(seen[0], updater._OncePerRun)
+        self.assertTrue(all(item is seen[0] for item in seen))
+
+
+class MainOutputTests(unittest.TestCase):
+    def run_main(self, argv, results):
+        def fake_run_all(root, *, components=None, mirror=None, report=None):
+            if report is not None:
+                report(results[0])  # one result streams early, the rest come at the end
+            return results
+
+        stdout, stderr = io.StringIO(), io.StringIO()
+        with tempfile.TemporaryDirectory() as home, \
+                mock.patch.dict(os.environ, {'GETZILLA_STATE_HOME': home}), \
+                mock.patch.object(updater, 'run_all', side_effect=fake_run_all), \
+                mock.patch.object(updater, 'export_environment', return_value=[]), \
+                contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(stderr):
+            code = updater.main(argv)
+        return code, stdout.getvalue().splitlines()
+
+    results = [
+        updater.Result('agent:qwen:node', 'fail', json.dumps({'error': 'upstream release response exceeded total deadline: 1 MiB'})),
+        updater.Result('agent:qwen:npm', 'fail', json.dumps({'error': 'missing verified prerequisite: node'})),
+        updater.Result('osv:PyPI', 'ok', '1 KiB'),
+    ]
+
+    def test_each_result_prints_once_and_a_summary_groups_failures(self):
+        code, lines = self.run_main(['--now'], self.results)
+        self.assertEqual(code, 1)
+        self.assertEqual([line.split(':')[0] for line in lines[:3]],
+                         ['FAIL agent', 'FAIL agent', 'OK   osv'])
+        self.assertEqual(sum('agent:qwen:node' in line for line in lines), 1)
+        self.assertRegex(lines[3], r'^Done in 0 min \d+ s: 1 ok, 2 fail\.$')
+        self.assertEqual(lines[4:], ['FAIL reasons:',
+                                     '    1 x upstream release response exceeded total deadline',
+                                     '    1 x missing verified prerequisite (follows a failure above)'])
+
+    def test_quiet_keeps_only_fail_lines_without_a_summary(self):
+        code, lines = self.run_main(['--quiet'], self.results)
+        self.assertEqual(code, 1)
+        self.assertEqual(len(lines), 2)
+        self.assertTrue(all(line.startswith('FAIL ') for line in lines))
+
+
+class EntrypointTests(unittest.TestCase):
+    def test_entrypoint_moves_to_the_project_venv_before_the_updater_loads(self):
+        original_import = builtins.__import__
+
+        def guarded_import(name, *args, **kwargs):
+            if name == 'getzilla.updater':
+                self.fail('updater loaded before interpreter handoff')
+            return original_import(name, *args, **kwargs)
+
+        with mock.patch.object(builtins, '__import__', side_effect=guarded_import), \
+                mock.patch('getzilla.interpreter.reexec_in_project_venv', side_effect=SystemExit(17)), \
+                mock.patch.object(sys, 'path', list(sys.path)):
+            with self.assertRaises(SystemExit) as stopped:
+                runpy.run_path(str(ROOT / 'scripts/getzilla_update.py'), run_name='__main__')
+        self.assertEqual(stopped.exception.code, 17)
+
+
+if __name__ == '__main__':
+    unittest.main()

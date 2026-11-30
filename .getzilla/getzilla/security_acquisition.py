@@ -18,12 +18,15 @@ from typing import Callable
 
 from .security_data import SOURCE_URLS, SecurityDataError, osv_coverage, publish_snapshot
 from .security_intelligence import validate_epss as validate_epss, validate_kev as validate_kev
-from .release_transport import OPENGREP_ASSETS, OPENGREP_DOWNLOAD, OPENGREP_VERSION
+from .release_transport import OPENGREP_ASSETS, OPENGREP_DOWNLOAD, OPENGREP_VERSION, start_transfer, transfer_deadline
 
 TRIVY_VERSION = '0.74.0'
 TRIVY_ARCHIVE_SHA256 = '2ae6fe3ee734b7fdf11335663e18c75ea12dccc76062f09f164a3b0f8be4371a'
 TRIVY_URL = f'https://github.com/aquasecurity/trivy/releases/download/v{TRIVY_VERSION}/trivy_{TRIVY_VERSION}_Linux-64bit.tar.gz'
 MAX_DOWNLOAD = 1024 * 1024 * 1024
+# Fixed part of the total budget; a declared body adds its time at the release floor rate
+# (release_transport.MIN_TRANSFER_RATE), so a large OSV export fits a slow link.
+SECURITY_DEADLINE_SECONDS = 80
 TYPESCRIPT_VERSION = '5.9.3'
 TYPESCRIPT_URL = 'https://registry.npmjs.org/typescript/-/typescript-5.9.3.tgz'
 TYPESCRIPT_ARCHIVE_SHA256 = '10e108c9cf7d5f2879053dff18515fb405abf2ccef63eaaf017d9c571687a1d3'
@@ -81,18 +84,30 @@ def fetch_public(url: str) -> FetchResult:
                 raise SecurityDataError('unexpected transport encoding for exact security bytes')
             if declared is not None and (not declared.isdecimal() or int(declared) > MAX_DOWNLOAD):
                 raise SecurityDataError('security download length is invalid or exceeds the bound')
+            length = int(declared) if declared is not None else None
+            budget = transfer_deadline(SECURITY_DEADLINE_SECONDS, length)
+            transfer = start_transfer(url, length, budget)
             remaining, chunks = MAX_DOWNLOAD + 1, []
-            while remaining:
-                if time.monotonic() - started > 80:
-                    raise SecurityDataError('security download exceeded its total 90-second budget')
-                chunk = response.read1(min(65536, remaining))
-                if not chunk:
-                    break
-                remaining -= len(chunk)
-                chunks.append(chunk)
-            body = b''.join(chunks)
-            if len(body) > MAX_DOWNLOAD or (declared is not None and len(body) != int(declared)):
-                raise SecurityDataError('security download is incomplete or exceeds the bound')
+            try:
+                while remaining:
+                    if time.monotonic() - started > budget:
+                        received = MAX_DOWNLOAD + 1 - remaining
+                        size = f'{received / 1048576:.1f}' + ('' if length is None else f' of {length / 1048576:.1f}')
+                        raise SecurityDataError(f'security download exceeded its total {budget:.0f}-second budget: '
+                                                f'{size} MiB received')
+                    chunk = response.read1(min(65536, remaining))
+                    if not chunk:
+                        break
+                    remaining -= len(chunk)
+                    transfer.advance(len(chunk))
+                    chunks.append(chunk)
+                body = b''.join(chunks)
+                if len(body) > MAX_DOWNLOAD or (declared is not None and len(body) != int(declared)):
+                    raise SecurityDataError('security download is incomplete or exceeds the bound')
+            except Exception as exc:  # noqa: BLE001 - show the stop, then re-raise unchanged
+                transfer.finish(str(exc)[:120])
+                raise
+            transfer.finish()
             return FetchResult(body, url, response.geturl(), response.status)
     except http.client.HTTPException as exc:
         raise SecurityDataError('security HTTP body is incomplete or malformed') from exc
