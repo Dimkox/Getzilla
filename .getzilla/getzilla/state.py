@@ -11,7 +11,7 @@ import sys
 import time
 import urllib.parse
 import contextvars
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from functools import wraps
 from datetime import datetime, timedelta as timedelta, timezone
 from pathlib import Path
@@ -685,11 +685,11 @@ def _commit_route(root: Path, route: dict[str, Any], *, expected: dict[str, Any]
         local_identity(root, anchor=anchor)
     validate_route(root, route, anchor=anchor)
     if lease_publication:
-        from .workspace_lease import validate_publication
+        from .workspace_lease import publication_guard
         if observation_only or native_claim is not None or anchor is not None:
             raise ValueError('invalid workspace lease publication mode')
-        validate_publication(root, route, expected)
-    with runtime_lock(root, 'route', anchor=anchor, timeout=lock_timeout):
+    with runtime_lock(root, 'route', anchor=anchor, timeout=lock_timeout), \
+            publication_guard(root, route, expected) if lease_publication else nullcontext():
         path = _runtime(root) / 'routes' / f"{route['route_id']}.json"
         exists = _present(root, path, anchor)
         actual = canonical_route(root, route['route_id'], anchor=anchor) if exists else None
