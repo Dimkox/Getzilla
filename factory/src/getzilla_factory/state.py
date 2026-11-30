@@ -4,7 +4,7 @@ from dataclasses import dataclass
 from enum import StrEnum
 
 from .models import FailureClass, TaskStatus
-from .product_lifecycle import project_product_lifecycle
+from .product_lifecycle import project_product_lifecycle as project_product_lifecycle
 
 
 TERMINAL = frozenset({TaskStatus.DEAD, TaskStatus.CANCELLED, TaskStatus.SUPERSEDED, TaskStatus.READY_FOR_HUMAN})
