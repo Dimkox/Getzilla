@@ -153,7 +153,8 @@ def npm_release(name: str, fetch: Fetch, *, version: str | None = None) -> Targe
         raise ValueError('npm latest lacks fixed official tarball and SHA512 integrity')
     return Target(name, row['version'], artifact, integrity=integrity, filename=artifact.rsplit('/', 1)[-1],
                   metadata_url=url, metadata_sha256=hashlib.sha256(raw).hexdigest(),
-                  requirements={**row.get('engines', {}), **{k: row[k] for k in ('os', 'cpu') if k in row}})
+                  requirements={**row.get('engines', {}), **{k: row[k] for k in ('os', 'cpu') if k in row},
+                                'platform': {k: row[k] for k in ('os', 'cpu', 'libc') if k in row}})
 
 
 def pypi_version(name: str, fetch: Fetch) -> str:

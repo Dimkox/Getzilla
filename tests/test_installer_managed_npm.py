@@ -1,14 +1,18 @@
-"""Owned npm archives; all native npm/node effects are recorded, never executed."""
+"""Owned npm archives and bounded native platform-helper controls; no real npm installation."""
 import base64
 import hashlib
 import io
 import json
+import os
+import shutil
 import subprocess
 import sys
 import tarfile
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
+from urllib.error import HTTPError
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / '.getzilla'))
@@ -97,6 +101,223 @@ class ManagedNpmTests(unittest.TestCase):
             managed_npm.install_agent(target, self.root, self.root/'node', self.root/'npm',
                                       command='qwen', fetch=fetch, run=run)
         self.assertEqual(result.read_bytes(), previous)
+
+    def codex_fixture(self, *, platforms=('linux-x64',), payload_size=0, declared=True, manifest=None):
+        name, version = '@openai/codex', '0.172.0'
+        wrapper = {'name': name, 'version': version, 'bin': {'codex': 'bin/codex.js'},
+                   'optionalDependencies': {'@openai/codex-'+p: 'npm:'+name+'@'+version+'-'+p for p in platforms} if declared else {}}
+        bodies = {version: self.archive(wrapper if manifest is None else manifest, {'bin/codex.js': b'inert wrapper'})}
+        for item in platforms:
+            raw = self.archive({'name': name, 'version': version+'-'+item}, {'vendor/codex': b'inert binary'})
+            bodies[version+'-'+item] = raw + b'\0'*max(0, payload_size-len(raw))
+        metadata = {v: {'name': name, 'version': v, 'dist': {
+            'tarball': 'https://registry.npmjs.org/@openai/codex/-/codex-'+v+'.tgz',
+            'integrity': 'sha512-'+base64.b64encode(hashlib.sha512(raw).digest()).decode()}}
+            for v, raw in bodies.items()}
+        metadata[version]['optionalDependencies'] = wrapper['optionalDependencies']
+        for item in platforms:
+            system, arch = item.split('-')
+            metadata[version+'-'+item].update(os=[system], cpu=[arch])
+        target = latest_releases.npm_release(name, lambda _: json.dumps(metadata[version]).encode(), version=version)
+        npm = self.root/'npm-package/bin/npm-cli.js'
+        (npm.parent.parent/'node_modules/npm-install-checks').mkdir(parents=True, exist_ok=True)
+        state = {'requests': [], 'commands': [], 'direct': {}, 'alias': {}, 'metadata': {},
+                 'audit_code': 0, 'actual': 'codex-cli '+version, 'corrupt': False,
+                 'probe_code': 0, 'probe_output': None, 'probes': []}
+
+        def run(command, cwd=None, **kwargs):
+            state['commands'].append(command)
+            if '--package-lock-only' in command:
+                direct = {'version': version, 'resolved': target.url, 'integrity': target.integrity, **state['direct']}
+                rows = {}
+                for item in platforms:
+                    published = metadata[version+'-'+item]
+                    rows['node_modules/@openai/codex-'+item] = {
+                        'name': name, 'version': published['version'], 'optional': True,
+                        'os': published['os'], 'cpu': published['cpu'],
+                        'resolved': published['dist']['tarball'], 'integrity': published['dist']['integrity'],
+                        **state['alias']}
+                (cwd/'package-lock.json').write_text(json.dumps({'lockfileVersion': 3, 'packages': {
+                    '': {'dependencies': {name: version}}, **rows,
+                    'node_modules/'+name: direct}}), encoding='utf-8')
+            elif '-e' in command:
+                self.assertEqual(Path(command[-2]), npm.parent.parent/'node_modules/npm-install-checks')
+                self.assertNotIn('NODE_OPTIONS', kwargs['env'])
+                axes = json.loads(command[-1])
+                state['probes'].append(axes)
+                output = state['probe_output']
+                if output is None:
+                    output = 'compatible' if axes == {'os': ['linux'], 'cpu': ['x64']} else 'incompatible'
+                return subprocess.CompletedProcess(command, state['probe_code'], output, 'fixture probe')
+            elif 'ci' in command:
+                directory = cwd/'node_modules'/name
+                (directory/'bin').mkdir(parents=True)
+                (directory/'package.json').write_text(json.dumps(wrapper), encoding='utf-8')
+                (directory/'bin/codex.js').write_bytes(b'inert wrapper')
+            code = state['audit_code'] if 'signatures' in command else 0
+            return subprocess.CompletedProcess(command, code, state['actual'], 'fixture audit refusal' if code else '')
+
+        def fetch(url):
+            state['requests'].append(url)
+            for v, row in metadata.items():
+                if url == row['dist']['tarball']:
+                    return b'changed archive' if state['corrupt'] else bodies[v]
+                if url == 'https://registry.npmjs.org/@openai%2Fcodex/'+v:
+                    return json.dumps({**row, **state['metadata']}).encode()
+            raise HTTPError(url, 404, 'unknown fixture publication', {}, None)
+
+        def install():
+            return managed_npm.install_agent(target, self.root, self.root/'node', npm,
+                                             command='codex', fetch=fetch, run=run)
+        return state, install
+
+    def test_codex_platform_alias_uses_exact_locked_publication(self):
+        state, install = self.codex_fixture()
+        try:
+            result = install()
+        except HTTPError as exc:
+            self.fail(f'locked platform alias was requested as a separate publication: HTTP {exc.code}')
+        self.assertTrue(result.is_file())
+        self.assertEqual(state['requests'], [
+            'https://registry.npmjs.org/@openai%2Fcodex/0.172.0',
+            'https://registry.npmjs.org/@openai/codex/-/codex-0.172.0.tgz',
+            'https://registry.npmjs.org/@openai%2Fcodex/0.172.0-linux-x64',
+            'https://registry.npmjs.org/@openai/codex/-/codex-0.172.0-linux-x64.tgz'])
+        self.assertTrue(any('ci' in cmd and '--offline' in cmd and '--ignore-scripts' in cmd for cmd in state['commands']))
+        self.assertTrue(any('signatures' in cmd for cmd in state['commands']))
+
+    def test_codex_direct_target_identity_is_checked_before_dependency_requests(self):
+        for field, value in (('name', '@other/codex'), ('resolved', 'https://registry.npmjs.org/other.tgz')):
+            with self.subTest(field=field):
+                state, install = self.codex_fixture()
+                state['direct'][field] = value
+                with self.assertRaisesRegex(ValueError, 'direct lock'):
+                    install()
+                self.assertEqual(state['requests'], [])
+
+    def test_codex_invalid_alias_identity_never_falls_back_or_resolves_latest(self):
+        invalid = [('name', value) for value in (None, 42, '', '../codex', '@openai/codex?x')]
+        invalid += [('version', value) for value in (None, 42, '', 'latest', '^0.172.0', '0.172')]
+        for field, value in invalid:
+            with self.subTest(field=field, value=value):
+                state, install = self.codex_fixture()
+                state['alias'][field] = value
+                with self.assertRaises(ValueError):
+                    install()
+                self.assertFalse(any('codex-linux-x64/' in url or url.endswith('/latest') for url in state['requests']))
+                self.assertFalse(any('ci' in cmd for cmd in state['commands']))
+
+    def test_codex_verified_closure_failures_preserve_published_command(self):
+        previous = managed_npm.publish_command(self.root, 'codex', [str(self.root/'previous-codex')])
+        content = previous.read_bytes()
+        cases = [('alias', {'resolved': 'https://registry.npmjs.org/other.tgz'}),
+                 ('alias', {'integrity': 'sha512-'+base64.b64encode(b'0'*64).decode()}),
+                 ('metadata', {'name': '@other/codex'}), ('metadata', {'version': '0.171.0'}),
+                 ('corrupt', True), ('audit_code', 1), ('actual', 'codex-cli 0.171.0')]
+        for field, value in cases:
+            with self.subTest(field=field, value=value):
+                state, install = self.codex_fixture()
+                state[field] = value
+                with self.assertRaises(ValueError):
+                    install()
+                self.assertEqual(previous.read_bytes(), content)
+
+    def test_codex_foreign_optional_platforms_have_metadata_but_no_body_fetch(self):
+        platforms = tuple(system+'-'+cpu for system in ('linux', 'darwin', 'win32') for cpu in ('x64', 'arm64'))
+        state, install = self.codex_fixture(platforms=platforms)
+        install()
+        self.assertEqual(len(state['probes']), 6)
+        self.assertEqual([u.rsplit('/', 1)[-1] for u in state['requests'] if u.endswith('.tgz')],
+                         ['codex-0.172.0.tgz', 'codex-0.172.0-linux-x64.tgz'])
+        self.assertEqual(sum('/@openai%2Fcodex/' in u for u in state['requests']), 7)
+
+    def test_codex_large_declared_native_artifact_fits_existing_closure_budget(self):
+        state, install = self.codex_fixture(payload_size=2048)
+        with mock.patch.multiple(managed_npm, MAX_AGENT_ARTIFACT_BYTES=1024, MAX_AGENT_CLOSURE_BYTES=4096):
+            self.assertTrue(install().is_file())
+        self.assertTrue(any('ci' in cmd for cmd in state['commands']))
+
+    def test_codex_platform_refusals_preserve_command_and_do_not_install(self):
+        path = managed_npm.publish_command(self.root, 'codex', [str(self.root/'previous')])
+        content = path.read_bytes()
+        cases = [('alias', {'os': ['win32']}), ('alias', {'libc': ['musl']}),
+                 ('probe_code', 1), ('probe_output', 'incompatible\nunexpected'),
+                 ('probe_output', ''), ('alias', {'os': 42})]
+        for field, value in cases:
+            with self.subTest(field=field, value=value):
+                state, install = self.codex_fixture()
+                state[field] = value
+                with self.assertRaises(ValueError):
+                    install()
+                self.assertFalse(any('ci' in cmd for cmd in state['commands']))
+                self.assertEqual(path.read_bytes(), content)
+
+    def test_codex_large_artifact_requires_wrapper_declaration_and_aggregate_room(self):
+        for options in ({'payload_size': 2048, 'declared': False}, {'payload_size': 4000}):
+            with self.subTest(options=options):
+                state, install = self.codex_fixture(**options)
+                with mock.patch.multiple(managed_npm, MAX_AGENT_ARTIFACT_BYTES=1024, MAX_AGENT_CLOSURE_BYTES=4096):
+                    with self.assertRaisesRegex(ValueError, 'byte bound'):
+                        install()
+                self.assertFalse(any('ci' in cmd for cmd in state['commands']))
+
+    def test_codex_verified_wrapper_manifest_must_match_publication(self):
+        for manifest in ([], {'name': 'other', 'version': '0.172.0'},
+                         {'name': '@openai/codex', 'version': '0.172.0', 'optionalDependencies': []}):
+            with self.subTest(manifest=manifest):
+                state, install = self.codex_fixture(manifest=manifest)
+                with self.assertRaisesRegex(ValueError, 'wrapper identity'):
+                    install()
+                self.assertFalse(any('ci' in cmd for cmd in state['commands']))
+
+    def test_required_package_is_not_skipped_or_given_a_native_size_exception(self):
+        state, install = self.codex_fixture()
+        state['alias']['optional'] = False
+        self.assertTrue(install().is_file())
+        self.assertEqual(state['probes'], [])
+        self.assertTrue(any(u.endswith('linux-x64.tgz') for u in state['requests']))
+        state, install = self.codex_fixture(payload_size=2048)
+        state['alias']['optional'] = False
+        with mock.patch.multiple(managed_npm, MAX_AGENT_ARTIFACT_BYTES=1024, MAX_AGENT_CLOSURE_BYTES=4096):
+            with self.assertRaisesRegex(ValueError, 'byte bound'):
+                install()
+        self.assertFalse(any('ci' in cmd for cmd in state['commands']))
+
+    def test_codex_foreign_metadata_still_checks_origin_and_integrity(self):
+        for override in ({'resolved': 'https://registry.npmjs.org/other.tgz'},
+                         {'integrity': 'sha512-'+base64.b64encode(b'0'*64).decode()}):
+            state, install = self.codex_fixture(platforms=('win32-x64',))
+            state['alias'] = override
+            with self.assertRaisesRegex(ValueError, 'origin/integrity'):
+                install()
+            self.assertEqual(state['probes'], [])
+            self.assertFalse(any('win32-x64.tgz' in u for u in state['requests']))
+
+    @unittest.skipUnless(shutil.which('node'), 'native Node is unavailable')
+    def test_native_platform_probe_distinguishes_unknown_libc_from_foreign_host(self):
+        node = Path(shutil.which('node'))
+        npm = self.root/'npm-package/bin/npm-cli.js'
+        checks = npm.parent.parent/'node_modules/npm-install-checks'
+        checks.mkdir(parents=True)
+        helper = '''module.exports={currentEnv:{os:()=>"linux",cpu:()=>"x64",libc:()=>LIBC},
+checkPlatform:p=>{if(p.os&&p.os[0]==="error")throw Object.assign(Error(),{code:"EBADENGINE"});
+if((p.os&&p.os[0]==="darwin")||(p.libc&&p.libc[0]==="musl"))
+throw Object.assign(Error(),{code:"EBADPLATFORM"});}};'''
+        env = {k: v for k, v in os.environ.items() if k in ('SystemRoot', 'WINDIR')}
+        env.update(HOME=str(self.root), USERPROFILE=str(self.root))
+        def run(command, cwd=None, **kwargs):
+            return subprocess.run(command, cwd=cwd, env=kwargs['env'], timeout=10,
+                                  encoding='utf-8', capture_output=True)
+        (checks/'index.js').write_text(helper.replace('LIBC', 'null'), encoding='utf-8')
+        with self.assertRaisesRegex(ValueError, 'inconclusive'):
+            managed_npm._platform_applicable({'os': ['linux'], 'libc': ['musl']}, node, npm, self.root, run, env)
+        self.assertFalse(managed_npm._platform_applicable({'os': ['darwin'], 'libc': ['musl']},
+                                                         node, npm, self.root, run, env))
+        with self.assertRaises(ValueError):
+            managed_npm._platform_applicable({'os': ['error']}, node, npm, self.root, run, env)
+        (checks/'index.js').write_text(helper.replace('LIBC', '"glibc"'), encoding='utf-8')
+        self.assertTrue(managed_npm._platform_applicable({'os': ['linux'], 'libc': ['glibc']},
+                                                        node, npm, self.root, run, env))
 
     def test_jscpd_windows_activation_publishes_probed_native_bytes(self):
         name, version = 'jscpd', '5.4.3'
