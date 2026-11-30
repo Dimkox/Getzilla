@@ -6,6 +6,8 @@ or orchestration runs here; host, redirect, byte and deadline rules are unchange
 from __future__ import annotations
 
 import contextlib
+
+import contextlib
 from dataclasses import dataclass
 import tempfile
 import hashlib
@@ -38,6 +40,102 @@ OPENGREP_ASSETS = {
 
 def home_dir() -> Path:
     return Path(os.environ.get('GETZILLA_STATE_HOME') or Path.home() / '.getzilla')
+
+
+RELEASE_DEADLINE_SECONDS = 60
+MIN_TRANSFER_RATE = 256 * 1024  # bytes per second; a declared body slower than this fails
+
+
+def transfer_deadline(base: float, declared: int | None) -> float:
+    """Total seconds for one response: the fixed base plus the declared body at the floor rate."""
+    return float(base) if declared is None else base + declared / MIN_TRANSFER_RATE
+
+
+def declared_length(headers) -> int | None:
+    """The decimal ``Content-Length``, or None when it is absent or not a plain number."""
+    raw = headers.get('Content-Length') if headers is not None else None
+    return int(raw) if isinstance(raw, str) and raw.isdecimal() else None
+
+
+def _mib(count: int) -> str:
+    return f'{count / 1048576:.1f}'
+
+
+class TransferProgress:
+    """Progress lines for a person who watches a long update. Only the updater enables it."""
+
+    QUIET_SECONDS = 2.0  # a response faster than this prints nothing
+
+    def __init__(self, stream, *, interval: float = 5.0, clock=time.monotonic, wall=time.localtime):
+        self.stream, self.interval, self.clock, self.wall = stream, interval, clock, wall
+
+    def write(self, text: str) -> None:
+        with contextlib.suppress(OSError, ValueError):
+            print(text, file=self.stream, flush=True)
+
+    def step(self, text: str) -> None:
+        self.write(time.strftime('%H:%M:%S', self.wall()) + ' -> ' + text)
+
+    def transfer(self, url: str, declared: int | None, deadline: float) -> '_Transfer':
+        return _Transfer(self, url, declared, deadline)
+
+
+class _Transfer:
+    def __init__(self, owner: TransferProgress, url: str, declared: int | None, deadline: float):
+        parts = urllib.parse.urlsplit(url)
+        self.owner, self.declared, self.deadline = owner, declared, deadline
+        self.name = parts.netloc + ' ' + (parts.path.rstrip('/').rsplit('/', 1)[-1] or '/')
+        self.started = self.shown = owner.clock()
+        self.received = 0
+
+    def advance(self, count: int) -> None:
+        self.received += count
+        now = self.owner.clock()
+        if now - self.shown >= self.owner.interval:
+            self.shown = now
+            self.owner.write(f'     .. {self.line(now)}, limit {self.deadline:.0f} s')
+
+    def finish(self, error: str | None = None) -> None:
+        now = self.owner.clock()
+        if error is None and now - self.started < self.owner.QUIET_SECONDS:
+            return
+        self.owner.write(f'     {"ok" if error is None else "!!"} {self.line(now)}' + (f': {error}' if error else ''))
+
+    def line(self, now: float) -> str:
+        elapsed = max(now - self.started, 1e-6)
+        size = _mib(self.received) + ('' if self.declared is None else '/' + _mib(self.declared))
+        return f'{self.name} {size} MiB, {self.received / elapsed / 1048576:.2f} MiB/s, {elapsed:.0f} s'
+
+
+class _SilentTransfer:
+    def advance(self, count: int) -> None:
+        pass
+
+    def finish(self, error: str | None = None) -> None:
+        pass
+
+
+_PROGRESS: TransferProgress | None = None
+
+
+@contextlib.contextmanager
+def reporting(progress: TransferProgress | None):
+    """Show transfers and steps on ``progress`` while the block runs."""
+    global _PROGRESS
+    previous, _PROGRESS = _PROGRESS, progress
+    try:
+        yield progress
+    finally:
+        _PROGRESS = previous
+
+
+def progress_step(text: str) -> None:
+    if _PROGRESS is not None:
+        _PROGRESS.step(text)
+
+
+def start_transfer(url: str, declared: int | None, deadline: float):
+    return _PROGRESS.transfer(url, declared, deadline) if _PROGRESS is not None else _SilentTransfer()
 
 
 _RELEASE_HOSTS = {'api.github.com', 'github.com', 'nodejs.org', 'www.python.org', 'getcomposer.org',

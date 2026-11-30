@@ -24,6 +24,9 @@ TRIVY_VERSION = '0.74.0'
 TRIVY_ARCHIVE_SHA256 = '2ae6fe3ee734b7fdf11335663e18c75ea12dccc76062f09f164a3b0f8be4371a'
 TRIVY_URL = f'https://github.com/aquasecurity/trivy/releases/download/v{TRIVY_VERSION}/trivy_{TRIVY_VERSION}_Linux-64bit.tar.gz'
 MAX_DOWNLOAD = 1024 * 1024 * 1024
+# Fixed part of the total budget; a declared body adds its time at the release floor rate
+# (release_transport.MIN_TRANSFER_RATE), so a large OSV export fits a slow link.
+SECURITY_DEADLINE_SECONDS = 80
 TYPESCRIPT_VERSION = '5.9.3'
 TYPESCRIPT_URL = 'https://registry.npmjs.org/typescript/-/typescript-5.9.3.tgz'
 TYPESCRIPT_ARCHIVE_SHA256 = '10e108c9cf7d5f2879053dff18515fb405abf2ccef63eaaf017d9c571687a1d3'

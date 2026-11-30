@@ -13,12 +13,14 @@ from __future__ import annotations
 
 import argparse
 import contextlib
+import errno
 import hashlib
 import hmac
 import json
 import os
 import platform as platform  # compatibility module export
 import re
+import secrets
 import shutil
 import subprocess
 import sys
@@ -28,6 +30,7 @@ import urllib.parse
 import zipfile
 import zlib as zlib  # compatibility module export
 from urllib.error import HTTPError as HTTPError  # compatibility export
+from urllib.error import URLError
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
@@ -36,6 +39,7 @@ from typing import Callable, Mapping
 from . import STACK_DIR
 from .release_transport import (  # noqa: F401 compatibility exports preserve exact release contract
     Result,
+    ReleaseUpstreamHTTPError,
     _replace_bytes,
     OPENGREP_ASSETS,
     OPENGREP_DOWNLOAD,
@@ -90,6 +94,52 @@ Runner = Callable[[list[str], Path | None], subprocess.CompletedProcess]
 Fetch = Callable[[str], bytes]
 Assets = Mapping[tuple[str, str], tuple[str, str]]
 
+
+
+
+class _OncePerRun:
+    """Reuse bounded bodies and failures within one update run.
+
+    Agents share cached release responses. Bodies above 64 MiB or beyond the
+    256 MiB retained total stay uncached and can be downloaded again. Up to 128
+    failures retain bounded diagnostics without download or caller frames.
+    Cached failures cost their deadline once; the next run asks upstream again.
+    """
+
+    MAX_BODY = 64 * 1024 * 1024
+    MAX_TOTAL = 256 * 1024 * 1024
+    MAX_FAILURES = 128
+
+    def __init__(self, fetch: Fetch):
+        self._fetch = fetch
+        self._bodies: dict[str, bytes] = {}
+        self._failures: dict[str, tuple[type[Exception], str, int | None]] = {}
+        self._total = 0
+
+    def __call__(self, url: str) -> bytes:
+        if url in self._bodies:
+            return self._bodies[url]
+        key = hashlib.sha256(url.encode('utf-8')).hexdigest()
+        if key in self._failures:
+            kind, message, status = self._failures[key]
+            if kind is HTTPError:
+                raise HTTPError(url, status, message, None, None) from None
+            if kind is ReleaseUpstreamHTTPError:
+                raise ReleaseUpstreamHTTPError(urllib.parse.urlsplit(url)) from None
+            raise kind(message) from None
+        try:
+            body = self._fetch(url)
+        except Exception as exc:  # noqa: BLE001 - replay only bounded transport diagnostics
+            if len(self._failures) < self.MAX_FAILURES:
+                kinds = (HTTPError, ReleaseUpstreamHTTPError, URLError, TimeoutError, OSError, ValueError, RuntimeError)
+                kind = next((item for item in kinds if isinstance(exc, item)), RuntimeError)
+                message = str(exc.reason if isinstance(exc, URLError) else exc)[:512]
+                self._failures[key] = kind, message, exc.code if isinstance(exc, HTTPError) else None
+            raise
+        if isinstance(body, bytes) and len(body) <= self.MAX_BODY and self._total + len(body) <= self.MAX_TOTAL:
+            self._bodies[url] = body
+            self._total += len(body)
+        return body
 
 
 
@@ -414,23 +464,64 @@ def is_due(root: Path, now: float, environ: dict[str, str] | None = None) -> boo
 
 @contextlib.contextmanager
 def update_lock(root: Path, now: float):
+    from . import fsx
+    from .state import _open_lock_guard, _process_alive
+
     root.mkdir(parents=True, exist_ok=True)
     path = root / LOCK_FILE
-    with contextlib.suppress(OSError):
-        if now - path.stat().st_mtime > LOCK_STALE_SECONDS:
+    # Retain the guard inode: the OS releases ownership when a holder exits,
+    # regardless of the number or duration of transfers in its update run.
+    guard = _open_lock_guard(root / '.update.guard.lock')
+    locked = False
+    try:
+        try:
+            fsx.lock_file(guard, exclusive=True, blocking=False)
+            locked = True
+        except OSError as error:
+            if not (isinstance(error, BlockingIOError)
+                    or fsx.WINDOWS and error.errno in {errno.EACCES, errno.EDEADLK}):
+                raise
+            yield False
+            return
+        try:
+            with path.open('rb') as marker:
+                previous = marker.read(128)
+        except FileNotFoundError:
+            previous = None
+        if previous is not None:
+            try:
+                pid = int(previous.split()[0])
+                alive = not 0 < pid < 2**31 or _process_alive(pid)
+            except (ValueError, IndexError):
+                alive = True
+            if alive:
+                yield False
+                return
             path.unlink()
-    try:
-        descriptor = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-    except FileExistsError:
-        yield False
-        return
-    try:
-        os.write(descriptor, str(os.getpid()).encode())
-        os.close(descriptor)
-        yield True
+        try:
+            descriptor = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        except FileExistsError:
+            yield False
+            return
+        owner = f'{os.getpid()} {secrets.token_hex(16)}'.encode()
+        try:
+            os.write(descriptor, owner)
+        finally:
+            os.close(descriptor)
+        try:
+            yield True
+        finally:
+            with contextlib.suppress(OSError):
+                with path.open('rb') as marker:
+                    current = marker.read(len(owner) + 1)
+                if current == owner:
+                    path.unlink()
     finally:
-        with contextlib.suppress(OSError):
-            path.unlink()
+        try:
+            if locked:
+                fsx.unlock_file(guard)
+        finally:
+            os.close(guard)
 
 
 REMINDER_HOURS = 24.0
