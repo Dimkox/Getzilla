@@ -87,7 +87,41 @@ class BootstrapHandoffTests(unittest.TestCase):
             result = self.cli.main(['--environment-only', '--home', str(self.home)])
         self.assertEqual(result, 0)
         self.assertEqual(json.loads(output.getvalue())['status'], 'complete')
+        self.assertIn('verified', json.loads(output.getvalue())['detail'])
         install.assert_called_once_with(self.home, str(self.selected), fetch=self.cli._release_fetch)
+
+    def test_held_environment_lock_stops_old_runtime_selection(self):
+        with self.cli.update_lock(self.home/'.getzilla/runtime/environment-bootstrap', 0) as acquired:
+            self.assertTrue(acquired)
+            with mock.patch.object(self.cli.sys, 'version_info', (3, 10, 16)), \
+                 mock.patch.object(managed_software, 'ensure_python', return_value=self.selected) as select, \
+                 mock.patch.object(os, 'execv', side_effect=OSError('unexpected handoff')) as handoff, \
+                 redirect_stdout(io.StringIO()):
+                self.assertEqual(self.cli.main(['--environment-only', '--home', str(self.home)]), 1)
+            select.assert_not_called()
+            handoff.assert_not_called()
+
+    def test_reused_environment_reports_reuse_without_qualification(self):
+        python = self.home/'.venv'/('Scripts/python.exe' if os.name == 'nt' else 'bin/python')
+        python.parent.mkdir(parents=True)
+        python.write_bytes(b'')
+        result_path = self.home/'reuse-result.json'
+        for version in ((3, 10, 16), (3, 15, 2)):
+            with self.subTest(version=version), redirect_stdout(io.StringIO()) as output, \
+                 mock.patch.object(self.cli.sys, 'version_info', version), \
+                 mock.patch.object(managed_software, 'ensure_python', return_value=self.selected) as select, \
+                 mock.patch.object(self.cli, 'install_environment', return_value=python) as install, \
+                 mock.patch.object(os, 'execv', side_effect=OSError('unexpected handoff')) as handoff:
+                code = self.cli.main(['--environment-only', '--if-missing', '--home', str(self.home),
+                                      '--result', str(result_path)])
+                self.assertEqual(code, 0)
+                result = json.loads(output.getvalue())
+                self.assertEqual(result, json.loads(result_path.read_text(encoding='utf-8')))
+                self.assertIn('reused', result['detail'])
+                self.assertNotIn('verified', result['detail'])
+                select.assert_not_called()
+                install.assert_not_called()
+                handoff.assert_not_called()
 
     def test_pending_selected_runtime_preserves_incomplete_failure_without_handoff(self):
         output = io.StringIO()
