@@ -436,7 +436,8 @@ class SourceWorkflowSmokeTests(unittest.TestCase):
                   'tests.test_local_grants', 'tests.test_workflow_baseline_fresh_install',
                   'tests.test_native_lifecycle_ci',
                   'tests.test_release_deadline', 'tests.test_github_metadata_boundary',
-                  'tests.test_cost_pr_observer', 'tests.test_updater_output'}
+                  'tests.test_cost_pr_observer', 'tests.test_updater_output',
+                  'tests.test_native_witness_fixture'}
         self.assertTrue(existing <= modules)
         self.assertTrue(native <= modules, sorted(native-modules))
 
