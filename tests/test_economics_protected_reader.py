@@ -16,6 +16,8 @@ from tests import test_trace_observation as trace_fixtures
 from tests._native_public_fixture import project_copy
 from getzilla import state, task_budget, route_metrics
 from getzilla.observation_privacy import local_identity, load_local
+from getzilla import sprint_lifecycle
+from getzilla.trace_contracts import validate_delivery
 
 
 class EconomicsProtectedReaderTests(unittest.TestCase):
@@ -24,6 +26,24 @@ class EconomicsProtectedReaderTests(unittest.TestCase):
         self.fixture.setUp()
         self.addCleanup(self.fixture.doCleanups)
         self.addCleanup(state.bind_session, None)
+
+    def execute_delivered(self, root, route, operation):
+        with mock.patch.object(sprint_lifecycle, "DELIVERY_SECONDS", 1.0):
+            result = task_budget.execute_local(root, operation, [sys.executable, "--version"], timeout=1)
+        self.assertEqual(sprint_lifecycle.DELIVERY_SECONDS, 0.05)
+        self.assertEqual(result["outcome"], "succeeded")
+        self.assertIs(result["replayed"], False)
+        self.assertEqual(result["observation_coverage"], "native_delivered")
+        actual = load_local(root)
+        rows = [r for r in actual["events"] if r.get("kind") == "economics_observation"]
+        self.assertEqual(len(rows), 1)
+        row = rows[0]
+        self.assertEqual(row["observer"]["operation_id"], operation)
+        publication = state.canonical_route(root, route["route_id"])["observation_publication"]
+        self.assertEqual([r for r in publication["events"] if r.get("kind") == "economics_observation"], rows)
+        proof = publication["delivery"][row["event_id"]]
+        self.assertEqual(actual["delivery_proofs"][row["event_id"]], proof)
+        validate_delivery(proof, row)
 
     def query(self, root, route):
         binding = local_identity(root)
@@ -59,7 +79,7 @@ class EconomicsProtectedReaderTests(unittest.TestCase):
 
         with project_copy(git=True, minimal_runtime=True) as root:
             route = self.fixture.setup_native(root)
-            task_budget.execute_local(root, "economic-reader-one", [sys.executable, "--version"], timeout=1)
+            self.execute_delivered(root, route, "economic-reader-one")
             query = self.query(root, route)
             with local_report_reader(root) as handle:
                 result = route_metrics.read_report(query, handle=handle)
@@ -86,7 +106,7 @@ class EconomicsProtectedReaderTests(unittest.TestCase):
 
         with project_copy(git=True, minimal_runtime=True) as root:
             route = self.fixture.setup_native(root)
-            task_budget.execute_local(root, "economic-duplicate", [sys.executable, "--version"], timeout=1)
+            self.execute_delivered(root, route, "economic-duplicate")
             query = self.query(root, route)
 
             def report():
@@ -157,7 +177,7 @@ class EconomicsProtectedReaderTests(unittest.TestCase):
 
         with project_copy(git=True, minimal_runtime=True) as root:
             route = self.fixture.setup_native(root)
-            task_budget.execute_local(root, "economic-cli", [sys.executable, "--version"], timeout=1)
+            self.execute_delivered(root, route, "economic-cli")
             request = json.dumps(self.query(root, route))
             command = [
                 sys.executable,
@@ -200,7 +220,7 @@ class EconomicsProtectedReaderTests(unittest.TestCase):
 
         with project_copy(git=True, minimal_runtime=True) as root:
             route = self.fixture.setup_native(root)
-            task_budget.execute_local(root, "economic-review", [sys.executable, "--version"], timeout=1)
+            self.execute_delivered(root, route, "economic-review")
             query = self.query(root, route)
             p = protocol()
             rows = {
@@ -234,7 +254,7 @@ class EconomicsProtectedReaderTests(unittest.TestCase):
 
         with project_copy(git=True, minimal_runtime=True) as root:
             route = self.fixture.setup_native(root)
-            task_budget.execute_local(root, "economic-conflict", [sys.executable, "--version"], timeout=1)
+            self.execute_delivered(root, route, "economic-conflict")
             query = self.query(root, route)
             economic = next(r for r in load_local(root)["events"] if r.get("kind") == "economics_observation")
             changed = copy.deepcopy(economic)
@@ -289,7 +309,7 @@ class EconomicsProtectedReaderTests(unittest.TestCase):
 
         with project_copy(git=True, minimal_runtime=True) as root:
             route = self.fixture.setup_native(root)
-            task_budget.execute_local(root, "economic-readonly", [sys.executable, "--version"], timeout=1)
+            self.execute_delivered(root, route, "economic-readonly")
             query = self.query(root, route)
 
             def snapshot():
@@ -311,7 +331,7 @@ class EconomicsProtectedReaderTests(unittest.TestCase):
 
         with project_copy(git=True, minimal_runtime=True) as root:
             route = self.fixture.setup_native(root)
-            task_budget.execute_local(root, "economic-large-journal", [sys.executable, "--version"], timeout=1)
+            self.execute_delivered(root, route, "economic-large-journal")
             query = self.query(root, route)
             raw = (root / ".getzilla/runtime/metrics.jsonl").read_bytes()
             rows = []
@@ -360,3 +380,42 @@ class EconomicsProtectedReaderTests(unittest.TestCase):
                 finally:
                     root.rmdir()
                     moved.rename(root)
+
+    def test_expired_delivery_keeps_settled_child_and_partial_report(self):
+        from getzilla.economics_reader import local_report_reader
+
+        self.assertEqual(sprint_lifecycle.DELIVERY_SECONDS, 0.05)
+        original = sprint_lifecycle.append_batch
+        append_results = []
+
+        def after_deadline(root, observations, *, anchor, deadline):
+            delay = max(0.0, deadline - time.monotonic()) + 0.01
+            self.assertLess(delay, 0.2)
+            time.sleep(delay)
+            self.assertGreater(time.monotonic(), deadline)
+            delivered = original(root, observations, anchor=anchor, deadline=deadline)
+            append_results.append(delivered)
+            return delivered
+
+        with project_copy(git=True, minimal_runtime=True) as root:
+            route = self.fixture.setup_native(root)
+            with mock.patch.object(sprint_lifecycle, "append_batch", side_effect=after_deadline) as append:
+                result = task_budget.execute_local(root, "economic-expired", [sys.executable, "--version"], timeout=1)
+            self.assertEqual(append.call_count, 1)
+            self.assertEqual(append_results, [None])
+            self.assertEqual(result["outcome"], "succeeded")
+            self.assertIs(result["replayed"], False)
+            self.assertEqual(result["observation_coverage"], "partial")
+            canonical = state.canonical_route(root, route["route_id"])
+            self.assertEqual(canonical["task_budget"]["operations"]["economic-expired"]["state"], "settled")
+            publication = canonical["observation_publication"]
+            pending = [r for r in publication["events"] if r.get("kind") == "economics_observation"]
+            self.assertEqual(len(pending), 1)
+            self.assertEqual(pending[0]["observer"]["operation_id"], "economic-expired")
+            self.assertEqual(publication["delivery"], {})
+            self.assertFalse([r for r in load_local(root)["events"] if r.get("kind") == "economics_observation"])
+            with local_report_reader(root) as handle:
+                report = route_metrics.read_report(self.query(root, route), handle=handle).as_dict()["report"]
+            self.assertEqual(report["status"], "partial")
+            self.assertFalse(report["coverage"]["complete"])
+            self.assertFalse([r for r in report["tasks"][0]["usage"] if r["category"] == "elapsed"])
