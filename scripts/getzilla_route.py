@@ -11,7 +11,7 @@ import argparse
 import json
 import os
 
-from getzilla.continuity import ack_scope, finish_task, submit, update_intent
+from getzilla.continuity import ack_scope, finish_task, submit, unavailable_authority_notice, update_intent
 from getzilla.package_status import read_package_file
 from getzilla.router import route_context
 from getzilla.state import bind_session, get_active_route, require_route_owner
@@ -19,7 +19,11 @@ from getzilla.util import find_root
 
 parser = argparse.ArgumentParser(description='Create, continue or inspect an exact task route.')
 parser.add_argument('task', nargs='?', help='Same-session unfinished task amendment; otherwise an initial task')
-parser.add_argument('--session', default=os.environ.get('GETZILLA_SESSION_ID') or os.environ.get('CLAUDE_CODE_SESSION_ID') or 'manual')
+# Codex hooks use the shared root session; older clients expose only the thread.
+# An invalid present root identity must not fall through to a different thread.
+parser.add_argument('--session', default=(os.environ.get('GETZILLA_SESSION_ID')
+    or os.environ.get('CLAUDE_CODE_SESSION_ID')
+    or os.environ.get('CODEX_SESSION_ID', os.environ.get('CODEX_THREAD_ID', 'manual'))))
 actions = parser.add_mutually_exclusive_group()
 actions.add_argument('--show', action='store_true')
 actions.add_argument('--new-task', metavar='TEXT', help='Deliberate fresh task; refuses open packages and active workers')
@@ -88,7 +92,8 @@ try:
 except (ValueError, RuntimeError, OSError) as exc:
     raise SystemExit(f'Route operation refused: {exc}') from exc
 if not data:
-    raise SystemExit('No owned active route. Inspect the canonical route and use exact --continue ROUTE_ID --session SESSION.')
+    notice = unavailable_authority_notice(root) or 'Supply an explicit session and task route.'
+    raise SystemExit(f'No owned active route. {notice}')
 if not args.show and any((args.task is not None, args.new_task is not None, args.continue_route,
                           args.ack_scope, args.reconcile, args.complete, args.cancel,
                           args.sprint_select, args.trace_enroll)) and data.get('observation_publication'):
