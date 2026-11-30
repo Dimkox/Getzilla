@@ -210,7 +210,7 @@ def create_app(
             raise HTTPException(status_code=404, detail='job not found') from exc
 
     def release_attestation(request: Request, job: Job, envelope: AttestationEnvelope | None) -> dict[str, Any]:
-        if envelope is None:
+        if envelope is None or not envelope.payload.operator_review:
             raise HTTPException(status_code=404, detail='attestation not found')
         data = envelope.to_dict()
         payload = envelope.payload
@@ -241,8 +241,13 @@ def create_app(
         job = read_job(job_id)
         data = job.to_dict()
         data['result'] = _public_result(data.get('result'))
-        envelope = active_store.get_attestation(job_id)
-        if envelope is not None and envelope.payload.operator_review:
+        try:
+            envelope = active_store.get_attestation(job_id)
+            proof = data['result'].get('attestation')
+            claimed_operator = proof is not None and AttestationEnvelope.from_dict(proof).payload.operator_review
+        except (AttributeError, ValueError):
+            claimed_operator, envelope = True, None
+        if claimed_operator or (envelope is not None and envelope.payload.operator_review):
             data['result'].pop('attestation', None)
             try:
                 data['result']['attestation'] = release_attestation(request, job, envelope)

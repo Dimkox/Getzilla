@@ -89,7 +89,6 @@ class PostgresIntegrationTests(unittest.TestCase):
         raw['holdout']['commands'][0]['argv'] = [sys.executable, str(probe)]
         for command in raw['commands']:
             command['argv'] = [sys.executable, str(probe)]
-
         def publish_policy():
             staging = policy_path.with_suffix('.next')
             staging.write_text(json.dumps(raw), encoding='utf-8')
@@ -119,7 +118,6 @@ class PostgresIntegrationTests(unittest.TestCase):
                         output = subprocess.run(argv, timeout=10, check=True, capture_output=True, text=True)
                         executed.append(output.stdout.strip())
                         return result(command.name)
-
                 record = PostgresStore.record_attestation
 
                 def persist(store, *args):
@@ -139,25 +137,23 @@ class PostgresIntegrationTests(unittest.TestCase):
                     worker = worker_module.Worker.build(settings)
                     self.addCleanup(worker.close)
                     worker.run(once=True)
-                expected_status = 'needs_approval' if revoked else 'passed'
                 completed = self.store.get_job(job.job_id)
-                self.assertEqual(completed.status, expected_status, completed.result)
+                self.assertEqual(completed.status, 'needs_approval' if revoked else 'passed', completed.result)
                 self.assertEqual(executed, ['review command completed'] * 3)
                 self.assertEqual(github.completed[-1][2]['conclusion'], 'action_required' if revoked else 'success')
                 envelope = self.store.get_attestation(job.job_id)
                 signed = verify_attestation(envelope, signer.public_key_pem())
                 self.assertTrue(signed.operator_review)
                 self.assertEqual((signed.policy_digest, signed.approved_scopes), (policy.digest, ()))
-
                 api_settings = ApiSettings(settings.common, 'fixture', root / 'unused-trust', 'fixture')
                 api_store = PostgresStore(os.environ.get('TRUST_CI_TEST_API_DATABASE_URL', DATABASE_URL))
                 app = create_app(api_settings, store=api_store, trust_store=TrustStore({}))
                 headers = {'Authorization': 'Bearer fixture'}
                 with TestClient(app) as client:
                     attestation = client.get(f'/attestations/{job.job_id}', headers=headers)
-                    public_job = client.get(f'/jobs/{job.job_id}', headers=headers)
                     self.assertEqual(attestation.status_code, 404 if revoked else 200)
-                    self.assertEqual('attestation' in public_job.json()['result'], not revoked)
+                    self.assertEqual('attestation' in client.get(f'/jobs/{job.job_id}', headers=headers).json()['result'],
+                                     not revoked)
 
     def test_migration_registry_is_current_and_idempotent(self) -> None:
         first = self.migrator.status()

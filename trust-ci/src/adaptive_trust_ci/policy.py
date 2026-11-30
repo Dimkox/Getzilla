@@ -419,14 +419,12 @@ class Policy:
             raise PolicyError('job policy binding changed')
         if not issued_at <= now < issued_at + timedelta(seconds=self.max_approval_ttl_seconds):
             raise PolicyError('operator review grant expired')
+        expected = (job.repository, job.pr_number, job.base_sha, job.head_sha, 'review', principal)
         matched = set()
         for parent in self.standing_delegations:
-            if parent.scope in scopes and (
-                parent.repository, parent.pr_number, parent.base_sha, parent.head_sha,
-                parent.action, parent.principal,
-            ) == (
-                job.repository, job.pr_number, job.base_sha, job.head_sha, 'review', principal,
-            ) and now < parse_datetime(parent.expires_at):
+            actual = (parent.repository, parent.pr_number, parent.base_sha, parent.head_sha,
+                      parent.action, parent.principal)
+            if parent.scope in scopes and actual == expected and now < parse_datetime(parent.expires_at):
                 if parent.scope in matched:
                     raise PolicyError('ambiguous exact parent')
                 matched.add(parent.scope)

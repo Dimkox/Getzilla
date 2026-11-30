@@ -279,8 +279,7 @@ class JobRunner:
     executor_factory: Callable[..., ContainerExecutor] = ContainerExecutor
     operator_catalog: Callable[[], PolicyCatalog] | None = None
 
-    def _check_standing(self, job: Job, scopes: set[str], *,
-                        issued_at: datetime | None = None) -> None:
+    def _check_standing(self, job: Job, scopes: set[str], *, issued_at: datetime | None = None) -> None:
         if not scopes:
             return
         try:
