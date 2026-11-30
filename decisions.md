@@ -1222,3 +1222,7 @@ Require the engine initializer when a launcher selects an installed hook root. A
 ## 2026-11-30 — Claw for L5 development and acceptance
 
 Claw is the test executor and the wave 5 target for T12, T13 and T16. The owner permits private Trust CI there in wave 6 and sets a 400-code-line limit per T-task PR. Use focused local tests and full exact-HEAD hosted CI until full local verification passes. Then run full local verification before each push. Require exact-HEAD Linux and Windows checks and route review before merge. [Owner decision](https://github.com/Dimkox/Getzilla/issues/563#issuecomment-7288685917)
+
+## 2026-11-30 — T02 lifecycle write authority
+
+Factory checks the current root lease fence and one fresh, unrevoked lifecycle grant for the exact root before recording or replaying a command. The controller admits verified evidence and records the event and result in one transaction. T01 can replace the grant verifier at the same boundary.
