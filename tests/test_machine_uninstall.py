@@ -99,6 +99,77 @@ class MachineUninstallHelpersTest(unittest.TestCase):
         self.assertEqual(profile.read_bytes(), before + after)
         self.assertFalse(mu.strip_path_block(profile, apply=True))
 
+    @unittest.skipIf(os.name == 'nt', 'POSIX shell installer')
+    def test_operator_shell_data_is_not_an_installed_command(self) -> None:
+        profile = self.temp / '.bashrc'
+        for start, finish in (("cat <<'CONFIG'", 'CONFIG'), ("example='", "'"), ('echo \\', '')):
+            with self.subTest(start=start):
+                original = (start + '\n' + PATH_LINES + finish + '\n').encode()
+                profile.write_bytes(original)
+                with mock.patch.object(Path, 'home', return_value=self.temp), mock.patch.object(
+                    mu.agent_setup, '_store_env', return_value=[],
+                ):
+                    self.assertEqual(updater.export_environment(self.temp / 'state'), [])
+                self.assertFalse(mu.strip_path_block(profile, apply=False))
+                self.assertFalse(mu.strip_path_block(profile, apply=True))
+                self.assertEqual(profile.read_bytes(), original)
+
+    def test_intervening_profile_save_wins(self) -> None:
+        profile = self.temp / '.profile'
+        original = ('echo kept\n' + PATH_LINES).encode()
+        later = original + b'echo operator-save\n'
+        pattern = mu._PATH_BLOCK
+        for replace in (False, True):
+            with self.subTest(replace=replace):
+                profile.write_bytes(original)
+
+                def save_after_read(text):
+                    if replace:
+                        replacement = self.temp / 'editor-save'
+                        replacement.write_bytes(original)
+                        replacement.replace(profile)
+                    else:
+                        profile.write_bytes(later)
+                    return pattern.finditer(text)
+
+                with mock.patch.object(mu, '_PATH_BLOCK', wraps=pattern) as matcher:
+                    matcher.finditer.side_effect = save_after_read
+                    with self.assertRaises(OSError):
+                        mu.strip_path_block(profile, apply=True)
+                    matcher.finditer.assert_called_once()
+                self.assertEqual(profile.read_bytes(), original if replace else later)
+
+    def test_operator_save_at_native_exchange_is_restored(self) -> None:
+        profile = self.temp / '.profile'
+        original = ('echo kept\n' + PATH_LINES).encode()
+        later = original + b'echo operator-save\n'
+        profile.write_bytes(original)
+        module, name = ((mu.fsx, 'exchange_at') if os.name == 'nt'
+                        else (mu.workflow_artifacts, '_renameat2_exchange_call'))
+        exchange = getattr(module, name)
+        calls = []
+
+        def save_before_exchange(*args):
+            if not calls:
+                replacement = self.temp / 'operator-save'
+                replacement.write_bytes(later)
+                replacement.replace(profile)
+            calls.append(name)
+            return exchange(*args)
+
+        with mock.patch.object(module, name, side_effect=save_before_exchange), self.assertRaises(OSError):
+            mu.strip_path_block(profile, apply=True)
+        self.assertEqual(len(calls), 2)
+        self.assertEqual(profile.read_bytes(), later)
+        self.assertEqual(list(self.temp.iterdir()), [profile])
+
+    def test_another_marker_prevents_installation(self) -> None:
+        profile = self.temp / '.profile'
+        original = ('# My notes quote ' + mu.PATH_MARKER + '\n' + PATH_LINES).encode()
+        profile.write_bytes(original)
+        self.assertFalse(mu.strip_path_block(profile, apply=True))
+        self.assertEqual(profile.read_bytes(), original)
+
     def test_removal_cannot_turn_operator_lines_into_another_owned_block(self) -> None:
         profile = self.temp / '.profile'
         original = (mu.PATH_MARKER + PATH_LINES + 'export PATH="$HOME/.getzilla/bin:$PATH"\n').encode()
@@ -142,16 +213,35 @@ class MachineUninstallHelpersTest(unittest.TestCase):
         env.update(HOME=str(self.temp), USERPROFILE=str(self.temp), GIT_CONFIG_GLOBAL=os.devnull,
                    GIT_CONFIG_NOSYSTEM='1', XDG_CONFIG_HOME=str(self.temp))
         git = ['git', '-C', str(home), '-c', 'user.name=t', '-c', 'user.email=t@t']
+        (home / '.gitignore').write_text('notes.local\n', encoding='utf-8')
         for args in (['init', '-q'], ['add', '-A'], ['commit', '-qm', 'x']):
             subprocess.run([*git, *args], env=env, check=True, timeout=15)
-        env.update(GIT_DIR=str(self.temp / 'elsewhere'), GIT_INDEX_FILE=str(self.temp / 'wrong-index'))
-        with mock.patch.dict(os.environ, env, clear=True):
+        overridden = {**env, 'GIT_DIR': str(self.temp / 'elsewhere'), 'GIT_INDEX_FILE': str(self.temp / 'wrong-index')}
+        with mock.patch.dict(os.environ, overridden, clear=True):
             self.assertEqual(mu.dirty_files(home), [])
             (home / 'scripts/getzilla_cli.py').write_text('edit\n', encoding='utf-8')
             (home / 'operator notes').touch()
             status = mu.dirty_files(home)
             self.assertTrue(any('scripts/getzilla_cli.py' in line for line in status), status)
             self.assertTrue(any('operator notes' in line for line in status), status)
+            (home / 'notes.local').write_bytes(b'local notes')
+            with self.subTest(ignored=True):
+                self.assertIn('!! notes.local', mu.dirty_files(home))
+
+        for flag in ('assume-unchanged', 'skip-worktree'):
+            with self.subTest(flag=flag):
+                subprocess.run([*git, 'update-index', '--' + flag, 'scripts/getzilla_cli.py'],
+                               env=env, check=True, timeout=15)
+                with mock.patch.dict(os.environ, env, clear=True), self.assertRaises(OSError):
+                    mu.dirty_files(home)
+                subprocess.run([*git, 'update-index', '--no-' + flag, 'scripts/getzilla_cli.py'],
+                               env=env, check=True, timeout=15)
+        # A parent index records only the nested commit, not ignored data inside its working tree.
+        commit = subprocess.check_output([*git, 'rev-parse', 'HEAD'], env=env, timeout=15).decode().strip()
+        subprocess.run([*git, 'update-index', '--add', '--cacheinfo', f'160000,{commit},vendor'],
+                       env=env, check=True, timeout=15)
+        with mock.patch.dict(os.environ, env, clear=True), self.assertRaisesRegex(OSError, 'index'):
+            mu.dirty_files(home)
 
     def test_missing_external_or_unusable_git_metadata_refuses(self) -> None:
         home = self.checkout()

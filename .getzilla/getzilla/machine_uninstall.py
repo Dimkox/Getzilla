@@ -3,12 +3,15 @@ from __future__ import annotations
 
 import os
 import re
+import shlex
 import shutil
 import stat
 import subprocess
+import uuid
 from pathlib import Path
 
-from . import agent_setup
+from . import agent_setup, fsx, workflow_artifacts
+from .component_state import BoundRoot
 
 PATH_MARKER = '# Getzilla: tools in ~/.getzilla/bin'
 _PATH_EXPORT = 'export PATH="$HOME/.getzilla/bin:$PATH"'
@@ -36,7 +39,7 @@ def unsafe_target(path: Path, user_home: Path) -> bool:
 
 
 def dirty_files(checkout: Path) -> list[str]:
-    """Return tracked and untracked changes, raising OSError if Git cannot verify the checkout."""
+    """Report local changes, including ignored files. Refuse unverifiable index entries."""
     try:
         metadata = (checkout / '.git').lstat()
     except OSError:
@@ -47,30 +50,55 @@ def dirty_files(checkout: Path) -> list[str]:
     env = {key: value for key, value in os.environ.items() if not key.upper().startswith('GIT_')}
     env.update(GIT_CONFIG_NOSYSTEM='1', GIT_CONFIG_GLOBAL=os.devnull, GIT_ALLOW_PROTOCOL='',
                GIT_NO_LAZY_FETCH='1', GIT_OPTIONAL_LOCKS='0', GIT_TERMINAL_PROMPT='0')
-    try:
-        result = subprocess.run(
-            ['git', '-C', str(checkout), '--git-dir=.git', '--work-tree=.', '-c', 'core.fsmonitor=false',
-             '-c', 'core.untrackedCache=false', 'status', '--porcelain=v1', '--untracked-files=all',
-             '--ignore-submodules=none'],
-            env=env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
-            timeout=15, check=False,
-        )
-    except (OSError, subprocess.TimeoutExpired):
-        raise OSError('cannot verify Git status') from None
-    if result.returncode:
-        raise OSError('cannot verify Git status')
-    return [os.fsdecode(line) for line in result.stdout.splitlines()]
+
+    def git(*args: str) -> bytes:
+        try:
+            result = subprocess.run(
+                ['git', '-C', str(checkout), '--git-dir=.git', '--work-tree=.', '-c', 'core.fsmonitor=false',
+                 '-c', 'core.untrackedCache=false', *args],
+                env=env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                timeout=15, check=False,
+            )
+        except (OSError, subprocess.TimeoutExpired):
+            raise OSError('cannot verify Git status') from None
+        if result.returncode:
+            raise OSError('cannot verify Git status')
+        return result.stdout
+
+    # H is an ordinary cached path. Lowercase flags include assume-unchanged;
+    # S marks skip-worktree. Neither permits status to attest to the file bytes.
+    # A gitlink records only the nested commit, so its local ignores are opaque here.
+    index = git('ls-files', '--cached', '--stage', '-v', '-z')
+    ordinary = (b'H 100644 ', b'H 100755 ', b'H 120000 ')
+    if index and (not index.endswith(b'\0') or any(not item.startswith(ordinary) for item in index[:-1].split(b'\0'))):
+        raise OSError('cannot verify files with nonstandard Git index entries')
+    status = git('status', '--porcelain=v1', '--untracked-files=all', '--ignored', '--ignore-submodules=none')
+    return [os.fsdecode(line) for line in status.splitlines()]
 
 
-def strip_path_block(profile: Path, *, apply: bool) -> bool:
-    """Detect exact installer blocks and optionally remove them while preserving other profile bytes."""
-    if not profile.is_file():
-        return False
-    with profile.open(encoding='utf-8', newline='') as handle:
-        original = handle.read()
+def _simple_profile_prefix(prefix: str) -> bool:
+    """Accept only complete single-line commands before a candidate marker."""
+    for raw in prefix.split('\n'):
+        line = raw.removesuffix('\r').strip(' \t')
+        if not line or line.startswith('#'):
+            continue
+        if not re.fullmatch(r"""(?:alias|export|echo|unset|readonly)(?:[ \t]+[\w \t.$/+:@%='"-]+)?""", line):
+            return False
+        try:
+            shlex.split(line)
+        except ValueError:  # An unterminated quote can make the next line shell data.
+            return False
+    return True
+
+
+def _without_path_block(original: str) -> str | None:
+    if original.count(PATH_MARKER) != 1:
+        return None
     kept: list[str] = []
     end = 0
     for block in _PATH_BLOCK.finditer(original):
+        if not _simple_profile_prefix(original[:block.start()]):
+            return None
         before = original[end:block.start()]
         eol = block['eol']
         # The installer appends a separator before the marker. In the middle
@@ -82,14 +110,63 @@ def strip_path_block(profile: Path, *, apply: bool) -> bool:
         kept.append(before)
         end = block.end()
     if not kept:
-        return False
+        return None
     content = ''.join(kept) + original[end:]
     # Joining two operator-owned fragments must not make them look removable on retry.
     if _PATH_BLOCK.search(content):
+        return None
+    return content
+
+
+def _publish_profile(root: BoundRoot, name: str, expected: fsx.FileSnapshot, content: bytes) -> None:
+    """Exchange names and inspect the displaced file before retiring any bytes."""
+    temporary = f'.getzilla-profile-{uuid.uuid4().hex}.tmp'
+    root.write(temporary, content, 0o600, expected=None, before_publish=root.check)
+    parent = root.handle
+    identify = workflow_artifacts._cas_identity_at
+    matches = workflow_artifacts._post_exchange_identity_matches
+    exchange = workflow_artifacts._rename_exchange
+    staged = identify(parent, temporary)
+    cleanup_identity, cleanup_content = staged, content
+    try:
+        previous = identify(parent, name)
+        if root.read(name) != expected:
+            raise OSError('profile changed before publication')
+        exchange(parent, temporary, name, staged, previous)
+        displaced = identify(parent, temporary)
+        published = identify(parent, name)
+        if not matches(published, staged):
+            raise OSError(f'profile changed during publication; displaced file preserved at {temporary}')
+        prior = root.read(temporary)
+        if prior is None or not matches(displaced, previous) or prior.content != expected.content:
+            exchange(parent, temporary, name, displaced, published)
+            raise OSError(f'profile changed during publication; check {temporary} if recovery is needed')
+        cleanup_identity, cleanup_content = displaced, expected.content
+    finally:
+        # A conflicting edit to either name must never be discarded as staging data.
+        current = root.read(temporary)
+        if (current is not None and current.content == cleanup_content
+                and matches(identify(parent, temporary), cleanup_identity)):
+            fsx.unlink_at(parent, temporary)
+
+
+def strip_path_block(profile: Path, *, apply: bool) -> bool:
+    """Remove a standalone installer block only when the observed profile still matches."""
+    if not profile.is_file():
         return False
-    if apply:
-        agent_setup._write_private(profile, content)
-    return True
+    try:
+        with BoundRoot(profile.parent) as root:
+            expected = root.read(profile.name)
+            if expected is None:
+                return False
+            content = _without_path_block(expected.content.decode('utf-8'))
+            if content is None:
+                return False
+            if apply:
+                _publish_profile(root, profile.name, expected, content.encode('utf-8'))
+            return True
+    except (fsx.ComponentStateError, workflow_artifacts.WorkflowArtifactError, UnicodeError) as exc:
+        raise OSError('cannot safely update shell profile') from exc
 
 
 def has_key_block(profile: Path) -> bool:
