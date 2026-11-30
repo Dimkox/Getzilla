@@ -556,10 +556,16 @@ def main(argv: list[str] | None = None) -> int:
     now = time.time()
     started = time.monotonic()
     shown: set[int] = set()
+    output_error: OSError | None = None
 
     def show(item: Result) -> None:
+        nonlocal output_error
         shown.add(id(item))
-        print(_result_line(item), flush=True)
+        if output_error is None:
+            try:
+                print(_result_line(item), flush=True)
+            except OSError as exc:
+                output_error = exc
 
     with update_lock(root, now) as acquired:
         if not acquired:
@@ -577,6 +583,8 @@ def main(argv: list[str] | None = None) -> int:
             with contextlib.suppress(Exception):
                 export_environment(root)
         save_state(root, results, now)
+    if output_error is not None:
+        raise output_error
     for item in results:
         if id(item) not in shown and (not args.quiet or item.status == 'fail'):
             print(_result_line(item))
