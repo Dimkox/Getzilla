@@ -152,10 +152,9 @@ def _replace(root, expected, lease):
 def _quiescent(root, route):
     from .execution import reap_block_reason
     continuity._ensure_idle(root)
-    if route is not None:
-        reason = reap_block_reason(root, route)
-        if reason:
-            raise ValueError(reason)
+    reason = reap_block_reason(root, route, workspace_wide=True)
+    if reason:
+        raise ValueError(reason)
 
 
 def _plain_holder(session):
@@ -215,13 +214,14 @@ def validate_publication(root, route, expected):
 
 def _publish(root, prior, owner, route, expected):
     generation = prior['generation'] if prior else secrets.token_hex(16)
-    epoch = max(prior['epoch'] if prior else -1, route['authority_epoch']) + 1
-    target = continuity._changed(route) if expected is not None else copy.deepcopy(route)
+    legacy = expected is not None and not continuity.has_task_context(expected)
+    epoch = 0 if legacy else max(prior['epoch'] if prior else -1, route['authority_epoch']) + 1
+    target = continuity._changed(route) if expected is not None and not legacy else copy.deepcopy(route)
     target.update(authority_epoch=epoch, session_id=state.current_session())
     target[MARKER] = {'version': 1, 'generation': generation}
     target.pop('ended_session_binding', None)
     operation_id = secrets.token_hex(16)
-    if expected is not None:
+    if expected is not None and not legacy:
         target['handoff'] = {'request_id': operation_id, 'from_session': route['session_id'],
                              'to_session': target['session_id'], 'from_epoch': route['authority_epoch'],
                              'from_revision': route['state_revision']}
@@ -240,17 +240,36 @@ def _publish(root, prior, owner, route, expected):
     return _finish(root, lease)
 
 
+def _initial_route(root):
+    route = state.get_active_route(root, raise_on_torn_read=True)
+    if route is None and state._present(root, state._session_pointer(root, state.current_session())):
+        raise ValueError('workspace caller pointer authority unavailable')
+    route = route or state.discovered_route(root, raise_on_torn_read=True)
+    if route is None:
+        if state.route_authority_present(root):
+            raise ValueError('workspace task authority unavailable')
+        return None
+    canonical = state.canonical_route(root, route['route_id'])
+    if canonical != route:
+        raise ValueError('canonical route changed during workspace startup')
+    return canonical
+
+
+def _initial_package(root, route):
+    state.open_change_binding(root)
+    selected = state.get_active_change(root)
+    if (selected or {}).get('change_id') != route.get('change_id'):
+        raise ValueError('selected package conflicts with workspace task authority')
+    if selected:
+        document = state._route_document(root, root / selected['path'] / 'state.json')
+        continuity.validate_package_state(document, route, selected['change_id'])
+
+
 @state.serialized_task
 def acquire(root):
     """Transfer eligible leases even when the incoming ordinary client is unobserved."""
     lease = load(root)
     owner = native_owner.observe(root)
-    if owner is None and lease is None:
-        route = state.discovered_route(root)
-        if route and MARKER in route:
-            raise ValueError('required workspace lease is missing')
-        # Existing unleased clients keep their explicit legacy startup contract.
-        return False
     if not state.current_session():
         raise ValueError('workspace startup needs transport correlation')
     if lease is not None:
@@ -264,21 +283,29 @@ def acquire(root):
         _quiescent(root, route)
         _publish(root, lease, owner or _plain_holder(state.current_session()), route, route)
         return True
-    route = state.get_active_route(root) or state.discovered_route(root)
+    route = _initial_route(root)
     if route is None:
-        if state.route_authority_present(root):
-            raise ValueError('workspace task authority unavailable')
-        return True
+        _quiescent(root, None)
+        return owner is not None
     if MARKER in route:
         raise ValueError('required workspace lease is missing')
-    if not continuity.has_task_context(route):
-        raise ValueError('legacy workspace route needs migration')
-    from .session_takeover import _binding
-    if (route['session_id'] != state.current_session()
-            and route.get('ended_session_binding') != _binding(route)):
-        raise ValueError(f"workspace owner {route['session_id']} has no native death proof")
+    if continuity.has_task_context(route):
+        from .session_takeover import _binding
+        released = route.get('ended_session_binding') == _binding(route)
+        if ('ended_session_binding' in route and not released
+                or route['session_id'] != state.current_session() and not released):
+            raise ValueError('workspace owner has no exact release or native death proof')
+        if owner is None and not released:
+            return False
+        target = route
+    else:
+        if route.get('session_id') != state.current_session():
+            raise ValueError('legacy workspace needs an identified matching owner')
+        from .continuity_authoring import prepare_legacy_route
+        target = prepare_legacy_route(root, route)
     _quiescent(root, route)
-    _publish(root, None, owner, route, route)
+    _initial_package(root, target)
+    _publish(root, None, owner or _plain_holder(state.current_session()), target, route)
     return True
 
 

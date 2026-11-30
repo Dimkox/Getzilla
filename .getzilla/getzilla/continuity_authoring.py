@@ -12,13 +12,10 @@ from typing import Any
 from . import continuity
 
 
-def normalize_route(root: Path, route: dict[str, Any] | None = None) -> dict[str, Any]:
-    route = route or continuity.state.get_active_route(root)
-    if not route:
-        return continuity.state.require_route_owner(root)
+def prepare_legacy_route(root: Path, route: dict[str, Any]) -> dict[str, Any]:
+    """Build a validated migration target without publishing intermediate authority."""
     if continuity.has_task_context(route):
-        continuity.validate_route(root, route)
-        return continuity.state.require_route_owner(root, route)
+        raise ValueError('modern task context cannot be normalized as legacy')
     session = continuity.state.current_session()
     legacy_owner = route.get('session_id')
     identified_owner = isinstance(legacy_owner, str) and legacy_owner != 'manual' and continuity.state._SESSION_ID.fullmatch(legacy_owner)
@@ -43,6 +40,18 @@ def normalize_route(root: Path, route: dict[str, Any] | None = None) -> dict[str
         continuity.validate_package_state(selected, route, binding[0])
         # Freeze the pre-attachment lifecycle identity first. Never retag workers.
         updated['change_id'] = binding[0]
+    continuity.validate_route(root, updated)
+    return updated
+
+
+def normalize_route(root: Path, route: dict[str, Any] | None = None) -> dict[str, Any]:
+    route = route or continuity.state.get_active_route(root)
+    if not route:
+        return continuity.state.require_route_owner(root)
+    if continuity.has_task_context(route):
+        continuity.validate_route(root, route)
+        return continuity.state.require_route_owner(root, route)
+    updated = prepare_legacy_route(root, route)
     path = root / '.getzilla/runtime/routes' / f"{route['route_id']}.json"
     expected = route if path.exists() or path.is_symlink() else None
     return continuity.state._commit_route(root, updated, expected=expected)
