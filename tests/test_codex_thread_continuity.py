@@ -1,9 +1,79 @@
 import os
+import select
+import subprocess
+import sys
+import textwrap
 import unittest
+from unittest.mock import patch
 
 from tests._support import project_copy, run_hook
 from tests.test_control_plane_sessions import denied, pre, prompt
 from getzilla import agent_lifecycle, state
+
+
+@unittest.skipUnless(sys.platform == 'linux', 'Native Linux process observation required')
+class PlainCodexLeaseTests(unittest.TestCase):
+    def test_real_plain_session_start_after_exit_needs_no_launcher_or_command(self):
+        from getzilla import native_owner, session_takeover
+        with project_copy(git=True) as root:
+            prompt(root, 'native-A', 'Fix the timeout in the local parser')
+            state.bind_session('native-A')
+            self.addCleanup(state.bind_session, None)
+            claim = native_owner.prepare_environment(root, 'test-controller')
+            with patch.dict(os.environ, claim):
+                session_takeover.acquire(root)
+                code, _, err = run_hook(root, 'session_end.py', {
+                    'cwd': str(root), 'hook_event_name': 'SessionEnd', 'session_id': 'native-A',
+                }, harness='codex')
+                self.assertEqual(code, 0, err)
+            with patch.dict(os.environ):
+                os.environ.pop(native_owner.ENV_NAME, None)
+                for session in ('plain-B', 'plain-C'):
+                    code, _, err = run_hook(root, 'session_start.py', {
+                        'cwd': str(root), 'hook_event_name': 'SessionStart', 'session_id': session,
+                    }, harness='codex')
+                    self.assertEqual(code, 0, err)
+                    write = {'file_path': str(root / 'parser.py'), 'content': 'value = 1'}
+                    self.assertFalse(denied(pre(root, session, 'Write', write)))
+                    code, _, err = run_hook(root, 'session_end.py', {
+                        'cwd': str(root), 'hook_event_name': 'SessionEnd', 'session_id': session,
+                    }, harness='codex')
+                    self.assertEqual(code, 0, err)
+
+    def test_real_plain_session_start_after_killed_native_owner_needs_no_command(self):
+        from getzilla import native_owner
+        with project_copy(git=True) as root:
+            prompt(root, 'native-A', 'Fix the timeout in the local parser')
+            script = root / 'controller_fixture.py'
+            script.write_text(textwrap.dedent('''\
+                import os
+                from pathlib import Path
+                import sys
+                root = Path(__file__).resolve().parent
+                sys.path.insert(0, str(root / '.getzilla'))
+                from getzilla import native_owner, session_takeover, state
+                state.bind_session('native-A')
+                os.environ.update(native_owner.prepare_environment(root, 'kill-test-controller'))
+                session_takeover.acquire(root)
+                print('ready', flush=True)
+                sys.stdin.buffer.read(1)
+                '''), encoding='utf-8')
+            with subprocess.Popen([sys.executable, '-B', str(script)], cwd=root,
+                                  stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE) as process:
+                try:
+                    self.assertTrue(select.select([process.stdout], [], [], 10)[0], 'native fixture startup timed out')
+                    self.assertEqual(process.stdout.readline(), b'ready\n')
+                finally:
+                    process.kill()
+                    process.wait(timeout=10)
+            with patch.dict(os.environ):
+                os.environ.pop(native_owner.ENV_NAME, None)
+                code, _, err = run_hook(root, 'session_start.py', {
+                    'cwd': str(root), 'hook_event_name': 'SessionStart', 'session_id': 'plain-B',
+                }, harness='codex')
+                self.assertEqual(code, 0, err)
+                write = {'file_path': str(root / 'parser.py'), 'content': 'value = 1'}
+                self.assertFalse(denied(pre(root, 'plain-B', 'Write', write)))
 
 
 class CodexRestartTests(unittest.TestCase):

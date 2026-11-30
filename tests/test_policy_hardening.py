@@ -16,7 +16,6 @@ import textwrap
 import time
 import unittest
 from pathlib import Path
-from types import SimpleNamespace
 from typing import Iterator
 from unittest import mock
 
@@ -207,8 +206,7 @@ class SecretReadTests(_Case):
         hook = importlib.util.module_from_spec(spec)
         with mock.patch.object(sys, 'path', [str(ROOT/'.getzilla/hooks'), *sys.path]):
             spec.loader.exec_module(hook)
-        context = SimpleNamespace(session_root=self.root, effective_root=self.root,
-                                  resolution_status='resolved', sensitive_safe=True)
+        context = hook.RootContext(str(self.root), self.root, {}, self.root, 'session-root')
         reason = 'Reading secret material is blocked by repository policy.'
         with mock.patch.object(hook, '_grants_digest', return_value='f'*64):
             first = hook._denial_fingerprints('owned', 'Read', {'file_path': '.env.FIRST'}, reason, context, 'secret-read')

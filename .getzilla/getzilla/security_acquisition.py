@@ -16,6 +16,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Callable
 
+from .response_deadline import DeadlineReader
 from .security_data import SOURCE_URLS, SecurityDataError, osv_coverage, publish_snapshot
 from .security_intelligence import validate_epss as validate_epss, validate_kev as validate_kev
 from .release_transport import OPENGREP_ASSETS, OPENGREP_DOWNLOAD, OPENGREP_VERSION
@@ -82,10 +83,10 @@ def fetch_public(url: str) -> FetchResult:
             if declared is not None and (not declared.isdecimal() or int(declared) > MAX_DOWNLOAD):
                 raise SecurityDataError('security download length is invalid or exceeds the bound')
             remaining, chunks = MAX_DOWNLOAD + 1, []
+            reader = DeadlineReader(response, started + 80, time.monotonic,
+                                    lambda detail: SecurityDataError(detail or 'security download exceeded its total 80-second budget'))
             while remaining:
-                if time.monotonic() - started > 80:
-                    raise SecurityDataError('security download exceeded its total 90-second budget')
-                chunk = response.read1(min(65536, remaining))
+                chunk = reader.read1(min(65536, remaining))
                 if not chunk:
                     break
                 remaining -= len(chunk)
@@ -93,6 +94,7 @@ def fetch_public(url: str) -> FetchResult:
             body = b''.join(chunks)
             if len(body) > MAX_DOWNLOAD or (declared is not None and len(body) != int(declared)):
                 raise SecurityDataError('security download is incomplete or exceeds the bound')
+            reader.check()
             return FetchResult(body, url, response.geturl(), response.status)
     except http.client.HTTPException as exc:
         raise SecurityDataError('security HTTP body is incomplete or malformed') from exc

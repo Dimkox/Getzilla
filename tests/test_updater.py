@@ -122,7 +122,7 @@ class UpdaterTests(unittest.TestCase):
         self.assertFalse(updater.is_due(self.root, now + 3600, {'GETZILLA_UPDATE_INTERVAL_HOURS': '24'}))
         self.assertEqual(updater.interval_hours({'GETZILLA_UPDATE_INTERVAL_HOURS': 'soon'}), 1.0)
 
-    def test_only_one_update_runs_and_stale_locks_expire(self) -> None:
+    def test_only_one_update_runs_and_dead_locks_recover(self) -> None:
         now = time.time()
         with updater.update_lock(self.root, now) as first:
             self.assertTrue(first)
@@ -132,7 +132,8 @@ class UpdaterTests(unittest.TestCase):
         (self.root / updater.LOCK_FILE).write_text('1')
         old = now - updater.LOCK_STALE_SECONDS - 10
         os.utime(self.root / updater.LOCK_FILE, (old, old))
-        with updater.update_lock(self.root, now) as acquired:
+        with mock.patch('getzilla.state._process_alive', return_value=False), \
+                updater.update_lock(self.root, now) as acquired:
             self.assertTrue(acquired)
 
     def test_sources_follow_the_latest_upstream_commit(self) -> None:

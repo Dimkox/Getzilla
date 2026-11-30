@@ -20,6 +20,8 @@ import urllib.request
 from urllib.error import HTTPError
 import zlib
 
+from .response_deadline import DeadlineReader
+
 
 OPENGREP_VERSION = '1.30.1'
 
@@ -136,10 +138,10 @@ def _release_fetch(url: str) -> bytes:
         decoder = zlib.decompressobj(16+zlib.MAX_WBITS) if encoding == 'gzip' else None
         wire_limit = limit if decoder else decoded_limit
         chunks, wire, decoded = [], 0, 0
+        reader = DeadlineReader(response, started + 60, time.monotonic,
+                                lambda detail: ValueError(detail or 'upstream release response exceeded total deadline'))
         while True:
-            if time.monotonic()-started > 60:
-                raise ValueError('upstream release response exceeded total deadline')
-            block = response.read1(min(65536, wire_limit-wire+1))
+            block = reader.read1(min(65536, wire_limit-wire+1))
             if not block:
                 break
             wire += len(block)
@@ -155,7 +157,9 @@ def _release_fetch(url: str) -> bytes:
             chunks.append(body)
         if decoder and (not decoder.eof or decoder.unused_data):
             raise ValueError('truncated/trailing compressed release metadata')
-    return b''.join(chunks)
+        body = b''.join(chunks)
+        reader.check()
+    return body
 
 
 def _platform_key() -> tuple[str, str]:

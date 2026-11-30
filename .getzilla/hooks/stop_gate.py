@@ -36,7 +36,14 @@ def main() -> None:
         if not is_root_stop(payload, current_session()):
             emit({})
             return
-        owned = bool(route and current_session() and current_session() == route.get('session_id'))
+        owned = False
+        if route and current_session():
+            try:
+                from getzilla.state import require_route_owner
+                require_route_owner(root, route)
+                owned = True
+            except (OSError, ValueError):
+                pass
         can_block = can_block_stop(harness(), payload)
         from getzilla.continuity import TERMINAL
         if route and route.get('status') in TERMINAL:
