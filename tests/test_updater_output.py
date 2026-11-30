@@ -16,9 +16,9 @@ from getzilla import updater  # noqa: E402
 
 
 class OnceFailingOutput(io.StringIO):
-    def __init__(self):
+    def __init__(self, failure_type=OSError):
         super().__init__()
-        self.failure = OSError('output temporarily unavailable')
+        self.failure = failure_type('output temporarily unavailable')
         self.attempted = False
 
     def write(self, text):
@@ -29,7 +29,8 @@ class OnceFailingOutput(io.StringIO):
 
 
 class CLIOutputTests(unittest.TestCase):
-    def exercise(self, *, output_kind='open', producer_error=None, quiet=False, failure=False):
+    def exercise(self, *, output_kind='open', producer_error=None, quiet=False, failure=False,
+                 format_error=None, save_error=None):
         with tempfile.TemporaryDirectory() as directory:
             home = Path(directory)
             updater.save_state(home, [updater.Result('previous', 'ok', 'old result')], 1.0)
@@ -54,7 +55,12 @@ class CLIOutputTests(unittest.TestCase):
                 output = io.TextIOWrapper(io.FileIO(writer, 'w', closefd=True),
                                           encoding='utf-8', write_through=True)
             else:
-                output = OnceFailingOutput() if output_kind == 'once' else io.StringIO()
+                if output_kind in ('once', 'once-value'):
+                    output = OnceFailingOutput(ValueError if output_kind == 'once-value' else OSError)
+                else:
+                    output = io.StringIO()
+                if output_kind == 'closed':
+                    output.close()
             code = error = None
             lines = []
             try:
@@ -62,15 +68,19 @@ class CLIOutputTests(unittest.TestCase):
                         mock.patch.object(updater, 'update_sources', sources), \
                         mock.patch.object(updater, 'update_opengrep', opengrep), \
                         mock.patch.object(updater, 'export_environment', return_value=[]), \
+                        mock.patch.object(updater, '_result_line', wraps=updater._result_line,
+                                          side_effect=format_error), \
+                        mock.patch.object(updater, 'save_state', wraps=updater.save_state,
+                                          side_effect=save_error), \
                         mock.patch('socket.create_connection', side_effect=AssertionError('network forbidden')), \
                         mock.patch('subprocess.Popen', side_effect=AssertionError('process forbidden')), \
                         contextlib.redirect_stdout(output), contextlib.redirect_stderr(io.StringIO()):
                     try:
                         code = updater.main(['--only', 'sources', '--only', 'opengrep']
                                             + (['--quiet'] if quiet else []))
-                    except (OSError, RuntimeError, KeyboardInterrupt) as caught:
+                    except (OSError, ValueError, RuntimeError, KeyboardInterrupt) as caught:
                         error = caught
-                if output_kind != 'broken':
+                if output_kind not in ('broken', 'closed'):
                     lines = output.getvalue().splitlines()
             finally:
                 with contextlib.suppress(OSError):
@@ -107,13 +117,39 @@ class CLIOutputTests(unittest.TestCase):
         self.assert_complete(observation)
 
     def test_transient_output_error_is_not_reported_as_success(self):
-        observation = self.exercise(output_kind='once')
-        self.assertIsInstance(observation['error'], OSError)
-        self.assertIs(observation['error'], observation['output_failure'])
-        self.assertEqual(str(observation['error']), 'output temporarily unavailable')
+        for output_kind, error_type in (('once', OSError), ('once-value', ValueError)):
+            with self.subTest(output_kind=output_kind):
+                observation = self.exercise(output_kind=output_kind)
+                self.assertIsInstance(observation['error'], error_type)
+                self.assertIs(observation['error'], observation['output_failure'])
+                self.assertEqual(str(observation['error']), 'output temporarily unavailable')
+                self.assertIsNone(observation['code'])
+                self.assertEqual(observation['lines'], [])
+                self.assert_complete(observation)
+
+    def test_closed_textio_reports_failure_after_components_and_state(self):
+        observation = self.exercise(output_kind='closed')
+        self.assertIsInstance(observation['error'], ValueError)
+        self.assertIn('closed file', str(observation['error']))
         self.assertIsNone(observation['code'])
-        self.assertEqual(observation['lines'], [])
         self.assert_complete(observation)
+
+    def test_formatting_errors_stop_before_later_operations_or_state(self):
+        for error in (OSError('format failed'), ValueError('format failed')):
+            with self.subTest(error=type(error).__name__):
+                observation = self.exercise(format_error=error)
+                self.assertIs(observation['error'], error)
+                self.assertIsNone(observation['code'])
+                self.assertEqual(observation['effects'], ['sources'])
+                self.assertTrue(observation['unchanged'])
+
+    def test_state_failure_keeps_priority_over_closed_output(self):
+        error = ValueError('state persistence failed')
+        observation = self.exercise(output_kind='closed', save_error=error)
+        self.assertIs(observation['error'], error)
+        self.assertIsNone(observation['code'])
+        self.assertEqual(observation['effects'], ['sources', 'opengrep'])
+        self.assertTrue(observation['unchanged'])
 
     def test_quiet_mode_reports_only_failures_after_persistence(self):
         observation = self.exercise(quiet=True, failure=True)
@@ -125,18 +161,23 @@ class CLIOutputTests(unittest.TestCase):
         self.assertIsInstance(broken['error'], OSError)
         self.assertIn(broken['error'].errno, (errno.EPIPE, errno.EINVAL))
         self.assert_complete(broken, failure=True)
+        closed = self.exercise(output_kind='closed', quiet=True, failure=True)
+        self.assertIsInstance(closed['error'], ValueError)
+        self.assert_complete(closed, failure=True)
 
     def test_output_handling_does_not_hide_producer_errors_or_cancellation(self):
-        for error in (OSError('producer failed'), RuntimeError('producer failed'), KeyboardInterrupt()):
-            with self.subTest(error=type(error).__name__):
-                observation = self.exercise(output_kind='broken', producer_error=error)
-                self.assertIs(observation['error'], error)
-                self.assertIsNone(observation['code'])
-                self.assertEqual(observation['effects'], ['sources', 'opengrep'])
-                self.assertTrue(observation['unchanged'])
-                self.assertEqual(observation['state']['results'], {
-                    'previous': {'status': 'ok', 'detail': 'old result'},
-                })
+        for output_kind in ('broken', 'closed'):
+            for error in (OSError('producer failed'), ValueError('producer failed'),
+                          RuntimeError('producer failed'), KeyboardInterrupt()):
+                with self.subTest(output_kind=output_kind, error=type(error).__name__):
+                    observation = self.exercise(output_kind=output_kind, producer_error=error)
+                    self.assertIs(observation['error'], error)
+                    self.assertIsNone(observation['code'])
+                    self.assertEqual(observation['effects'], ['sources', 'opengrep'])
+                    self.assertTrue(observation['unchanged'])
+                    self.assertEqual(observation['state']['results'], {
+                        'previous': {'status': 'ok', 'detail': 'old result'},
+                    })
 
 
 if __name__ == '__main__':
