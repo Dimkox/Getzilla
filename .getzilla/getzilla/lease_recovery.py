@@ -122,6 +122,8 @@ def remaining(root, lease, ledger=None, *, complete=False):
     ledger = agent_recovery._ledger(root) if ledger is None else ledger
     if ledger.get(workspace_lease.KEY) != lease or workspace_lease.load(root) != lease:
         raise ValueError('recovery pending lease changed')
+    if workspace_lease._required(root) != lease['generation']:
+        raise ValueError('recovery required workspace lease marker is missing or changed')
     if not state.current_session():
         raise ValueError('recovery needs identified startup correlation')
     workspace_lease._available(lease, native_owner.observe(root))
