@@ -183,6 +183,7 @@ class RetrievalTraceTests(unittest.TestCase):
         from getzilla import trace_storage
         self.enroll()
         acknowledge = sprint_lifecycle.ack_delivery
+        ack_results = []
         logical = [0.0]
 
         def advance(seconds):
@@ -191,15 +192,19 @@ class RetrievalTraceTests(unittest.TestCase):
         clock = SimpleNamespace(monotonic=lambda: logical[0], sleep=advance)
 
         def late_ack(*args, **kwargs):
-            self.assertIs(type(args[2]), sprint_lifecycle._Delivery)
             logical[0] = kwargs['deadline'] + 0.001
-            return acknowledge(*args, **kwargs)
+            ack_results.append(acknowledge(*args, **kwargs))
+            return ack_results[-1]
 
         with patch.object(sprint_lifecycle, 'ack_delivery', side_effect=late_ack) as delayed, \
                 patch.object(sprint_lifecycle, 'time', clock), patch.object(trace_storage, 'time', clock), \
                 patch.object(native_local, 'prepare_graph_packet', wraps=native_local.prepare_graph_packet) as query:
             result, packet = self.query()
         delayed.assert_called_once()
+        self.assertEqual(len(ack_results), 1)
+        self.assertIs(ack_results[0], False)
+        self.assertIs(type(delayed.call_args.args[2]), sprint_lifecycle._Delivery)
+        self.assertGreater(logical[0], delayed.call_args.kwargs['deadline'])
         self.assertEqual(query.call_count, 1)
         self.assertEqual(result['status'], 'issued')
         self.assertFalse(result['trace_observation_delivered'])
