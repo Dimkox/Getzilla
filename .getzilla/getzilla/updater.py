@@ -13,10 +13,12 @@ from __future__ import annotations
 
 import argparse
 import contextlib
+import errno
 import hashlib
 import hmac
 import json
 import os
+import secrets
 import platform as platform  # compatibility module export
 import re
 import shutil
@@ -33,7 +35,8 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Callable, Mapping
 
-from . import STACK_DIR
+from . import STACK_DIR, fsx
+from .state import _open_lock_guard
 from .release_transport import (  # noqa: F401 compatibility exports preserve exact release contract
     Result,
     _replace_bytes,
@@ -433,22 +436,88 @@ def is_due(root: Path, now: float, environ: dict[str, str] | None = None) -> boo
 @contextlib.contextmanager
 def update_lock(root: Path, now: float):
     root.mkdir(parents=True, exist_ok=True)
+    # Retain this inode so every updater locks the same object across releases.
+    descriptor = _open_lock_guard(root / (LOCK_FILE + '.guard'))
+    locked = False
+    try:
+        try:
+            fsx.lock_file(descriptor, exclusive=True, blocking=False)
+        except OSError as error:
+            if not (isinstance(error, BlockingIOError)
+                    or (fsx.WINDOWS and error.errno in {errno.EACCES, errno.EDEADLK})):
+                raise
+            yield False
+            return
+        locked = True
+        with _update_marker(root, now) as acquired:
+            yield acquired
+    finally:
+        try:
+            if locked:
+                fsx.unlock_file(descriptor)
+        finally:
+            os.close(descriptor)
+
+
+def _update_marker_identity(path: Path) -> tuple[int, int, bytes]:
+    with path.open('rb') as marker:
+        info = os.fstat(marker.fileno())
+        return info.st_dev, info.st_ino, marker.read(129)
+
+
+@contextlib.contextmanager
+def _update_marker(root: Path, now: float):
+    """Recover only an observed dead owner while the OS guard excludes peers."""
+    from .state import _process_alive
+
     path = root / LOCK_FILE
-    with contextlib.suppress(OSError):
-        if now - path.stat().st_mtime > LOCK_STALE_SECONDS:
-            path.unlink()
+    try:
+        previous = _update_marker_identity(path)
+    except FileNotFoundError:
+        previous = None
+    except OSError:
+        yield False
+        return
+    if previous is not None:
+        try:
+            pid = int(previous[2].split()[0])
+            recoverable = (len(previous[2]) <= 128 and 0 < pid < 2**31 and not _process_alive(pid)
+                           and _update_marker_identity(path) == previous)
+        except (OSError, ValueError, IndexError):
+            recoverable = False
+        if not recoverable:
+            yield False
+            return
+        # Legacy writers do not take the guard. This comparison is not an
+        # atomic compare-and-unlink against those older binaries.
+        path.unlink()
+    owner = f'{os.getpid()} {secrets.token_hex(16)}'.encode()
     try:
         descriptor = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
     except FileExistsError:
         yield False
         return
+    expected = None
     try:
-        os.write(descriptor, str(os.getpid()).encode())
-        os.close(descriptor)
+        info = os.fstat(descriptor)
+        expected = info.st_dev, info.st_ino, b''
+        written = os.write(descriptor, owner)
+        expected = info.st_dev, info.st_ino, owner[:written]
+        if written != len(owner):
+            raise OSError(errno.EIO, 'incomplete updater marker')
         yield True
     finally:
+        # Pin the inode through the ownership observation, then close before
+        # unlink so Windows can remove our marker after a failed write too.
+        try:
+            ours = expected is not None and _update_marker_identity(path) == expected
+        except OSError:
+            ours = False
+        finally:
+            os.close(descriptor)
         with contextlib.suppress(OSError):
-            path.unlink()
+            if ours:
+                path.unlink()
 
 
 REMINDER_HOURS = 24.0

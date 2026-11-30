@@ -16,6 +16,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Callable
 
+from .response_deadline import DeadlineReader
 from .security_data import SOURCE_URLS, SecurityDataError, osv_coverage, publish_snapshot
 from .security_intelligence import validate_epss as validate_epss, validate_kev as validate_kev
 from .release_transport import OPENGREP_ASSETS, OPENGREP_DOWNLOAD, OPENGREP_VERSION, start_transfer, transfer_deadline
@@ -88,14 +89,15 @@ def fetch_public(url: str) -> FetchResult:
             budget = transfer_deadline(SECURITY_DEADLINE_SECONDS, length)
             transfer = start_transfer(url, length, budget)
             remaining, chunks = MAX_DOWNLOAD + 1, []
+            def failure(detail):
+                received = MAX_DOWNLOAD + 1 - remaining
+                size = f'{received / 1048576:.1f}' + ('' if length is None else f' of {length / 1048576:.1f}')
+                return SecurityDataError(detail or f'security download exceeded its total {budget:.0f}-second budget: '
+                                         f'{size} MiB received')
             try:
+                reader = DeadlineReader(response, started + budget, time.monotonic, failure)
                 while remaining:
-                    if time.monotonic() - started > budget:
-                        received = MAX_DOWNLOAD + 1 - remaining
-                        size = f'{received / 1048576:.1f}' + ('' if length is None else f' of {length / 1048576:.1f}')
-                        raise SecurityDataError(f'security download exceeded its total {budget:.0f}-second budget: '
-                                                f'{size} MiB received')
-                    chunk = response.read1(min(65536, remaining))
+                    chunk = reader.read1(min(65536, remaining))
                     if not chunk:
                         break
                     remaining -= len(chunk)
@@ -104,6 +106,7 @@ def fetch_public(url: str) -> FetchResult:
                 body = b''.join(chunks)
                 if len(body) > MAX_DOWNLOAD or (declared is not None and len(body) != int(declared)):
                     raise SecurityDataError('security download is incomplete or exceeds the bound')
+                reader.check()
             except Exception as exc:  # noqa: BLE001 - show the stop, then re-raise unchanged
                 transfer.finish(str(exc)[:120])
                 raise

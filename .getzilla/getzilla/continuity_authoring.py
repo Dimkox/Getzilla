@@ -12,13 +12,10 @@ from typing import Any
 from . import continuity
 
 
-def normalize_route(root: Path, route: dict[str, Any] | None = None) -> dict[str, Any]:
-    route = route or continuity.state.get_active_route(root)
-    if not route:
-        return continuity.state.require_route_owner(root)
+def prepare_legacy_route(root: Path, route: dict[str, Any]) -> dict[str, Any]:
+    """Build a validated migration target without publishing intermediate authority."""
     if continuity.has_task_context(route):
-        continuity.validate_route(root, route)
-        return continuity.state.require_route_owner(root, route)
+        raise ValueError('modern task context cannot be normalized as legacy')
     session = continuity.state.current_session()
     legacy_owner = route.get('session_id')
     identified_owner = isinstance(legacy_owner, str) and legacy_owner != 'manual' and continuity.state._SESSION_ID.fullmatch(legacy_owner)
@@ -43,6 +40,18 @@ def normalize_route(root: Path, route: dict[str, Any] | None = None) -> dict[str
         continuity.validate_package_state(selected, route, binding[0])
         # Freeze the pre-attachment lifecycle identity first. Never retag workers.
         updated['change_id'] = binding[0]
+    continuity.validate_route(root, updated)
+    return updated
+
+
+def normalize_route(root: Path, route: dict[str, Any] | None = None) -> dict[str, Any]:
+    route = route or continuity.state.get_active_route(root)
+    if not route:
+        return continuity.state.require_route_owner(root)
+    if continuity.has_task_context(route):
+        continuity.validate_route(root, route)
+        return continuity.state.require_route_owner(root, route)
+    updated = prepare_legacy_route(root, route)
     path = root / '.getzilla/runtime/routes' / f"{route['route_id']}.json"
     expected = route if path.exists() or path.is_symlink() else None
     return continuity.state._commit_route(root, updated, expected=expected)
@@ -110,7 +119,14 @@ def submit(root: Path, text: str, session_id: str | None = None, *, new_task: bo
                     and prior_owner != session):
                 raise ValueError('legacy foreign task cannot be silently adopted')
             route = continuity.normalize_route(root, route)
-        if route['session_id'] != session:
+        from . import workspace_lease
+        if workspace_lease.load(root) is not None or workspace_lease.MARKER in route:
+            continuity.state.require_route_owner(root, route)
+            if ((expected_epoch is not None and expected_epoch != route['authority_epoch'])
+                    or (expected_revision is not None and expected_revision != route['state_revision'])):
+                raise ValueError('stale task continuation')
+            continuity.state._publish_route_projections(root, route)
+        elif route['session_id'] != session:
             if not continuity._integer(expected_epoch) or not continuity._integer(expected_revision) or not continuity._identifier(request_id):
                 raise ValueError('handoff requires exact --expected-epoch, --expected-revision and --request-id')
             if (route['authority_epoch'], route['state_revision']) != (expected_epoch, expected_revision):
@@ -159,6 +175,7 @@ def submit(root: Path, text: str, session_id: str | None = None, *, new_task: bo
             route['context']['revision'] = 1
             route['context']['rejected'] = continuity._rejection(raw, event_id, 'original-bytes')
         continuity.state.set_active_route(root, route)
+        route = continuity.state.canonical_route(root, route['route_id'])
         if overflow:
             raise ValueError('scope_sync_required: original task exceeds UTF-8 byte limit; resupply exact bytes')
         return route

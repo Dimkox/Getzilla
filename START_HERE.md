@@ -56,11 +56,10 @@ A new agent must be able to continue from GitHub alone. Before you end a session
 
 ## Session takeover
 
-Codex identifies each launch with its hook `session_id`. Confirm native worker
-termination and record it before closing the owning session. SessionEnd releases
-its exact route revision only when the worker registry is idle; running,
-interrupt-requested, interrupted or unreadable workers block release and remain
-registered. SessionStart in the same checkout consumes the release through the
-existing epoch-checked handoff. A live owner's route stays assigned. Stop ends a
-turn and does not release it. After an abrupt exit without a recorded release,
-automatic takeover stays blocked.
+SessionStart acquires an existing workspace lease after release or proven native
+owner death. Ordinary `codex` needs no launcher to take over. The launcher supplies
+reliable PID/start identity; an unobserved holder can release through SessionEnd
+but cannot be declared dead by timeout. A live or unknown owner keeps the lease.
+Active or interrupted workers and unconfirmed execution cleanup block transfer.
+Stop ends a turn and does not release ownership. See
+[workspace lease and session takeover](engineering/runbooks/agent-procedures.md#workspace-lease-and-session-takeover).

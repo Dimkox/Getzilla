@@ -148,23 +148,37 @@ TOOL_ALIASES = {
 }
 
 
-def read_payload() -> dict[str, Any]:
+def _native_payload_object(pairs):
+    value = {}
+    for key, item in pairs:
+        if key in value:
+            raise ValueError('ambiguous-native-payload')
+        value[key] = item
+    return value
+
+
+def read_payload(*, native_child: bool = False) -> dict[str, Any]:
     # Agents send UTF-8 JSON. Text-mode stdin uses the console code page on Windows (cp1251 on
     # a Russian system), which turned Cyrillic prompts into mojibake, so decode the bytes here.
     stream = getattr(sys.stdin, 'buffer', None)
     raw = stream.read().decode('utf-8-sig', errors='replace') if stream is not None else sys.stdin.read()
+    invalid = {'agent_id': None} if native_child else {}
     if not raw.strip():
-        return {}
+        return invalid
     try:
-        data = json.loads(raw)
-    except json.JSONDecodeError:
-        return {}
+        data = json.loads(raw, object_pairs_hook=_native_payload_object if native_child else None)
+    except (ValueError, RecursionError):
+        return invalid
     if not isinstance(data, dict):
-        return {}
+        return invalid
     with contextlib.suppress(ImportError):
         from getzilla.state import bind_session
         bind_session(session_id(data))  # each session reads its own route (#80)
     return data
+
+
+def read_native_payload() -> dict[str, Any]:
+    return read_payload(native_child=True)
 
 
 def emit(data: dict[str, Any]) -> None:
@@ -1283,6 +1297,19 @@ def agent_generation(payload: dict[str, Any]) -> str | None:
     return str(value) if value is not None else None
 
 
+def native_instance(root: Path, payload: dict[str, Any]) -> tuple[str, str, str] | None:
+    from getzilla import native_hook_binding, workspace_lease
+    if workspace_lease.load(root) is None:
+        return None
+    return native_hook_binding.instance(harness() if '--harness' in sys.argv else None, payload)
+
+
+def bound_agent_generation(root: Path, payload: dict[str, Any]) -> str | None:
+    from getzilla.native_hook_binding import resolve
+    return resolve(root, harness() if '--harness' in sys.argv else None, payload,
+                   generation=agent_generation(payload), child=is_child_payload(payload))
+
+
 def stop_hook_active(payload: dict[str, Any]) -> bool:
     return bool(first(payload.get('stop_hook_active'), payload.get('stopHookActive'), False))
 
@@ -1295,6 +1322,6 @@ _CHILD_BRIEF = re.compile(r'^\s*You are \w+', re.IGNORECASE)
 
 
 def is_child_payload(payload: dict[str, Any]) -> bool:
-    if any(payload.get(key) not in (None, '') for key in _CHILD_KEYS):
+    if any(key in payload for key in _CHILD_KEYS):
         return True
     return bool(_CHILD_BRIEF.match(prompt_text(payload)))

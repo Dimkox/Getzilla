@@ -1092,6 +1092,49 @@ def _historical_spec_migrations(root: Path, selected: set[str], active_rel: str 
     return records
 
 
+def _deleted_historical_specs(root: Path, candidates: set[str], route: dict[str, object] | None,
+                              ranges: GitRangeSelection | None) -> set[str]:
+    """Return tracked historical specs that this change deletes.
+
+    A path qualifies only when it is absent from the worktree and the index and
+    a known commit (HEAD, the route base or a trusted comparison base) holds it.
+    A selected spec that never existed stays a `spec-missing` failure.
+    """
+    prefix = 'engineering/changes/'
+    absent: set[str] = set()
+    for rel in candidates:
+        if rel.startswith(prefix) and is_valid_inventory_path(rel):
+            try:
+                os.lstat(root / rel)
+            except FileNotFoundError:
+                absent.add(rel)
+    if not absent:
+        return set()
+    indexed = _git(root, ['ls-files', '--cached', '-z', '--', prefix], allow_failure=True)
+    if indexed is None:
+        return set()
+    absent.difference_update(os.fsdecode(item) for item in indexed.split(b'\0') if item)
+    commits: list[str] = []
+    head = git_head(root)
+    if head:
+        commits.append(head)
+    route_base = route.get('base_commit') if route else None
+    if (isinstance(route_base, str) and _EXACT_SHA.fullmatch(route_base)
+            and _resolve_commit(root, route_base) == route_base.lower()):
+        commits.append(route_base)
+    if ranges is not None and not ranges.findings:
+        commits.extend(item.comparison_base_sha for item in ranges.bases)
+    deleted: set[str] = set()
+    for commit in dict.fromkeys(commits):
+        if not absent - deleted:
+            break
+        raw = _git(root, ['ls-tree', '-r', '-z', '--name-only', commit, '--', prefix], allow_failure=True)
+        if raw is None:
+            continue
+        deleted.update(absent.intersection(os.fsdecode(item) for item in raw.split(b'\0') if item))
+    return deleted
+
+
 @diagnostics.observed('change-specs')
 def _change_specs(root: Path, files: list[str], route: dict[str, object] | None, mode: str, *,
                   ranges: GitRangeSelection | None = None) -> tuple[CheckResult, dict[str, object]]:
@@ -1115,6 +1158,12 @@ def _change_specs(root: Path, files: list[str], route: dict[str, object] | None,
         findings.append({'severity': 'error', 'code': 'historical-spec-migration-invalid', 'path': 'engineering/archived-change-specs.json', 'message': str(exc)})
     if gate and route and route.get('delivery_expected') and not active_rel and not exempt:
         findings.append({'severity': 'error', 'code': 'active-spec-missing', 'path': '', 'message': 'PR/release validation requires an active typed spec: run `getzilla change start --title <task>`, which writes the package and its spec (a diff admitted to the light lane needs none).'})
+    try:
+        deleted = _deleted_historical_specs(root, selected - {active_rel}, route, ranges)
+    except (OSError, ValueError) as exc:
+        deleted = set()
+        findings.append({'severity': 'error', 'code': 'deleted-spec-inventory-unavailable', 'path': 'engineering/changes', 'message': str(exc)})
+    selected.difference_update(deleted)
     for rel in sorted(selected):
         path = root / rel
         if not path.is_file():
@@ -1149,7 +1198,8 @@ def _change_specs(root: Path, files: list[str], route: dict[str, object] | None,
         for error in errors:
             findings.append({'severity': 'error', 'code': 'change-spec-invalid', 'path': rel, 'message': error})
         records.append(record)
-    metadata: dict[str, object] = {'exempt': exempt, 'specs': records, 'historical_migrations': migrations}
+    metadata: dict[str, object] = {'exempt': exempt, 'specs': records, 'historical_migrations': migrations,
+                                   'deleted_historical_specs': sorted(deleted)}
     if route and (route.get('context') or {}).get('version') == 2:
         try:
             from .intake_publication import require_intake_ready

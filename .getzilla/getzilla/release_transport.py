@@ -25,6 +25,8 @@ import urllib.request
 from urllib.error import HTTPError
 import zlib
 
+from .response_deadline import DeadlineReader
+
 
 OPENGREP_VERSION = '1.30.1'
 
@@ -242,13 +244,14 @@ def _release_fetch(url: str) -> bytes:
         deadline = transfer_deadline(RELEASE_DEADLINE_SECONDS, declared)
         transfer = start_transfer(url, declared, deadline)
         chunks, wire, decoded = [], 0, 0
+        def failure(detail):
+            received = _mib(wire) + ('' if declared is None else ' of ' + _mib(declared))
+            return ValueError(detail or f'upstream release response exceeded total deadline: '
+                              f'{received} MiB in {deadline:.0f} s')
         try:
+            reader = DeadlineReader(response, started + deadline, time.monotonic, failure)
             while True:
-                if time.monotonic()-started > deadline:
-                    received = _mib(wire) + ('' if declared is None else ' of ' + _mib(declared))
-                    raise ValueError(f'upstream release response exceeded total deadline: '
-                                     f'{received} MiB in {deadline:.0f} s')
-                block = response.read1(min(65536, wire_limit-wire+1))
+                block = reader.read1(min(65536, wire_limit-wire+1))
                 if not block:
                     break
                 wire += len(block)
@@ -267,11 +270,13 @@ def _release_fetch(url: str) -> bytes:
                 raise ValueError('truncated/trailing compressed release metadata')
             if declared is not None and wire != declared:
                 raise ValueError('incomplete upstream release response')
+            body = b''.join(chunks)
+            reader.check()
         except Exception as exc:  # noqa: BLE001 - show the stop, then re-raise unchanged
             transfer.finish(str(exc)[:120])
             raise
         transfer.finish()
-    return b''.join(chunks)
+    return body
 
 
 def _platform_key() -> tuple[str, str]:

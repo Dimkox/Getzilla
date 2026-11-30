@@ -93,6 +93,32 @@ class DeadlineTests(unittest.TestCase):
         with mock.patch.object(release_transport._RELEASE_OPENER, 'open', return_value=response):
             self.assertEqual(release_transport._release_fetch(url), body)
 
+    def test_late_eof_reports_failure_without_success(self):
+        from getzilla import security_acquisition as security
+        for fetch, error, url in ((release_transport._release_fetch, ValueError, NODE),
+                (security.fetch_public, security.SecurityDataError, 'https://www.cisa.gov/feed.json')):
+            now, stream = [0.0], io.StringIO()
+            response = Response(b'x', {}, url)
+            response.status = 200
+            original = response.read1
+            def late(size):
+                block = original(size)
+                if not block:
+                    now[0] = 100
+                return block
+            progress = release_transport.TransferProgress(stream, clock=lambda: now[0])
+            with self.subTest(fetch=fetch.__name__), release_transport.reporting(progress), \
+                    mock.patch.object(response, 'read1', late), \
+                    mock.patch.object(release_transport._RELEASE_OPENER, 'open', return_value=response), \
+                    mock.patch.object(security.urllib.request, 'build_opener') as builder, \
+                    mock.patch.object(release_transport.time, 'monotonic', lambda: now[0]):
+                builder.return_value.open.return_value = response
+                with self.assertRaisesRegex(error, 'deadline|budget'):
+                    fetch(url)
+                self.assertTrue(response.closed)
+                self.assertIn('     !! ', stream.getvalue())
+                self.assertNotIn('     ok ', stream.getvalue())
+
     def test_declared_length_above_the_byte_bound_is_refused_before_reading(self):
         url = 'https://registry.npmjs.org/owned'
         headers = {'Content-Encoding': 'identity', 'Content-Length': str(3 * MIB)}
