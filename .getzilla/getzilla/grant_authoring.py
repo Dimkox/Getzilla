@@ -5,6 +5,7 @@ clock and grant readers. This leaf uses those normal state helpers directly.
 """
 from __future__ import annotations
 
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
@@ -21,6 +22,8 @@ def add_approval(
     actions: list[str] | tuple[str, ...] | set[str] | None = None,
     resources: list[str] | tuple[str, ...] | set[str] | None = None,
     source: str = 'standing-user-consent',
+    expires_at: datetime | None = None,
+    operational_binding: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Bind protected edits to a branch/file set; other actions retain exact source binding."""
     from .continuity import normalize_route, task_identity
@@ -85,6 +88,30 @@ def add_approval(
     if local_repository and not state.current_session():
         raise ValueError('an explicit caller session is required for local delegated approval')
     now = state.datetime.now(state.timezone.utc)
+    absolute_expiry = now + state.timedelta(minutes=ttl_minutes)
+    if expires_at is not None:
+        if not isinstance(expires_at, datetime) or expires_at.tzinfo is None or expires_at.utcoffset() is None:
+            raise ValueError('invalid absolute grant expiry')
+        absolute_expiry = expires_at.astimezone(timezone.utc)
+        if not now < absolute_expiry <= now + state.timedelta(minutes=ttl_minutes):
+            raise ValueError('derived grant expiry is unavailable')
+    if operational_binding is not None:
+        state._operational_binding(operational_binding)
+        from .continuity import task_identity
+        if (
+            operational_binding['repository'] != repository
+            or operational_binding['scope'] != normalized_scope
+            or normalized_actions != [operational_binding['action']]
+            or normalized_resources != [operational_binding['resource']]
+            or operational_binding['route_id'] != route.get('route_id')
+            or operational_binding['logical_task_id'] != task_identity(route)
+            or operational_binding['authority_epoch'] != route.get('authority_epoch', 0)
+            or operational_binding['intent_revision'] != (route.get('context') or {}).get('revision')
+            or operational_binding['artifact_sha'] != head
+            or state._grant_time(operational_binding['expires_at']) != absolute_expiry
+            or state._grant_time(operational_binding['issued_at']) > now
+        ):
+            raise ValueError('derived operational context changed before materialization')
     approval = {
         'schema_version': 2,
         'id': state.secrets.token_hex(8),
@@ -110,7 +137,8 @@ def add_approval(
             anchor=head if normalized_scope == 'protected-path' else None,
         ),
         'created_at': now.isoformat(timespec='seconds'),
-        'expires_at': (now + state.timedelta(minutes=ttl_minutes)).isoformat(timespec='seconds'),
+        'expires_at': absolute_expiry.isoformat() if operational_binding is not None else absolute_expiry.isoformat(timespec='seconds'),
+        **({'operational_binding': operational_binding} if operational_binding is not None else {}),
     }
     with state.runtime_lock(root, 'approvals'):
         from .component_state import BoundRoot

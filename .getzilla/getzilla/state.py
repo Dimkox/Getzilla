@@ -975,10 +975,61 @@ _FORMER_FIELDS = {'schema_version', 'source', 'repository', 'route_id', 'logical
 _SUPERSESSION_FIELDS = {'schema_version', 'kind', 'status', 'id', 'parent_record_sha256', 'former',
                        'request_id', 'request_sha256', 'successor_id', 'successor_record_sha256',
                        'superseded_at', 'expires_at'}
+_OPERATIONAL_BINDING_FIELDS = {
+    'schema_version', 'policy_id', 'policy_revision', 'policy_digest', 'principal', 'repository',
+    'scope', 'action', 'resource', 'route_id', 'logical_task_id', 'authority_epoch', 'intent_revision', 'artifact_sha',
+    'environment_id', 'revocation_ref', 'issued_at', 'expires_at',
+}
 
 
 def _grant_hex(value: Any, width: int) -> bool:
     return type(value) is str and re.fullmatch('[0-9a-f]{' + str(width) + '}', value) is not None
+
+
+def _operational_binding(value: Any) -> None:
+    if (
+        type(value) is not dict
+        or set(value) != _OPERATIONAL_BINDING_FIELDS
+        or type(value.get('schema_version')) is not int
+        or value['schema_version'] != 2
+        or type(value.get('policy_revision')) is not int
+        or value['policy_revision'] < 1
+        or type(value.get('authority_epoch')) is not int
+        or value['authority_epoch'] < 0
+        or type(value.get('intent_revision')) is not int
+        or value['intent_revision'] < 0
+        or not _grant_hex(value.get('policy_digest'), 64)
+        or not (
+            type(value.get('artifact_sha')) is str
+            and re.fullmatch(r'[0-9a-f]{40}|[0-9a-f]{64}', value['artifact_sha']) is not None
+        )
+        or any(
+            type(value.get(key)) is not str or not value[key] or len(value[key]) > 1024
+            for key in (
+                'policy_id', 'principal', 'repository', 'route_id', 'logical_task_id',
+                'environment_id', 'revocation_ref',
+            )
+        )
+    ):
+        raise ValueError('unsupported operational binding')
+    issued = _grant_time(value['issued_at'])
+    expires = _grant_time(value['expires_at'])
+    try:
+        scope, action, resource = (
+            value['scope'],
+            value['action'],
+            _normalize_grant_resource(value['scope'], value['resource']),
+        )
+    except (KeyError, TypeError, ValueError):
+        raise ValueError('unsupported operational binding') from None
+    if (
+        scope not in APPROVAL_SCOPES
+        or action not in SCOPE_ACTIONS.get(scope, set())
+        or resource != value['resource']
+    ):
+        raise ValueError('unsupported operational binding')
+    if not issued < expires:
+        raise ValueError('unsupported operational binding')
 
 
 def _extension_metadata(value: Any) -> None:
@@ -1001,6 +1052,8 @@ def approval_record_kind(value: Any) -> str:
             _extension_metadata(value['extension'])
             if value.get('scope') != 'protected-path' or value.get('binding') != BRANCH_RESOURCES_BINDING:
                 raise ValueError('unsupported extension scope')
+        if 'operational_binding' in value:
+            _operational_binding(value['operational_binding'])
         return 'active'
     if type(value.get('schema_version')) is int and value['schema_version'] == 3:
         if (set(value) != _SUPERSESSION_FIELDS or value['kind'] != 'protected-path-grant-supersession-v1'
@@ -1101,10 +1154,15 @@ def add_approval(
     actions: list[str] | tuple[str, ...] | set[str] | None = None,
     resources: list[str] | tuple[str, ...] | set[str] | None = None,
     source: str = 'standing-user-consent',
+    expires_at: datetime | None = None,
+    operational_binding: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Bind protected edits to a branch/file set; other actions retain exact source binding."""
     from .grant_authoring import add_approval
-    return add_approval(root, scope, reason, ttl_minutes, actions=actions, resources=resources, source=source)
+    return add_approval(
+        root, scope, reason, ttl_minutes, actions=actions, resources=resources, source=source,
+        expires_at=expires_at, operational_binding=operational_binding,
+    )
 
 
 def _extension_context(root: Path) -> tuple[dict, dict]:
@@ -1236,6 +1294,25 @@ def _approval_matches(root: Path, approval: dict, route: dict, bindings: dict, h
         return False
     if approval.get('scope') != scope:
         return False
+    operational = approval.get('operational_binding')
+    if operational is not None:
+        try:
+            _operational_binding(operational)
+            if (
+                operational['repository'] != approval.get('repository')
+                or operational['scope'] != approval.get('scope')
+                or approval.get('actions') != [operational['action']]
+                or approval.get('resources') != [operational['resource']]
+                or operational['route_id'] != route.get('route_id')
+                or operational['logical_task_id'] != task_identity(route)
+                or operational['authority_epoch'] != route.get('authority_epoch', 0)
+                or operational['intent_revision'] != (route.get('context') or {}).get('revision')
+                or operational['artifact_sha'] != head
+                or _grant_time(operational['expires_at']) != expires
+            ):
+                return False
+        except (KeyError, TypeError, ValueError):
+            return False
     branch_bound = scope == 'protected-path' and approval.get('binding') == BRANCH_RESOURCES_BINDING
     continuity_fields = {'logical_task_id', 'authority_epoch', 'owner_session_id'}
     if continuity_fields.intersection(approval):
