@@ -144,13 +144,17 @@ All commands go through one launcher, `getzilla <command>`. The Linux and macOS 
 | | `getzilla install-into --plan <repo>` | Shows, read-only, what Getzilla would add to a project; `--materialize-new <path>` creates a new project |
 | | `getzilla adopt plan\|apply\|status\|resume\|abort` | Adopts a folder without Git into a new local workspace |
 | | `getzilla components status`, `components add <name>`, `components module <operation>`, `components adopt --agents <complete-list>` | Shows selection and manages [optional modules](docs/optional-modules.md); `adopt` declares a legacy project's complete adapter list (`--agents ''` selects none) |
+| | `getzilla components remove agent:<name>`, `components uninstall` (also `getzilla uninstall`) | Removes one or all selected adapters on a recoverable Git branch in a clean installed project; the shared engine stays ([details](engineering/runbooks/getzilla-neutral-hooks.md)) |
+| | `getzilla install-managed --agent <name> [--tool <tool>]` | Resolves, installs and verifies the current managed tools for the selected agent; `--environment-only` builds Getzilla's own Python environment, `--verify-only` checks it ([current managed software](docs/current-managed-software.md)) |
 | | `getzilla baseline status --project <repo>` | Shows the installed baseline and project wiring |
 | | `getzilla baseline apply --project <repo>` | Connects the installed workflow baseline to a project |
 | | `getzilla harness [--write]` | Checks or regenerates the installed project's selected adapters; source generation uses `--repository-all --write` |
+| | `getzilla hook --script <script> --harness <name>` | Runs one native hook from a source checkout with unchanged stdin and exit status ([hooks](docs/hooks.md)) |
 | Update | `getzilla update [--no-self] [--no-tools] [--accept-local] [--retire-legacy]` | Updates Getzilla, writes the new files into the project on a new branch, then updates third-party tools |
+| | `getzilla self-uninstall --dry-run [--keep-checkout] [--keep-state]` | Lists the machine installation paths; changes nothing (on `main` after v2.3.1) |
 | A task | `getzilla cpu` | Measures and records the usable CPUs (startup step zero) |
 | | `getzilla route "<task>"` | Creates the task route; `--show` prints it, `--reconcile` binds it to the committed diff, `--reconcile --add-reviewer <role>` keeps an extra reviewer |
-| | `getzilla status` | Shows the route, the change package, open evidence gaps and agents |
+| | `getzilla status [--model-continuation] [--onboarding]` | Shows the route, the change package, open evidence gaps and agents; the options show only [model continuation](docs/model-continuation.md) or the opt-in [free/local model profiles](docs/free-onboarding.md) |
 | | `getzilla change start\|transition\|show` | Manages the change package of the task |
 | | `getzilla spec validate\|summary\|coverage\|map\|generate` | Checks typed change specifications |
 | | `getzilla agent start\|heartbeat\|progress\|watchdog\|watch\|...` | Records agent heartbeats and checkpoints, and finds stuck agents |
@@ -169,6 +173,13 @@ All commands go through one launcher, `getzilla <command>`. The Linux and macOS 
 | | `getzilla artifacts import\|compile\|converge\|validate\|export` | Reads Spec Kit, BMAD and Superpowers files as advisory input |
 | | `getzilla risk-terms check\|languages\|scaffold` | Checks the risk vocabulary language packs |
 | | `getzilla compliance scaffold` | Creates an EU AI Act adapter for a registered AI system (optional layer) |
+| | `getzilla trust audit` | Hashes the bounded public source inventory and its trust declarations offline ([audit](docs/security/model-tool-mcp-trust-audit.md)) |
+| Run and extend | `getzilla execution start\|get\|wait\|cancel` | Owned, bounded local execution of a pinned tool on Linux ([owned execution](docs/supervised-execution.md)) |
+| | `getzilla trust provision\|status\|stop\|recover\|run\|get\|cancel` | Controls the explicitly provisioned local execution registry and its emergency stop ([registry contract](docs/execution-registry.md)) |
+| | `getzilla context query\|deliver` | Optional shared source context and explicit plain-text delivery to a client ([shared context](docs/shared-context370.md)) |
+| | `getzilla search install\|enable\|status\|query\|http\|mcp-stdio\|...` | Optional universal web search through CLI, loopback HTTP and MCP stdio ([search](docs/search-gateway.md)) |
+| | `getzilla design-reference install\|enable\|capture\|diff\|...` | Optional local design-token reference ([design reference](docs/design-reference.md)) |
+| | `getzilla reverse providers\|analyze` | Optional static ELF interface and dependency reconstruction ([reverse engineering](docs/reverse-engineering.md)) |
 | Deliver | `getzilla approve <scope> --reason "<why>" --action <action> --resource <exact>` | Records a delegated local grant for one exact operation; no wildcard |
 | | `getzilla protected-write --manifest <file>` | Applies an approved write to a protected path |
 | | `getzilla ci --plan\|--write` | Selects the CI gate by repository visibility and writes the pinned public workflow |
@@ -215,6 +226,8 @@ All commands go through one launcher, `getzilla <command>`. The Linux and macOS 
 - [START_HERE.md](START_HERE.md): where a new AI agent or contributor starts
 - [AGENTS.md](AGENTS.md): the rules every agent follows
 - [docs/INVESTOR_DEMO.md](docs/INVESTOR_DEMO.md): a five-minute demo walkthrough
+- [docs/](docs/): one page per topic, for example the [mandatory baseline](docs/baseline.md), [current managed software](docs/current-managed-software.md), [optional modules](docs/optional-modules.md), [hooks](docs/hooks.md) and [free and local models](docs/free-onboarding.md)
+- [CHANGELOG.md](CHANGELOG.md): what changed in each release, and what is on `main` but not released yet
 
 Getzilla grew out of an [earlier project](https://github.com/Dimkox/adaptive-grok-build-pro/tree/c4e506f3d3a45e000f5b9f9121f698c1d16814e3) and was renamed. Older pull-request numbers and releases mentioned in the docs belong to that project.
 
