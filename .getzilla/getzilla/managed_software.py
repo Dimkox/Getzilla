@@ -14,7 +14,7 @@ from .managed_environment import PROJECTS, execute
 from .managed_npm import install_npm, install_agent, publish_command
 from .managed_runtime import install as install_runtime
 from .managed_source_build import install_source, probe_git_https
-from .toolchain import parse_tool_version, verify_tool_probe
+from .toolchain import JSCPD_LEGACY, native_jscpd_version, parse_tool_version, verify_tool_probe
 
 AGENT_PACKAGES = {'qwen': '@qwen-code/qwen-code', 'codex': '@openai/codex',
                   'gemini': '@google/gemini-cli', 'copilot': '@github/copilot'}
@@ -144,9 +144,13 @@ def install_software(root, home, *, agent=None, tools=(), fetch=None, run=execut
             missing = [name for name in prerequisites if name not in paths]
             if missing:
                 raise ValueError('missing verified prerequisite: '+', '.join(missing))
+            if component == 'jscpd' and target.version != JSCPD_LEGACY and not native_jscpd_version(target.version):
+                raise ValueError(f'latest jscpd {target.version}: unsupported consumer schema; no old-version fallback')
             if verify_only:
                 path = which(command)
                 allowed = [root/'bin'/(command+'.cmd' if system == 'windows' else command)]
+                if component == 'jscpd' and native_jscpd_version(target.version) and system == 'windows':
+                    allowed = [root/'bin/jscpd.exe']
                 if component == 'python':
                     allowed += [home/'.venv'/('Scripts/python.exe' if system == 'windows' else 'bin/python')]
                 if not path or Path(path) not in allowed:
@@ -168,10 +172,8 @@ def install_software(root, home, *, agent=None, tools=(), fetch=None, run=execut
                 paths[component] = path
                 publish_command(root, 'claude', [str(path)])
             elif component.startswith('agent:') or component == 'jscpd':
-                if component == 'jscpd' and target.version != '4.0.5':
-                    raise ValueError(f'latest jscpd {target.version}: consumer schema adapter supports4.0.5; no old-version fallback')
                 path = install_agent(target, root, paths['node'], paths['npm'], command=command, fetch=fetch, run=run,
-                                     node_version=targets['node'].version, observation=observation)
+                                     node_version=targets['node'].version, observation=observation, jscpd_host=(system, arch))
                 paths[component] = path
             elif component == 'composer':
                 php = paths['php']

@@ -97,3 +97,84 @@ class ManagedNpmTests(unittest.TestCase):
             managed_npm.install_agent(target, self.root, self.root/'node', self.root/'npm',
                                       command='qwen', fetch=fetch, run=run)
         self.assertEqual(result.read_bytes(), previous)
+
+    def test_jscpd_windows_activation_publishes_probed_native_bytes(self):
+        name, version = 'jscpd', '5.4.3'
+        platform = 'jscpd-windows-x64-msvc'
+        manifests = {
+            name: {'name': name, 'version': version, 'bin': {name: 'run-jscpd.js'},
+                   'optionalDependencies': {platform: version}},
+            platform: {'name': platform, 'version': version}}
+        files = {name: {'run-jscpd.js': b'inert launcher'}, platform: {'bin/jscpd.exe': b'inert verified Rust binary'}}
+        rows, responses = {}, {}
+        for pkg, manifest in manifests.items():
+            raw = self.archive(manifest, files[pkg])
+            url = f'https://registry.npmjs.org/{pkg}/-/{pkg}-{version}.tgz'
+            integrity = 'sha512-'+base64.b64encode(hashlib.sha512(raw).digest()).decode()
+            rows['node_modules/'+pkg] = dict(version=version, resolved=url, integrity=integrity)
+            responses[url] = raw
+            responses[f'https://registry.npmjs.org/{pkg}/{version}'] = json.dumps(
+                dict(name=pkg, version=version, dist=dict(tarball=url, integrity=integrity))).encode()
+        platform_key = 'node_modules/'+platform
+        nested_key = 'node_modules/jscpd/'+platform_key
+        installed_key = platform_key
+        direct = rows['node_modules/jscpd']
+        target = latest_releases.Target(name, version, direct['resolved'], integrity=direct['integrity'])
+        calls = []
+        def run(argv, cwd, **kwargs):
+            calls.append(argv)
+            if '--package-lock-only' in argv:
+                lock = {'': dict(dependencies={name: version}), **rows}
+                (cwd/'package-lock.json').write_text(json.dumps(dict(lockfileVersion=3, packages=lock)))
+            elif 'ci' in argv:
+                for pkg, manifest in manifests.items():
+                    directory = cwd/(installed_key if pkg == platform else 'node_modules/'+pkg)
+                    for entry, raw in files[pkg].items():
+                        (directory/entry).parent.mkdir(parents=True)
+                        (directory/entry).write_bytes(raw)
+                    (directory/'package.json').write_text(json.dumps(manifest))
+            return subprocess.CompletedProcess(argv, 0, 'jscpd '+version, '')
+        def install():
+            return managed_npm.install_agent(target, self.root, self.root/'node', self.root/'npm',
+                command=name, fetch=responses.__getitem__, run=run, jscpd_host=('windows', 'x64'))
+        legacy = self.root/'bin/jscpd.cmd'
+        legacy.parent.mkdir()
+        ledger = self.root/'managed-command-hashes.json'
+        original = b'previous verified launcher'
+        old_custody = {'jscpd': hashlib.sha256(original).hexdigest()}
+        for scenario in ('changed', 'unowned', 'symlink'):
+            with self.subTest(scenario=scenario):
+                if scenario == 'symlink':
+                    try:
+                        legacy.symlink_to(self.root/'missing-target')
+                    except OSError:
+                        continue
+                else:
+                    legacy.write_bytes(b'user command')
+                ledger.write_text(json.dumps({} if scenario == 'unowned' else old_custody))
+                before = ledger.read_bytes()
+                with self.assertRaisesRegex(ValueError, 'conflict'):
+                    install()
+                self.assertEqual(ledger.read_bytes(), before)
+                self.assertFalse((self.root/'bin/jscpd.exe').exists())
+                if scenario != 'symlink':
+                    self.assertEqual(legacy.read_bytes(), b'user command')
+            legacy.unlink(missing_ok=True)
+            (self.root/'bin/jscpd.exe').unlink(missing_ok=True)
+        legacy.write_bytes(original)
+        ledger.write_text(json.dumps(old_custody))
+        binary = install()
+        self.assertEqual(binary, self.root/'bin/jscpd.exe')
+        self.assertEqual(binary.read_bytes(), files[platform]['bin/jscpd.exe'])
+        self.assertEqual(Path(calls[-1][0]).name, 'jscpd.exe')
+        self.assertTrue(any('signatures' in call for call in calls))
+        self.assertEqual(install(), binary)
+        installed_key = nested_key
+        with self.assertRaisesRegex(ValueError, 'missing from verified lock'):
+            install()
+        rows[nested_key] = rows.pop(platform_key)
+        self.assertEqual(install(), binary)
+        binary.write_bytes(b'user changed file')
+        with self.assertRaisesRegex(ValueError, 'conflict'):
+            install()
+        self.assertEqual(binary.read_bytes(), b'user changed file')

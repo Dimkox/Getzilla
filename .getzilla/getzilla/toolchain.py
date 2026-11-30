@@ -17,7 +17,7 @@ _BANNERS = {
     'pwsh': r'^PowerShell\s+', 'gh': r'^gh version\s+', 'composer': r'^Composer(?: version)?\s+',
     'docker': r'^Docker version\s+', 'syft': r'^\s*Version:\s*v?',
     'trivy': r'^Version:\s*v?', 'cosign': r'^\s*GitVersion:\s*v?',
-    'grok': r'^(?:grok(?: version)?\s+)?v?', 'node': r'^v', 'npm': r'^', 'jscpd': r'^',
+    'grok': r'^(?:grok(?: version)?\s+)?v?', 'node': r'^v', 'npm': r'^',
 }
 
 
@@ -61,9 +61,22 @@ def parse_version(text: str) -> str | None:
     return match.group(1) if match else None
 
 
+JSCPD_LEGACY = '4.0.5'
+
+
+def native_jscpd_version(version: object) -> bool:
+    return isinstance(version, str) and bool(re.fullmatch(r'5\.(?:0|[1-9][0-9]{0,9})\.(?:0|[1-9][0-9]{0,9})', version))
+
+
 def parse_tool_version(tool_id: str, text: str) -> str | None:
     if len(text) > 65536:
         return None
+    if tool_id == 'jscpd':
+        banner = text.strip()
+        if banner == JSCPD_LEGACY:
+            return banner
+        name, _, version = banner.partition(' ')
+        return version if name in {'cpd', 'jscpd'} and native_jscpd_version(version) else None
     if tool_id in _AGENT_RECORDS:
         lines = text.strip().splitlines()
         record = _AGENT_RECORDS[tool_id]
