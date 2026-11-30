@@ -51,13 +51,21 @@ def is_live(value):
 
 
 def _environment(session):
-    return {
+    environment = {
         "PATH": "/usr/bin:/bin",
         "LANG": "C",
         "LC_ALL": "C",
         "GETZILLA_SESSION_ID": session,
         "PYTHONDONTWRITEBYTECODE": "1",
     }
+    # dispatch validates the owner first; its child inherits only this bounded
+    # claim and must re-observe its actual native ancestry before admission.
+    from .native_owner import ENV_NAME, _bounded
+    if ENV_NAME in os.environ:
+        claim = os.environ[ENV_NAME]
+        _bounded(claim)
+        environment[ENV_NAME] = claim
+    return environment
 
 
 def _script():

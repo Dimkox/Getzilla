@@ -496,6 +496,12 @@ def discovered_route(root: Path, *, anchor=None, raise_on_torn_read: bool = Fals
 
 
 def route_authority_present(root: Path, *, anchor=None) -> bool:
+    from . import workspace_lease
+    try:
+        if workspace_lease.load(root, anchor=anchor) is not None:
+            return True
+    except (OSError, ValueError):
+        return True
     paths = [_runtime(root) / 'active-route.json']
     session = current_session()
     if session:
@@ -505,11 +511,13 @@ def route_authority_present(root: Path, *, anchor=None) -> bool:
 
 def require_route_owner(root: Path, route: dict[str, Any] | None = None, *, anchor=None) -> dict[str, Any]:
     from .continuity import has_task_context
+    from . import workspace_lease
     # Strict ownership checks retain a torn-read refusal for callers with a bounded retry.
     route = get_active_route(root, anchor=anchor, raise_on_torn_read=True) if route is None else route
     if not route:
         raise ValueError('task authority unavailable; use explicit --session with --continue or --new-task')
-    if has_task_context(route) and current_session() != route.get('session_id'):
+    leased = workspace_lease.require_owner(root, route, anchor=anchor)
+    if not leased and has_task_context(route) and current_session() != route.get('session_id'):
         raise ValueError('task owner required; use explicit --session with --continue or --new-task')
     if anchor is not None and canonical_route(root, route['route_id'], anchor=anchor) != route:
         raise ValueError('canonical task context changed')
@@ -522,6 +530,15 @@ def _session_pointer(root: Path, session_id: str) -> Path:
 
 def get_active_route(root: Path, *, anchor=None, raise_on_torn_read: bool = False) -> dict[str, Any] | None:
     from .continuity import has_task_context
+    from . import workspace_lease
+    try:
+        lease = workspace_lease.load(root, anchor=anchor)
+        if lease is not None:
+            return workspace_lease.selected(root, lease, anchor=anchor)
+    except (OSError, ValueError, TypeError) as error:
+        if raise_on_torn_read and _torn_route_read(error):
+            raise
+        return None
     session = current_session()
     if session:
         path = _session_pointer(root, session)
@@ -529,6 +546,8 @@ def get_active_route(root: Path, *, anchor=None, raise_on_torn_read: bool = Fals
             try:
                 pointer = _route_document(root, path, limit=4096, anchor=anchor)
                 route = canonical_route(root, pointer.get('route_id'), anchor=anchor)
+                if workspace_lease.MARKER in route:
+                    return None
                 fields = {'route_id', 'session_id', 'logical_task_id', 'authority_epoch'} if has_task_context(route) else {'route_id', 'session_id'}
                 if set(pointer) != fields or pointer.get('session_id') != session or route.get('session_id') != session:
                     return None
@@ -544,6 +563,8 @@ def get_active_route(root: Path, *, anchor=None, raise_on_torn_read: bool = Fals
                     raise
                 return None
     route = discovered_route(root, anchor=anchor, raise_on_torn_read=raise_on_torn_read)
+    if route and workspace_lease.MARKER in route:
+        return None
     if route and session and route.get('session_id') != session:
         legacy_owner = route.get('session_id')
         if has_task_context(route) or (isinstance(legacy_owner, str) and legacy_owner != 'manual' and _SESSION_ID.fullmatch(legacy_owner)):
@@ -631,7 +652,6 @@ def _prepare_route_transition(root, route, actual, *, native_claim=None, anchor=
             route = copy.deepcopy(route)
             route['observation_capture_failed'] = True
     return route
-
 
 
 @serialized_task
@@ -1176,8 +1196,13 @@ def has_valid_approval(
 def _approval_matches(root: Path, approval: dict, route: dict, bindings: dict, head: str,
                       now: datetime, *, strict: bool = False) -> bool:
     from .continuity import has_task_context, legacy_evidence_allowed, task_identity
+    from .workspace_lease import require_owner
     scope, action, normalized_resource = bindings['_query']
-    if (bindings.get('repository', '').startswith('local-git-v1:')
+    try:
+        leased = require_owner(root, route)
+    except (OSError, ValueError):
+        return False
+    if (not leased and bindings.get('repository', '').startswith('local-git-v1:')
             and approval.get('session_id') != current_session()):
         return False
     try:

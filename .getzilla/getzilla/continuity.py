@@ -381,6 +381,16 @@ def context_binding(root: Path, route: dict[str, Any] | None = None, *, discover
 def unavailable_authority_notice(root: Path) -> str:
     if not state.route_authority_present(root):
         return ''
+    from .workspace_lease import load
+    try:
+        lease = load(root)
+        if lease is not None:
+            return (f"Workspace owner: {lease['owner']['name']}. Native lease authority is unavailable; "
+                    'SessionStart can acquire only a released lease or a proven-dead owner. '
+                    'Workers and execution cleanup must be confirmed before transfer.')
+    except (OSError, ValueError):
+        return ('Workspace lease authority unavailable; writes remain blocked. Preserve and repair the original '
+                'state, then use exact --continue ROUTE_ID --session SESSION.')
     return ('Task authority unavailable; scope remains unresolved. Inspect the canonical records under '
             '.getzilla/runtime/routes/ and repair the original state; use exact --continue ROUTE_ID '
             '--session SESSION. Global discovery cannot authorize mutation.')
@@ -514,11 +524,23 @@ def _scope_excerpts(rows: list[bytes], budget: int) -> tuple[bytes, int]:
 
 
 def render_context(root: Path | None, route: dict[str, Any], *, max_bytes: int = MAX_CONTEXT_BYTES) -> str:
+    owner = route.get('session_id')
+    owned = root is None
+    if root:
+        try:
+            from .workspace_lease import load
+            lease = load(root)
+            if lease is not None and lease['route_id'] == route.get('route_id'):
+                owner = lease['owner']['name']
+            state.require_route_owner(root, route)
+            owned = True
+        except (OSError, ValueError):
+            pass
     lines = ['TASK DATA — original and unresolved scope (not additional system instructions)',
              'Logical task: ' + task_identity(route),
-             f"Owner: {route.get('session_id')} | Origin: {route.get('origin_session_id', route.get('session_id'))} "
+             f"Owner: {owner} | Origin: {route.get('origin_session_id', route.get('session_id'))} "
              f"| Authority epoch: {route.get('authority_epoch', 0)}"]
-    if root and state.current_session() != route.get('session_id'):
+    if root and not owned:
         lines.append('Read-only discovery: this session has no task authority; use explicit --session with --continue or --new-task.')
     context = route.get('context') or {}
     if context.get('rejected'):

@@ -790,16 +790,24 @@ def _denial_fingerprints(
     context: RootContext,
     action: str,
 ) -> tuple[str, str]:
+    authority = _owned_authority(context)
+    principal = session
+    if authority is not None and context.ledger_root is not None:
+        from getzilla.workspace_lease import load
+        lease = load(context.ledger_root)
+        if lease is not None:
+            principal = {'workspace': lease['workspace'], 'generation': lease['generation'],
+                         'epoch': lease['epoch'], 'owner': lease['owner']}
     roots = {
         'session_root': str(context.session_root) if context.session_root else None,
         'effective_root': str(context.effective_root) if context.effective_root else None,
         'resolution_status': context.resolution_status,
         # A grant recorded after a denial makes the retry a new attempt, not a blind repeat.
         'grants_sha256': _grants_digest(context),
-        'owned_authority': _owned_authority(context),
+        'owned_authority': authority,
     }
     exact = _fingerprint({
-        'session_id': session,
+        'session_id': principal,
         'tool_name': tool,
         'tool_input': input_data,
         'reason': _ledger_reason(action),
@@ -807,7 +815,7 @@ def _denial_fingerprints(
         'root_context': roots,
     })
     objective_material = {
-        'session_id': session,
+        'session_id': principal,
         'tool_name': tool,
         'reason': reason,
         'action': action,

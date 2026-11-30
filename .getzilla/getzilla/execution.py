@@ -185,7 +185,8 @@ def _read_transition(function):
 
 
 @_read_transition
-def trusted_caller(root: Path, *, agent_id: str | None = None, execution_id: str | None = None) -> CallerContext:
+def trusted_caller(root: Path, *, agent_id: str | None = None, agent_generation: str | None = None,
+                   execution_id: str | None = None) -> CallerContext:
     """Calling adapters bind the native session first; principal text is never an input."""
     root = root.resolve(strict=True)
     session = state.current_session()
@@ -194,7 +195,7 @@ def trusted_caller(root: Path, *, agent_id: str | None = None, execution_id: str
     saved = None
     if execution_id is not None:
         saved = _find(store.load_registry(root), execution_id)
-        if saved['owner']['workspace'] != str(root) or saved['owner']['session_id'] != session:
+        if saved['owner']['workspace'] != str(root):
             raise ExecutionError('execution_forbidden')
         _owner_current(root, saved)
         route = _canonical_route(root, saved['owner']['route_id'])
@@ -204,13 +205,23 @@ def trusted_caller(root: Path, *, agent_id: str | None = None, execution_id: str
         except ValueError as error:
             raise ExecutionError('actor_unavailable') from error
         route = _canonical_route(root, route['route_id'])
-    if not session or session != route.get('session_id') or not continuity.has_task_context(route):
+    try:
+        from .workspace_lease import require_owner
+        leased = require_owner(root, route)
+    except (OSError, ValueError) as error:
+        raise ExecutionError('actor_unavailable') from error
+    if (not continuity.has_task_context(route) or not leased and (
+            session != route.get('session_id') or saved is not None and saved['owner']['session_id'] != session)):
+        raise ExecutionError('actor_unavailable')
+    if agent_id is None and agent_generation is not None:
         raise ExecutionError('actor_unavailable')
     generation = None
     if agent_id is not None:
         agent = _agent(root, agent_id)
         if (agent['route_id'] != route['route_id'] or agent['task_id'] != continuity.task_identity(route)
-                or agent.get('authority_epoch', 0) != route['authority_epoch']):
+                or agent.get('authority_epoch', 0) != route['authority_epoch']
+                or leased and (not agent_generation or agent.get('lifecycle') != 'running')
+                or agent_generation is not None and agent_generation != agent['generation']):
             raise ExecutionError('actor_unavailable')
         generation = agent['generation']
         if saved is not None and (saved['owner']['agent_id'] != agent_id
@@ -235,18 +246,22 @@ def _canonical_route(root, route_id):
 
 def _caller(root, caller):
     if (type(caller) is not CallerContext or caller._issuer is not _ISSUER
-            or caller.workspace != str(root.resolve()) or caller.session_id != state.current_session()):
+            or caller.workspace != str(root.resolve())):
         raise ExecutionError('execution_forbidden')
     try:
         route = _canonical_route(root, caller.route_id)
-        if (route['session_id'] != caller.session_id or route['authority_epoch'] != caller.authority_epoch
+        from .workspace_lease import require_owner
+        leased = require_owner(root, route)
+        if (not leased and (route['session_id'] != caller.session_id or caller.session_id != state.current_session())
+                or route['authority_epoch'] != caller.authority_epoch
                 or continuity.task_identity(route) != caller.logical_task_id):
             raise ExecutionError('execution_forbidden')
         if caller.agent_id:
             agent = _agent(root, caller.agent_id)
             if (agent['generation'] != caller.agent_generation or agent['route_id'] != caller.route_id
                     or agent['task_id'] != caller.logical_task_id
-                    or agent.get('authority_epoch', 0) != caller.authority_epoch):
+                    or agent.get('authority_epoch', 0) != caller.authority_epoch
+                    or leased and agent.get('lifecycle') != 'running'):
                 raise ExecutionError('execution_forbidden')
         return route
     except (OSError, ValueError, KeyError) as error:
@@ -256,13 +271,13 @@ def _caller(root, caller):
 
 
 def _authorize(root, caller, record):
-    _caller(root, caller)
+    route = _caller(root, caller)
     if caller._observation_id is not None and caller._observation_id != record['execution_id']:
         raise ExecutionError('execution_forbidden')
     owner = record['owner']
-    if any(owner[key] != value for key, value in (
-        ('workspace', caller.workspace), ('session_id', caller.session_id),
-    )):
+    from .workspace_lease import MARKER
+    if (owner['workspace'] != caller.workspace
+            or MARKER not in route and owner['session_id'] != caller.session_id):
         raise ExecutionError('execution_forbidden')
     # The observed attempt's canonical owner controls ACL, never the selected task pointer.
     _owner_route(root, record)
@@ -274,7 +289,11 @@ def _owner_route(root, record):
     owner = record['owner']
     try:
         route = _canonical_route(root, owner['route_id'])
-        if (route['session_id'] != owner['session_id'] or route['authority_epoch'] != owner['authority_epoch']
+        from .workspace_lease import require_current
+        leased = require_current(root, route) is not None
+        if (not leased and route['session_id'] != owner['session_id']
+                or owner['workspace'] != str(root.resolve())
+                or route['authority_epoch'] != owner['authority_epoch']
                 or continuity.task_identity(route) != owner['logical_task_id']):
             raise ExecutionError('event_fenced')
     except (KeyError, OSError, ValueError) as error:
@@ -822,11 +841,17 @@ def submit(root: Path, caller: CallerContext, request: SubmitRequest, *, backend
         provisioned, control = _required_registry(root, route)
         if control['stopped']:
             raise ExecutionError('execution_stopped')
+        from .workspace_lease import MARKER
+        # A transport rotation retains the same effect namespace and deadline.
+        # The diagnostic session remains the session that submitted the work.
+        principal = caller.session_id
+        if MARKER in route:
+            principal = _digest(['lease', route[MARKER]['generation'], caller.authority_epoch])
         owner = {'workspace': caller.workspace, 'project': hashlib.sha256(caller.workspace.encode()).hexdigest(),
                  'session_id': caller.session_id, 'route_id': caller.route_id, 'logical_task_id': caller.logical_task_id,
                  'change_id': route.get('change_id'), 'authority_epoch': caller.authority_epoch,
                  'principal_kind': 'agent' if caller.agent_id else 'session',
-                 'principal_id': caller.agent_id or caller.session_id, 'agent_id': caller.agent_id,
+                 'principal_id': caller.agent_id or principal, 'agent_id': caller.agent_id,
                  'agent_generation': caller.agent_generation, 'run_id': None}
         intent = _digest([owner['workspace'], owner['principal_kind'], owner['principal_id'],
                           owner['logical_task_id'], request.intent_key])
@@ -1019,13 +1044,21 @@ def restore(root, *, clock: Clock = SYSTEM_CLOCK):
     session = state.current_session()
     if not session:
         raise ExecutionError('actor_unavailable')
+    from .workspace_lease import load, MARKER
+    try:
+        selected = state.get_active_route(root)
+        leased = load(root) is not None or selected is not None and MARKER in selected
+        if leased:
+            state.require_route_owner(root)
+    except (OSError, ValueError) as error:
+        raise ExecutionError('actor_unavailable') from error
     now = clock.utcnow()
     if now.tzinfo is None:
         raise ExecutionError('invalid_clock')
     counts = {'orphaned': 0, 'expired': 0, 'unchanged': 0, 'unavailable': 0, 'normalized_outputs': 0}
     def maintain(registry):
         for execution_id, record in registry['records'].items():
-            if record['owner']['session_id'] != session:
+            if not leased and record['owner']['session_id'] != session:
                 counts['unavailable'] += 1
                 continue
             try:
