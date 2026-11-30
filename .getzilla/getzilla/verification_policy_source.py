@@ -59,6 +59,7 @@ def implementation_source_binding() -> dict:
         'retrieval/study_native_entry.py', 'retrieval/study_worker_dispatch.py', 'retrieval/lines.py',
         'security_source_delivery.py', 'security_deliveries.py',
         'closed_loader_source.py',
+        'response_deadline.py',
     ):
         identity = name[:-3].replace('/', '.')
         module = importlib.import_module('.' + identity, __package__)

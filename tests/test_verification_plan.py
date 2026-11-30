@@ -256,6 +256,30 @@ class RequiredPlanTests(unittest.TestCase):
             self.assertEqual(before, api.policy_binding(root))
         self.assertEqual(Path(owner.__file__).read_bytes(), raw)
 
+    def test_actual_deadline_reader_bytes_change_loaded_policy_binding(self):
+        from getzilla import response_deadline as owner
+        api, name = self.api(), 'response_deadline.py'
+        raw = api._module_source(owner)
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            before = api.policy_binding(root)
+            self.assertEqual(before['implementation'].get(name), hashlib.sha256(raw).hexdigest())
+            tree = ast.parse(raw)
+            check = next(node for node in ast.walk(tree)
+                         if isinstance(node, ast.FunctionDef) and node.name == 'check')
+            check.body.insert(0, ast.parse('return 1.0').body[0])
+            changed = (ast.unparse(ast.fix_missing_locations(tree)) + '\n').encode()
+            self.assertNotEqual(changed, raw)
+            with mock.patch.object(owner.__loader__, 'get_data', return_value=changed):
+                after = api.policy_binding(root)
+            self.assertEqual(after['implementation'][name], hashlib.sha256(changed).hexdigest())
+            self.assertNotEqual(before['digest'], after['digest'])
+            self.assertEqual(set(before['implementation']), set(after['implementation']))
+            self.assertEqual([key for key in before['implementation']
+                              if before['implementation'][key] != after['implementation'][key]], [name])
+            self.assertEqual(before, api.policy_binding(root))
+        self.assertEqual(Path(owner.__file__).read_bytes(), raw)
+
     def test_actual_known_engine_source_closure_has_no_missing_or_null_owner(self):
         api = self.api()
         with tempfile.TemporaryDirectory() as directory:
