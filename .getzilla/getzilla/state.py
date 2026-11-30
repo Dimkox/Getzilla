@@ -432,12 +432,12 @@ def serialized_task(function):
     return wrapped
 
 
-def _route_document(root: Path, path: Path, *, limit: int = 1_048_576, anchor=None) -> dict[str, Any]:
+def _route_document(root: Path, path: Path, *, limit: int = 1_048_576, anchor=None, private=True) -> dict[str, Any]:
     from .package_status import read_package_file
     from .spec import _pairs_object, _reject_constant
     if anchor is not None:
         anchor.check_root(root)
-    raw = (anchor.read(path.relative_to(root).as_posix(), limit) if anchor is not None
+    raw = (anchor.read(path.relative_to(root).as_posix(), limit, private=private) if anchor is not None
            else read_package_file(root, path.relative_to(root).as_posix(), limit=limit))
     from .native_state_snapshot import metadata_limit,decode
     allocated = metadata_limit(path.relative_to(root))
@@ -449,21 +449,21 @@ def _route_document(root: Path, path: Path, *, limit: int = 1_048_576, anchor=No
     return value
 
 
-def canonical_route(root: Path, route_id: str, *, anchor=None) -> dict[str, Any]:
+def canonical_route(root: Path, route_id: str, *, anchor=None, private=True) -> dict[str, Any]:
     from .continuity import validate_route
     if not isinstance(route_id, str) or not _ROUTE_ID.fullmatch(route_id):
         raise ValueError('invalid-route-id')
-    route = _route_document(root, _runtime(root) / 'routes' / f'{route_id}.json', anchor=anchor)
+    route = _route_document(root, _runtime(root) / 'routes' / f'{route_id}.json', anchor=anchor, private=private)
     if route.get('route_id') != route_id:
         raise ValueError('canonical-route-mismatch')
     validate_route(root, route, anchor=anchor)
     return route
 
 
-def _present(root, path, anchor=None):
+def _present(root, path, anchor=None, *, private=True):
     if anchor is not None:
         anchor.check_root(root)
-    return anchor.exists(path.relative_to(root)) if anchor is not None else path.exists() or path.is_symlink()
+    return anchor.exists(path.relative_to(root), private=private) if anchor is not None else path.exists() or path.is_symlink()
 
 
 def _torn_route_read(error: BaseException) -> bool:
@@ -620,9 +620,24 @@ def _publish_route_projections(root: Path, route: dict[str, Any], *, anchor=None
                     fsx.close_dir(handle)
 
 
+def _prepare_route_transition(root, route, actual, *, native_claim=None, anchor=None):
+    if 'sprint' in route or 'observation_publication' in route:
+        from .sprint_lifecycle import prepare_transition
+        try:
+            return prepare_transition(root, copy.deepcopy(route), actual, native_claim=native_claim, anchor=anchor)
+        except (OSError, ValueError, RuntimeError, TypeError, KeyError):
+            if actual is None or not ('sprint' in actual or 'observation_publication' in actual):
+                raise ValueError('native_sprint_capture_unavailable') from None
+            route = copy.deepcopy(route)
+            route['observation_capture_failed'] = True
+    return route
+
+
+
 @serialized_task
 def _commit_route(root: Path, route: dict[str, Any], *, expected: dict[str, Any] | None,
-                  observation_only: bool = False, native_claim=None, anchor=None, lock_timeout=5.0) -> dict[str, Any]:
+                  observation_only: bool = False, native_claim=None, anchor=None, lock_timeout=5.0,
+                  lease_publication: bool = False) -> dict[str, Any]:
     from .continuity import validate_route
     if observation_only:
         if expected is None or native_claim is not None:
@@ -636,6 +651,11 @@ def _commit_route(root: Path, route: dict[str, Any], *, expected: dict[str, Any]
         from .observation_privacy import local_identity
         local_identity(root, anchor=anchor)
     validate_route(root, route, anchor=anchor)
+    if lease_publication:
+        from .workspace_lease import validate_publication
+        if observation_only or native_claim is not None or anchor is not None:
+            raise ValueError('invalid workspace lease publication mode')
+        validate_publication(root, route, expected)
     with runtime_lock(root, 'route', anchor=anchor, timeout=lock_timeout):
         path = _runtime(root) / 'routes' / f"{route['route_id']}.json"
         exists = _present(root, path, anchor)
@@ -645,18 +665,15 @@ def _commit_route(root: Path, route: dict[str, Any], *, expected: dict[str, Any]
         if (actual is not None and 'execution_store_required' in actual
                 and route.get('execution_store_required') != actual['execution_store_required']):
             raise ValueError('canonical execution store requirement is monotone')
+        if (actual is not None and 'workspace_lease_required' in actual
+                and route.get('workspace_lease_required') != actual['workspace_lease_required']):
+            raise ValueError('canonical workspace lease requirement is monotone')
         if actual and (actual.get('context') or {}).get('version') == 2 and (
                 (route.get('context') or {}).get('version') != 2 or
                 (route['context'].get('intake') or {}).get('required') is not True):
             raise ValueError('required intake cannot be downgraded')
-        if ('sprint' in route or 'observation_publication' in route) and not observation_only:
-            from .sprint_lifecycle import prepare_transition
-            try:
-                route = prepare_transition(root, copy.deepcopy(route), actual, native_claim=native_claim, anchor=anchor)
-            except (OSError, ValueError, RuntimeError, TypeError, KeyError):
-                if actual is None or not ('sprint' in actual or 'observation_publication' in actual):
-                    raise ValueError('native_sprint_capture_unavailable') from None
-                route['observation_capture_failed'] = True
+        if not observation_only and not lease_publication:
+            route = _prepare_route_transition(root, route, actual, native_claim=native_claim, anchor=anchor)
         durable_json(root, path, route, anchor=anchor)
         if not observation_only:
             _publish_route_projections(root, route, anchor=anchor)
@@ -710,7 +727,7 @@ def update_route(root: Path, *, expected_route: dict[str, Any] | None = None, **
         assert_finishable(root, route, cancel=updates['status'] == 'cancelled')
     immutable = {'route_id', 'task', 'logical_task_id', 'origin_session_id', 'session_id', 'workspace',
                  'task_context_version', 'authority_epoch', 'state_revision', 'context', 'handoff', 'ended_session_binding',
-                 'intent_state', 'sprint', 'observation_publication'}
+                 'intent_state', 'sprint', 'observation_publication', 'workspace_lease_required'}
     if has_task_context(route) and any(key in updates and updates[key] != route.get(key) for key in immutable | {'change_id'}):
         raise ValueError('immutable task authority requires an explicit task transition')
     changed = copy.deepcopy(route)

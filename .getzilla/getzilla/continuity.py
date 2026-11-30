@@ -23,7 +23,7 @@ MAX_ORIGINAL_BYTES = 65536
 MAX_CONTEXT_BYTES = 16384
 TERMINAL = frozenset({'completed', 'released', 'archived', 'cancelled'})
 _MODERN = frozenset({'task_context_version', 'logical_task_id', 'origin_session_id',
-                     'authority_epoch', 'state_revision', 'workspace', 'context', 'handoff'})
+                     'authority_epoch', 'state_revision', 'workspace', 'context', 'handoff', 'workspace_lease_required'})
 _ID = re.compile(r'[A-Za-z0-9_.:/-]{1,128}\Z')
 _HEX = re.compile(r'[0-9a-f]{64}\Z')
 
@@ -115,6 +115,13 @@ def _validate_ack(route: dict[str, Any], ack: Any) -> None:
 def validate_route(root: Path, route: dict[str, Any], *, anchor=None) -> None:
     if not isinstance(route, dict):
         raise ValueError('invalid task envelope')
+    if 'workspace_lease_required' in route:
+        binding = route['workspace_lease_required']
+        if (not isinstance(binding, dict) or set(binding) != {'version', 'generation'}
+                or type(binding['version']) is not int or binding['version'] != 1
+                or not isinstance(binding['generation'], str)
+                or not re.fullmatch(r'[0-9a-f]{32}', binding['generation'])):
+            raise ValueError('invalid canonical workspace lease binding')
     if 'ended_session_binding' in route:
         ended = route['ended_session_binding']
         if (not has_task_context(route) or not isinstance(ended, list) or len(ended) != 4
@@ -364,6 +371,8 @@ def context_binding(root: Path, route: dict[str, Any] | None = None, *, discover
         value.update(version=2, intent_digest=digest(route['intent_state']))
     if 'execution_store_required' in route:
         value['execution_store_required'] = route['execution_store_required']
+    if 'workspace_lease_required' in route:
+        value['workspace_lease_required'] = route['workspace_lease_required']
     if (route.get('context') or {}).get('version') == 2:
         value.update(version=2, intake_protocol={'version': 1, 'required': True})
     return {**value, 'digest': digest(value)}
@@ -385,7 +394,7 @@ def legacy_evidence_allowed(route: dict[str, Any] | None) -> bool:
     if not has_task_context(route):
         return True
     context = route.get('context') or {}
-    required = _MODERN - {'handoff'}
+    required = _MODERN - {'handoff', 'workspace_lease_required'}
     return (required.issubset(route) and isinstance(route.get('task'), str) and
             _identifier(route.get('logical_task_id')) and _identifier(route.get('session_id')) and
             isinstance(route.get('origin_session_id'), str) and isinstance(route.get('workspace'), str) and
