@@ -17,7 +17,7 @@ from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / '.getzilla'))
-from getzilla import release_transport, updater  # noqa: E402
+from getzilla import interpreter, release_transport, updater  # noqa: E402
 
 NODE = 'https://nodejs.org/dist/v1.0.0/node-v1.0.0-linux-x64.tar.gz'
 MIB = 1024 * 1024
@@ -268,6 +268,7 @@ class BootstrapEntrypointTests(unittest.TestCase):
         self.addCleanup(temporary.cleanup)
         self.base = Path(temporary.name)
         self.home = self.base / 'sdk'
+        self.lock_root = self.home / '.getzilla/runtime/environment-bootstrap'
         self.script = self.home / 'scripts/getzilla_update.py'
         self.script.parent.mkdir(parents=True)
         shutil.copyfile(ROOT / 'scripts/getzilla_update.py', self.script)
@@ -280,13 +281,17 @@ class BootstrapEntrypointTests(unittest.TestCase):
         return python
 
     def invoke(self, arguments=(), *, install_code=0, activate=True, environment=None,
-               launch_error=False, closed_stdout=False):
+               launch_error=False, closed_stdout=False, on_bootstrap=None):
         installer = self.home / 'scripts/getzilla_install_managed.py'
         python = self.home / '.venv' / ('Scripts/python.exe' if os.name == 'nt' else 'bin/python')
 
         def run(command, **kwargs):
             if str(installer) in command:
                 self.events.append('bootstrap')
+                if on_bootstrap is not None:
+                    self.assertEqual(self.events.count('bootstrap'), 1,
+                                     'one SDK started concurrent installers under distinct state homes')
+                    on_bootstrap()
                 self.assertEqual(command, [sys.executable, '-I', '-B', str(installer),
                                            '--environment-only', '--home', str(self.home)])
                 if launch_error:
@@ -299,6 +304,7 @@ class BootstrapEntrypointTests(unittest.TestCase):
             self.assertEqual(command, [str(python), str(self.script), *arguments])
             self.assertTrue(python.is_file())
             self.assertFalse((self.base / 'state' / updater.LOCK_FILE).exists())
+            self.assertFalse((self.lock_root / updater.LOCK_FILE).exists())
             self.assertEqual(kwargs['env']['GETZILLA_NO_VENV'], '1')
             return subprocess.CompletedProcess(command, 23)
 
@@ -397,7 +403,7 @@ class BootstrapEntrypointTests(unittest.TestCase):
         self.assertEqual((code, self.events, updates), (0, [], 1))
 
     def test_another_update_blocks_bootstrap_without_starting_components(self):
-        with updater.update_lock(self.base / 'state', 0) as acquired:
+        with updater.update_lock(self.lock_root, 0) as acquired:
             self.assertTrue(acquired)
             code, _, _, updates = self.invoke()
         self.assertEqual((code, self.events, updates), (1, [], 0))
@@ -414,6 +420,31 @@ class BootstrapEntrypointTests(unittest.TestCase):
         with mock.patch.object(updater, 'update_lock', concurrent_activation):
             code, _, _, updates = self.invoke()
         self.assertEqual((code, self.events, updates), (23, ['child'], 0))
+
+    def test_distinct_state_homes_still_serialize_one_sdk_bootstrap(self):
+        def competing_invocation():
+            with mock.patch.dict(os.environ, {'GETZILLA_STATE_HOME': str(self.base / 'other-state')}):
+                with self.assertRaises(SystemExit) as stopped:
+                    interpreter.bootstrap_project_venv(self.home, quiet=True)
+            self.assertEqual(stopped.exception.code, 1)
+
+        code, _, _, updates = self.invoke(on_bootstrap=competing_invocation)
+        self.assertEqual((code, self.events, updates), (23, ['bootstrap', 'child'], 0))
+
+    def test_lost_activation_after_lock_release_refuses_ambient_updates(self):
+        original = updater.update_lock
+
+        @contextlib.contextmanager
+        def remove_activation(root, now):
+            with original(root, now) as acquired:
+                yield acquired
+            python = self.home / '.venv' / ('Scripts/python.exe' if os.name == 'nt' else 'bin/python')
+            python.unlink(missing_ok=True)
+
+        with mock.patch.object(updater, 'update_lock', remove_activation):
+            code, _, error, updates = self.invoke()
+        self.assertEqual((code, self.events, updates), (1, ['bootstrap'], 0))
+        self.assertIn('managed interpreter', error)
 
 
 if __name__ == '__main__':

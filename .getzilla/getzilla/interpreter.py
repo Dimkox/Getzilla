@@ -49,6 +49,10 @@ def reexec_in_project_venv(script_root: Path, *, local_only: bool = False) -> No
     if os.environ.get(OPT_OUT) == '1':
         return
     python = str(venv_python(script_root) or sys.executable) if local_only else project_python(script_root)
+    _reexec(python)
+
+
+def _reexec(python: str) -> None:
     if python == sys.executable or running_in(python):
         return
     environment = {**os.environ, OPT_OUT: '1'}
@@ -62,11 +66,11 @@ def bootstrap_project_venv(script_root: Path, *, quiet: bool = False) -> None:
         return
     if venv_python(script_root) is None:
         import time
-        from .release_transport import TransferProgress, home_dir
+        from .release_transport import TransferProgress
         from .updater import update_lock
 
         progress = None if quiet else TransferProgress(sys.stderr)
-        with update_lock(home_dir(), time.time()) as acquired:
+        with update_lock(script_root / '.getzilla/runtime/environment-bootstrap', time.time()) as acquired:
             if not acquired:
                 print('INCOMPLETE: another Getzilla update is running; environment bootstrap was not started.',
                       file=sys.stderr)
@@ -94,4 +98,9 @@ def bootstrap_project_venv(script_root: Path, *, quiet: bool = False) -> None:
                     raise SystemExit(1)
                 if progress is not None:
                     progress.step('environment: managed .venv ready')
-    reexec_in_project_venv(script_root, local_only=True)
+    python = venv_python(script_root)
+    if python is None:
+        print('ERROR: managed interpreter disappeared before handoff; component updates were not started.',
+              file=sys.stderr)
+        raise SystemExit(1)
+    _reexec(str(python))
