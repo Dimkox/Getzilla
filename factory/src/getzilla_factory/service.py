@@ -106,8 +106,7 @@ class FactoryService:
         self.semantic_validator_store = semantic_validator_store
         self.semantic_adjudicator_store = semantic_adjudicator_store
         self.repair_child_broker = repair_child_broker
-        self.product_grant_check = product_grant_check
-        self.product_evidence = product_evidence
+        self.product_grant_check, self.product_evidence = product_grant_check, product_evidence
         self.product_scope = product_scope
 
     def readiness(self):

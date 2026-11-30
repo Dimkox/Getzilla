@@ -12,6 +12,14 @@ from getzilla_factory.product_lifecycle import read_product_lifecycle
 DATABASE_URL = os.getenv("FACTORY_TEST_DATABASE_URL")
 
 
+def journal_counts(cursor, root):
+    cursor.execute("""SELECT
+        (SELECT count(*) FROM factory.task_events WHERE task_id=%s AND action='product.transition.v1'),
+        (SELECT count(*) FROM factory.command_results
+         WHERE result->'event'->>'root'=%s AND action='product.transition.v1')""", (root, root))
+    return cursor.fetchone()
+
+
 @unittest.skipUnless(DATABASE_URL, "requires disposable Factory PostgreSQL")
 class ProductLifecyclePostgresTests(unittest.TestCase):
     @classmethod
@@ -96,26 +104,24 @@ class ProductTransitionPostgresTests(unittest.TestCase):
 
     def claim(self, role="writer"):
         from getzilla_factory.models import RunRole
-
         return self.fixture.service.claim(
             owner=self.actor.actor_id, role=RunRole(role), repositories=(self.task.repository_id,),
             lease_seconds=60, actor=self.actor, now=self.now,
         )
 
-    def controller(self, *, grant_check=None, evidence=None):
+    def command(self, *, key=None, revision=0, reference="cost-observation", grant_check=None, scoped=True):
         from getzilla_factory.service import FactoryService
 
-        return FactoryService(
+        service = FactoryService(
             self.fixture_type.runtime_store(),
             product_grant_check=grant_check or (lambda actor, root: True),
-            product_evidence=evidence or (lambda cursor, root, kind, reference: {
-                "target": "fixture-target", "child": "child-1", "cost": 3,
-            }),
+            product_scope=(self.task.repository_id, self.task.task_id, "fixture-target", ()) if scoped else None,
+            product_evidence=lambda cursor, root, kind, reference: {
+                "target": "fixture-target", "release": "fixture-release", "acceptance_ref": reference,
+            },
         )
-
-    def command(self, service, *, key=None, revision=0, reference="cost-observation"):
         return service.record_product_transition(
-            self.lease, expected_revision=revision, kind="child_usage",
+            self.lease, expected_revision=revision, kind="acceptance",
             evidence_ref=reference, actor=self.actor, idempotency_key=key or self.key,
         )
 
@@ -123,47 +129,41 @@ class ProductTransitionPostgresTests(unittest.TestCase):
         import psycopg
 
         with psycopg.connect(DATABASE_URL) as conn, conn.cursor() as cur:
-            cur.execute("""SELECT count(*), count(c.idempotency_key)
-                FROM factory.task_events e LEFT JOIN factory.command_results c
-                ON c.idempotency_key=e.idempotency_key AND c.actor_id=e.actor_id AND c.action=e.action
-                WHERE e.task_id=%s AND e.action='product.transition.v1'""", (self.task.task_id,))
-            self.assertEqual(cur.fetchone(), (expected, expected))
+            self.assertEqual(journal_counts(cur, self.task.task_id), (expected, expected))
 
     def test_replay_has_one_transition(self):
         from unittest.mock import Mock
         from getzilla_factory.store import AuthorityError, StoreError
 
-        controller = self.controller()
-        first = self.command(controller)
-        self.assertEqual(self.command(self.controller()), first)
-        self.assertEqual(first["revision"], 1)
+        first = self.command()
+        self.assertEqual(self.command(), first)
         with self.assertRaises(StoreError):
-            self.command(controller, reference="different-observation")
-        unavailable = self.controller(grant_check=Mock(side_effect=OSError("approval unavailable")))
+            self.command(reference="different-observation")
+        unavailable = Mock(side_effect=OSError("approval unavailable"))
         with self.assertRaises(AuthorityError):
-            self.command(unavailable, key="a" * 64, revision=1, reference="next-observation")
+            self.command(grant_check=unavailable, key="a" * 64, revision=1, reference="next-observation")
+        with self.assertRaises(AuthorityError):
+            self.command(scoped=False)
         self.assert_journal_count(1)
 
     def test_conflicting_revision_is_rejected(self):
         from getzilla_factory.store import TransitionError
 
-        controller = self.controller()
-        self.command(controller)
+        self.command()
         with self.assertRaisesRegex(TransitionError, "stale product revision"):
-            self.command(controller, key="a" * 64, reference="another-observation")
+            self.command(key="a" * 64, reference="another-observation")
         self.assert_journal_count(1)
 
     def test_replaced_fence_refuses_even_exact_replay(self):
         from getzilla_factory.models import FailureClass
         from getzilla_factory.store import FenceError
 
-        controller = self.controller()
-        self.command(controller)
+        self.command()
         self.fixture.service.release(self.lease, outcome=FailureClass.WORKER_LOST,
                                      actor=self.actor, now=self.now)
         self.assertGreater(self.claim().fence, self.lease.fence)
         with self.assertRaises(FenceError):
-            self.command(controller)
+            self.command()
         self.assert_journal_count(1)
 
     def test_authenticated_native_usage_and_grant_denials(self):

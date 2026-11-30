@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import argparse
 from datetime import datetime, timezone
+from multiprocessing import get_context
 import os
 from pathlib import Path
 import re
@@ -39,9 +40,7 @@ from getzilla_factory.admin import (
 from getzilla_factory.decision_contracts import DecisionRecordV1
 from getzilla_factory.contracts import canonical_digest
 from factory.tests.decision_fixtures import decision_facts
-from factory.tests.product_transition_restart_support import (
-    transition_in_fresh_process,
-)
+from factory.tests.test_product_lifecycle_postgres import journal_counts
 from getzilla_factory.execution_contracts import ExecutionSelectionV1
 from getzilla_factory.migrations import PostgresMigrator, discover_migrations
 from getzilla_factory.models import (
@@ -542,6 +541,37 @@ def _assert_decision_replay(control, database_url, task, grant, worker, now, key
     replayed = _decision_snapshot(database_url, task.repository_id, record.to_dict()["decision_id"])
     _require(replay is TaskStatus.ANALYZING and replayed == snapshot,
              "restart decision replay was not exact and idempotent")
+
+
+def _product_transition_worker(output, runtime_url, lease, actor):
+    control = FactoryService(
+        PostgresFactoryStore(runtime_url), product_grant_check=lambda actor, root: True,
+        product_scope=("probe/repository", lease.task_id, "disposable", ()),
+        product_evidence=lambda *args: dict(target="disposable", release="probe-release", acceptance_ref="probe"),
+    )
+    result = control.record_product_transition(
+        lease, actor=actor, expected_revision=0, kind="acceptance", evidence_ref="probe",
+        idempotency_key=canonical_digest({"restart_probe": "product-transition", "root": lease.task_id}),
+    )
+    with control.store._transaction() as cursor:
+        _require(journal_counts(cursor, lease.task_id) == (1, 1), "expected one lifecycle event and command")
+    output.put(result)
+
+
+def transition_in_fresh_process(runtime_url, lease, actor):
+    context = get_context("spawn")
+    output = context.Queue()
+    process = context.Process(target=_product_transition_worker, args=(output, runtime_url, lease, actor))
+    try:
+        process.start()
+        process.join(30)
+        _require(process.exitcode == 0, "disposable lifecycle controller failed")
+        return output.get(timeout=1)
+    finally:
+        if process.is_alive():
+            process.kill()
+            process.join()
+        output.close()
 
 
 def _selection(workspace_handle: str) -> ExecutionSelectionV1:

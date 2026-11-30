@@ -21,6 +21,7 @@ from starlette.concurrency import run_in_threadpool
 from .brokers import BrokerError, secret_free_identity
 from .contracts import ContractError, canonical_digest
 from .workflow import WorkflowCandidate, WorkflowRejected
+from .product_lifecycle import PRODUCT_TRANSITION_KINDS
 from .execution_contracts import ExecutionContractError
 from .landing_contracts import MAX_INPUT_BYTES, MEDIA_TYPES
 from .landing_service import LandingApplicationService, LandingServiceError
@@ -1213,8 +1214,6 @@ def create_app(
         actor = authenticator.authenticate(authorization, "task:release")
         key = _command_key(idempotency_key)
         correlation = _request_id(x_correlation_id, "X-Correlation-ID")
-        from .product_lifecycle import PRODUCT_TRANSITION_KINDS
-
         if isinstance(payload.get("target"), str) and payload["target"] in PRODUCT_TRANSITION_KINDS:
             payload = _closed(payload, {"grant", "target", "expected_revision", "evidence_ref"})
             result = service.record_product_transition(

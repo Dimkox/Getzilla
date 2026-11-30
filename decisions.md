@@ -1226,3 +1226,5 @@ Claw is the test executor and the wave 5 target for T12, T13 and T16. The owner 
 ## 2026-11-30 — T02 lifecycle write authority
 
 Factory checks the current root lease fence and one fresh, unrevoked lifecycle grant for the exact root before recording or replaying a command. The controller admits verified evidence and records the event and result in one transaction. T01 can replace the grant verifier at the same boundary.
+
+On Claw, run the source controller from the owner-bound checkout with `PYTHONPATH="$PWD/.getzilla" uv run --locked --project factory getzilla-factory-server`. Configure `FACTORY_PRODUCT_REPOSITORY_ROOT`, `FACTORY_PRODUCT_REPOSITORY`, `FACTORY_PRODUCT_ROOT_TASK`, `FACTORY_PRODUCT_TARGET` and the comma-separated `FACTORY_PRODUCT_CHILD_TASKS` in the trusted host environment. The packaged standalone runtime does not carry the Core grant reader. A host that embeds the controller can attach a verified evidence producer through `main(product_evidence=...)`; without that source the server refuses acceptance, target observations and product failure.

@@ -4153,22 +4153,20 @@ class PostgresFactoryStore:
         if (type(expected_revision) is not int or expected_revision < 0
                 or not isinstance(kind, str) or kind not in PRODUCT_TRANSITION_KINDS
                 or not isinstance(evidence_ref, str) or not evidence_ref.strip()
-                or len(evidence_ref) > 256 or not isinstance(idempotency_key, str)
-                or len(idempotency_key) != 64 or set(idempotency_key) - set("0123456789abcdef")):
+                or len(evidence_ref) > 256 or not isinstance(idempotency_key, str) or not HEX64.fullmatch(idempotency_key)):
             raise TransitionError("invalid lifecycle command")
-        root = lease.task_id
+        if not product_scope or lease.task_id != product_scope[1]:
+            raise AuthorityError("lease is not for the configured product root")
+        repository, root, target, _ = product_scope
         action = "product.transition.v1"
-        request = dict(root=root, expected_revision=expected_revision, kind=kind, evidence_ref=evidence_ref)
-        if product_scope:
-            request["target"] = product_scope[2]
+        request = dict(root=root, expected_revision=expected_revision, kind=kind, evidence_ref=evidence_ref, target=target)
         with self._transaction() as cursor:
             identity = None
 
             def authorize():
                 nonlocal identity
-                repository = self._lock_grant(cursor, lease)[2]
-                if product_scope and (repository, root) != product_scope[:2]:
-                    raise AuthorityError("lease is not for the configured product root")
+                if self._lock_grant(cursor, lease)[2] != repository:
+                    raise AuthorityError("lease is outside the configured product repository")
                 try:
                     allowed = grant_check is not None and grant_check(actor, root) is True
                 except Exception as exc:
@@ -4196,29 +4194,27 @@ class PostgresFactoryStore:
                 raise TransitionError("lifecycle evidence already recorded")
             intent, budget = identity
             try:
-                if product_scope and kind == "child_usage":
+                if kind == "child_usage":
                     evidence = resolve_native_product_usage(product_scope, cursor, evidence_ref)
                 else:
                     evidence = resolve_evidence(cursor, root, kind, evidence_ref) if resolve_evidence else None
             except Exception as exc:
                 raise AuthorityError("lifecycle evidence check unavailable") from exc
-            if not isinstance(evidence, dict) or set(evidence).intersection(
-                {"root", "intent", "kind", "key", "expected_revision"}
-            ) or (product_scope and evidence.get("target") != product_scope[2]):
+            if (not isinstance(evidence, dict) or evidence.get("target") != target
+                    or {"root", "intent", "kind", "key", "expected_revision"} & evidence.keys()):
                 raise AuthorityError("verified lifecycle evidence required")
             event = dict(evidence, kind=kind, key=idempotency_key, root=root,
                          intent=str(intent), expected_revision=expected_revision)
             try:
-                projection = read_product_lifecycle(cursor, root, str(intent), event.get("target"), budget, pending=event)
+                projection = read_product_lifecycle(cursor, root, str(intent), target, budget, pending=event)
             except ValueError as exc:
                 raise TransitionError(str(exc)) from exc
             authorize()
-            self._event(cursor, root, actor, action, idempotency_key,
-                        {"evidence_digest": evidence_digest})
+            self._event(cursor, root, actor, action, idempotency_key, {"evidence_digest": evidence_digest})
             if cursor.rowcount != 1:
                 raise TransitionError("lifecycle event key already exists")
-            result = dict(event=event, projection=projection)
-            self._record_command(cursor, idempotency_key, actor, action, digest, None, result)
+            self._record_command(cursor, idempotency_key, actor, action, digest, None,
+                                 dict(event=event, projection=projection))
             return projection
 
     def heartbeat(self, grant: LeaseGrant, actor: Actor, now: datetime, *, idempotency_key: str | None = None, correlation_id: str | None = None) -> LeaseGrant:

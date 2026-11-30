@@ -6,6 +6,7 @@ clock and grant readers. This leaf uses those normal state helpers directly.
 from __future__ import annotations
 
 from pathlib import Path
+import re
 from typing import Any
 
 from . import state
@@ -61,8 +62,6 @@ def add_approval(
     if normalized_scope in {'external-write', 'protected-path'} and not normalized_resources:
         raise ValueError(f'{normalized_scope} grants require explicit resources')
     if 'factory-product-transition' in normalized_actions:
-        import re
-
         if (len(normalized_actions) != 1 or len(normalized_resources) != 1
                 or not re.fullmatch(r'factory:root-task:[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}',
                                     normalized_resources[0])):
