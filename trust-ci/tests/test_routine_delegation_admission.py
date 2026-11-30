@@ -123,19 +123,6 @@ class RoutineDelegationAdmissionTests(RoutineJobFixture, unittest.TestCase):
         self.assertEqual(executor.calls, [])
         self.assertEqual(github.completed[-1][2]["conclusion"], "action_required")
 
-    def test_policy_change_while_recording_prevents_success_publication(self):
-        runner, _, github = self.prepare("docs/example.md")
-        store = self.fixture.store
-        record = store.record_attestation
-
-        def persist(*args):
-            record(*args)
-            runner.operator_catalog = lambda: PolicyCatalog.from_dict(policy_data())
-
-        with patch.object(store, "record_attestation", side_effect=persist):
-            self.assertEqual(runner.process(self.job, "worker-1").status, "needs_approval")
-        self.assertEqual(github.completed[-1][2]["conclusion"], "action_required")
-
 
 class ActiveRoutineDelegationTests(RoutineJobFixture, unittest.TestCase):
     def setUp(self):

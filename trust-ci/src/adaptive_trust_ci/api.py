@@ -8,7 +8,7 @@ from fastapi import Depends, FastAPI, Header, HTTPException, Request
 from fastapi.responses import PlainTextResponse
 
 from .metrics import collect_metrics, render_prometheus
-from .models import ApprovalEnvelope, AttestationEnvelope, Job, utc_now
+from .models import ApprovalEnvelope, AttestationEnvelope, Job, parse_datetime, utc_now
 from .operator_policy_file import OperatorPolicyFile
 from .policy import Policy, PolicyCatalog, PolicyError, live_repository, read_operator_catalog
 from .settings import ApiSettings
@@ -221,11 +221,25 @@ def create_app(
             raise HTTPException(status_code=404, detail='attestation not released')
         if job.result.get('attestation') != data:
             raise HTTPException(status_code=404, detail='attestation not released')
+        if 'operator_review_grants' not in job.result:
+            return data
         try:
+            if repository is None:
+                raise PolicyError('operator source unavailable')
             policy = current_catalog(request).resolve_bound(job.repository, job.policy_digest)
             operator_scopes = policy.required_scopes(
                 payload.changed_files, authority_source='operator-standing-delegation-v2')
-            policy.review_grants(job, operator_scopes, payload.key_id, utc_now())
+            now = utc_now()
+            grants = policy.review_grants(job, operator_scopes, payload.key_id, now)
+            saved = job.result['operator_review_grants']
+            if not grants or not isinstance(saved, list) or len(saved) != len(grants):
+                raise PolicyError('operator result binding unavailable')
+            for recorded, current in zip(saved, grants, strict=True):
+                if (not isinstance(recorded, dict) or recorded.keys() != current.keys()
+                        or any(recorded[key] != current[key] for key in current if key not in {'issued_at', 'expires_at'})
+                        or not parse_datetime(recorded['issued_at']) <= now < parse_datetime(recorded['expires_at'])
+                        <= parse_datetime(current['expires_at'])):
+                    raise PolicyError('operator result binding changed')
             human_scopes = policy.required_scopes(payload.changed_files, authority_source='human-signed-v1')
             if not human_scopes.issubset(payload.approved_scopes):
                 raise PolicyError('attestation lacks required signed scopes')
@@ -238,20 +252,14 @@ def create_app(
         job = read_job(job_id)
         data = job.to_dict()
         data['result'] = _public_result(data.get('result'))
-        if repository is not None:
-            claimed = data['result'].pop('attestation', None)
-            if job.status == 'passed' or (job.status == 'failed' and claimed is not None):
-                data['result']['attestation'] = release_attestation(request, job, active_store.get_attestation(job_id))
+        claimed = data['result'].pop('attestation', None)
+        if job.status == 'passed' or (job.status == 'failed' and claimed is not None):
+            data['result']['attestation'] = release_attestation(request, job, active_store.get_attestation(job_id))
         return data
 
     @app.get('/attestations/{job_id}', dependencies=[Depends(authorize_read)])
     def get_attestation(job_id: str, request: Request) -> dict[str, Any]:
-        envelope = active_store.get_attestation(job_id)
-        if envelope is None:
-            raise HTTPException(status_code=404, detail='attestation not found')
-        if repository is not None:
-            return release_attestation(request, read_job(job_id), envelope)
-        return envelope.to_dict()
+        return release_attestation(request, read_job(job_id), active_store.get_attestation(job_id))
 
     @app.get('/metrics', dependencies=[Depends(authorize_read)], response_class=PlainTextResponse)
     def metrics(request: Request) -> PlainTextResponse:

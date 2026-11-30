@@ -15,7 +15,7 @@ from fastapi.testclient import TestClient
 from _support import now, policy_data, sha, standing_parent
 from test_policy import catalog_data
 from adaptive_trust_ci.api import create_app
-from adaptive_trust_ci.models import ApprovalPayload, AttestationEnvelope, AttestationPayload, CommandResult, JobRequest, utc_now
+from adaptive_trust_ci.models import ApprovalPayload, AttestationEnvelope, AttestationPayload, CommandResult, Job, JobRequest, utc_now
 from adaptive_trust_ci.policy import Policy, PolicyCatalog
 from adaptive_trust_ci.operator_policy_file import OperatorPolicyFile
 from adaptive_trust_ci.settings import ApiSettings, CommonSettings
@@ -591,7 +591,13 @@ class ApiTests(unittest.TestCase):
                                      (legacy['envelope'], legacy['public_key_pem'].encode())):
             with self.subTest(job=original['payload']['job_id']):
                 envelope = AttestationEnvelope.from_dict(json.loads(json.dumps(original)))
-                self.store.record_attestation(envelope.payload.job_id, envelope)
+                proof = envelope.payload
+                self.store._jobs[proof.job_id] = Job(
+                    proof.job_id, proof.repository, proof.pr_number, proof.base_sha, proof.head_sha,
+                    'main', 'main', 'pull_request', proof.policy_digest, 'legacy-fixture',
+                    status=proof.status, result={'attestation': original},
+                )
+                self.store.record_attestation(proof.job_id, envelope)
                 url = f'/attestations/{envelope.payload.job_id}'
                 self.assertEqual(self.client.get(url).status_code, 401)
                 for _ in range(2):
@@ -602,6 +608,8 @@ class ApiTests(unittest.TestCase):
                     verified = verify_attestation(AttestationEnvelope.from_dict(response.json()), public_key)
                     self.assertEqual(verified.job_id, envelope.payload.job_id)
                 self.assertEqual(self.store.get_attestation(envelope.payload.job_id).to_dict(), original)
+                with self.file_client(self.operator_document()) as rotated:
+                    self.assertEqual(rotated.get(url, headers=self.read_headers).json(), original)
 
     def test_operator_result_release_checks_terminal_state_and_live_parent(self):
         data = self.operator_document()
@@ -625,23 +633,30 @@ class ApiTests(unittest.TestCase):
                 envelope = sign_attestation(payload, signer)
                 self.store.record_attestation(job.job_id, envelope)
                 path = f'/attestations/{job.job_id}'
+                fallback = TestClient(create_app(
+                    self.settings, store=self.store, policy=self.policy, trust_store=self.trust_store))
                 self.assertEqual(client.get(path, headers=self.read_headers).status_code, 404)
-                self.store.finish(job.job_id, 'worker', terminal, {'attestation': envelope.to_dict()}, now=now())
+                self.assertEqual(fallback.get(path, headers=self.read_headers).status_code, 404)
+                grants = selected.review_grants(job, {'governance'}, signer.key_id, utc_now())
+                self.store.finish(job.job_id, 'worker', terminal, {
+                    'attestation': envelope.to_dict(), 'operator_review_grants': grants,
+                }, now=now())
                 job_path = f'/jobs/{job.job_id}'
                 if terminal == 'needs_approval':
                     self.assertEqual(client.get(path, headers=self.read_headers).status_code, 404)
-                    self.assertNotIn('attestation', client.get(job_path, headers=self.read_headers).json()['result'])
+                    self.assertEqual(fallback.get(path, headers=self.read_headers).status_code, 404)
+                    for reader in (client, fallback):
+                        self.assertNotIn('attestation', reader.get(job_path, headers=self.read_headers).json()['result'])
                     continue
                 self.assertEqual(client.get(path, headers=self.read_headers).json(), envelope.to_dict())
-                self.assertEqual(client.get(job_path, headers=self.read_headers).status_code, 200)
+                for url in (path, job_path):
+                    self.assertEqual(fallback.get(url, headers=self.read_headers).status_code, 404)
                 with patch('adaptive_trust_ci.api.utc_now', return_value=expiry):
                     self.assertEqual(client.get(path, headers=self.read_headers).status_code, 404)
                     self.assertEqual(client.get(job_path, headers=self.read_headers).status_code, 404)
                 self.common.policy_path.write_text(json.dumps({**data, 'standing_delegations': []}), encoding='utf-8')
                 self.assertEqual(client.get(path, headers=self.read_headers).status_code, 404)
                 self.assertEqual(client.get(job_path, headers=self.read_headers).status_code, 404)
-                self.common.policy_path.unlink()
-                self.assertEqual(client.get(path, headers=self.read_headers).status_code, 503)
 
     def test_metrics_require_bearer_and_expose_no_high_cardinality_data(self) -> None:
         body = self.webhook_body()

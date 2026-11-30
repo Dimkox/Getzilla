@@ -137,10 +137,8 @@ class PostgresIntegrationTests(unittest.TestCase):
                         patch.object(worker_module, 'JobRunner', side_effect=runner), \
                         patch.object(PostgresStore, 'record_attestation', autospec=True, side_effect=persist):
                     worker = worker_module.Worker.build(settings)
-                    try:
-                        worker.run(once=True)
-                    finally:
-                        worker.close()
+                    self.addCleanup(worker.close)
+                    worker.run(once=True)
                 expected_status = 'needs_approval' if revoked else 'passed'
                 completed = self.store.get_job(job.job_id)
                 self.assertEqual(completed.status, expected_status, completed.result)
