@@ -11,6 +11,8 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT/'.getzilla'))
 from getzilla import baseline_assets
 
+BMAD_701 = ('v7.0.1', '2d4b685ca8aa79c9d660beddca9f018d74ebe9c7')
+
 
 class CurrentWorkflowTests(unittest.TestCase):
     def setUp(self):
@@ -110,13 +112,47 @@ class CurrentWorkflowTests(unittest.TestCase):
 
     def test_unqualified_bmad_identity_cannot_publish_old_assets(self):
         old_commit = self.module.components()['bmad']['pinned_commit']
-        for tag, commit in [('v7.0.0', old_commit), ('v7.0.1', '43f13e1fb9ac9b7207dcb3d4472b7df36e1c69d9')]:
+        for tag, commit in [('v7.0.0', old_commit), ('v7.0.1', '43f13e1fb9ac9b7207dcb3d4472b7df36e1c69d9'),
+                            ('v7.0.0', BMAD_701[1]), ('v7.0.2', BMAD_701[1])]:
             with self.subTest(tag=tag), patch.object(self.module, '_source', side_effect=AssertionError):
-                home = self.home/tag
+                home = self.home/(tag+'-'+commit)
                 home.mkdir()
                 result = self.module.prepare_latest(home, fetch=self.bmad_fetch(tag, commit))
                 self.assertEqual(result[0].status, 'fail', result)
+                self.assertIn('unqualified source identity', result[0].detail)
+                self.assertIn('tag='+tag+' commit='+commit, result[0].detail)
+                self.assertNotIn('new native generator format', result[0].detail)
                 self.assertFalse((home/'workflow-current.json').exists())
+
+    def test_bmad_701_identity_selects_the_closed_adapter(self):
+        source, payload = {'LICENSE': b'fixture source'}, object()
+        with patch.object(self.module, '_source', return_value=source) as read, \
+             patch.object(self.module, '_bmad_v7_payload', return_value=payload) as adapt, \
+             patch.object(baseline_assets, 'load', side_effect=AssertionError('old assets fallback')):
+            acquired, identity = self.module._acquire(self.home, 'qwen', self.bmad_fetch(*BMAD_701))['bmad']
+        self.assertIs(acquired, payload)
+        self.assertEqual((identity['tag'], identity['commit']), BMAD_701)
+        read.assert_called_once_with(self.home, 'bmad-code-org/BMAD-METHOD', BMAD_701[1],
+                                     self.module._BMAD_DEFAULT_SOURCES, version='7.0.1')
+        adapt.assert_called_once_with(source, 'qwen', identity)
+
+    def test_bmad_inventory_qualification_belongs_to_its_exact_identity(self):
+        pairs = (('v7.0.0', '43f13e1fb9ac9b7207dcb3d4472b7df36e1c69d9'), BMAD_701)
+        sources = ({'LICENSE': b'old source'}, {'LICENSE': b'new source'})
+        qualified = {pair: self.module.digest(self.module.canonical(
+            [[name, self.module.digest(body)] for name, body in sorted(source.items())]))
+            for pair, source in zip(pairs, sources)}
+        with patch.object(self.module, '_BMAD_V7', qualified):
+            for index, (tag, commit) in enumerate(pairs):
+                identity = {'tag': tag, 'commit': commit}
+                payload = self.module._bmad_v7_payload(sources[index], 'qwen', identity)
+                self.assertEqual(payload.files[0][1], sources[index]['LICENSE'])
+                for wrong in (sources[1-index], {}, {'LICENSE': b'changed source'}):
+                    with self.assertRaisesRegex(ValueError, 'unqualified BMAD source inventory'):
+                        self.module._bmad_v7_payload(wrong, 'qwen', identity)
+            for tag, commit in ((pairs[0][0], pairs[1][1]), ('v7.0.2', pairs[1][1])):
+                with self.assertRaisesRegex(ValueError, 'unqualified BMAD source inventory'):
+                    self.module._bmad_v7_payload(sources[1], 'qwen', {'tag': tag, 'commit': commit})
 
     def test_incomplete_bmad_7_cannot_establish_current_baseline(self):
         with patch.object(self.module, '_source', return_value={'LICENSE': b'incomplete'}):
@@ -125,28 +161,39 @@ class CurrentWorkflowTests(unittest.TestCase):
         self.assertIn('BMAD source inventory', result[0].detail)
         self.assertEqual(list(self.project.iterdir()), [])
 
-    def pinned_bmad_source(self):
+    def pinned_bmad_source(self, tag='v7.0.0', commit='43f13e1fb9ac9b7207dcb3d4472b7df36e1c69d9'):
         root = os.environ.get('GETZILLA_TEST_BMAD_GIT_SOURCE')
         if not root:
-            self.skipTest('requires pinned BMAD v7.0.0 Git objects')
+            self.skipTest('requires pinned BMAD v7 Git objects')
         def read_source(home, repo, commit, prefixes, *, version):
             self.assertEqual(repo, 'bmad-code-org/BMAD-METHOD')
             return dict(self.module.read_pinned_tree(Path(root), commit, prefixes=prefixes).files)
         reader = patch.object(self.module, '_source', side_effect=read_source)
         reader.start()
         self.addCleanup(reader.stop)
-        return self.bmad_fetch()
+        return self.bmad_fetch(tag, commit)
 
     def test_pinned_bmad_7_prepare_apply_reapply_and_inspect(self):
-        fetch = self.pinned_bmad_source()
-        prepared = self.module.prepare_latest(self.home, fetch=fetch)
-        self.assertEqual(prepared[0].status, 'ok', prepared)
         expected = {
             '.claude': '0213283f2148db3a4f7411169017f4e011d52250f7b9b16ba0b217116cbd1dd0',
             '.qwen': '3199ffccc298ed24b7cadc6121d94264ca9f1ca07f2966e69e118647b5440866',
             '.grok': '20beebe6b8a9dd8fa7aeb170e67dc371773e6f7bb76e9f33c6b49a8b0a9fde27',
             '.agents': '92502fc8a6f52459be682378bd980003cfd27c3ecbcec0988aae6696cd1248ce',
         }
+        self.check_pinned_publication(self.pinned_bmad_source(), expected)
+
+    def test_pinned_bmad_701_prepare_apply_reapply_and_inspect(self):
+        expected = {
+            '.claude': '32a6a476a469ea3effe2b82ee826b16bee6e439ca5805c293934a7f9409e5620',
+            '.qwen': '12014e4ae38034a71d4476065fb1a01b96264760856809cb407afa42a25ff9a0',
+            '.grok': '39726a7d31a82a6b321faf7c3adc6e007b58bf4debe4019bdf018af4d5913b5b',
+            '.agents': '67187b489a079f3df43b90c6f9adcb61bb5f2dd54f3cfc70976d38345f1daad6',
+        }
+        self.check_pinned_publication(self.pinned_bmad_source(*BMAD_701), expected)
+
+    def check_pinned_publication(self, fetch, expected):
+        prepared = self.module.prepare_latest(self.home, fetch=fetch)
+        self.assertEqual(prepared[0].status, 'ok', prepared)
         for agent, prefix in [('claude', '.claude'), ('qwen', '.qwen'), ('grok', '.grok'),
                               ('codex', '.agents'), ('gemini', '.agents'), ('copilot', '.agents')]:
             for windows in (False, True):
@@ -193,7 +240,19 @@ class CurrentWorkflowTests(unittest.TestCase):
         self.assertEqual(json.loads(record.read_bytes())['status'], 'complete')
 
     def test_pinned_bmad_7_upgrades_a_recorded_v6_publication(self):
-        fetch = self.pinned_bmad_source()
+        self.check_recorded_upgrade(self.pinned_bmad_source())
+
+    def test_pinned_bmad_701_upgrade_preserves_user_edits(self):
+        fetch = self.pinned_bmad_source(*BMAD_701)
+        self.check_recorded_upgrade(fetch)
+        target = self.project/'.agents/skills/bmad/scripts/migrate_v6.py'
+        edited = target.read_bytes()+b'\n# locally edited\n'
+        target.write_bytes(edited)
+        refused = self.module.apply_latest(self.project, 'codex', self.home, fetch=fetch)
+        self.assertEqual(refused[0].status, 'fail', refused)
+        self.assertEqual(target.read_bytes(), edited)
+
+    def check_recorded_upgrade(self, fetch):
         spec = self.module.components()['bmad']
         steps = self.module.apply_latest(self.project, 'codex', self.home,
                                          fetch=self.bmad_fetch(spec['upstream_tag'], spec['pinned_commit']))
@@ -204,6 +263,21 @@ class CurrentWorkflowTests(unittest.TestCase):
         self.assertEqual(updated[0].status, 'ok', updated)
         self.assertFalse((self.project/'_bmad/core/config.yaml').exists())
         self.assertEqual(len(json.loads(record.read_bytes())['files']), 463)
+
+    def test_pinned_bmad_rejects_cross_paired_and_mutated_source(self):
+        self.pinned_bmad_source()
+        source_root = Path(os.environ['GETZILLA_TEST_BMAD_GIT_SOURCE'])
+        old_commit = '43f13e1fb9ac9b7207dcb3d4472b7df36e1c69d9'
+        sources = [dict(self.module.read_pinned_tree(source_root, commit,
+                       prefixes=self.module._BMAD_DEFAULT_SOURCES).files) for commit in (old_commit, BMAD_701[1])]
+        for index, (tag, commit) in enumerate((('v7.0.0', old_commit), BMAD_701)):
+            identity = {'tag': tag, 'commit': commit}
+            altered = dict(sources[index], LICENSE=sources[index]['LICENSE']+b'changed')
+            missing = dict(sources[index])
+            del missing['LICENSE']
+            for wrong in (sources[1-index], altered, missing):
+                with self.subTest(tag=tag), self.assertRaisesRegex(ValueError, 'unqualified BMAD source inventory'):
+                    self.module._bmad_v7_payload(wrong, 'qwen', identity)
 
     def test_source_failure_identifies_boundary_without_raw_git_output(self):
         commit = 'a'*40

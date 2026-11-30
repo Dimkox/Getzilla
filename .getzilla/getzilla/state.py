@@ -64,9 +64,22 @@ def _windows_process_alive(pid: int) -> bool:
     kernel32.CloseHandle.restype = wintypes.BOOL
     handle = kernel32.OpenProcess(0x1000, False, pid)  # PROCESS_QUERY_LIMITED_INFORMATION
     if not handle:
-        # ERROR_ACCESS_DENIED: the process exists but belongs to someone else
-        # (the PermissionError case below); anything else means it is gone.
-        return ctypes.get_last_error() == 5
+        if ctypes.get_last_error() != 87:  # ERROR_INVALID_PARAMETER alone is not proof of exit.
+            return True
+        try:
+            enumerate_processes = kernel32.K32EnumProcesses
+        except AttributeError:
+            return True
+        enumerate_processes.argtypes = [ctypes.POINTER(wintypes.DWORD), wintypes.DWORD,
+                                       ctypes.POINTER(wintypes.DWORD)]
+        enumerate_processes.restype = wintypes.BOOL
+        pids = (wintypes.DWORD * 4096)()
+        needed = wintypes.DWORD()
+        # A full buffer can omit processes, so only a complete snapshot proves absence.
+        if not enumerate_processes(pids, ctypes.sizeof(pids), ctypes.byref(needed)) \
+                or needed.value >= ctypes.sizeof(pids) or needed.value % ctypes.sizeof(wintypes.DWORD):
+            return True
+        return pid in pids[:needed.value // ctypes.sizeof(wintypes.DWORD)]
     try:
         code = wintypes.DWORD()
         if not kernel32.GetExitCodeProcess(handle, ctypes.byref(code)):
@@ -88,7 +101,7 @@ def _process_alive(pid: int) -> bool:
     except PermissionError:
         return True
     except OSError:
-        return False
+        return True
     return True
 
 
