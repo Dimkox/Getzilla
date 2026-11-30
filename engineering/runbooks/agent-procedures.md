@@ -171,7 +171,22 @@ Execution callers retain their real transport diagnostic. Existing grants surviv
 native transport rotation but remain bound to task, epoch, source, resources and
 TTL; adoption invalidates the previous epoch's grants.
 
-Unleased legacy routes keep their existing release protocol. Automatic legacy
-migration and dead-pointer cleanup follow in #619, the emergency adopt command in
-#620, and the Claw supervisor in #621. Local process and hook tests do not qualify
-the live three-restart/kill acceptance in #595 or the unattended run in #568.
+SessionStart also migrates a genuine canonical legacy route whose identified
+owner matches the current caller, after worker and execution cleanup checks.
+Every known unresolved or cleanup-unknown registry execution blocks workspace
+transfer, including foreign/orphan tasks; this does not prove absence of processes
+outside that registry. Task-scoped #596 recovery keeps its existing default.
+It preserves the full original task, identity frozen before package attachment,
+package and history. Its first lease uses epoch 0 without a fictional predecessor
+handoff. An exactly released modern unleased route can acquire a lease while
+preserving pending/rejected scope. Both paths use the same pending publication.
+Plain Codex needs no launcher for these supported cases; an unobserved holder
+still cannot supply death proof. Foreign/manual/unknown legacy ownership,
+projection-only authority, conflicting packages and damaged modern records
+(including missing epoch) refuse. Explicit manual normalization remains separate.
+
+This first #619 slice neither reaps/retags workers nor deletes pointers. Automatic
+#596 worker recovery and pointer reconciliation remain pending in #619, the
+emergency adopt command in #620, and the Claw supervisor in #621. Local process
+and hook tests do not qualify the live three-restart/kill acceptance in #595 or
+the unattended run in #568.

@@ -166,6 +166,8 @@ def read_package_file(root: Path, relative: str, limit: int = MAX_FILE_BYTES, *,
         before = os.fstat(descriptor)
         if not stat.S_ISREG(before.st_mode):
             raise InspectionError('file_unsafe', 'selected input is not a regular file')
+        if single_link and before.st_nlink == 0:
+            raise InspectionError('file_changed', 'selected input was unlinked during open')
         if single_link and before.st_nlink != 1:
             raise InspectionError('file_unsafe', 'selected input has multiple links')
         if before.st_size > limit:

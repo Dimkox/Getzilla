@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import copy
+from contextlib import contextmanager
 import hashlib
 import multiprocessing
 import os
@@ -90,6 +91,77 @@ class ExecutionStoreTests(unittest.TestCase):
             with self.assertRaises(store.RegistryError):
                 store.load_registry(self.root)
             self.assertEqual(reader.call_count, 1)
+
+    @contextmanager
+    def cow_during_open(self, replacements=1, *, unlink=False):
+        path = self.root / store.REGISTRY_PATH
+        original_open, original_read = store.fsx.open_at, os.read
+        observed = {'opens': 0, 'transitions': [], 'unlinked_reads': 0}
+        writing = False
+
+        def opened(parent, name, flags, *args, **kwargs):
+            nonlocal writing
+            descriptor = original_open(parent, name, flags, *args, **kwargs)
+            if writing or name != 'registry.json' or flags & os.O_ACCMODE != os.O_RDONLY:
+                return descriptor
+            observed['opens'] += 1
+            if observed['opens'] <= replacements:
+                before = os.fstat(descriptor)
+                writing = True
+                try:
+                    if unlink:
+                        path.unlink()
+                    else:
+                        current = store.load_registry(self.root)
+                        store.commit_registry(self.root, current['revision'], current)
+                except BaseException:
+                    os.close(descriptor)
+                    raise
+                finally:
+                    writing = False
+                after = os.fstat(descriptor)
+                replacement = None if unlink else path.lstat()
+                observed['transitions'].append((before.st_nlink, after.st_nlink,
+                    before.st_ino == after.st_ino, replacement.st_nlink if replacement else None,
+                    before.st_ino != replacement.st_ino if replacement else None))
+            return descriptor
+
+        def read(descriptor, count):
+            if os.fstat(descriptor).st_nlink == 0:
+                observed['unlinked_reads'] += 1
+            return original_read(descriptor, count)
+
+        with patch.object(store.fsx, 'open_at', side_effect=opened), \
+                patch('getzilla.package_status.os.read', side_effect=read):
+            yield observed
+
+    @unittest.skipUnless(os.name == 'posix', 'POSIX open-inode COW semantics')
+    def test_cow_before_first_stat_reopens_the_current_registry(self):
+        self.initial()
+        with self.cow_during_open() as observed:
+            current = store.load_registry(self.root)
+        self.assertEqual(current['revision'], 2)
+        self.assertEqual(observed, {'opens': 2, 'transitions': [(1, 0, True, 1, True)], 'unlinked_reads': 0})
+
+    @unittest.skipUnless(os.name == 'posix', 'POSIX open-inode COW semantics')
+    def test_repeated_cow_before_first_stat_exhausts_the_existing_retry_bound(self):
+        self.initial()
+        with self.cow_during_open(3) as observed:
+            with self.assertRaises(store.RegistryError) as caught:
+                store.load_registry(self.root)
+        self.assertEqual(caught.exception.code, 'registry_unavailable')
+        self.assertEqual(observed, {'opens': 3, 'transitions': [(1, 0, True, 1, True)] * 3, 'unlinked_reads': 0})
+        self.assertEqual(store.load_registry(self.root)['revision'], 4)
+
+    @unittest.skipUnless(os.name == 'posix', 'POSIX open-inode COW semantics')
+    def test_unlinked_open_registry_never_returns_old_bytes_or_recreates_state(self):
+        self.initial()
+        with self.cow_during_open(unlink=True) as observed:
+            with self.assertRaises(store.RegistryError) as caught:
+                store.load_registry(self.root)
+        self.assertEqual(caught.exception.code, 'registry_not_found')
+        self.assertEqual(observed, {'opens': 1, 'transitions': [(1, 0, True, None, None)], 'unlinked_reads': 0})
+        self.assertFalse((self.root / store.REGISTRY_PATH).exists())
 
     def test_concurrent_processes_have_one_cas_winner(self):
         self.initial()

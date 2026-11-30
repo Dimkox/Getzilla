@@ -130,10 +130,12 @@ python3 scripts/getzilla_route.py --new-task "A deliberately new task" --session
 
 Cross-session handoff uses the exact observed route epoch and state revision, requires a provably idle worker ledger and rotates authority once. Retry the same request after partial projection publication; never copy an old grant or change a worker's task identity. A new task always receives fresh route/logical identities, even with identical text, and refuses an open package or active/interrupted worker. Close the prior package/task through the normal lifecycle first. `Stop` reports unresolved scope/evidence and never completes a ready task automatically.
 
+Supported automatic legacy startup has narrower admission than explicit normalization: it requires a canonical route and an identified matching owner, preserves stored long originals and never retags workers or acknowledges pending/rejected scope. Exact released modern routes can also acquire a lease. See [workspace lease and SessionStart admission](../engineering/runbooks/agent-procedures.md#workspace-lease-and-session-takeover) for refusal, replay and remaining #619 work.
+
 | Field or boundary | Meaning |
 | --- | --- |
 | `task`, `logical_task_id`, `origin_session_id` | Original task and originating identity; unchanged across package attachment, acknowledgement and reconciliation |
-| `session_id`, `authority_epoch` | Current owner and monotonic ownership generation; old authority fails for both callers after handoff |
+| `session_id`, `authority_epoch` | Session owner for unleased routes; transport correlation and lease epoch for leased routes. Old authority fails after handoff |
 | `state_revision` | Canonical route compare-and-swap revision; handoff expects the exact observed value |
 | `context.revision` | Scope revision; intake, rejection and acknowledgement invalidate earlier context evidence |
 | Pending queue | At most 16 entries, 8192 UTF-8 bytes each and 65536 bytes in total |
