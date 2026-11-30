@@ -16,9 +16,9 @@ from getzilla import updater  # noqa: E402
 
 
 class OnceFailingOutput(io.StringIO):
-    def __init__(self):
+    def __init__(self, failure_type=OSError):
         super().__init__()
-        self.failure = OSError('output temporarily unavailable')
+        self.failure = failure_type('output temporarily unavailable')
         self.attempted = False
 
     def write(self, text):
@@ -55,7 +55,10 @@ class CLIOutputTests(unittest.TestCase):
                 output = io.TextIOWrapper(io.FileIO(writer, 'w', closefd=True),
                                           encoding='utf-8', write_through=True)
             else:
-                output = OnceFailingOutput() if output_kind == 'once' else io.StringIO()
+                if output_kind in ('once', 'once-value'):
+                    output = OnceFailingOutput(ValueError if output_kind == 'once-value' else OSError)
+                else:
+                    output = io.StringIO()
                 if output_kind == 'closed':
                     output.close()
             code = error = None
@@ -114,13 +117,15 @@ class CLIOutputTests(unittest.TestCase):
         self.assert_complete(observation)
 
     def test_transient_output_error_is_not_reported_as_success(self):
-        observation = self.exercise(output_kind='once')
-        self.assertIsInstance(observation['error'], OSError)
-        self.assertIs(observation['error'], observation['output_failure'])
-        self.assertEqual(str(observation['error']), 'output temporarily unavailable')
-        self.assertIsNone(observation['code'])
-        self.assertEqual(observation['lines'], [])
-        self.assert_complete(observation)
+        for output_kind, error_type in (('once', OSError), ('once-value', ValueError)):
+            with self.subTest(output_kind=output_kind):
+                observation = self.exercise(output_kind=output_kind)
+                self.assertIsInstance(observation['error'], error_type)
+                self.assertIs(observation['error'], observation['output_failure'])
+                self.assertEqual(str(observation['error']), 'output temporarily unavailable')
+                self.assertIsNone(observation['code'])
+                self.assertEqual(observation['lines'], [])
+                self.assert_complete(observation)
 
     def test_closed_textio_reports_failure_after_components_and_state(self):
         observation = self.exercise(output_kind='closed')
