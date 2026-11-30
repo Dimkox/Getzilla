@@ -1,4 +1,4 @@
-"""Immutable recovery intent; replay and automatic admission remain unavailable."""
+"""Immutable recovery proof and explicit replay; startup does not invoke recovery."""
 from __future__ import annotations
 
 import copy
@@ -81,10 +81,7 @@ def admit(root, ledger, expected, lease):
         agent_recovery.assert_generation_available(ledger, token)
     if len(ledger.get('retired_generations', [])) + len(tokens) > 1024:
         raise ValueError('generation-fence-capacity-exceeded')
-    future = {**ledger, workspace_lease.KEY: lease}
-    raw = (json.dumps(future, ensure_ascii=False, sort_keys=True, indent=2, allow_nan=False) + '\n').encode('utf-8')
-    if len(raw) > 1_048_576:
-        raise ValueError('recovery complete ledger size exceeds readable capacity')
+    capacity({**ledger, workspace_lease.KEY: lease})
     if native_process.status(proof['predecessor']['owner']['process']) != 'absent':
         raise ValueError('recovery predecessor owner absence unconfirmed')
     from .execution import reap_block_reason
@@ -110,3 +107,66 @@ def prepare(root, predecessor, before, workers):
     proof['digest'] = continuity.digest(proof)
     owner = native_owner.observe(root) or workspace_lease._plain_holder(state.current_session())
     return workspace_lease._publish(root, predecessor, owner, before, before, recovery=proof)
+
+
+def capacity(ledger):
+    """Check the exact durable representation, including proof and retained history."""
+    agent_recovery.retired_tokens(ledger)
+    raw = (json.dumps(ledger, ensure_ascii=False, sort_keys=True, indent=2, allow_nan=False) + '\n').encode('utf-8')
+    if len(raw) > 1_048_576:
+        raise ValueError('recovery complete ledger size exceeds readable capacity')
+
+
+def remaining(root, lease, ledger=None, *, complete=False):
+    """Observe original obligations; callers hold locks across any resulting effect."""
+    ledger = agent_recovery._ledger(root) if ledger is None else ledger
+    if ledger.get(workspace_lease.KEY) != lease or workspace_lease.load(root) != lease:
+        raise ValueError('recovery pending lease changed')
+    if not state.current_session():
+        raise ValueError('recovery needs identified startup correlation')
+    workspace_lease._available(lease, native_owner.observe(root))
+    pending = lease['pending']
+    proof, active = pending['recovery'], ledger['active']
+    canonical = state.canonical_route(root, lease['route_id'])
+    if canonical not in (proof['before'], pending['target']):
+        raise ValueError('recovery canonical route changed')
+    workspace_lease._initial_package(root, proof['before'])
+    retired = agent_recovery.retired_tokens(ledger)
+    if active.keys() - proof['workers'].keys():
+        raise ValueError('recovery has additional workers')
+    todo = {}
+    for identifier, original in proof['workers'].items():
+        record, fenced = active.get(identifier), original['generation'] in retired
+        if record is None and fenced:
+            continue
+        if record != original or fenced:
+            raise ValueError('recovery original worker changed or fence missing')
+        todo[identifier] = original
+    if todo and (complete or canonical == pending['target']):
+        raise ValueError('recovery original workers remain incomplete')
+    if len(retired) + len(todo) > 1024:
+        raise ValueError('generation-fence-capacity-exceeded')
+    capacity(ledger)
+    if native_process.status(proof['predecessor']['owner']['process']) != 'absent':
+        raise ValueError('recovery predecessor owner absence unconfirmed')
+    now = agent_lifecycle._now(None)
+    for record in proof['workers'].values():
+        heartbeat = agent_lifecycle._timestamp(record['last_heartbeat_at'])
+        if heartbeat > now or (now - heartbeat).total_seconds() <= 540:
+            raise ValueError('recovery heartbeat not stale or observation unavailable')
+        if any(native_process.status(record['native_binding'][role]) != 'absent' for role in ('owner', 'worker')):
+            raise ValueError('recovery original native absence unconfirmed')
+    from .execution import reap_block_reason
+    reason = reap_block_reason(root, canonical, workspace_wide=True)
+    if reason:
+        raise ValueError(reason)
+    return todo
+
+
+@state.serialized_task
+def replay(root, expected_lease):
+    """Reap exact saved originals, then complete the one existing durable target."""
+    for identifier, record in remaining(root, expected_lease).items():
+        agent_recovery.reap(root, identifier, record['generation'], record['route_id'], record['task_id'],
+                            expected_record=record, expected_lease=expected_lease, workspace_wide=True)
+    return workspace_lease._finish(root, expected_lease)
