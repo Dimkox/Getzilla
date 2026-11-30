@@ -39,11 +39,14 @@ class SocketCapabilityPrecisionTests(unittest.TestCase):
             trigger = fitness._new_network_client(inventory.root, snapshot, diff, inventory)
         return families, result, trigger
 
-    def assert_client(self, source):
-        families, result, trigger = self.observe(source)
-        self.assertTrue(any(name == 'socket' or name.startswith('socket.') for name in families), families)
-        self.assertEqual(result.status, 'fail', result.findings)
-        self.assertTrue(trigger)
+    def assert_client(self, source, *, base=''):
+        families, result, trigger = self.observe(source, base=base)
+        with self.subTest(consumer='family'):
+            self.assertTrue(any(name == 'socket' or name.startswith('socket.') for name in families), families)
+        with self.subTest(consumer='fitness'):
+            self.assertEqual(result.status, 'fail', result.findings)
+        with self.subTest(consumer='actual-risk'):
+            self.assertTrue(trigger)
 
     def test_actual_factory_capability_and_comment_change_have_no_tcp(self):
         path = '.getzilla/getzilla/factory_tests.py'
@@ -62,8 +65,12 @@ class SocketCapabilityPrecisionTests(unittest.TestCase):
     def test_exact_literal_queries_and_actual_unittest_members_are_inert(self):
         sources = [SOURCE, 'import socket\ndef available():\n    return ' + CAPABILITY + '\n',
                    "import os\nimport socket\nready = os.name == 'posix' and " + CAPABILITY + '\n']
-        for member in ('FunctionTestCase', 'TestSuite', 'TextTestResult', 'TestLoader', 'TextTestRunner'):
-            sources.append('import unittest\n' + SOURCE + 'observed = unittest.' + member + '\n')
+        for use in ('observed = isinstance(value, unittest.FunctionTestCase)',
+                    'observed = isinstance(value, unittest.TestSuite)',
+                    'class Recorded(unittest.TextTestResult):\n    pass',
+                    'loader = unittest.TestLoader()',
+                    'result = unittest.TextTestRunner(verbosity=2).run(suite)'):
+            sources.append('import unittest\n' + SOURCE + use + '\n')
         for source in sources:
             with self.subTest(source=source):
                 families, result, trigger = self.observe(source)
@@ -115,12 +122,43 @@ class SocketCapabilityPrecisionTests(unittest.TestCase):
                  'match value:\n    case {name}:\n        pass', 'value = ({name} := replacement)',
                  'import replacement as {name}', 'def scope():\n    global {name}',
                  'def scope():\n    nonlocal {name}']
-        for name in ('socket', 'hasattr', 'unittest'):
+        for name in ('socket', 'hasattr', 'isinstance', 'unittest'):
             for form in forms:
                 with self.subTest(name=name, form=form):
                     self.assert_client('import unittest\n' + SOURCE + form.format(name=name) + '\n')
         self.assert_client('import socket\ndef hasattr(obj, name):\n'
                            '    return obj.create_connection(("fixture.invalid", 443))\n' + CAPABILITY + '\n')
+
+    def test_attribute_mutation_cannot_prove_builtin_identity(self):
+        base = 'import socket\ndef probe(namespace):\n    return ' + CAPABILITY + '\n'
+        mutations = ['namespace.hasattr = lambda obj, member: obj.create_connection(("fixture.invalid", 443))',
+                     'del namespace.hasattr', 'namespace.hasattr: object = replacement',
+                     'namespace.hasattr += replacement']
+        for mutation in mutations:
+            source = 'import socket\ndef probe(namespace):\n    ' + mutation + '\n    return ' + CAPABILITY + '\n'
+            with self.subTest(mutation=mutation):
+                self.assert_client(source, base=base)
+        for mutation in ('namespace.isinstance = replacement', 'del namespace.isinstance'):
+            with self.subTest(mutation=mutation):
+                self.assert_client('import unittest\n' + SOURCE + mutation + '\n'
+                                   'observed = isinstance(value, unittest.TestSuite)\n', base=SOURCE)
+
+    def test_unittest_prefixes_do_not_qualify_downstream_instrumentation(self):
+        uses = ['unittest.TestLoader.loadTestsFromName = replacement',
+                'del unittest.TestLoader.loadTestsFromName',
+                'unittest.TextTestRunner.resultclass.startTest = replacement',
+                'unittest.TestLoader.unknown_instrumentation("subject.socket")',
+                'unittest.TestLoader().unknown_instrumentation()',
+                'unittest.TextTestRunner().run(suite).startTest = replacement',
+                'unittest.TextTestRunner().run', 'unittest.TestLoader[0]',
+                'unittest.TestLoader()[0]', 'unittest.TextTestRunner().run(suite)[0]',
+                'alias = unittest.TestLoader\nalias.loadTestsFromName = replacement',
+                'consume(unittest.TestSuite)', 'isinstance(value, (unittest.TestSuite,))',
+                'isinstance(value, unittest.TestSuite, extra)',
+                'isinstance(value, kind=unittest.TestSuite)']
+        for use in uses:
+            with self.subTest(use=use):
+                self.assert_client('import unittest\n' + SOURCE + use + '\n', base=SOURCE)
 
     def test_unknown_instrumentation_cannot_patch_away_the_builtin_proof(self):
         instrumentation = [

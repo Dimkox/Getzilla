@@ -2068,7 +2068,8 @@ def _capability_only_socket_imports(tree: ast.AST) -> set[str]:
     if 'socket' not in declarations:
         return set()
     events = binding_events(tree)
-    if any(event.name == 'hasattr' for event in events):
+    builtins = {'hasattr', 'isinstance'}
+    if any(event.name in builtins for event in events):
         return set()
     for name in ('socket', 'unittest'):
         bindings = [event for event in events if event.name == name]
@@ -2082,17 +2083,44 @@ def _capability_only_socket_imports(tree: ast.AST) -> set[str]:
     runner_members = {'FunctionTestCase', 'TestSuite', 'TextTestResult', 'TestLoader', 'TextTestRunner'}
     used = False
     for node in nodes:
-        if isinstance(node, (ast.Global, ast.Nonlocal)) and set(node.names) & {'socket', 'hasattr', 'unittest'}:
+        if isinstance(node, (ast.Global, ast.Nonlocal)) and set(node.names) & ({'socket', 'unittest'} | builtins):
+            return set()
+        if (isinstance(node, ast.Attribute) and node.attr in builtins
+                and isinstance(node.ctx, (ast.Store, ast.Del))):
             return set()
         if not isinstance(node, ast.Name):
             continue
         if node.id == 'unittest':
-            # Runner declarations are inert here; arbitrary instrumentation is not.
+            # Admit the factory's type checks, result base and explicit runner calls.
             member = parents.get(node)
             if ('unittest' not in declarations or not isinstance(node.ctx, ast.Load)
                     or not isinstance(member, ast.Attribute) or member.value is not node
                     or not isinstance(member.ctx, ast.Load) or member.attr not in runner_members):
                 return set()
+            use = parents.get(member)
+            if member.attr in {'FunctionTestCase', 'TestSuite'}:
+                if (not isinstance(use, ast.Call) or not isinstance(use.func, ast.Name)
+                        or use.func.id != 'isinstance' or len(use.args) != 2
+                        or use.args[1] is not member or use.keywords):
+                    return set()
+            elif member.attr == 'TextTestResult':
+                if not isinstance(use, ast.ClassDef) or member not in use.bases:
+                    return set()
+            else:
+                if not isinstance(use, ast.Call) or use.func is not member:
+                    return set()
+                continuation = parents.get(use)
+                if isinstance(continuation, ast.Attribute):
+                    if (member.attr != 'TextTestRunner' or continuation.attr != 'run'
+                            or not isinstance(continuation.ctx, ast.Load)):
+                        return set()
+                    call = parents.get(continuation)
+                    if (not isinstance(call, ast.Call) or call.func is not continuation
+                            or len(call.args) != 1 or call.keywords):
+                        return set()
+                    continuation = parents.get(call)
+                if isinstance(continuation, (ast.Attribute, ast.Subscript)):
+                    return set()
         elif node.id == 'socket':
             call = parents.get(node)
             if (not isinstance(node.ctx, ast.Load) or not isinstance(call, ast.Call)
