@@ -266,7 +266,9 @@ with journal.session(root,'owned-architecture') as run:
   if run.writer.generation>journal.SEGMENTS:
    break
  with journal.span('arch-demand-head-owned',stage='action',location=('tests/owned.py',1)):
-  (root/'ready').write_text(run.relative_index)
+  ready = root/'ready.tmp'
+  ready.write_text(run.relative_index)
+  ready.replace(root/'ready')
   time.sleep(30)
 '''
         process = subprocess.Popen([sys.executable, '-I', '-S', '-B', '-c', source, str(ROOT/'.getzilla'), str(root)],
