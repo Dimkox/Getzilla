@@ -160,7 +160,11 @@ child ID in the worker ledger. Tool, post and stop hooks resolve that fixed issu
 generation; native payloads need no manual generation field. Resume or epoch
 changes cannot refresh the enrollment, and a replayed Start cannot reuse its
 tuple. Stop retains tombstones; the map refuses new starts at 512 entries or
-256 KiB without evicting old bindings. A missing required map also refuses.
+256 KiB without evicting old bindings. Its required retained-entry count rejects
+a missing, empty or shortened map. This is local consistency checking, not proof
+against an actor able to rewrite all local state. Generated Codex hooks include
+Getzilla SubagentStart and SubagentStop alongside the optional Entire callbacks,
+as supported by the [Codex hook contract](https://learn.chatgpt.com/docs/hooks).
 Explicit manual workflows keep their supplied generation. Old-epoch heartbeat,
 ACK, resume, terminal reports and execution events are refused.
 Execution callers retain their real transport diagnostic. Existing grants survive

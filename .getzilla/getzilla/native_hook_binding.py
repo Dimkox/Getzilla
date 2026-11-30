@@ -58,9 +58,11 @@ def _entries(root, ledger):
             raise ValueError('required-native-child-enrollment-missing')
         return {}
     envelope = ledger[KEY]
-    if (ledger.get(REQUIRED) is not True or type(envelope) is not dict or set(envelope) != {'version', 'entries'}
+    if (type(ledger.get(REQUIRED)) is not int or ledger[REQUIRED] < 1
+            or type(envelope) is not dict or set(envelope) != {'version', 'entries'}
             or type(envelope['version']) is not int or envelope['version'] != 1
             or type(envelope['entries']) is not dict or len(envelope['entries']) > MAX_BINDINGS
+            or len(envelope['entries']) != ledger[REQUIRED]
             or len(json.dumps(envelope, ensure_ascii=False).encode('utf-8')) > MAX_BYTES):
         raise ValueError('native-child-enrollment-unavailable')
     for key, entry in envelope['entries'].items():
@@ -94,7 +96,7 @@ def enroll(root, ledger, route, record, native_instance):
         **{field: record[field] for field in ('authority_epoch', 'route_id', 'task_id', 'generation')},
     }}
     ledger[KEY] = {'version': 1, 'entries': entries}
-    ledger[REQUIRED] = True
+    ledger[REQUIRED] = len(entries)
     _entries(root, ledger)
     record['native_instance'] = key
 

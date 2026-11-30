@@ -102,6 +102,43 @@ class NativeChildHookTests(unittest.TestCase):
         self.assert_fenced()
         self.start(agent_id='fresh-native-child')
 
+    @unittest.skipIf(os.name == 'nt', 'exercises the generated POSIX command launcher')
+    def test_configured_codex_child_lifecycle_needs_no_manual_generation(self):
+        hooks = json.loads((PROJECT / '.codex/hooks.json').read_text())['hooks']
+        tools = self.root / 'controlled-bin'
+        tools.mkdir()
+        shell = shutil.which('sh')
+        self.assertIsNotNone(shell)
+        for name, executable in (('sh', shell), ('python3', sys.executable)):
+            (tools / name).symlink_to(executable)
+        environment = {**os.environ, 'PATH': str(tools)}
+
+        def configured(event):
+            outputs = []
+            payload = {**self.payload, 'hook_event_name': event}
+            for group in hooks.get(event, []):
+                for hook in group['hooks']:
+                    process = subprocess.run([shell, '-c', hook['command']], cwd=self.root,
+                                             env=environment, input=json.dumps(payload),
+                                             capture_output=True, text=True, timeout=15, check=False)
+                    self.assertEqual(process.returncode, 0, process.stderr)
+                    if process.stdout.strip():
+                        outputs.append(json.loads(process.stdout))
+            return outputs
+
+        self.assertNotIn('generation', self.payload)
+        configured('SubagentStart')
+        self.assertIn('native-child', state.get_agent_state(self.root)['active'])
+        self.assertEqual(configured('PreToolUse'), [{}])
+        self.assertEqual(state.get_agent_state(self.root)['active']['native-child']['activity'], 'tool')
+        configured('PostToolUse')
+        self.assertEqual(state.get_agent_state(self.root)['active']['native-child']['activity'], 'idle')
+        configured('SubagentStop')
+        self.assertNotIn('native-child', state.get_agent_state(self.root)['active'])
+        before = self.ledger()
+        self.assertEqual(configured('PreToolUse')[0]['hookSpecificOutput']['permissionDecision'], 'deny')
+        self.assertEqual(self.ledger(), before)
+
     def test_resume_cannot_refresh_native_enrollment_even_with_current_payload_token(self):
         record = self.start()
         requested = self.event(record, 'interrupt-request')
@@ -208,6 +245,27 @@ class NativeChildHookTests(unittest.TestCase):
         before = self.ledger()
         self.assertNotIn('hookSpecificOutput', self.hook('SubagentStart'))
         self.assertEqual(self.ledger(), before)
+
+    def test_empty_or_partially_lost_tombstones_cannot_reenroll_old_child(self):
+        self.start()
+        self.hook('SubagentStop')
+        self.start(agent_id='second-child')
+        self.hook('SubagentStop', payload={**self.payload, 'agent_id': 'second-child'})
+        original = state.get_agent_state(self.root)
+        entries = original['native_hook_bindings']['entries']
+        self.assertEqual(len(entries), 2)
+        partial = {key: entry for key, entry in entries.items() if entry['agent_id'] == 'second-child'}
+        for label, retained in (('empty', {}), ('partial', partial)):
+            with self.subTest(label=label):
+                damaged = copy.deepcopy(original)
+                damaged['native_hook_bindings']['entries'] = retained
+                state.durable_json(self.root, state.agent_state_path(self.root), damaged)
+                before = self.ledger()
+                response = self.hook('SubagentStart')
+                tool = self.hook('PreToolUse')
+                self.assertNotIn('hookSpecificOutput', response)
+                self.assertEqual(tool.get('hookSpecificOutput', {}).get('permissionDecision'), 'deny')
+                self.assertEqual(self.ledger(), before)
 
     def test_unleased_legacy_hook_flow_remains_available(self):
         legacy = self.root / 'legacy'
