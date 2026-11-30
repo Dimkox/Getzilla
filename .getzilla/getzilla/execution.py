@@ -597,8 +597,12 @@ def _control_view(registry, route):
             'evidence_authority': False}
 
 
-def reap_block_reason(root, route):
+def reap_block_reason(root, route, *, workspace_wide=False):
     """Read known attempts without clearing stop or asserting global quiescence."""
+    if route is None:
+        if not workspace_wide:
+            return 'execution-store-unavailable'
+        route = {}
     try:
         try:
             registry = store.load_registry(root)
@@ -609,7 +613,7 @@ def reap_block_reason(root, route):
         if 'execution_store_required' in route:
             _required_registry(root, route, registry)
         for record in registry['records'].values():
-            if record['owner']['logical_task_id'] == continuity.task_identity(route) and (
+            if (workspace_wide or record['owner']['logical_task_id'] == continuity.task_identity(route)) and (
                     record['execution_status'] not in store.TERMINAL
                     or record['cleanup_status'] not in {'confirmed', 'not_required'}
                     or record['operation_outcome'] == 'unknown'):
