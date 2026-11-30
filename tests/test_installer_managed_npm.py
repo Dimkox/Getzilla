@@ -9,6 +9,7 @@ import tarfile
 import tempfile
 import unittest
 from pathlib import Path
+from urllib.error import HTTPError
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / '.getzilla'))
@@ -97,3 +98,102 @@ class ManagedNpmTests(unittest.TestCase):
             managed_npm.install_agent(target, self.root, self.root/'node', self.root/'npm',
                                       command='qwen', fetch=fetch, run=run)
         self.assertEqual(result.read_bytes(), previous)
+
+    def codex_fixture(self):
+        name, version, alias = '@openai/codex', '0.172.0', '@openai/codex-linux-x64'
+        wrapper = {'name': name, 'version': version, 'bin': {'codex': 'bin/codex.js'},
+                   'optionalDependencies': {alias: 'npm:'+name+'@'+version+'-linux-x64'}}
+        bodies = {version: self.archive(wrapper, {'bin/codex.js': b'inert wrapper'}),
+                  version+'-linux-x64': self.archive({'name': name, 'version': version+'-linux-x64'},
+                                                    {'vendor/codex': b'inert platform binary'})}
+        metadata = {v: {'name': name, 'version': v, 'dist': {
+            'tarball': 'https://registry.npmjs.org/@openai/codex/-/codex-'+v+'.tgz',
+            'integrity': 'sha512-'+base64.b64encode(hashlib.sha512(raw).digest()).decode()}}
+            for v, raw in bodies.items()}
+        target = latest_releases.Target(name, version, metadata[version]['dist']['tarball'],
+                                       integrity=metadata[version]['dist']['integrity'])
+        state = {'requests': [], 'commands': [], 'direct': {}, 'alias': {}, 'metadata': {},
+                 'audit_code': 0, 'actual': 'codex-cli '+version, 'corrupt': False}
+
+        def run(command, cwd=None, **kwargs):
+            state['commands'].append(command)
+            if '--package-lock-only' in command:
+                direct = {'version': version, 'resolved': target.url, 'integrity': target.integrity, **state['direct']}
+                row = {'name': name, 'version': version+'-linux-x64',
+                       'resolved': metadata[version+'-linux-x64']['dist']['tarball'],
+                       'integrity': metadata[version+'-linux-x64']['dist']['integrity'], **state['alias']}
+                (cwd/'package-lock.json').write_text(json.dumps({'lockfileVersion': 3, 'packages': {
+                    '': {'dependencies': {name: version}}, 'node_modules/'+name: direct,
+                    'node_modules/'+alias: row}}), encoding='utf-8')
+            elif 'ci' in command:
+                directory = cwd/'node_modules'/name
+                (directory/'bin').mkdir(parents=True)
+                (directory/'package.json').write_text(json.dumps(wrapper), encoding='utf-8')
+                (directory/'bin/codex.js').write_bytes(b'inert wrapper')
+            code = state['audit_code'] if 'signatures' in command else 0
+            return subprocess.CompletedProcess(command, code, state['actual'], 'fixture audit refusal' if code else '')
+
+        def fetch(url):
+            state['requests'].append(url)
+            for v, row in metadata.items():
+                if url == row['dist']['tarball']:
+                    return b'changed archive' if state['corrupt'] else bodies[v]
+                if url == 'https://registry.npmjs.org/@openai%2Fcodex/'+v:
+                    return json.dumps({**row, **state['metadata']}).encode()
+            raise HTTPError(url, 404, 'unknown fixture publication', {}, None)
+
+        def install():
+            return managed_npm.install_agent(target, self.root, self.root/'node', self.root/'npm',
+                                             command='codex', fetch=fetch, run=run)
+        return state, install
+
+    def test_codex_platform_alias_uses_exact_locked_publication(self):
+        state, install = self.codex_fixture()
+        try:
+            result = install()
+        except HTTPError as exc:
+            self.fail(f'locked platform alias was requested as a separate publication: HTTP {exc.code}')
+        self.assertTrue(result.is_file())
+        self.assertEqual(state['requests'], [
+            'https://registry.npmjs.org/@openai%2Fcodex/0.172.0',
+            'https://registry.npmjs.org/@openai/codex/-/codex-0.172.0.tgz',
+            'https://registry.npmjs.org/@openai%2Fcodex/0.172.0-linux-x64',
+            'https://registry.npmjs.org/@openai/codex/-/codex-0.172.0-linux-x64.tgz'])
+        self.assertTrue(any('ci' in cmd and '--offline' in cmd and '--ignore-scripts' in cmd for cmd in state['commands']))
+        self.assertTrue(any('signatures' in cmd for cmd in state['commands']))
+
+    def test_codex_direct_target_identity_is_checked_before_dependency_requests(self):
+        for field, value in (('name', '@other/codex'), ('resolved', 'https://registry.npmjs.org/other.tgz')):
+            with self.subTest(field=field):
+                state, install = self.codex_fixture()
+                state['direct'][field] = value
+                with self.assertRaisesRegex(ValueError, 'direct lock'):
+                    install()
+                self.assertEqual(state['requests'], [])
+
+    def test_codex_invalid_alias_identity_never_falls_back_or_resolves_latest(self):
+        invalid = [('name', value) for value in (None, 42, '', '../codex', '@openai/codex?x')]
+        invalid += [('version', value) for value in (None, 42, '', 'latest', '^0.172.0', '0.172')]
+        for field, value in invalid:
+            with self.subTest(field=field, value=value):
+                state, install = self.codex_fixture()
+                state['alias'][field] = value
+                with self.assertRaises(ValueError):
+                    install()
+                self.assertFalse(any('codex-linux-x64/' in url or url.endswith('/latest') for url in state['requests']))
+                self.assertFalse(any('ci' in cmd for cmd in state['commands']))
+
+    def test_codex_verified_closure_failures_preserve_published_command(self):
+        previous = managed_npm.publish_command(self.root, 'codex', [str(self.root/'previous-codex')])
+        content = previous.read_bytes()
+        cases = [('alias', {'resolved': 'https://registry.npmjs.org/other.tgz'}),
+                 ('alias', {'integrity': 'sha512-'+base64.b64encode(b'0'*64).decode()}),
+                 ('metadata', {'name': '@other/codex'}), ('metadata', {'version': '0.171.0'}),
+                 ('corrupt', True), ('audit_code', 1), ('actual', 'codex-cli 0.171.0')]
+        for field, value in cases:
+            with self.subTest(field=field, value=value):
+                state, install = self.codex_fixture()
+                state[field] = value
+                with self.assertRaises(ValueError):
+                    install()
+                self.assertEqual(previous.read_bytes(), content)

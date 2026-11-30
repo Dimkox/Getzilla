@@ -104,7 +104,8 @@ def install_agent(target: Target, root: Path, node: Path, npm: Path, *, command:
     if lock['packages'].get('', {}).get('dependencies') != package['dependencies']:
         raise ValueError('agent lock selected a different direct target')
     direct = lock['packages'].get('node_modules/'+target.component, {})
-    if direct.get('version') != target.version or direct.get('integrity') != target.integrity:
+    if (direct.get('name', target.component) != target.component or direct.get('version') != target.version
+            or direct.get('resolved') != target.url or direct.get('integrity') != target.integrity):
         raise ValueError('agent direct lock identity/integrity differs from fresh target')
     artifacts = stage/'verified-tarballs'
     artifacts.mkdir(mode=0o700)
@@ -112,8 +113,11 @@ def install_agent(target: Target, root: Path, node: Path, npm: Path, *, command:
     for i, (name, row) in enumerate(lock['packages'].items()):
         if name == '':
             continue
-        package_name = name.rsplit('node_modules/', 1)[-1]
-        selected = npm_release(package_name, fetch, version=row.get('version'))
+        package_name = row.get('name', name.rsplit('node_modules/', 1)[-1])
+        version = row.get('version')
+        if type(package_name) is not str or type(version) is not str or not version:
+            raise ValueError('invalid locked npm publication identity/version')
+        selected = npm_release(package_name, fetch, version=version)
         if selected.url != row.get('resolved') or selected.integrity != row.get('integrity'):
             raise ValueError('agent dependency origin/integrity differs from official exact registry metadata')
         raw = fetch(selected.url)
