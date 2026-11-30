@@ -304,8 +304,7 @@ def main(
         artifact_broker=artifact_broker,
         snapshot_broker=snapshot_broker,
         landing_service=landing_service,
-        product_profile=profile if all(profile[:4]) else None,
-        product_evidence=product_evidence,
+        **({"product_profile": profile, "product_evidence": product_evidence} if any(profile) else {}),
         **({'access_sources': access_sources, 'access_destinations': access_destinations}
            if access_sources is not None or access_destinations is not None else {}),
     )
