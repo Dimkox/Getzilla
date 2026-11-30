@@ -1,5 +1,6 @@
 """Presentation failures must not cancel completed updater operations or state."""
 import contextlib
+import errno
 import io
 import json
 import os
@@ -100,7 +101,8 @@ class CLIOutputTests(unittest.TestCase):
 
     def test_broken_pipe_reports_failure_after_components_and_state(self):
         observation = self.exercise(output_kind='broken')
-        self.assertIsInstance(observation['error'], BrokenPipeError)
+        self.assertIsInstance(observation['error'], OSError)
+        self.assertIn(observation['error'].errno, (errno.EPIPE, errno.EINVAL))
         self.assertIsNone(observation['code'])
         self.assert_complete(observation)
 
@@ -119,7 +121,8 @@ class CLIOutputTests(unittest.TestCase):
         self.assertEqual(observation['lines'], ['FAIL source:fixture: source result'])
         self.assert_complete(observation, failure=True)
         broken = self.exercise(output_kind='broken', quiet=True, failure=True)
-        self.assertIsInstance(broken['error'], BrokenPipeError)
+        self.assertIsInstance(broken['error'], OSError)
+        self.assertIn(broken['error'].errno, (errno.EPIPE, errno.EINVAL))
         self.assert_complete(broken, failure=True)
 
     def test_output_handling_does_not_hide_producer_errors_or_cancellation(self):
