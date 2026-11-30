@@ -36,26 +36,38 @@ def _identity(value: os.stat_result) -> tuple:
 def _command(binary: str) -> tuple[list[str], str | None]:
     """Bypass npm batch shims and the v5 Node process that spawns the scanner."""
     shim = Path(binary)
-    if shim.suffix.lower() not in {'.cmd', '.bat'}:
+    batch = shim.suffix.lower() in {'.cmd', '.bat'}
+    if batch:
+        modules = shim.parent.parent if shim.parent.name.lower() == '.bin' else shim.parent/'node_modules'
+    else:
         entry = shim.resolve()
-        if entry.name == 'run-jscpd.js' and entry.parent.name == 'jscpd':
-            package = entry.parent
-            manifest = jscpd_manifest(package)
-            native = native_jscpd_entry(package, manifest,
-                                        platform.system().lower(), platform.machine())
-            return [str(native)], manifest['version']
-        return [binary], None
-    modules = shim.parent.parent if shim.parent.name.lower() == '.bin' else shim.parent/'node_modules'
+        if shim.parent.name == '.bin' and shim.parent.parent.name == 'node_modules':
+            modules = shim.parent.parent
+        else:
+            # Identify an npm tree before interpreting its entry name. Keep the
+            # named link target as well as the resolved target for linked packages.
+            target = Path(os.path.abspath(shim.parent/shim.readlink())) if shim.is_symlink() else entry
+            modules = next((parent for path in (target, entry) for parent in path.parents
+                            if parent.name == 'node_modules'), None)
+            if modules is None:
+                return [binary], None
     package = modules/'jscpd'
     manifest = jscpd_manifest(package)
     if native_jscpd_version(manifest.get('version')):
-        native = native_jscpd_entry(package, manifest, 'windows', platform.machine())
+        system = 'windows' if batch else platform.system().lower()
+        native = native_jscpd_entry(package, manifest, system, platform.machine())
+        if not batch and entry not in {(package/'run-jscpd.js').resolve(), native.resolve()}:
+            raise ValueError('unsupported jscpd npm launcher')
         return [str(native)], manifest['version']
+    if not batch and entry != (package/'bin/jscpd').resolve():
+        raise ValueError('unsupported jscpd npm launcher')
     entry = package/'bin/jscpd'
     if (manifest.get('name') != 'jscpd' or manifest.get('version') != JSCPD_LEGACY
             or manifest.get('bin') != {'jscpd': './bin/jscpd'}
             or entry.parent.is_symlink() or entry.is_symlink() or not entry.is_file()):
         raise ValueError('unsupported jscpd batch shim installation')
+    if not batch:
+        return [str(entry)], JSCPD_LEGACY
     node = find_tool('node')
     if (not node or Path(node).suffix.lower() not in {'', '.exe'} or not Path(node).is_file()
             or Path(node).resolve().suffix.lower() not in {'', '.exe'}):

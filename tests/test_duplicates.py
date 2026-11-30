@@ -191,6 +191,55 @@ class DuplicateTests(unittest.TestCase):
         result = self._scan(lambda p, cwd: p['duplicates'][0].update(tokens='13'), banner='jscpd 5.4.4')
         self.assertEqual(result['status'], 'partial', result)
 
+    @unittest.skipIf(sys.platform == 'win32', 'POSIX npm symlink layouts')
+    def test_posix_npm_launchers_are_qualified_before_execution(self):
+        from getzilla import duplicates
+        for local in (True, False):
+            with self.subTest(local=local), tempfile.TemporaryDirectory() as temporary:
+                root = Path(temporary)
+                modules = (root if local else root/'lib')/'node_modules'
+                package = modules/'jscpd'
+                package.mkdir(parents=True)
+                shim = (modules/'.bin' if local else root/'bin')/'jscpd'
+                shim.parent.mkdir()
+                platform = 'jscpd-linux-x64-gnu'
+                manifest = {'name': 'jscpd', 'version': '5.4.4', 'bin': {'jscpd': 'future-launcher.js'},
+                            'optionalDependencies': {platform: '5.4.4'}}
+                meta = package/'package.json'
+                meta.write_text(json.dumps(manifest))
+                future = package/'future-launcher.js'
+                future.touch()
+                shim.symlink_to(future)
+                with mock.patch.object(duplicates, 'find_tool', return_value=str(shim)), \
+                        mock.patch.object(duplicates, '_execute', return_value=(0, 'jscpd 5.4.3')) as run:
+                    result = duplicates.scan(root)
+                    self.assertEqual(result['status'], 'unavailable', result)
+                    run.assert_not_called()
+                shim.unlink()
+                launcher = package/'run-jscpd.js'
+                launcher.touch()
+                shim.symlink_to(launcher)
+                manifest['bin']['jscpd'] = launcher.name
+                meta.write_text(json.dumps(manifest))
+                native = modules/platform/'bin/jscpd'
+                native.parent.mkdir(parents=True)
+                native.touch()
+                (modules/platform/'package.json').write_text(json.dumps({'name': platform, 'version': '5.4.4'}))
+                with mock.patch('platform.system', return_value='Linux'), mock.patch('platform.machine', return_value='x64'):
+                    self.assertEqual(duplicates._command(str(shim)), ([str(native)], '5.4.4'))
+                    self.assertEqual(duplicates._command(str(native)), ([str(native)], '5.4.4'))
+                    shim.unlink()
+                    shim.symlink_to(future)
+                    with self.assertRaises(ValueError):
+                        duplicates._command(str(shim))
+                shim.unlink()
+                legacy = package/'bin/jscpd'
+                legacy.parent.mkdir()
+                legacy.touch()
+                shim.symlink_to(legacy)
+                meta.write_text(json.dumps({'name': 'jscpd', 'version': '4.0.5', 'bin': {'jscpd': './bin/jscpd'}}))
+                self.assertEqual(duplicates._command(str(shim)), ([str(legacy)], '4.0.5'))
+
     def test_windows_npm_v5_uses_official_native_binary(self):
         from getzilla import duplicates
         with tempfile.TemporaryDirectory() as temporary:
