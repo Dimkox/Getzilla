@@ -1,6 +1,8 @@
-"""Updater progress, size-aware deadlines and a bounded per-run URL cache."""
+"""Updater progress, size-aware deadlines and complete release responses."""
 import builtins
 import contextlib
+import gzip
+import http.client
 import io
 import json
 import os
@@ -34,6 +36,16 @@ def clock(*values, then):
     return lambda: next(items, then)
 
 
+def http_response(body, declared, encoding, url):
+    raw = (f'HTTP/1.1 200 OK\r\nContent-Length: {declared}\r\nContent-Encoding: {encoding}\r\n\r\n'
+           .encode('ascii') + body)
+    sock = mock.Mock(makefile=mock.Mock(return_value=io.BytesIO(raw)))
+    response = http.client.HTTPResponse(sock)
+    response.begin()
+    response.url = url
+    return response
+
+
 class DeadlineTests(unittest.TestCase):
     def fetch(self, headers, now, url=NODE, body=b'archive bytes'):
         response = Response(body, headers, url)
@@ -47,14 +59,39 @@ class DeadlineTests(unittest.TestCase):
             self.fetch({'Content-Encoding': 'identity'}, 61)
 
     def test_declared_archive_gets_time_at_the_floor_rate(self):
-        declared = 50 * MIB
+        body = b'x' * MIB
+        declared = len(body)
         deadline = release_transport.transfer_deadline(60, declared)
         self.assertEqual(deadline, 60 + declared / release_transport.MIN_TRANSFER_RATE)
         headers = {'Content-Encoding': 'identity', 'Content-Length': str(declared)}
-        # 100 s is past the old fixed 60 s, but inside the time for a 50 MiB body.
-        self.assertEqual(self.fetch(headers, 100), b'archive bytes')
-        with self.assertRaisesRegex(ValueError, rf'exceeded total deadline: 0\.0 of 50\.0 MiB in {deadline:.0f} s'):
+        # A complete 1 MiB body gets 64 s, beyond the old fixed 60 s limit.
+        self.assertEqual(self.fetch(headers, 61, body=body), body)
+        with self.assertRaisesRegex(ValueError, rf'exceeded total deadline: 0\.0 of 1\.0 MiB in {deadline:.0f} s'):
             self.fetch(headers, deadline + 1)
+
+    def test_short_stdlib_http_response_fails_before_success(self):
+        for url, encoding, wire in ((NODE, 'identity', b'ab'),
+                ('https://pypi.org/pypi/owned/json', 'gzip', gzip.compress(b'{}'))):
+            response = http_response(wire, len(wire) + 2, encoding, url)
+            stream = io.StringIO()
+            progress = release_transport.TransferProgress(stream, clock=clock(0, then=3))
+            with self.subTest(encoding=encoding), release_transport.reporting(progress), \
+                    mock.patch.object(release_transport._RELEASE_OPENER, 'open', return_value=response), \
+                    mock.patch('socket.create_connection', side_effect=AssertionError('network forbidden')):
+                with self.assertRaisesRegex(ValueError, 'incomplete upstream release response'):
+                    release_transport._release_fetch(url)
+                self.assertTrue(response.closed)
+                self.assertIn('     !! ', stream.getvalue())
+                self.assertNotIn('     ok ', stream.getvalue())
+
+    def test_complete_gzip_declares_wire_length_not_decoded_length(self):
+        body = b'{}' * 4096
+        wire = gzip.compress(body)
+        self.assertNotEqual(len(wire), len(body))
+        url = 'https://pypi.org/pypi/owned/json'
+        response = http_response(wire, len(wire), 'gzip', url)
+        with mock.patch.object(release_transport._RELEASE_OPENER, 'open', return_value=response):
+            self.assertEqual(release_transport._release_fetch(url), body)
 
     def test_declared_length_above_the_byte_bound_is_refused_before_reading(self):
         url = 'https://registry.npmjs.org/owned'
@@ -110,16 +147,16 @@ class ProgressTests(unittest.TestCase):
     def test_transfer_shows_ticks_and_the_end_of_a_long_download(self):
         stream, now = io.StringIO(), [0.0]
         progress = release_transport.TransferProgress(stream, interval=5, clock=lambda: now[0])
-        transfer = progress.transfer(NODE, 10 * MIB, 100)
+        transfer = progress.transfer(NODE, 4 * MIB, 100)
         for second in (1, 6, 7, 12):
             now[0] = second
             transfer.advance(MIB)
         transfer.finish()
         lines = stream.getvalue().splitlines()
         self.assertEqual(lines, [
-            '     .. nodejs.org node-v1.0.0-linux-x64.tar.gz 2.0/10.0 MiB, 0.33 MiB/s, 6 s, limit 100 s',
-            '     .. nodejs.org node-v1.0.0-linux-x64.tar.gz 4.0/10.0 MiB, 0.33 MiB/s, 12 s, limit 100 s',
-            '     ok nodejs.org node-v1.0.0-linux-x64.tar.gz 4.0/10.0 MiB, 0.33 MiB/s, 12 s',
+            '     .. nodejs.org node-v1.0.0-linux-x64.tar.gz 2.0/4.0 MiB, 0.33 MiB/s, 6 s, limit 100 s',
+            '     .. nodejs.org node-v1.0.0-linux-x64.tar.gz 4.0/4.0 MiB, 0.33 MiB/s, 12 s, limit 100 s',
+            '     ok nodejs.org node-v1.0.0-linux-x64.tar.gz 4.0/4.0 MiB, 0.33 MiB/s, 12 s',
         ])
 
     def test_quick_success_is_silent_and_a_stop_is_shown(self):
@@ -138,45 +175,6 @@ class ProgressTests(unittest.TestCase):
             release_transport.progress_step('agent:qwen')
         release_transport.progress_step('silent again')
         self.assertRegex(stream.getvalue(), r'^\d\d:\d\d:\d\d -> agent:qwen\n$')
-
-
-class OncePerRunTests(unittest.TestCase):
-    def test_success_and_failure_are_requested_once(self):
-        calls = []
-
-        def fetch(url):
-            calls.append(url)
-            if url.endswith('slow'):
-                raise ValueError('upstream release response exceeded total deadline')
-            return b'body'
-
-        once = updater._OncePerRun(fetch)
-        self.assertEqual([once('https://x/ok'), once('https://x/ok')], [b'body', b'body'])
-        for _ in range(2):
-            with self.assertRaisesRegex(ValueError, 'deadline'):
-                once('https://x/slow')
-        self.assertEqual(calls, ['https://x/ok', 'https://x/slow'])
-
-    def test_large_bodies_are_not_kept(self):
-        fetch = mock.Mock(return_value=b'12345')
-        once = updater._OncePerRun(fetch)
-        with mock.patch.object(updater._OncePerRun, 'MAX_BODY', 4):
-            once('https://x/big')
-            once('https://x/big')
-        self.assertEqual(fetch.call_count, 2)
-
-    def test_run_all_shares_one_transport_between_steps(self):
-        seen = []
-        record = lambda *a, fetch=None, **k: seen.append(fetch) or []  # noqa: E731
-        with mock.patch.object(updater, 'update_agents', side_effect=record), \
-                mock.patch.object(updater, 'update_sources', side_effect=record), \
-                mock.patch.object(updater, 'update_jscpd', side_effect=record), \
-                mock.patch.object(updater, 'update_osv', return_value=[]), \
-                mock.patch.object(updater, 'update_opengrep', side_effect=lambda fetch, *a, **k: seen.append(fetch) or []):
-            updater.run_all(Path(tempfile.gettempdir()))
-        self.assertEqual(len(seen), 4)
-        self.assertIsInstance(seen[0], updater._OncePerRun)
-        self.assertTrue(all(item is seen[0] for item in seen))
 
 
 class MainOutputTests(unittest.TestCase):

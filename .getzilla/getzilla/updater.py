@@ -95,40 +95,6 @@ Assets = Mapping[tuple[str, str], tuple[str, str]]
 Report = Callable[[Result], None]
 
 
-class _OncePerRun:
-    """Reuse bounded bodies and failures within one update run.
-
-    Agents share cached release responses. Bodies above 64 MiB or beyond the
-    256 MiB retained total stay uncached and can be downloaded again. Failures
-    are retained too, so a failing URL costs its deadline once per run.
-    The next run asks upstream again.
-    """
-
-    MAX_BODY = 64 * 1024 * 1024
-    MAX_TOTAL = 256 * 1024 * 1024
-
-    def __init__(self, fetch: Fetch):
-        self._fetch = fetch
-        self._bodies: dict[str, bytes] = {}
-        self._failures: dict[str, Exception] = {}
-        self._total = 0
-
-    def __call__(self, url: str) -> bytes:
-        if url in self._bodies:
-            return self._bodies[url]
-        if url in self._failures:
-            raise self._failures[url]
-        try:
-            body = self._fetch(url)
-        except Exception as exc:  # noqa: BLE001 - kept for this run, re-raised unchanged
-            self._failures[url] = exc
-            raise
-        if isinstance(body, bytes) and len(body) <= self.MAX_BODY and self._total + len(body) <= self.MAX_TOTAL:
-            self._bodies[url] = body
-            self._total += len(body)
-        return body
-
-
 def _emit(report: Report | None, results: list[Result]) -> list[Result]:
     if report is not None:
         for item in results:
@@ -386,8 +352,7 @@ def run_all(root: Path, *, run: Runner = _default_runner, fetch: Fetch = _defaul
     if mirror is not None:
         return _run_from_mirror(root, mirror, run=run, which=which, components=components)
     wanted = set(components or ('agents', 'sources', 'osv', 'opengrep', 'jscpd', 'baseline'))
-    # Share the bounded release cache across the run: see _OncePerRun.
-    release = _OncePerRun(_release_fetch) if fetch is _default_fetch else fetch
+    release = _release_fetch if fetch is _default_fetch else fetch
     results: list[Result] = []
     if 'agents' in wanted:
         results += update_agents(run, which, root=root, fetch=release, report=report)

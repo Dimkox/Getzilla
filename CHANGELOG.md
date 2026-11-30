@@ -6,7 +6,7 @@
 - **Unreleased change after v2.3.1.** `getzilla_update.py` on a slow link:
   - each result line prints when it is ready; steps and downloads longer than 2 s show on stderr with size, speed and time limit; a summary groups the FAIL reasons; `--quiet` keeps the old output;
   - a release or OSV download gets its fixed limit (60 s or 80 s) plus its declared `Content-Length` at 256 KiB/s, so a 50 MiB Node archive no longer fails at 60 s on a 1 MiB/s link; a declared length above the byte bound is refused before the body is read;
-  - one run caches release bodies up to 64 MiB each and 256 MiB total, plus failures; uncached bodies may be downloaded again;
+  - release transfers report success only when received wire bytes match the declared length, including compressed metadata;
   - the entrypoint runs again under Getzilla's `.venv` like `getzilla_verify.py`, so `python3 scripts/getzilla_update.py` passes the `python-environment` check;
   - the OSV budget message names the real budget (it said 90 s for an 80 s limit).
 - Security is **UNVERIFIED** for a release admitted with the temporary security-expanded waiver (#456, expires 2026-12-08 00:00 UTC). Deferred coverage includes OSV, licenses, OCI and Python artifacts.

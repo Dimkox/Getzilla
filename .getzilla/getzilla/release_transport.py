@@ -265,6 +265,8 @@ def _release_fetch(url: str) -> bytes:
                 chunks.append(body)
             if decoder and (not decoder.eof or decoder.unused_data):
                 raise ValueError('truncated/trailing compressed release metadata')
+            if declared is not None and wire != declared:
+                raise ValueError('incomplete upstream release response')
         except Exception as exc:  # noqa: BLE001 - show the stop, then re-raise unchanged
             transfer.finish(str(exc)[:120])
             raise
