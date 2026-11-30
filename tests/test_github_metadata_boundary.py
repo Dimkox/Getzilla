@@ -257,7 +257,7 @@ class InstalledMetadataBoundaryTests(unittest.TestCase):
                 expected = stack / 'getzilla.zip/getzilla/github_metadata.py' if archive else stack / 'getzilla/github_metadata.py'
                 self.assertEqual(Path(record['origin']), expected)
                 self.assertEqual((record['code'], record['stdout'], record['stderr']),
-                                 (1, '', 'metadata-worker-refused\n'))
+                                 (1, '', 'metadata-worker-refused' + os.linesep))
 
     def test_missing_installed_helper_cannot_borrow_checkout_or_foreign_package(self):
         stack = self.base / 'missing/.getzilla'

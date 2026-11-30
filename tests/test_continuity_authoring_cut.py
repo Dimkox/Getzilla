@@ -22,13 +22,24 @@ class ContinuityAuthoringCutTests(unittest.TestCase):
         self.assertLessEqual(path.stat().st_size,34*1024,'continuity still charges writer bodies to readers')
         from getzilla.architecture_fitness import _queue_export_slice
         tree=ast.parse(path.read_text())
-        for reader in ('validate_route','package_documents','context_binding','scope_gaps','receipt_context_current','assert_finishable'):
+        for reader in ('validate_route','package_documents','context_binding','scope_gaps','receipt_context_current','assert_finishable','unavailable_authority_notice'):
             with self.subTest(reader=reader):
                 selected=_queue_export_slice(tree,frozenset({reader}))
                 imports=[alias.name for node in ast.walk(selected) if isinstance(node,(ast.Import,ast.ImportFrom)) for alias in node.names]
                 self.assertNotIn('continuity_authoring',imports)
-        program="import sys;from getzilla import continuity;assert callable(continuity.validate_route);assert 'getzilla.continuity_authoring' not in sys.modules"
+        program="import sys;from getzilla import continuity;assert callable(continuity.validate_route);assert 'getzilla.continuity_authoring' not in sys.modules;assert 'getzilla.continuity_notices' not in sys.modules"
         env=dict(os.environ,PYTHONPATH=str(ROOT/'.getzilla'),PYTHONDONTWRITEBYTECODE='1')
+        result=subprocess.run([sys.executable,'-B','-c',program],env=env,capture_output=True,timeout=10)
+        self.assertEqual(result.returncode,0,result.stderr)
+        program=("import sys,tempfile\nfrom pathlib import Path\n"
+                 "from getzilla import continuity_notices as leaf\n"
+                 "from getzilla import continuity as owner\n"
+                 "assert leaf.continuity is owner\n"
+                 "with tempfile.TemporaryDirectory() as directory:\n"
+                 "    root=Path(directory)\n"
+                 "    assert owner.unavailable_authority_notice(root)==''\n"
+                 "    assert not list(root.iterdir())\n"
+                 "assert 'getzilla.continuity_authoring' not in sys.modules\n")
         result=subprocess.run([sys.executable,'-B','-c',program],env=env,capture_output=True,timeout=10)
         self.assertEqual(result.returncode,0,result.stderr)
 
@@ -50,5 +61,7 @@ class ContinuityAuthoringCutTests(unittest.TestCase):
     def test_policy_source_binding_hashes_actual_new_authoring_source(self):
         from getzilla.verification_policy_source import implementation_source_binding
         binding=implementation_source_binding()
-        expected=hashlib.sha256((ROOT/'.getzilla/getzilla/continuity_authoring.py').read_bytes()).hexdigest()
-        self.assertEqual(binding['continuity_authoring.py'],expected)
+        for name in ('continuity_authoring.py','continuity_notices.py'):
+            with self.subTest(name=name):
+                expected=hashlib.sha256((ROOT/'.getzilla/getzilla'/name).read_bytes()).hexdigest()
+                self.assertEqual(binding[name],expected)

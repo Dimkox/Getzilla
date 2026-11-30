@@ -379,21 +379,8 @@ def context_binding(root: Path, route: dict[str, Any] | None = None, *, discover
 
 
 def unavailable_authority_notice(root: Path) -> str:
-    if not state.route_authority_present(root):
-        return ''
-    from .workspace_lease import load
-    try:
-        lease = load(root)
-        if lease is not None:
-            return (f"Workspace owner: {lease['owner']['name']}. Native lease authority is unavailable; "
-                    'SessionStart can acquire only a released lease or a proven-dead owner. '
-                    'Workers and execution cleanup must be confirmed before transfer.')
-    except (OSError, ValueError):
-        return ('Workspace lease authority unavailable; writes remain blocked. Preserve and repair the original '
-                'state, then use exact --continue ROUTE_ID --session SESSION.')
-    return ('Task authority unavailable; scope remains unresolved. Inspect the canonical records under '
-            '.getzilla/runtime/routes/ and repair the original state; use exact --continue ROUTE_ID '
-            '--session SESSION. Global discovery cannot authorize mutation.')
+    from . import continuity_notices
+    return continuity_notices.unavailable_authority_notice(root)
 
 
 def legacy_evidence_allowed(route: dict[str, Any] | None) -> bool:
