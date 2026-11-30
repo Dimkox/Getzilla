@@ -28,7 +28,12 @@ from .skill_sandbox import MAX_FILES, MAX_FILE_BYTES, MAX_TOTAL_BYTES, OUTPUT_PR
 _SCOPE = contextvars.ContextVar('getzilla_current_workflow_payloads', default=())
 _WORKFLOW_COMPONENTS = ('superpowers', 'bmad', 'spec-kit')
 
-_BMAD_V7 = ('v7.0.0', '43f13e1fb9ac9b7207dcb3d4472b7df36e1c69d9')
+_BMAD_V7 = {
+    ('v7.0.0', '43f13e1fb9ac9b7207dcb3d4472b7df36e1c69d9'):
+        'dfa741372cb56eab3f6c02432ecd39a04900fa323df1ce1743d75849b5e87b5d',
+    ('v7.0.1', '2d4b685ca8aa79c9d660beddca9f018d74ebe9c7'):
+        '7372b50d2908d91d7758f200fef648c0f392c035890c1d24b92793a4a02e1456',
+}
 _BMAD_NOTICES = ('LICENSE', 'CONTRIBUTORS.md', 'TRADEMARK.md')
 _BMAD_DEFAULT_SOURCES = ('skills/core-tools/', 'skills/method/', 'skills/toolsmith/', *_BMAD_NOTICES)
 _BMAD_SKILL_DIRS = {'claude': '.claude/skills', 'qwen': '.qwen/skills', 'grok': '.grok/skills',
@@ -58,7 +63,8 @@ def _payload(component, agent, files, identity):
 def _bmad_v7_payload(source, agent, identity):
     # All skill-relative resources, including scripts and nested samples, are source data.
     inventory = [[path, digest(body)] for path, body in sorted(source.items())]
-    if digest(canonical(inventory)) != 'dfa741372cb56eab3f6c02432ecd39a04900fa323df1ce1743d75849b5e87b5d':
+    expected = _BMAD_V7.get((identity.get('tag'), identity.get('commit')))
+    if digest(canonical(inventory)) != expected:
         raise ValueError('unqualified BMAD source inventory')
     prefix = _BMAD_SKILL_DIRS[agent]
     files = {}
@@ -306,7 +312,7 @@ def _acquire(home, agent, fetch, *, windows=False):
                         metadata_sha256=release['metadata_sha256'])
         if commit == spec['pinned_commit'] and (component != 'bmad' or tag == spec['upstream_tag']):
             payload = baseline_assets.load(component, agent, windows=windows)
-        elif component == 'bmad' and (tag, commit) == _BMAD_V7:
+        elif component == 'bmad' and (tag, commit) in _BMAD_V7:
             source = _source(home, spec['repository'], commit, _BMAD_DEFAULT_SOURCES, version=release['version'])
             payload = _bmad_v7_payload(source, agent, identity)
         elif component == 'superpowers':
@@ -321,7 +327,8 @@ def _acquire(home, agent, fetch, *, windows=False):
             source = _source(home, spec['repository'], commit, ('templates/', 'scripts/', 'workflows/speckit/'), version=release['version'])
             payload = spec_payload(source, agent, release['version'], commit, windows=windows)
         else:
-            raise ValueError(f'{component} {release["version"]}: new native generator format has no qualified closed adapter; no old assets fallback')
+            raise ValueError(f'{component} {release["version"]}: unqualified source identity '
+                             f'tag={tag} commit={commit}; no old assets fallback')
         result[component] = payload, identity
     return result
 

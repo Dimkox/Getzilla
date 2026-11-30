@@ -179,16 +179,33 @@ class RetrievalTraceTests(unittest.TestCase):
         self.assertIn('def answer', packet['text'])
 
     def test_pending_ack_can_be_retried_without_repeating_the_source_query(self):
-        import time
+        from types import SimpleNamespace
+        from getzilla import trace_storage
         self.enroll()
         acknowledge = sprint_lifecycle.ack_delivery
+        ack_results = []
+        logical = [0.0]
+
+        def advance(seconds):
+            logical[0] += seconds
+
+        clock = SimpleNamespace(monotonic=lambda: logical[0], sleep=advance)
 
         def late_ack(*args, **kwargs):
-            time.sleep(0.060)
-            return acknowledge(*args, **kwargs)
+            logical[0] = kwargs['deadline'] + 0.001
+            ack_results.append(acknowledge(*args, **kwargs))
+            return ack_results[-1]
 
-        with patch.object(sprint_lifecycle, 'ack_delivery', side_effect=late_ack):
+        with patch.object(sprint_lifecycle, 'ack_delivery', side_effect=late_ack) as delayed, \
+                patch.object(sprint_lifecycle, 'time', clock), patch.object(trace_storage, 'time', clock), \
+                patch.object(native_local, 'prepare_graph_packet', wraps=native_local.prepare_graph_packet) as query:
             result, packet = self.query()
+        delayed.assert_called_once()
+        self.assertEqual(len(ack_results), 1)
+        self.assertIs(ack_results[0], False)
+        self.assertIs(type(delayed.call_args.args[2]), sprint_lifecycle._Delivery)
+        self.assertGreater(logical[0], delayed.call_args.kwargs['deadline'])
+        self.assertEqual(query.call_count, 1)
         self.assertEqual(result['status'], 'issued')
         self.assertFalse(result['trace_observation_delivered'])
         operation = packet['trace_operation_id']
@@ -197,15 +214,34 @@ class RetrievalTraceTests(unittest.TestCase):
             return reconstruct(load_local(self.root)['events'], operation, '2099-01-01T00:00:00Z')['outcome']
 
         self.assertEqual(outcome(), 'unknown')
+        pending = state.canonical_route(self.root, self.route['route_id'])['observation_publication']['events']
+        self.assertEqual(len(pending), 17)
         command = [sys.executable, str(ROOT / 'scripts/getzilla_route.py'),
                    '--trace-deliver', self.route['route_id'], '--json']
-        denied = subprocess.run(command + ['--session', 'foreign'], cwd=self.root, capture_output=True)
+        denied = subprocess.run(command + ['--session', 'foreign'], cwd=self.root, capture_output=True, timeout=15)
         self.assertNotEqual(denied.returncode, 0)
         self.assertEqual(outcome(), 'unknown')
-        recovered = subprocess.run(command + ['--session', SESSION], cwd=self.root, capture_output=True)
+        # Exercise recovery independently of scheduling through the real CLI in a fresh process.
+        recovery = '''import runpy, sys, time
+from types import SimpleNamespace
+from unittest.mock import patch
+sys.path.insert(0, sys.argv.pop(1))
+sys.argv.pop(0)
+from getzilla import sprint_lifecycle, trace_storage
+from getzilla.retrieval import native_local
+clock = SimpleNamespace(monotonic=lambda: 0.0, sleep=time.sleep)
+with (patch.object(sprint_lifecycle, 'time', clock),
+      patch.object(trace_storage, 'time', clock),
+      patch.object(native_local, 'prepare_graph_packet', side_effect=AssertionError('source query repeated'))):
+    runpy.run_path(sys.argv[0], run_name='__main__')
+'''
+        recovered = subprocess.run([sys.executable, '-c', recovery, str(ROOT / '.getzilla'),
+            *command[1:], '--session', SESSION], cwd=self.root, capture_output=True, timeout=15)
         self.assertEqual(recovered.returncode, 0, recovered.stderr)
         self.assertTrue(json.loads(recovered.stdout)['batch_acknowledged'])
         self.assertEqual(outcome(), 'succeeded')
+        self.assertEqual(state.canonical_route(self.root, self.route['route_id'])
+                         ['observation_publication']['events'], pending)
 
     def test_actual_report_cli_reads_source_bound_retrieval_operation(self):
         self.enroll()
