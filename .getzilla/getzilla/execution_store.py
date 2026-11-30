@@ -203,13 +203,16 @@ def load_registry(root: Path) -> dict:
         for attempt in range(3):
             try:
                 raw = read_package_file(root, REGISTRY_PATH, limit=MAX_REGISTRY_BYTES, single_link=True)
+                links = (root / REGISTRY_PATH).lstat().st_nlink
+                if links == 0:
+                    raise InspectionError('file_changed', 'registry was unlinked during late observation')
+                # A multiply linked ledger is not authority; retry only an unlinked observation.
+                if links != 1:
+                    raise RegistryError('registry_unavailable')
                 break
             except InspectionError as changed:
                 if changed.code != 'file_changed' or attempt == 2:
                     raise
-        # The stable reader brackets inode identity. A multiply linked ledger is not authority.
-        if (root / REGISTRY_PATH).lstat().st_nlink != 1:
-            raise RegistryError('registry_unavailable')
         value = json.loads(raw, object_pairs_hook=_pairs_object, parse_constant=_reject_constant)
         _validate(value)
         return value
