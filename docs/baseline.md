@@ -57,7 +57,8 @@ A mirror of small stand-in files (the installer tests use one, built by `tests/_
 names its own pins in `getzilla-mirror.json` (`{"opengrep": {"<asset>": "<sha256>"}, "baseline":
 {"<id>": "<commit>"}}`), and every result line says `pin from getzilla-mirror.json`. Do not use such a
 mirror for a real install: run `getzilla_update.py --only osv --only opengrep --only baseline` without
-the variable to replace stand-ins with the pinned files.
+the variable to replace stand-ins with current OSV data, the current verified OpenGrep release and
+the latest qualified workflow sources described above.
 
 The installer end-to-end tests use a stand-in mirror and need no network. To run them once against the
 real download hosts as well: `GETZILLA_E2E_TOOLCHAINS=1 python3 -m pytest tests/test_install_scripts.py`.
@@ -69,19 +70,21 @@ getzilla baseline apply --project DIR [--agent claude|codex|qwen|gemini|grok|cop
 getzilla baseline status [--project DIR] [--agent NAME]
 ```
 
-- Superpowers skills and LICENSE files come from the fixed pinned-source assets. Copilot receives
-  canonical context only; no marketplace plugin is installed or trusted by this path.
-- BMAD/Spec Kit files come from fixed generated assets, not `npx` or ambient `specify`. Their generation
-  used pinned source and hash-checked dependencies in a disposable Linux network/PID/user namespace,
-  with read-only source/dependencies, an empty environment and scratch output. Exact source, dependency,
-  command and per-file bindings are retained in each variant manifest and in `toolchain.json`.
-- Generated output is stored as readable UTF-8 content-addressed blobs and24variant manifests, without
-  binary encoding. Blob hashes bind exact original bytes, including upstream CRLF. The scoped Git
-  attribute disables newline conversion while keeping normal text diff detection.
-- Consumer installation validates complete manifest/blob/file custody before copying. It does not execute
-  upstream code, install dependencies or grant network/secret/tool permissions. The reviewed shipped instructions become discoverable in native skill paths; copying is not a semantic safety proof.
-  Existing `_bmad/` and `.specify/` directories remain untouched; conflicting/unsafe new paths refuse.
-  BMAD project-name rendering updates its file manifest and produces a separate materialized digest.
+- `getzilla baseline apply` acquires the latest qualified workflow sources for the selected agent and
+  writes their bounded data payload into the project. It uses the shipped generated assets when the
+  resolved source commit equals the corresponding pin. It does not run `npx`, an upstream installer or
+  an ambient `specify` executable.
+- Each component keeps a ledger of owned paths, content hashes and modes. A repeated apply may update
+  those paths or remove owned paths that the new payload no longer needs, including paths under
+  `_bmad/` and `.specify/`. Existing content must match the new desired bytes or the prior owned bytes;
+  a user edit or unsafe path causes refusal. Each write and removal rechecks the observed file identity.
+- Shipped fallback assets retain their exact source, dependency, generation-command and per-file
+  bindings in `toolchain.json` and the variant manifests. They use readable UTF-8 content-addressed
+  blobs whose hashes preserve original bytes, including upstream CRLF. BMAD project-name rendering
+  produces a separate materialized digest.
+- Workflow files become discoverable in native skill paths. Copying them does not qualify their semantic
+  safety or grant network, secret or tool permissions. Copilot receives canonical context only; this
+  path does not install or trust a marketplace plugin.
 - The entire asset path is code-bearing supply-chain data. Asset-only `.txt`/`.json` edits retain full
   executable verification and security/release risk reviews; they cannot use docs-focused or light lanes.
 - Six agent adapters are covered. Spec Kit has separate `sh` and `ps` assets. Native Windows/macOS
