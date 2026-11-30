@@ -25,7 +25,7 @@ generation environment. Ordinary project onboarding still copies fixed assets.
 
 1. Agent runtimes remain separate from workflow asset installation.
 2. Ordinary project onboarding requires neither an ambient BMAD/Spec Kit executable nor Bubblewrap.
-3. `scripts/getzilla_update.py --only baseline` (the same step as `--only sources`) resolves the latest
+3. `scripts/getzilla_update.py --only baseline` (online, the same step as `--only sources`) resolves the latest
    stable release of each source with its exact tag and commit and builds a bounded data payload, as the
    table above says. BMAD accepts only a qualified exact identity. This step does not install a `specify` CLI.
 

@@ -35,7 +35,7 @@ These changes merged into `main` after the v2.3.1 tag (`bf82ca5c`). No published
 - Free and local models (opt-in, not qualified): an offline Ollama profile can be previewed and applied in a disposable project, and OpenRouter free requests are rehearsed against fixture prices (#533, #539). See [free onboarding](docs/free-onboarding.md).
 - Intake and Factory: intake rejects incomplete native requirement definitions (#524); T02 lifecycle contracts (#587); a retrieval payload retires when its dispatch expires (#578); anonymous GitHub metadata observations are bounded (#651, #652, #662).
 - L5 program records: execution plan, contract freeze, cloud qualification, daily reports, T01 authority inventory and T03 source plans (#569, #571, #576, #582, #583, #586, #588). `START_HERE.md` names the live work source (#614). Cursor rules use the conditional L5 merge consent (#616).
-- CI and tests: measured Linux Core shard weights and timings (#365; #534, #537, #544, #545, #552, #553, #557, #558, #572, #579), parallel Linux installer checks (#547) and fixture stabilization.
+- CI and tests: measured Linux Core shard weights and timings (#365; #534, #537, #544, #545, #552, #553, #557, #558, #572, #579), Linux Core runs in parallel with the native installer checks (#547), and fixtures are stabilized.
 - Docs: README and REFERENCE list every `getzilla` command; REFERENCE, QUICKSTART, the baseline page and the roadmap describe the published v2.3.1 and the current installer.
 
 ## Observed v2.3.1 publication — 2026-11-24

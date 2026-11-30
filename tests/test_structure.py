@@ -431,10 +431,11 @@ class StructureTests(unittest.TestCase):
         commands = [key.value for key in registry.keys] + ["test"]
         self.assertGreater(len(commands), 40)
         readme = (ROOT / "README.md").read_text(encoding="utf-8")
+        readme_table = "\n".join(line for line in readme.splitlines() if line.startswith("|"))
         reference = (ROOT / "docs/REFERENCE.md").read_text(encoding="utf-8")
         for name in commands:
             with self.subTest(command=name):
-                self.assertRegex(readme, rf"`getzilla {re.escape(name)}[ `\\]")
+                self.assertRegex(readme_table, rf"`getzilla {re.escape(name)}[ `\\]")
                 self.assertIn(f"| `{name}` |", reference)
 
     def test_version_identity_matches_readme(self) -> None:
