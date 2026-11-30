@@ -4,16 +4,18 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import platform
 import re
 import shlex
 import tempfile
 from pathlib import Path
 
+from .fsx import is_link
 from .latest_releases import Target, npm_release
 from .managed_environment import execute
 from .managed_runtime import directory as managed_directory, entries, install
 from .skill_sandbox import validate_npm_lock
-from .toolchain import verify_tool_probe
+from .toolchain import native_jscpd_version, verify_tool_probe
 
 
 def _node_engine(target, node, npm, node_version, run, *, environment=None):
@@ -41,23 +43,28 @@ def install_npm(target: Target, data: bytes, root: Path, node: Path, *, run=exec
 
 def publish_command(root: Path, command: str, arguments: list[str]) -> Path:
     """CAS protects user customizations; this ledger never qualifies upstream code."""
-    from .release_transport import _replace_bytes
     if not re.fullmatch('[a-z][a-z0-9-]*', command) or any('\n' in a or '\r' in a or '\0' in a for a in arguments):
         raise ValueError('unsafe managed command')
+    filename = command+'.cmd' if os.name == 'nt' else command
+    if os.name == 'nt':
+        body = ('@echo off\r\nrem Getzilla managed command\r\n' +
+                ' '.join('"'+a.replace('%', '%%').replace('"', '""')+'"' for a in arguments)+' %*\r\n').encode()
+    else:
+        body = ('#!/bin/sh\n# Getzilla managed command\nexec '+shlex.join(arguments)+' "$@"\n').encode()
+    return _publish_bytes(root, filename, command, body)
+
+
+def _publish_bytes(root: Path, filename: str, command: str, body: bytes) -> Path:
+    from .release_transport import _replace_bytes
     bin_directory = root/'bin'
     managed_directory(bin_directory)
-    path = bin_directory/(command+'.cmd' if os.name == 'nt' else command)
+    path = bin_directory/filename
     ledger_path = root/'managed-command-hashes.json'
     if ledger_path.is_symlink() or path.is_symlink():
         raise ValueError(f'user command link conflict: {path}')
     ledger = json.loads(ledger_path.read_text(encoding='utf-8')) if ledger_path.exists() else {}
     if type(ledger) is not dict:
         raise ValueError('invalid managed command custody')
-    if os.name == 'nt':
-        body = ('@echo off\r\nrem Getzilla managed command\r\n' +
-                ' '.join('"'+a.replace('%', '%%').replace('"', '""')+'"' for a in arguments)+' %*\r\n').encode()
-    else:
-        body = ('#!/bin/sh\n# Getzilla managed command\nexec '+shlex.join(arguments)+' "$@"\n').encode()
     if path.exists():
         current = path.read_bytes()
         if current != body and hashlib.sha256(current).hexdigest() != ledger.get(command):
@@ -68,8 +75,59 @@ def publish_command(root: Path, command: str, arguments: list[str]) -> Path:
     return path
 
 
+def jscpd_manifest(package: Path) -> dict:
+    path = package/'package.json'
+    if (any(is_link(parent.lstat()) for parent in (package.parent, package, path))
+            or not path.is_file()):
+        raise ValueError('missing or linked jscpd package manifest')
+    with path.open('rb') as handle:
+        raw = handle.read(65537)
+    if len(raw) > 65536 or not isinstance(manifest := json.loads(raw), dict):
+        raise ValueError('invalid jscpd package manifest')
+    return manifest
+
+
+def native_jscpd_entry(package: Path, manifest: dict, system: str, arch: str) -> Path:
+    """Resolve only the official fixed platform entry. Never run the npm launcher."""
+    version = manifest.get('version')
+    bins = manifest.get('bin')
+    if manifest.get('name') != 'jscpd' or not native_jscpd_version(version):
+        raise ValueError('unqualified jscpd package')
+    if bins == {'jscpd': 'run-jscpd.js'}:
+        prefix, directory = 'jscpd', 'bin'
+    elif bins == {'jscpd': 'run-jscpd.js', 'cpd': 'run-jscpd.js'}:
+        prefix, directory = 'cpd', 'cpd-bin'
+    else:
+        raise ValueError('unqualified jscpd launcher')
+    launcher = package/'run-jscpd.js'
+    if is_link(launcher.lstat()) or not launcher.is_file():
+        raise ValueError('missing or linked jscpd launcher')
+    arch = {'x86_64': 'x64', 'amd64': 'x64', 'aarch64': 'arm64'}.get(arch.lower(), arch.lower())
+    suffixes = {'windows': ('-msvc',), 'darwin': ('',), 'linux': ('-gnu', '-musl')}
+    if arch not in {'x64', 'arm64'} or system not in suffixes:
+        raise ValueError('unsupported native jscpd platform')
+    dependencies = manifest.get('optionalDependencies')
+    if not isinstance(dependencies, dict):
+        raise ValueError('missing native jscpd dependency')
+    found = []
+    for suffix in suffixes[system]:
+        name = f'{prefix}-{system}-{arch}{suffix}'
+        folder = package.parent/name
+        if dependencies.get(name) != version or not folder.exists():
+            continue
+        meta = jscpd_manifest(folder)
+        binary = folder/directory/(prefix+'.exe' if system == 'windows' else prefix)
+        if (meta.get('name') != name or meta.get('version') != version
+                or is_link(binary.parent.lstat()) or is_link(binary.lstat()) or not binary.is_file()):
+            raise ValueError('invalid native jscpd package')
+        found.append(binary)
+    if len(found) != 1:
+        raise ValueError('missing or ambiguous native jscpd platform package')
+    return found[0]
+
+
 def install_agent(target: Target, root: Path, node: Path, npm: Path, *, command: str, fetch, run=execute,
-                  node_version=None, observation=None) -> Path:
+                  node_version=None, observation=None, jscpd_host=None) -> Path:
     """Lock without scripts, verify every official tarball, audit, then scoped activation."""
     stage_parent = root/'agents'/command
     managed_directory(stage_parent)
@@ -134,6 +192,17 @@ def install_agent(target: Target, root: Path, node: Path, npm: Path, *, command:
     installed = json.loads((directory/'package.json').read_text(encoding='utf-8'))
     if installed.get('name') != target.component or installed.get('version') != target.version:
         raise ValueError('installed agent identity differs from fresh target')
+    if command == 'jscpd' and native_jscpd_version(target.version):
+        host = jscpd_host or (platform.system().lower(), platform.machine())
+        executable = native_jscpd_entry(directory, installed, *host)
+        package = executable.parent.parent.name
+        if lock['packages'].get('node_modules/'+package, {}).get('version') != target.version:
+            raise ValueError('native jscpd dependency missing from verified lock')
+        result = run([str(executable), '--version'], stage, env=env)
+        verify_tool_probe(command, result, target.version, executable, observation)
+        if host[0] == 'windows':
+            return _publish_bytes(root, 'jscpd.exe', 'jscpd.exe', executable.read_bytes())
+        return publish_command(root, command, [str(executable)])
     bins = installed.get('bin', {})
     relative = bins if type(bins) is str else bins.get(command)
     if type(relative) is not str or any(p in ('', '.', '..') for p in relative.split('/')) or relative.startswith('/') or '\\' in relative:

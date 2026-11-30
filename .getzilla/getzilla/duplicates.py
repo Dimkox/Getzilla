@@ -6,15 +6,17 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import platform
 import stat
 import subprocess
 import tempfile
 import time
 
+from .managed_npm import jscpd_manifest, native_jscpd_entry
+from .toolchain import JSCPD_LEGACY, native_jscpd_version, parse_tool_version
 from .manifest import _open_regular_at, _open_root
 from .util import find_tool
 
-VERSION = '4.0.5'
 EXTENSIONS = {'.py', '.js', '.jsx', '.ts', '.tsx', '.mjs', '.cjs', '.php', '.go', '.rs',
               '.java', '.c', '.h', '.cpp', '.hpp', '.cs', '.rb', '.sh', '.vue', '.svelte'}
 EXCLUDED = {'.git', '.grok', '.qwen', '.claude', '.codex', '.gemini', '.github',
@@ -32,44 +34,31 @@ def _identity(value: os.stat_result) -> tuple:
 
 
 def _command(binary: str) -> list[str]:
-    """Bypass npm batch shims; Windows can otherwise invoke an implicit shell.
-
-    Only the known jscpd4 entry in standard npm global/local layouts is supported.
-    Never read or execute shim text, or use package metadata to choose a script.
-    """
+    """Bypass npm batch shims and the v5 Node process that spawns the scanner."""
     shim = Path(binary)
     if shim.suffix.lower() not in {'.cmd', '.bat'}:
+        entry = shim.resolve()
+        if entry.name == 'run-jscpd.js' and entry.parent.name == 'jscpd':
+            package = entry.parent
+            native = native_jscpd_entry(package, jscpd_manifest(package),
+                                        platform.system().lower(), platform.machine())
+            return [str(native)]
         return [binary]
+    modules = shim.parent.parent if shim.parent.name.lower() == '.bin' else shim.parent/'node_modules'
+    package = modules/'jscpd'
+    manifest = jscpd_manifest(package)
+    if native_jscpd_version(manifest.get('version')):
+        return [str(native_jscpd_entry(package, manifest, 'windows', platform.machine()))]
+    entry = package/'bin/jscpd'
+    if (manifest.get('name') != 'jscpd' or manifest.get('version') != JSCPD_LEGACY
+            or manifest.get('bin') != {'jscpd': './bin/jscpd'}
+            or entry.parent.is_symlink() or entry.is_symlink() or not entry.is_file()):
+        raise ValueError('unsupported jscpd batch shim installation')
     node = find_tool('node')
-    if not node or Path(node).suffix.lower() not in {'', '.exe'} or not Path(node).is_file():
+    if (not node or Path(node).suffix.lower() not in {'', '.exe'} or not Path(node).is_file()
+            or Path(node).resolve().suffix.lower() not in {'', '.exe'}):
         raise ValueError('jscpd batch shim requires a native Node executable')
-    resolved_node = Path(node).resolve()
-    if resolved_node.suffix.lower() not in {'', '.exe'}:
-        raise ValueError('jscpd batch shim requires a native Node executable')
-    packages = [shim.parent / 'node_modules/jscpd']
-    if shim.parent.name.lower() == '.bin':
-        packages = [shim.parent.parent / 'jscpd']
-    for package in packages:
-        metadata = package / 'package.json'
-        entry = package / 'bin/jscpd'
-        if not metadata.is_file() or not entry.is_file() or metadata.is_symlink() or entry.is_symlink():
-            continue
-        if metadata.stat().st_size > 65536:
-            continue
-        with metadata.open('rb') as handle:
-            raw = handle.read(65537)
-        if len(raw) > 65536:
-            continue
-        try:
-            manifest = json.loads(raw)
-        except (ValueError, UnicodeError):
-            continue
-        if (not isinstance(manifest, dict) or manifest.get('name') != 'jscpd'
-                or manifest.get('version') != VERSION
-                or manifest.get('bin') != {'jscpd': './bin/jscpd'}):
-            continue
-        return [node, str(entry)]
-    raise ValueError('unsupported jscpd batch shim installation; require standard npm jscpd4 layout')
+    return [node, str(entry)]
 
 
 def inventory(root: Path, *, include_tests: bool = False) -> dict[str, bytes]:
@@ -165,17 +154,21 @@ def _scratch(root: Path) -> Path:
     return current
 
 
-def _span(value: object, source: Path, files: dict[str, bytes]) -> dict:
+def _span(value: object, source: Path, files: dict[str, bytes], *, native: bool) -> dict:
     if not isinstance(value, dict) or not isinstance(value.get('name'), str):
         raise ValueError('invalid clone file')
     name = value['name']
-    if '\\' in name:
-        raise ValueError('invalid clone path')
     path = Path(name)
     if '..' in path.parts:
         raise ValueError('invalid clone path')
-    resolved = (path if path.is_absolute() else source.parent / path).resolve()
-    relative = resolved.relative_to(source).as_posix()
+    if native:
+        # The v5 JSON reporter names files relative to the single scan root.
+        relative = path.as_posix()
+    else:
+        if '\\' in name:
+            raise ValueError('invalid clone path')
+        resolved = (path if path.is_absolute() else source.parent/path).resolve()
+        relative = resolved.relative_to(source).as_posix()
     if relative not in files:
         raise ValueError('clone outside source inventory')
     start, end = value.get('start'), value.get('end')
@@ -219,16 +212,19 @@ def scan(root: Path, *, include_tests: bool = False, min_tokens: int = 50,
             config = work / 'controlled.json'
             config.write_text('{}', encoding='utf-8', newline='\n')
             code, version = _execute([*command, '--version'], work, timeout=10)
-            result['version'] = version.strip()
-            if code or version.strip() != VERSION:
-                result['reason'] = f'unsupported jscpd version; require {VERSION}'
+            release = parse_tool_version('jscpd', version)
+            result['version'] = release or version.strip()[:200]
+            if code or not release:
+                result['reason'] = f'unsupported jscpd version; require {JSCPD_LEGACY} or stable 5.x'
                 return result
+            native = native_jscpd_version(release)
             report = work / 'report/jscpd-report.json'
-            argv = [*command, 'source', '--config', str(config), '--reporters', 'json',
+            argv = [*command, '.' if native else 'source', '--config', str(config), '--reporters', 'json',
                     '--output', str(report.parent), '--min-tokens', str(min_tokens),
                     '--min-lines', str(min_lines), '--max-lines', '1000000', '--max-size', '2mb',
-                    '--absolute', '--noSymlinks', '--silent']
-            code, _ = _execute(argv, work, report, timeout)
+                    '--silent']
+            argv.extend(('--no-gitignore', '--workers', '1') if native else ('--absolute', '--noSymlinks'))
+            code, _ = _execute(argv, source if native else work, report, timeout)
             if code:
                 raise ValueError('jscpd failed')
             if not report.is_file() or report.stat().st_size > MAX_REPORT:
@@ -237,13 +233,21 @@ def scan(root: Path, *, include_tests: bool = False, min_tokens: int = 50,
             clones = payload.get('duplicates') if isinstance(payload, dict) else None
             if not isinstance(clones, list) or len(clones) > 10000:
                 raise ValueError('invalid jscpd report')
+            if native:
+                statistics = payload.get('statistics')
+                total = statistics.get('total') if isinstance(statistics, dict) else None
+                count = total.get('clones') if isinstance(total, dict) else None
+                if type(count) is not int or count != len(clones):
+                    raise ValueError('invalid jscpd clone count')
             pairs = []
             rejected = 0
             for clone in clones:
                 try:
-                    first = _span(clone['firstFile'], source, files)
-                    second = _span(clone['secondFile'], source, files)
+                    first = _span(clone['firstFile'], source, files, native=native)
+                    second = _span(clone['secondFile'], source, files, native=native)
                     tokens = clone.get('tokens')
+                    if native and (type(tokens) is not int or tokens < 1):
+                        raise ValueError('invalid jscpd clone tokens')
                     pairs.append({'first': first, 'second': second,
                                   'tokens': tokens if type(tokens) is int and tokens > 0 else None})
                 except (KeyError, TypeError, ValueError):

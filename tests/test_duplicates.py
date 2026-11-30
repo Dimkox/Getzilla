@@ -84,14 +84,19 @@ class DuplicateTests(unittest.TestCase):
                 self.assertEqual(result['status'], 'unavailable', result)
                 execute.assert_not_called()
 
-    def _scan(self, mutate=None):
+    def _scan(self, mutate=None, banner='4.0.5'):
         from getzilla import duplicates
         def execute(argv, cwd, report=None, timeout=120):
             if '--version' in argv:
-                return 0, '4.0.5\n'
+                return 0, banner + '\n'
             payload = {'duplicates': [{'firstFile': {'name': str(cwd / 'source/a.py'), 'start': 1, 'end': 2},
                                        'secondFile': {'name': str(cwd / 'source/b.py'), 'start': 1, 'end': 2},
                                        'tokens': 0}]}
+            if banner.startswith(('cpd 5.', 'jscpd 5.')):
+                payload['statistics'] = {'total': {'clones': 1}}
+                clone = payload['duplicates'][0]
+                clone.update(tokens=13)
+                clone['firstFile']['name'], clone['secondFile']['name'] = 'a.py', 'b.py'
             self.assertFalse((cwd / 'source/.jscpd.json').exists())
             self.assertFalse((cwd / 'source/docs').exists())
             if mutate:
@@ -125,6 +130,99 @@ class DuplicateTests(unittest.TestCase):
             result = self._scan(lambda payload, cwd: payload['duplicates'][0].update(firstFile=bad))
             self.assertEqual(result['status'], 'partial', result)
             self.assertEqual(result['rejected_pairs'], 1)
+
+    def test_v5_upstream_cli_and_snapshot_relative_report(self):
+        from getzilla import duplicates
+        from getzilla.toolchain import parse_tool_version
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            for name in ('a.py', 'b.py'):
+                (root / name).write_text('print(1)\nprint(2)\n')
+            def execute(argv, cwd, report=None, timeout=120):
+                if '--version' in argv:
+                    return 0, 'jscpd 5.4.3\n'
+                self.assertEqual(argv[1], '.')
+                self.assertEqual(cwd.name, 'source')
+                self.assertIn('--no-gitignore', argv)
+                self.assertNotIn('--noSymlinks', argv)
+                self.assertNotIn('--follow-symlinks', argv)
+                self.assertNotIn('--absolute', argv)
+                self.assertEqual(Path(argv[argv.index('--config')+1]).read_text(), '{}')
+                pair = {'firstFile': {'name': 'a.py', 'start': 1, 'end': 2},
+                        'secondFile': {'name': 'b.py', 'start': 1, 'end': 2}, 'tokens': 13,
+                        'kind': 'exact', 'fragment': 'upstream source text'}
+                report.parent.mkdir()
+                report.write_text(json.dumps({'duplicates': [pair], 'statistics': {'total': {'clones': 1}}}))
+                return 0, ''
+            with mock.patch.object(duplicates, 'find_tool', return_value='/tools/jscpd'), \
+                    mock.patch.object(duplicates, '_execute', side_effect=execute):
+                result = duplicates.scan(root)
+            self.assertEqual(result['status'], 'complete', result)
+            self.assertEqual(result['version'], '5.4.3')
+            self.assertEqual(result['pairs'][0]['first']['path'], 'a.py')
+            self.assertEqual(result['pairs'][0]['tokens'], 13)
+            self.assertNotIn('upstream source text', json.dumps(result))
+        for banner in ('jscpd 5.4.3-beta.1', '4.0.5\njscpd 5.4.3', 'update to jscpd 5.4.3'):
+            self.assertIsNone(parse_tool_version('jscpd', banner))
+        self.assertEqual(parse_tool_version('jscpd', 'jscpd 5.4.3'), '5.4.3')
+
+    def test_v5_invalid_pair_and_unknown_release_fail_closed(self):
+        def outside(payload, cwd):
+            payload['duplicates'][0]['firstFile']['name'] = '../a.py'
+        result = self._scan(outside, banner='jscpd 5.4.3')
+        self.assertEqual(result['status'], 'partial', result)
+        self.assertEqual(result['pairs'], [])
+        for banner in ('cpd 5.0.6', 'cpd 5.1.0', 'jscpd 5.4.4'):
+            self.assertEqual(self._scan(banner=banner)['status'], 'complete')
+        for banner in ('jscpd 6.0.0', 'jscpd 5.04.3', 'jscpd 5.4.3-beta.1', '5.4.3', 'jscpd 4.0.5'):
+            result = self._scan(banner=banner)
+            self.assertEqual(result['status'], 'unavailable', result)
+            self.assertIsNone(result['pairs'])
+
+    def test_v5_changed_report_schema_is_not_clean(self):
+        for mutate in (
+            lambda p, cwd: p.pop('statistics'),
+            lambda p, cwd: p.update(duplicates=[]),
+            lambda p, cwd: p['statistics']['total'].update(clones=True),
+        ):
+            result = self._scan(mutate, banner='jscpd 5.4.4')
+            self.assertEqual(result['status'], 'error', result)
+            self.assertIsNone(result['pairs'])
+        result = self._scan(lambda p, cwd: p['duplicates'][0].update(tokens='13'), banner='jscpd 5.4.4')
+        self.assertEqual(result['status'], 'partial', result)
+
+    def test_windows_npm_v5_uses_official_native_binary(self):
+        from getzilla import duplicates
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            modules = root / 'node_modules'
+            wrapper = modules / 'jscpd'
+            wrapper.mkdir(parents=True)
+            (wrapper/'run-jscpd.js').write_bytes(b'fixed launcher')
+            platform = 'jscpd-windows-x64-msvc'
+            (wrapper/'package.json').write_text(json.dumps({
+                'name': 'jscpd', 'version': '5.4.3', 'bin': {'jscpd': 'run-jscpd.js'},
+                'optionalDependencies': {platform: '5.4.3'}}))
+            native = modules/platform/'bin/jscpd.exe'
+            native.parent.mkdir(parents=True)
+            native.write_bytes(b'inert test executable')
+            (modules/platform/'package.json').write_text(json.dumps({'name': platform, 'version': '5.4.3'}))
+            for shim in (root/'jscpd.cmd', modules/'.bin/jscpd.cmd'):
+                with mock.patch('platform.machine', return_value='AMD64'):
+                    self.assertEqual(duplicates._command(str(shim)), [str(native)])
+            (modules/platform/'package.json').write_text(json.dumps({'name': platform, 'version': '5.4.2'}))
+            with mock.patch('platform.machine', return_value='AMD64'), self.assertRaises(ValueError):
+                duplicates._command(str(root/'jscpd.cmd'))
+            early = modules/'cpd-windows-x64-msvc'
+            early_bin = early/'cpd-bin/cpd.exe'
+            early_bin.parent.mkdir(parents=True)
+            early_bin.write_bytes(b'inert early executable')
+            (early/'package.json').write_text(json.dumps({'name': early.name, 'version': '5.0.6'}))
+            (wrapper/'package.json').write_text(json.dumps({
+                'name': 'jscpd', 'version': '5.0.6', 'bin': {'jscpd': 'run-jscpd.js', 'cpd': 'run-jscpd.js'},
+                'optionalDependencies': {early.name: '5.0.6'}}))
+            with mock.patch('platform.machine', return_value='AMD64'):
+                self.assertEqual(duplicates._command(str(root/'jscpd.cmd')), [str(early_bin)])
 
     def test_source_change_during_scan_is_error(self):
         def mutate(payload, cwd):

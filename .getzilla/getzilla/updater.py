@@ -69,7 +69,6 @@ SOURCES = {
     'spec-kit': 'https://github.com/github/spec-kit.git',
     'vibevm': 'https://github.com/vibevm/vibevm.git',
 }
-JSCPD_VERSION = '4.0.5'
 NPM_AGENTS = {
     'qwen': '@qwen-code/qwen-code@latest',
     'codex': '@openai/codex@latest',

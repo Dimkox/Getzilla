@@ -2,14 +2,16 @@
 
 Run `getzilla duplicates --root <project>` for an advisory JSON report.
 Install the optional tool with `getzilla update --only jscpd`.
-Default tool updates include jscpd. The updater installs exactly 4.0.5
-and checks its version. Offline mirror mode skips npm and uses no network.
-Missing npm produces an explicit skip. Update state records the installed version.
+The updater resolves the current npm release and checks the installed version.
+An unsupported release or a missing verified prerequisite leaves the update incomplete.
+Offline mirror mode skips npm and uses no network.
 
-The scanner supports exactly jscpd 4.0.5. Other versions return unavailable.
-For npm `.cmd` or `.bat` shims, it calls the fixed package entry with native Node.
-It supports standard global and local npm layouts. Missing native Node or an
-unknown shim layout returns unavailable. It never reads or executes shim text.
+The scanner accepts jscpd 4.0.5 and stable 5.x releases with a known CLI and JSON
+format. It recognizes the early v5 `cpd` banner and the current `jscpd` banner.
+For standard local and global npm batch shims it runs the fixed v4 entry with
+native Node, or the matching v5 platform binary directly. On Windows the managed
+v5 install publishes `jscpd.exe`. Unknown npm layouts return unavailable.
+The scanner never reads or executes batch shim text.
 It never installs packages or uses npx. It copies supported UTF-8 source files
 to a private snapshot and runs the installed binary with its own config.
 It does not read project config, package scripts or reporter modules.
