@@ -5117,7 +5117,7 @@
     "/v1/transitions": {
       "post": {
         "operationId": "proposeTaskPhaseTransition",
-        "description": "Required scope: task:release. Advances one current fenced worker phase idempotently.",
+        "description": "Required scope: task:release. Advances one current fenced worker phase or records a verified product lifecycle transition. Lifecycle targets require expected_revision, evidence_ref, and the exact host grant.",
         "security": [
           {
             "bearerAuth": []
@@ -5214,9 +5214,12 @@
                       "analyzing",
                       "implementing",
                       "verifying",
-                      "reviewing"
+                      "reviewing",
+                      "child_usage", "acceptance", "target_observed", "product_failure"
                     ]
-                  }
+                  },
+                  "expected_revision": {"type": "integer", "minimum": 0, "maximum": 9223372036854775807},
+                  "evidence_ref": {"type": "string", "minLength": 1, "maxLength": 256}
                 },
                 "required": [
                   "grant",
@@ -5229,7 +5232,7 @@
         },
         "responses": {
           "200": {
-            "description": "Accepted task phase.",
+            "description": "Accepted task phase or recorded product transition.",
             "headers": {
               "X-Correlation-ID": {
                 "description": "Stable request correlation identifier.",
@@ -5253,9 +5256,12 @@
                         "analyzing",
                         "implementing",
                         "verifying",
-                        "reviewing"
+                        "reviewing",
+                        "received", "observing", "ready"
                       ]
-                    }
+                    },
+                    "revision": {"type": "integer"},
+                    "remaining_budget": {"type": "integer"}
                   },
                   "required": [
                     "status"

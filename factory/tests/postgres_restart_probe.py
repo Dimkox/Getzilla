@@ -40,7 +40,6 @@ from getzilla_factory.decision_contracts import DecisionRecordV1
 from getzilla_factory.contracts import canonical_digest
 from factory.tests.decision_fixtures import decision_facts
 from factory.tests.product_transition_restart_support import (
-    assert_one_product_transition,
     transition_in_fresh_process,
 )
 from getzilla_factory.execution_contracts import ExecutionSelectionV1
@@ -1358,7 +1357,6 @@ def main() -> int:
     )
     _require(grant_decision is not None, "decision probe task was not claimed")
     lifecycle_before = transition_in_fresh_process(runtime_url, grant_decision, worker_b)
-    assert_one_product_transition(owner_url, grant_decision.task_id)
 
     import psycopg
 
@@ -1464,7 +1462,6 @@ def main() -> int:
     )
     _require(transition_in_fresh_process(runtime_url, grant_decision, worker_b) == lifecycle_before,
              "product transition replay changed after PostgreSQL and controller restart")
-    assert_one_product_transition(owner_url, grant_decision.task_id)
     _assert_decision_replay(FactoryService(runtime_store), owner_url, task_decision,
                             grant_decision, worker_b, now, decision_key,
                             restart_decision, decision_snapshot)

@@ -12,6 +12,7 @@ _VALUE_FIELDS = {
     "child_usage": {"cost"},
     "target_observed": {"checks_passed"},
 }
+PRODUCT_TRANSITION_KINDS = frozenset(_REFERENCE_FIELDS)
 
 
 def _is_reference(value):
@@ -92,7 +93,7 @@ def project_product_lifecycle(root, intent, target, budget, events, *, legacy_st
     return result
 
 
-def load_product_events(cursor, root):
+def read_product_lifecycle(cursor, root, intent, target, budget, *, pending=None):
     """Read paired journal records from the caller's existing authorized transaction."""
     cursor.execute("""
         SELECT e.idempotency_key, c.result
@@ -108,11 +109,8 @@ def load_product_events(cursor, root):
         if not isinstance(event, dict) or event.get("key") != key:
             raise ValueError("lifecycle command missing or inconsistent")
         events.append(event)
-    return events
-
-
-def read_product_lifecycle(cursor, root, intent, target, budget):
-    events = load_product_events(cursor, root)
+    if pending is not None:
+        events.append(pending)
     return project_product_lifecycle(root, intent, target, budget, events)
 
 
@@ -126,20 +124,21 @@ def verify_native_product_grant(repository_root, actor, task_id):
     )
 
 
-def resolve_native_product_usage(target, cursor, root, kind, evidence_ref):
-    """Derive a charge only from a persisted observation of a run of this root."""
+def resolve_native_product_usage(scope, cursor, evidence_ref):
+    """Derive a charge from a persisted observation of a verified child task."""
     from uuid import UUID
 
-    if kind != "child_usage" or not _is_reference(target):
-        return None
+    repository, _, target, children = scope
     observation_id = UUID(evidence_ref)
     if str(observation_id) != evidence_ref:
         return None
     cursor.execute("""
-        SELECT observed.run_id, observed.cost_usd_micros
+        SELECT observed.task_id, observed.cost_usd_micros
         FROM factory.usage_observations observed
-        JOIN factory.runs run ON run.run_id=observed.run_id AND run.task_id=observed.task_id
-        WHERE observed.task_id=%s AND observed.observation_id=%s
-    """, (root, observation_id))
+        JOIN factory.runs r ON r.run_id=observed.run_id AND r.task_id=observed.task_id
+        JOIN factory.tasks t ON t.task_id=r.task_id
+        JOIN factory.accepted_intents i ON i.intent_id=t.intent_id AND i.repository_id=t.repository_id
+        WHERE i.repository_id=%s AND t.task_id=ANY(%s::uuid[]) AND observed.observation_id=%s
+    """, (repository, list(children), observation_id))
     row = cursor.fetchone()
     return dict(target=target, child=str(row[0]), cost=row[1]) if row else None

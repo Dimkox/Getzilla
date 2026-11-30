@@ -85,19 +85,22 @@ class ProductTransitionPostgresTests(unittest.TestCase):
 
     def setUp(self):
         from factory.tests.test_execution_persistence_postgres import NOW, WORKER
-        from getzilla_factory.models import RunRole
 
         self.fixture = self.fixture_type()
         self.fixture.setUp()
         self.task = self.fixture.submit("product-transition")
-        self.actor = WORKER
-        self.now = NOW
-        self.lease = self.fixture.service.claim(
-            owner=WORKER.actor_id, role=RunRole.WRITER, repositories=(self.task.repository_id,),
-            lease_seconds=60, actor=WORKER, now=NOW,
-        )
+        self.actor, self.now = WORKER, NOW
+        self.lease = self.claim()
         self.assertIsNotNone(self.lease)
         self.key = hashlib.sha256(self.task.task_id.encode()).hexdigest()
+
+    def claim(self, role="writer"):
+        from getzilla_factory.models import RunRole
+
+        return self.fixture.service.claim(
+            owner=self.actor.actor_id, role=RunRole(role), repositories=(self.task.repository_id,),
+            lease_seconds=60, actor=self.actor, now=self.now,
+        )
 
     def controller(self, *, grant_check=None, evidence=None):
         from getzilla_factory.service import FactoryService
@@ -110,9 +113,9 @@ class ProductTransitionPostgresTests(unittest.TestCase):
             }),
         )
 
-    def command(self, service, *, lease=None, key=None, revision=0, reference="cost-observation"):
+    def command(self, service, *, key=None, revision=0, reference="cost-observation"):
         return service.record_product_transition(
-            lease or self.lease, expected_revision=revision, kind="child_usage",
+            self.lease, expected_revision=revision, kind="child_usage",
             evidence_ref=reference, actor=self.actor, idempotency_key=key or self.key,
         )
 
@@ -127,9 +130,18 @@ class ProductTransitionPostgresTests(unittest.TestCase):
             self.assertEqual(cur.fetchone(), (expected, expected))
 
     def test_replay_has_one_transition(self):
-        first = self.command(self.controller())
+        from unittest.mock import Mock
+        from getzilla_factory.store import AuthorityError, StoreError
+
+        controller = self.controller()
+        first = self.command(controller)
         self.assertEqual(self.command(self.controller()), first)
         self.assertEqual(first["revision"], 1)
+        with self.assertRaises(StoreError):
+            self.command(controller, reference="different-observation")
+        unavailable = self.controller(grant_check=Mock(side_effect=OSError("approval unavailable")))
+        with self.assertRaises(AuthorityError):
+            self.command(unavailable, key="a" * 64, revision=1, reference="next-observation")
         self.assert_journal_count(1)
 
     def test_conflicting_revision_is_rejected(self):
@@ -141,88 +153,77 @@ class ProductTransitionPostgresTests(unittest.TestCase):
             self.command(controller, key="a" * 64, reference="another-observation")
         self.assert_journal_count(1)
 
-    def test_changed_command_is_rejected(self):
-        from getzilla_factory.store import StoreError
-
-        controller = self.controller()
-        self.command(controller)
-        with self.assertRaises(StoreError):
-            self.command(controller, reference="different-observation")
-        self.assert_journal_count(1)
-
     def test_replaced_fence_refuses_even_exact_replay(self):
-        from getzilla_factory.models import FailureClass, RunRole
+        from getzilla_factory.models import FailureClass
         from getzilla_factory.store import FenceError
 
         controller = self.controller()
         self.command(controller)
         self.fixture.service.release(self.lease, outcome=FailureClass.WORKER_LOST,
                                      actor=self.actor, now=self.now)
-        new_lease = self.fixture.service.claim(
-            owner=self.actor.actor_id, role=RunRole.WRITER, repositories=(self.task.repository_id,),
-            lease_seconds=60, actor=self.actor, now=self.now,
-        )
-        self.assertGreater(new_lease.fence, self.lease.fence)
+        self.assertGreater(self.claim().fence, self.lease.fence)
         with self.assertRaises(FenceError):
             self.command(controller)
         self.assert_journal_count(1)
 
-    def test_revoked_authority_refuses_even_exact_replay(self):
+    def test_authenticated_native_usage_and_grant_denials(self):
+        from dataclasses import asdict
+        from unittest.mock import patch
+        from fastapi.testclient import TestClient
         from getzilla.router import build_route
         from getzilla.state import add_approval, approvals_path
-        from getzilla_factory.service import FactoryService
-        from getzilla_factory.store import AuthorityError
+        from getzilla_factory.server import build_app
+        from getzilla_factory.settings import FactorySettings
         from tests._support import activate_owned_route, project_copy
 
-        observation = self.fixture.service.observe_usage(
-            self.lease, actor=self.actor, provider_call_id="product-usage", price_table_digest="2" * 64,
-            cost_usd_micros=3, token_units=1, output_bytes=0,
-        )
-        with project_copy(git=True) as host:
-            activate_owned_route(host, build_route(host, "Record product transition", self.actor.actor_id).to_dict())
-            grant = add_approval(host, "external-write", "fixture", 5,
-                                 actions=["factory-product-transition"],
-                                 resources=[f"factory:root-task:{self.task.task_id}"])
-            controller = FactoryService(self.fixture_type.runtime_store(),
-                                        product_repository_root=host, product_target="fixture-target")
-            first = self.command(controller, reference=observation.observation_id)
-            self.assertEqual(self.command(controller, reference=observation.observation_id), first)
-            grant["expires_at"] = "2000-01-01T00:00:00+00:00"
-            for ledger in (json.dumps([grant]), "[]"):
-                approvals_path(host).write_text(ledger, encoding="utf-8")
-                with self.assertRaises(AuthorityError):
-                    self.command(controller, reference=observation.observation_id)
-        self.assert_journal_count(1)
-
-    def test_ready_requires_verified_acceptance_and_target(self):
-        from getzilla_factory.store import AuthorityError
+        def observe(lease):
+            return self.fixture.service.observe_usage(
+                lease, actor=self.actor, provider_call_id="product-usage", price_table_digest="2" * 64,
+                cost_usd_micros=3, token_units=1, output_bytes=0,
+            ).observation_id
 
         def verify(cursor, root, kind, reference):
-            evidence = {
+            proof = {
                 ("acceptance", "verified-acceptance"): {"acceptance_ref": reference},
                 ("target_observed", "verified-target"): {"observation_ref": reference, "checks_passed": True},
             }.get((kind, reference))
-            return dict(evidence, target="fixture-target", release="release-1") if evidence else None
+            return dict(proof, target="fixture-target", release="release-1") if proof else None
 
-        controller = self.controller(evidence=verify)
-        def record(kind, reference, revision, key):
-            return controller.record_product_transition(
-                self.lease, actor=self.actor, kind=kind, evidence_ref=reference,
-                expected_revision=revision, idempotency_key=key,
-            )
-        with self.assertRaises(AuthorityError):
-            record("target_observed", "model-says-ready", 0, "b" * 64)
-        self.assertEqual(record("acceptance", "verified-acceptance", 0, "b" * 64)["phase"], "observing")
-        self.assertEqual(record("target_observed", "verified-target", 1, "c" * 64)["phase"], "ready")
-        self.assert_journal_count(2)
+        child = self.fixture.submit("product-child")
+        child_lease = self.claim("reader")
+        self.assertEqual(child_lease.task_id, child.task_id)
+        child_observation, root_observation = observe(child_lease), observe(self.lease)
+        with project_copy(git=True) as host:
+            activate_owned_route(host, build_route(host, "Record product transition", self.actor.actor_id).to_dict())
+            with self.assertRaises(ValueError):
+                add_approval(host, "external-write", "fixture", 5, actions=["factory-product-transition"],
+                             resources=["factory:root-task:*"])
+            for task_id in (child.task_id, self.task.task_id):
+                grant = add_approval(host, "external-write", "fixture", 5, actions=["factory-product-transition"],
+                                     resources=[f"factory:root-task:{task_id}"])
+            settings = FactorySettings(self.fixture.runtime_url, host / "socket", host / "actors")
+            profile = (host, self.task.repository_id, self.task.task_id, "fixture-target", child.task_id)
+            with patch("getzilla_factory.server.load_actors", return_value={"product-test-token": self.actor}):
+                client = TestClient(build_app(settings, product_profile=profile, product_evidence=verify))
 
-    def test_expired_or_unavailable_authority_writes_nothing(self):
-        from getzilla_factory.store import AuthorityError
+            def post(lease, observation, kind="child_usage", revision=0):
+                return client.post("/v1/transitions", headers={
+                    "Authorization": "Bearer product-test-token", "Idempotency-Key": f"transition-{revision}",
+                    "X-Correlation-ID": "product-test",
+                }, json=dict(grant=dict(asdict(lease), expires_at=lease.expires_at.isoformat()),
+                             target=kind, expected_revision=revision, evidence_ref=observation))
 
-        def unavailable(actor, root):
-            raise OSError("fixture authorization unavailable")
-
-        for grant_check in (lambda actor, root: False, unavailable):
-            with self.subTest(grant_check=grant_check), self.assertRaises(AuthorityError):
-                self.command(self.controller(grant_check=grant_check))
-        self.assert_journal_count(0)
+            self.assertEqual(post(child_lease, child_observation).status_code, 403)
+            self.assertEqual(post(self.lease, root_observation).status_code, 403)
+            first = post(self.lease, child_observation)
+            self.assertEqual(first.status_code, 200, first.text)
+            self.assertEqual(first.json()["revision"], 1)
+            self.assertEqual(post(self.lease, "model-says-ready", "target_observed", 1).status_code, 403)
+            self.assertEqual(post(self.lease, "verified-acceptance", "acceptance", 1).json()["status"], "observing")
+            self.assertEqual(post(self.lease, "verified-target", "target_observed", 2).json()["status"], "ready")
+            self.assertEqual(post(self.lease, child_observation).json(), first.json())
+            grant["expires_at"] = "2000-01-01T00:00:00+00:00"
+            for ledger in (json.dumps([grant]), "[]"):
+                approvals_path(host).write_text(ledger, encoding="utf-8")
+                self.assertEqual(post(self.lease, child_observation).status_code, 403)
+        self.assert_journal_count(3)

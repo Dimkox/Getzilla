@@ -4144,12 +4144,14 @@ class PostgresFactoryStore:
 
     def record_product_transition(
         self, lease: LeaseGrant, actor: Actor, *, expected_revision: int, kind: str,
-        evidence_ref: str, idempotency_key: str, grant_check, resolve_evidence,
+        evidence_ref: str, idempotency_key: str, grant_check, resolve_evidence, product_scope,
     ) -> dict:
-        from .product_lifecycle import load_product_events, project_product_lifecycle
+        from .product_lifecycle import (
+            PRODUCT_TRANSITION_KINDS, read_product_lifecycle, resolve_native_product_usage,
+        )
 
         if (type(expected_revision) is not int or expected_revision < 0
-                or kind not in ("child_usage", "acceptance", "target_observed", "product_failure")
+                or not isinstance(kind, str) or kind not in PRODUCT_TRANSITION_KINDS
                 or not isinstance(evidence_ref, str) or not evidence_ref.strip()
                 or len(evidence_ref) > 256 or not isinstance(idempotency_key, str)
                 or len(idempotency_key) != 64 or set(idempotency_key) - set("0123456789abcdef")):
@@ -4157,15 +4159,29 @@ class PostgresFactoryStore:
         root = lease.task_id
         action = "product.transition.v1"
         request = dict(root=root, expected_revision=expected_revision, kind=kind, evidence_ref=evidence_ref)
+        if product_scope:
+            request["target"] = product_scope[2]
         with self._transaction() as cursor:
+            identity = None
+
             def authorize():
-                self._lock_grant(cursor, lease)
+                nonlocal identity
+                repository = self._lock_grant(cursor, lease)[2]
+                if product_scope and (repository, root) != product_scope[:2]:
+                    raise AuthorityError("lease is not for the configured product root")
                 try:
                     allowed = grant_check is not None and grant_check(actor, root) is True
                 except Exception as exc:
                     raise AuthorityError("lifecycle grant check unavailable") from exc
                 if not allowed:
                     raise AuthorityError("exact lifecycle grant required")
+                if identity is None:
+                    cursor.execute("""SELECT i.intent_id,t.cost_limit_micros FROM factory.tasks t
+                        JOIN factory.accepted_intents i ON i.intent_id=t.intent_id AND i.repository_id=t.repository_id
+                        WHERE t.task_id=%s AND t.repository_id=%s""", (root, repository))
+                    identity = cursor.fetchone()
+                    if identity is None:
+                        raise AuthorityError("configured lifecycle root has no accepted Factory identity")
 
             replay, prior, digest = self._command_replay(
                 cursor, idempotency_key, actor, action, request, authorize=authorize,
@@ -4178,23 +4194,22 @@ class PostgresFactoryStore:
                            (root, action, evidence_digest))
             if cursor.fetchone() is not None:
                 raise TransitionError("lifecycle evidence already recorded")
-            cursor.execute("SELECT intent_id,cost_limit_micros FROM factory.tasks WHERE task_id=%s", (root,))
-            intent, budget = cursor.fetchone()
-            if resolve_evidence is None:
-                raise AuthorityError("lifecycle evidence verifier unavailable")
+            intent, budget = identity
             try:
-                evidence = resolve_evidence(cursor, root, kind, evidence_ref)
+                if product_scope and kind == "child_usage":
+                    evidence = resolve_native_product_usage(product_scope, cursor, evidence_ref)
+                else:
+                    evidence = resolve_evidence(cursor, root, kind, evidence_ref) if resolve_evidence else None
             except Exception as exc:
                 raise AuthorityError("lifecycle evidence check unavailable") from exc
             if not isinstance(evidence, dict) or set(evidence).intersection(
                 {"root", "intent", "kind", "key", "expected_revision"}
-            ):
+            ) or (product_scope and evidence.get("target") != product_scope[2]):
                 raise AuthorityError("verified lifecycle evidence required")
             event = dict(evidence, kind=kind, key=idempotency_key, root=root,
                          intent=str(intent), expected_revision=expected_revision)
             try:
-                events = load_product_events(cursor, root)
-                projection = project_product_lifecycle(root, str(intent), event.get("target"), budget, [*events, event])
+                projection = read_product_lifecycle(cursor, root, str(intent), event.get("target"), budget, pending=event)
             except ValueError as exc:
                 raise TransitionError(str(exc)) from exc
             authorize()

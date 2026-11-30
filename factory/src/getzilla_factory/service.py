@@ -95,8 +95,7 @@ class FactoryService:
         repair_child_broker=None,
         product_grant_check=None,
         product_evidence=None,
-        product_repository_root=None,
-        product_target=None,
+        product_scope=None,
     ) -> None:
         self.store = store
         self.snapshot_broker = snapshot_broker
@@ -107,15 +106,9 @@ class FactoryService:
         self.semantic_validator_store = semantic_validator_store
         self.semantic_adjudicator_store = semantic_adjudicator_store
         self.repair_child_broker = repair_child_broker
-        from functools import partial
-        from .product_lifecycle import resolve_native_product_usage, verify_native_product_grant
-
         self.product_grant_check = product_grant_check
-        if product_repository_root is not None:
-            self.product_grant_check = partial(verify_native_product_grant, product_repository_root)
-        # A supplied host verifier must prove resource identity and currentness before returning
-        # canonical reducer fields. The built-in source admits persisted root-run usage only.
-        self.product_evidence = product_evidence or partial(resolve_native_product_usage, product_target)
+        self.product_evidence = product_evidence
+        self.product_scope = product_scope
 
     def readiness(self):
         return self.store.readiness()
@@ -994,11 +987,12 @@ class FactoryService:
         self, lease: LeaseGrant, *, expected_revision: int, kind: str, evidence_ref: str,
         actor: Actor, idempotency_key: str,
     ) -> dict:
-        self._require_grant_actor(lease, actor, "task:heartbeat")
+        self._require_grant_actor(lease, actor, "task:release")
         return self._fenced(lambda: self.store.record_product_transition(
             lease, actor, expected_revision=expected_revision, kind=kind,
             evidence_ref=evidence_ref, idempotency_key=idempotency_key,
             grant_check=self.product_grant_check, resolve_evidence=self.product_evidence,
+            product_scope=self.product_scope,
         ))
 
     def release(self, grant: LeaseGrant, *, outcome: str | FailureClass, actor: Actor, now: datetime, idempotency_key: str | None = None, correlation_id: str | None = None):

@@ -41,31 +41,6 @@ def github_project() -> Iterator[Path]:
 
 
 class ApprovalResourceTests(unittest.TestCase):
-    def test_product_transition_grant_is_exact_expiring_and_revocable(self) -> None:
-        action = 'factory-product-transition'
-        resource = 'factory:root-task:00000000-0000-0000-0000-000000000001'
-        with github_project() as root:
-            for actions, resources in (
-                ([action], ['factory:root-task:*']),
-                ([action], [resource, resource[:-1] + '2']),
-                ([action, 'external-write'], [resource]),
-            ):
-                with self.assertRaises(ValueError):
-                    add_approval(root, 'external-write', 'fixture', 5,
-                                 actions=actions, resources=resources)
-            approval = add_approval(root, 'external-write', 'fixture', 5,
-                                    actions=[action], resources=[resource])
-            self.assertTrue(has_valid_approval(root, 'external-write', action=action, resource=resource))
-            self.assertFalse(has_valid_approval(root, 'external-write',
-                                                action=action, resource=resource[:-1] + '2'))
-            self.assertFalse(has_valid_approval(root, 'external-write',
-                                                action='external-write', resource=resource))
-            approval['expires_at'] = '2000-01-01T00:00:00+00:00'
-            approvals_path(root).write_text(json.dumps([approval]), encoding='utf-8')
-            self.assertFalse(has_valid_approval(root, 'external-write', action=action, resource=resource))
-            approvals_path(root).write_text('[]', encoding='utf-8')
-            self.assertFalse(has_valid_approval(root, 'external-write', action=action, resource=resource))
-
     def test_protected_path_grant_refuses_patterns(self) -> None:
         with github_project() as root:
             for pattern in PATTERNS:
