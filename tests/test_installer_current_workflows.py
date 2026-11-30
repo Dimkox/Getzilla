@@ -1,6 +1,7 @@
 """Tiny owned workflow data; acquisition and route effects are explicitly mocked."""
 import json
 import os
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -12,6 +13,7 @@ sys.path.insert(0, str(ROOT/'.getzilla'))
 from getzilla import baseline_assets
 
 BMAD_701 = ('v7.0.1', '2d4b685ca8aa79c9d660beddca9f018d74ebe9c7')
+BMAD_710 = ('v7.1.0', 'd3861524fe06d70d3acfe28e993b6671f50ee022')
 
 
 class CurrentWorkflowTests(unittest.TestCase):
@@ -113,7 +115,10 @@ class CurrentWorkflowTests(unittest.TestCase):
     def test_unqualified_bmad_identity_cannot_publish_old_assets(self):
         old_commit = self.module.components()['bmad']['pinned_commit']
         for tag, commit in [('v7.0.0', old_commit), ('v7.0.1', '43f13e1fb9ac9b7207dcb3d4472b7df36e1c69d9'),
-                            ('v7.0.0', BMAD_701[1]), ('v7.0.2', BMAD_701[1])]:
+                            ('v7.0.0', BMAD_701[1]), ('v7.0.2', BMAD_701[1]),
+                            ('v7.1.0', BMAD_701[1]), ('v7.0.1', BMAD_710[1]),
+                            ('v7.1.0', '43f13e1fb9ac9b7207dcb3d4472b7df36e1c69d9'),
+                            ('v7.0.0', BMAD_710[1]), ('v7.2.0', BMAD_710[1]), ('v7.1.0', 'f'*40)]:
             with self.subTest(tag=tag), patch.object(self.module, '_source', side_effect=AssertionError):
                 home = self.home/(tag+'-'+commit)
                 home.mkdir()
@@ -125,15 +130,21 @@ class CurrentWorkflowTests(unittest.TestCase):
                 self.assertFalse((home/'workflow-current.json').exists())
 
     def test_bmad_701_identity_selects_the_closed_adapter(self):
+        self.check_bmad_identity(BMAD_701)
+
+    def test_bmad_710_identity_selects_the_closed_adapter(self):
+        self.check_bmad_identity(BMAD_710)
+
+    def check_bmad_identity(self, pair):
         source, payload = {'LICENSE': b'fixture source'}, object()
         with patch.object(self.module, '_source', return_value=source) as read, \
              patch.object(self.module, '_bmad_v7_payload', return_value=payload) as adapt, \
              patch.object(baseline_assets, 'load', side_effect=AssertionError('old assets fallback')):
-            acquired, identity = self.module._acquire(self.home, 'qwen', self.bmad_fetch(*BMAD_701))['bmad']
+            acquired, identity = self.module._acquire(self.home, 'qwen', self.bmad_fetch(*pair))['bmad']
         self.assertIs(acquired, payload)
-        self.assertEqual((identity['tag'], identity['commit']), BMAD_701)
-        read.assert_called_once_with(self.home, 'bmad-code-org/BMAD-METHOD', BMAD_701[1],
-                                     self.module._BMAD_DEFAULT_SOURCES, version='7.0.1')
+        self.assertEqual((identity['tag'], identity['commit']), pair)
+        read.assert_called_once_with(self.home, 'bmad-code-org/BMAD-METHOD', pair[1],
+                                     self.module._BMAD_DEFAULT_SOURCES, version=pair[0][1:])
         adapt.assert_called_once_with(source, 'qwen', identity)
 
     def test_bmad_inventory_qualification_belongs_to_its_exact_identity(self):
@@ -191,24 +202,124 @@ class CurrentWorkflowTests(unittest.TestCase):
         }
         self.check_pinned_publication(self.pinned_bmad_source(*BMAD_701), expected)
 
-    def check_pinned_publication(self, fetch, expected):
+    def test_pinned_bmad_710_publication_is_data_only(self):
+        fetch = self.pinned_bmad_source(*BMAD_710)
+        source_root = Path(os.environ['GETZILLA_TEST_BMAD_GIT_SOURCE']).resolve()
+        pinned = self.module.read_pinned_tree(source_root, BMAD_710[1], prefixes=self.module._BMAD_DEFAULT_SOURCES)
+        self.assertFalse(pinned.semantic_safety_qualified)
+        source = dict(pinned.files)
+        self.assertEqual((len(source), sum(map(len, source.values()))), (465, 3111940))
+        self.assertEqual(self.module.digest(self.module.canonical(
+            [[n, self.module.digest(b)] for n, b in sorted(source.items())])),
+            '7427f1e846c36d2bd6bdfac201434ca681117bb86afcfa10213e7f7e7958cc53')
+        expected = {
+            '.claude': '4445fe2a31bf230f39f9edc493c764d04d8e5f1ce204dd4c3fdff1e9360b8fbc',
+            '.qwen': '398db9066fae8b1b5652b9eea34cee7b954ce480ba09361bce034fe23c2291f6',
+            '.grok': 'bfb41c9341c48cae15bd31bf2ef2b3b9f01689b1fb8aeda3dd0d518278215179',
+            '.agents': 'f51ae916400c79a8cd0bdf9bf1bbf1c3cc4300f6422bae482bb57a074203d96e',
+        }
+        for relative in ('_bmad/scripts/config_utils.py', 'sibling/_bmad/scripts/frontmatter.py',
+                         'home/.config/bmad/config.toml', 'home/.cache/bmad/keep.txt'):
+            path = self.root/relative
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text('owned discovery sentinel\n')
+        (self.root/'bmad.workspace').write_text(str(self.root/'sibling'))
+
+        def outside_snapshot():
+            return {p.relative_to(self.root).as_posix(): (p.stat().st_mode, p.read_bytes() if p.is_file() else None)
+                    for p in self.root.rglob('*') if not p.is_relative_to(self.project)
+                    and p != self.home/'workflow-current.json'}
+
+        before, active, git_reads = outside_snapshot(), [True], []
+        corpus_hashes = {self.module.digest(body) for body in source.values()}
+
+        def audit(event, args):
+            if not active[0]:
+                return
+            if event == 'compile' and isinstance(args[0], (str, bytes)):
+                body = args[0].encode() if isinstance(args[0], str) else args[0]
+                self.assertNotIn(self.module.digest(body), corpus_hashes, 'upstream source compilation')
+            if event == 'exec':
+                path = Path(args[0].co_filename).resolve()
+                self.assertFalse(path.is_relative_to(self.root) or path.is_relative_to(source_root),
+                                 'upstream or discovered Python execution')
+            self.assertNotIn(event, {'os.system', 'os.exec', 'os.posix_spawn', 'os.spawn'})
+
+        popen = subprocess.Popen
+
+        def only_git_reads(command, *args, **kwargs):
+            self.assertIsInstance(command, (list, tuple))
+            self.assertIn(Path(command[0]).name.lower(), {'git', 'git.exe'})
+            self.assertFalse(kwargs.get('shell'))
+            arguments, argument = iter(command[1:]), None
+            for argument in arguments:
+                if argument in {'-c', '-C'}:
+                    next(arguments)
+                elif not argument.startswith('-'):
+                    break
+            if argument == 'config':
+                self.assertEqual(list(arguments), ['--null', '--no-includes', '--list', '--file=-'])
+            else:
+                self.assertIn(argument, {'rev-parse', 'cat-file', 'ls-tree'})
+            git_reads.append(argument)
+            return popen(command, *args, **kwargs)
+
+        sys.addaudithook(audit)
+        controlled_home = dict(HOME=str(self.home), USERPROFILE=str(self.home),
+            XDG_CONFIG_HOME=str(self.home/'.config'), XDG_CACHE_HOME=str(self.home/'.cache'),
+            APPDATA=str(self.home/'AppData/Roaming'), LOCALAPPDATA=str(self.home/'AppData/Local'))
+        try:
+            with patch.dict(os.environ, controlled_home), patch.object(subprocess, 'Popen', side_effect=only_git_reads):
+                self.check_pinned_publication(fetch, expected, count=465, source=source, identity=BMAD_710)
+        finally:
+            active[0] = False
+        self.assertTrue({'rev-parse', 'cat-file', 'ls-tree'} <= set(git_reads),
+                        'the real pinned Git reader must run under the tripwire')
+        self.assertEqual(outside_snapshot(), before)
+
+    def check_pinned_publication(self, fetch, expected, *, count=463, source=None, identity=None):
         prepared = self.module.prepare_latest(self.home, fetch=fetch)
         self.assertEqual(prepared[0].status, 'ok', prepared)
+        if identity:
+            recorded = json.loads((self.home/'workflow-current.json').read_bytes())['bmad']
+            self.assertEqual((recorded['tag'], recorded['commit']), identity)
         for agent, prefix in [('claude', '.claude'), ('qwen', '.qwen'), ('grok', '.grok'),
                               ('codex', '.agents'), ('gemini', '.agents'), ('copilot', '.agents')]:
             for windows in (False, True):
                 payload, _ = self.module._acquire(self.home, agent, fetch, windows=windows)['bmad']
+                self.assertFalse(payload.semantic_safety_qualified)
+                self.assertFalse(payload.permissions_granted)
                 rows = [[n, self.module.digest(b), m] for n, b, m in payload.files]
                 self.assertEqual(self.module.digest(self.module.canonical(rows)), expected[prefix])
             files = {n: mode for n, _, mode in payload.files}
-            self.assertEqual(len(files), 463)
+            self.assertEqual(len(files), count)
             self.assertTrue(all(n.startswith(prefix+'/skills/') for n in files))
-            self.assertEqual(files[prefix+'/skills/bmad/scripts/resolve_customization.py'], 0o755)
+            self.assertEqual([n for n, mode in files.items() if mode == 0o755],
+                             [prefix+'/skills/bmad/scripts/resolve_customization.py'])
             self.assertIn(prefix+'/skills/bmad-toolsmith/shapes/plain-skill/assets/sample-skill/SKILL.md', files)
-            self.assertIn(prefix+'/skills/bmad/upstream-notices/LICENSE', files)
+            for notice in ('LICENSE', 'CONTRIBUTORS.md', 'TRADEMARK.md'):
+                self.assertIn(prefix+'/skills/bmad/upstream-notices/'+notice, files)
+            if source:
+                self.assertEqual(set(files), {prefix+'/skills/'+('bmad/upstream-notices/'+n if '/' not in n
+                                 else n.split('/', 2)[2]) for n in source})
+                for reference in ('central-and-rules.md', 'document-templates.md'):
+                    self.assertIn(prefix+'/skills/bmad-customize/references/'+reference, files)
+            if agent == 'qwen':
+                project_payload = payload
+        record = self.project/'.getzilla/runtime/baseline-current/bmad-qwen.json'
+        prior_record = None
         for _ in range(2):
             steps = self.module.apply_latest(self.project, 'qwen', self.home, fetch=fetch)
             self.assertEqual(steps[0].status, 'ok', steps)
+            self.assertIn('semantic safety unqualified; permissions not granted', steps[0].detail)
+            if prior_record is not None:
+                self.assertEqual(record.read_bytes(), prior_record)
+            prior_record = record.read_bytes()
+        custody = json.loads(prior_record)
+        self.assertEqual(custody['asset_digest'], project_payload.asset_digest)
+        self.assertEqual(custody['status'], 'complete')
+        self.assertEqual(custody['files'], {n: dict(sha256=self.module.digest(b), mode=m)
+                                         for n, b, m in project_payload.files})
         def inspect():
             return self.module.inspect_current(self.home, self.project, 'qwen', fetch=fetch,
                                                which=lambda _: '/test/opengrep', environ={'GETZILLA_OSV_ONLINE': '1'})
@@ -268,16 +379,80 @@ class CurrentWorkflowTests(unittest.TestCase):
         self.pinned_bmad_source()
         source_root = Path(os.environ['GETZILLA_TEST_BMAD_GIT_SOURCE'])
         old_commit = '43f13e1fb9ac9b7207dcb3d4472b7df36e1c69d9'
+        pairs = (('v7.0.0', old_commit), BMAD_701, BMAD_710)
         sources = [dict(self.module.read_pinned_tree(source_root, commit,
-                       prefixes=self.module._BMAD_DEFAULT_SOURCES).files) for commit in (old_commit, BMAD_701[1])]
-        for index, (tag, commit) in enumerate((('v7.0.0', old_commit), BMAD_701)):
+                       prefixes=self.module._BMAD_DEFAULT_SOURCES).files) for _, commit in pairs]
+        for index, (tag, commit) in enumerate(pairs):
             identity = {'tag': tag, 'commit': commit}
             altered = dict(sources[index], LICENSE=sources[index]['LICENSE']+b'changed')
             missing = dict(sources[index])
             del missing['LICENSE']
-            for wrong in (sources[1-index], altered, missing):
+            wrong_versions = [source for i, source in enumerate(sources) if i != index]
+            for wrong in (*wrong_versions, altered, missing):
                 with self.subTest(tag=tag), self.assertRaisesRegex(ValueError, 'unqualified BMAD source inventory'):
                     self.module._bmad_v7_payload(wrong, 'qwen', identity)
+
+    def test_pinned_bmad_710_every_selected_file_is_required_and_bound(self):
+        self.pinned_bmad_source(*BMAD_710)
+        source = dict(self.module.read_pinned_tree(Path(os.environ['GETZILLA_TEST_BMAD_GIT_SOURCE']),
+                      BMAD_710[1], prefixes=self.module._BMAD_DEFAULT_SOURCES).files)
+        identity = dict(tag=BMAD_710[0], commit=BMAD_710[1])
+        for name in source:
+            altered, missing = dict(source), dict(source)
+            altered[name] += b'changed'
+            del missing[name]
+            for wrong in (altered, missing):
+                with self.subTest(path=name), self.assertRaisesRegex(ValueError, 'unqualified BMAD source inventory'):
+                    self.module._bmad_v7_payload(wrong, 'qwen', identity)
+        for absent in ({}, {'tag': BMAD_710[0]}, {'commit': BMAD_710[1]}):
+            with self.assertRaisesRegex(ValueError, 'unqualified BMAD source inventory'):
+                self.module._bmad_v7_payload(source, 'qwen', absent)
+        with patch.object(self.module, '_source', return_value=missing):
+            self.assertEqual(self.module.prepare_latest(self.home, fetch=self.bmad_fetch(*BMAD_710))[0].status, 'fail')
+            self.assertEqual(self.module.apply_latest(self.project, 'qwen', self.home,
+                             fetch=self.bmad_fetch(*BMAD_710))[0].status, 'fail')
+        self.assertFalse((self.home/'workflow-current.json').exists())
+        self.assertEqual(list(self.project.iterdir()), [])
+
+    def test_pinned_bmad_710_upgrades_v6_and_701_with_cas_and_custody(self):
+        fetch = self.pinned_bmad_source(*BMAD_710)
+        legacy = self.module.components()['bmad']
+        for pair in ((legacy['upstream_tag'], legacy['pinned_commit']), BMAD_701):
+            self.project = self.root/pair[0]
+            self.project.mkdir()
+            seeded = self.module.apply_latest(self.project, 'codex', self.home, fetch=self.bmad_fetch(*pair))
+            self.assertEqual(seeded[0].status, 'ok', seeded)
+            custom = self.project/'_bmad/custom/keep.md'
+            custom.parent.mkdir(parents=True, exist_ok=True)
+            custom.write_bytes(b'user customization')
+            unrelated = self.project/'user.txt'
+            unrelated.write_bytes(b'user data')
+            record = self.project/'.getzilla/runtime/baseline-current/bmad-codex.json'
+            old_record = record.read_bytes()
+            target = self.project/next(iter(json.loads(old_record)['files']))
+            original = target.read_bytes()
+            target.write_bytes(original+b'\nuser edit\n')
+            refused = self.module.apply_latest(self.project, 'codex', self.home, fetch=fetch)
+            self.assertEqual(refused[0].status, 'fail', refused)
+            self.assertIn('CURRENT_WORKFLOW_USER_CAS_CONFLICT', refused[0].detail)
+            self.assertEqual(target.read_bytes(), original+b'\nuser edit\n')
+            self.assertEqual(record.read_bytes(), old_record)
+            target.write_bytes(original)
+            last_record = None
+            for _ in range(2):
+                updated = self.module.apply_latest(self.project, 'codex', self.home, fetch=fetch)
+                self.assertEqual(updated[0].status, 'ok', updated)
+                if last_record is not None:
+                    self.assertEqual(record.read_bytes(), last_record)
+                last_record = record.read_bytes()
+            payload, _ = self.module._acquire(self.home, 'codex', fetch)['bmad']
+            custody = json.loads(record.read_bytes())
+            self.assertEqual(custody['asset_digest'], payload.asset_digest)
+            self.assertEqual(len(custody['files']), 465)
+            self.assertTrue(self.module.inspect_current(self.home, self.project, 'codex', fetch=fetch,
+                            which=lambda _: '/test/opengrep', environ={'GETZILLA_OSV_ONLINE': '1'}).complete)
+            self.assertEqual(custom.read_bytes(), b'user customization')
+            self.assertEqual(unrelated.read_bytes(), b'user data')
 
     def test_source_failure_identifies_boundary_without_raw_git_output(self):
         commit = 'a'*40

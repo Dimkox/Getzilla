@@ -9,6 +9,7 @@ import copy
 import hashlib
 import re
 import secrets
+from contextlib import contextmanager
 
 from . import continuity, native_owner, native_process, state
 from .util import now_utc
@@ -154,8 +155,26 @@ def _replace(root, expected, lease):
         if lease['pending'] is not None and 'recovery' in lease['pending']:
             from .lease_recovery import admit
             admit(root, ledger, expected, lease)
-        ledger[KEY] = copy.deepcopy(lease)
-        state.durable_json(root, state.agent_state_path(root), ledger)
+        _write_lease(root, ledger, expected, lease)
+
+
+def _write_lease(root, ledger, expected, lease):
+    """CAS the existing ledger while its caller retains the agent lock."""
+    if ledger.get(KEY) != expected:
+        raise ValueError('workspace lease changed before publication')
+    _validate(root, lease)
+    recovery = expected and expected['pending'] and 'recovery' in expected['pending']
+    if recovery:
+        from .lease_recovery import remaining
+        remaining(root, expected, ledger, complete=True)
+        if (lease != {**expected, 'pending': None, 'revision': expected['revision'] + 1}
+                or state.canonical_route(root, expected['route_id']) != expected['pending']['target']):
+            raise ValueError('recovery completion does not match original target')
+    ledger[KEY] = copy.deepcopy(lease)
+    if recovery or lease['pending'] and 'recovery' in lease['pending']:
+        from .lease_recovery import capacity
+        capacity(ledger)
+    state.durable_json(root, state.agent_state_path(root), ledger)
 
 
 def _quiescent(root, route):
@@ -185,12 +204,23 @@ def _available(lease, observed):
         raise ValueError(f"workspace owned by {lease['owner']['name']}; owner is live or unconfirmed")
 
 
+@state.serialized_task
 def _finish(root, lease):
     pending = lease['pending']
     if pending is None:
         return lease
     if 'recovery' in pending:
-        raise ValueError('recovery replay is unavailable; pending proof retained')
+        from .lease_recovery import remaining
+        remaining(root, lease, complete=True)
+        before, target = pending['recovery']['before'], pending['target']
+        if state.canonical_route(root, lease['route_id']) == before:
+            state._commit_route(root, target, expected=before, lease_publication=True)
+        else:
+            with state.runtime_lock(root, 'route'), publication_guard(root, target, before):
+                if state.canonical_route(root, lease['route_id']) != target:
+                    raise ValueError('recovery canonical route changed before repair')
+                state._publish_route_projections(root, target)
+        return load(root)
     # The pending ledger already fences writes. Pin its generation before a
     # canonical route can make the lease authoritative, and never replace it.
     required = _required(root)
@@ -219,10 +249,23 @@ def validate_publication(root, route, expected):
     lease = load(root)
     pending = lease and lease['pending']
     if pending and 'recovery' in pending:
-        raise ValueError('recovery replay is unavailable; publication refused')
+        from .lease_recovery import remaining
+        remaining(root, lease, complete=True)
     if (not pending or route != pending['target']
             or pending['before_digest'] != (continuity.digest(expected) if expected is not None else None)):
         raise ValueError('workspace lease publication does not match its durable intent')
+
+
+@contextmanager
+def publication_guard(root, route, expected):
+    """Caller holds task then route; keep agents and executions through exact clear."""
+    from .agent_lifecycle import _locked
+    with _locked(root), state.runtime_lock(root, 'executions'):
+        validate_publication(root, route, expected)
+        lease = load(root)
+        yield
+        if 'recovery' in lease['pending']:
+            _write_lease(root, _ledger(root), lease, {**lease, 'pending': None, 'revision': lease['revision'] + 1})
 
 
 def _publish(root, prior, owner, route, expected, *, recovery=None):
