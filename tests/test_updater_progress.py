@@ -3,19 +3,23 @@ import builtins
 import contextlib
 import gzip
 import http.client
+import importlib.util
 import io
 import json
 import os
 import runpy
+import shutil
+import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from pathlib import Path
 from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / '.getzilla'))
-from getzilla import release_transport, updater  # noqa: E402
+from getzilla import interpreter, release_transport, updater  # noqa: E402
 
 NODE = 'https://nodejs.org/dist/v1.0.0/node-v1.0.0-linux-x64.tar.gz'
 MIB = 1024 * 1024
@@ -258,6 +262,270 @@ class EntrypointTests(unittest.TestCase):
             with self.assertRaises(SystemExit) as stopped:
                 runpy.run_path(str(ROOT / 'scripts/getzilla_update.py'), run_name='__main__')
         self.assertEqual(stopped.exception.code, 17)
+
+
+class BootstrapEntrypointTests(unittest.TestCase):
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.base = Path(temporary.name)
+        self.home = self.base / 'sdk'
+        self.lock_root = self.home / '.getzilla/runtime/environment-bootstrap'
+        self.script = self.home / 'scripts/getzilla_update.py'
+        self.script.parent.mkdir(parents=True)
+        shutil.copyfile(ROOT / 'scripts/getzilla_update.py', self.script)
+        self.events = []
+
+    def environment(self, home):
+        python = home / '.venv' / ('Scripts/python.exe' if os.name == 'nt' else 'bin/python')
+        python.parent.mkdir(parents=True)
+        python.write_text('', encoding='utf-8')
+        return python
+
+    def invoke(self, arguments=(), *, install_code=0, activate=True, environment=None,
+               launch_error=False, closed_stdout=False, on_bootstrap=None):
+        installer = self.home / 'scripts/getzilla_install_managed.py'
+        python = self.home / '.venv' / ('Scripts/python.exe' if os.name == 'nt' else 'bin/python')
+
+        def run(command, **kwargs):
+            if str(installer) in command:
+                self.assertEqual(command, [sys.executable, '-I', '-B', str(installer),
+                                           '--environment-only', '--if-missing', '--home', str(self.home)])
+                if launch_error:
+                    raise OSError('fixture launcher unavailable')
+                if install_code:
+                    self.events.append('bootstrap')
+                    return subprocess.CompletedProcess(command, install_code, 'fixture dependency unavailable\n')
+                spec = importlib.util.spec_from_file_location('owned_installer', ROOT / 'scripts/getzilla_install_managed.py')
+                cli = importlib.util.module_from_spec(spec)
+                spec.loader.exec_module(cli)
+
+                def install(*args, **kwargs):
+                    self.events.append('bootstrap')
+                    if on_bootstrap is not None:
+                        self.assertEqual(self.events.count('bootstrap'), 1,
+                                         'one SDK started concurrent installers under distinct state homes')
+                        on_bootstrap()
+                    return self.environment(self.home) if activate else python
+
+                output = io.StringIO()
+                with mock.patch('getzilla.managed_software.ensure_python', return_value=sys.executable), \
+                        mock.patch.object(cli, 'install_environment', side_effect=install), contextlib.redirect_stdout(output):
+                    result = cli.main(command[4:])
+                return subprocess.CompletedProcess(command, result, output.getvalue())
+            self.events.append('child')
+            self.assertEqual(command, [str(python), str(self.script), *arguments])
+            self.assertTrue(python.is_file())
+            self.assertFalse((self.base / 'state' / updater.LOCK_FILE).exists())
+            self.assertFalse((self.lock_root / updater.LOCK_FILE).exists())
+            self.assertEqual(kwargs['env']['GETZILLA_NO_VENV'], '1')
+            return subprocess.CompletedProcess(command, 23)
+
+        output, error = io.StringIO(), io.StringIO()
+        if closed_stdout:
+            output.close()
+        environ = {'GETZILLA_STATE_HOME': str(self.base / 'state'),
+                   'GETZILLA_HOME': str(self.base / 'other'), **(environment or {})}
+        with mock.patch.dict(os.environ, environ, clear=True), \
+                mock.patch.object(Path, 'home', return_value=self.base / 'user'), \
+                mock.patch.object(sys, 'argv', [str(self.script), *arguments]), \
+                mock.patch.object(sys, 'path', list(sys.path)), \
+                mock.patch('getzilla.interpreter.subprocess.run', side_effect=run), \
+                mock.patch.object(updater, 'run_all', return_value=[]) as update, \
+                mock.patch.object(updater, 'export_environment', return_value=[]), \
+                contextlib.redirect_stdout(output), contextlib.redirect_stderr(error):
+            with self.assertRaises(SystemExit) as stopped:
+                runpy.run_path(str(self.script), run_name='__main__')
+        return stopped.exception.code, '' if output.closed else output.getvalue(), error.getvalue(), update.call_count
+
+    def test_absent_environment_bootstraps_before_components_and_propagates_child_status(self):
+        code, _, _, updates = self.invoke(('--only', 'agents', '--only', 'jscpd'))
+        self.assertEqual(code, 23)
+        self.assertEqual(self.events, ['bootstrap', 'child'])
+        self.assertEqual(updates, 0)
+        self.assertFalse((self.base / 'state/update-state.json').exists())
+
+    def test_other_checkout_environment_does_not_replace_the_updaters_own_environment(self):
+        self.environment(self.base / 'other')
+        code, _, _, updates = self.invoke()
+        self.assertEqual(code, 23)
+        self.assertEqual(self.events, ['bootstrap', 'child'])
+        self.assertEqual(updates, 0)
+
+    def test_bootstrap_failure_stops_before_updates_and_remains_visible_in_quiet_mode(self):
+        code, output, error, updates = self.invoke(('--quiet',), install_code=7)
+        self.assertEqual(code, 7)
+        self.assertEqual(output, '')
+        self.assertIn('fixture dependency unavailable', error)
+        self.assertEqual(self.events, ['bootstrap'])
+        self.assertEqual(updates, 0)
+
+    def test_success_without_an_activated_interpreter_is_not_accepted(self):
+        code, _, error, updates = self.invoke(activate=False)
+        self.assertEqual(code, 1)
+        self.assertIn('managed interpreter', error)
+        self.assertEqual(self.events, ['bootstrap'])
+        self.assertEqual(updates, 0)
+
+    def test_installer_launch_failure_stops_before_updates(self):
+        code, _, error, updates = self.invoke(launch_error=True)
+        self.assertEqual(code, 1)
+        self.assertIn('fixture launcher unavailable', error)
+        self.assertEqual(updates, 0)
+
+    def test_quiet_success_does_not_print_bootstrap_output(self):
+        code, output, error, updates = self.invoke(('--quiet',))
+        self.assertEqual(code, 23)
+        self.assertEqual((output, error, updates), ('', '', 0))
+
+    def test_closed_stdout_does_not_interrupt_successful_bootstrap(self):
+        try:
+            code, _, _, updates = self.invoke(closed_stdout=True)
+        except ValueError as exc:
+            self.fail(f'bootstrap did not reach the managed child: {exc}')
+        self.assertEqual((code, self.events, updates), (23, ['bootstrap', 'child'], 0))
+
+    def test_existing_environment_is_reused_without_bootstrap(self):
+        self.environment(self.home)
+        code, _, _, updates = self.invoke()
+        self.assertEqual(code, 23)
+        self.assertEqual(self.events, ['child'])
+        self.assertEqual(updates, 0)
+
+    def test_running_in_own_environment_does_not_start_another_process(self):
+        self.environment(self.home)
+        with mock.patch.object(sys, 'prefix', str(self.home / '.venv')):
+            code, _, _, updates = self.invoke()
+        self.assertEqual((code, self.events, updates), (0, [], 1))
+
+    def test_explicit_opt_out_keeps_the_current_interpreter(self):
+        code, _, _, updates = self.invoke(environment={'GETZILLA_NO_VENV': '1'})
+        self.assertEqual((code, self.events, updates), (0, [], 1))
+
+    def test_read_only_and_invalid_requests_have_no_bootstrap_effects(self):
+        for arguments, expected in ((('--status',), 0), (('--stat',), 0),
+                                    (('--help',), 0), (('-h',), 0), (('--only', 'invalid'), 2)):
+            with self.subTest(arguments=arguments):
+                code, _, _, updates = self.invoke(arguments)
+                self.assertEqual((code, self.events, updates), (expected, [], 0))
+
+    def test_offline_mirror_does_not_bootstrap_from_the_network(self):
+        mirror = self.base / 'mirror'
+        mirror.mkdir()
+        code, _, _, updates = self.invoke(environment={'GETZILLA_UPDATE_MIRROR': str(mirror)})
+        self.assertEqual((code, self.events, updates), (0, [], 1))
+
+    def test_another_update_blocks_bootstrap_without_starting_components(self):
+        with updater.update_lock(self.lock_root, 0) as acquired:
+            self.assertTrue(acquired)
+            code, _, _, updates = self.invoke()
+        self.assertEqual((code, self.events, updates), (1, [], 0))
+
+    def test_environment_created_while_waiting_for_the_lock_is_reused(self):
+        original = updater.update_lock
+
+        @contextlib.contextmanager
+        def concurrent_activation(root, now):
+            with original(root, now) as acquired:
+                self.environment(self.home)
+                yield acquired
+
+        with mock.patch.object(updater, 'update_lock', concurrent_activation):
+            code, _, _, updates = self.invoke()
+        self.assertEqual((code, self.events, updates), (23, ['child'], 0))
+
+    def test_distinct_state_homes_still_serialize_one_sdk_bootstrap(self):
+        def competing_invocation():
+            with mock.patch.dict(os.environ, {'GETZILLA_STATE_HOME': str(self.base / 'other-state')}):
+                with self.assertRaises(SystemExit) as stopped:
+                    interpreter.bootstrap_project_venv(self.home, quiet=True)
+            self.assertEqual(stopped.exception.code, 1)
+
+        code, _, _, updates = self.invoke(on_bootstrap=competing_invocation)
+        self.assertEqual((code, self.events, updates), (23, ['bootstrap', 'child'], 0))
+
+    def test_lost_activation_after_lock_release_refuses_ambient_updates(self):
+        original = updater.update_lock
+
+        @contextlib.contextmanager
+        def remove_activation(root, now):
+            with original(root, now) as acquired:
+                yield acquired
+            python = self.home / '.venv' / ('Scripts/python.exe' if os.name == 'nt' else 'bin/python')
+            python.unlink(missing_ok=True)
+
+        with mock.patch.object(updater, 'update_lock', remove_activation):
+            code, _, error, updates = self.invoke()
+        self.assertEqual((code, self.events, updates), (1, ['bootstrap'], 0))
+        self.assertIn('managed interpreter', error)
+
+    def test_interrupted_updater_does_not_release_a_live_installers_activation_lock(self):
+        release = self.base / 'release'
+        fixture = self.home / 'scripts/getzilla_install_managed.py'
+        fixture.write_text(
+            'import os, runpy, sys, time\nfrom pathlib import Path\n'
+            f'sys.path.insert(0, {str(ROOT / ".getzilla")!r})\n'
+            'from getzilla import managed_environment, managed_software\n'
+            f'base = Path({str(self.base)!r})\n'
+            'started = base / (str(os.getpid()) + ".started")\n'
+            'def install(*args, **kwargs):\n'
+            '    started.write_text("entered", encoding="utf-8")\n'
+            '    deadline = time.monotonic() + 15\n'
+            '    while not (base / "release").exists():\n'
+            '        if time.monotonic() >= deadline: raise OSError("fixture release timed out")\n'
+            '        time.sleep(0.01)\n'
+            '    return Path(sys.executable)\n'
+            'managed_environment.install_environment = install\n'
+            'managed_software.ensure_python = lambda *args, **kwargs: Path(sys.executable)\n'
+            'try:\n'
+            f'    runpy.run_path({str(ROOT / "scripts/getzilla_install_managed.py")!r}, run_name="__main__")\n'
+            'finally:\n'
+            '    if started.exists(): started.with_suffix(".finished").write_text("done", encoding="utf-8")\n',
+            encoding='utf-8')
+        probe = (f'import runpy, sys; sys.path.insert(0, {str(ROOT / ".getzilla")!r}); '
+                 f'runpy.run_path({str(self.script)!r}, run_name="__main__")')
+        environment = {key: value for key, value in os.environ.items()
+                       if key not in {'GETZILLA_NO_VENV', 'GETZILLA_UPDATE_MIRROR'}}
+        environment.update(GETZILLA_STATE_HOME=str(self.base / 'state'), GETZILLA_HOME=str(self.home))
+        processes = []
+        with contextlib.ExitStack() as stack:
+            try:
+                def start():
+                    process = stack.enter_context(subprocess.Popen(
+                        [sys.executable, '-I', '-B', '-c', probe], env=environment,
+                        stdout=subprocess.PIPE, stderr=subprocess.PIPE))
+                    processes.append(process)
+                    return process
+
+                first = start()
+                deadline = time.monotonic() + 10
+                while not list(self.base.glob('*.started')) and first.poll() is None and time.monotonic() < deadline:
+                    time.sleep(0.01)
+                self.assertEqual(len(list(self.base.glob('*.started'))), 1, 'first installer did not enter')
+                first.terminate()
+                first.wait(timeout=10)
+                second = start()
+                deadline = time.monotonic() + 10
+                while second.poll() is None and len(list(self.base.glob('*.started'))) == 1 and time.monotonic() < deadline:
+                    time.sleep(0.01)
+                self.assertEqual(len(list(self.base.glob('*.started'))), 1,
+                                 'retry started another installer while the original installer was alive')
+                self.assertEqual(second.poll(), 1, 'retry must refuse the live installer lock')
+            finally:
+                release.touch()
+                # Orphan fixtures inherit stderr; drain it before removing their
+                # directory, including while Windows still owns process handles.
+                for process in processes:
+                    try:
+                        process.communicate(timeout=10)
+                    except subprocess.TimeoutExpired:
+                        process.kill()
+                        process.communicate(timeout=10)
+                deadline = time.monotonic() + 10
+                while any(not item.with_suffix('.finished').exists() for item in self.base.glob('*.started')):
+                    if time.monotonic() >= deadline:
+                        self.fail('test-owned installer did not finish after release')
+                    time.sleep(0.01)
 
 
 if __name__ == '__main__':

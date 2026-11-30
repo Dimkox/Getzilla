@@ -533,7 +533,7 @@ def reminder(root: Path, now: float) -> str | None:
             'Offer the user to run `python3 scripts/getzilla_update.py` from the Getzilla folder; do not run it yourself.')
 
 
-def main(argv: list[str] | None = None) -> int:
+def main(argv: list[str] | None = None, *, prepare: Callable[[argparse.Namespace], None] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument('--now', action='store_true', help='update now (the default)')
     parser.add_argument('--if-due', action='store_true',
@@ -552,6 +552,8 @@ def main(argv: list[str] | None = None) -> int:
     except ValueError as exc:
         print(f'ERROR: {exc}', file=sys.stderr)
         return 2
+    if prepare is not None and mirror is None:
+        prepare(args)
     now = time.time()
     started = time.monotonic()
     shown: set[int] = set()
