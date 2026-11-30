@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 import json
-from datetime import datetime
+from datetime import datetime, timezone
 from pathlib import Path
 
 from . import state
@@ -38,7 +38,7 @@ def current_policy(policy_id: str) -> OperationalPolicyV2 | None:
         policy["expires_at"] = datetime.fromisoformat(policy["expires_at"])
         parent = OperationalPolicyV2(**policy)
         return parent if parent.policy_id == policy_id else None
-    except (OSError, ValueError, TypeError, KeyError, RecursionError, AttributeError) as exc:
+    except (OSError, ValueError, TypeError, KeyError, OverflowError, RecursionError, AttributeError) as exc:
         raise ValueError("current operator policy is unavailable") from exc
 
 
@@ -49,10 +49,10 @@ def _derive(root: Path, route: dict, record: dict, policy_id: str) -> tuple[dict
             or len(record["resources"]) != 1 or not route or scope_gaps(root, route)):
         raise ValueError("operator grants require one exact external action in an acknowledged task")
     require_factory_transition_target(record["actions"], record["resources"])
+    bound = context_binding(root, route)
     parent = current_policy(policy_id)
     if parent is None:
         raise ValueError("current operational parent unavailable or revoked")
-    bound = context_binding(root, route)
     issued = datetime.fromisoformat(record["created_at"])
     expires = datetime.fromisoformat(record["expires_at"])
     context = OperationalContextV2(
@@ -80,12 +80,16 @@ def admits(root: Path, route: dict, record: dict, now: datetime, action: str | N
     if (not action or not resource or record["actions"] != [action] or record["resources"] != [resource]):
         return False
     try:
-        if not datetime.fromisoformat(record["created_at"]) <= now < datetime.fromisoformat(record["expires_at"]):
+        issued = datetime.fromisoformat(record["created_at"])
+        expires = datetime.fromisoformat(record["expires_at"])
+        if not issued <= now < expires:
             return False
         stored = record["operational_binding"]
         current, context_digest = _derive(root, route, record, stored["policy_id"])
-        return record["context_digest"] == context_digest and json.dumps(
-            stored, sort_keys=True,
-        ) == json.dumps(current, sort_keys=True)
+        return (
+            record["context_digest"] == context_digest
+            and json.dumps(stored, sort_keys=True) == json.dumps(current, sort_keys=True)
+            and issued <= datetime.now(timezone.utc) < expires
+        )
     except (OSError, ValueError, RuntimeError, TypeError, KeyError, OverflowError, RecursionError):
         return False

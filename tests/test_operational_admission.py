@@ -34,6 +34,9 @@ class OperationalAdmissionTests(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     state.approval_record_kind({key: value for key, value in grant.items() if key != "kind"})
                 self.assertTrue(self.exercise(root))
+                with patch("getzilla.operational_admission.datetime", wraps=datetime) as clock:
+                    clock.now.return_value = datetime.fromisoformat(grant["expires_at"])
+                    self.assertFalse(self.exercise(root), "grant expired during live checks")
                 with patch("getzilla.human_gates.gate_block_reason", return_value="existing human gate"):
                     self.assertFalse(self.exercise(root))
                 self.assertFalse(state.has_valid_approval(root, "external-write", action="factory-product-transition"))
@@ -59,7 +62,10 @@ class OperationalAdmissionTests(unittest.TestCase):
             300, datetime.now(timezone.utc) + timedelta(hours=1), "revocation-1",
         ))
         parent["expires_at"] = parent["expires_at"].isoformat()
-        with patch("getzilla.operational_admission.read_package_file") as read:
+        with patch("getzilla.operational_admission._OPERATOR_ROOT") as custody, patch(
+            "getzilla.operational_admission.read_package_file",
+        ) as read:
+            custody.lstat.return_value.st_uid = 0
             read.return_value = json.dumps({"policy": parent, "revoked": False}).encode()
             self.assertEqual(operational_admission.current_policy("owner").revision, 1)
             self.assertIsNone(operational_admission.current_policy("other"))
@@ -69,3 +75,8 @@ class OperationalAdmissionTests(unittest.TestCase):
                 read.return_value = value
                 with self.subTest(value=value), self.assertRaisesRegex(ValueError, "unavailable"):
                     operational_admission.current_policy("owner")
+            custody.lstat.return_value.st_uid = 1000
+            read.reset_mock()
+            with self.assertRaisesRegex(ValueError, "unavailable"):
+                operational_admission.current_policy("owner")
+            read.assert_not_called()
