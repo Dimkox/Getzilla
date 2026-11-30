@@ -391,6 +391,19 @@ def unavailable_authority_notice(root: Path) -> str:
     except (OSError, ValueError):
         return ('Workspace lease authority unavailable; writes remain blocked. Preserve and repair the original '
                 'state, then use exact --continue ROUTE_ID --session SESSION.')
+    try:
+        session = state.current_session()
+        route = state.discovered_route(root, raise_on_torn_read=True)
+        if (session and route and has_task_context(route) and route.get('session_id') == session
+                and route.get('status') not in TERMINAL
+                and state.canonical_route(root, route['route_id']) == route):
+            # Discovery supplies a locator; canonical ownership must independently hold.
+            state.require_route_owner(root, route)
+            return (f"Current session owns canonical route {route['route_id']}; select it with: "
+                    f"`python3 scripts/getzilla_route.py --continue {route['route_id']} --session {session}`. "
+                    'The command rechecks current authority.')
+    except (OSError, ValueError):
+        pass
     return ('Task authority unavailable; scope remains unresolved. Inspect the canonical records under '
             '.getzilla/runtime/routes/ and repair the original state; use exact --continue ROUTE_ID '
             '--session SESSION. Global discovery cannot authorize mutation.')
