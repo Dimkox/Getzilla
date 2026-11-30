@@ -115,6 +115,9 @@ class ManagedNpmTests(unittest.TestCase):
             responses[url] = raw
             responses[f'https://registry.npmjs.org/{pkg}/{version}'] = json.dumps(
                 dict(name=pkg, version=version, dist=dict(tarball=url, integrity=integrity))).encode()
+        platform_key = 'node_modules/'+platform
+        nested_key = 'node_modules/jscpd/'+platform_key
+        installed_key = platform_key
         direct = rows['node_modules/jscpd']
         target = latest_releases.Target(name, version, direct['resolved'], integrity=direct['integrity'])
         calls = []
@@ -125,7 +128,7 @@ class ManagedNpmTests(unittest.TestCase):
                 (cwd/'package-lock.json').write_text(json.dumps(dict(lockfileVersion=3, packages=lock)))
             elif 'ci' in argv:
                 for pkg, manifest in manifests.items():
-                    directory = cwd/'node_modules'/pkg
+                    directory = cwd/(installed_key if pkg == platform else 'node_modules/'+pkg)
                     for entry, raw in files[pkg].items():
                         (directory/entry).parent.mkdir(parents=True)
                         (directory/entry).write_bytes(raw)
@@ -165,6 +168,11 @@ class ManagedNpmTests(unittest.TestCase):
         self.assertEqual(binary.read_bytes(), files[platform]['bin/jscpd.exe'])
         self.assertEqual(Path(calls[-1][0]).name, 'jscpd.exe')
         self.assertTrue(any('signatures' in call for call in calls))
+        self.assertEqual(install(), binary)
+        installed_key = nested_key
+        with self.assertRaisesRegex(ValueError, 'missing from verified lock'):
+            install()
+        rows[nested_key] = rows.pop(platform_key)
         self.assertEqual(install(), binary)
         binary.write_bytes(b'user changed file')
         with self.assertRaisesRegex(ValueError, 'conflict'):

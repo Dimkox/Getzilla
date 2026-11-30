@@ -1,5 +1,6 @@
 """Source-only duplicate scan and pinned updater contracts."""
 import json
+import shutil
 import sys
 import tempfile
 import unittest
@@ -219,19 +220,30 @@ class DuplicateTests(unittest.TestCase):
                 launcher = package/'run-jscpd.js'
                 launcher.touch()
                 shim.symlink_to(launcher)
-                manifest['bin']['jscpd'] = launcher.name
+                manifest['bin']['jscpd'] = launcher.name if local else './run-jscpd.js'
                 meta.write_text(json.dumps(manifest))
-                native = modules/platform/'bin/jscpd'
+                platform_modules = modules if local else package/'node_modules'
+                native = platform_modules/platform/'bin/jscpd'
                 native.parent.mkdir(parents=True)
                 native.touch()
-                (modules/platform/'package.json').write_text(json.dumps({'name': platform, 'version': '5.4.4'}))
+                (platform_modules/platform/'package.json').write_text(json.dumps({'name': platform, 'version': '5.4.4'}))
                 with mock.patch('platform.system', return_value='Linux'), mock.patch('platform.machine', return_value='x64'):
                     self.assertEqual(duplicates._command(str(shim)), ([str(native)], '5.4.4'))
                     self.assertEqual(duplicates._command(str(native)), ([str(native)], '5.4.4'))
+                    if not local:
+                        shutil.copytree(platform_modules/platform, modules/platform)
+                        with self.assertRaisesRegex(ValueError, 'ambiguous'):
+                            duplicates._command(str(shim))
+                        shutil.rmtree(modules/platform)
                     shim.unlink()
                     shim.symlink_to(future)
-                    with self.assertRaises(ValueError):
+                    with self.assertRaisesRegex(ValueError, 'unsupported jscpd npm launcher'):
                         duplicates._command(str(shim))
+                    if not local:
+                        (platform_modules/platform/'package.json').unlink()
+                        (platform_modules/platform/'package.json').symlink_to(meta)
+                        with self.assertRaisesRegex(ValueError, 'linked'):
+                            duplicates._command(str(native))
                 shim.unlink()
                 legacy = package/'bin/jscpd'
                 legacy.parent.mkdir()
@@ -275,6 +287,13 @@ class DuplicateTests(unittest.TestCase):
                 self.assertEqual(execute.call_args.args[0], [str(native), '--version'])
             (modules/platform/'package.json').write_text(json.dumps({'name': platform, 'version': '5.4.2'}))
             with mock.patch('platform.machine', return_value='AMD64'), self.assertRaises(ValueError):
+                duplicates._command(str(root/'jscpd.cmd'))
+            meta = wrapper/'package.json'
+            published = json.loads(meta.read_text())
+            published.update(version='5.1.0', optionalDependencies={platform: '5.0.16'})
+            meta.write_text(json.dumps(published))
+            (modules/platform/'package.json').write_text(json.dumps({'name': platform, 'version': '5.0.16'}))
+            with mock.patch('platform.machine', return_value='AMD64'), self.assertRaisesRegex(ValueError, 'version differs'):
                 duplicates._command(str(root/'jscpd.cmd'))
             early = modules/'cpd-windows-x64-msvc'
             early_bin = early/'cpd-bin/cpd.exe'

@@ -111,9 +111,11 @@ def native_jscpd_entry(package: Path, manifest: dict, system: str, arch: str) ->
     bins = manifest.get('bin')
     if manifest.get('name') != 'jscpd' or not native_jscpd_version(version):
         raise ValueError('unqualified jscpd package')
-    if bins == {'jscpd': 'run-jscpd.js'}:
+    if not isinstance(bins, dict) or any(value not in ('run-jscpd.js', './run-jscpd.js') for value in bins.values()):
+        raise ValueError('unqualified jscpd launcher')
+    if set(bins) == {'jscpd'}:
         prefix, directory = 'jscpd', 'bin'
-    elif bins == {'jscpd': 'run-jscpd.js', 'cpd': 'run-jscpd.js'}:
+    elif set(bins) == {'jscpd', 'cpd'}:
         prefix, directory = 'cpd', 'cpd-bin'
     else:
         raise ValueError('unqualified jscpd launcher')
@@ -130,15 +132,19 @@ def native_jscpd_entry(package: Path, manifest: dict, system: str, arch: str) ->
     found = []
     for suffix in suffixes[system]:
         name = f'{prefix}-{system}-{arch}{suffix}'
-        folder = package.parent/name
-        if dependencies.get(name) != version or not folder.exists():
+        if name not in dependencies:
             continue
-        meta = jscpd_manifest(folder)
-        binary = folder/directory/(prefix+'.exe' if system == 'windows' else prefix)
-        if (meta.get('name') != name or meta.get('version') != version
-                or is_link(binary.parent.lstat()) or is_link(binary.lstat()) or not binary.is_file()):
-            raise ValueError('invalid native jscpd package')
-        found.append(binary)
+        for folder in (package/'node_modules'/name, package.parent/name):
+            if not os.path.lexists(folder):
+                continue
+            if dependencies[name] != version:
+                raise ValueError('native dependency version differs from jscpd package')
+            meta = jscpd_manifest(folder)
+            binary = folder/directory/(prefix+'.exe' if system == 'windows' else prefix)
+            if (meta.get('name') != name or meta.get('version') != version
+                    or is_link(binary.parent.lstat()) or is_link(binary.lstat()) or not binary.is_file()):
+                raise ValueError('invalid native jscpd package')
+            found.append(binary)
     if len(found) != 1:
         raise ValueError('missing or ambiguous native jscpd platform package')
     return found[0]
@@ -213,8 +219,8 @@ def install_agent(target: Target, root: Path, node: Path, npm: Path, *, command:
     if command == 'jscpd' and native_jscpd_version(target.version):
         host = jscpd_host or (platform.system().lower(), platform.machine())
         executable = native_jscpd_entry(directory, installed, *host)
-        package = executable.parent.parent.name
-        if lock['packages'].get('node_modules/'+package, {}).get('version') != target.version:
+        package_key = executable.parent.parent.relative_to(stage).as_posix()
+        if lock['packages'].get(package_key, {}).get('version') != target.version:
             raise ValueError('native jscpd dependency missing from verified lock')
         result = run([str(executable), '--version'], stage, env=env)
         verify_tool_probe(command, result, target.version, executable, observation)

@@ -51,6 +51,8 @@ def _command(binary: str) -> tuple[list[str], str | None]:
                             if parent.name == 'node_modules'), None)
             if modules is None:
                 return [binary], None
+            if modules.parent.name == 'jscpd' and modules.parent.parent.name == 'node_modules':
+                modules = modules.parent.parent
     package = modules/'jscpd'
     manifest = jscpd_manifest(package)
     if native_jscpd_version(manifest.get('version')):
