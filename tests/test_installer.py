@@ -604,6 +604,48 @@ print(json.dumps({'status': result.status, 'summary': result.summary,
             self.assertEqual(MODULE.managed_agents_text(target),
                              (target / "AGENTS.md").read_text())
 
+    def test_fresh_agents_budget_counts_rendered_markers_before_staging(self) -> None:
+        with public_source_copy(ROOT) as source, tempfile.TemporaryDirectory() as tmp:
+            body = ("я" * 15840).encode("utf-8")
+            expected = (b"<!-- ADAPTIVE-GROK-PRO:START -->\n" + body +
+                        b"\n<!-- ADAPTIVE-GROK-PRO:END -->\n")
+            self.assertEqual(len(expected), 31745)
+            (source / MODULE.CONSUMER_AGENTS_TEMPLATE).write_bytes(body)
+            target = Path(tmp) / "consumer"
+            with patch.object(MODULE, "_allocate_stage", wraps=MODULE._allocate_stage) as allocate:
+                with self.assertRaisesRegex(MODULE.UnsafeInstallTarget, r"AGENTS\.md.*31744"):
+                    MODULE.materialize_new(source, target, selection=MODULE.PayloadSelection(()))
+                allocate.assert_not_called()
+            self.assertFalse(target.exists())
+            self.assertEqual(_stage_names(Path(tmp)), [])
+            self.assertEqual((source / MODULE.CONSUMER_AGENTS_TEMPLATE).read_bytes(), body)
+
+    def test_prepared_agents_budget_validates_final_bytes_before_staging(self) -> None:
+        for content, reason in ((("я" * 15872 + "x").encode("utf-8"), "31744"),
+                                (b"# retained historical instructions\n\xff\n", "UTF-8")):
+            with self.subTest(reason=reason), tempfile.TemporaryDirectory() as tmp:
+                target = Path(tmp) / "restored"
+                payload = (MODULE.InstallEntry("AGENTS.md", content, 0o644),)
+                with patch.object(MODULE, "_allocate_stage", wraps=MODULE._allocate_stage) as allocate:
+                    with self.assertRaisesRegex(MODULE.UnsafeInstallTarget, rf"AGENTS\.md.*{reason}"):
+                        MODULE._materialize_new(
+                            ROOT, target, include_dependencies=False, include_optional=False,
+                            selection=MODULE.PayloadSelection(()), prepared_payload=payload)
+                    allocate.assert_not_called()
+                self.assertFalse(target.exists())
+                self.assertEqual(_stage_names(Path(tmp)), [])
+
+    def test_prepared_agents_budget_accepts_exact_raw_boundary(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            content = b"# raw\r\n" + ("я" * 15868).encode("utf-8") + b"x"
+            self.assertEqual(len(content), 31744)
+            target = Path(tmp) / "restored"
+            MODULE._materialize_new(
+                ROOT, target, include_dependencies=False, include_optional=False,
+                selection=MODULE.PayloadSelection(()),
+                prepared_payload=(MODULE.InstallEntry("AGENTS.md", content, 0o644),))
+            self.assertEqual((target / "AGENTS.md").read_bytes(), content)
+
     def test_existing_consumer_documentation_plans_preserve_user_bytes(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             target = self._consumer_with_record(Path(tmp) / "consumer", [])

@@ -213,6 +213,24 @@ class RequiredPlanTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 api._module_source(module)
 
+    def test_instruction_budget_loaded_body_changes_implementation_hash(self):
+        from getzilla import verification_policy_source as source
+        original = source._module_source
+        before = source.implementation_source_binding()
+        self.assertTrue("instruction_budget.py" in before,
+                        "instruction budget guard is absent from the loaded implementation binding")
+
+        def changed(module):
+            body = original(module)
+            if module.__name__ == "getzilla.instruction_budget":
+                return body + b"\n# loaded-source binding probe\n"
+            return body
+
+        with mock.patch.object(source, "_module_source", side_effect=changed):
+            after = source.implementation_source_binding()
+        self.assertEqual(set(before), set(after))
+        self.assertEqual([name for name in before if before[name] != after[name]], ["instruction_budget.py"])
+
     def test_historical_archive_decoder_body_changes_implementation_hash(self):
         from getzilla import verification_policy_source as source
         original = source._module_source

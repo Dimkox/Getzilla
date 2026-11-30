@@ -26,7 +26,7 @@ def implementation_source_binding() -> dict:
                  'security_acquisition.py', 'startup_cpu.py', '_cpu_capacity.py',
                  'security_intelligence.py', 'security_data.py', 'security_publication.py', 'security_data_windows.py', 'security_windows_publication.py', 'security_osv_snapshot.py',
                  'security_artifacts.py', 'security_license_acquisition.py', 'security_packagist.py',
-                 'cost_guard.py',
+                 'cost_guard.py', 'instruction_budget.py',
                  'fsx.py', 'component_state.py', 'baseline.py', 'baseline_assets.py', 'toolchain.py', 'updater.py', 'release_transport.py',
                  'current_workflows.py', 'latest_releases.py', 'managed_runtime.py', 'managed_source_build.py',
                  'managed_environment.py', 'managed_pyyaml.py', 'managed_npm.py', 'managed_software.py', 'opengrep_releases.py',

@@ -22,6 +22,7 @@ sys.path.insert(0, str(ROOT / ".getzilla"))
 
 from getzilla import fsx
 from getzilla.harnesses import platform_hook_payload
+from getzilla.instruction_budget import validate_agents_budget
 from getzilla.skill_inventory import inspect_payload as inspect_skill_payload
 from getzilla.baseline_assets import archive_entries, validate_resources, BLOB_PREFIX
 from getzilla.component_state import (
@@ -1448,6 +1449,11 @@ def _make_plan(
     if state == "absent" and payload is None:
         selected_payload = with_fresh_sync_record(selected_payload, selection)
     payload_by_path = {entry.path: entry for entry in selected_payload}
+    if state == "absent" and "AGENTS.md" in payload_by_path:
+        try:
+            validate_agents_budget(payload_by_path["AGENTS.md"].content)
+        except ValueError as exc:
+            raise UnsafeInstallTarget(str(exc)) from exc
     kept, kept_digests = _keep_contract(target) if state == "directory" else (frozenset(), {})
     try:
         if accepted_kept_digests is not None:

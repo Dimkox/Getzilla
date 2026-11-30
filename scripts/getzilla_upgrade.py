@@ -48,6 +48,7 @@ from getzilla.component_state import (
     validate_manifest_publication,
 )
 from getzilla.harnesses import policy_reconciliation_required, render_codex_hooks
+from getzilla.instruction_budget import validate_agents_budget
 from getzilla.spec import MAX_SPEC_BYTES, SpecError, _parse_canonical_json
 from getzilla.install_baseline import POLICY_PATHS, load_baseline, retirement_baseline
 
@@ -763,6 +764,13 @@ def _sync_project_locked(home: Path, project: Path, transaction: ComponentTransa
     changes = [(path, content, mode) for path, content, mode in changes if path not in retained_ignored]
     if retained_ignored:
         notes.append(f'kept {len(retained_ignored)} unchanged owned ignored file(s) outside Git')
+    if 'AGENTS.md' not in observations:
+        observations['AGENTS.md'] = transaction.read('AGENTS.md')
+    current_agents = observations['AGENTS.md']
+    final_agents = next((content for path, content, _mode in changes if path == 'AGENTS.md'),
+                        current_agents.content if current_agents is not None else None)
+    if final_agents is not None:
+        validate_agents_budget(final_agents)
     arriving = sorted(path for path, content, mode in changes
                       if content is not None and path not in tree and (mode == '100755' or path.endswith('.py')))
     if arriving:

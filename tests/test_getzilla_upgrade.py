@@ -837,6 +837,73 @@ class ProjectSyncTests(unittest.TestCase):
         self.assertEqual(git(self.project, 'branch', '--show-current'), 'main')
         self.assertFalse((self.project / 'scripts').exists())
 
+    def _agents_budget_fixture(self, final_size: int) -> tuple[bytes, bytes]:
+        from getzilla.component_state import MANIFEST, encode_manifest, read_state, record_owned
+        installer = upgrade.load_installer(self.source_home)
+        block = installer.managed_agents_text(self.source_home).encode("utf-8")
+        prefix = b"# User prefix\r\n" + ("я" * 1000).encode("utf-8") + b"\r\n"
+        suffix = b"\n# User suffix\t\r\n"
+        suffix += b"s" * (final_size - len(prefix) - len(block) - len(suffix))
+        old_block = (installer.MANAGED_START + "\nold\n" + installer.MANAGED_END + "\n").encode()
+        original, expected = prefix + old_block + suffix, prefix + block + suffix
+        self.assertLess(len(original), 31744)
+        self.assertEqual(len(expected), final_size)
+        (self.project / "AGENTS.md").write_bytes(original)
+        manifest = read_state(self.project).manifest
+        record_owned(manifest, "AGENTS.md", original, (self.project / "AGENTS.md").stat().st_mode & 0o777)
+        (self.project / MANIFEST).write_bytes(encode_manifest(manifest))
+        self.commit("user instructions around an old managed block")
+        return original, expected
+
+    def _assert_agents_budget_refusal(self, reason: str) -> None:
+        original = (self.project / "AGENTS.md").read_bytes()
+        head = git(self.project, "rev-parse", "HEAD")
+        with mock.patch.object(publication, "commit_changes", wraps=publication.commit_changes) as publish:
+            with self.assertRaisesRegex(upgrade.UpdateError, rf"AGENTS\.md.*{reason}"):
+                upgrade.sync_project(self.source_home, self.project)
+            publish.assert_not_called()
+        self.assertEqual(git(self.project, "rev-parse", "HEAD"), head)
+        self.assertEqual(git(self.project, "branch", "--list"), "* main")
+        self.assertEqual(git(self.project, "status", "--porcelain"), "")
+        self.assertEqual((self.project / "AGENTS.md").read_bytes(), original)
+        self.assertFalse((self.project / "scripts").exists())
+
+    def test_agents_budget_rejects_final_prefix_suffix_before_publication(self) -> None:
+        self._agents_budget_fixture(31745)
+        self._assert_agents_budget_refusal("31744")
+
+    def test_agents_budget_accepts_exact_boundary_without_changing_user_bytes(self) -> None:
+        _original, expected = self._agents_budget_fixture(31744)
+        upgrade.sync_project(self.source_home, self.project)
+        self.assertEqual((self.project / "AGENTS.md").read_bytes(), expected)
+
+    def test_agents_budget_rejects_final_append_before_publication(self) -> None:
+        installer = upgrade.load_installer(self.source_home)
+        block = installer.managed_agents_text(self.source_home).encode("utf-8")
+        original = b"# User rules\r\n" + ("я" * 1000).encode("utf-8")
+        original += b"x" * (31745 - len(block) - 2 - len(original))
+        self.assertLess(len(original), 31744)
+        self.assertEqual(len(original + b"\n\n" + block), 31745)
+        (self.project / "AGENTS.md").write_bytes(original)
+        self.commit("user instructions without managed markers")
+        self._assert_agents_budget_refusal("31744")
+
+    def _keep_agents(self, content: bytes) -> None:
+        (self.project / "AGENTS.md").write_bytes(content)
+        (self.project / ".getzilla/AGBP_SYNC.json").write_text(json.dumps({
+            "schema_version": 1, "kept_local": ["AGENTS.md"],
+            "kept_local_sha256": {"AGENTS.md": hashlib.sha256(content).hexdigest()},
+        }), encoding="utf-8")
+        self.commit("keep complete local AGENTS")
+
+    def test_agents_budget_rejects_kept_output_before_publication(self) -> None:
+        self._keep_agents(("я" * 15872 + "x").encode("utf-8"))
+        self._assert_agents_budget_refusal("31744")
+
+    def test_agents_budget_rejects_non_utf8_kept_output_before_publication(self) -> None:
+        self._keep_agents(b"# Local bytes\n\xff\n")
+        self._assert_agents_budget_refusal("UTF-8")
+
     def test_kept_local_paths_are_left_alone(self) -> None:
         local = (self.project / 'ruff.toml').read_bytes()
         record = {'schema_version': 1, 'kept_local': ['ruff.toml'],
