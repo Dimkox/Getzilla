@@ -106,6 +106,18 @@ Known weak seams this line is closing:
 
 Current source admits a light lane for a complete clean low-risk diff of at most 50 added plus deleted code lines, with sensitive paths checked before ordinary tests and prose exclusions. It needs no change package and keeps one ordinary code review as the floor; configured or explicitly retained additional reviews still apply. Full CI remains required. This source feature is separate from published `v2.3.0`. Liqvera is a completed owner-accepted factory-built product; empirical autonomy qualification and production authority remain separate.
 
+## Anonymous PR graph observation
+
+`cost_pr_observer` is an inert core prerequisite. Import and `CostPRIntent(repository, pull_number, base_ref)` create no metadata session. The closed locator accepts an explicit bounded ASCII repository slug, positive signed64 PR number and literal `main`; it exposes no transport or provider-data injection.
+
+One private observation uses the existing anonymous client for five sequential workers: repository, PR, head commit, base commit, fresh PR. Numeric identity is first observed at the repository; both PR sides must retain its public, nonfork identity. Repository names compare case-insensitively. Draft and nullable mergeability are allowed; synthetic merge identifiers are ignored. Both PR reads use the same complete projection.
+
+Candidate and commit/tree identities use exact lowercase40-hex. Stored branch names have at most255 ASCII bytes, slash-separated nonempty components containing letters, digits, underscore, dot or hyphen; leading-dot components, double dot, trailing dot and `.lock` suffixes are refused. Observed default branch never replaces requested `main`. These names remain data.
+
+The usable cutoff is fixed before client creation at20 seconds; equality expires. Each GET retains the client's five-second cleanup budget. Failure ends the attempt without retry. Closed results/errors exclude raw metadata and temporary clone credentials. Windows refuses before worker launch.
+
+The expected candidate pair is a comparison operand, not proof of local Git custody. Even equal head/base facts confer no empty-comparison credit. Native invocation binding, cost selection, live flags and receipts remain separate; this library changes no verifier path and does not qualify real provider HTTP or external merge authority.
+
 ## Advanced startup baseline
 
 **Step zero, before all other startup work:** [measure resources](../AGENTS.md#mandatory-startup-algorithm-measure-then-dispatch)—physical/online logical CPUs, process affinity, effective cpuset and finite cgroup quotas; try a bounded child-only affinity expansion when appropriate, derive verified effective capacity and record the snapshot. Only then inspect backlog/routes, build dependencies and dispatch all independent route-permitted work in parallel, spreading eligible heavy work across that capacity. Isolated writer ownership comes next, followed by verification/delivery gates. Remeasure every startup: the September 26 observation of **14 physical / 28 logical CPUs**, with default affinity exposing 22 and a verified `taskset -c 0-27` child exposing 28, is not a permanent guarantee.
