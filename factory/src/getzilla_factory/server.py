@@ -148,6 +148,8 @@ def build_app(
     landing_service=None,
     workflow_root=None,
     workflow_repository=None,
+    product_evidence=None,
+    product_target=None,
     access_sources=None,
     access_destinations=None,
     access_payload_profile=None,
@@ -214,6 +216,9 @@ def build_app(
         semantic_store=semantic_store,
         semantic_validator_store=semantic_validator_store,
         semantic_adjudicator_store=semantic_adjudicator_store,
+        product_repository_root=Path(workflow_root).resolve() if workflow_root is not None else None,
+        product_evidence=product_evidence,
+        product_target=product_target,
     )
     owned_landing = None
     owned_access = None

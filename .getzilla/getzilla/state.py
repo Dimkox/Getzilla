@@ -43,7 +43,7 @@ SCOPE_ACTIONS = {
         'npm-publish',
         'github-release',
     },
-    'external-write': {'external-write'},
+    'external-write': {'external-write', 'factory-product-transition'},
     'protected-path': {'protected-path-write'},
 }
 
@@ -1173,7 +1173,8 @@ def has_valid_approval(
         from .human_gates import gate_block_reason
 
         # Production human gates decide per action; the grant itself binds the exact target.
-        if gate_block_reason(root, scope, action, resource if scope == 'external-write' else None):
+        gate_action = 'external-write' if action == 'factory-product-transition' else action
+        if gate_block_reason(root, scope, gate_action, resource if scope == 'external-write' else None):
             return False
     from .fsx import ReadOnlyBoundRoot
     try:

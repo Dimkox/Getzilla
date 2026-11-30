@@ -92,7 +92,7 @@ def project_product_lifecycle(root, intent, target, budget, events, *, legacy_st
     return result
 
 
-def read_product_lifecycle(cursor, root, intent, target, budget):
+def load_product_events(cursor, root):
     """Read paired journal records from the caller's existing authorized transaction."""
     cursor.execute("""
         SELECT e.idempotency_key, c.result
@@ -103,8 +103,43 @@ def read_product_lifecycle(cursor, root, intent, target, budget):
         ORDER BY e.event_sequence
     """, (root,))
     events = []
-    for key, event in cursor:
+    for key, recorded in cursor:
+        event = recorded.get("event", recorded) if isinstance(recorded, dict) else None
         if not isinstance(event, dict) or event.get("key") != key:
             raise ValueError("lifecycle command missing or inconsistent")
         events.append(event)
+    return events
+
+
+def read_product_lifecycle(cursor, root, intent, target, budget):
+    events = load_product_events(cursor, root)
     return project_product_lifecycle(root, intent, target, budget, events)
+
+
+def verify_native_product_grant(repository_root, actor, task_id):
+    """Verify the exact root task grant under the controller owner's host session."""
+    from getzilla.state import current_session, has_valid_approval
+
+    return actor.actor_id == current_session() and has_valid_approval(
+        repository_root, "external-write", action="factory-product-transition",
+        resource=f"factory:root-task:{task_id}",
+    )
+
+
+def resolve_native_product_usage(target, cursor, root, kind, evidence_ref):
+    """Derive a charge only from a persisted observation of a run of this root."""
+    from uuid import UUID
+
+    if kind != "child_usage" or not _is_reference(target):
+        return None
+    observation_id = UUID(evidence_ref)
+    if str(observation_id) != evidence_ref:
+        return None
+    cursor.execute("""
+        SELECT observed.run_id, observed.cost_usd_micros
+        FROM factory.usage_observations observed
+        JOIN factory.runs run ON run.run_id=observed.run_id AND run.task_id=observed.task_id
+        WHERE observed.task_id=%s AND observed.observation_id=%s
+    """, (root, observation_id))
+    row = cursor.fetchone()
+    return dict(target=target, child=str(row[0]), cost=row[1]) if row else None
