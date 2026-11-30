@@ -105,7 +105,7 @@
     "owner_scope": "The v2.3.1 goal of resolving all 64 original issues and four integration regressions was not achieved. Release reconciliation closed 17 of 68 issues and left 51 open.",
     "production_target": {
       "name": "Claw",
-      "authority_basis": "Explicit owner target selection in the current delivery session; exact operation/resource grants and technical prerequisites still apply.",
+      "authority_basis": "Owner decision on 2026-11-30. Claw is the test target for T12, T13 and T16. Private Trust CI may run there in wave 6.",
       "acceptance_status": "deferred_by_owner",
       "decision_date": "2026-11-26",
       "reason": "The L5 runtime is not installed. There is no separate server and paid provider calls are not needed."
