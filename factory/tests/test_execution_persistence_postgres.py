@@ -75,6 +75,7 @@ from factory.tests.test_execution_service import (
 )
 from factory.tests.test_postgres_integration import DATABASE_URL, NOW, OPERATOR, WORKER
 from factory.tests.postgres_fixture_reset import reset_fixture_tables
+from factory.tests.recovery_fixtures import recovery_candidate_for_run
 
 
 def _pre_revision_is_killed(cursor, repositories):
@@ -4551,12 +4552,9 @@ class ExecutionPersistencePostgresTests(unittest.TestCase):
                 "WHERE run_id=%s",
                 (execution.lease.run_id,),
             )
-        candidate = next(
-            value
-            for value in self.store.execution_recovery_candidates(
-                limit=10, cursor=None
-            ).candidates
-            if value.run_id == execution.lease.run_id
+        candidate = recovery_candidate_for_run(
+            self.store.execution_recovery_candidates(limit=10, cursor=None),
+            execution.lease.run_id,
         )
         forged_values = (
             replace(candidate, task_id=str(uuid.uuid4())),
@@ -4602,12 +4600,9 @@ class ExecutionPersistencePostgresTests(unittest.TestCase):
                 "WHERE run_id=%s",
                 (execution.lease.run_id,),
             )
-        candidate = next(
-            value
-            for value in self.store.execution_recovery_candidates(
-                limit=10, cursor=None
-            ).candidates
-            if value.run_id == execution.lease.run_id
+        candidate = recovery_candidate_for_run(
+            self.store.execution_recovery_candidates(limit=10, cursor=None),
+            execution.lease.run_id,
         )
         claim = self.store.claim_execution_recovery(candidate, OPERATOR)
         self.assertIsNotNone(claim)
@@ -4655,12 +4650,9 @@ class ExecutionPersistencePostgresTests(unittest.TestCase):
                 "WHERE run_id=%s",
                 (execution.lease.run_id,),
             )
-        retry_candidate = next(
-            value
-            for value in self.store.execution_recovery_candidates(
-                limit=10, cursor=None
-            ).candidates
-            if value.run_id == execution.lease.run_id
+        retry_candidate = recovery_candidate_for_run(
+            self.store.execution_recovery_candidates(limit=10, cursor=None),
+            execution.lease.run_id,
         )
         with self.assertRaises(IntegrityError):
             self.store.claim_execution_recovery(
@@ -4717,12 +4709,9 @@ class ExecutionPersistencePostgresTests(unittest.TestCase):
                 BEFORE INSERT ON factory.execution_recovery_jobs
                 FOR EACH ROW EXECUTE FUNCTION factory.test_recovery_job_failure()"""
             )
-        candidate = next(
-            value
-            for value in self.store.execution_recovery_candidates(
-                limit=10, cursor=None
-            ).candidates
-            if value.run_id == execution.lease.run_id
+        candidate = recovery_candidate_for_run(
+            self.store.execution_recovery_candidates(limit=10, cursor=None),
+            execution.lease.run_id,
         )
         try:
             with self.assertRaisesRegex(Exception, "injected recovery job failure"):
@@ -4788,12 +4777,9 @@ class ExecutionPersistencePostgresTests(unittest.TestCase):
                 "WHERE run_id=%s",
                 (execution.lease.run_id,),
             )
-        candidate = next(
-            value
-            for value in self.store.execution_recovery_candidates(
-                limit=10, cursor=None
-            ).candidates
-            if value.run_id == execution.lease.run_id
+        candidate = recovery_candidate_for_run(
+            self.store.execution_recovery_candidates(limit=10, cursor=None),
+            execution.lease.run_id,
         )
         first = self.store.claim_execution_recovery(candidate, OPERATOR)
         self.assertIsNotNone(first)
@@ -4805,12 +4791,9 @@ class ExecutionPersistencePostgresTests(unittest.TestCase):
                 (execution.lease.run_id,),
             )
         restarted_store = self.runtime_store()
-        retry_candidate = next(
-            value
-            for value in restarted_store.execution_recovery_candidates(
-                limit=10, cursor=None
-            ).candidates
-            if value.run_id == execution.lease.run_id
+        retry_candidate = recovery_candidate_for_run(
+            restarted_store.execution_recovery_candidates(limit=10, cursor=None),
+            execution.lease.run_id,
         )
         second = restarted_store.claim_execution_recovery(retry_candidate, OPERATOR)
         self.assertIsNotNone(second)
@@ -4873,12 +4856,9 @@ class ExecutionPersistencePostgresTests(unittest.TestCase):
                 "WHERE run_id=%s",
                 (execution.lease.run_id,),
             )
-        candidate = next(
-            value
-            for value in self.store.execution_recovery_candidates(
-                limit=10, cursor=None
-            ).candidates
-            if value.run_id == execution.lease.run_id
+        candidate = recovery_candidate_for_run(
+            self.store.execution_recovery_candidates(limit=10, cursor=None),
+            execution.lease.run_id,
         )
         first = self.store.claim_execution_recovery(candidate, OPERATOR)
         self.assertIsNotNone(first)
@@ -4923,12 +4903,9 @@ class ExecutionPersistencePostgresTests(unittest.TestCase):
                     "WHERE run_id=%s",
                     (execution.lease.run_id,),
                 )
-            retry = next(
-                value
-                for value in self.store.execution_recovery_candidates(
-                    limit=10, cursor=None
-                ).candidates
-                if value.run_id == execution.lease.run_id
+            retry = recovery_candidate_for_run(
+                self.store.execution_recovery_candidates(limit=10, cursor=None),
+                execution.lease.run_id,
             )
             second = self.store.claim_execution_recovery(retry, OPERATOR)
             self.assertIsNotNone(second)
@@ -5200,12 +5177,9 @@ class ExecutionPersistencePostgresTests(unittest.TestCase):
                         "WHERE run_id=%s",
                         (execution.lease.run_id,),
                     )
-                candidate = next(
-                    value
-                    for value in self.store.execution_recovery_candidates(
-                        limit=10, cursor=None
-                    ).candidates
-                    if value.run_id == execution.lease.run_id
+                candidate = recovery_candidate_for_run(
+                    self.store.execution_recovery_candidates(limit=10, cursor=None),
+                    execution.lease.run_id,
                 )
                 claim = self.store.claim_execution_recovery(candidate, OPERATOR)
                 self.assertIsNotNone(claim)
@@ -5329,12 +5303,9 @@ class ExecutionPersistencePostgresTests(unittest.TestCase):
                 "WHERE run_id=%s",
                 (execution.lease.run_id,),
             )
-        candidate = next(
-            value
-            for value in self.store.execution_recovery_candidates(
-                limit=10, cursor=None
-            ).candidates
-            if value.run_id == execution.lease.run_id
+        candidate = recovery_candidate_for_run(
+            self.store.execution_recovery_candidates(limit=10, cursor=None),
+            execution.lease.run_id,
         )
         claim = self.store.claim_execution_recovery(candidate, OPERATOR)
         self.assertIsNotNone(claim)
@@ -5372,12 +5343,9 @@ class ExecutionPersistencePostgresTests(unittest.TestCase):
                 "WHERE run_id=%s",
                 (execution.lease.run_id,),
             )
-        candidate = next(
-            value
-            for value in self.store.execution_recovery_candidates(
-                limit=10, cursor=None
-            ).candidates
-            if value.run_id == execution.lease.run_id
+        candidate = recovery_candidate_for_run(
+            self.store.execution_recovery_candidates(limit=10, cursor=None),
+            execution.lease.run_id,
         )
         with ThreadPoolExecutor(max_workers=2) as executor:
             results = tuple(
@@ -5452,9 +5420,10 @@ class ExecutionPersistencePostgresTests(unittest.TestCase):
                 "UPDATE factory.runs SET lease_expires_at=clock_timestamp()-interval '1 second' "
                 "WHERE run_id=%s", (execution.lease.run_id,),
             )
-        candidate = next(value for value in self.store.execution_recovery_candidates(
-            limit=10, cursor=None
-        ).candidates if value.run_id == execution.lease.run_id)
+        candidate = recovery_candidate_for_run(
+            self.store.execution_recovery_candidates(limit=10, cursor=None),
+            execution.lease.run_id,
+        )
 
         def effects():
             with psycopg.connect(DATABASE_URL, connect_timeout=2,
@@ -5547,12 +5516,9 @@ class ExecutionPersistencePostgresTests(unittest.TestCase):
             heartbeat = executor.submit(heartbeat_winner)
             self.assertTrue(locked.wait(timeout=3))
             time.sleep(0.7)
-            candidate = next(
-                value
-                for value in self.store.execution_recovery_candidates(
-                    limit=10, cursor=None
-                ).candidates
-                if value.run_id == execution.lease.run_id
+            candidate = recovery_candidate_for_run(
+                self.store.execution_recovery_candidates(limit=10, cursor=None),
+                execution.lease.run_id,
             )
             recovery = executor.submit(
                 self.runtime_store().claim_execution_recovery,
@@ -5612,16 +5578,8 @@ class ExecutionPersistencePostgresTests(unittest.TestCase):
                 (blocked_execution.lease.run_id,),
             )
         page = self.store.execution_recovery_candidates(limit=2, cursor=None)
-        blocked_candidate = next(
-            value
-            for value in page.candidates
-            if value.run_id == blocked_execution.lease.run_id
-        )
-        retry_candidate = next(
-            value
-            for value in page.candidates
-            if value.run_id == retry_execution.lease.run_id
-        )
+        blocked_candidate = recovery_candidate_for_run(page, blocked_execution.lease.run_id)
+        retry_candidate = recovery_candidate_for_run(page, retry_execution.lease.run_id)
         broker = FakeWorkspaceBroker()
         broker.register(
             WorkspaceHandle(
@@ -5693,12 +5651,9 @@ class ExecutionPersistencePostgresTests(unittest.TestCase):
                 "WHERE run_id=%s",
                 (execution.lease.run_id,),
             )
-        candidate = next(
-            value
-            for value in self.store.execution_recovery_candidates(
-                limit=2, cursor=None
-            ).candidates
-            if value.run_id == execution.lease.run_id
+        candidate = recovery_candidate_for_run(
+            self.store.execution_recovery_candidates(limit=2, cursor=None),
+            execution.lease.run_id,
         )
         advisory_key = 707_017
         with psycopg.connect(DATABASE_URL, autocommit=True) as connection:
