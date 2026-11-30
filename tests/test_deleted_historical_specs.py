@@ -182,3 +182,37 @@ class DeletedHistoricalSpecTests(unittest.TestCase):
                 self.assertIn('deleted-spec-inventory-unavailable', self._codes(check), check.details)
                 self.assertEqual(check.status, 'fail')
                 self.assertTrue(target.is_file())
+
+    def test_tree_route_base_cannot_retire_a_spec_rejected_by_range_selection(self):
+        with self._tracked_spec() as (root, route):
+            tree = subprocess.check_output(['git', 'rev-parse', 'HEAD^{tree}'], cwd=root, text=True).strip()
+            subprocess.run(['git', 'rm', '-q', self.REL], cwd=root, check=True)
+            subprocess.run(['git', '-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.invalid',
+                            'commit', '-qm', 'remove historical package'], cwd=root, check=True)
+            route = {**route, 'base_commit': tree}
+            ranges = verification_module._git_range_selection(root, route, 'pr')
+            check, metadata = _change_specs(root, [self.REL], route, 'pr', ranges=ranges)
+            self.assertIn('route-base-unresolvable', {item['code'] for item in ranges.findings})
+            self.assertEqual(metadata['deleted_historical_specs'], [])
+            self.assertIn('spec-missing', self._codes(check))
+            self.assertEqual(check.status, 'fail')
+
+    def test_blob_and_annotated_tag_ids_are_not_exact_route_base_commits(self):
+        with self._tracked_spec() as (root, route):
+            blob = subprocess.check_output(['git', 'rev-parse', f'HEAD:{self.REL}'], cwd=root, text=True).strip()
+            subprocess.run(['git', '-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.invalid',
+                            'tag', '-a', 'historical-base', '-m', 'historical commit'], cwd=root, check=True)
+            tag = subprocess.check_output(['git', 'rev-parse', 'refs/tags/historical-base'],
+                                          cwd=root, text=True).strip()
+            subprocess.run(['git', 'rm', '-q', self.REL], cwd=root, check=True)
+            subprocess.run(['git', '-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.invalid',
+                            'commit', '-qm', 'remove historical package'], cwd=root, check=True)
+            for kind, object_id in (('blob', blob), ('tag', tag)):
+                with self.subTest(kind=kind):
+                    self.assertEqual(subprocess.check_output(['git', 'cat-file', '-t', object_id],
+                                                             cwd=root, text=True).strip(), kind)
+                    # No comparison range supplies an independent known commit.
+                    check, metadata = _change_specs(root, [self.REL], {**route, 'base_commit': object_id}, 'pr')
+                    self.assertEqual(metadata['deleted_historical_specs'], [])
+                    self.assertIn('spec-missing', self._codes(check))
+                    self.assertEqual(check.status, 'fail')

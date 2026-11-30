@@ -1119,7 +1119,8 @@ def _deleted_historical_specs(root: Path, candidates: set[str], route: dict[str,
     if head:
         commits.append(head)
     route_base = route.get('base_commit') if route else None
-    if isinstance(route_base, str) and _EXACT_SHA.fullmatch(route_base):
+    if (isinstance(route_base, str) and _EXACT_SHA.fullmatch(route_base)
+            and _resolve_commit(root, route_base) == route_base.lower()):
         commits.append(route_base)
     if ranges is not None and not ranges.findings:
         commits.extend(item.comparison_base_sha for item in ranges.bases)
