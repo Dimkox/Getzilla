@@ -556,15 +556,16 @@ def main(argv: list[str] | None = None) -> int:
     now = time.time()
     started = time.monotonic()
     shown: set[int] = set()
-    output_error: OSError | None = None
+    output_error: OSError | ValueError | None = None
 
     def show(item: Result) -> None:
         nonlocal output_error
         shown.add(id(item))
         if output_error is None:
+            line = _result_line(item)
             try:
-                print(_result_line(item), flush=True)
-            except OSError as exc:
+                print(line, flush=True)
+            except (OSError, ValueError) as exc:
                 output_error = exc
 
     with update_lock(root, now) as acquired:
