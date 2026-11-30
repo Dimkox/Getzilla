@@ -30,14 +30,19 @@ def _ledger(root):
     return state._route_document(root, state.agent_state_path(root))
 
 
-def assert_generation_available(ledger, generation):
-    """Abandoned tokens remain fenced even after diagnostic history expires."""
+def retired_tokens(ledger):
+    """Diagnostic history cannot replace the strict authoritative generation fence."""
     retired = ledger.get('retired_generations', [])
     if (type(retired) is not list or len(retired) > 1024
             or any(not isinstance(value, str) or not lifecycle.IDENTITY.fullmatch(value) for value in retired)
             or len(set(retired)) != len(retired)):
         raise ValueError('generation-fences-unavailable')
-    if generation in retired:
+    return set(retired)
+
+
+def assert_generation_available(ledger, generation):
+    """Abandoned tokens remain fenced even after diagnostic history expires."""
+    if generation in retired_tokens(ledger):
         raise ValueError('generation-fenced')
 
 
@@ -45,6 +50,9 @@ def _save(root, ledger, agent_id, record, event, current):
     ledger['history'].append({**copy.deepcopy(record), 'event': event, 'agent_id': agent_id,
                               'at': current.isoformat(timespec='seconds')})
     ledger['history'] = ledger['history'][-200:]
+    if 'recovery' in ((ledger.get('workspace_lease') or {}).get('pending') or {}):
+        from .lease_recovery import capacity
+        capacity(ledger)
     state.durable_json(root, state.agent_state_path(root), ledger)
     return copy.deepcopy(record)
 
@@ -83,7 +91,7 @@ def bind_native(root, agent_id, generation, route_id, task_id, *, owner_pid, wor
         return _save(root, ledger, agent_id, record, 'native-bind', current)
 
 
-def reap_block_reason(root, record, *, heartbeat_seconds=180, now=None):
+def reap_block_reason(root, record, *, heartbeat_seconds=180, now=None, workspace_wide=False):
     """Eligibility is an observation; reap rechecks it while holding the locks."""
     try:
         current = lifecycle._now(now)
@@ -109,13 +117,14 @@ def reap_block_reason(root, record, *, heartbeat_seconds=180, now=None):
             if observed != 'absent':
                 return role + ('-live' if observed == 'live' else '-unconfirmed')
         from .execution import reap_block_reason as execution_block_reason
-        return execution_block_reason(root, route)
+        return execution_block_reason(root, route, workspace_wide=workspace_wide)
     except (OSError, ValueError, KeyError, TypeError, OverflowError):
         return 'recovery-observation-unavailable'
 
 
 @state.serialized_task
-def reap(root, agent_id, generation, route_id, task_id, *, heartbeat_seconds=180, now=None):
+def reap(root, agent_id, generation, route_id, task_id, *, heartbeat_seconds=180, now=None,
+         expected_record=None, expected_lease=None, workspace_wide=False):
     """Archive only a proven absent native generation; never adopt its session."""
     for value in (agent_id, generation, route_id, task_id):
         lifecycle._identity(value)
@@ -125,11 +134,17 @@ def reap(root, agent_id, generation, route_id, task_id, *, heartbeat_seconds=180
     with lifecycle._locked(root), state.runtime_lock(root, 'executions'):
         ledger = _ledger(root)
         record = ledger['active'].get(agent_id)
+        if expected_record is not None and record != expected_record:
+            raise ValueError('recovery original worker changed')
+        if expected_lease is not None:
+            from .lease_recovery import remaining
+            remaining(root, expected_lease, ledger)
         if (not isinstance(record, dict) or
                 [record.get(key) for key in ('generation', 'route_id', 'task_id')] != [generation, route_id, task_id]):
             raise ValueError('stale-or-mismatched-instance')
         assert_generation_available(ledger, generation)
-        reason = reap_block_reason(root, record, heartbeat_seconds=heartbeat_seconds, now=current)
+        reason = reap_block_reason(root, record, heartbeat_seconds=heartbeat_seconds, now=current,
+                                   workspace_wide=workspace_wide)
         if reason:
             raise ValueError(reason)
         retired = ledger.setdefault('retired_generations', [])
