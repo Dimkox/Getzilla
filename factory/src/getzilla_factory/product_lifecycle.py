@@ -12,6 +12,7 @@ _VALUE_FIELDS = {
     "child_usage": {"cost"},
     "target_observed": {"checks_passed"},
 }
+PRODUCT_TRANSITION_KINDS = frozenset(_REFERENCE_FIELDS)
 
 
 def _is_reference(value):
@@ -92,7 +93,7 @@ def project_product_lifecycle(root, intent, target, budget, events, *, legacy_st
     return result
 
 
-def read_product_lifecycle(cursor, root, intent, target, budget):
+def read_product_lifecycle(cursor, root, intent, target, budget, *, pending=None):
     """Read paired journal records from the caller's existing authorized transaction."""
     cursor.execute("""
         SELECT e.idempotency_key, c.result
@@ -103,8 +104,40 @@ def read_product_lifecycle(cursor, root, intent, target, budget):
         ORDER BY e.event_sequence
     """, (root,))
     events = []
-    for key, event in cursor:
+    for key, recorded in cursor:
+        event = recorded.get("event", recorded) if isinstance(recorded, dict) else None
         if not isinstance(event, dict) or event.get("key") != key:
             raise ValueError("lifecycle command missing or inconsistent")
         events.append(event)
+    if pending is not None:
+        events.append(pending)
     return project_product_lifecycle(root, intent, target, budget, events)
+
+
+def verify_native_product_grant(repository_root, actor, task_id):
+    """Verify the exact root task grant under the controller owner's host session."""
+    from getzilla.state import current_session, has_valid_approval
+
+    return actor.actor_id == current_session() and has_valid_approval(
+        repository_root, "external-write", action="factory-product-transition",
+        resource=f"factory:root-task:{task_id}",
+    )
+
+
+def resolve_native_product_usage(scope, cursor, evidence_ref):
+    """Derive a charge from a persisted observation of a verified child task."""
+    from uuid import UUID
+
+    repository, _, target, children = scope
+    if str(UUID(evidence_ref)) != evidence_ref:
+        return None
+    cursor.execute("""
+        SELECT observed.task_id, observed.cost_usd_micros
+        FROM factory.usage_observations observed
+        JOIN factory.runs r ON r.run_id=observed.run_id AND r.task_id=observed.task_id
+        JOIN factory.tasks t ON t.task_id=r.task_id
+        JOIN factory.accepted_intents i ON i.intent_id=t.intent_id AND i.repository_id=t.repository_id
+        WHERE i.repository_id=%s AND t.task_id=ANY(%s::uuid[]) AND observed.observation_id=%s
+    """, (repository, list(children), evidence_ref))
+    row = cursor.fetchone()
+    return dict(target=target, child=str(row[0]), cost=row[1]) if row else None

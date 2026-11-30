@@ -50,6 +50,7 @@ parser.add_argument(
         'npm-publish',
         'github-release',
         'external-write',
+        'factory-product-transition',
         'protected-path-write',
     ],
 )
