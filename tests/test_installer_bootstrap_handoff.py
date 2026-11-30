@@ -41,13 +41,14 @@ class BootstrapHandoffTests(unittest.TestCase):
             if name == 'tomllib':
                 raise ModuleNotFoundError('owned Python3.10 has no tomllib')
             return original(name, *args, **kwargs)
-        argv = ['--environment-only', '--home', str(self.home/'space unicode Ω'),
+        argv = ['--environment-only', '--if-missing', '--home', str(self.home/'space unicode Ω'),
                 '--result', str(self.home/'result.json')]
         handoffs = []
         output = io.StringIO()
         def execute(path, args):
             handoffs.append((path, args))
             self.assertEqual(args, [str(self.selected), '-I', '-B', str(Path(self.cli.__file__).resolve()), *argv])
+            self.assertFalse((self.home/'space unicode Ω/.getzilla/runtime/environment-bootstrap/update.lock').exists())
             # Only a bounded helper import executes, never the actual installer.
             probe = ("import sys,json;sys.path.insert(0,"+repr(str(ROOT/'.getzilla'))+");"
                      "from getzilla import managed_pyyaml;"

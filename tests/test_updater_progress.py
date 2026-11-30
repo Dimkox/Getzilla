@@ -3,6 +3,7 @@ import builtins
 import contextlib
 import gzip
 import http.client
+import importlib.util
 import io
 import json
 import os
@@ -11,6 +12,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -287,19 +289,30 @@ class BootstrapEntrypointTests(unittest.TestCase):
 
         def run(command, **kwargs):
             if str(installer) in command:
-                self.events.append('bootstrap')
-                if on_bootstrap is not None:
-                    self.assertEqual(self.events.count('bootstrap'), 1,
-                                     'one SDK started concurrent installers under distinct state homes')
-                    on_bootstrap()
                 self.assertEqual(command, [sys.executable, '-I', '-B', str(installer),
-                                           '--environment-only', '--home', str(self.home)])
+                                           '--environment-only', '--if-missing', '--home', str(self.home)])
                 if launch_error:
                     raise OSError('fixture launcher unavailable')
-                if install_code == 0 and activate:
-                    self.environment(self.home)
-                output = 'fixture dependency unavailable\n' if install_code else 'fixture environment ready\n'
-                return subprocess.CompletedProcess(command, install_code, output)
+                if install_code:
+                    self.events.append('bootstrap')
+                    return subprocess.CompletedProcess(command, install_code, 'fixture dependency unavailable\n')
+                spec = importlib.util.spec_from_file_location('owned_installer', ROOT / 'scripts/getzilla_install_managed.py')
+                cli = importlib.util.module_from_spec(spec)
+                spec.loader.exec_module(cli)
+
+                def install(*args, **kwargs):
+                    self.events.append('bootstrap')
+                    if on_bootstrap is not None:
+                        self.assertEqual(self.events.count('bootstrap'), 1,
+                                         'one SDK started concurrent installers under distinct state homes')
+                        on_bootstrap()
+                    return self.environment(self.home) if activate else python
+
+                output = io.StringIO()
+                with mock.patch('getzilla.managed_software.ensure_python', return_value=sys.executable), \
+                        mock.patch.object(cli, 'install_environment', side_effect=install), contextlib.redirect_stdout(output):
+                    result = cli.main(command[4:])
+                return subprocess.CompletedProcess(command, result, output.getvalue())
             self.events.append('child')
             self.assertEqual(command, [str(python), str(self.script), *arguments])
             self.assertTrue(python.is_file())
@@ -445,6 +458,71 @@ class BootstrapEntrypointTests(unittest.TestCase):
             code, _, error, updates = self.invoke()
         self.assertEqual((code, self.events, updates), (1, ['bootstrap'], 0))
         self.assertIn('managed interpreter', error)
+
+    def test_interrupted_updater_does_not_release_a_live_installers_activation_lock(self):
+        release = self.base / 'release'
+        fixture = self.home / 'scripts/getzilla_install_managed.py'
+        fixture.write_text(
+            'import os, runpy, sys, time\nfrom pathlib import Path\n'
+            f'sys.path.insert(0, {str(ROOT / ".getzilla")!r})\n'
+            'from getzilla import managed_environment, managed_software\n'
+            f'base = Path({str(self.base)!r})\n'
+            'started = base / (str(os.getpid()) + ".started")\n'
+            'def install(*args, **kwargs):\n'
+            '    started.write_text("entered", encoding="utf-8")\n'
+            '    deadline = time.monotonic() + 15\n'
+            '    while not (base / "release").exists():\n'
+            '        if time.monotonic() >= deadline: raise OSError("fixture release timed out")\n'
+            '        time.sleep(0.01)\n'
+            '    return Path(sys.executable)\n'
+            'managed_environment.install_environment = install\n'
+            'managed_software.ensure_python = lambda *args, **kwargs: Path(sys.executable)\n'
+            'try:\n'
+            f'    runpy.run_path({str(ROOT / "scripts/getzilla_install_managed.py")!r}, run_name="__main__")\n'
+            'finally:\n'
+            '    if started.exists(): started.with_suffix(".finished").write_text("done", encoding="utf-8")\n',
+            encoding='utf-8')
+        probe = (f'import runpy, sys; sys.path.insert(0, {str(ROOT / ".getzilla")!r}); '
+                 f'runpy.run_path({str(self.script)!r}, run_name="__main__")')
+        environment = {key: value for key, value in os.environ.items()
+                       if key not in {'GETZILLA_NO_VENV', 'GETZILLA_UPDATE_MIRROR'}}
+        environment.update(GETZILLA_STATE_HOME=str(self.base / 'state'), GETZILLA_HOME=str(self.home))
+        processes = []
+        with (self.base / 'process.log').open('w', encoding='utf-8') as log:
+            try:
+                def start():
+                    process = subprocess.Popen([sys.executable, '-I', '-B', '-c', probe], env=environment,
+                                               stdout=log, stderr=log)
+                    processes.append(process)
+                    return process
+
+                first = start()
+                deadline = time.monotonic() + 10
+                while not list(self.base.glob('*.started')) and first.poll() is None and time.monotonic() < deadline:
+                    time.sleep(0.01)
+                self.assertEqual(len(list(self.base.glob('*.started'))), 1, 'first installer did not enter')
+                first.terminate()
+                first.wait(timeout=10)
+                second = start()
+                deadline = time.monotonic() + 10
+                while second.poll() is None and len(list(self.base.glob('*.started'))) == 1 and time.monotonic() < deadline:
+                    time.sleep(0.01)
+                self.assertEqual(len(list(self.base.glob('*.started'))), 1,
+                                 'retry started another installer while the original installer was alive')
+                self.assertEqual(second.poll(), 1, 'retry must refuse the live installer lock')
+            finally:
+                release.touch()
+                for process in processes:
+                    try:
+                        process.wait(timeout=10)
+                    except subprocess.TimeoutExpired:
+                        process.kill()
+                        process.wait(timeout=10)
+                deadline = time.monotonic() + 10
+                while any(not item.with_suffix('.finished').exists() for item in self.base.glob('*.started')):
+                    if time.monotonic() >= deadline:
+                        self.fail('test-owned installer did not finish after release')
+                    time.sleep(0.01)
 
 
 if __name__ == '__main__':

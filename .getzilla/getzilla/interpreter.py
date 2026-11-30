@@ -61,43 +61,34 @@ def _reexec(python: str) -> None:
 
 
 def bootstrap_project_venv(script_root: Path, *, quiet: bool = False) -> None:
-    """Create the updater's own environment once, release its lock, then hand off."""
+    """Let the installer own environment activation, then hand off to its interpreter."""
     if os.environ.get(OPT_OUT) == '1':
         return
     if venv_python(script_root) is None:
-        import time
         from .release_transport import TransferProgress
-        from .updater import update_lock
 
         progress = None if quiet else TransferProgress(sys.stderr)
-        with update_lock(script_root / '.getzilla/runtime/environment-bootstrap', time.time()) as acquired:
-            if not acquired:
-                print('INCOMPLETE: another Getzilla update is running; environment bootstrap was not started.',
-                      file=sys.stderr)
-                raise SystemExit(1)
-            # Another invocation may have activated the environment before this lock.
-            if venv_python(script_root) is None:
-                installer = script_root / 'scripts/getzilla_install_managed.py'
-                if progress is not None:
-                    progress.step('environment: create managed .venv')
-                try:
-                    result = subprocess.run([sys.executable, '-I', '-B', str(installer),
-                                             '--environment-only', '--home', str(script_root)],
-                                            stdout=subprocess.PIPE, text=True, check=False)
-                except OSError as exc:
-                    print(f'ERROR: managed environment bootstrap could not start: {exc}', file=sys.stderr)
-                    raise SystemExit(1) from exc
-                if result.returncode:
-                    print(result.stdout, end='', file=sys.stderr)
-                    print('ERROR: managed environment bootstrap failed; component updates were not started.',
-                          file=sys.stderr)
-                    raise SystemExit(result.returncode)
-                if venv_python(script_root) is None:
-                    print('ERROR: bootstrap did not activate the managed interpreter; component updates were not started.',
-                          file=sys.stderr)
-                    raise SystemExit(1)
-                if progress is not None:
-                    progress.step('environment: managed .venv ready')
+        installer = script_root / 'scripts/getzilla_install_managed.py'
+        if progress is not None:
+            progress.step('environment: create managed .venv')
+        try:
+            result = subprocess.run([sys.executable, '-I', '-B', str(installer),
+                                     '--environment-only', '--if-missing', '--home', str(script_root)],
+                                    stdout=subprocess.PIPE, text=True, encoding='utf-8', errors='replace', check=False)
+        except OSError as exc:
+            print(f'ERROR: managed environment bootstrap could not start: {exc}', file=sys.stderr)
+            raise SystemExit(1) from exc
+        if result.returncode:
+            print(result.stdout, end='', file=sys.stderr)
+            print('ERROR: managed environment bootstrap failed; component updates were not started.',
+                  file=sys.stderr)
+            raise SystemExit(result.returncode)
+        if venv_python(script_root) is None:
+            print('ERROR: bootstrap did not activate the managed interpreter; component updates were not started.',
+                  file=sys.stderr)
+            raise SystemExit(1)
+        if progress is not None:
+            progress.step('environment: managed .venv ready')
     python = venv_python(script_root)
     if python is None:
         print('ERROR: managed interpreter disappeared before handoff; component updates were not started.',
