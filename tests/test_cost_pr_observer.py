@@ -73,7 +73,7 @@ def responses():
 
 @contextmanager
 def http_fixture(rows, after_reply=None, after_create=None):
-    command, calls, clients, children = metadata._command(), [], [], []
+    command, calls, clients, children, attempts = metadata._command(), [], [], [], []
     create = metadata.AnonymousGitHubMetadata.__init__
     request = metadata.AnonymousGitHubMetadata._request
     popen = metadata.subprocess.Popen
@@ -83,6 +83,7 @@ def http_fixture(rows, after_reply=None, after_create=None):
         if after_create:
             after_create()
     def requested(client, *args):
+        attempts.append(args)
         try:
             return request(client, *args)
         finally:
@@ -107,18 +108,25 @@ def http_fixture(rows, after_reply=None, after_create=None):
             patch.object(metadata.AnonymousGitHubMetadata, '__init__', created), \
             patch.object(metadata.AnonymousGitHubMetadata, '_request', requested), \
             patch.object(metadata.subprocess, 'Popen', spawn):
-        yield SimpleNamespace(calls=calls, clients=clients, children=children)
+        yield SimpleNamespace(calls=calls, clients=clients, children=children, attempts=attempts)
     assert all(child.poll() is not None and all(stream.closed for stream in
                (child.stdin, child.stdout, child.stderr)) for child in children)
 
 
 def isolated(mode):
-    script = NO_NETWORK + """import os
+    script = NO_NETWORK + """import json, os
 def no_spawn(event, args):
     if event == 'subprocess.Popen':
         raise AssertionError('inert or unsupported observer started a process')
 sys.addaudithook(no_spawn)
 sys.path.insert(0, sys.argv[1])
+from getzilla import github_metadata as metadata
+create = metadata.AnonymousGitHubMetadata.__init__
+constructor_entries = []
+def counted_create(client, *args, **kwargs):
+    constructor_entries.append(1)
+    create(client, *args, **kwargs)
+metadata.AnonymousGitHubMetadata.__init__ = counted_create
 from getzilla import cost_pr_observer as observer
 intent = observer.CostPRIntent('Owner/Repository', 7, 'main')
 if sys.argv[2] == 'windows':
@@ -129,7 +137,7 @@ if sys.argv[2] == 'windows':
         assert str(error) == 'COST_PR_UNSUPPORTED'
     else:
         raise AssertionError('native Windows returned an observation')
-print('PASS')
+print(json.dumps({'status': 'PASS', 'constructor_entries': len(constructor_entries)}))
 """
     return subprocess.run([sys.executable, '-I', '-S', '-B', '-c', script,
                            str(ROOT / '.getzilla'), mode], capture_output=True, text=True, timeout=15)
@@ -148,7 +156,11 @@ class CostPRPortableTests(unittest.TestCase):
 
     def test_intent_and_import_have_no_provider_effects_or_implicit_inputs(self):
         result = isolated('inert')
-        self.assertEqual((result.returncode, result.stdout.strip()), (0, 'PASS'), result.stderr)
+        details = f'child exit={result.returncode}; stdout={result.stdout!r}; stderr={result.stderr!r}'
+        self.assertEqual(result.returncode, 0, details)
+        record = json.loads(result.stdout)
+        self.assertEqual(record['status'], 'PASS', details)
+        self.assertEqual(record['constructor_entries'], 0, details)
         with patch.object(metadata.AnonymousGitHubMetadata, '__init__',
                           side_effect=AssertionError('intent created a metadata session')):
             for repository, number, base in [(True, 7, 'main'), ('../r', 7, 'main'),
@@ -217,7 +229,11 @@ class CostPRPortableTests(unittest.TestCase):
     @unittest.skipUnless(os.name == 'nt', 'native Windows refusal executes in the enrolled Windows job')
     def test_native_windows_refuses_before_process_or_network(self):
         result = isolated('windows')
-        self.assertEqual((result.returncode, result.stdout.strip()), (0, 'PASS'), result.stderr)
+        details = f'child exit={result.returncode}; stdout={result.stdout!r}; stderr={result.stderr!r}'
+        self.assertEqual(result.returncode, 0, details)
+        record = json.loads(result.stdout)
+        self.assertEqual(record['status'], 'PASS', details)
+        self.assertEqual(record['constructor_entries'], 0, details)
 
 
 @unittest.skipUnless(os.name == 'posix', 'real POSIX A workers; native Windows refuses this boundary')
@@ -283,6 +299,7 @@ class CostPRWorkerTests(unittest.TestCase):
                     self.observe()
                 self.assertEqual((len(trace.children), len(trace.clients)), (index + 1, 1))
                 self.assertTrue(trace.clients[0][0]._failed)
+                self.assertEqual(len(trace.attempts), index + 1)
         for index, path in [(1, ('head', 'sha')), (2, ('tree', 'sha')), (3, ('sha',))]:
             rows = responses()
             rows[index] = (rows[index][0], changed(rows[index][1], path, 'f' * 40))
@@ -301,7 +318,9 @@ class CostPRWorkerTests(unittest.TestCase):
                     self.clock[0] = 30.0
                 return value
             self.clock[0] = 10.0
-            reply = lambda count: self.clock.__setitem__(0, 30.0) if count == 5 else None
+            def reply(count):
+                if count == 5:
+                    self.clock[0] = 30.0
             with self.subTest(stage=stage), http_fixture(responses(), after_reply=reply if stage == 'reply' else None) as trace:
                 with patch.object(self.observer, '_pull', project if stage == 'projection' else real_pull):
                     with self.assertRaisesRegex(self.observer.CostPRObservationError, '^COST_PR_EXPIRED$'):
