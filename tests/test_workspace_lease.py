@@ -428,6 +428,64 @@ class WorkspaceLeaseTests(unittest.TestCase):
         self.assertEqual(state.canonical_route(self.root, old['route_id']), before)
         self.assertFalse(state.agent_state_path(self.root).exists())
 
+    def test_marker_failure_before_publication_keeps_pending_lease_fenced_and_recoverable(self):
+        marker = self.root / '.getzilla/runtime/workspace-lease-required.json'
+        before = self.canonical()
+        write = state.durable_json
+
+        def fail_marker(root, path, value, **kwargs):
+            if path == marker:
+                raise OSError('marker publication interrupted')
+            return write(root, path, value, **kwargs)
+
+        with patch.object(state, 'durable_json', side_effect=fail_marker), self.assertRaises(OSError):
+            self.acquire()
+        pending = state.get_agent_state(self.root)['workspace_lease']
+        self.assertIsNotNone(pending['pending'])
+        self.assertFalse(marker.exists())
+        self.assertEqual(self.canonical(), before)
+        self.assertIsNone(state.get_active_route(self.root))
+        self.acquire()
+        self.assertEqual(json.loads(marker.read_text()), {'version': 1, 'generation': pending['generation']})
+        self.assertEqual(self.canonical()['authority_epoch'], pending['epoch'])
+        self.assertIsNone(state.get_agent_state(self.root)['workspace_lease']['pending'])
+
+    def test_marker_survives_crash_before_canonical_publication_without_replacement(self):
+        marker = self.root / '.getzilla/runtime/workspace-lease-required.json'
+        with patch.object(state, '_commit_route', side_effect=OSError('route publication interrupted')):
+            with self.assertRaises(OSError):
+                self.acquire()
+        self.assertTrue(marker.is_file())
+        original = marker.read_bytes()
+        pending = state.get_agent_state(self.root)['workspace_lease']
+        self.assertIsNone(state.get_active_route(self.root))
+        self.acquire()
+        self.assertEqual(marker.read_bytes(), original)
+        self.assertEqual(self.canonical()['authority_epoch'], pending['epoch'])
+
+    def test_missing_malformed_or_replaced_marker_never_restores_authority(self):
+        lease = self.acquire()
+        marker = self.root / '.getzilla/runtime/workspace-lease-required.json'
+        valid = json.dumps({'version': 1, 'generation': lease['generation']})
+        invalid = [None, '{broken', json.dumps({'version': True, 'generation': lease['generation']}),
+                   json.dumps({'version': 1, 'generation': 'f' * 32}), valid[:-1] + ',"version":1}',
+                   valid + ' ' * 4096]
+        for raw in invalid:
+            with self.subTest(raw=raw):
+                if raw is None:
+                    marker.unlink(missing_ok=True)
+                else:
+                    marker.write_text(raw)
+                before = state.agent_state_path(self.root).read_bytes()
+                with self.assertRaises(ValueError):
+                    workspace_lease.load(self.root)
+                with self.assertRaises(ValueError):
+                    self.acquire()
+                self.assertEqual(state.agent_state_path(self.root).read_bytes(), before)
+                self.assertEqual(marker.read_text() if marker.exists() else None, raw)
+        marker.write_text(valid)
+        self.assertEqual(state.require_route_owner(self.root), self.canonical())
+
     @unittest.skipUnless(os.name == 'posix', 'native private initialization is POSIX-only')
     def test_initial_owner_can_initialize_normal_modes_without_admitting_private_reads(self):
         from getzilla.observation_privacy import initial_owner

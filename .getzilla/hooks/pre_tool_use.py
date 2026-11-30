@@ -659,6 +659,7 @@ try:
         _shell_tokens,
         agent_generation,
         agent_id,
+        bound_agent_generation,
         is_child_payload,
         emit,
         permission_output,
@@ -1236,14 +1237,15 @@ def main() -> None:
         if root is not None:
             try:
                 from getzilla.agent_lifecycle import authorize_tool
-                authorize_tool(root, agent_id(payload), agent_generation(payload), child=is_child_payload(payload))
+                generation = bound_agent_generation(root, payload)
+                authorize_tool(root, agent_id(payload), generation, child=is_child_payload(payload))
             except Exception:
                 _deny(payload, current_tool, current_input, 'Worker authority is stale or unavailable.',
                       context=context, action='worker-authority')
                 return
             try:
                 from getzilla.agent_lifecycle import observe_tool
-                observe_tool(root, agent_id(payload), agent_generation(payload))
+                observe_tool(root, agent_id(payload), generation)
             except Exception:
                 # Observation is advisory; failure must never skip authorization.
                 _warn_observer_failure()

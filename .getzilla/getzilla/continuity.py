@@ -389,7 +389,8 @@ def unavailable_authority_notice(root: Path) -> str:
                     'SessionStart can acquire only a released lease or a proven-dead owner. '
                     'Workers and execution cleanup must be confirmed before transfer.')
     except (OSError, ValueError):
-        return 'Workspace lease authority is unreadable. Writes remain blocked; preserve the original state.'
+        return ('Workspace lease authority unavailable; writes remain blocked. Preserve and repair the original '
+                'state, then use exact --continue ROUTE_ID --session SESSION.')
     return ('Task authority unavailable; scope remains unresolved. Inspect the canonical records under '
             '.getzilla/runtime/routes/ and repair the original state; use exact --continue ROUTE_ID '
             '--session SESSION. Global discovery cannot authorize mutation.')

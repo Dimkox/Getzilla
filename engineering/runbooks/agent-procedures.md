@@ -148,11 +148,21 @@ dead-worker recovery rules still require their recorded native absence and stale
 heartbeat; a new owner never silently marks workers stopped.
 
 Publication holds the existing task transition. It saves an exact pending target
-in the worker ledger, fences ordinary admission, publishes the canonical route
+in the worker ledger, fences ordinary admission, pins its generation in the
+monotone `workspace-lease-required.json` marker, and publishes the canonical route
 and discovery projections, and finalizes the lease. Retry completes that exact
 intent without another epoch increase. Changed scope or damaged intent blocks
-repair. Worker identity and generation are required before child tool use; old
-epoch heartbeat, ACK, resume, terminal reports and execution events are refused.
+repair. The marker survives a lost ledger without making global discovery an
+authority source; readers never create or repair it.
+
+Accepted native SubagentStart atomically enrolls its CLI harness, session and
+child ID in the worker ledger. Tool, post and stop hooks resolve that fixed issued
+generation; native payloads need no manual generation field. Resume or epoch
+changes cannot refresh the enrollment, and a replayed Start cannot reuse its
+tuple. Stop retains tombstones; the map refuses new starts at 512 entries or
+256 KiB without evicting old bindings. A missing required map also refuses.
+Explicit manual workflows keep their supplied generation. Old-epoch heartbeat,
+ACK, resume, terminal reports and execution events are refused.
 Execution callers retain their real transport diagnostic. Existing grants survive
 native transport rotation but remain bound to task, epoch, source, resources and
 TTL; adoption invalidates the previous epoch's grants.

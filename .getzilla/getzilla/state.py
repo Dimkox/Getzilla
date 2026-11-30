@@ -797,10 +797,12 @@ def get_agent_state(root: Path) -> dict[str, Any]:
 
 def record_agent_start(root: Path, agent_id: str, agent_type: str, *,
                        now: datetime | None = None, generation: str | None = None,
-                       requirement_ids: tuple[str, ...] | None = None) -> dict[str, Any]:
+                       requirement_ids: tuple[str, ...] | None = None,
+                       native_instance: tuple[str, str, str] | None = None) -> dict[str, Any]:
     from .agent_lifecycle import start_agent
     scope = {} if requirement_ids is None else {'requirement_ids': requirement_ids}
-    return start_agent(root, agent_id, agent_type, now=now, generation=generation, **scope)
+    return start_agent(root, agent_id, agent_type, now=now, generation=generation,
+                       native_instance=native_instance, **scope)
 
 
 def record_agent_stop(root: Path, agent_id: str, agent_type: str, *, generation: str | None = None,

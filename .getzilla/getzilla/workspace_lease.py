@@ -15,6 +15,18 @@ from .util import now_utc
 
 KEY = 'workspace_lease'
 MARKER = 'workspace_lease_required'
+REQUIRED_FILE = 'workspace-lease-required.json'
+
+
+def _required(root, *, anchor=None, private=True):
+    path = state._runtime(root) / REQUIRED_FILE
+    if not state._present(root, path, anchor, private=private):
+        return None
+    marker = state._route_document(root, path, limit=4096, anchor=anchor, private=private)
+    if (set(marker) != {'version', 'generation'} or type(marker['version']) is not int or marker['version'] != 1
+            or type(marker['generation']) is not str or not re.fullmatch(r'[0-9a-f]{32}', marker['generation'])):
+        raise ValueError('invalid required workspace lease marker')
+    return marker['generation']
 
 
 def _ledger(root, *, anchor=None, private=True):
@@ -62,26 +74,15 @@ def _validate(root, lease, *, anchor=None):
 
 def load(root, *, anchor=None, private=True):
     ledger = _ledger(root, anchor=anchor, private=private)
+    required = _required(root, anchor=anchor, private=private)
     if KEY not in ledger:
-        # The workspace projection and its canonical route retain the monotone
-        # requirement when the worker ledger disappears. An older session
-        # pointer must never restore the preceding unleased protocol.
-        path = state._runtime(root) / 'active-route.json'
-        if state._present(root, path, anchor, private=private):
-            locator = state._route_document(root, path, anchor=anchor, private=private)
-            if MARKER in locator:
-                raise ValueError('required workspace lease is missing')
-            route_id = locator.get('route_id')
-            if not isinstance(route_id, str) or not state._ROUTE_ID.fullmatch(route_id):
-                raise ValueError('workspace lease discovery unavailable')
-            canonical = state._runtime(root) / 'routes' / f'{route_id}.json'
-            if state._present(root, canonical, anchor, private=private):
-                route = state.canonical_route(root, route_id, anchor=anchor, private=private)
-                if MARKER in route:
-                    raise ValueError('required workspace lease is missing')
+        if required is not None:
+            raise ValueError('required workspace lease is missing')
         return None
     lease = ledger[KEY]
     _validate(root, lease, anchor=anchor)
+    if required != lease['generation'] and not (required is None and lease['pending'] is not None):
+        raise ValueError('required workspace lease marker is missing or changed')
     return lease
 
 
@@ -180,6 +181,14 @@ def _finish(root, lease):
     pending = lease['pending']
     if pending is None:
         return lease
+    # The pending ledger already fences writes. Pin its generation before a
+    # canonical route can make the lease authoritative, and never replace it.
+    required = _required(root)
+    if required is None:
+        state.durable_json(root, state._runtime(root) / REQUIRED_FILE,
+                           {'version': 1, 'generation': lease['generation']})
+    elif required != lease['generation']:
+        raise ValueError('required workspace lease generation changed')
     path = state._runtime(root) / 'routes' / f"{lease['route_id']}.json"
     actual = state.canonical_route(root, lease['route_id']) if state._present(root, path) else None
     digest = continuity.digest(actual) if actual is not None else None

@@ -140,7 +140,8 @@ def authorize_tool(root: Path, agent_id: str, generation: str | None, *, child=F
 
 @serialized_task
 def start_agent(root: Path, agent_id: str, agent_type: str, *, now: datetime | None = None,
-                generation: str | None = None, requirement_ids: tuple[str, ...] | None = None) -> dict:
+                generation: str | None = None, requirement_ids: tuple[str, ...] | None = None,
+                native_instance: tuple[str, str, str] | None = None) -> dict:
     from .writer_roles import write_roles
 
     agent_id, agent_type = _identity(agent_id), _identity(agent_type)
@@ -166,7 +167,7 @@ def start_agent(root: Path, agent_id: str, agent_type: str, *, now: datetime | N
         active = state.setdefault('active', {})
         existing = active.get(agent_id)
         if existing:
-            if (existing.get('agent_type') != agent_type or
+            if (native_instance is not None or existing.get('agent_type') != agent_type or
                     existing.get('route_id', route_id) != route_id or
                     existing.get('task_id', task_id) != task_id or
                     existing.get('workspace') != str(root.resolve()) or
@@ -204,6 +205,11 @@ def start_agent(root: Path, agent_id: str, agent_type: str, *, now: datetime | N
         }
         if requirement_ids is not None:
             record['requirement_ids'] = list(requirement_ids)
+        if native_instance is not None:
+            from .native_hook_binding import enroll
+            if type(native_instance) is not tuple or len(native_instance) != 3 or native_instance[-1] != agent_id:
+                raise ValueError('native-child-agent-mismatch')
+            enroll(root, state, route, record, native_instance)
         active[agent_id] = record
         return _save(root, state, 'start', agent_id, record, current)
 
