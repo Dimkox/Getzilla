@@ -401,11 +401,13 @@ class Policy:
             return False
         return normalized == repository and repository.split('/', 1)[0] == self.owner_scope
 
-    def required_scopes(self, paths: Iterable[str]) -> set[str]:
+    def required_scopes(self, paths: Iterable[str], *, authority_source: str | None = None) -> set[str]:
         exact_paths = [_validated_repo_relative(path, label='changed path') for path in paths]
         scopes: set[str] = set()
         for rule in self.approval_rules:
-            if any(_glob_match(path, pattern) for path in exact_paths for pattern in rule.globs):
+            if (authority_source is None or rule.authority_source == authority_source) and any(
+                _glob_match(path, pattern) for path in exact_paths for pattern in rule.globs
+            ):
                 scopes.add(rule.scope)
         return scopes
 
