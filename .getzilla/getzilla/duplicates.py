@@ -33,22 +33,24 @@ def _identity(value: os.stat_result) -> tuple:
     return value.st_dev, value.st_ino, value.st_size, value.st_mtime_ns
 
 
-def _command(binary: str) -> list[str]:
+def _command(binary: str) -> tuple[list[str], str | None]:
     """Bypass npm batch shims and the v5 Node process that spawns the scanner."""
     shim = Path(binary)
     if shim.suffix.lower() not in {'.cmd', '.bat'}:
         entry = shim.resolve()
         if entry.name == 'run-jscpd.js' and entry.parent.name == 'jscpd':
             package = entry.parent
-            native = native_jscpd_entry(package, jscpd_manifest(package),
+            manifest = jscpd_manifest(package)
+            native = native_jscpd_entry(package, manifest,
                                         platform.system().lower(), platform.machine())
-            return [str(native)]
-        return [binary]
+            return [str(native)], manifest['version']
+        return [binary], None
     modules = shim.parent.parent if shim.parent.name.lower() == '.bin' else shim.parent/'node_modules'
     package = modules/'jscpd'
     manifest = jscpd_manifest(package)
     if native_jscpd_version(manifest.get('version')):
-        return [str(native_jscpd_entry(package, manifest, 'windows', platform.machine()))]
+        native = native_jscpd_entry(package, manifest, 'windows', platform.machine())
+        return [str(native)], manifest['version']
     entry = package/'bin/jscpd'
     if (manifest.get('name') != 'jscpd' or manifest.get('version') != JSCPD_LEGACY
             or manifest.get('bin') != {'jscpd': './bin/jscpd'}
@@ -58,7 +60,7 @@ def _command(binary: str) -> list[str]:
     if (not node or Path(node).suffix.lower() not in {'', '.exe'} or not Path(node).is_file()
             or Path(node).resolve().suffix.lower() not in {'', '.exe'}):
         raise ValueError('jscpd batch shim requires a native Node executable')
-    return [node, str(entry)]
+    return [node, str(entry)], JSCPD_LEGACY
 
 
 def inventory(root: Path, *, include_tests: bool = False) -> dict[str, bytes]:
@@ -189,7 +191,7 @@ def scan(root: Path, *, include_tests: bool = False, min_tokens: int = 50,
         result['reason'] = 'jscpd missing; run getzilla update --only jscpd'
         return result
     try:
-        command = _command(binary)
+        command, expected = _command(binary)
     except (OSError, ValueError, RuntimeError) as exc:
         result['reason'] = str(exc)[:200]
         return result
@@ -216,6 +218,9 @@ def scan(root: Path, *, include_tests: bool = False, min_tokens: int = 50,
             result['version'] = release or version.strip()[:200]
             if code or not release:
                 result['reason'] = f'unsupported jscpd version; require {JSCPD_LEGACY} or stable 5.x'
+                return result
+            if expected is not None and release != expected:
+                result['reason'] = f'jscpd package version {expected} differs from executable version {release}'
                 return result
             native = native_jscpd_version(release)
             report = work / 'report/jscpd-report.json'

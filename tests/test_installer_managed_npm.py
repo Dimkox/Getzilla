@@ -134,6 +134,32 @@ class ManagedNpmTests(unittest.TestCase):
         def install():
             return managed_npm.install_agent(target, self.root, self.root/'node', self.root/'npm',
                 command=name, fetch=responses.__getitem__, run=run, jscpd_host=('windows', 'x64'))
+        legacy = self.root/'bin/jscpd.cmd'
+        legacy.parent.mkdir()
+        ledger = self.root/'managed-command-hashes.json'
+        original = b'previous verified launcher'
+        old_custody = {'jscpd': hashlib.sha256(original).hexdigest()}
+        for scenario in ('changed', 'unowned', 'symlink'):
+            with self.subTest(scenario=scenario):
+                if scenario == 'symlink':
+                    try:
+                        legacy.symlink_to(self.root/'missing-target')
+                    except OSError:
+                        continue
+                else:
+                    legacy.write_bytes(b'user command')
+                ledger.write_text(json.dumps({} if scenario == 'unowned' else old_custody))
+                before = ledger.read_bytes()
+                with self.assertRaisesRegex(ValueError, 'conflict'):
+                    install()
+                self.assertEqual(ledger.read_bytes(), before)
+                self.assertFalse((self.root/'bin/jscpd.exe').exists())
+                if scenario != 'symlink':
+                    self.assertEqual(legacy.read_bytes(), b'user command')
+            legacy.unlink(missing_ok=True)
+            (self.root/'bin/jscpd.exe').unlink(missing_ok=True)
+        legacy.write_bytes(original)
+        ledger.write_text(json.dumps(old_custody))
         binary = install()
         self.assertEqual(binary, self.root/'bin/jscpd.exe')
         self.assertEqual(binary.read_bytes(), files[platform]['bin/jscpd.exe'])

@@ -10,7 +10,9 @@ The scanner accepts jscpd 4.0.5 and stable 5.x releases with a known CLI and JSO
 format. It recognizes the early v5 `cpd` banner and the current `jscpd` banner.
 For standard local and global npm batch shims it runs the fixed v4 entry with
 native Node, or the matching v5 platform binary directly. On Windows the managed
-v5 install publishes `jscpd.exe`. Unknown npm layouts return unavailable.
+v5 install publishes `jscpd.exe`. A customized, unowned or linked `jscpd.cmd`
+blocks its first publication. The executable version must match the identified
+npm package version. Unknown npm layouts return unavailable.
 The scanner never reads or executes batch shim text.
 It never installs packages or uses npx. It copies supported UTF-8 source files
 to a private snapshot and runs the installed binary with its own config.

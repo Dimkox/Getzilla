@@ -209,7 +209,21 @@ class DuplicateTests(unittest.TestCase):
             (modules/platform/'package.json').write_text(json.dumps({'name': platform, 'version': '5.4.3'}))
             for shim in (root/'jscpd.cmd', modules/'.bin/jscpd.cmd'):
                 with mock.patch('platform.machine', return_value='AMD64'):
-                    self.assertEqual(duplicates._command(str(shim)), [str(native)])
+                    self.assertEqual(duplicates._command(str(shim)), ([str(native)], '5.4.3'))
+            def mismatched(argv, cwd, report=None, timeout=120):
+                if '--version' in argv:
+                    return 0, 'jscpd 5.1.0'
+                report.parent.mkdir()
+                report.write_text('{"duplicates":[],"statistics":{"total":{"clones":0}}}')
+                return 0, ''
+            with mock.patch('platform.machine', return_value='AMD64'), \
+                    mock.patch.object(duplicates, 'find_tool', return_value=str(root/'jscpd.cmd')), \
+                    mock.patch.object(duplicates, '_execute', side_effect=mismatched) as execute:
+                result = duplicates.scan(root)
+                self.assertEqual(result['status'], 'unavailable', result)
+                self.assertIsNone(result['pairs'])
+                self.assertEqual(execute.call_count, 1)
+                self.assertEqual(execute.call_args.args[0], [str(native), '--version'])
             (modules/platform/'package.json').write_text(json.dumps({'name': platform, 'version': '5.4.2'}))
             with mock.patch('platform.machine', return_value='AMD64'), self.assertRaises(ValueError):
                 duplicates._command(str(root/'jscpd.cmd'))
@@ -222,7 +236,7 @@ class DuplicateTests(unittest.TestCase):
                 'name': 'jscpd', 'version': '5.0.6', 'bin': {'jscpd': 'run-jscpd.js', 'cpd': 'run-jscpd.js'},
                 'optionalDependencies': {early.name: '5.0.6'}}))
             with mock.patch('platform.machine', return_value='AMD64'):
-                self.assertEqual(duplicates._command(str(root/'jscpd.cmd')), [str(early_bin)])
+                self.assertEqual(duplicates._command(str(root/'jscpd.cmd')), ([str(early_bin)], '5.0.6'))
 
     def test_source_change_during_scan_is_error(self):
         def mutate(payload, cwd):

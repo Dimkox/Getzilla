@@ -7,6 +7,7 @@ import os
 import platform
 import re
 import shlex
+import stat
 import tempfile
 from pathlib import Path
 
@@ -65,6 +66,9 @@ def _publish_bytes(root: Path, filename: str, command: str, body: bytes) -> Path
     ledger = json.loads(ledger_path.read_text(encoding='utf-8')) if ledger_path.exists() else {}
     if type(ledger) is not dict:
         raise ValueError('invalid managed command custody')
+    if filename == 'jscpd.exe' and (command not in ledger or not path.exists()):
+        # Windows resolves the new .exe ahead of an existing .cmd on the default PATHEXT.
+        _check_legacy_jscpd(bin_directory/'jscpd.cmd', ledger.get('jscpd'))
     if path.exists():
         current = path.read_bytes()
         if current != body and hashlib.sha256(current).hexdigest() != ledger.get(command):
@@ -73,6 +77,20 @@ def _publish_bytes(root: Path, filename: str, command: str, body: bytes) -> Path
     ledger[command] = hashlib.sha256(body).hexdigest()
     _replace_bytes(ledger_path, (json.dumps(ledger, sort_keys=True)+'\n').encode(), mode=0o600)
     return path
+
+
+def _check_legacy_jscpd(path: Path, expected_hash: str | None) -> None:
+    try:
+        info = path.lstat()
+    except FileNotFoundError:
+        return
+    if (not expected_hash or is_link(info) or not stat.S_ISREG(info.st_mode)
+            or info.st_size > 65536):
+        raise ValueError(f'user command migration conflict: {path}')
+    with path.open('rb') as handle:
+        body = handle.read(65537)
+    if len(body) > 65536 or hashlib.sha256(body).hexdigest() != expected_hash:
+        raise ValueError(f'user command migration conflict: {path}')
 
 
 def jscpd_manifest(package: Path) -> dict:
