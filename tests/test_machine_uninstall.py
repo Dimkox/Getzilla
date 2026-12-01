@@ -28,6 +28,9 @@ class MachineUninstallHelpersTest(unittest.TestCase):
         temp = tempfile.TemporaryDirectory(dir=scratch)
         self.addCleanup(temp.cleanup)
         self.temp = Path(temp.name)
+        private_tmp = mock.patch.object(tempfile, 'tempdir', str(self.temp))
+        private_tmp.start()
+        self.addCleanup(private_tmp.stop)
 
     def checkout(self) -> Path:
         home = self.temp / 'Getzilla'
@@ -243,12 +246,46 @@ class MachineUninstallHelpersTest(unittest.TestCase):
         with mock.patch.dict(os.environ, env, clear=True), self.assertRaisesRegex(OSError, 'index'):
             mu.dirty_files(home)
 
+    def test_status_uses_private_metadata_and_reports_same_size_edit(self) -> None:
+        home = self.checkout()
+        env = {k: v for k, v in os.environ.items() if not k.upper().startswith('GIT_')}
+        env.update(HOME=str(self.temp), USERPROFILE=str(self.temp), XDG_CONFIG_HOME=str(self.temp),
+                   GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_NOSYSTEM='1')
+        (home / '.gitattributes').write_bytes(b'tracked filter=fixture\n')
+        tracked = home / 'tracked'
+        tracked.write_bytes(b'old\n')
+        git = ['git', '-C', str(home), '-c', 'user.name=Fixture', '-c', 'user.email=t@t']
+        for args in (['init', '-q'], ['add', '-A'], ['commit', '-qm', 'fixture'],
+                     ['config', 'filter.fixture.required', 'true'],
+                     ['config', 'filter.fixture.clean', 'nonexistent-fixture-callback']):
+            subprocess.run([*git, *args], env=env, check=True, timeout=15)
+        self.assertIn(b'nonexistent-fixture-callback', (home / '.git/config').read_bytes())
+        tracked.write_bytes(b'new\n')
+        os.utime(tracked, (1, 1))
+        launch = subprocess.Popen
+        inspected = []
+
+        def observe(command, **options):
+            if 'status' in command:
+                directory = Path(next((arg.removeprefix('--git-dir=') for arg in command if arg.startswith('--git-dir=')), '.'))
+                self.assertTrue(directory.is_absolute() and directory.resolve() != home / '.git',
+                                'refused live repository status before spawning Git')
+                self.assertEqual(Path(options['env']['GIT_COMMON_DIR']), directory)
+                self.assertNotIn(b'nonexistent-fixture-callback', (directory / 'config').read_bytes())
+                inspected.append(directory)
+            return launch(command, **options)
+
+        with mock.patch.object(subprocess, 'Popen', side_effect=observe):
+            self.assertIn(' M tracked', mu.dirty_files(home))
+        self.assertEqual(len(inspected), 1)
+        self.assertFalse(inspected[0].exists())
+
     def test_missing_external_or_unusable_git_metadata_refuses(self) -> None:
         home = self.checkout()
         git = home / '.git'
         external = self.temp / 'metadata'
         external.mkdir()
-        with mock.patch.object(mu.subprocess, 'run') as command:
+        with mock.patch.object(mu, 'run_git_read') as command:
             with self.assertRaises(OSError):
                 mu.dirty_files(home)
             git.write_bytes(b'gitdir: ../metadata\n')
@@ -263,10 +300,10 @@ class MachineUninstallHelpersTest(unittest.TestCase):
     def test_failed_or_timed_out_status_refuses(self) -> None:
         home = self.checkout()
         (home / '.git').mkdir()
-        failures = (subprocess.CompletedProcess([], 1, b'', b'private diagnostic'),
-                    subprocess.TimeoutExpired('git', 1), OSError('private diagnostic'))
+        failures = ((1, b'', b'private diagnostic'), subprocess.TimeoutExpired('git', 1),
+                    OSError('private diagnostic'), ValueError('private diagnostic'))
         for outcome in failures:
-            with self.subTest(outcome=type(outcome).__name__), mock.patch.object(mu.subprocess, 'run') as run:
+            with self.subTest(outcome=type(outcome).__name__), mock.patch.object(mu, 'run_git_read') as run:
                 if isinstance(outcome, BaseException):
                     run.side_effect = outcome
                 else:
