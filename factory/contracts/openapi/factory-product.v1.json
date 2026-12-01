@@ -31,7 +31,8 @@
     "security": [{"bearerAuth": []}],
     "parameters": [
       {"name": "task_id", "in": "path", "required": true, "schema": {"type": "string", "format": "uuid"}},
-      {"name": "attempt_details", "in": "query", "schema": {"type": "boolean", "default": false}}
+      {"name": "attempt_details", "in": "query", "schema": {"type": "boolean", "default": false}},
+      {"name": "phase_timing", "in": "query", "schema": {"type": "boolean", "default": false}}
     ],
     "responses": {
       "200": {"description": "Read-only product status.", "content": {"application/json": {"schema": {
@@ -67,6 +68,29 @@
               },
               "total": {"type": "null"},
               "completed": {"type": "null"}
+            }
+          },
+          "root_timing": {
+            "type": "object", "additionalProperties": false,
+            "description": "Present when requested. Measures recorded root phases from root creation through the report snapshot. It does not measure the whole mission. Timing values are null when the journal chronology is unavailable or inconsistent.",
+            "required": ["scope", "phase_duration_micros", "completed_recovery_micros", "recovery_open"],
+            "properties": {
+              "scope": {"const": "root_lifecycle"},
+              "phase_duration_micros": {
+                "type": ["object", "null"], "additionalProperties": false,
+                "required": ["received", "observing", "ready"],
+                "properties": {
+                  "received": {"type": "integer", "minimum": 0},
+                  "observing": {"type": "integer", "minimum": 0},
+                  "ready": {"type": "integer", "minimum": 0}
+                }
+              },
+              "completed_recovery_micros": {
+                "type": ["array", "null"], "maxItems": 1000,
+                "items": {"type": "integer", "minimum": 0},
+                "description": "Closed intervals from observed degradation to confirmed healthy target observation. An open interval has no completed duration."
+              },
+              "recovery_open": {"type": ["boolean", "null"]}
             }
           },
           "required_questions": {"type": ["integer", "null"], "minimum": 0},

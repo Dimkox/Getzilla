@@ -1,8 +1,47 @@
 """Read-only ProductReportV1 projection over a caller's authorized source cut."""
 
 from collections.abc import Mapping, Sequence
+from datetime import UTC, datetime, timedelta
 
 from .models import FactoryRunAttemptV1, RunStatus
+
+
+def _utc(value):
+    if not isinstance(value, datetime) or value.utcoffset() is None:
+        return None
+    try:
+        return value.astimezone(UTC)
+    except (ValueError, OverflowError):
+        return None
+
+
+def project_root_phase_timing(created_at, as_of, timeline) -> dict:
+    """Summarize elapsed journal phases for one root, without a mission clock."""
+    timing = dict(scope="root_lifecycle", phase_duration_micros=None,
+                  completed_recovery_micros=None, recovery_open=None)
+    previous, cutoff = _utc(created_at), _utc(as_of)
+    if previous is None or cutoff is None or cutoff < previous:
+        return timing
+
+    phase = "received"
+    durations = dict(received=0, observing=0, ready=0)
+    recoveries = []
+    recovery_started = None
+    micros = timedelta(microseconds=1)
+    for recorded_at, next_phase, health in timeline:
+        instant = _utc(recorded_at)
+        if instant is None or not previous <= instant <= cutoff:
+            return timing
+        durations[phase] += (instant - previous) // micros
+        if health == "degraded" and recovery_started is None:
+            recovery_started = instant
+        elif health == "healthy" and next_phase == "ready" and recovery_started is not None:
+            recoveries.append((instant - recovery_started) // micros)
+            recovery_started = None
+        previous, phase = instant, next_phase
+    durations[phase] += (cutoff - previous) // micros
+    return dict(scope="root_lifecycle", phase_duration_micros=durations,
+                completed_recovery_micros=recoveries, recovery_open=recovery_started is not None)
 
 
 def project_root_attempt_details(attempts: Sequence[FactoryRunAttemptV1]) -> list[dict]:

@@ -71,7 +71,7 @@ class ProductReportReadTests(TestCase):
         reader = Actor("reader", "operator", frozenset({"task:read"}), frozenset({"repo"}))
         other = Actor("other", "operator", frozenset({"task:read"}), frozenset({"other"}))
         self.assertEqual(service.product_report("root", actor=reader), {"schema_version": 1})
-        store.product_report.assert_called_once_with("root", "repo", "target", attempt_details=False)
+        store.product_report.assert_called_once_with("root", "repo", "target", attempt_details=False, phase_timing=False)
         with self.assertRaises(AuthorizationError):
             service.product_report("root", actor=other)
         with self.assertRaises(KeyError):
@@ -123,3 +123,54 @@ class ProductAttemptDetailsTests(TestCase):
         self.assertEqual([row["retry_outcome"] for row in rows], [
             "later_attempt_not_completed", "later_attempt_not_completed", "no_later_attempt_observed",
         ])
+
+
+class ProductPhaseTimingTests(TestCase):
+    def timing(self, *steps, cutoff=20):
+        from datetime import UTC, datetime, timedelta
+
+        from getzilla_factory.product_reporting import project_root_phase_timing
+
+        origin = datetime(2026, 12, 1, tzinfo=UTC)
+        timeline = [
+            (None if at is None else origin + timedelta(seconds=at), phase, health)
+            for at, phase, health in steps
+        ]
+        return project_root_phase_timing(origin, origin + timedelta(seconds=cutoff), timeline)
+
+    def test_accumulates_revisited_phases_and_only_completed_target_recovery(self):
+        timing = self.timing(
+            (2, "observing", "unavailable"),
+            (3, "ready", "healthy"),
+            (5, "observing", "degraded"),
+            (6, "observing", "degraded"),
+            (8, "ready", "healthy"),
+            (12, "observing", "degraded"),
+        )
+        self.assertEqual(timing, {
+            "scope": "root_lifecycle",
+            "phase_duration_micros": {"received": 2_000_000, "observing": 12_000_000, "ready": 6_000_000},
+            "completed_recovery_micros": [3_000_000],
+            "recovery_open": True,
+        })
+
+    def test_initial_state_accrues_received_time_without_recovery(self):
+        timing = self.timing()
+        self.assertEqual(timing["phase_duration_micros"], {
+            "received": 20_000_000, "observing": 0, "ready": 0,
+        })
+        self.assertEqual(timing["completed_recovery_micros"], [])
+        self.assertFalse(timing["recovery_open"])
+
+    def test_missing_reversed_or_future_journal_times_are_unknown(self):
+        for steps in (
+            ((None, "observing", "unavailable"),),
+            ((-1, "observing", "unavailable"),),
+            ((21, "observing", "unavailable"),),
+            ((2, "observing", "unavailable"), (1, "ready", "healthy")),
+        ):
+            with self.subTest(steps=steps):
+                timing = self.timing(*steps)
+                self.assertIsNone(timing["phase_duration_micros"])
+                self.assertIsNone(timing["completed_recovery_micros"])
+                self.assertIsNone(timing["recovery_open"])
