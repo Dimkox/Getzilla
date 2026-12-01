@@ -3,7 +3,6 @@
 import copy
 from dataclasses import replace
 import hashlib
-import io
 import json
 from pathlib import Path
 import select
@@ -40,8 +39,8 @@ class PdfProvenancePostgresTests(unittest.TestCase):
         postgres_fixture.PostgresFactoryTests.tearDownClass()
 
     def setUp(self):
-        from pypdf import PdfReader, PdfWriter
-        from factory.tests.test_landing_pdf_worker import _single_page_pdf
+        from pypdf import PdfWriter
+        from pypdf.generic import DecodedStreamObject, DictionaryObject, NameObject
 
         fixture = postgres_fixture.PostgresFactoryTests('runTest')
         fixture.setUp()
@@ -88,9 +87,16 @@ class PdfProvenancePostgresTests(unittest.TestCase):
         client = UdsResultHandoffClient(socket_path, 'synthetic-owned-sink-credential', timeout_seconds=0.2)
 
         writer = PdfWriter()
-        writer.add_page(PdfReader(io.BytesIO(_single_page_pdf('PRIVATE PDF FIRST'))).pages[0])
-        writer.add_blank_page(width=200, height=200)
-        writer.add_page(PdfReader(io.BytesIO(_single_page_pdf('PRIVATE PDF LAST'))).pages[0])
+        for marker in (b'PRIVATE PDF FIRST', b'', b'PRIVATE PDF LAST'):
+            page = writer.add_blank_page(width=200, height=200)
+            if marker:
+                font = DictionaryObject({NameObject('/Type'): NameObject('/Font'),
+                    NameObject('/Subtype'): NameObject('/Type1'), NameObject('/BaseFont'): NameObject('/Helvetica')})
+                page[NameObject('/Resources')] = DictionaryObject({
+                    NameObject('/Font'): DictionaryObject({NameObject('/F1'): font})})
+                stream = DecodedStreamObject()
+                stream.set_data(b'BT /F1 12 Tf 25 100 Td (' + marker + b') Tj ET')
+                page.replace_contents(stream)
         self.source = root / 'owned.pdf'
         with self.source.open('wb') as stream:
             writer.write(stream)
