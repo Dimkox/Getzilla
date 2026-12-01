@@ -27,12 +27,13 @@
   }},
   "/v1/tasks/{task_id}/product-report": {"get": {
     "operationId": "productReport", "x-required-scope": "task:read",
-    "description": "Reports the configured root in the actor's repository. Factory permits up to three attempts per task. Missing mission totals are null.",
+    "description": "Reports the configured root in the actor's repository. Factory permits up to three attempts per task.",
     "security": [{"bearerAuth": []}],
     "parameters": [
       {"name": "task_id", "in": "path", "required": true, "schema": {"type": "string", "format": "uuid"}},
       {"name": "attempt_details", "in": "query", "schema": {"type": "boolean", "default": false}},
-      {"name": "phase_timing", "in": "query", "schema": {"type": "boolean", "default": false}}
+      {"name": "phase_timing", "in": "query", "schema": {"type": "boolean", "default": false}},
+      {"name": "mission_attempts", "in": "query", "schema": {"type": "boolean", "default": false}}
     ],
     "responses": {
       "200": {"description": "Read-only product status.", "content": {"application/json": {"schema": {
@@ -91,6 +92,32 @@
                 "description": "Closed intervals from observed degradation to confirmed healthy target observation. An open interval has no completed duration."
               },
               "recovery_open": {"type": ["boolean", "null"]}
+            }
+          },
+          "mission_attempts": {
+            "type": "object", "additionalProperties": false,
+            "description": "Present when requested. Covers the configured root and its configured same-repository child tasks, including tasks with zero attempts. Missing or inconsistent history leaves the attempt counts and rate null.",
+            "required": ["scope", "complete", "expected_tasks", "observed_tasks", "total", "completed", "retries", "by_state", "completion_rate"],
+            "properties": {
+              "scope": {"const": "configured_mission"},
+              "complete": {"type": "boolean"},
+              "expected_tasks": {"type": "integer", "minimum": 1, "maximum": 501},
+              "observed_tasks": {"type": "integer", "minimum": 0, "maximum": 501, "description": "Tasks with complete attempt history."},
+              "total": {"type": ["integer", "null"], "minimum": 0, "maximum": 1503},
+              "completed": {"type": ["integer", "null"], "minimum": 0, "maximum": 1503},
+              "retries": {"type": ["integer", "null"], "minimum": 0, "maximum": 1002, "description": "Attempts after the first on each task."},
+              "by_state": {
+                "type": ["object", "null"], "additionalProperties": false,
+                "required": ["leased", "released", "failed", "expired", "completed"],
+                "properties": {
+                  "leased": {"type": "integer", "minimum": 0},
+                  "released": {"type": "integer", "minimum": 0},
+                  "failed": {"type": "integer", "minimum": 0},
+                  "expired": {"type": "integer", "minimum": 0},
+                  "completed": {"type": "integer", "minimum": 0}
+                }
+              },
+              "completion_rate": {"type": ["number", "null"], "minimum": 0, "maximum": 1, "description": "Completed attempts divided by total attempts. Null when the total is zero or unknown."}
             }
           },
           "required_questions": {"type": ["integer", "null"], "minimum": 0},

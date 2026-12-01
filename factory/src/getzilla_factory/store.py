@@ -4150,13 +4150,50 @@ class PostgresFactoryStore:
             raise FenceError("stale or expired fence")
         return row
 
+    def _load_mission_child_attempts(self, cursor, repository: str, children: tuple[str, ...]):
+        cursor.execute("""
+            SELECT t.task_id,r.run_id,r.task_id,r.owner_id,r.role,r.packet_digest,r.fence,r.state,
+                   r.lease_expires_at,r.deadline_at,r.created_at,r.released_at,
+                   a.attempt_id,a.task_id,a.run_id,a.attempt_no,a.failure_class,
+                   a.failure_code,a.failure_digest,a.created_at,a.finished_at
+            FROM unnest(%s::uuid[]) AS roster(task_id)
+            JOIN factory.tasks t ON t.task_id=roster.task_id AND t.repository_id=%s
+            JOIN factory.accepted_intents i
+              ON i.intent_id=t.intent_id AND i.repository_id=t.repository_id
+            LEFT JOIN LATERAL (
+                SELECT run_id,task_id,owner_id,role,packet_digest,fence,state,
+                       lease_expires_at,deadline_at,created_at,released_at FROM factory.runs
+                WHERE task_id=t.task_id ORDER BY fence LIMIT 4
+            ) r ON true
+            LEFT JOIN LATERAL (
+                SELECT attempt_id,task_id,run_id,attempt_no,failure_class,failure_code,
+                       failure_digest,created_at,finished_at,count(*) OVER () AS cardinality
+                FROM factory.attempts WHERE task_id=r.task_id AND run_id=r.run_id
+                LIMIT 1
+            ) a ON a.cardinality=1
+            ORDER BY t.task_id,r.fence
+        """, (list(children), repository))
+        histories = {}
+        for task_id, *row in cursor.fetchall():
+            history = histories.setdefault(task_id, [])
+            if history is None or row[0] is None:
+                continue
+            try:
+                attempt = self._run_attempt_snapshot(row, str(task_id))
+            except (AttributeError, KeyError, TypeError, ValueError):
+                histories[task_id] = None
+            else:
+                history.append((attempt.run.state, attempt.attempt.attempt_no))
+        return [history for history in histories.values() if history is not None]
+
     def product_report(
         self, root: str, repository: str, target: str, *, attempt_details: bool = False,
-        phase_timing: bool = False,
+        phase_timing: bool = False, mission_children: tuple[str, ...] | None = None,
     ) -> dict:
         from .product_lifecycle import read_product_lifecycle
         from .product_reporting import (
-            project_product_report, project_root_attempt_details, project_root_phase_timing,
+            project_mission_attempts, project_product_report, project_root_attempt_details,
+            project_root_phase_timing,
         )
 
         with self._transaction(consistent_read=True) as cursor:
@@ -4193,6 +4230,13 @@ class PostgresFactoryStore:
                 report["attempts"]["details"] = project_root_attempt_details(attempts)
             if timeline is not None:
                 report["root_timing"] = project_root_phase_timing(created_at, as_of, timeline)
+            if mission_children is not None:
+                histories = [[(row.run.state, row.attempt.attempt_no) for row in attempts]]
+                if mission_children:
+                    histories.extend(self._load_mission_child_attempts(cursor, repository, mission_children))
+                report["mission_attempts"] = project_mission_attempts(
+                    histories, expected_tasks=1 + len(mission_children),
+                )
             return report
 
     def record_product_transition(
