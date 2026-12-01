@@ -127,8 +127,9 @@ def validate_public_source_root(root: Path) -> None:
 
 
 def read_package_file(root: Path, relative: str, limit: int = MAX_FILE_BYTES, *, sync: bool = False,
-                      single_link: bool = False, public_source: bool = False) -> bytes:
-    """Open every component without following links; never block on a FIFO."""
+                      single_link: bool = False, public_source: bool = False,
+                      link_guard: Callable[[os.stat_result], None] | None = None) -> bytes:
+    """Open without following links and check any link guard on the descriptor before and after the read."""
     parts = _relative(relative)
     if type(public_source) is not bool or (public_source and fsx.WINDOWS):
         raise InspectionError('file_unavailable', 'public source custody is unavailable on this platform')
@@ -172,6 +173,16 @@ def read_package_file(root: Path, relative: str, limit: int = MAX_FILE_BYTES, *,
             raise InspectionError('file_unsafe', 'selected input has multiple links')
         if before.st_size > limit:
             raise InspectionError('file_too_large', 'selected input exceeds its byte limit')
+
+        def path_unchanged():
+            return (file_identity(before) == file_identity(fsx.lstat_at(directory, parts[-1]))
+                    and all(saved == directory_identity(fsx.lstat_at(parent, name))
+                            for parent, name, saved in directories))
+
+        if link_guard is not None:
+            if not path_unchanged():
+                raise InspectionError('file_changed', 'selected input changed before the read')
+            link_guard(before)
         def public_unchanged():
             current = os.fstat(descriptor)
             if (not stat.S_ISREG(current.st_mode) or current.st_uid != owner or current.st_nlink != 1
@@ -195,17 +206,17 @@ def read_package_file(root: Path, relative: str, limit: int = MAX_FILE_BYTES, *,
             total += len(chunk)
             if total > limit:
                 raise InspectionError('file_too_large', 'selected input exceeds its byte limit')
+        after = os.fstat(descriptor)
         if (
-            file_identity(before) != file_identity(os.fstat(descriptor))
-            or (single_link and os.fstat(descriptor).st_nlink != 1)
-            or file_identity(before) != file_identity(fsx.lstat_at(directory, parts[-1]))
+            file_identity(before) != file_identity(after)
+            or (single_link and after.st_nlink != 1)
+            or (link_guard is not None and before.st_nlink != after.st_nlink)
             or total != before.st_size
-            or any(
-                identity != directory_identity(fsx.lstat_at(parent, name))
-                for parent, name, identity in directories
-            )
+            or not path_unchanged()
         ):
             raise InspectionError('file_changed', 'selected input changed during the read')
+        if link_guard is not None:
+            link_guard(after)
         if public_source:
             public_unchanged()
         if sync:

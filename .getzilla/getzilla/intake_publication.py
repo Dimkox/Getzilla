@@ -253,10 +253,8 @@ def read_intake_cut(root, *, include_product_sources=False, _trace_requirement_i
         if stored['withdrawn']:
             raise IntakeError('intake_withdrawn')
         if include_product_sources:
-            from .product_sources import project_native_product_sources
-            sources = project_native_product_sources(
-                route['task'], data['sources'], data['requirements'], documents['requirements']
-            )
+            from .product_sources import project_committed_product_sources
+            sources = project_committed_product_sources(root,package,route,stored,cut,data,documents['requirements'])
         if _trace_requirement_id is not None:
             from .product_sources import project_native_requirement_trace
             trace = project_native_requirement_trace(data, assessment, documents['requirements'], route['task'],
