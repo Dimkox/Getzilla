@@ -93,7 +93,7 @@ def project_product_lifecycle(root, intent, target, budget, events, *, legacy_st
     return result
 
 
-def read_product_lifecycle(cursor, root, intent, target, budget, *, pending=None):
+def read_product_lifecycle(cursor, root, intent, target, budget, *, pending=None, max_events=None):
     """Read paired journal records from the caller's existing authorized transaction."""
     cursor.execute("""
         SELECT e.idempotency_key, c.result
@@ -102,9 +102,12 @@ def read_product_lifecycle(cursor, root, intent, target, budget, *, pending=None
           ON c.idempotency_key = e.idempotency_key AND c.actor_id = e.actor_id AND c.action = e.action
         WHERE e.task_id = %s AND e.action = 'product.transition.v1'
         ORDER BY e.event_sequence
-    """, (root,))
+        LIMIT %s
+    """, (root, None if max_events is None else max_events + 1))
     events = []
     for key, recorded in cursor:
+        if max_events is not None and len(events) == max_events:
+            raise ValueError("product lifecycle history exceeds report limit")
         event = recorded.get("event", recorded) if isinstance(recorded, dict) else None
         if not isinstance(event, dict) or event.get("key") != key:
             raise ValueError("lifecycle command missing or inconsistent")
