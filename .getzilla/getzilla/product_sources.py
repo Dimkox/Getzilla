@@ -1,5 +1,8 @@
 """Bounded product source projection. Adapters only see already owned bytes."""
 
+import re
+import stat
+from contextlib import ExitStack
 from dataclasses import dataclass
 from hashlib import sha256
 from itertools import islice
@@ -54,12 +57,12 @@ def _result(original, status, *, gaps=(), content=None, derived=()):
     }
 
 
-def _source_change(before, current):
+def _source_change(before, current, *, compare_locators=True):
     if before is None or before["revision"] is None or current["revision"] is None:
         return None
     if before["revision"] != current["revision"]:
         return "source_revision_changed"
-    if before["locators"] != current["locators"]:
+    if compare_locators and before["locators"] != current["locators"]:
         return "source_locator_changed"
     return None
 
@@ -106,11 +109,11 @@ def _read(source, adapters):
 def collect_product_sources(original_goal, inputs, adapters=(NativeTextAdapter(),), *,
                             previous_bundle=None, previous_refs=None, include_content=True):
     """Preserve advisory source lineage without granting access to any input."""
-    previous = dict(previous_refs or {})
+    previous = previous_refs or {}
     if previous_bundle is not None:
         original_goal = previous_bundle["original_goal"]
-        previous.update((entry["original_ref"]["source_id"], entry["original_ref"])
-                        for entry in previous_bundle["sources"])
+        previous = {entry["original_ref"]["source_id"]: entry["original_ref"]
+                    for entry in previous_bundle["sources"]}
     inputs = tuple(islice(inputs, MAX_SOURCES + 1))
     if len(inputs) > MAX_SOURCES:
         raise ValueError("product source limit exceeded")
@@ -121,7 +124,7 @@ def collect_product_sources(original_goal, inputs, adapters=(NativeTextAdapter()
     for source in inputs:
         result = _read(source, adapters)
         before = previous.get(source.source_id)
-        change = _source_change(before, result["original_ref"])
+        change = _source_change(before, result["original_ref"], compare_locators=previous_bundle is None)
         if change == "source_revision_changed":
             result["previous_revision"] = before["revision"]
         if change is not None:
@@ -156,52 +159,99 @@ def _native_refs(sources):
     return refs
 
 
+def _history_link_guard(root, package, cleanup):
+    """Check that the only extra link is in the selected native CAS recovery directory."""
+    from . import fsx
+    from .requirements_intake import IntakeError
+
+    recovery_path = ".getzilla/runtime/workflow-cas/" + package.name
+    directories = []
+    aliases = {}
+
+    def check(info):
+        if info.st_nlink == 1:
+            return
+        if info.st_nlink != 2:
+            raise IntakeError("intake_source_history_unavailable")
+        if not directories:
+            directories.append(fsx.open_dir(root))
+            cleanup.callback(fsx.close_dir, directories[-1])
+            for component in recovery_path.split("/"):
+                directories.append(fsx.open_dir_at(directories[-1], component))
+                cleanup.callback(fsx.close_dir, directories[-1])
+            with fsx.scandir(directories[-1]) as entries:
+                for position, entry in enumerate(entries, 1):
+                    if position > 20_000:
+                        raise IntakeError("intake_source_history_unavailable")
+                    if re.fullmatch(r"\.agb-recovery-[0-9a-f]{24}", entry.name):
+                        alias = fsx.lstat_at(directories[-1], entry.name)
+                        if stat.S_ISREG(alias.st_mode) and not fsx.is_link(alias):
+                            aliases[(alias.st_dev, alias.st_ino)] = entry.name
+
+        identity = (info.st_dev, info.st_ino)
+        name = aliases.get(identity)
+        if name is None:
+            raise IntakeError("intake_source_history_unavailable")
+        alias = fsx.lstat_at(directories[-1], name)
+        if (fsx.is_link(alias) or not stat.S_ISREG(alias.st_mode) or alias.st_nlink != 2 or
+                (alias.st_dev, alias.st_ino) != identity):
+            raise IntakeError("intake_source_history_unavailable")
+        fsx.validate_directory_path(root, recovery_path, directories[-1], opened_ancestors=tuple(directories))
+
+    return check
+
+
 def _previous_native_refs(root, package, route, stored, cut, sources):
     if cut["generation"] == 1:
         return {}
     from . import intake_publication as publication
+    from .package_status import read_package_file
     from .requirements_intake import IntakeError
 
     unavailable = "intake_source_history_unavailable"
     unresolved = _native_refs(sources)
     previous = {}
     remaining = publication.MAX_RETAINED_BYTES
-    try:
-        while unresolved and cut["generation"] > 1:
-            transaction = stored["publication_id"]
-            if not publication._hex(transaction):
-                raise IntakeError(unavailable)
-            path = publication.BASE + f"publications/{transaction}.json"
-            raw = publication._raw(root, package, path, limit=remaining)
-            saved = publication._strict_json(raw, limit=remaining)
-            remaining -= len(raw)
-            core = saved["core"]
-            if (saved["version"] != 1 or saved["publication_id"] != transaction or
-                    publication.digest(core, "publication-v1") != transaction or
-                    core["route_id"] != route["route_id"] or core["identity"] != stored["identity"] or
-                    any(core[key] != cut[key] for key in ("D", "S", "R"))):
-                raise IntakeError(unavailable)
+    with ExitStack() as cleanup:
+        link_guard = _history_link_guard(root, package, cleanup)
+        try:
+            while unresolved and cut["generation"] > 1:
+                transaction = stored["publication_id"]
+                if not publication._hex(transaction):
+                    raise IntakeError(unavailable)
+                path = publication.BASE + f"publications/{transaction}.json"
+                relative = (package / path).relative_to(root).as_posix()
+                raw = read_package_file(root, relative, limit=remaining, link_guard=link_guard)
+                saved = publication._strict_json(raw, limit=remaining)
+                remaining -= len(raw)
+                core = saved["core"]
+                version = saved["version"]
+                if (type(version) is not int or version != 1 or saved["publication_id"] != transaction or
+                        publication.digest(core, "publication-v1") != transaction or
+                        core["route_id"] != route["route_id"] or core["identity"] != stored["identity"] or
+                        any(core[key] != cut[key] for key in ("D", "S", "R"))):
+                    raise IntakeError(unavailable)
 
-            old, old_cut = saved["old_state"], core["old_cut"]
-            if (not publication._cut(old_cut) or old_cut["generation"] != cut["generation"] - 1 or
-                    core["old_generation"] != old_cut["generation"] or core["expected_state"] != old_cut["M"] or
-                    publication._result(old)["cut"] != old_cut or
-                    (old["identity"] != stored["identity"] and
-                     not publication.earlier_task_epoch(old["identity"], stored["identity"]))):
-                raise IntakeError(unavailable)
+                old, old_cut = saved["old_state"], core["old_cut"]
+                if (not publication._cut(old_cut) or old_cut["generation"] != cut["generation"] - 1 or
+                        core["old_generation"] != old_cut["generation"] or core["expected_state"] != old_cut["M"] or
+                        publication._result(old)["cut"] != old_cut or
+                        (old["identity"] != stored["identity"] and
+                         not publication.earlier_task_epoch(old["identity"], stored["identity"]))):
+                    raise IntakeError(unavailable)
 
-            # Keep looking past publications that retained the same source reference.
-            prior = _native_refs(old["projection"]["input"]["sources"])
-            for source_id, reference in tuple(unresolved.items()):
-                before = prior.get(source_id)
-                if before is None:
-                    del unresolved[source_id]
-                elif _source_change(before, reference):
-                    previous[source_id] = before
-                    del unresolved[source_id]
-            stored, cut = old, old_cut
-    except (ValueError, OSError, KeyError, TypeError):
-        raise IntakeError(unavailable) from None
+                # Keep looking past publications that retained the same source reference.
+                prior = _native_refs(old["projection"]["input"]["sources"])
+                for source_id, reference in tuple(unresolved.items()):
+                    before = prior.get(source_id)
+                    if before is None:
+                        del unresolved[source_id]
+                    elif _source_change(before, reference):
+                        previous[source_id] = before
+                        del unresolved[source_id]
+                stored, cut = old, old_cut
+        except (ValueError, OSError, KeyError, TypeError):
+            raise IntakeError(unavailable) from None
     return previous
 
 

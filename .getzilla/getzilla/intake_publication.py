@@ -100,10 +100,9 @@ def _package(root, route):
     return package
 
 
-def _raw(root, package, target, *, missing=False, limit=None):
+def _raw(root, package, target, *, missing=False):
     try:
-        return _read_regular(root, (package/target).relative_to(root).as_posix(),
-                             limit=MAX_RETAINED_BYTES if limit is None else limit)
+        return _read_regular(root, (package/target).relative_to(root).as_posix(), limit=MAX_RETAINED_BYTES)
     except WorkflowArtifactError as error:
         if missing and isinstance(error.__cause__, FileNotFoundError):
             return None

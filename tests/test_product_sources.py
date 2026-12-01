@@ -1,7 +1,9 @@
 """Product source collection through the real native intake cut."""
 import copy
+import errno
 import hashlib
 import json
+import os
 import unittest
 from unittest.mock import patch
 
@@ -109,7 +111,7 @@ class ProductSourceTests(unittest.TestCase):
             original = history.read_bytes()
             current = read_intake_cut(root)
             trace = trace_source_requirement(root, "REQ-001")
-            for damage in ("missing", "id", "core", "previous-state"):
+            for damage in ("missing", "id", "core", "previous-state", "boolean-version"):
                 with self.subTest(damage=damage):
                     saved = json.loads(original)
                     if damage == "missing":
@@ -119,6 +121,8 @@ class ProductSourceTests(unittest.TestCase):
                             saved["publication_id"] = "0" * 64
                         elif damage == "core":
                             saved["core"]["R"] = "0" * 64
+                        elif damage == "boolean-version":
+                            saved["version"] = True
                         else:
                             saved["old_state"]["projection"]["input"]["sources"][0]["locator"]["end"] = 2
                         history.write_text(json.dumps(saved), encoding="utf-8")
@@ -127,6 +131,46 @@ class ProductSourceTests(unittest.TestCase):
                     self.assertEqual(read_intake_cut(root), current)
                     self.assertEqual(trace_source_requirement(root, "REQ-001"), trace)
                     history.write_bytes(original)
+
+    @unittest.skipUnless(hasattr(os, "link"), "hard links unavailable")
+    def test_native_history_refuses_a_foreign_hard_link_with_valid_bytes(self):
+        with project_copy() as root:
+            package, intent, first = self.publish_native_sources(root)
+            intent["snapshot"]["sources"][0]["locator"].update(start=2, end=2)
+            second = self.amend(root, intent, first, "move-locator")
+            current = read_intake_cut(root)
+            observed = read_intake_cut(root, include_product_sources=True)
+            history = package / f"{BASE}publications/{second['publication_id']}.json"
+            outside = root / "foreign-intent.json"
+            original = history.read_bytes()
+            outside.write_bytes(original)
+            history.unlink()
+            try:
+                os.link(outside, history)
+            except NotImplementedError:
+                self.skipTest("hard links unavailable")
+            except OSError as error:
+                if (error.errno in {errno.ENOSYS, errno.ENOTSUP, errno.EXDEV, errno.EPERM, errno.EACCES}
+                        or getattr(error, "winerror", None) in {1, 50}):
+                    self.skipTest("hard links unavailable on the test filesystem")
+                raise
+
+            foreign = outside.stat()
+            read = os.read
+
+            def refuse_foreign_read(descriptor, size):
+                opened = os.fstat(descriptor)
+                self.assertNotEqual((opened.st_dev, opened.st_ino), (foreign.st_dev, foreign.st_ino))
+                return read(descriptor, size)
+
+            self.assertEqual(read_intake_cut(root), current)
+            with patch.object(os, "read", side_effect=refuse_foreign_read), self.assertRaisesRegex(
+                IntakeError, "^intake_source_history_unavailable$"
+            ):
+                read_intake_cut(root, include_product_sources=True)
+            history.unlink()
+            history.write_bytes(original)
+            self.assertEqual(read_intake_cut(root, include_product_sources=True), observed)
 
     def test_first_native_generation_needs_no_retained_publication_history(self):
         with project_copy() as root:
@@ -212,6 +256,17 @@ class ProductSourceTests(unittest.TestCase):
         self.assertEqual(changed["previous_revision"], initial["sources"][0]["original_ref"]["revision"])
         self.assertFalse(changed["mapping_current"])
         self.assertTrue(all(row["gaps"] for row in result["sources"]))
+
+    def test_previous_bundle_keeps_mapping_current_when_an_adapter_becomes_available(self):
+        from getzilla.product_sources import SourceInput, collect_product_sources
+
+        source = SourceInput("source-a", "text/plain", b"first\nsecond\n", 2, 2)
+        unsupported = collect_product_sources("goal", [source], adapters=())
+        self.assertEqual(unsupported["sources"][0]["read_status"], "unsupported")
+        observed = collect_product_sources("goal", [source], previous_bundle=unsupported)["sources"][0]
+        self.assertEqual(observed["read_status"], "complete")
+        self.assertTrue(observed["mapping_current"])
+        self.assertEqual(observed["extracted_content"], "second\n")
 
     def test_digest_version_and_line_convention_remain_bound(self):
         from getzilla.product_sources import SourceInput, collect_product_sources
