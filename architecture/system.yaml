@@ -4384,6 +4384,7 @@
       "owner": "repository engineering",
       "public_contracts": [],
       "repository_paths": [
+        ".github/ci/uninstall_e2e.py",
         "pilot/tests",
         "scripts",
         "tests",
