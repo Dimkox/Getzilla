@@ -221,7 +221,7 @@ class _StandingDelegation:
     def parse(cls, raw: Any, repository: str) -> '_StandingDelegation':
         if not isinstance(raw, Mapping) or raw.keys() != {field.name for field in fields(cls)}:
             raise PolicyError('standing delegation requires exactly the supported fields')
-        token = r'[A-Za-z0-9._:-]{1,128}'
+        token = r'[A-Za-z0-9._:-]{1,128}'  # nosec B105  # Identifier and scope syntax pattern.
         for key, pattern in (('policy_id', token), ('scope', token), ('principal', r'[0-9a-f]{16}'),
                              ('base_sha', r'[0-9a-f]{40}'), ('head_sha', r'[0-9a-f]{40}')):
             if not isinstance(raw[key], str) or not re.fullmatch(pattern, raw[key]):
