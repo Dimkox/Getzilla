@@ -11,6 +11,7 @@ import uuid
 from pathlib import Path
 
 from . import agent_setup, fsx, workflow_artifacts
+from .architecture_diff import run_git_read
 from .component_state import BoundRoot
 
 PATH_MARKER = '# Getzilla: tools in ~/.getzilla/bin'
@@ -47,23 +48,16 @@ def dirty_files(checkout: Path) -> list[str]:
     if (not stat.S_ISDIR(metadata.st_mode)
             or getattr(metadata, 'st_file_attributes', 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT):
         raise OSError('external Git metadata')
-    env = {key: value for key, value in os.environ.items() if not key.upper().startswith('GIT_')}
-    env.update(GIT_CONFIG_NOSYSTEM='1', GIT_CONFIG_GLOBAL=os.devnull, GIT_ALLOW_PROTOCOL='',
-               GIT_NO_LAZY_FETCH='1', GIT_OPTIONAL_LOCKS='0', GIT_TERMINAL_PROMPT='0')
-
     def git(*args: str) -> bytes:
+        # Inspect the worktree through the same private metadata as governance reads.
+        # Live repository configuration can register commands even for git status.
         try:
-            result = subprocess.run(
-                ['git', '-C', str(checkout), '--git-dir=.git', '--work-tree=.', '-c', 'core.fsmonitor=false',
-                 '-c', 'core.untrackedCache=false', *args],
-                env=env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
-                timeout=15, check=False,
-            )
-        except (OSError, subprocess.TimeoutExpired):
+            code, output, _ = run_git_read(checkout, list(args), timeout=15)
+        except (OSError, ValueError, subprocess.TimeoutExpired):
             raise OSError('cannot verify Git status') from None
-        if result.returncode:
+        if code:
             raise OSError('cannot verify Git status')
-        return result.stdout
+        return output
 
     # H is an ordinary cached path. Lowercase flags include assume-unchanged;
     # S marks skip-worktree. Neither permits status to attest to the file bytes.
