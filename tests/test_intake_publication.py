@@ -57,7 +57,7 @@ class PublicationTests(unittest.TestCase):
         commit = self.commit_source(root, path)
         data = intent['snapshot']
         data['version'] = 2
-        data['scope'].append(path)
+        data['scope'] = [*data['scope'], path]
         data['supplemental_source'] = {
             'id': 'diagram-fixture', 'path': path, 'commit': commit,
             'sha256': hashlib.sha256(content).hexdigest(),
@@ -104,6 +104,7 @@ class PublicationTests(unittest.TestCase):
 
     def test_supplemental_source_recovers_once_and_rejects_changed_replays(self):
         from getzilla import intake_publication as publisher
+        from tests.test_workflow_artifacts_cli import _run_cli_process
         with project_copy(git=True) as root:
             _, intent = self.supplemental_fixture(root)
             source = intent['snapshot']['supplemental_source']
@@ -119,7 +120,7 @@ class PublicationTests(unittest.TestCase):
             self.commit_source(root, 'unrelated.txt')
             recovered = recover_intake(root, pending['publication_id'])
             self.assertEqual(self.publish(root, intent), recovered)
-            first = read_intake_cut(root, include_product_sources=True)
+            first = read_intake_cut(root)
             self.assertEqual(first['cut'], recovered['cut'])
             changed = copy.deepcopy(intent)
             changed['snapshot']['supplemental_source']['media_type'] = 'application/x-different'
@@ -134,15 +135,18 @@ class PublicationTests(unittest.TestCase):
             new_commit = self.commit_source(root, source['path'])
             with self.assertRaisesRegex(IntakeError, 'stale_supplemental_source'):
                 recover_intake(root, pending['publication_id'])
-            with self.assertRaisesRegex(IntakeError, 'stale_supplemental_source'):
-                read_intake_cut(root, include_product_sources=True)
+            code, output = _run_cli_process(str(root), ['intake', 'inspect', '--product-sources'])
+            self.assertEqual(code, 1, output)
+            self.assertEqual(json.loads(output)['error'], 'stale_supplemental_source')
             replacement = copy.deepcopy(intent)
             replacement['event']['id'] = 'updated-source'
             replacement['snapshot']['supplemental_source'].update(
                 commit=new_commit, sha256=hashlib.sha256(new_bytes).hexdigest(),
             )
             result = prepare_intake(root, replacement, first['cut_digest'], recovered['cut']['M'])
-            updated = read_intake_cut(root, include_product_sources=True)
+            code, output = _run_cli_process(str(root), ['intake', 'inspect', '--product-sources'])
+            self.assertEqual(code, 0, output)
+            updated = json.loads(output)
             self.assertEqual(updated['cut'], result['cut'])
             supplemental = updated['product_sources']['supplemental_source']
             self.assertEqual(supplemental['commit'], new_commit)
