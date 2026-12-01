@@ -252,8 +252,6 @@ def _targets(args, user, mu, binding):
         if reason or not mu.is_checkout(ROOT):
             raise ValueError(f'retain checkout ({reason or "unrecognized checkout"}); use --keep-checkout')
         dirty = mu.dirty_files(ROOT)
-        if dirty and not args.force:
-            raise ValueError(f'retain checkout with {len(dirty)} uncommitted changes; use --keep-checkout or --force')
         paths.append(ROOT)
     if mu.owned_link(link, ROOT):
         paths.append(link)
@@ -324,7 +322,8 @@ def _remove(path, expected, dirty, user, mu):
         try:
             if _tree_stamp(temporary, checkout=path == ROOT) != expected:
                 raise ValueError('target changed during removal')
-            if path == ROOT and (checkout_retention_reason(temporary, user) or mu.dirty_files(temporary) != dirty):
+            if path == ROOT and (not mu.owned_link(user / '.local/bin/getzilla', ROOT)
+                                 or checkout_retention_reason(temporary, user) or mu.dirty_files(temporary) != dirty):
                 raise ValueError('checkout changed during removal')
             root.check()
         except Exception:
@@ -336,7 +335,14 @@ def _remove(path, expected, dirty, user, mu):
         try:
             mu.remove_tree(temporary)
         except OSError:
-            raise OSError(f'removal incomplete; recover remaining files at {temporary}') from None
+            message = f'removal incomplete; recover remaining files at {temporary}'
+            try:
+                if path == ROOT and _tree_stamp(temporary, checkout=True) == expected:
+                    cas._rename_noreplace(root.handle, held, path.name)
+                    message = 'intact checkout restored; retry uninstall'
+            except (ValueError, OSError):
+                pass  # Keep both entries if another save occupies the original name.
+            raise OSError(message) from None
 
 
 def _apply(args):
@@ -347,12 +353,14 @@ def _apply(args):
     with mu.BoundRoot(user) as binding:
         plan = _targets(args, user, mu, binding)
         edits, targets, dirty, retained = plan
-        for path in edits:
-            print(f'Update Getzilla settings: {path}')
-        for path in targets:
-            print(f'Remove: {path}')
-        for path in retained:
-            print(f'Retain: {path}')
+        for entry in dirty:
+            print(f'Checkout change: {entry!a}')
+        sys.stdout.flush()
+        if dirty and not args.force:
+            raise ValueError('retain checkout with uncommitted changes; use --keep-checkout or --force')
+        for label, paths in (('Update Getzilla settings', edits), ('Remove', targets), ('Retain', retained)):
+            for path in paths:
+                print(f'{label}: {path}')
         if not args.yes and input('Remove the listed Getzilla items? [y/N] ').strip().lower() not in ('y', 'yes', 'д', 'да'):
             print('Cancelled.')
             return 1
@@ -362,7 +370,8 @@ def _apply(args):
             for path, (expected, content) in edits.items():
                 with mu.BoundRoot(path.parent) as parent:
                     mu._publish_profile(parent, path.name, expected, content)
-            for path in sorted(targets, key=lambda p: p == ROOT):
+            command = user / '.local/bin/getzilla'
+            for path in sorted(targets, key=lambda p: (p == command, p == ROOT)):
                 _remove(path, targets[path], dirty, user, mu)
         except (ValueError, OSError) as exc:
             print(f'Uninstall stopped; some changes may have been applied. {exc}', file=sys.stderr)

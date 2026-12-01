@@ -183,20 +183,27 @@ class MachineUninstallApplyTests(unittest.TestCase):
                                'self-uninstall', *args], cwd=self.project, env=self.env, stdin=subprocess.DEVNULL,
                               capture_output=True, text=True, timeout=20)
 
+    def confirmed(self, *args):
+        result = self.invoke('--yes', *args)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        return result
+
     def test_only_confirmed_installed_checkout_and_owned_state_are_removed(self):
         self.assertEqual(self.invoke('--dry-run', '--yes').returncode, 2)
         self.assertEqual(self.invoke().returncode, 2)
         self.assertEqual(self.invoke('--yes', '--home', str(self.project)).returncode, 2)
         self.assertTrue(self.link.is_symlink() and self.state.is_dir() and self.install.is_dir())
-        result = self.invoke('--yes')
-        self.assertEqual(result.returncode, 0, result.stderr)
+        self.confirmed()
         self.assertFalse(self.install.exists() or self.state.exists() or self.link.is_symlink())
         self.assertEqual(self.profile.read_bytes(), b'echo preserved\n')
         self.assertEqual((self.project / 'important').read_bytes(), b'operator data')
 
     def test_force_acknowledges_visible_changes_only(self):
-        (self.install / 'local-note').touch()
-        self.assertEqual(self.invoke('--yes').returncode, 2)
+        (self.install / 'operator-note.txt').write_bytes(b'private fixture bytes')
+        (self.install / 'control-\x1b[A').touch()
+        refused = self.invoke('--yes')
+        self.assertEqual(refused.returncode, 2)
+        self.assertIn('?? operator-note.txt', refused.stdout)
         self.git('update-index', '--assume-unchanged', 'scripts/getzilla_cli.py')
         self.assertEqual(self.invoke('--yes', '--force').returncode, 2)
         self.git('update-index', '--no-assume-unchanged', 'scripts/getzilla_cli.py')
@@ -204,8 +211,10 @@ class MachineUninstallApplyTests(unittest.TestCase):
         self.assertEqual(self.invoke('--yes', '--force').returncode, 2)
         self.assertTrue(self.link.is_symlink() and self.state.is_dir())
         self.git('update-ref', 'refs/remotes/origin/main', 'HEAD')
-        result = self.invoke('--yes', '--force')
-        self.assertEqual(result.returncode, 0, result.stderr)
+        result = self.confirmed('--force')
+        self.assertIn('?? operator-note.txt', result.stdout)
+        self.assertNotIn('\x1b', result.stdout)
+        self.assertNotIn('private fixture bytes', result.stdout + result.stderr)
 
     def test_unrelated_command_link_does_not_authorize_checkout_removal(self):
         self.link.unlink()
@@ -213,8 +222,7 @@ class MachineUninstallApplyTests(unittest.TestCase):
         self.assertEqual(self.invoke('--yes', '--force').returncode, 2)
         self.assertTrue(self.install.is_dir() and self.state.is_dir())
         self.assertEqual(self.link.readlink(), self.project / 'important')
-        result = self.invoke('--yes', '--keep-checkout')
-        self.assertEqual(result.returncode, 0, result.stderr)
+        self.confirmed('--keep-checkout')
         self.assertEqual(self.link.readlink(), self.project / 'important')
 
     def test_force_preserves_reflog_stash_shared_and_unreadable_metadata(self):
@@ -248,8 +256,7 @@ class MachineUninstallApplyTests(unittest.TestCase):
         real = self.user / '.claude/settings.json'
         real.parent.mkdir()
         real.write_bytes(b'{"signIn":"native"}')
-        result = self.invoke('--yes', '--keep-state', '--keep-checkout', '--keep-agent-config')
-        self.assertEqual(result.returncode, 0, result.stderr)
+        result = self.confirmed('--keep-state', '--keep-checkout', '--keep-agent-config')
         self.assertTrue(self.state.is_dir() and self.install.is_dir() and self.project.is_dir())
         self.assertEqual(real.read_bytes(), b'{"signIn":"native"}')
         self.assertFalse(self.link.is_symlink())
@@ -284,11 +291,17 @@ class MachineUninstallApplyTests(unittest.TestCase):
 
     def test_partial_failure_returns_nonzero_and_stops(self):
         script = self.script()
+        remove = machine_uninstall.remove_tree
+        def fail_checkout(path):
+            if (path / '.git').is_dir():
+                raise OSError('fixture checkout retirement failed')
+            remove(path)
         with mock.patch.dict(os.environ, self.env, clear=True), mock.patch.object(sys, 'argv', ['uninstall', '--yes']), \
-                mock.patch.object(script, '_remove', side_effect=OSError('fixture removal failed')):
+                mock.patch.object(machine_uninstall, 'remove_tree', side_effect=fail_checkout):
             self.assertEqual(script.main(), 3)
         self.assertEqual(self.profile.read_bytes(), b'echo preserved\n')
         self.assertTrue(self.install.is_dir() and self.link.is_symlink())
+        self.assertEqual(self.invoke('--yes').returncode, 0)
 
     def test_preserve_native_sign_in_and_operator_owned_provider(self):
         settings = self.user / '.qwen/settings.json'
@@ -299,8 +312,7 @@ class MachineUninstallApplyTests(unittest.TestCase):
         auth = self.user / '.codex/auth.json'
         auth.parent.mkdir()
         auth.write_bytes(b'local-fixture-sign-in')
-        result = self.invoke('--yes')
-        self.assertEqual(result.returncode, 0, result.stderr)
+        result = self.confirmed()
         self.assertEqual(json.loads(settings.read_bytes()), content)
         self.assertEqual(auth.read_bytes(), b'local-fixture-sign-in')
         self.assertNotIn('local-fixture', result.stdout + result.stderr)
@@ -314,8 +326,7 @@ class MachineUninstallApplyTests(unittest.TestCase):
         key_block = b'\n# Getzilla: model keys for coding agents\n[ -f "$HOME/.getzilla/openrouter.env" ] && . "$HOME/.getzilla/openrouter.env"\n'
         path_block = self.profile.read_bytes()[len(b'echo preserved\n'):]
         self.profile.write_bytes(b'echo preserved\n' + key_block + path_block)
-        result = self.invoke('--yes')
-        self.assertEqual(result.returncode, 0, result.stderr)
+        result = self.confirmed()
         self.assertEqual(json.loads(settings.read_bytes()), {'signIn': 'native', 'env': {'OTHER': 'keep'}})
         self.assertEqual(self.profile.read_bytes(), b'echo preserved\n')
         self.assertNotIn('fixture-only', result.stdout + result.stderr)
@@ -329,8 +340,7 @@ class MachineUninstallApplyTests(unittest.TestCase):
                                                                     'stack': 'python', 'version': '3.12'}))
         other = tools / 'python/operator.txt'
         other.touch()
-        result = self.invoke('--yes')
-        self.assertEqual(result.returncode, 0, result.stderr)
+        self.confirmed()
         self.assertFalse(version.exists())
         self.assertTrue(other.is_file())
 
@@ -338,8 +348,7 @@ class MachineUninstallApplyTests(unittest.TestCase):
         env = self.state / 'openrouter.env'
         content = b"export OPENROUTER_API_KEY='fixture-only'\n"
         env.write_bytes(content)
-        result = self.invoke('--yes', '--keep-agent-config')
-        self.assertEqual(result.returncode, 0, result.stderr)
+        result = self.confirmed('--keep-agent-config')
         self.assertEqual(env.read_bytes(), content)
         self.assertFalse((self.state / 'bin').exists() or self.install.exists())
         self.assertNotIn('fixture-only', result.stdout + result.stderr)
@@ -348,8 +357,7 @@ class MachineUninstallApplyTests(unittest.TestCase):
         env = self.state / 'openrouter.env'
         retained = b"# operator\r\nexport GETZILLA_OSV_DB='fixture-osv'\r\n"
         env.write_bytes(retained + b"export OPENROUTER_API_KEY='fixture-only'\n")
-        result = self.invoke('--yes', '--keep-state')
-        self.assertEqual(result.returncode, 0, result.stderr)
+        self.confirmed('--keep-state')
         self.assertEqual(env.read_bytes(), retained)
         self.assertTrue((self.state / 'bin/opengrep').exists())
 
@@ -371,3 +379,6 @@ class MachineUninstallApplyTests(unittest.TestCase):
         self.assertTrue((self.state / 'operator-file').exists())
         self.assertTrue((self.user / 'saved-installation/bin/opengrep').exists())
         self.assertEqual(list(self.user.glob('.getzilla-uninstall-*')), [])
+        with mock.patch.object(machine_uninstall, 'dirty_files', return_value=['?? later']), self.assertRaisesRegex(ValueError, 'checkout changed'):
+            script._remove(self.install, script._tree_stamp(self.install, checkout=True), [], self.user, machine_uninstall)
+        self.assertTrue(self.install.is_dir() and self.link.is_symlink())
