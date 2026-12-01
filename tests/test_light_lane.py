@@ -105,12 +105,10 @@ class LightLaneTests(unittest.TestCase):
 class LightLaneVerificationTests(unittest.TestCase):
     def test_escalation_authorizes_the_required_reviewers_without_changing_writer(self):
         from getzilla.agent_lifecycle import start_agent
-        from getzilla.policy import evaluate_pre_tool
         from getzilla.router import build_route
         from getzilla.state import get_active_route
-        from tests._support import activate_owned_route
         from getzilla.verification import verify
-        from tests._support import project_copy
+        from tests._support import activate_owned_route, project_copy, run_hook
         for path, content, reason in [('app.py', 'value = 1\n' * 51, 'code_line_limit_exceeded'),
                                       ('.getzilla/getzilla/verification_fixture.py', 'value = 1\n',
                                        'risk_requires_full_lane')]:
@@ -135,9 +133,12 @@ class LightLaneVerificationTests(unittest.TestCase):
                 self.assertTrue(set(original['allowed_agents']) <= set(current['allowed_agents']))
                 self.assertEqual(current['review_agents'], ['code_reviewer', 'security_reviewer'] if path.startswith('.getzilla/') else ['code_reviewer'])
                 reviewer = 'security_reviewer' if path.startswith('.getzilla/') else 'code_reviewer'
-                allowed, refusal = evaluate_pre_tool(root, {'tool_name': 'Agent',
-                    'tool_input': {'agent_type': reviewer}})
-                self.assertTrue(allowed, refusal)
+                code, decision, stderr = run_hook(root, 'pre_tool_use.py', {
+                    'cwd': str(root), 'session_id': current['session_id'],
+                    'tool_name': 'Agent', 'tool_input': {'agent_type': reviewer},
+                })
+                self.assertEqual(code, 0, stderr)
+                self.assertEqual(decision.get('decision'), 'allow', decision)
                 self.assertEqual(start_agent(root, 'test-review', reviewer)['lifecycle'], 'running')
 
     def test_fast_verifier_admits_small_code_without_package_then_restores_full_floor(self):
