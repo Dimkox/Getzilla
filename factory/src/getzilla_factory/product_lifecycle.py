@@ -37,7 +37,7 @@ def _validate_event(event):
         raise ValueError("current target observations required")
 
 
-def project_product_lifecycle(root, intent, target, budget, events, *, legacy_state=None):
+def project_product_lifecycle(root, intent, target, budget, events, *, legacy_state=None, phase_observer=None):
     """Fold one target's confirmed journal. Legacy task state cannot set readiness."""
     if not all(_is_reference(item) for item in (root, intent, target)):
         raise ValueError("missing product identity")
@@ -50,7 +50,7 @@ def project_product_lifecycle(root, intent, target, budget, events, *, legacy_st
     acceptance_refs = set()
     observation_refs = set()
     pending_release = None
-    for event in events:
+    for index, event in enumerate(events):
         _validate_event(event)
         key = event["key"]
         if key in seen:
@@ -90,28 +90,44 @@ def project_product_lifecycle(root, intent, target, budget, events, *, legacy_st
             result.update(phase="observing", operational_health="degraded")
         result["revision"] += 1
         seen[key] = event.copy()
+        if phase_observer is not None:
+            phase_observer(index, result["phase"], result["operational_health"])
     return result
 
 
-def read_product_lifecycle(cursor, root, intent, target, budget, *, pending=None):
+def read_product_lifecycle(cursor, root, intent, target, budget, *, pending=None, max_events=None, timeline=None):
     """Read paired journal records from the caller's existing authorized transaction."""
+    if timeline is not None and pending is not None:
+        raise ValueError("unrecorded events have no journal time")
     cursor.execute("""
-        SELECT e.idempotency_key, c.result
+        SELECT e.idempotency_key, c.result,
+               CASE WHEN %s AND isfinite(e.created_at) THEN e.created_at END
         FROM factory.task_events e
         LEFT JOIN factory.command_results c
           ON c.idempotency_key = e.idempotency_key AND c.actor_id = e.actor_id AND c.action = e.action
         WHERE e.task_id = %s AND e.action = 'product.transition.v1'
         ORDER BY e.event_sequence
-    """, (root,))
+        LIMIT %s
+    """, (timeline is not None, root, None if max_events is None else max_events + 1))
     events = []
-    for key, recorded in cursor:
+    timestamps = []
+    for key, recorded, created_at in cursor:
+        if max_events is not None and len(events) == max_events:
+            raise ValueError("product lifecycle history exceeds report limit")
         event = recorded.get("event", recorded) if isinstance(recorded, dict) else None
         if not isinstance(event, dict) or event.get("key") != key:
             raise ValueError("lifecycle command missing or inconsistent")
         events.append(event)
+        if timeline is not None:
+            timestamps.append(created_at)
     if pending is not None:
         events.append(pending)
-    return project_product_lifecycle(root, intent, target, budget, events)
+
+    def observe(index, phase, health):
+        timeline.append((timestamps[index], phase, health))
+
+    return project_product_lifecycle(root, intent, target, budget, events,
+                                     phase_observer=None if timeline is None else observe)
 
 
 def verify_native_product_grant(repository_root, actor, task_id):
