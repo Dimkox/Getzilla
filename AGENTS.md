@@ -25,6 +25,22 @@ For merge, tag and release, that consent applies only when required checks are g
 The agent records that standing consent with `scripts/getzilla_approve.py` as an exact action and resource. The wildcard scope stays forbidden.
 Production mutation, deploy, other external writes and security approvals still need an explicit human decision.
 
+## When to stop
+
+Ask the owner only when one of these conditions applies.
+
+- An irreversible action needs the owner's authorization.
+- A decision would weaken a security check.
+- Required access is missing, including a named human approval or authentication only the owner can complete.
+
+Pause the affected operation. Continue independent work that you are authorized to do. For reversible choices within scope, decide, record the choice and reason in the current task, package or PR, and continue.
+
+Group pending owner decisions in one message in the required channel. Give a recommendation and ask for a yes or no on each decision.
+
+When you report an operation as blocked, list the permitted attempts you made, the operation that failed and the missing condition. Apply the [tool-denial circuit breaker](#tool-denial-circuit-breaker). Write a handoff only when the session ends.
+
+Stop work immediately when the owner tells you to stop. Follow the required security stops, approvals and exact-SHA merge checks.
+
 ## Manual override
 
 An explicit owner override of a local workflow rule is acceptable. Record the exact rule, scope, reason, deferred checks and follow-up validation in the change package. Label the result UNVERIFIED until those checks run. Never create a fake PASS receipt, review or external attestation. This does not grant authority to bypass exact-head external checks, branch protection or the human private-key boundary.
