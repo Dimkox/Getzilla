@@ -5,6 +5,7 @@ import unittest
 from contextlib import contextmanager
 
 from factory.tests import test_access_release_postgres as access_fixture
+from factory.tests.gzdev290_probe import trace_retirement_case
 from factory.tests.test_postgres_integration import DATABASE_URL
 from getzilla.native_access import NativeAccessBroker, NativeAccessError, RegisteredQuery
 from getzilla_factory.access_release import AccessReleaseService, LocalSourceAdapter
@@ -316,6 +317,7 @@ class RetrievalAccessPostgresTests(unittest.TestCase):
             self.assertEqual(outcome['recipient'], 'unknown')
             self.assertEqual(posts.call_count, 0)
 
+    @trace_retirement_case
     def test_retired_source_and_provenance_cannot_restore_payload_or_dispatch(self):
         import psycopg
         from unittest.mock import patch
