@@ -12,6 +12,7 @@ from tests._support import project_copy
 from tests.test_workflow_artifacts_cli import _run_cli_process
 
 from getzilla import intake_publication as publication
+from getzilla import product_sources
 from getzilla.requirements_intake import IntakeError
 
 
@@ -102,13 +103,13 @@ class SourceRequirementTraceTests(unittest.TestCase):
             package, intent = fixture.fixture(root)
             fixture.publish(root, intent)
             requirement_id = intent['snapshot']['requirements'][0]['id']
-            project = publication._project_requirement_trace
+            project = product_sources.project_native_requirement_trace
 
             def change_source(*args):
                 result = project(*args)
                 (package / 'requirements.md').write_text('Changed during the read.\n')
                 return result
 
-            with patch.object(publication, '_project_requirement_trace', side_effect=change_source):
+            with patch.object(product_sources, 'project_native_requirement_trace', side_effect=change_source):
                 with self.assertRaisesRegex(IntakeError, 'intake_changed_during_read'):
                     publication.trace_source_requirement(root, requirement_id)

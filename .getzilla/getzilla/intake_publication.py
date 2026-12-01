@@ -212,28 +212,6 @@ def recover_intake(root, publication_id):
     return authoring.recover_intake(root, publication_id)
 
 
-def _project_requirement_trace(data, assessment, requirements, original_goal, requirement_id, cut):
-    from .product_sources import project_native_product_sources
-
-    requirement = next((row for row in data['requirements'] if row['id'] == requirement_id), None)
-    if requirement is None:
-        raise IntakeError('requirement_unmapped')
-    source = next((row for row in data['sources'] if row['id'] == requirement['source_id']), None)
-    if source is None:
-        raise IntakeError('source_trace_unavailable')
-    bundle = project_native_product_sources(original_goal, (source,), (requirement,), requirements)
-    read = bundle['sources'][0]
-    if not read['mapping_current']:
-        raise IntakeError('source_trace_unavailable')
-    field = f'requirements.{requirement_id}.criterion_ids'
-    return {'report_version': 2, 'requirement_id': requirement_id, 'criterion_ids': requirement['criterion_ids'],
-            'source_ref': read['original_ref'], 'source_version': source['version'],
-            'draft_digest': cut['D'], 'spec_digest': cut['S'],
-            'readiness_findings': [row for row in assessment['missing']
-                                   if row['field'] == field and row['reason'] == 'requirement_unmapped'],
-            'accepted': False, 'authority': False, 'receipt_eligible': False}
-
-
 def read_intake_cut(root, *, include_product_sources=False, _trace_requirement_id=None):
     try:
         from .continuity import context_binding, package_documents, scope_gaps
@@ -280,8 +258,9 @@ def read_intake_cut(root, *, include_product_sources=False, _trace_requirement_i
                 route['task'], data['sources'], data['requirements'], documents['requirements']
             )
         if _trace_requirement_id is not None:
-            trace = _project_requirement_trace(data, assessment, documents['requirements'], route['task'],
-                                               _trace_requirement_id, cut)
+            from .product_sources import project_native_requirement_trace
+            trace = project_native_requirement_trace(data, assessment, documents['requirements'], route['task'],
+                                                     _trace_requirement_id, cut)
         if (state.canonical_route(root,route['route_id']) != route or
                 _raw(root,package,ACTIVE) != raw or package_documents(root,route) != documents or
                 context_binding(root,route) != binding):
