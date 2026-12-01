@@ -51,6 +51,7 @@ def _parser() -> argparse.ArgumentParser:
     intake.add_argument('--expected-state', help='Exact raw state digest; zero SHA for initial publication')
     intake.add_argument('--publication-id')
     intake.add_argument('--criterion-id')
+    intake.add_argument('--product-sources', action='store_true', help='Include verified source references in inspect output')
     intake.add_argument('--decision',choices=('accept','reject'),help='Explicit delegated native owner choice; never human/security approval')
     intake.add_argument('--event-id',help='Stable exact owner action identity')
     intake.add_argument('--draft-digest',help='Exact current substantive draft digest')
@@ -78,6 +79,8 @@ def main() -> int:
             from getzilla.intake_readiness import assess_readiness
             from getzilla.package_status import read_package_file
             from getzilla.workflow_artifacts import _strict_json
+            if args.product_sources and args.action != 'inspect':
+                raise IntakeError('product_sources_requires_inspect')
             if args.action == 'decide':
                 if args.request is not None or any(value is None for value in (args.decision,args.event_id,args.draft_digest,args.source_digest,args.expected_cut,args.expected_state)):
                     raise IntakeError('explicit_decision_bindings_required')
@@ -85,7 +88,7 @@ def main() -> int:
                     expected_cut_digest=args.expected_cut,expected_state_digest=args.expected_state,
                     expected_draft_digest=args.draft_digest,expected_source_digest=args.source_digest)
             elif args.action == 'inspect':
-                result = read_intake_cut(root)
+                result = read_intake_cut(root, include_product_sources=args.product_sources)
             elif args.action == 'trace':
                 result = trace_requirement(root,args.criterion_id)
             elif args.action == 'recover':

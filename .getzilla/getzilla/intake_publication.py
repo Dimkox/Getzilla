@@ -212,7 +212,7 @@ def recover_intake(root, publication_id):
     return authoring.recover_intake(root, publication_id)
 
 
-def read_intake_cut(root):
+def read_intake_cut(root, *, include_product_sources=False):
     try:
         from .continuity import context_binding, package_documents, scope_gaps
         route = state.require_route_owner(root)
@@ -252,12 +252,18 @@ def read_intake_cut(root):
         assessment = apply_choice(assessment,choice)
         if stored['withdrawn']:
             raise IntakeError('intake_withdrawn')
+        if include_product_sources:
+            from .product_sources import project_native_product_sources
+            sources = project_native_product_sources(
+                route['task'], data['sources'], data['requirements'], documents['requirements']
+            )
         if (state.canonical_route(root,route['route_id']) != route or
                 _raw(root,package,ACTIVE) != raw or package_documents(root,route) != documents or
                 context_binding(root,route) != binding):
             raise IntakeError('intake_changed_during_read')
         return {'status':'observed','cut':copy.deepcopy(cut),'cut_digest':cut_digest(cut),'assessment':assessment,
-                'native_decision':({**copy.deepcopy(choice),'human_attestation':False} if choice is not None else None)}
+                'native_decision':({**copy.deepcopy(choice),'human_attestation':False} if choice is not None else None),
+                **({'product_sources': sources} if include_product_sources else {})}
     except IntakeError:
         raise
     except (ValueError,OSError,KeyError,TypeError) as error:
