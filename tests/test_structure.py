@@ -419,6 +419,25 @@ class StructureTests(unittest.TestCase):
         self.assertIn("not merge authority", text.lower())
         self.assertNotIn("git push origin main", text)
 
+    def test_command_tables_list_every_cli_command(self) -> None:
+        # The README and REFERENCE command tables drifted behind the launcher once; keep them complete.
+        import ast
+
+        tree = ast.parse((ROOT / "scripts/getzilla_cli.py").read_text(encoding="utf-8"))
+        registry = next(
+            node.value for node in tree.body
+            if isinstance(node, ast.AnnAssign) and getattr(node.target, "id", None) == "COMMANDS"
+        )
+        commands = [key.value for key in registry.keys] + ["test"]
+        self.assertGreater(len(commands), 40)
+        readme = (ROOT / "README.md").read_text(encoding="utf-8")
+        readme_table = "\n".join(line for line in readme.splitlines() if line.startswith("|"))
+        reference = (ROOT / "docs/REFERENCE.md").read_text(encoding="utf-8")
+        for name in commands:
+            with self.subTest(command=name):
+                self.assertRegex(readme_table, rf"`getzilla {re.escape(name)}[ `\\]")
+                self.assertIn(f"| `{name}` |", reference)
+
     def test_version_identity_matches_readme(self) -> None:
         version = (ROOT / "VERSION").read_text(encoding="utf-8").strip()
         readme = (ROOT / "docs/REFERENCE.md").read_text(encoding="utf-8")
@@ -426,12 +445,15 @@ class StructureTests(unittest.TestCase):
         roadmap = (ROOT / "DARK_FACTORY_ROADMAP.md").read_text(encoding="utf-8")
         self.assertEqual(version, "2.3.1")
         self.assertTrue(readme.startswith(f"# Getzilla v{version}\n"))
-        self.assertIn("Identity: **2.3.1 source candidate**", readme)
-        self.assertTrue(
-            changelog.startswith("# Changelog\n\n## 2.3.1 — 2026-10-21 (source candidate)\n")
-        )
+        self.assertIn("Identity: **2.3.1**, published as [v2.3.1]", readme)
+        self.assertNotIn("Identity: **2.3.1 source candidate**", readme)
+        # Unreleased work stays in its own section above the published version.
+        self.assertTrue(changelog.startswith("# Changelog\n\n## Unreleased — `main` after v2.3.1\n"))
+        self.assertIn("\n## Observed v2.3.1 publication — 2026-11-24\n", changelog)
+        self.assertIn("\n## 2.3.1 — 2026-10-21 (source candidate)\n", changelog)
+        self.assertNotIn("**Unreleased change after v2.3.1.**", changelog)
         self.assertIn(
-            "product version: 2.3.1 source candidate (latest published release: v2.3.0; U5/U6 default-off and not live-qualified)",
+            "product version: 2.3.1 (published as v2.3.1 on 2026-11-24; U5/U6 default-off and not live-qualified)",
             roadmap,
         )
         sys.path.insert(0, str(ROOT / ".getzilla"))
