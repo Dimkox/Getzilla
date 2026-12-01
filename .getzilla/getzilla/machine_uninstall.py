@@ -33,10 +33,37 @@ def is_checkout(path: Path) -> bool:
 
 
 def unsafe_target(path: Path, user_home: Path) -> bool:
-    """True for the user home, a filesystem root or any parent of the user home."""
-    resolved = path.resolve()
-    home = user_home.resolve()
-    return resolved == home or resolved == Path(resolved.anchor) or home.is_relative_to(resolved)
+    """Protect the home and native agent data, including redirected settings and sign-ins."""
+    try:
+        home = user_home.resolve(strict=True)
+        try:
+            resolved = path.resolve(strict=True)
+        except FileNotFoundError:
+            resolved = path.resolve()
+        if resolved == Path(resolved.anchor) or home.is_relative_to(resolved):
+            return True
+
+        def overlaps(protected: Path) -> bool:
+            return protected.is_relative_to(resolved) or resolved.is_relative_to(protected)
+
+        for name in ('.claude', '.claude.json', '.codex', '.qwen', '.gemini', '.copilot', '.grok'):
+            native = home / name
+            try:
+                native.lstat()
+            except FileNotFoundError:
+                continue
+            target = native.resolve(strict=True)
+            if overlaps(target):
+                return True
+            if name != '.claude.json':
+                # Inspect top-level file and directory aliases without opening their contents.
+                with os.scandir(target) as entries:
+                    for entry in entries:
+                        if fsx.is_link(entry.stat(follow_symlinks=False)) and overlaps(Path(entry.path).resolve(strict=True)):
+                            return True
+        return False
+    except (OSError, RuntimeError):
+        return True
 
 
 def dirty_files(checkout: Path) -> list[str]:
