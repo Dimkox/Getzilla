@@ -3,15 +3,151 @@ import copy
 import hashlib
 import json
 import unittest
+from unittest.mock import patch
 
 from tests import test_intake_publication
 from tests._support import project_copy
 from tests.test_workflow_artifacts_cli import _run_cli_process
-from getzilla.intake_publication import read_intake_cut
+from getzilla import intake_publication
+from getzilla.intake_publication import BASE, cut_digest, prepare_intake, read_intake_cut, trace_source_requirement
 from getzilla.requirements_intake import IntakeError
 
 
 class ProductSourceTests(unittest.TestCase):
+    def publish_native_sources(self, root):
+        fixture = test_intake_publication.PublicationTests()
+        package, intent = fixture.fixture(root)
+        intent["requirements"] += "Record the retention checks.\nKeep an audit trail.\n"
+        data = intent["snapshot"]
+        first = data["sources"][0]
+        first["sha256"] = hashlib.sha256(intent["requirements"].encode()).hexdigest()
+        second = copy.deepcopy(first)
+        second["id"] = "source-two"
+        second["locator"].update(start=3, end=3)
+        data["sources"].append(second)
+        obligation = copy.deepcopy(data["requirements"][0])
+        obligation.update(id="REQ-002", source_id="source-two", action_key="keep-audit-trail")
+        data["requirements"].append(obligation)
+        return package, intent, fixture.publish(root, intent)
+
+    def amend(self, root, intent, previous, event_id):
+        intent["event"] = {"id": event_id, "kind": "record"}
+        cut = previous["cut"]
+        return prepare_intake(root, intent, cut_digest(cut), cut["M"])
+
+    def test_native_locator_amendment_stales_only_its_mappings_across_publications(self):
+        with project_copy() as root:
+            _, intent, first = self.publish_native_sources(root)
+            original = read_intake_cut(root, include_product_sources=True)["product_sources"]
+            intent["snapshot"]["sources"][0]["locator"].update(start=2, end=2)
+            second = self.amend(root, intent, first, "move-locator")
+            amended = read_intake_cut(root, include_product_sources=True)["product_sources"]
+            moved, unaffected = amended["sources"]
+            self.assertEqual(amended["original_goal"], original["original_goal"])
+            self.assertEqual(moved["original_ref"]["snapshot_digest"],
+                             original["sources"][0]["original_ref"]["snapshot_digest"])
+            self.assertEqual(moved["original_ref"]["revision"], original["sources"][0]["original_ref"]["revision"])
+            self.assertEqual(moved["original_ref"]["locators"], [{"kind": "lines", "start": 2, "end": 2}])
+            self.assertEqual(moved["read_status"], "changed")
+            self.assertEqual(moved["gaps"], ["source_locator_changed"])
+            self.assertFalse(moved["mapping_current"])
+            self.assertEqual(unaffected, original["sources"][1])
+            self.assertEqual({row["requirement_id"]: row["mapping_current"] for row in amended["requirements"]},
+                             {"REQ-001": False, "REQ-002": True})
+
+            self.assertEqual(self.amend(root, intent, first, "move-locator"), second)
+            self.assertEqual(read_intake_cut(root, include_product_sources=True)["product_sources"], amended)
+            third = self.amend(root, intent, second, "record-same-source")
+            self.assertEqual(second["cut"]["D"], third["cut"]["D"])
+            self.assertEqual(read_intake_cut(root, include_product_sources=True)["product_sources"], amended)
+            intent["snapshot"]["spec"]["acceptance_criteria"][0]["statement"] = "Keep the seven-day retention rule."
+            fourth = self.amend(root, intent, third, "edit-criteria")
+            self.assertNotEqual(third["cut"]["D"], fourth["cut"]["D"])
+            self.assertEqual(read_intake_cut(root, include_product_sources=True)["product_sources"], amended)
+
+    def test_native_snapshot_revision_stales_its_mapping_using_only_retained_descriptors(self):
+        with project_copy() as root:
+            package, intent, first = self.publish_native_sources(root)
+            prior = read_intake_cut(root, include_product_sources=True)["product_sources"]
+            intent["snapshot"]["sources"][0]["version"] = "2"
+            intent["snapshot"]["sources"][0]["locator"].update(start=2, end=2)
+            self.amend(root, intent, first, "new-version")
+            (package / f"{BASE}versions/{first['cut']['D']}.json").unlink()
+            bundle = read_intake_cut(root, include_product_sources=True)["product_sources"]
+            changed, unaffected = bundle["sources"]
+            self.assertEqual(changed["read_status"], "changed")
+            self.assertEqual(changed["gaps"], ["source_revision_changed"])
+            self.assertEqual(changed["previous_revision"], prior["sources"][0]["original_ref"]["revision"])
+            self.assertNotEqual(changed["original_ref"]["revision"], changed["previous_revision"])
+            self.assertEqual(unaffected, prior["sources"][1])
+            self.assertEqual({row["requirement_id"]: row["mapping_current"] for row in bundle["requirements"]},
+                             {"REQ-001": False, "REQ-002": True})
+
+    def test_native_content_amendment_stales_mappings_without_deeper_history(self):
+        with project_copy() as root:
+            package, intent, first = self.publish_native_sources(root)
+            second = self.amend(root, intent, first, "record-same-source")
+            before = read_intake_cut(root, include_product_sources=True)["product_sources"]
+            intent["requirements"] += "Record the amendment.\n"
+            for source in intent["snapshot"]["sources"]:
+                source["sha256"] = hashlib.sha256(intent["requirements"].encode()).hexdigest()
+            self.amend(root, intent, second, "change-content")
+            (package / f"{BASE}publications/{second['publication_id']}.json").unlink()
+            after = read_intake_cut(root, include_product_sources=True)["product_sources"]
+            self.assertEqual([row["previous_revision"] for row in after["sources"]],
+                             [row["original_ref"]["revision"] for row in before["sources"]])
+            self.assertEqual([row["gaps"] for row in after["sources"]], [["source_revision_changed"]] * 2)
+            self.assertTrue(all(not row["mapping_current"] for row in after["requirements"]))
+
+    def test_native_optional_view_refuses_missing_or_unauthentic_publication_history(self):
+        with project_copy() as root:
+            package, intent, first = self.publish_native_sources(root)
+            intent["snapshot"]["sources"][0]["locator"].update(start=2, end=2)
+            second = self.amend(root, intent, first, "move-locator")
+            self.amend(root, intent, second, "record-same-source")
+            history = package / f"{BASE}publications/{second['publication_id']}.json"
+            original = history.read_bytes()
+            current = read_intake_cut(root)
+            trace = trace_source_requirement(root, "REQ-001")
+            for damage in ("missing", "id", "core", "previous-state"):
+                with self.subTest(damage=damage):
+                    saved = json.loads(original)
+                    if damage == "missing":
+                        history.unlink()
+                    else:
+                        if damage == "id":
+                            saved["publication_id"] = "0" * 64
+                        elif damage == "core":
+                            saved["core"]["R"] = "0" * 64
+                        else:
+                            saved["old_state"]["projection"]["input"]["sources"][0]["locator"]["end"] = 2
+                        history.write_text(json.dumps(saved), encoding="utf-8")
+                    with self.assertRaises(IntakeError):
+                        read_intake_cut(root, include_product_sources=True)
+                    self.assertEqual(read_intake_cut(root), current)
+                    self.assertEqual(trace_source_requirement(root, "REQ-001"), trace)
+                    history.write_bytes(original)
+
+    def test_first_native_generation_needs_no_retained_publication_history(self):
+        with project_copy() as root:
+            package, _, first = self.publish_native_sources(root)
+            expected = read_intake_cut(root, include_product_sources=True)
+            (package / f"{BASE}publications/{first['publication_id']}.json").unlink()
+            self.assertEqual(read_intake_cut(root, include_product_sources=True), expected)
+
+    def test_native_history_read_limit_applies_across_publications(self):
+        with project_copy() as root:
+            package, intent, first = self.publish_native_sources(root)
+            second = self.amend(root, intent, first, "first-bookkeeping")
+            third = self.amend(root, intent, second, "second-bookkeeping")
+            sizes = [(package / f"{BASE}publications/{item['publication_id']}.json").stat().st_size
+                     for item in (second, third)]
+            current = read_intake_cut(root)
+            with patch.object(intake_publication, "MAX_RETAINED_BYTES", max(sizes)):
+                self.assertEqual(read_intake_cut(root), current)
+                with self.assertRaisesRegex(IntakeError, "^intake_source_history_unavailable$"):
+                    read_intake_cut(root, include_product_sources=True)
+
     def test_native_intake_projection_retains_order_lineage_and_goal_on_replay(self):
         with project_copy() as root:
             fixture = test_intake_publication.PublicationTests()

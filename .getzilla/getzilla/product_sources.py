@@ -24,6 +24,10 @@ def _digest(payload: bytes) -> str:
     return sha256(payload).hexdigest()
 
 
+def _line_locator(source):
+    return [{"kind": "lines", "start": source.start, "end": source.end}]
+
+
 def _reference(source, digest, locators):
     revision = digest
     if digest is not None and source.declared_version is not None:
@@ -50,6 +54,16 @@ def _result(original, status, *, gaps=(), content=None, derived=()):
     }
 
 
+def _source_change(before, current):
+    if before is None or before["revision"] is None or current["revision"] is None:
+        return None
+    if before["revision"] != current["revision"]:
+        return "source_revision_changed"
+    if before["locators"] != current["locators"]:
+        return "source_locator_changed"
+    return None
+
+
 class NativeTextAdapter:
     media_types = frozenset({"text/markdown", "text/plain"})
 
@@ -61,8 +75,7 @@ class NativeTextAdapter:
             return _result(_reference(source, digest, []), "unavailable", gaps=("invalid_utf8",))
         if not 1 <= source.start <= source.end <= len(lines):
             return _result(_reference(source, digest, []), "partial", gaps=("locator_outside_snapshot",))
-        locators = [{"kind": "lines", "start": source.start, "end": source.end}]
-        original = _reference(source, digest, locators)
+        original = _reference(source, digest, _line_locator(source))
         selected = b"".join(lines[source.start - 1:source.end])
         derived_digest = _digest(selected)
         origin = original["revision"]
@@ -91,13 +104,13 @@ def _read(source, adapters):
 
 
 def collect_product_sources(original_goal, inputs, adapters=(NativeTextAdapter(),), *,
-                            previous_bundle=None, include_content=True):
+                            previous_bundle=None, previous_refs=None, include_content=True):
     """Preserve advisory source lineage without granting access to any input."""
-    previous = {}
+    previous = dict(previous_refs or {})
     if previous_bundle is not None:
         original_goal = previous_bundle["original_goal"]
-        previous = {entry["original_ref"]["source_id"]: entry["original_ref"]["revision"]
-                    for entry in previous_bundle["sources"]}
+        previous.update((entry["original_ref"]["source_id"], entry["original_ref"])
+                        for entry in previous_bundle["sources"])
     inputs = tuple(islice(inputs, MAX_SOURCES + 1))
     if len(inputs) > MAX_SOURCES:
         raise ValueError("product source limit exceeded")
@@ -108,12 +121,13 @@ def collect_product_sources(original_goal, inputs, adapters=(NativeTextAdapter()
     for source in inputs:
         result = _read(source, adapters)
         before = previous.get(source.source_id)
-        now = result["original_ref"]["revision"]
-        if before is not None and now is not None and before != now:
-            result["previous_revision"] = before
+        change = _source_change(before, result["original_ref"])
+        if change == "source_revision_changed":
+            result["previous_revision"] = before["revision"]
+        if change is not None:
             if result["read_status"] == "complete":
                 result["read_status"] = "changed"
-                result["gaps"].append("source_revision_changed")
+                result["gaps"].append(change)
             result["mapping_current"] = False
         if not include_content:
             del result["extracted_content"]
@@ -121,20 +135,87 @@ def collect_product_sources(original_goal, inputs, adapters=(NativeTextAdapter()
             size = len(result["extracted_content"].encode("utf-8"))
             if size > remaining_content:
                 result = _result(result["original_ref"], "partial", gaps=("bundle_content_limit",))
-                if before is not None and before != now:
-                    result["previous_revision"] = before
+                if change == "source_revision_changed":
+                    result["previous_revision"] = before["revision"]
             else:
                 remaining_content -= size
         results.append(result)
     return {"schema_version": 2, "original_goal": original_goal, "sources": results}
 
 
-def project_native_product_sources(original_goal, sources, obligations, requirements):
+def _native_input(source, requirements=None):
+    return SourceInput(source["id"], "text/markdown", requirements, source["locator"]["start"],
+                       source["locator"]["end"], source["sha256"], source["version"])
+
+
+def _native_refs(sources):
+    refs = {}
+    for source in sources:
+        native = _native_input(source)
+        refs[native.source_id] = _reference(native, native.expected_digest, _line_locator(native))
+    return refs
+
+
+def _previous_native_refs(root, package, route, stored, cut, sources):
+    if cut["generation"] == 1:
+        return {}
+    from . import intake_publication as publication
+    from .requirements_intake import IntakeError
+
+    unavailable = "intake_source_history_unavailable"
+    unresolved = _native_refs(sources)
+    previous = {}
+    remaining = publication.MAX_RETAINED_BYTES
+    try:
+        while unresolved and cut["generation"] > 1:
+            transaction = stored["publication_id"]
+            if not publication._hex(transaction):
+                raise IntakeError(unavailable)
+            path = publication.BASE + f"publications/{transaction}.json"
+            raw = publication._raw(root, package, path, limit=remaining)
+            saved = publication._strict_json(raw, limit=remaining)
+            remaining -= len(raw)
+            core = saved["core"]
+            if (saved["version"] != 1 or saved["publication_id"] != transaction or
+                    publication.digest(core, "publication-v1") != transaction or
+                    core["route_id"] != route["route_id"] or core["identity"] != stored["identity"] or
+                    any(core[key] != cut[key] for key in ("D", "S", "R"))):
+                raise IntakeError(unavailable)
+
+            old, old_cut = saved["old_state"], core["old_cut"]
+            if (not publication._cut(old_cut) or old_cut["generation"] != cut["generation"] - 1 or
+                    core["old_generation"] != old_cut["generation"] or core["expected_state"] != old_cut["M"] or
+                    publication._result(old)["cut"] != old_cut or
+                    (old["identity"] != stored["identity"] and
+                     not publication.earlier_task_epoch(old["identity"], stored["identity"]))):
+                raise IntakeError(unavailable)
+
+            # Keep looking past publications that retained the same source reference.
+            prior = _native_refs(old["projection"]["input"]["sources"])
+            for source_id, reference in tuple(unresolved.items()):
+                before = prior.get(source_id)
+                if before is None:
+                    del unresolved[source_id]
+                elif _source_change(before, reference):
+                    previous[source_id] = before
+                    del unresolved[source_id]
+            stored, cut = old, old_cut
+    except (ValueError, OSError, KeyError, TypeError):
+        raise IntakeError(unavailable) from None
+    return previous
+
+
+def project_committed_product_sources(root, package, route, stored, cut, data, requirements):
+    """Project source changes from the current state and its authenticated predecessors."""
+    previous = _previous_native_refs(root, package, route, stored, cut, data["sources"])
+    return project_native_product_sources(route["task"], data["sources"], data["requirements"], requirements,
+                                          previous_refs=previous)
+
+
+def project_native_product_sources(original_goal, sources, obligations, requirements, *, previous_refs=None):
     """Project the exact bytes already validated and held by native intake."""
-    inputs = (SourceInput(source["id"], "text/markdown", requirements,
-                         source["locator"]["start"], source["locator"]["end"], source["sha256"], source["version"])
-              for source in sources)
-    bundle = collect_product_sources(original_goal, inputs, include_content=False)
+    inputs = (_native_input(source, requirements) for source in sources)
+    bundle = collect_product_sources(original_goal, inputs, previous_refs=previous_refs, include_content=False)
     bindings = {result["original_ref"]["source_id"]: result for result in bundle["sources"]}
     bundle["requirements"] = [
         {"requirement_id": row["id"], "source_id": row["source_id"],

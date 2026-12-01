@@ -100,9 +100,10 @@ def _package(root, route):
     return package
 
 
-def _raw(root, package, target, *, missing=False):
+def _raw(root, package, target, *, missing=False, limit=None):
     try:
-        return _read_regular(root, (package/target).relative_to(root).as_posix(), limit=MAX_RETAINED_BYTES)
+        return _read_regular(root, (package/target).relative_to(root).as_posix(),
+                             limit=MAX_RETAINED_BYTES if limit is None else limit)
     except WorkflowArtifactError as error:
         if missing and isinstance(error.__cause__, FileNotFoundError):
             return None
@@ -253,10 +254,8 @@ def read_intake_cut(root, *, include_product_sources=False, _trace_requirement_i
         if stored['withdrawn']:
             raise IntakeError('intake_withdrawn')
         if include_product_sources:
-            from .product_sources import project_native_product_sources
-            sources = project_native_product_sources(
-                route['task'], data['sources'], data['requirements'], documents['requirements']
-            )
+            from .product_sources import project_committed_product_sources
+            sources = project_committed_product_sources(root,package,route,stored,cut,data,documents['requirements'])
         if _trace_requirement_id is not None:
             from .product_sources import project_native_requirement_trace
             trace = project_native_requirement_trace(data, assessment, documents['requirements'], route['task'],
