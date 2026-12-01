@@ -984,7 +984,7 @@ class FactoryService:
 
     def product_report(
         self, task_id: str, *, actor: Actor, attempt_details: bool = False, phase_timing: bool = False,
-        mission_attempts: bool = False,
+        mission_attempts: bool = False, provider_usage: bool = False,
     ):
         self._require(actor, "task:read")
         if self.product_scope is None:
@@ -993,9 +993,10 @@ class FactoryService:
         self._require(actor, "task:read", repository)
         if task_id != root:
             raise KeyError(task_id)
+        usage_options = {"provider_usage": True, "show_mission_attempts": mission_attempts} if provider_usage else {}
         return self.store.product_report(
             root, repository, target, attempt_details=attempt_details, phase_timing=phase_timing,
-            mission_children=children if mission_attempts else None,
+            mission_children=children if mission_attempts or provider_usage else None, **usage_options,
         )
 
     def record_product_transition(

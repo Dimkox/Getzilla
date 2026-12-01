@@ -1232,3 +1232,7 @@ On Claw, run the source controller from the owner-bound checkout with `PYTHONPAT
 ## 2026-12-01 — T01 uses the current host operator policy
 
 Core accepts one exact external action from the root-owned `/etc/getzilla/operational-policy.json` on POSIX. The bounded JSON snapshot contains `policy` (OperationalPolicyV2, with ISO timestamps and the host's environment ID) and an explicit Boolean `revoked`. Issue with `getzilla approve external-write --policy-id ID --action ACTION --resource TARGET --reason REASON`. The normal gate reads the environment and parent from that snapshot and checks the task, owner, tree and TTL before admission. Removing the file or replacing the snapshot with a revoked revision stops further admission. Legacy grants, production and protected-path privileges, and human gates keep their existing behavior.
+
+## 2026-12-01 — T15 provider usage read authority
+
+The owner's final 30.11 decision under §6 permits the existing ProductReportV1 `task:read` check for the configured root and exact same-repository child roster. Return aggregate recorded provider usage and keep unknown whole-product costs null. Revert the opt-in projection to roll back. [T15 acceptance](https://github.com/Dimkox/Getzilla/issues/200)

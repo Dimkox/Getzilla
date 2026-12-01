@@ -25,17 +25,24 @@ class ProductMissionReportPostgresTests(unittest.TestCase):
         self.fixture.setUp()
         self.task = self.submit("mission-root")
         self.actor, self.now = WORKER, NOW
-        self.assertEqual(self.claim("writer").task_id, self.task.task_id)
+        self.root_lease = self.claim("writer")
+        self.assertEqual(self.root_lease.task_id, self.task.task_id)
 
     def submit(self, source, repository="owner/repository"):
         return self.fixture.submit(repository=repository, source=source).task
 
-    def claim(self, role="reader"):
+    def claim(self, role="reader", *, repository=None):
         from getzilla_factory.models import RunRole
 
         return self.fixture.service.claim(
-            owner=self.actor.actor_id, role=RunRole(role), repositories=(self.task.repository_id,),
+            owner=self.actor.actor_id, role=RunRole(role), repositories=(repository or self.task.repository_id,),
             lease_seconds=60, actor=self.actor, now=self.now,
+        )
+
+    def observe_usage(self, lease, call, cost, *, tokens=0):
+        return self.fixture.service.observe_usage(
+            lease, provider_call_id=call, price_table_digest="2" * 64, cost_usd_micros=cost,
+            token_units=tokens, output_bytes=0, actor=self.actor,
         )
 
     def mission_client(self, *children, root=None):
@@ -101,11 +108,99 @@ class ProductMissionReportPostgresTests(unittest.TestCase):
         client = self.mission_client("invalid-child")
         path = f"/v1/tasks/{self.task.task_id}/product-report"
         default = client.get(path)
-        disabled = client.get(path, params={"mission_attempts": False})
+        disabled = client.get(path, params={"mission_attempts": False, "provider_usage": False})
         self.assertEqual(default.status_code, 200)
         self.assertEqual(disabled.status_code, 200)
         self.assertEqual(disabled.json(), default.json())
         self.assertNotIn("mission_attempts", default.json())
+        self.assertNotIn("provider_usage", default.json())
+
+    def test_product_report_distinguishes_zero_provider_usage_from_missing_observations(self):
+        client = self.mission_client()
+        path = f"/v1/tasks/{self.task.task_id}/product-report"
+        requested = {"provider_usage": True}
+        no_observations = client.get(path, params=requested)
+        self.assertEqual(no_observations.status_code, 200)
+        expected = {
+            "attempt_history_complete": True, "total_attempts": 1, "known_attempts": 1,
+            "attempts_with_observations": 0, "known_subtotal_usd_micros": None,
+        }
+        self.assertEqual(no_observations.json().get("provider_usage"), expected)
+        self.observe_usage(self.root_lease, "recorded-zero", 0)
+        response = client.get(path, params=requested)
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.json().get("provider_usage"), dict(
+            expected, attempts_with_observations=1, known_subtotal_usd_micros=0,
+        ))
+
+    def test_product_report_sums_exact_observed_mission_attempts_and_keeps_partial_usage(self):
+        import psycopg
+        from getzilla_factory.models import FailureClass
+
+        child = self.submit("usage-child")
+        failed = self.claim()
+        self.assertEqual(failed.task_id, child.task_id)
+        first = self.observe_usage(failed, "shared-call", 7, tokens=2)
+        replay = self.observe_usage(failed, "shared-call", 7, tokens=2)
+        self.assertTrue(first.created)
+        self.assertFalse(replay.created)
+        self.assertEqual(first.observation_id, replay.observation_id)
+        self.assertTrue(self.observe_usage(failed, "equal-cost-call", 7, tokens=2).created)
+        service = self.fixture.service
+        service.release(failed, outcome=FailureClass.WORKER_LOST, actor=self.actor, now=self.now)
+        retry = self.claim()
+        self.assertEqual(retry.task_id, child.task_id)
+        self.assertTrue(self.observe_usage(retry, "shared-call", 5).created)
+        service.release(retry, outcome="completed", actor=self.actor, now=self.now)
+
+        unlisted = self.submit("usage-unlisted")
+        unrelated_run = self.claim()
+        self.assertEqual(unrelated_run.task_id, unlisted.task_id)
+        self.observe_usage(unrelated_run, "unlisted-usage", 30)
+        foreign = self.submit("usage-foreign", FOREIGN_REPOSITORY)
+        foreign_run = self.claim(repository=FOREIGN_REPOSITORY)
+        self.assertEqual(foreign_run.task_id, foreign.task_id)
+        self.observe_usage(foreign_run, "foreign-usage", 41)
+        future = self.observe_usage(self.root_lease, "future-usage", 50)
+        with psycopg.connect(DATABASE_URL) as conn, conn.cursor() as cur:
+            cur.execute("UPDATE factory.usage_observations SET observed_at=now()+interval '1 hour' WHERE observation_id=%s",
+                        (future.observation_id,))
+
+        client = self.mission_client(child.task_id)
+        path = f"/v1/tasks/{self.task.task_id}/product-report"
+        expected = {
+            "attempt_history_complete": True, "total_attempts": 3, "known_attempts": 3,
+            "attempts_with_observations": 2, "known_subtotal_usd_micros": 19,
+        }
+        response = client.get(path, params={"provider_usage": True, "child_ids": unlisted.task_id})
+        self.assertEqual(response.status_code, 200)
+        report = response.json()
+        self.assertIs(type(report["provider_usage"]["known_subtotal_usd_micros"]), int)
+        self.assertEqual(report.pop("provider_usage", None), expected)
+        self.assertNotIn("mission_attempts", report)
+        self.assertEqual(report, client.get(path).json())
+        self.assertIsNone(report["whole_product_cost_micros"])
+        self.assertIsNone(report["cost_per_working_product_micros"])
+        for value in (self.task.task_id, child.task_id, failed.run_id, retry.run_id,
+                      unlisted.task_id, foreign.task_id, first.observation_id, "shared-call"):
+            self.assertNotIn(value, response.text)
+
+        mission = client.get(path, params={"mission_attempts": True})
+        self.assertEqual(client.get(path, params={"mission_attempts": True, "provider_usage": False}).content,
+                         mission.content)
+        both = client.get(path, params={"mission_attempts": True, "provider_usage": True}).json()
+        self.assertEqual(both.pop("provider_usage"), expected)
+        self.assertEqual(both, mission.json())
+
+        incomplete = self.mission_client(child.task_id, foreign.task_id).get(path, params={"provider_usage": True})
+        self.assertEqual(incomplete.status_code, 200)
+        self.assertEqual(incomplete.json().get("provider_usage"), dict(
+            expected, attempt_history_complete=False, total_attempts=None,
+        ))
+        self.assertEqual(client.get(path, params={"provider_usage": True},
+                                    headers={"Authorization": "Bearer fixture-foreign"}).status_code, 403)
+        self.assertEqual(client.get(f"/v1/tasks/{child.task_id}/product-report",
+                                    params={"provider_usage": True}).status_code, 404)
 
     def test_product_report_suppresses_mission_totals_for_absent_or_foreign_task(self):
         import psycopg
@@ -133,13 +228,19 @@ class ProductMissionReportPostgresTests(unittest.TestCase):
     def test_product_report_mission_with_no_attempts_has_no_completion_rate(self):
         empty = self.submit("mission-empty-root")
         path = f"/v1/tasks/{empty.task_id}/product-report"
-        response = self.mission_client(root=empty.task_id).get(path, params={"mission_attempts": True})
+        response = self.mission_client(root=empty.task_id).get(path, params={
+            "mission_attempts": True, "provider_usage": True,
+        })
         self.assertEqual(response.status_code, 200)
         self.assertEqual(response.json().get("mission_attempts"), {
             "scope": "configured_mission", "complete": True, "expected_tasks": 1,
             "observed_tasks": 1, "total": 0, "completed": 0, "retries": 0,
             "by_state": {"leased": 0, "released": 0, "failed": 0, "expired": 0, "completed": 0},
             "completion_rate": None,
+        })
+        self.assertEqual(response.json().get("provider_usage"), {
+            "attempt_history_complete": True, "total_attempts": 0, "known_attempts": 0,
+            "attempts_with_observations": 0, "known_subtotal_usd_micros": None,
         })
 
     def test_product_report_suppresses_mission_totals_for_corrupt_child_history(self):
@@ -195,12 +296,17 @@ class ProductMissionReportPostgresTests(unittest.TestCase):
         child = self.submit("mission-unclosed-completion")
         run = self.claim()
         self.assertEqual(run.task_id, child.task_id)
+        self.observe_usage(run, "invalid-completion-usage", 13)
         with psycopg.connect(DATABASE_URL) as conn, conn.cursor() as cur:
             cur.execute("UPDATE factory.runs SET state='completed' WHERE run_id=%s", (run.run_id,))
         path = f"/v1/tasks/{self.task.task_id}/product-report"
-        response = self.mission_client(child.task_id).get(path, params={"mission_attempts": True})
+        response = self.mission_client(child.task_id).get(path, params={"mission_attempts": True, "provider_usage": True})
         self.assertEqual(response.status_code, 200)
         self.assert_incomplete(response.json()["mission_attempts"])
+        self.assertEqual(response.json().get("provider_usage"), {
+            "attempt_history_complete": False, "total_attempts": None, "known_attempts": 1,
+            "attempts_with_observations": 0, "known_subtotal_usd_micros": None,
+        })
         root_client = self.mission_client(root=child.task_id)
         root_path = f"/v1/tasks/{child.task_id}/product-report"
         default = root_client.get(root_path).json()
