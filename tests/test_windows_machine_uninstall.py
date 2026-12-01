@@ -32,8 +32,8 @@ class WindowsUninstallTests(unittest.TestCase):
         self.assertEqual(updates[checkout][1], (prefix + ';', 1))
         backend.read.return_value = path + ';' + str(state_bin), 1
         chain = windows.path_updates(backend, [state_bin.parent, checkout], checkout, state_bin)
-        self.assertEqual(chain[checkout][1], chain[state_bin.parent][0])
-        self.assertEqual(chain[state_bin.parent][1], (prefix + ';', 1))
+        self.assertEqual(chain[state_bin.parent][1], chain[checkout][0])
+        self.assertEqual(chain[checkout][1], (prefix + ';', 1))
         with self.assertRaisesRegex(ValueError, 'PATH'):
             backend.read.return_value = prefix + r';C:\Apps\Getzilla\bin', 1
             windows.path_updates(backend, [checkout], checkout, state_bin)
@@ -45,7 +45,12 @@ class WindowsUninstallTests(unittest.TestCase):
             user = Path(name).resolve()
             state = user / '.getzilla'
             (state / 'bin').mkdir(parents=True)
-            saved = f'missing;{state / "bin"};;%KEEP%', 2
+            checkout = user / 'checkout'
+            launcher = checkout / 'bin/getzilla.cmd'
+            launcher.parent.mkdir(parents=True)
+            launcher.touch()
+            retained = f'missing;{checkout / "bin"};{checkout / ".venv/Scripts"};;%KEEP%', 2
+            saved = retained[0] + ';' + str(state / 'bin'), 2
             backend = mock.Mock()
             backend.read.return_value = saved
             @contextlib.contextmanager
@@ -54,19 +59,37 @@ class WindowsUninstallTests(unittest.TestCase):
                 yield lambda: setattr(backend.read, 'return_value', updated)
             backend.transaction = transaction
             args = argparse.Namespace(keep_checkout=True, keep_state=False, keep_agent_config=True, yes=True, force=False)
-            with mock.patch.object(core, 'ROOT', user / 'checkout'), mu.BoundRoot(user) as binding, \
+            with mock.patch.object(core, 'ROOT', checkout), mu.BoundRoot(user) as binding, \
                     mock.patch.dict(os.environ, HOME=name, USERPROFILE=name, LOCALAPPDATA=name,
                                     GETZILLA_STATE_HOME='', GETZILLA_TOOLCHAINS=''):
                 plan = core._targets(args, user, mu, binding, backend)
                 backend.read.assert_called_once_with()
-                self.assertEqual(plan[-1][state][:2], (saved, ('missing;;%KEEP%', 2)))
+                self.assertEqual(plan[-1][state][:2], (saved, retained))
                 with mock.patch.object(mu, 'remove_tree', side_effect=PermissionError):
                     self.assertEqual(core._apply(args, backend), 3)
                 self.assertTrue((state / 'bin').is_dir())
-                self.assertEqual(backend.read.return_value, saved)
+                (state / 'cache').mkdir()
+                (state / 'operator-note').touch()
+                for folder in ('bin', 'cache'):
+                    (state / folder / folder).touch()
+                args.keep_checkout = False
+                remove_tree = mu.remove_tree
+                for failed, expected in (('bin', saved), ('cache', retained)):
+                    def remove(path, refused=failed):
+                        if (path / refused).is_file():
+                            raise PermissionError('synthetic retirement refusal')
+                        remove_tree(path)
+                    with self.subTest(failed=failed), mock.patch.object(mu, 'remove_tree', remove), \
+                            mock.patch.object(core, 'checkout_retention_reason', return_value=None), \
+                            mock.patch.object(mu, 'is_checkout', return_value=True), mock.patch.object(mu, 'dirty_files', return_value=[]):
+                        self.assertEqual(core._apply(args, backend), 3)
+                        self.assertTrue(launcher.is_file() and (state / failed / failed).is_file())
+                        self.assertEqual(backend.read.return_value, expected)
+                args.keep_checkout = True
+                (state / 'operator-note').unlink()
                 self.assertEqual(core._apply(args, backend), 0)
                 self.assertFalse(state.exists())
-                self.assertEqual(backend.read.return_value, ('missing;;%KEEP%', 2))
+                self.assertEqual(backend.read.return_value, retained)
 
     def test_worker_must_live_outside_every_selected_target(self):
         external = Path(sys.executable).resolve()
@@ -75,28 +98,19 @@ class WindowsUninstallTests(unittest.TestCase):
             windows.check_worker([external.parent])
 
     def test_retirement_restores_registration_only_after_intact_checkout_recovery(self):
-        backend = mock.Mock()
-        calls = []
-        @contextlib.contextmanager
-        def transaction(expected, updated):
-            calls.append(('prepare', expected))
-            yield lambda: calls.append(('commit', updated))
-        backend.transaction = transaction
         before, after = ('original', 1), ('retained', 1)
-        def fail_after_commit(commit):
-            commit()
-            raise OSError('injected removal failure')
         for captured in (b'intact', b'partial'):
-            with self.subTest(captured=captured):
-                calls.clear()
-                with self.assertRaisesRegex(OSError, 'injected removal failure'):
-                    with windows.retiring_path(backend, (before, after), ROOT, b'intact',
-                                               lambda *_a, **_kw: captured, checkout=True) as commit:
-                        fail_after_commit(commit)
-                expected = [('prepare', before), ('commit', after)]
-                if captured == b'intact':
-                    expected.extend([('prepare', after), ('commit', before)])
-                self.assertEqual(calls, expected)
+            backend = mock.Mock()
+            backend.transaction.side_effect = lambda *_: contextlib.nullcontext(backend.publish)
+            with self.subTest(captured=captured), self.assertRaises(PermissionError):
+                with windows.retiring_path(backend, (before, after), ROOT, b'intact',
+                                           lambda *_a, **_kw: captured, checkout=True) as commit:
+                    commit()
+                    raise PermissionError('synthetic removal failure')
+            expected = [mock.call.transaction(before, after), mock.call.publish()]
+            if captured == b'intact':
+                expected.extend([mock.call.transaction(after, before), mock.call.publish()])
+            self.assertEqual(backend.mock_calls, expected)
 
     def test_windows_git_lookup_rejects_checkout_command_before_execution(self):
         with mock.patch('shutil.which', return_value=str(ROOT / 'bin/git.exe')):

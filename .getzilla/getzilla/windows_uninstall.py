@@ -19,15 +19,16 @@ def check_worker(targets):
 def path_updates(backend, targets, checkout, state_bin):
     """Plan one checked PATH update per independently retired filesystem target."""
     required = (checkout / 'bin', checkout / '.venv' / 'Scripts')
-    selected = {checkout: list(required)} if checkout in targets else {}
-    for target in targets:
-        if state_bin.is_relative_to(target) and state_bin not in selected.get(target, ()):
-            selected.setdefault(target, []).append(state_bin)
-    if not selected:
-        return {}
-    current = backend.read()
+    current = None
     changes = {}
-    for target, names in selected.items():
+    for target in targets:
+        names = list(required) if target == checkout else []
+        if state_bin.is_relative_to(target) and state_bin not in names:
+            names.append(state_bin)
+        if not names:
+            continue
+        if current is None:
+            current = backend.read()
         value, kind = current
         entries = value.split(';')
         removed = []

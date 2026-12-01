@@ -337,6 +337,8 @@ def _targets(args, user, mu, binding, windows_path=None):
             raise ValueError(f'retain overlapping or unsafe target: {path}')
         if not any(path.is_relative_to(parent) for parent in stamps):
             stamps[path] = _tree_stamp(path, checkout=path == ROOT)
+    order = sorted(stamps, key=lambda p: (windows_path is None and p == link, p == ROOT))
+    stamps = {path: stamps[path] for path in order}
     if windows_path is not None:
         from getzilla import windows_uninstall
         windows_uninstall.check_worker(stamps)
@@ -344,7 +346,7 @@ def _targets(args, user, mu, binding, windows_path=None):
     return edits, stamps, dirty, retained, registration
 
 
-def _remove(path, expected, dirty, user, mu, *, commit_path=None):
+def _remove(path, expected, dirty, user, mu, *, commit_path=None, restore_intact=False):
     """Detach by no-replace rename, validate the captured entry, then retire it."""
     cas = mu.workflow_artifacts
     held = '.getzilla-uninstall-' + uuid.uuid4().hex
@@ -373,7 +375,7 @@ def _remove(path, expected, dirty, user, mu, *, commit_path=None):
         except OSError:
             message = f'removal incomplete; recover remaining files at {temporary}'
             try:
-                if (path == ROOT or commit_path is not None) and _tree_stamp(temporary, checkout=path == ROOT) == expected:
+                if (path == ROOT or commit_path is not None or restore_intact) and _tree_stamp(temporary, checkout=path == ROOT) == expected:
                     cas._rename_noreplace(root.handle, held, path.name)
                     restored = 'checkout' if path == ROOT else 'target'
                     message = f'intact {restored} restored; retry uninstall'
@@ -412,15 +414,14 @@ def _apply(args, windows_path=None):
             for path, (expected, content) in edits.items():
                 with mu.BoundRoot(path.parent) as parent:
                     mu._publish_profile(parent, path.name, expected, content)
-            for path, (original, updated, _) in registration.items():
-                from getzilla.windows_uninstall import retiring_path
-                with retiring_path(windows_path, (original, updated), path, targets[path],
-                                   _tree_stamp, checkout=path == ROOT) as commit:
-                    _remove(path, targets[path], dirty, user, mu, commit_path=commit)
-            command = user / '.local/bin/getzilla'
-            for path in sorted(targets, key=lambda p: (p == command, p == ROOT)):
+            for path, stamp in targets.items():
                 if path not in registration:
-                    _remove(path, targets[path], dirty, user, mu)
+                    _remove(path, stamp, dirty, user, mu, restore_intact=windows_path is not None)
+                    continue
+                from getzilla.windows_uninstall import retiring_path
+                with retiring_path(windows_path, registration[path][:2], path, stamp,
+                                   _tree_stamp, checkout=path == ROOT) as commit:
+                    _remove(path, stamp, dirty, user, mu, commit_path=commit)
         except (ValueError, OSError) as exc:
             print(f'Uninstall stopped; some changes may have been applied. {exc}', file=sys.stderr)
             return 3
