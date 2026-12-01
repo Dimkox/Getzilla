@@ -2,7 +2,9 @@
 from __future__ import annotations
 
 import copy
+from contextlib import contextmanager
 import hashlib
+import json
 import multiprocessing
 import os
 from pathlib import Path
@@ -90,6 +92,77 @@ class ExecutionStoreTests(unittest.TestCase):
             with self.assertRaises(store.RegistryError):
                 store.load_registry(self.root)
             self.assertEqual(reader.call_count, 1)
+
+    @contextmanager
+    def cow_during_open(self, replacements=1, *, unlink=False):
+        path = self.root / store.REGISTRY_PATH
+        original_open, original_read = store.fsx.open_at, os.read
+        observed = {'opens': 0, 'transitions': [], 'unlinked_reads': 0}
+        writing = False
+
+        def opened(parent, name, flags, *args, **kwargs):
+            nonlocal writing
+            descriptor = original_open(parent, name, flags, *args, **kwargs)
+            if writing or name != 'registry.json' or flags & os.O_ACCMODE != os.O_RDONLY:
+                return descriptor
+            observed['opens'] += 1
+            if observed['opens'] <= replacements:
+                before = os.fstat(descriptor)
+                writing = True
+                try:
+                    if unlink:
+                        path.unlink()
+                    else:
+                        current = store.load_registry(self.root)
+                        store.commit_registry(self.root, current['revision'], current)
+                except BaseException:
+                    os.close(descriptor)
+                    raise
+                finally:
+                    writing = False
+                after = os.fstat(descriptor)
+                replacement = None if unlink else path.lstat()
+                observed['transitions'].append((before.st_nlink, after.st_nlink,
+                    before.st_ino == after.st_ino, replacement.st_nlink if replacement else None,
+                    before.st_ino != replacement.st_ino if replacement else None))
+            return descriptor
+
+        def read(descriptor, count):
+            if os.fstat(descriptor).st_nlink == 0:
+                observed['unlinked_reads'] += 1
+            return original_read(descriptor, count)
+
+        with patch.object(store.fsx, 'open_at', side_effect=opened), \
+                patch('getzilla.package_status.os.read', side_effect=read):
+            yield observed
+
+    @unittest.skipUnless(os.name == 'posix', 'POSIX open-inode COW semantics')
+    def test_cow_before_first_stat_reopens_the_current_registry(self):
+        self.initial()
+        with self.cow_during_open() as observed:
+            current = store.load_registry(self.root)
+        self.assertEqual(current['revision'], 2)
+        self.assertEqual(observed, {'opens': 2, 'transitions': [(1, 0, True, 1, True)], 'unlinked_reads': 0})
+
+    @unittest.skipUnless(os.name == 'posix', 'POSIX open-inode COW semantics')
+    def test_repeated_cow_before_first_stat_exhausts_the_existing_retry_bound(self):
+        self.initial()
+        with self.cow_during_open(3) as observed:
+            with self.assertRaises(store.RegistryError) as caught:
+                store.load_registry(self.root)
+        self.assertEqual(caught.exception.code, 'registry_unavailable')
+        self.assertEqual(observed, {'opens': 3, 'transitions': [(1, 0, True, 1, True)] * 3, 'unlinked_reads': 0})
+        self.assertEqual(store.load_registry(self.root)['revision'], 4)
+
+    @unittest.skipUnless(os.name == 'posix', 'POSIX open-inode COW semantics')
+    def test_unlinked_open_registry_never_returns_old_bytes_or_recreates_state(self):
+        self.initial()
+        with self.cow_during_open(unlink=True) as observed:
+            with self.assertRaises(store.RegistryError) as caught:
+                store.load_registry(self.root)
+        self.assertEqual(caught.exception.code, 'registry_not_found')
+        self.assertEqual(observed, {'opens': 1, 'transitions': [(1, 0, True, None, None)], 'unlinked_reads': 0})
+        self.assertFalse((self.root / store.REGISTRY_PATH).exists())
 
     def test_concurrent_processes_have_one_cas_winner(self):
         self.initial()
@@ -272,3 +345,216 @@ class ExecutionStoreTests(unittest.TestCase):
                 store.commit_registry(self.root, 1, value)
         self.assertFalse((folder / 'registry.json').exists())
         self.assertNotEqual((prior / 'registry.json').read_bytes(), original)
+
+
+class LateRegistryObservationTests(unittest.TestCase):
+    """Model the late metadata boundary with real inode transitions, not a kernel schedule."""
+
+    def setUp(self):
+        parent = Path(__file__).resolve().parents[1] / '.getzilla/runtime'
+        parent.mkdir(parents=True, exist_ok=True)
+        temporary = tempfile.TemporaryDirectory(prefix='late-registry-', dir=parent)
+        self.addCleanup(temporary.cleanup)
+        self.root = Path(temporary.name)
+
+    initial = ExecutionStoreTests.initial
+
+    @contextmanager
+    def observations(self, events, *, next_path=None):
+        path = self.root / store.REGISTRY_PATH
+        original_reader, original_open, original_stat = store.read_package_file, store.fsx.open_at, Path.lstat
+        observed = {'attempts': 0, 'read_revisions': [], 'transitions': [], 'closed': 0}
+        action, armed, busy = 'stable', False, False
+
+        def cow(descriptor=None):
+            nonlocal busy
+            before = os.fstat(descriptor) if descriptor is not None else original_stat(path)
+            self.assertEqual(before.st_nlink, 1)
+            busy = True
+            try:
+                current = store.load_registry(self.root)
+                committed = store.commit_registry(self.root, current['revision'], current)
+            except Exception as error:
+                self.fail(f'fixture COW did not complete: {error}')
+            finally:
+                busy = False
+            after = os.fstat(descriptor) if descriptor is not None else original_stat(path)
+            replacement = original_stat(path)
+            self.assertNotEqual((before.st_dev, before.st_ino), (replacement.st_dev, replacement.st_ino))
+            self.assertEqual(replacement.st_nlink, 1)
+            self.assertEqual(committed['revision'], current['revision'] + 1)
+            self.assertEqual(after.st_nlink, 0 if descriptor is not None else 1)
+            observed['transitions'].append((action, before.st_nlink, after.st_nlink,
+                                             replacement.st_nlink, current['revision'], committed['revision']))
+            return after
+
+        def reader(*args, **kwargs):
+            nonlocal action, armed
+            if busy:
+                return original_reader(*args, **kwargs)
+            observed['attempts'] += 1
+            index = observed['attempts'] - 1
+            action = events[index] if index < len(events) else 'stable'
+            armed = False
+            raw = original_reader(*args, **kwargs)
+            observed['read_revisions'].append(json.loads(raw)['revision'])
+            armed = True
+            return raw
+
+        def opened(parent, name, flags, *args, **kwargs):
+            descriptor = original_open(parent, name, flags, *args, **kwargs)
+            if not busy and action == 'early' and name == 'registry.json' and flags & os.O_ACCMODE == os.O_RDONLY:
+                try:
+                    cow(descriptor)
+                except BaseException:
+                    os.close(descriptor)
+                    raise
+            return descriptor
+
+        def late_stat(selected, *args, **kwargs):
+            nonlocal armed
+            if busy or not armed or selected != path:
+                return original_stat(selected, *args, **kwargs)
+            armed = False
+            if action == 'late':
+                descriptor = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
+                try:
+                    result = cow(descriptor)
+                    try:
+                        if next_path == 'symlink':
+                            held = self.root / 'held-registry'
+                            path.rename(held)
+                            path.symlink_to(held)
+                            self.assertTrue(path.is_symlink())
+                        elif next_path == 'hardlink':
+                            os.link(path, self.root / 'held-registry')
+                            self.assertEqual(original_stat(path).st_nlink, 2)
+                        elif next_path == 'missing':
+                            path.unlink()
+                            self.assertFalse(path.exists())
+                    except OSError as error:
+                        self.fail(f'fixture path transition did not complete: {error}')
+                    return result
+                finally:
+                    os.close(descriptor)
+                    observed['closed'] += 1
+            if action == 'settled':
+                return cow()
+            if action == 'hardlink':
+                try:
+                    os.link(path, self.root / 'held-registry')
+                except OSError as error:
+                    self.fail(f'fixture hardlink did not complete: {error}')
+                self.assertEqual(original_stat(path).st_nlink, 2)
+            if action == 'missing':
+                try:
+                    path.unlink()
+                except OSError as error:
+                    self.fail(f'fixture unlink did not complete: {error}')
+                self.assertFalse(path.exists())
+            return original_stat(selected, *args, **kwargs)
+
+        with patch.object(store, 'read_package_file', side_effect=reader), \
+                patch.object(store.fsx, 'open_at', side_effect=opened), patch.object(Path, 'lstat', late_stat):
+            yield observed
+
+    @unittest.skipUnless(os.name == 'posix', 'real held-unlinked-inode metadata requires POSIX')
+    def test_late_zero_discards_old_bytes_and_reads_the_new_revision(self):
+        self.initial()
+        with self.observations(('late',)) as observed:
+            try:
+                value = store.load_registry(self.root)
+            except store.RegistryError as error:
+                self.fail(f'changed late observation was not reread: {error.code}')
+        self.assertEqual(value['revision'], 2)
+        self.assertEqual(observed, {'attempts': 2, 'read_revisions': [1, 2],
+                                   'transitions': [('late', 1, 0, 1, 1, 2)], 'closed': 1})
+
+    @unittest.skipUnless(os.name == 'posix', 'real held-unlinked-inode metadata requires POSIX')
+    def test_repeated_late_zero_exhausts_three_attempts(self):
+        self.initial()
+        with self.observations(('late', 'late', 'late', 'stable')) as observed:
+            with self.assertRaises(store.RegistryError) as caught:
+                store.load_registry(self.root)
+        self.assertEqual(caught.exception.code, 'registry_unavailable')
+        self.assertEqual(observed['attempts'], 3)
+        self.assertEqual(observed['read_revisions'], [1, 2, 3])
+        self.assertEqual(observed['closed'], 3)
+        self.assertEqual(store.load_registry(self.root)['revision'], 4)
+
+    @unittest.skipUnless(os.name == 'posix', 'real held-unlinked-inode metadata requires POSIX')
+    def test_early_and_late_changes_share_a_successful_third_attempt(self):
+        self.initial()
+        with self.observations(('early', 'late', 'stable')) as observed:
+            try:
+                value = store.load_registry(self.root)
+            except store.RegistryError as error:
+                self.fail(f'mixed changed observations were not reread: {error.code}')
+        self.assertEqual(value['revision'], 3)
+        self.assertEqual(observed, {'attempts': 3, 'read_revisions': [2, 3],
+                                   'transitions': [('early', 1, 0, 1, 1, 2), ('late', 1, 0, 1, 2, 3)],
+                                   'closed': 1})
+
+    @unittest.skipUnless(os.name == 'posix', 'real held-unlinked-inode metadata requires POSIX')
+    def test_early_and_late_changes_cannot_gain_a_fourth_attempt(self):
+        self.initial()
+        with self.observations(('early', 'late', 'late', 'stable')) as observed:
+            with self.assertRaises(store.RegistryError) as caught:
+                store.load_registry(self.root)
+        self.assertEqual(caught.exception.code, 'registry_unavailable')
+        self.assertEqual(observed['attempts'], 3)
+        self.assertEqual(observed['read_revisions'], [2, 3])
+        self.assertEqual(observed['closed'], 2)
+        self.assertEqual(store.load_registry(self.root)['revision'], 4)
+
+    def test_completed_cow_before_lstat_retains_a_valid_read_snapshot(self):
+        self.initial()
+        with self.observations(('settled',)) as observed:
+            value = store.load_registry(self.root)
+        self.assertEqual(value['revision'], 1)
+        self.assertEqual(observed, {'attempts': 1, 'read_revisions': [1],
+                                   'transitions': [('settled', 1, 1, 1, 1, 2)], 'closed': 0})
+        self.assertEqual(store.load_registry(self.root)['revision'], 2)
+
+    def test_real_late_hardlink_refuses_without_retry(self):
+        self.initial()
+        with self.observations(('hardlink',)) as observed:
+            with self.assertRaises(store.RegistryError) as caught:
+                store.load_registry(self.root)
+        self.assertEqual(caught.exception.code, 'registry_unavailable')
+        self.assertEqual(observed['attempts'], 1)
+        self.assertEqual(observed['read_revisions'], [1])
+
+    @unittest.skipUnless(os.name == 'posix', 'real held-unlinked-inode metadata requires POSIX')
+    def test_changed_late_observation_rechecks_unsafe_and_missing_paths(self):
+        for kind, expected in (('symlink', 'registry_unavailable'), ('hardlink', 'registry_unavailable'),
+                               ('missing', 'registry_not_found')):
+            with self.subTest(kind=kind), tempfile.TemporaryDirectory(dir=self.root) as directory:
+                original_root = self.root
+                self.root = Path(directory)
+                try:
+                    self.initial()
+                    with self.observations(('late',), next_path=kind) as observed:
+                        with self.assertRaises(store.RegistryError) as caught:
+                            store.load_registry(self.root)
+                    self.assertEqual(caught.exception.code, expected)
+                    self.assertEqual(observed['attempts'], 2)
+                    self.assertEqual(observed['read_revisions'], [1])
+                    self.assertEqual(observed['closed'], 1)
+                finally:
+                    self.root = original_root
+
+    def test_late_path_disappearance_preserves_unavailable_mapping(self):
+        self.initial()
+        with self.observations(('missing',)) as observed:
+            with self.assertRaises(store.RegistryError) as caught:
+                store.load_registry(self.root)
+        self.assertEqual(caught.exception.code, 'registry_unavailable')
+        self.assertEqual(observed['attempts'], 1)
+        self.assertFalse((self.root / store.REGISTRY_PATH).exists())
+
+    def test_missing_observation_does_not_create_a_namespace(self):
+        with self.assertRaises(store.RegistryError) as caught:
+            store.load_registry(self.root)
+        self.assertEqual(caught.exception.code, 'registry_not_found')
+        self.assertFalse((self.root / '.getzilla').exists())

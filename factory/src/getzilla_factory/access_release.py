@@ -200,9 +200,13 @@ class _NativeQueue:
                     entry.state = 'blocked'
                     del self._entries[key]
 
-    def _ready(self):
+    def _ready(self, *, expired_identifiers=None):
         with self._lock:
             now = time.monotonic()
+            if expired_identifiers is not None:
+                # Only identities cross the cut; owner cleanup runs outside this lock.
+                expired_identifiers.extend(entry.prepared.identifier for entry in self._entries.values()
+                                           if entry.expires <= now and entry.state != 'pending')
             self._entries = {key: entry for key, entry in self._entries.items()
                              if entry.expires > now or entry.state == 'pending'}
             ready = tuple(entry for entry in self._entries.values() if entry.state == 'ready')
@@ -651,8 +655,12 @@ class AccessReleaseService:
 
     def run_once(self):
         self._expire_retrieval()
+        expired_identifiers = []
+        ready = self._queue._ready(expired_identifiers=expired_identifiers)
+        for identifier in expired_identifiers:
+            self._retire_retrieval(identifier)
         count = 0
-        for entry in self._queue._ready():
+        for entry in ready:
             if self._stop.is_set():
                 self._queue._abort(entry)
                 continue

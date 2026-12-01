@@ -1092,6 +1092,49 @@ def _historical_spec_migrations(root: Path, selected: set[str], active_rel: str 
     return records
 
 
+def _deleted_historical_specs(root: Path, candidates: set[str], route: dict[str, object] | None,
+                              ranges: GitRangeSelection | None) -> set[str]:
+    """Return tracked historical specs that this change deletes.
+
+    A path qualifies only when it is absent from the worktree and the index and
+    a known commit (HEAD, the route base or a trusted comparison base) holds it.
+    A selected spec that never existed stays a `spec-missing` failure.
+    """
+    prefix = 'engineering/changes/'
+    absent: set[str] = set()
+    for rel in candidates:
+        if rel.startswith(prefix) and is_valid_inventory_path(rel):
+            try:
+                os.lstat(root / rel)
+            except FileNotFoundError:
+                absent.add(rel)
+    if not absent:
+        return set()
+    indexed = _git(root, ['ls-files', '--cached', '-z', '--', prefix], allow_failure=True)
+    if indexed is None:
+        return set()
+    absent.difference_update(os.fsdecode(item) for item in indexed.split(b'\0') if item)
+    commits: list[str] = []
+    head = git_head(root)
+    if head:
+        commits.append(head)
+    route_base = route.get('base_commit') if route else None
+    if (isinstance(route_base, str) and _EXACT_SHA.fullmatch(route_base)
+            and _resolve_commit(root, route_base) == route_base.lower()):
+        commits.append(route_base)
+    if ranges is not None and not ranges.findings:
+        commits.extend(item.comparison_base_sha for item in ranges.bases)
+    deleted: set[str] = set()
+    for commit in dict.fromkeys(commits):
+        if not absent - deleted:
+            break
+        raw = _git(root, ['ls-tree', '-r', '-z', '--name-only', commit, '--', prefix], allow_failure=True)
+        if raw is None:
+            continue
+        deleted.update(absent.intersection(os.fsdecode(item) for item in raw.split(b'\0') if item))
+    return deleted
+
+
 @diagnostics.observed('change-specs')
 def _change_specs(root: Path, files: list[str], route: dict[str, object] | None, mode: str, *,
                   ranges: GitRangeSelection | None = None) -> tuple[CheckResult, dict[str, object]]:
@@ -1115,6 +1158,12 @@ def _change_specs(root: Path, files: list[str], route: dict[str, object] | None,
         findings.append({'severity': 'error', 'code': 'historical-spec-migration-invalid', 'path': 'engineering/archived-change-specs.json', 'message': str(exc)})
     if gate and route and route.get('delivery_expected') and not active_rel and not exempt:
         findings.append({'severity': 'error', 'code': 'active-spec-missing', 'path': '', 'message': 'PR/release validation requires an active typed spec: run `getzilla change start --title <task>`, which writes the package and its spec (a diff admitted to the light lane needs none).'})
+    try:
+        deleted = _deleted_historical_specs(root, selected - {active_rel}, route, ranges)
+    except (OSError, ValueError) as exc:
+        deleted = set()
+        findings.append({'severity': 'error', 'code': 'deleted-spec-inventory-unavailable', 'path': 'engineering/changes', 'message': str(exc)})
+    selected.difference_update(deleted)
     for rel in sorted(selected):
         path = root / rel
         if not path.is_file():
@@ -1149,7 +1198,8 @@ def _change_specs(root: Path, files: list[str], route: dict[str, object] | None,
         for error in errors:
             findings.append({'severity': 'error', 'code': 'change-spec-invalid', 'path': rel, 'message': error})
         records.append(record)
-    metadata: dict[str, object] = {'exempt': exempt, 'specs': records, 'historical_migrations': migrations}
+    metadata: dict[str, object] = {'exempt': exempt, 'specs': records, 'historical_migrations': migrations,
+                                   'deleted_historical_specs': sorted(deleted)}
     if route and (route.get('context') or {}).get('version') == 2:
         try:
             from .intake_publication import require_intake_ready
@@ -1250,8 +1300,9 @@ def _trivy_config(root: Path) -> CheckResult | None:
 
 
 @diagnostics.observed('known-vulnerabilities')
-def _known_vulnerabilities(root: Path) -> CheckResult:
-    result = known_vulnerability_check(root)
+def _known_vulnerabilities(root: Path, *, lockfiles_only: bool = False) -> CheckResult:
+    from .expanded_security import lockfile_check
+    result = lockfile_check(root) if lockfiles_only else known_vulnerability_check(root)
     # The full structured evidence is authoritative. Only its text projection
     # is bounded for display; no finding, exception or source proof is dropped.
     findings = result['details'][0]['findings']
@@ -1896,7 +1947,7 @@ def _verify_focused_static_seo_landing(
 def verify_named_tests(root: Path, targets: list[str], *, budget: int = 180) -> dict[str, object]:
     """Observe explicit tests on a clean committed HEAD; never publish a receipt."""
     head_before = git_head(root)
-    status = run(['git', 'status', '--porcelain=v1', '--untracked-files=all'], cwd=root, timeout=30)
+    status = run(['git', '--no-optional-locks', 'status', '--porcelain=v1', '--untracked-files=all'], cwd=root, timeout=30)
     if not head_before or status.returncode != 0 or status.stdout:
         raise RunnerError('named smoke requires a clean committed HEAD')
     fingerprint = tree_fingerprint(root)
@@ -2373,11 +2424,15 @@ def _verification_run(root: Path, mode: str, profiles: list[str] | None, record:
         dispatch.run('trivy-config', lambda: _trivy_config(root))
     state.stage = 'known-vulnerabilities'
     cancellation.check()
-    dispatch.run('known-vulnerabilities', lambda: _known_vulnerabilities(root))
-    state.stage = 'expanded-security'
-    from .verification_plan import SECURITY_FAMILIES
-    dispatch.batch([name for name in SECURITY_FAMILIES if name != 'known-vulnerabilities'],
-                   lambda: [CheckResult(**item) for item in expanded_security_checks(root)])
+    from .verification_plan import SECURITY_FAMILIES, standalone_pr_security
+    standalone = standalone_pr_security(root, mode)
+    dispatch.run('known-vulnerabilities', lambda: _known_vulnerabilities(root, lockfiles_only=standalone))
+    if standalone:
+        report.setdefault('advisory', {})['security-expanded'] = {'status': 'informational', 'executed': False}
+    else:
+        state.stage = 'expanded-security'
+        dispatch.batch([name for name in SECURITY_FAMILIES if name != 'known-vulnerabilities'],
+                       lambda: [CheckResult(**item) for item in expanded_security_checks(root)])
     state.stage = 'opengrep'
     cancellation.check()
     dispatch.run('opengrep', lambda: _opengrep(root))

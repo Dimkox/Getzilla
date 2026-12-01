@@ -43,4 +43,28 @@ Resume retains the same agent, task, workspace, uncommitted files and writer res
 
 When final native termination is actually observed, record `terminated` with the exact binding to release the reservation. An initial legacy SubagentStop remains compatible and empty; interruption and resumed instances require explicit handling. Record a closed terminal outcome with `report --result completed|failed|cancelled`. A missing completion notification becomes `terminal-report-missing`, separately from a running stall, and a later matching report can classify it. History retains at most 200 observations, so terminal diagnostics are bounded history, not an archival result store.
 
+## Native session death without SessionEnd
+
+An opt-in Linux controller can bind a worker generation to the actual long-lived owner and worker processes while both are alive. It must have observed that logical-instance/process correspondence itself. Use the returned worker identity and an opaque controller observation reference:
+
+```bash
+python3 scripts/getzilla_agent.py bind-native --agent-id child-1 --generation GENERATION --route-id ROUTE --task-id TASK --owner-pid OWNER_PID --worker-pid WORKER_PID --observation-id OBSERVATION
+```
+
+The binding contains PID, process start ticks, boot identity and the observer PID namespace. It is immutable for that generation. A hook's own PID, a guessed parent PID, an already dead process or a caller's assertion that something stopped cannot supply this proof. Resume rotates the generation and requires a fresh observed binding. The record is local workflow evidence, not authenticated authority or an OS sandbox.
+
+If SessionEnd never arrives, the new identified session may inspect `watchdog`. An `abandoned-candidate` requires a valid heartbeat older than three heartbeat budgets, absence of both original native instances in the same observation domain, and no uncertain known execution of the logical task. The default lease is 3 × 180 seconds. Fresh, future or malformed heartbeat timestamps, a live owner or worker, inaccessible metadata, changed boot/namespace and unknown observations refuse recovery. Known executions must be terminal with cleanup confirmed or not required and a known operation outcome; a missing or corrupt required execution store also refuses recovery. An orphaned attempt alone is insufficient.
+
+The watchdog remains read-only. From the repository root, the identified successor uses this closed literal command to recheck the evidence under the task, worker and execution locks:
+
+```bash
+python3 scripts/getzilla_agent.py reap --agent-id child-1 --generation GENERATION --route-id ROUTE --task-id TASK
+```
+
+The hook admits only that exact interpreter/script/action and flag order, optionally followed by `--heartbeat-seconds N` (1–86400). Shell wrappers, compound commands, redirects, root overrides and session overrides are refused. Trust, secret/path and ordinary command policy still apply. Admission lets the recovery API validate its evidence; it grants no ordinary task-write authority and does not clear STOP.
+
+Successful reap atomically archives the exact generation as `abandoned`, rotates its fence and removes its reservation. It preserves the canonical route, execution registry, stop latch and any other session's pointer. Then use the normal explicit session continuation with the observed route, expected authority epoch and expected state revision. Reap never impersonates the old owner or invents a SessionEnd release marker. Late old-generation events and duplicate reap are refused. Retired generations persist independently of the 200-entry diagnostic history; the bounded 1024-token fence fails closed at capacity and must not be erased to force recovery.
+
+Absence proves that the two bound native instances stopped; it does not prove every escaped external descendant stopped. Existing known-execution cleanup checks remain mandatory. Ordinary cloud logical workers, legacy unbound records and unsupported native platforms (including Windows for this probe) remain blocked until actual native termination can be established through the existing controller workflow. This capability does not establish a Claw or other native harness acceptance result.
+
 Do not put prompts, paths, provider responses, secrets or free-text diagnoses into events. The API admits only bounded identity tokens, timestamps and fixed classes. CLI failures return generic JSON without echoing argument values. Runtime records and lock files are excluded from installer payloads. See the active change package for tests and rollback; full verification and external exact-head Trust CI still govern delivery.

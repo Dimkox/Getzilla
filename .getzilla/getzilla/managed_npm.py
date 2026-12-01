@@ -4,16 +4,56 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import platform
 import re
 import shlex
+import stat
 import tempfile
 from pathlib import Path
 
+from .fsx import is_link
 from .latest_releases import Target, npm_release
 from .managed_environment import execute
 from .managed_runtime import directory as managed_directory, entries, install
 from .skill_sandbox import validate_npm_lock
-from .toolchain import verify_tool_probe
+from .toolchain import native_jscpd_version, verify_tool_probe
+
+MAX_AGENT_ARTIFACT_BYTES = 128*1024*1024
+MAX_AGENT_CLOSURE_BYTES = 512*1024*1024
+
+
+def _platform_applicable(axes, node, npm, stage, run, env):
+    if any(not (type(value) is str or type(value) is list and all(type(v) is str for v in value))
+           for value in axes.values()):
+        raise ValueError('invalid npm platform constraints')
+    checks = npm.parent.parent/'node_modules/npm-install-checks'
+    if not checks.is_dir() or is_link(checks.lstat()):
+        raise ValueError('verified npm platform checker is unavailable/linked')
+    program = '''const c=require(process.argv[1]), p=JSON.parse(process.argv[2]);
+const os=c.currentEnv.os(), cpu=c.currentEnv.cpu();
+if(typeof os!=='string'||!os||typeof cpu!=='string'||!cpu)throw Error('unknown npm host');
+try {
+  c.checkPlatform({os:p.os,cpu:p.cpu},false,{os,cpu});
+  const libc=p.libc?c.currentEnv.libc(os):undefined;
+  if(p.libc&&(typeof libc!=='string'||!libc))throw Error('unknown npm host libc');
+  c.checkPlatform(p,false,{os,cpu,libc});
+  console.log('compatible');
+} catch(e) {if(e.code!=='EBADPLATFORM')throw e;console.log('incompatible');}'''
+    result = run([str(node), '-e', program, str(checks), json.dumps(axes)], stage, env=env)
+    verdict = (result.stdout or '').strip()
+    if result.returncode or verdict not in {'compatible', 'incompatible'}:
+        raise ValueError('verified npm platform probe failed or is inconclusive')
+    return verdict == 'compatible'
+
+
+def _codex_native_alias(target, name, selected, row, declarations):
+    match = re.fullmatch(r'node_modules/(@openai/codex-(darwin|linux|win32)-(arm64|x64))', name)
+    axes = selected.requirements['platform']
+    return (target.component == '@openai/codex' and selected.component == target.component
+            and row.get('optional') is True and match is not None
+            and selected.version == target.version+'-'+match[2]+'-'+match[3]
+            and declarations.get(match[1]) == 'npm:@openai/codex@'+selected.version
+            and axes.get('os') == [match[2]] and axes.get('cpu') == [match[3]])
 
 
 def _node_engine(target, node, npm, node_version, run, *, environment=None):
@@ -41,23 +81,31 @@ def install_npm(target: Target, data: bytes, root: Path, node: Path, *, run=exec
 
 def publish_command(root: Path, command: str, arguments: list[str]) -> Path:
     """CAS protects user customizations; this ledger never qualifies upstream code."""
-    from .release_transport import _replace_bytes
     if not re.fullmatch('[a-z][a-z0-9-]*', command) or any('\n' in a or '\r' in a or '\0' in a for a in arguments):
         raise ValueError('unsafe managed command')
+    filename = command+'.cmd' if os.name == 'nt' else command
+    if os.name == 'nt':
+        body = ('@echo off\r\nrem Getzilla managed command\r\n' +
+                ' '.join('"'+a.replace('%', '%%').replace('"', '""')+'"' for a in arguments)+' %*\r\n').encode()
+    else:
+        body = ('#!/bin/sh\n# Getzilla managed command\nexec '+shlex.join(arguments)+' "$@"\n').encode()
+    return _publish_bytes(root, filename, command, body)
+
+
+def _publish_bytes(root: Path, filename: str, command: str, body: bytes) -> Path:
+    from .release_transport import _replace_bytes
     bin_directory = root/'bin'
     managed_directory(bin_directory)
-    path = bin_directory/(command+'.cmd' if os.name == 'nt' else command)
+    path = bin_directory/filename
     ledger_path = root/'managed-command-hashes.json'
     if ledger_path.is_symlink() or path.is_symlink():
         raise ValueError(f'user command link conflict: {path}')
     ledger = json.loads(ledger_path.read_text(encoding='utf-8')) if ledger_path.exists() else {}
     if type(ledger) is not dict:
         raise ValueError('invalid managed command custody')
-    if os.name == 'nt':
-        body = ('@echo off\r\nrem Getzilla managed command\r\n' +
-                ' '.join('"'+a.replace('%', '%%').replace('"', '""')+'"' for a in arguments)+' %*\r\n').encode()
-    else:
-        body = ('#!/bin/sh\n# Getzilla managed command\nexec '+shlex.join(arguments)+' "$@"\n').encode()
+    if filename == 'jscpd.exe' and (command not in ledger or not path.exists()):
+        # Windows resolves the new .exe ahead of an existing .cmd on the default PATHEXT.
+        _check_legacy_jscpd(bin_directory/'jscpd.cmd', ledger.get('jscpd'))
     if path.exists():
         current = path.read_bytes()
         if current != body and hashlib.sha256(current).hexdigest() != ledger.get(command):
@@ -68,8 +116,79 @@ def publish_command(root: Path, command: str, arguments: list[str]) -> Path:
     return path
 
 
+def _check_legacy_jscpd(path: Path, expected_hash: str | None) -> None:
+    try:
+        info = path.lstat()
+    except FileNotFoundError:
+        return
+    if (not expected_hash or is_link(info) or not stat.S_ISREG(info.st_mode)
+            or info.st_size > 65536):
+        raise ValueError(f'user command migration conflict: {path}')
+    with path.open('rb') as handle:
+        body = handle.read(65537)
+    if len(body) > 65536 or hashlib.sha256(body).hexdigest() != expected_hash:
+        raise ValueError(f'user command migration conflict: {path}')
+
+
+def jscpd_manifest(package: Path) -> dict:
+    path = package/'package.json'
+    if (any(is_link(parent.lstat()) for parent in (package.parent, package, path))
+            or not path.is_file()):
+        raise ValueError('missing or linked jscpd package manifest')
+    with path.open('rb') as handle:
+        raw = handle.read(65537)
+    if len(raw) > 65536 or not isinstance(manifest := json.loads(raw), dict):
+        raise ValueError('invalid jscpd package manifest')
+    return manifest
+
+
+def native_jscpd_entry(package: Path, manifest: dict, system: str, arch: str) -> Path:
+    """Resolve only the official fixed platform entry. Never run the npm launcher."""
+    version = manifest.get('version')
+    bins = manifest.get('bin')
+    if manifest.get('name') != 'jscpd' or not native_jscpd_version(version):
+        raise ValueError('unqualified jscpd package')
+    if not isinstance(bins, dict) or any(value not in ('run-jscpd.js', './run-jscpd.js') for value in bins.values()):
+        raise ValueError('unqualified jscpd launcher')
+    if set(bins) == {'jscpd'}:
+        prefix, directory = 'jscpd', 'bin'
+    elif set(bins) == {'jscpd', 'cpd'}:
+        prefix, directory = 'cpd', 'cpd-bin'
+    else:
+        raise ValueError('unqualified jscpd launcher')
+    launcher = package/'run-jscpd.js'
+    if is_link(launcher.lstat()) or not launcher.is_file():
+        raise ValueError('missing or linked jscpd launcher')
+    arch = {'x86_64': 'x64', 'amd64': 'x64', 'aarch64': 'arm64'}.get(arch.lower(), arch.lower())
+    suffixes = {'windows': ('-msvc',), 'darwin': ('',), 'linux': ('-gnu', '-musl')}
+    if arch not in {'x64', 'arm64'} or system not in suffixes:
+        raise ValueError('unsupported native jscpd platform')
+    dependencies = manifest.get('optionalDependencies')
+    if not isinstance(dependencies, dict):
+        raise ValueError('missing native jscpd dependency')
+    found = []
+    for suffix in suffixes[system]:
+        name = f'{prefix}-{system}-{arch}{suffix}'
+        if name not in dependencies:
+            continue
+        for folder in (package/'node_modules'/name, package.parent/name):
+            if not os.path.lexists(folder):
+                continue
+            if dependencies[name] != version:
+                raise ValueError('native dependency version differs from jscpd package')
+            meta = jscpd_manifest(folder)
+            binary = folder/directory/(prefix+'.exe' if system == 'windows' else prefix)
+            if (meta.get('name') != name or meta.get('version') != version
+                    or is_link(binary.parent.lstat()) or is_link(binary.lstat()) or not binary.is_file()):
+                raise ValueError('invalid native jscpd package')
+            found.append(binary)
+    if len(found) != 1:
+        raise ValueError('missing or ambiguous native jscpd platform package')
+    return found[0]
+
+
 def install_agent(target: Target, root: Path, node: Path, npm: Path, *, command: str, fetch, run=execute,
-                  node_version=None, observation=None) -> Path:
+                  node_version=None, observation=None, jscpd_host=None) -> Path:
     """Lock without scripts, verify every official tarball, audit, then scoped activation."""
     stage_parent = root/'agents'/command
     managed_directory(stage_parent)
@@ -103,24 +222,43 @@ def install_agent(target: Target, root: Path, node: Path, npm: Path, *, command:
     validate_npm_lock(lock)
     if lock['packages'].get('', {}).get('dependencies') != package['dependencies']:
         raise ValueError('agent lock selected a different direct target')
-    direct = lock['packages'].get('node_modules/'+target.component, {})
-    if direct.get('version') != target.version or direct.get('integrity') != target.integrity:
+    direct_name = 'node_modules/'+target.component
+    direct = lock['packages'].get(direct_name, {})
+    if (direct.get('name', target.component) != target.component or direct.get('version') != target.version
+            or direct.get('resolved') != target.url or direct.get('integrity') != target.integrity):
         raise ValueError('agent direct lock identity/integrity differs from fresh target')
     artifacts = stage/'verified-tarballs'
     artifacts.mkdir(mode=0o700)
     total = 0
-    for i, (name, row) in enumerate(lock['packages'].items()):
-        if name == '':
-            continue
-        package_name = name.rsplit('node_modules/', 1)[-1]
-        selected = npm_release(package_name, fetch, version=row.get('version'))
+    declarations = {}
+    rows = [(direct_name, direct), *((n, r) for n, r in lock['packages'].items() if n not in ('', direct_name))]
+    for i, (name, row) in enumerate(rows):
+        package_name = row.get('name', name.rsplit('node_modules/', 1)[-1])
+        version = row.get('version')
+        if type(package_name) is not str or type(version) is not str or not version:
+            raise ValueError('invalid locked npm publication identity/version')
+        selected = npm_release(package_name, fetch, version=version)
         if selected.url != row.get('resolved') or selected.integrity != row.get('integrity'):
             raise ValueError('agent dependency origin/integrity differs from official exact registry metadata')
+        axes = selected.requirements['platform']
+        if axes != {key: row[key] for key in ('os', 'cpu', 'libc') if key in row}:
+            raise ValueError('agent dependency platform differs from official exact registry metadata')
+        if name != direct_name and row.get('optional') is True and axes:
+            if not _platform_applicable(axes, node, npm, stage, run, env):
+                continue
         raw = fetch(selected.url)
         selected.verify(raw)
         total += len(raw)
-        if len(raw) > 128*1024*1024 or total > 512*1024*1024:
+        limit = MAX_AGENT_CLOSURE_BYTES if _codex_native_alias(target, name, selected, row, declarations) else MAX_AGENT_ARTIFACT_BYTES
+        if len(raw) > limit or total > MAX_AGENT_CLOSURE_BYTES:
             raise ValueError('agent artifact byte bound exceeded')
+        if name == direct_name and target.component == '@openai/codex':
+            files, _ = entries(selected, raw)
+            wrapper = json.loads(files.get('package.json', (b'{}',))[0])
+            if (type(wrapper) is not dict or wrapper.get('name') != target.component
+                    or wrapper.get('version') != target.version or type(wrapper.get('optionalDependencies', {})) is not dict):
+                raise ValueError('verified Codex wrapper identity/declarations differ')
+            declarations = wrapper.get('optionalDependencies', {})
         path = artifacts/(str(i)+'.tgz')
         path.write_bytes(raw)
         checked(['cache', 'add', str(path), '--ignore-scripts', '--offline', *common], 'seed verified artifact cache')
@@ -134,6 +272,17 @@ def install_agent(target: Target, root: Path, node: Path, npm: Path, *, command:
     installed = json.loads((directory/'package.json').read_text(encoding='utf-8'))
     if installed.get('name') != target.component or installed.get('version') != target.version:
         raise ValueError('installed agent identity differs from fresh target')
+    if command == 'jscpd' and native_jscpd_version(target.version):
+        host = jscpd_host or (platform.system().lower(), platform.machine())
+        executable = native_jscpd_entry(directory, installed, *host)
+        package_key = executable.parent.parent.relative_to(stage).as_posix()
+        if lock['packages'].get(package_key, {}).get('version') != target.version:
+            raise ValueError('native jscpd dependency missing from verified lock')
+        result = run([str(executable), '--version'], stage, env=env)
+        verify_tool_probe(command, result, target.version, executable, observation)
+        if host[0] == 'windows':
+            return _publish_bytes(root, 'jscpd.exe', 'jscpd.exe', executable.read_bytes())
+        return publish_command(root, command, [str(executable)])
     bins = installed.get('bin', {})
     relative = bins if type(bins) is str else bins.get(command)
     if type(relative) is not str or any(p in ('', '.', '..') for p in relative.split('/')) or relative.startswith('/') or '\\' in relative:

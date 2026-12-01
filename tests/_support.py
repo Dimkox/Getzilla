@@ -93,7 +93,7 @@ def _session_environment() -> Iterator[None]:
         sys.path.insert(0, str(PROJECT / '.getzilla'))
     from getzilla import state
     token = state._SESSION.set(None)
-    keys = ('GETZILLA_SESSION_ID', 'CLAUDE_CODE_SESSION_ID')
+    keys = ('GETZILLA_SESSION_ID', 'CLAUDE_CODE_SESSION_ID', 'CODEX_SESSION_ID', 'CODEX_THREAD_ID')
     previous = {key: os.environ.pop(key, None) for key in keys}
     try:
         yield

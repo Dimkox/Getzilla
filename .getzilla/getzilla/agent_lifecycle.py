@@ -15,7 +15,8 @@ from typing import Any
 
 from . import fsx
 from .state import agent_state_path, get_active_route, get_agent_state, runtime_lock, serialized_task, route_authority_present
-from .util import dump_json, runtime_dir
+from .state import durable_json
+from .util import runtime_dir
 
 ACTIVITIES = {'idle', 'tool', 'polling', 'waiting', 'test', 'analysis', 'io', 'model'}
 CHECKPOINTS = {'contract', 'evidence', 'implementation', 'test-result', 'review-result', 'handoff'}
@@ -108,7 +109,7 @@ def _save(root: Path, state: dict, event: str, agent_id: str, record: dict, now:
         'workspace': record.get('workspace'), 'authority_epoch': record.get('authority_epoch', 0),
     })
     state['history'] = state['history'][-200:]
-    dump_json(agent_state_path(root), state)
+    durable_json(root, agent_state_path(root), state)
     return copy.deepcopy(record)
 
 
@@ -123,8 +124,24 @@ def _owned_route(root: Path) -> dict:
 
 
 @serialized_task
+def authorize_tool(root: Path, agent_id: str, generation: str | None, *, child=False) -> None:
+    """Native child identity is a fence, separate from advisory tool activity."""
+    from . import workspace_lease
+    if agent_id == 'unknown' and generation is None and not child:
+        return
+    if workspace_lease.load(root) is None:
+        return
+    from .continuity import _active_workers
+    record = _active_workers(root).get(agent_id)
+    if not record or not generation or record.get('lifecycle') != 'running':
+        raise ValueError('worker generation is missing or not running')
+    _matching(root, record, generation, record['route_id'], record['task_id'])
+
+
+@serialized_task
 def start_agent(root: Path, agent_id: str, agent_type: str, *, now: datetime | None = None,
-                generation: str | None = None, requirement_ids: tuple[str, ...] | None = None) -> dict:
+                generation: str | None = None, requirement_ids: tuple[str, ...] | None = None,
+                native_instance: tuple[str, str, str] | None = None) -> dict:
     from .writer_roles import write_roles
 
     agent_id, agent_type = _identity(agent_id), _identity(agent_type)
@@ -150,7 +167,7 @@ def start_agent(root: Path, agent_id: str, agent_type: str, *, now: datetime | N
         active = state.setdefault('active', {})
         existing = active.get(agent_id)
         if existing:
-            if (existing.get('agent_type') != agent_type or
+            if (native_instance is not None or existing.get('agent_type') != agent_type or
                     existing.get('route_id', route_id) != route_id or
                     existing.get('task_id', task_id) != task_id or
                     existing.get('workspace') != str(root.resolve()) or
@@ -171,10 +188,13 @@ def start_agent(root: Path, agent_id: str, agent_type: str, *, now: datetime | N
             raise ValueError('writer-already-active')
         if route.get('allowed_agents') and agent_type not in route['allowed_agents']:
             raise ValueError('agent-outside-route')
+        from .agent_recovery import assert_generation_available
+        next_generation = _identity(generation or secrets.token_hex(16))
+        assert_generation_available(state, next_generation)
         record = {
             'agent_type': agent_type, 'route_id': route_id, 'task_id': task_id,
             'authority_epoch': route.get('authority_epoch', 0),
-            'workspace': str(root.resolve()), 'generation': _identity(generation or secrets.token_hex(16)),
+            'workspace': str(root.resolve()), 'generation': next_generation,
             'generation_number': 1 + max((item.get('generation_number', 1)
                 for item in state.get('history', []) if item.get('agent_id') == agent_id), default=0),
             'lifecycle': 'running', 'activity': 'idle',
@@ -185,6 +205,11 @@ def start_agent(root: Path, agent_id: str, agent_type: str, *, now: datetime | N
         }
         if requirement_ids is not None:
             record['requirement_ids'] = list(requirement_ids)
+        if native_instance is not None:
+            from .native_hook_binding import enroll
+            if type(native_instance) is not tuple or len(native_instance) != 3 or native_instance[-1] != agent_id:
+                raise ValueError('native-child-agent-mismatch')
+            enroll(root, state, route, record, native_instance)
         active[agent_id] = record
         return _save(root, state, 'start', agent_id, record, current)
 
@@ -388,7 +413,7 @@ def record_terminal_report(root: Path, agent_id: str, generation: str, route_id:
                 _matching(root, record, generation, route_id, task_id)
                 record['result'] = result
                 record['reported_at'] = _now(now).isoformat(timespec='seconds')
-                dump_json(agent_state_path(root), state)
+                durable_json(root, agent_state_path(root), state)
                 return
         raise ValueError('terminal-instance-not-found')
 
@@ -475,16 +500,24 @@ def watchdog(root: Path, *, now: datetime | None = None, heartbeat_seconds: int 
     active = state.get('active', {})
     agents = [_diagnose(agent_id, record, current, heartbeat_seconds, progress_seconds)
               for agent_id, record in sorted(active.items())]
+    from .agent_recovery import reap_block_reason
+    for observed in agents:
+        reason = reap_block_reason(root, active[observed['agent_id']], heartbeat_seconds=heartbeat_seconds, now=current)
+        observed['recovery'] = {'eligible': reason is None, 'reason': reason}
+        if reason is None:
+            observed['classification'] = 'abandoned-candidate'
     terminal = []
     seen = set()
     for record in reversed(state.get('history', [])):
-        identity = (record.get('agent_id'), record.get('generation'))
-        if record.get('event') != 'stop' or identity in seen:
+        abandoned = record.get('event') == 'abandoned'
+        identity = (record.get('agent_id'), record.get('abandoned_generation') if abandoned else record.get('generation'))
+        if record.get('event') not in {'stop', 'abandoned'} or identity in seen:
             continue
         seen.add(identity)
         result = record.get('result')
         terminal.append({'agent_id': identity[0], 'generation': identity[1],
-                         'classification': 'terminal-' + result if result in RESULTS else 'terminal-report-missing'})
+                         'classification': 'terminal-abandoned' if abandoned else
+                         'terminal-' + result if result in RESULTS else 'terminal-report-missing'})
     return {'schema_version': 1, 'observed_at': current.isoformat(timespec='seconds'),
             'control': 'local-observation-only', 'budgets': {'heartbeat_seconds': heartbeat_seconds,
             'progress_seconds': progress_seconds}, 'agents': agents, 'terminal': terminal}

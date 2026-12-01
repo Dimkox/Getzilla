@@ -6,6 +6,7 @@ clock and grant readers. This leaf uses those normal state helpers directly.
 from __future__ import annotations
 
 from pathlib import Path
+import re
 from typing import Any
 
 from . import state
@@ -60,6 +61,11 @@ def add_approval(
         )
     if normalized_scope in {'external-write', 'protected-path'} and not normalized_resources:
         raise ValueError(f'{normalized_scope} grants require explicit resources')
+    if 'factory-product-transition' in normalized_actions:
+        if (len(normalized_actions) != 1 or len(normalized_resources) != 1
+                or not re.fullmatch(r'factory:root-task:[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}',
+                                    normalized_resources[0])):
+            raise ValueError('factory-product-transition requires one exact root task resource')
 
     from .human_gates import gate_block_reason
 
@@ -177,7 +183,11 @@ def _extension_parent_shape(parent: dict) -> None:
 def _extension_current(root: Path, parent: dict, context: dict, route: dict,
                        *, combined: list[str] | None = None) -> str:
     # Revalidate the captured record without consulting a store that may now contain its tombstone.
-    if any(parent[key] != context[key] for key in context if key not in {'git_head', 'scope_binding'}):
+    from .workspace_lease import require_owner
+    ignored = {'git_head', 'scope_binding'}
+    if require_owner(root, route):
+        ignored.add('session_id')
+    if any(parent[key] != context[key] for key in context if key not in ignored):
         raise state.GrantExtensionError('EXTENSION_AUTHORITY_MISMATCH')
     now = state.datetime.now(state.timezone.utc)
     if not state._grant_time(parent['created_at']) <= now < state._grant_time(parent['expires_at']):

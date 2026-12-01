@@ -148,6 +148,8 @@ def build_app(
     landing_service=None,
     workflow_root=None,
     workflow_repository=None,
+    product_evidence=None,
+    product_profile=None,
     access_sources=None,
     access_destinations=None,
     access_payload_profile=None,
@@ -205,6 +207,19 @@ def build_app(
         ):
             raise ServerError("database capabilities are not ready")
 
+    product = {}
+    if product_profile:
+        from functools import partial
+        from uuid import UUID
+        from .product_lifecycle import verify_native_product_grant
+
+        root, repository, task_id, target, child_ids = product_profile
+        children = child_ids.split(",") if child_ids else []
+        if (len(children) > 500 or len(set(children)) != len(children) or task_id in children
+                or any(str(UUID(value)) != value for value in (task_id, *children))):
+            raise ServerError("invalid Factory product lifecycle membership")
+        product = dict(product_grant_check=partial(verify_native_product_grant, Path(root).resolve()),
+                       product_scope=(repository, task_id, target, tuple(children)))
     factory_service = FactoryService(
         store,
         execution_registry=execution_registry if settings.execution_enabled else None,
@@ -214,6 +229,8 @@ def build_app(
         semantic_store=semantic_store,
         semantic_validator_store=semantic_validator_store,
         semantic_adjudicator_store=semantic_adjudicator_store,
+        product_evidence=product_evidence,
+        **product,
     )
     owned_landing = None
     owned_access = None
@@ -272,16 +289,22 @@ def main(
     artifact_broker=None,
     snapshot_broker=None,
     landing_service=None,
+    product_evidence=None,
     access_sources=None,
     access_destinations=None,
 ) -> int:
     settings = FactorySettings.from_environment()
+    profile = tuple(os.environ.get(f"FACTORY_PRODUCT_{name}", "") for name in
+                    ("REPOSITORY_ROOT", "REPOSITORY", "ROOT_TASK", "TARGET", "CHILD_TASKS"))
+    if any(profile) and not all(profile[:4]):
+        raise ServerError("incomplete Factory product lifecycle profile")
     app = build_app(
         settings,
         execution_registry=execution_registry,
         artifact_broker=artifact_broker,
         snapshot_broker=snapshot_broker,
         landing_service=landing_service,
+        **({"product_profile": profile, "product_evidence": product_evidence} if any(profile) else {}),
         **({'access_sources': access_sources, 'access_destinations': access_destinations}
            if access_sources is not None or access_destinations is not None else {}),
     )

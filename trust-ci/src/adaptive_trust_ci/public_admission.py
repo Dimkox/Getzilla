@@ -100,11 +100,19 @@ def _identity(info):
             info.st_size, info.st_mtime_ns, info.st_ctime_ns)
 
 
-def read_file(path, maximum):
-    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+def read_file(path, maximum, *, operator_directory=None):
+    if operator_directory is not None:
+        parent = os.fstat(operator_directory)
+        if (os.fspath(path) != Path(path).name or Path(path).name in ('', '.', '..')
+                or not stat.S_ISDIR(parent.st_mode) or parent.st_mode & 0o022
+                or parent.st_uid not in (0, os.geteuid())):
+            raise bundle.BundleError('operator-directory-required')
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=operator_directory)
     try:
         before = os.fstat(fd)
-        if (not stat.S_ISREG(before.st_mode) or before.st_uid != os.getuid() or before.st_nlink != 1
+        owned = (before.st_uid == os.getuid() if operator_directory is None else
+                 before.st_uid in (0, os.geteuid()) and not before.st_mode & 0o022)
+        if (not stat.S_ISREG(before.st_mode) or not owned or before.st_nlink != 1
                 or before.st_size > maximum):
             raise bundle.BundleError('input-file-shape-or-size')
         blocks, size = [], 0
@@ -113,7 +121,8 @@ def read_file(path, maximum):
             if size > maximum:
                 raise bundle.BundleError('input-file-size')
             blocks.append(block)
-        if _identity(before) != _identity(os.fstat(fd)) or _identity(before) != _identity(Path(path).lstat()):
+        if (_identity(before) != _identity(os.fstat(fd)) or
+                _identity(before) != _identity(os.stat(path, dir_fd=operator_directory, follow_symlinks=False))):
             raise bundle.BundleError('input-file-changed')
         return b''.join(blocks)
     finally:

@@ -396,7 +396,8 @@ class HarnessTests(unittest.TestCase):
             self.assertEqual(set(hooks), set(CODEX_HOOK_EVENTS) | {'SessionEnd'})
             self.assertIn('stop_gate.py', hooks['Stop'][0]['hooks'][0]['command'])
             self.assertEqual(hooks['Stop'][1:], overlay['hooks']['Stop'])
-            self.assertEqual(hooks['SessionEnd'], overlay['hooks']['SessionEnd'])
+            self.assertIn('session_end.py', hooks['SessionEnd'][0]['hooks'][0]['command'])
+            self.assertEqual(hooks['SessionEnd'][1:], overlay['hooks']['SessionEnd'])
             self.assertNotIn(b'entire hooks', outputs['.claude/settings.json'])
             write(root)
             self.assertEqual(render(root), outputs)
@@ -435,6 +436,7 @@ class HarnessTests(unittest.TestCase):
             self.assertEqual(drift(source), [], 'run: python3 scripts/getzilla_harness.py --repository-all --write')
 
     def test_every_harness_runs_every_canonical_hook_script(self) -> None:
+        self.assertTrue({'SubagentStart', 'SubagentStop'} <= set(CODEX_HOOK_EVENTS))
         grok = json.loads((ROOT / '.getzilla/config/hooks.json').read_text(encoding='utf-8'))['hooks']
         for rel, events in (
             ('.qwen/settings.json', set(grok)),
@@ -628,8 +630,13 @@ class CursorRuleTests(unittest.TestCase):
     def test_core_rule_forbids_what_agents_md_forbids(self) -> None:
         core = render(ROOT)[f'{CURSOR_OUTPUT}/00-core.mdc'].decode('utf-8')
         for required in ('`.env`', '`*.pem`', '`*.key`', 'push to `main`', 'force-push', 'merge',
-                         'humans merge', 'production', 'external write'):
+                         'production', 'external write'):
             self.assertIn(required, core)
+        self.assertIn(
+            '- Merge only with exact owner authorization, green required exact-head checks, '
+            'independent review and resolved threads; otherwise never merge.', core,
+        )
+        self.assertNotIn('humans merge', core)
 
     def test_security_rule_keeps_the_dangerous_flow_checklist(self) -> None:
         security = render(ROOT)[f'{CURSOR_OUTPUT}/10-security.mdc'].decode('utf-8')

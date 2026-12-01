@@ -32,6 +32,8 @@ class DenialCircuitBreakerTest(unittest.TestCase):
             self.assertIn('exact tool invocation was denied again', still_denied['reason'])
             self.assertIn('Continue independent permitted work', repeated['reason'])
             self.assertIn('only this operation', repeated['reason'])
+            self.assertIn('one fresh policy attempt', repeated['reason'])
+            self.assertIn('missing condition', repeated['reason'])
 
     def test_second_identical_denial_stops_retry_loop(self):
         with project_copy() as root:
@@ -79,6 +81,7 @@ class DenialCircuitBreakerTest(unittest.TestCase):
             payload['tool_input']['cmd'] = None
             _, data, _ = run_hook(root, 'pre_tool_use.py', payload)
             self.assertIn('rewritten invocation was denied for the same objective', data['reason'])
+            self.assertIn('one fresh policy attempt', data['reason'])
 
     def test_validation_denial_survives_root_and_ledger_failures(self):
         import importlib.util

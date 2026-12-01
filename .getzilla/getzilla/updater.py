@@ -13,10 +13,12 @@ from __future__ import annotations
 
 import argparse
 import contextlib
+import errno
 import hashlib
 import hmac
 import json
 import os
+import secrets
 import platform as platform  # compatibility module export
 import re
 import shutil
@@ -33,7 +35,8 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Callable, Mapping
 
-from . import STACK_DIR
+from . import STACK_DIR, fsx
+from .state import _open_lock_guard
 from .release_transport import (  # noqa: F401 compatibility exports preserve exact release contract
     Result,
     _replace_bytes,
@@ -48,7 +51,10 @@ from .release_transport import (  # noqa: F401 compatibility exports preserve ex
     _release_origin,
     _release_refusal,
     _sha256_file,
+    TransferProgress,
     home_dir,
+    progress_step,
+    reporting,
 )
 
 from .security_data import OSV_BUCKET, OSV_ECOSYSTEMS, copy_snapshot, osv_coverage, publish_snapshot
@@ -63,7 +69,6 @@ SOURCES = {
     'spec-kit': 'https://github.com/github/spec-kit.git',
     'vibevm': 'https://github.com/vibevm/vibevm.git',
 }
-JSCPD_VERSION = '4.0.5'
 NPM_AGENTS = {
     'qwen': '@qwen-code/qwen-code@latest',
     'codex': '@openai/codex@latest',
@@ -89,6 +94,14 @@ MIRROR_LAYOUT = (
 Runner = Callable[[list[str], Path | None], subprocess.CompletedProcess]
 Fetch = Callable[[str], bytes]
 Assets = Mapping[tuple[str, str], tuple[str, str]]
+Report = Callable[[Result], None]
+
+
+def _emit(report: Report | None, results: list[Result]) -> list[Result]:
+    if report is not None:
+        for item in results:
+            report(item)
+    return results
 
 
 
@@ -171,7 +184,8 @@ def _tail(process: subprocess.CompletedProcess) -> str:
     return text[-1] if text else f'exit {process.returncode}'
 
 
-def update_agents(run: Runner, which: Callable[[str], str | None] = shutil.which, *, root=None, fetch=None) -> list[Result]:
+def update_agents(run: Runner, which: Callable[[str], str | None] = shutil.which, *, root=None, fetch=None,
+                  report: Report | None = None) -> list[Result]:
     """Update installed agents through the same exact verified managed installer."""
     from .managed_environment import execute
     from .managed_software import install_software
@@ -183,17 +197,19 @@ def update_agents(run: Runner, which: Callable[[str], str | None] = shutil.which
     for command in (*NPM_AGENTS, 'claude', 'grok'):
         if not which(command):
             continue
-        report = install_software(root, STACK_DIR.parent, agent=command,
-                                  fetch=fetch or _release_fetch, run=native, which=which)
-        for row in report['components']:
-            results.append(Result('agent:'+command+':'+row['component'],
-                                  'ok' if row['status'] == 'complete' else 'fail', json.dumps(row)))
+        progress_step(f'agent:{command}: python, git, node, npm, {command}')
+        installed = install_software(root, STACK_DIR.parent, agent=command,
+                                     fetch=fetch or _release_fetch, run=native, which=which)
+        results += _emit(report, [Result('agent:'+command+':'+row['component'],
+                                         'ok' if row['status'] == 'complete' else 'fail', json.dumps(row))
+                                  for row in installed['components']])
     return results
 
 
 def update_jscpd(run: Runner, which: Callable[[str], str | None] = shutil.which, *, root=None, fetch=None) -> list[Result]:
     from .managed_environment import execute
     from .managed_software import install_software
+    progress_step('tool:jscpd: python, git, node, npm, jscpd')
     report = install_software(root or home_dir(), STACK_DIR.parent, tools=('jscpd',),
                               fetch=fetch or _release_fetch, run=execute if run is _default_runner else run, which=which)
     return [Result('tool:'+row['component'], 'ok' if row['status'] == 'complete' else 'fail', json.dumps(row))
@@ -211,7 +227,7 @@ def update_sources(run: Runner, root: Path, sources: dict[str, str] | None = Non
 
 
 def update_osv(fetch: Fetch, root: Path, *, now: datetime | None = None,
-               source_database: Path | None = None) -> list[Result]:
+               source_database: Path | None = None, report: Report | None = None) -> list[Result]:
     """Refresh independent ecosystems; local mirrors retain their original verified sync."""
     database = root / 'osv'
     bound_mirror = getattr(fetch, '__self__', None)
@@ -219,6 +235,7 @@ def update_osv(fetch: Fetch, root: Path, *, now: datetime | None = None,
         source_database = bound_mirror.root / 'osv'
     results = []
     for ecosystem in OSV_ECOSYSTEMS:
+        progress_step(f'osv:{ecosystem}')
         try:
             if source_database is not None:
                 evidence = copy_snapshot(source_database, database, f'osv:{ecosystem}',
@@ -237,11 +254,11 @@ def update_osv(fetch: Fetch, root: Path, *, now: datetime | None = None,
             detail = f"{evidence['payload_size'] // 1024} KiB; verified sync {evidence['acquisition']['last_verified_sync_utc']}"
             if evidence.get('compatibility_export_warning'):
                 detail += '; snapshot committed, legacy all.zip export unavailable'
-            results.append(Result(f'osv:{ecosystem}', 'ok', detail))
+            results += _emit(report, [Result(f'osv:{ecosystem}', 'ok', detail)])
         except Exception as exc:  # noqa: BLE001 - one ecosystem failing must not stop the others
             from .security_osv_diagnostics import bounded_alias_message, emit_alias_rejection
             emit_alias_rejection(ecosystem, exc)  # Full hashes before the compact200-character projection.
-            results.append(Result(f'osv:{ecosystem}', 'fail', bounded_alias_message(exc) or str(exc)[:200]))
+            results += _emit(report, [Result(f'osv:{ecosystem}', 'fail', bounded_alias_message(exc) or str(exc)[:200])])
     return results
 
 
@@ -333,21 +350,24 @@ def _add_windows_user_path(directory: str) -> bool:
 
 def run_all(root: Path, *, run: Runner = _default_runner, fetch: Fetch = _default_fetch,
             which: Callable[[str], str | None] = shutil.which, components: tuple[str, ...] | None = None,
-            mirror: Mirror | None = None) -> list[Result]:
+            mirror: Mirror | None = None, report: Report | None = None) -> list[Result]:
     if mirror is not None:
         return _run_from_mirror(root, mirror, run=run, which=which, components=components)
     wanted = set(components or ('agents', 'sources', 'osv', 'opengrep', 'jscpd', 'baseline'))
+    release = _release_fetch if fetch is _default_fetch else fetch
     results: list[Result] = []
     if 'agents' in wanted:
-        results += update_agents(run, which, root=root, fetch=_release_fetch if fetch is _default_fetch else fetch)
+        results += update_agents(run, which, root=root, fetch=release, report=report)
     if {'sources', 'baseline'} & wanted:
-        results += update_sources(run, root, fetch=_release_fetch if fetch is _default_fetch else fetch)
+        progress_step('baseline: Superpowers, BMAD, Spec Kit')
+        results += _emit(report, update_sources(run, root, fetch=release))
     if 'osv' in wanted:
-        results += update_osv(fetch, root)
+        results += update_osv(fetch, root, report=report)
     if 'opengrep' in wanted:
-        results += update_opengrep(_release_fetch if fetch is _default_fetch else fetch, root, run=run)
+        progress_step('tool:opengrep')
+        results += _emit(report, update_opengrep(release, root, run=run))
     if 'jscpd' in wanted:
-        results += update_jscpd(run, which, root=root, fetch=_release_fetch if fetch is _default_fetch else fetch)
+        results += _emit(report, update_jscpd(run, which, root=root, fetch=release))
     return results
 
 
@@ -415,22 +435,88 @@ def is_due(root: Path, now: float, environ: dict[str, str] | None = None) -> boo
 @contextlib.contextmanager
 def update_lock(root: Path, now: float):
     root.mkdir(parents=True, exist_ok=True)
+    # Retain this inode so every updater locks the same object across releases.
+    descriptor = _open_lock_guard(root / (LOCK_FILE + '.guard'))
+    locked = False
+    try:
+        try:
+            fsx.lock_file(descriptor, exclusive=True, blocking=False)
+        except OSError as error:
+            if not (isinstance(error, BlockingIOError)
+                    or (fsx.WINDOWS and error.errno in {errno.EACCES, errno.EDEADLK})):
+                raise
+            yield False
+            return
+        locked = True
+        with _update_marker(root, now) as acquired:
+            yield acquired
+    finally:
+        try:
+            if locked:
+                fsx.unlock_file(descriptor)
+        finally:
+            os.close(descriptor)
+
+
+def _update_marker_identity(path: Path) -> tuple[int, int, bytes]:
+    with path.open('rb') as marker:
+        info = os.fstat(marker.fileno())
+        return info.st_dev, info.st_ino, marker.read(129)
+
+
+@contextlib.contextmanager
+def _update_marker(root: Path, now: float):
+    """Recover only an observed dead owner while the OS guard excludes peers."""
+    from .state import _process_alive
+
     path = root / LOCK_FILE
-    with contextlib.suppress(OSError):
-        if now - path.stat().st_mtime > LOCK_STALE_SECONDS:
-            path.unlink()
+    try:
+        previous = _update_marker_identity(path)
+    except FileNotFoundError:
+        previous = None
+    except OSError:
+        yield False
+        return
+    if previous is not None:
+        try:
+            pid = int(previous[2].split()[0])
+            recoverable = (len(previous[2]) <= 128 and 0 < pid < 2**31 and not _process_alive(pid)
+                           and _update_marker_identity(path) == previous)
+        except (OSError, ValueError, IndexError):
+            recoverable = False
+        if not recoverable:
+            yield False
+            return
+        # Legacy writers do not take the guard. This comparison is not an
+        # atomic compare-and-unlink against those older binaries.
+        path.unlink()
+    owner = f'{os.getpid()} {secrets.token_hex(16)}'.encode()
     try:
         descriptor = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
     except FileExistsError:
         yield False
         return
+    expected = None
     try:
-        os.write(descriptor, str(os.getpid()).encode())
-        os.close(descriptor)
+        info = os.fstat(descriptor)
+        expected = info.st_dev, info.st_ino, b''
+        written = os.write(descriptor, owner)
+        expected = info.st_dev, info.st_ino, owner[:written]
+        if written != len(owner):
+            raise OSError(errno.EIO, 'incomplete updater marker')
         yield True
     finally:
+        # Pin the inode through the ownership observation, then close before
+        # unlink so Windows can remove our marker after a failed write too.
+        try:
+            ours = expected is not None and _update_marker_identity(path) == expected
+        except OSError:
+            ours = False
+        finally:
+            os.close(descriptor)
         with contextlib.suppress(OSError):
-            path.unlink()
+            if ours:
+                path.unlink()
 
 
 REMINDER_HOURS = 24.0
@@ -447,7 +533,7 @@ def reminder(root: Path, now: float) -> str | None:
             'Offer the user to run `python3 scripts/getzilla_update.py` from the Getzilla folder; do not run it yourself.')
 
 
-def main(argv: list[str] | None = None) -> int:
+def main(argv: list[str] | None = None, *, prepare: Callable[[argparse.Namespace], None] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument('--now', action='store_true', help='update now (the default)')
     parser.add_argument('--if-due', action='store_true',
@@ -466,7 +552,23 @@ def main(argv: list[str] | None = None) -> int:
     except ValueError as exc:
         print(f'ERROR: {exc}', file=sys.stderr)
         return 2
+    if prepare is not None and mirror is None:
+        prepare(args)
     now = time.time()
+    started = time.monotonic()
+    shown: set[int] = set()
+    output_error: OSError | ValueError | None = None
+
+    def show(item: Result) -> None:
+        nonlocal output_error
+        shown.add(id(item))
+        if output_error is None:
+            line = _result_line(item)
+            try:
+                print(line, flush=True)
+            except (OSError, ValueError) as exc:
+                output_error = exc
+
     with update_lock(root, now) as acquired:
         if not acquired:
             if not args.quiet:
@@ -474,15 +576,53 @@ def main(argv: list[str] | None = None) -> int:
             return 1
         if mirror is not None and not args.quiet:
             print(f'Offline mirror {mirror.root} ({MIRROR_ENV}): nothing is downloaded.')
-        results = run_all(root, components=tuple(args.only) if args.only else None, mirror=mirror)
+        # Without --quiet, steps and long downloads go to stderr and each result line is
+        # printed when it is ready; --quiet keeps the old output: FAIL lines at the end.
+        with reporting(None if args.quiet else TransferProgress(sys.stderr)):
+            results = run_all(root, components=tuple(args.only) if args.only else None, mirror=mirror,
+                              report=None if args.quiet else show)
         if not args.only or 'osv' in args.only or 'opengrep' in args.only:
             with contextlib.suppress(Exception):
                 export_environment(root)
         save_state(root, results, now)
+    if output_error is not None:
+        raise output_error
     for item in results:
-        if not args.quiet or item.status == 'fail':
-            print(f'{item.status.upper():4} {item.component}: {item.detail}')
+        if id(item) not in shown and (not args.quiet or item.status == 'fail'):
+            print(_result_line(item))
+    if not args.quiet:
+        print(_summary(results, time.monotonic() - started))
     return 1 if any(item.status == 'fail' for item in results) else 0
+
+
+def _result_line(item: Result) -> str:
+    return f'{item.status.upper():4} {item.component}: {item.detail}'
+
+
+def _failure_reason(detail: str) -> str:
+    """The stable part of a failure: the JSON error or the text before its first colon."""
+    with contextlib.suppress(ValueError, TypeError, AttributeError):
+        detail = json.loads(detail).get('error') or detail
+    reason = str(detail).split(': ', 1)[0].strip()
+    if reason.startswith('missing verified prerequisite'):
+        reason += ' (follows a failure above)'
+    return reason[:100]
+
+
+def _summary(results: list[Result], seconds: float) -> str:
+    counts = {status: sum(item.status == status for item in results) for status in ('ok', 'fail', 'skip')}
+    minutes, rest = divmod(int(seconds), 60)
+    total = ', '.join(f'{count} {status}' for status, count in counts.items() if count) or 'no results'
+    lines = [f'Done in {minutes} min {rest} s: {total}.']
+    reasons: dict[str, int] = {}
+    for item in results:
+        if item.status == 'fail':
+            reason = _failure_reason(item.detail)
+            reasons[reason] = reasons.get(reason, 0) + 1
+    if reasons:
+        lines.append('FAIL reasons:')
+        lines += [f'  {count:3} x {reason}' for reason, count in sorted(reasons.items(), key=lambda pair: -pair[1])]
+    return '\n'.join(lines)
 
 
 if __name__ == '__main__':

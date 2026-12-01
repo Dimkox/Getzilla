@@ -96,6 +96,102 @@ class ArgvLiteralTests(unittest.TestCase):
 
 
 class GrantRetryTests(unittest.TestCase):
+    def tearDown(self) -> None:
+        state.bind_session(None)
+
+    def test_real_round_trip_handoff_allows_one_fresh_denial(self) -> None:
+        tool = 'mcp__x__create_record'
+        with project_copy(git=True) as root:
+            route_id = prompt(root, 's1', 'Fix the README typo')
+            before = state.canonical_route(root, route_id)
+            self.assertTrue(denied(pre(root, 's1', tool, {})))
+            self.assertIn('Circuit breaker', json.dumps(pre(root, 's1', tool, {})))
+            ledger_path = root / '.getzilla/runtime/tool-denials.json'
+            previous = json.loads(ledger_path.read_text())
+            grants_path = root / '.getzilla/runtime/approvals.json'
+            grants = grants_path.read_bytes() if grants_path.exists() else None
+
+            # Returning to the original caller keeps every pre-existing fingerprint input stable.
+            moved = submit(root, '', 's2', continue_route=route_id,
+                           expected_epoch=before['authority_epoch'],
+                           expected_revision=before['state_revision'], request_id='retry-outward')
+            returned = submit(root, '', 's1', continue_route=route_id,
+                              expected_epoch=moved['authority_epoch'],
+                              expected_revision=moved['state_revision'], request_id='retry-return')
+            self.assertEqual(returned['authority_epoch'], before['authority_epoch'] + 2)
+            self.assertGreater(returned['state_revision'], before['state_revision'])
+            self.assertEqual(grants_path.read_bytes() if grants_path.exists() else None, grants)
+            fresh = pre(root, 's1', tool, {})
+            self.assertTrue(denied(fresh), fresh)
+            current = json.loads(ledger_path.read_text())
+            for kind in ('exact', 'objectives'):
+                self.assertEqual({entry['reason_sha256'] for entry in current[kind].values()},
+                                 {entry['reason_sha256'] for entry in previous[kind].values()})
+            self.assertNotIn('Circuit breaker', json.dumps(fresh))
+            self.assertIn('Circuit breaker', json.dumps(pre(root, 's1', tool, {})))
+            current = json.loads(ledger_path.read_text())
+            for kind in ('exact', 'objectives'):
+                self.assertEqual(len(current[kind]), 2)
+                self.assertEqual([entry['count'] for entry in current[kind].values()], [2, 2])
+                for key, entry in previous[kind].items():
+                    self.assertEqual(current[kind][key], entry)
+
+    def test_foreign_discovery_does_not_reset_owned_denials(self) -> None:
+        tool = 'mcp__x__create_record'
+        with project_copy(git=True) as root:
+            route_id = prompt(root, 's1', 'Fix the README typo')
+            pre(root, 's1', tool, {})
+            self.assertIn('Circuit breaker', json.dumps(pre(root, 's1', tool, {})))
+            ledger_path = root / '.getzilla/runtime/tool-denials.json'
+            previous = json.loads(ledger_path.read_text())
+            foreign = submit(root, 'Fix another documentation typo', 's2', new_task=True)
+            self.assertNotEqual(foreign['route_id'], route_id)
+            self.assertIn('Circuit breaker', json.dumps(pre(root, 's1', tool, {})))
+            current = json.loads(ledger_path.read_text())
+            for kind in ('exact', 'objectives'):
+                self.assertEqual(set(current[kind]), set(previous[kind]))
+                self.assertEqual(next(iter(current[kind].values()))['count'], 3)
+
+    def test_recorded_scope_revision_allows_one_fresh_denial_without_handoff(self) -> None:
+        tool = 'mcp__x__create_record'
+        with project_copy(git=True) as root:
+            route_id = prompt(root, 's1', 'Fix the README typo')
+            before = state.canonical_route(root, route_id)
+            pre(root, 's1', tool, {})
+            self.assertIn('Circuit breaker', json.dumps(pre(root, 's1', tool, {})))
+            ledger_path = root / '.getzilla/runtime/tool-denials.json'
+            previous = json.loads(ledger_path.read_text())
+            self.assertEqual(prompt(root, 's1', 'Also correct the README example wording'), route_id)
+            after = state.canonical_route(root, route_id)
+            self.assertEqual(after['authority_epoch'], before['authority_epoch'])
+            self.assertEqual(after['session_id'], before['session_id'])
+            self.assertGreater(after['state_revision'], before['state_revision'])
+            fresh = pre(root, 's1', tool, {})
+            self.assertTrue(denied(fresh), fresh)
+            self.assertNotIn('Circuit breaker', json.dumps(fresh))
+            self.assertIn('Circuit breaker', json.dumps(pre(root, 's1', tool, {})))
+            current = json.loads(ledger_path.read_text())
+            for kind in ('exact', 'objectives'):
+                self.assertEqual(len(current[kind]), 2)
+                self.assertEqual({entry['reason_sha256'] for entry in current[kind].values()},
+                                 {entry['reason_sha256'] for entry in previous[kind].values()})
+                for key, entry in previous[kind].items():
+                    self.assertEqual(current[kind][key], entry)
+
+    def test_unavailable_canonical_authority_preserves_denial_and_ledger(self) -> None:
+        tool = 'mcp__x__create_record'
+        with project_copy(git=True) as root:
+            route_id = prompt(root, 's1', 'Fix the README typo')
+            pre(root, 's1', tool, {})
+            pre(root, 's1', tool, {})
+            ledger_path = root / '.getzilla/runtime/tool-denials.json'
+            previous = ledger_path.read_bytes()
+            (root / '.getzilla/runtime/routes' / f'{route_id}.json').write_text('{}\n')
+            refusal = pre(root, 's1', tool, {})
+            self.assertTrue(denied(refusal), refusal)
+            self.assertIn('Denial recording unavailable', json.dumps(refusal))
+            self.assertEqual(ledger_path.read_bytes(), previous)
+
     def test_exact_production_grant_after_denial_allows_only_its_target(self) -> None:
         with project_copy(git=True) as root:
             subprocess.run(['git', 'remote', 'add', 'origin', 'git@github.com:Example/app.git'],
