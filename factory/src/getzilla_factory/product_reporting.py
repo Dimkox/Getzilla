@@ -70,6 +70,41 @@ def project_root_attempt_details(attempts: Sequence[FactoryRunAttemptV1]) -> lis
     return details
 
 
+def project_mission_attempts(
+    histories: Sequence[Sequence[FactoryRunAttemptV1]], *, expected_tasks: int,
+) -> dict:
+    """Count complete per-task attempt histories from the configured roster."""
+    by_state = dict.fromkeys((state.value for state in RunStatus), 0)
+    observed_tasks = total = retries = 0
+    for history in histories:
+        if len(history) > 3 or any(
+            row.attempt.attempt_no != number
+            or (row.run.state == RunStatus.COMPLETED
+                and (row.run.released_at is None or row.attempt.finished_at is None))
+            for number, row in enumerate(history, start=1)
+        ):
+            continue
+        observed_tasks += 1
+        total += len(history)
+        retries += max(0, len(history) - 1)
+        for row in history:
+            by_state[row.run.state] += 1
+
+    complete = observed_tasks == expected_tasks
+    completed = by_state[RunStatus.COMPLETED]
+    return {
+        "scope": "configured_mission",
+        "complete": complete,
+        "expected_tasks": expected_tasks,
+        "observed_tasks": observed_tasks,
+        "total": total if complete else None,
+        "completed": completed if complete else None,
+        "retries": retries if complete else None,
+        "by_state": by_state if complete else None,
+        "completion_rate": completed / total if complete and total else None,
+    }
+
+
 def project_product_report(
     lifecycle: Mapping[str, object],
     attempts: Sequence[RunStatus | str],

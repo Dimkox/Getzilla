@@ -1226,13 +1226,13 @@ def create_app(
         @app.get("/v1/tasks/{task_id}/product-report", tags=["tasks"], operation_id="productReport")
         def product_report(
             task_id: str, attempt_details: bool = False, phase_timing: bool = False,
-            authorization: str | None = Header(None),
+            mission_attempts: bool = False, authorization: str | None = Header(None),
         ):
             actor = authenticator.authenticate(authorization, "task:read")
             try:
                 report = service.product_report(
                     _uuid(task_id, "task_id"), actor=actor, attempt_details=attempt_details,
-                    phase_timing=phase_timing,
+                    phase_timing=phase_timing, mission_attempts=mission_attempts,
                 )
             except KeyError:
                 raise HTTPException(404, "product not found")

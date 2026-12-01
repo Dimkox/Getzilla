@@ -408,6 +408,38 @@ class CheckedOpenApiContractTests(unittest.TestCase):
         self.assertEqual(set(error["required"]), {"error", "code", "detail"})
         self.assertFalse(error["additionalProperties"])
 
+    def test_product_report_mission_opt_in_matches_runtime_query(self):
+        from types import SimpleNamespace
+
+        contract = Path(__file__).resolve().parents[1] / "contracts/openapi/factory-product.v1.json"
+        path = "/v1/tasks/{task_id}/product-report"
+        expected = json.loads(contract.read_text())["paths"][path]["get"]
+        principal = Actor("reader", "operator", frozenset({"task:read"}), frozenset({"repo"}))
+        app = create_app(
+            SimpleNamespace(product_scope=("repo", "root", "target", ())),
+            Authenticator({"contract-reader-token": principal}),
+        )
+        observed = app.openapi()["paths"][path]["get"]
+        for operation in (expected, observed):
+            query = {item["name"]: item for item in operation["parameters"] if item["in"] == "query"}
+            self.assertEqual(set(query), {"attempt_details", "phase_timing", "mission_attempts"})
+            mission = query["mission_attempts"]
+            self.assertFalse(mission.get("required", False))
+            self.assertEqual(mission["schema"]["type"], "boolean")
+            self.assertIs(mission["schema"]["default"], False)
+        report = expected["responses"]["200"]["content"]["application/json"]["schema"]
+        self.assertNotIn("mission_attempts", report["required"])
+        mission = report["properties"]["mission_attempts"]
+        fields = {"scope", "complete", "expected_tasks", "observed_tasks", "total",
+                  "completed", "retries", "by_state", "completion_rate"}
+        self.assertFalse(mission["additionalProperties"])
+        self.assertEqual(set(mission["required"]), fields)
+        self.assertEqual(set(mission["properties"]), fields)
+        states = mission["properties"]["by_state"]
+        self.assertFalse(states["additionalProperties"])
+        self.assertEqual(set(states["required"]), {"leased", "released", "failed", "expired", "completed"})
+        self.assertEqual(set(states["properties"]), set(states["required"]))
+
     def test_contract_uses_only_inline_closed_object_schemas(self):
         self.assertNotIn("schemas", self.document.get("components", {}))
         for node in _walk(self.document):

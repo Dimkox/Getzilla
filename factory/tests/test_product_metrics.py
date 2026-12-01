@@ -71,7 +71,9 @@ class ProductReportReadTests(TestCase):
         reader = Actor("reader", "operator", frozenset({"task:read"}), frozenset({"repo"}))
         other = Actor("other", "operator", frozenset({"task:read"}), frozenset({"other"}))
         self.assertEqual(service.product_report("root", actor=reader), {"schema_version": 1})
-        store.product_report.assert_called_once_with("root", "repo", "target", attempt_details=False, phase_timing=False)
+        store.product_report.assert_called_once_with(
+            "root", "repo", "target", attempt_details=False, phase_timing=False, mission_children=None,
+        )
         with self.assertRaises(AuthorizationError):
             service.product_report("root", actor=other)
         with self.assertRaises(KeyError):
