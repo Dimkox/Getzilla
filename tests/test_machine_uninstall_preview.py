@@ -150,7 +150,7 @@ class MachineUninstallPreviewTests(unittest.TestCase):
         result = subprocess.run([sys.executable, '-I', '-B', str(script), '--yes'], env=self.env,
                                 capture_output=True, text=True, timeout=15)
         self.assertEqual(result.returncode, 2)
-        self.assertIn('Windows supports --dry-run only', result.stderr)
+        self.assertIn('cannot verify Windows installation', result.stderr)
         self.assertEqual(self.marker.read_bytes(), b'owned fixture')
 
 @unittest.skipIf(os.name == 'nt', 'POSIX apply')

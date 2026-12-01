@@ -5,6 +5,7 @@ import argparse
 import hashlib
 import json
 import os
+import shutil
 import stat
 import subprocess
 import sys
@@ -17,14 +18,29 @@ sys.dont_write_bytecode = True
 ROOT = Path(__file__).resolve().parents[1]
 
 
+def _external_windows_git(checkout):
+    # The installer prepends its own bin directories to PATH. Git inspection
+    # must run the external executable, never a command supplied by the tree.
+    name = shutil.which('git')
+    if not name or Path(name).suffix.lower() != '.exe':
+        return None
+    executable = Path(name).resolve(strict=False)
+    if any(executable.is_relative_to(path) for path in (ROOT, checkout)) or executable.parent == Path.cwd():
+        return None
+    return str(executable)
+
+
 def local_commit_retention_reason(checkout: Path) -> str | None:
     """Check local refs (including stash) and reflogs against the last known origin tips."""
     env = {key: value for key, value in os.environ.items() if not key.upper().startswith('GIT_')}
     env.update(GIT_CONFIG_NOSYSTEM='1', GIT_CONFIG_GLOBAL=os.devnull, GIT_ALLOW_PROTOCOL='',
                GIT_NO_LAZY_FETCH='1', GIT_OPTIONAL_LOCKS='0', GIT_TERMINAL_PROMPT='0')
+    executable = _external_windows_git(checkout) if os.name == 'nt' else 'git'
+    if not executable:
+        return 'cannot verify external Git executable'
     try:
         result = subprocess.run(
-            ['git', '--no-replace-objects', '--git-dir', str(checkout / '.git'),
+            [executable, '--no-replace-objects', '--git-dir', str(checkout / '.git'),
              '--work-tree', str(checkout), 'rev-list', '--max-count=1', 'HEAD', '--all',
              '--reflog', '--not', '--remotes=origin', '--'],
             env=env, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=15, check=False)
@@ -78,7 +94,8 @@ def preview(*, keep_checkout: bool, keep_state: bool, keep_agent_config: bool = 
             paths.append(('Configured toolchain directory', Path(tools).expanduser()))
     if os.name == 'nt':
         local = Path(os.environ.get('LOCALAPPDATA') or user / 'AppData/Local')
-        paths.append(('Portable runtimes', local / 'Programs/Getzilla'))
+        print(f'Portable runtimes [retain: ownership unverified]: {local / "Programs/Getzilla"}')
+        print('Retain native agent settings, sign-ins and user environment credentials.')
     else:
         command = user / '.local/bin/getzilla'
         if command.is_symlink() and Path(os.path.abspath(command.parent / command.readlink())) == ROOT / 'bin/getzilla':
@@ -113,6 +130,10 @@ def _tree_stamp(path, *, checkout=False):
     def fail(error):
         raise error
 
+    if os.name == 'nt':
+        from getzilla import windows_uninstall
+        windows_uninstall.observe_tree(path, checkout, observe)
+        return digest.digest()
     observe('', root)
     if stat.S_ISDIR(root.st_mode):
         if sys.platform.startswith('linux'):
@@ -238,31 +259,38 @@ def _plan_configs(user, args, mu, binding):
     return edits, removals, keep_env
 
 
-def _targets(args, user, mu, binding):
+def _targets(args, user, mu, binding, windows_path=None):
     state = user / '.getzilla'
     link = user / '.local/bin/getzilla'
     paths = []
     dirty = []
+    registration = {}
     if not args.keep_checkout:
         # A consumer can carry the same scripts. The POSIX installer registers
         # its selected checkout with this link before declaring installation complete.
-        if not mu.owned_link(link, ROOT):
+        if windows_path is None and not mu.owned_link(link, ROOT):
             raise ValueError('retain checkout without its installed command link; use --keep-checkout')
         reason = checkout_retention_reason(ROOT, user)
         if reason or not mu.is_checkout(ROOT):
             raise ValueError(f'retain checkout ({reason or "unrecognized checkout"}); use --keep-checkout')
         dirty = mu.dirty_files(ROOT)
         paths.append(ROOT)
-    if mu.owned_link(link, ROOT):
+    if windows_path is None and mu.owned_link(link, ROOT):
         paths.append(link)
-    edits, other, keep_env = _plan_configs(user, args, mu, binding)
-    paths.extend(other)
     retained = []
+    if windows_path is None:
+        edits, other, keep_env = _plan_configs(user, args, mu, binding)
+        paths.extend(other)
+    else:
+        edits, keep_env = {}, True
+        local = Path(os.environ.get('LOCALAPPDATA') or user / 'AppData/Local')
+        portable = (local / 'Programs/Getzilla').resolve()
+        retained.append(portable)
     if not args.keep_state:
         configured = Path(os.environ.get('GETZILLA_STATE_HOME') or state).expanduser()
         if configured != state and os.path.lexists(configured):
             raise ValueError('retain custom GETZILLA_STATE_HOME without ownership evidence; use --keep-state')
-        if state.is_symlink():
+        if os.path.lexists(state) and mu.fsx.is_link(state.lstat()):
             raise ValueError('retain linked state directory; use --keep-state')
         if state.exists() and configured == state:
             managed = {'bin', 'osv', 'cache', 'toolchains', 'update-state.json', 'update.lock.guard'}
@@ -301,16 +329,24 @@ def _targets(args, user, mu, binding):
                          os.environ.get('GETZILLA_TOOLCHAINS')) if value)
     stamps = {}
     for path in sorted(set(paths), key=lambda p: (len(p.parts), str(p))):
+        if windows_path is not None and path.is_relative_to(portable):
+            raise ValueError(f'retain portable runtimes: {path}')
         if (mu.unsafe_target(path, user) or path.parent.resolve() != path.parent or os.path.ismount(path)
                 or any(p.is_relative_to(path) for p in [*protected, *retained, *edits])
                 or (path != ROOT and ROOT.is_relative_to(path))):
             raise ValueError(f'retain overlapping or unsafe target: {path}')
         if not any(path.is_relative_to(parent) for parent in stamps):
             stamps[path] = _tree_stamp(path, checkout=path == ROOT)
-    return edits, stamps, dirty, retained
+    order = sorted(stamps, key=lambda p: (windows_path is None and p == link, p == ROOT))
+    stamps = {path: stamps[path] for path in order}
+    if windows_path is not None:
+        from getzilla import windows_uninstall
+        windows_uninstall.check_worker(stamps)
+        registration = windows_uninstall.path_updates(windows_path, stamps, ROOT, state / 'bin')
+    return edits, stamps, dirty, retained, registration
 
 
-def _remove(path, expected, dirty, user, mu):
+def _remove(path, expected, dirty, user, mu, *, commit_path=None, restore_intact=False):
     """Detach by no-replace rename, validate the captured entry, then retire it."""
     cas = mu.workflow_artifacts
     held = '.getzilla-uninstall-' + uuid.uuid4().hex
@@ -322,10 +358,12 @@ def _remove(path, expected, dirty, user, mu):
         try:
             if _tree_stamp(temporary, checkout=path == ROOT) != expected:
                 raise ValueError('target changed during removal')
-            if path == ROOT and (not mu.owned_link(user / '.local/bin/getzilla', ROOT)
+            if path == ROOT and ((commit_path is None and not mu.owned_link(user / '.local/bin/getzilla', ROOT))
                                  or checkout_retention_reason(temporary, user) or mu.dirty_files(temporary) != dirty):
                 raise ValueError('checkout changed during removal')
             root.check()
+            if commit_path is not None:
+                commit_path()
         except Exception:
             try:
                 cas._rename_noreplace(root.handle, held, path.name)
@@ -337,22 +375,28 @@ def _remove(path, expected, dirty, user, mu):
         except OSError:
             message = f'removal incomplete; recover remaining files at {temporary}'
             try:
-                if path == ROOT and _tree_stamp(temporary, checkout=True) == expected:
+                if (path == ROOT or commit_path is not None or restore_intact) and _tree_stamp(temporary, checkout=path == ROOT) == expected:
                     cas._rename_noreplace(root.handle, held, path.name)
-                    message = 'intact checkout restored; retry uninstall'
+                    restored = 'checkout' if path == ROOT else 'target'
+                    message = f'intact {restored} restored; retry uninstall'
             except (ValueError, OSError):
                 pass  # Keep both entries if another save occupies the original name.
             raise OSError(message) from None
 
 
-def _apply(args):
+def _apply(args, windows_path=None):
     sys.path.insert(0, str(ROOT / '.getzilla'))
     from getzilla import machine_uninstall as mu
     user = Path.home().resolve()
     # Inspect again after confirmation, before the first live edit.
     with mu.BoundRoot(user) as binding:
-        plan = _targets(args, user, mu, binding)
-        edits, targets, dirty, retained = plan
+        plan = _targets(args, user, mu, binding, windows_path)
+        edits, targets, dirty, retained, registration = plan
+        if windows_path is not None:
+            print('Retain native agent settings, sign-ins and user environment credentials.')
+            for _, _, entries in registration.values():
+                for entry in entries:
+                    print(f'Remove user PATH entry: {entry}')
         for entry in dirty:
             print(f'Checkout change: {entry!a}')
         sys.stdout.flush()
@@ -364,15 +408,20 @@ def _apply(args):
         if not args.yes and input('Remove the listed Getzilla items? [y/N] ').strip().lower() not in ('y', 'yes', 'д', 'да'):
             print('Cancelled.')
             return 1
-        if _targets(args, user, mu, binding) != plan:
+        if _targets(args, user, mu, binding, windows_path) != plan:
             raise ValueError('installation changed after planning; inspect a fresh plan')
         try:
             for path, (expected, content) in edits.items():
                 with mu.BoundRoot(path.parent) as parent:
                     mu._publish_profile(parent, path.name, expected, content)
-            command = user / '.local/bin/getzilla'
-            for path in sorted(targets, key=lambda p: (p == command, p == ROOT)):
-                _remove(path, targets[path], dirty, user, mu)
+            for path, stamp in targets.items():
+                if path not in registration:
+                    _remove(path, stamp, dirty, user, mu, restore_intact=windows_path is not None)
+                    continue
+                from getzilla.windows_uninstall import retiring_path
+                with retiring_path(windows_path, registration[path][:2], path, stamp,
+                                   _tree_stamp, checkout=path == ROOT) as commit:
+                    _remove(path, stamp, dirty, user, mu, commit_path=commit)
         except (ValueError, OSError) as exc:
             print(f'Uninstall stopped; some changes may have been applied. {exc}', file=sys.stderr)
             return 3
@@ -380,7 +429,7 @@ def _apply(args):
     return 0
 
 
-def main() -> int:
+def main(*, windows_path=None) -> int:
     parser = argparse.ArgumentParser(prog='getzilla self-uninstall', description=__doc__)
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument('--dry-run', action='store_true', help='show installation paths')
@@ -397,11 +446,16 @@ def main() -> int:
         if args.dry_run:
             preview(keep_checkout=args.keep_checkout, keep_state=args.keep_state, keep_agent_config=args.keep_agent_config)
             return 0
-        if os.name == 'nt':
-            raise ValueError('Windows supports --dry-run only')
         if not args.yes and not sys.stdin.isatty():
             raise ValueError('no terminal to confirm; use --dry-run or --yes')
-        return _apply(args)
+        if os.name == 'nt':
+            if not (ROOT / 'bin/getzilla.cmd').is_file() or not (ROOT / '.getzilla/getzilla').is_dir():
+                raise ValueError('cannot verify Windows installation containing this command')
+            if windows_path is None:
+                sys.path.insert(0, str(ROOT / '.getzilla'))
+                from getzilla.windows_uninstall import UserPath
+                windows_path = UserPath()
+        return _apply(args, windows_path)
     except (UnicodeError, json.JSONDecodeError):
         print('Could not safely parse installation settings; no uninstall completed.', file=sys.stderr)
     except (ValueError, OSError, EOFError) as exc:
