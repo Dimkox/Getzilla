@@ -603,6 +603,55 @@ class ApiTests(unittest.TestCase):
                     self.assertEqual(verified.job_id, envelope.payload.job_id)
                 self.assertEqual(self.store.get_attestation(envelope.payload.job_id).to_dict(), original)
 
+    def test_operator_result_release_checks_terminal_state_and_live_parent(self):
+        data = self.operator_document()
+        signer = Signer.generate()
+        completed_at = utc_now()
+        data['max_approval_ttl_seconds'] = 60
+        data['standing_delegations'] = [
+            {**standing_parent(), 'principal': signer.key_id,
+             'expires_at': (completed_at + timedelta(minutes=5)).isoformat()},
+        ]
+        selected = Policy.from_dict(data)
+        with self.file_client(data) as client:
+            request = JobRequest('Dimkox/Getzilla', 15, sha('a'), sha('b'), 'feat/x', 'main')
+            job, _ = self.store.enqueue(request, selected.digest, 3, now=now())
+            self.store.claim('worker', 90, now=now())
+            payload = AttestationPayload(
+                2, '475a4f52-e342-8e62-9429-e67c6c49c925', job.job_id, job.repository,
+                job.pr_number, job.base_sha, job.head_sha,
+                job.policy_digest, 'passed', (), ('AGENTS.md',), (), now().isoformat(),
+                completed_at.isoformat(), signer.key_id,
+            )
+            envelope = sign_attestation(payload, signer)
+            self.store.record_attestation(job.job_id, envelope)
+            path, job_path = f'/attestations/{job.job_id}', f'/jobs/{job.job_id}'
+            self.assertEqual(self.client.get(path, headers=self.read_headers).status_code, 404)
+            result = {'attestation': envelope.to_dict()}
+            self.store.finish(job.job_id, 'worker', 'needs_approval', result, now=now())
+            for reader in (client, self.client):
+                self.assertEqual(reader.get(path, headers=self.read_headers).status_code, 404)
+                self.assertNotIn('attestation', reader.get(job_path, headers=self.read_headers).json()['result'])
+            self.store.requeue_for_approval(job.repository, job.head_sha, now=now())
+            self.store.claim('worker', 90, now=now())
+            self.store.finish(job.job_id, 'worker', 'passed', result, now=now())
+            self.assertEqual(client.get(path, headers=self.read_headers).json(), envelope.to_dict())
+            self.assertEqual(self.client.get(path, headers=self.read_headers).status_code, 404)
+            legacy = AttestationEnvelope.from_dict({**envelope.to_dict(),
+                'payload': {**payload.to_dict(), 'attestation_id': 'other'}})
+            for fetched in (None, legacy):
+                with patch.object(self.store, 'get_attestation', return_value=fetched):
+                    self.assertEqual(client.get(job_path, headers=self.read_headers).json()['result'],
+                                     {'attestation_withheld': True})
+            with patch('adaptive_trust_ci.api.utc_now', return_value=completed_at + timedelta(seconds=60)):
+                self.assertEqual(client.get(path, headers=self.read_headers).status_code, 404)
+            self.common.policy_path.write_text(json.dumps({**data, 'standing_delegations': []}), encoding='utf-8')
+            self.assertEqual(client.get(path, headers=self.read_headers).status_code, 404)
+            for reader in (client, self.client):
+                response = reader.get(job_path, headers=self.read_headers)
+                self.assertEqual(response.status_code, 200)
+                self.assertEqual(response.json()['result'], {'attestation_withheld': True})
+
     def test_metrics_require_bearer_and_expose_no_high_cardinality_data(self) -> None:
         body = self.webhook_body()
         queued = self.client.post('/webhooks/github', content=body, headers=self.headers(body)).json()

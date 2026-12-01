@@ -46,6 +46,115 @@ class PostgresIntegrationTests(unittest.TestCase):
     def enqueue(self, *, max_attempts=3):
         return self.store.enqueue(self.request(), digest('c'), max_attempts, now=now())
 
+    def test_worker_reads_operator_delegation_before_review_and_release(self) -> None:
+        import subprocess
+        import sys
+        import tempfile
+        from functools import partial
+        from unittest.mock import patch
+
+        from _support import policy_data
+        from fastapi.testclient import TestClient
+        from adaptive_trust_ci import worker as worker_module
+        from adaptive_trust_ci.api import create_app
+        from adaptive_trust_ci.holdout import bundle_digest
+        from adaptive_trust_ci.models import utc_now
+        from adaptive_trust_ci.policy import Policy
+        from adaptive_trust_ci.runner import JobRunner
+        from adaptive_trust_ci.settings import ApiSettings, CommonSettings, WorkerSettings
+        from adaptive_trust_ci.signing import TrustStore
+        from test_runner import FakeGitHub, FakeWorkspace, result
+
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        holdout = root / 'holdout'
+        holdout.mkdir()
+        probe = holdout / 'probe.py'
+        probe.write_text('print("review command completed")\n', encoding='utf-8')
+        policy_path = root / 'policy.json'
+        workspace = root / 'workspace'
+        workspace.mkdir()
+        signer = Signer.generate()
+        database_url = os.environ.get('TRUST_CI_TEST_WORKER_DATABASE_URL', DATABASE_URL)
+        settings = WorkerSettings(
+            common=CommonSettings(database_url, policy_path, 'https://ci.example.com', root / 'stop'),
+            ci_signing_key_path=root / 'unused', github_app_id=1, github_installation_id=2,
+            github_app_private_key_path=root / 'unused-app', runner_image='runner@sha256:' + 'a' * 64,
+            workspace_root=workspace, workspace_host_root=workspace, holdout_host_path=holdout,
+            holdout_path=holdout, worker_id='worker-1', poll_interval_seconds=0.1,
+        )
+        raw = policy_data(holdout_path=str(holdout), holdout_digest=bundle_digest(holdout))
+        raw['approval_rules'] = [
+            {'scope': 'docs-review', 'globs': ['docs/**'], 'authority_source': 'operator-standing-delegation-v2'},
+        ]
+        raw['holdout']['commands'][0]['argv'] = [sys.executable, str(probe)]
+        for command in raw['commands']:
+            command['argv'] = [sys.executable, str(probe)]
+        def publish_policy():
+            staging = policy_path.with_suffix('.next')
+            staging.write_text(json.dumps(raw), encoding='utf-8')
+            staging.chmod(0o600)
+            staging.replace(policy_path)
+
+        for head, revoked in (('b', False), ('c', True)):
+            with self.subTest(revoked=revoked):
+                request = self.request(head=head)
+                raw['standing_delegations'] = [{
+                    'policy_id': 'owned-review', 'revision': 1, 'scope': 'docs-review',
+                    'principal': signer.key_id, 'repository': request.repository, 'pr_number': request.pr_number,
+                    'base_sha': request.base_sha, 'head_sha': request.head_sha, 'action': 'review',
+                    'expires_at': (utc_now() + timedelta(minutes=5)).isoformat(),
+                }]
+                publish_policy()
+                policy = Policy.from_dict(raw)
+                job, _ = self.store.enqueue(request, policy.digest, policy.max_attempts, now=utc_now())
+                github = FakeGitHub()
+                executed = []
+
+                class OwnedProbeExecutor:
+                    def run(self, command, *args, **kwargs):
+                        argv = (sys.executable, str(probe))
+                        if command.argv != argv:
+                            raise AssertionError('unexpected disposable probe command')
+                        output = subprocess.run(argv, timeout=10, check=True, capture_output=True, text=True)
+                        executed.append(output.stdout.strip())
+                        return result(command.name)
+                record = PostgresStore.record_attestation
+
+                def persist(store, *args):
+                    record(store, *args)
+                    if revoked:
+                        raw['standing_delegations'] = []
+                        publish_policy()
+
+                # Replace only the external transport and sandbox with owned local fixtures.
+                runner = partial(JobRunner, workspace_factory=partial(FakeWorkspace, changed_files=['docs/input.md']),
+                                 executor_factory=lambda sandbox: OwnedProbeExecutor())
+                with patch.object(worker_module.Signer, 'from_private_file', return_value=signer), \
+                        patch.object(worker_module.GitHubAppAuth, 'token_for', return_value='fixture'), \
+                        patch.object(worker_module, 'GitHubClient', return_value=github), \
+                        patch.object(worker_module, 'JobRunner', side_effect=runner), \
+                        patch.object(PostgresStore, 'record_attestation', autospec=True, side_effect=persist):
+                    worker = worker_module.Worker.build(settings)
+                    self.addCleanup(worker.close)
+                    worker.run(once=True)
+                completed = self.store.get_job(job.job_id)
+                self.assertEqual(completed.status, 'needs_approval' if revoked else 'passed', completed.result)
+                self.assertEqual(executed, ['review command completed'] * 3)
+                self.assertEqual(github.completed[-1][2]['conclusion'], 'action_required' if revoked else 'success')
+                envelope = self.store.get_attestation(job.job_id)
+                signed = verify_attestation(envelope, signer.public_key_pem())
+                self.assertTrue(signed.operator_review)
+                self.assertEqual((signed.policy_digest, signed.approved_scopes), (policy.digest, ()))
+                api_settings = ApiSettings(settings.common, 'fixture', root / 'unused-trust', 'fixture')
+                api_store = PostgresStore(os.environ.get('TRUST_CI_TEST_API_DATABASE_URL', DATABASE_URL))
+                app = create_app(api_settings, store=api_store, trust_store=TrustStore({}))
+                headers = {'Authorization': 'Bearer fixture'}
+                with TestClient(app) as client:
+                    attestation = client.get(f'/attestations/{job.job_id}', headers=headers)
+                    self.assertEqual(attestation.status_code, 404 if revoked else 200)
+                    self.assertEqual('attestation' in client.get(f'/jobs/{job.job_id}', headers=headers).json()['result'],
+                                     not revoked)
+
     def test_migration_registry_is_current_and_idempotent(self) -> None:
         first = self.migrator.status()
         self.assertEqual(first.pending, ())

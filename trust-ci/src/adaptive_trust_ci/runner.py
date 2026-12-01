@@ -5,7 +5,6 @@ import json
 import os
 import re
 import stat
-import uuid
 from dataclasses import dataclass, replace
 from datetime import datetime
 from pathlib import Path
@@ -14,8 +13,8 @@ from typing import Any, Callable, Protocol
 from .github import GitHubClient
 from .holdout import HoldoutError, verify_bundle
 from .lease import LeaseKeeper
-from .models import AttestationPayload, CommandResult, Job, RunOutcome, utc_now
-from .policy import CommandSpec, Policy
+from .models import AttestationPayload, CommandResult, Job, RunOutcome, new_attestation_id, parse_datetime, utc_now
+from .policy import CommandSpec, Policy, PolicyCatalog
 from .sandbox import ContainerExecutor
 from .signing import Signer, sign_attestation, verify_attestation
 from .store import Store
@@ -260,6 +259,10 @@ class Workspace(Protocol):
     def cleanup(self) -> None: ...
 
 
+class _StandingApprovalRequired(Exception):
+    """Current operator custody cannot authorize the required review."""
+
+
 @dataclass
 class JobRunner:
     store: Store
@@ -274,6 +277,18 @@ class JobRunner:
     now_fn: Callable[[], datetime] = utc_now
     workspace_factory: Callable[..., Workspace] = GitWorkspace
     executor_factory: Callable[..., ContainerExecutor] = ContainerExecutor
+    operator_catalog: Callable[[], PolicyCatalog] | None = None
+
+    def _check_standing(self, job: Job, scopes: set[str], *, issued_at: datetime | None = None) -> None:
+        if not scopes:
+            return
+        try:
+            if self.operator_catalog is None:
+                raise ValueError('no bound operator source')
+            current = self.operator_catalog().resolve_bound(job.repository, job.policy_digest)
+            current.require_operator_review(job, scopes, self.signer.key_id, self.now_fn(), issued_at=issued_at)
+        except (OSError, ValueError, TypeError, RuntimeError) as exc:
+            raise _StandingApprovalRequired from exc
 
     def process(self, job: Job, worker_id: str) -> RunOutcome:
         started_at = self.now_fn()
@@ -287,7 +302,22 @@ class JobRunner:
             details_url=target_url,
             started_at=job.started_at or started_at,
         )
+        try:
+            return self._process(job, worker_id, started_at, check_run_id)
+        except _StandingApprovalRequired:
+            self.github.complete_check_run(
+                job.repository, check_run_id, conclusion='action_required',
+                title='Current operator review delegation required',
+                summary='The exact review no longer has a unique current operator delegation.',
+                completed_at=self.now_fn(),
+            )
+            finished = self.store.finish(
+                job.job_id, worker_id, 'needs_approval', {'check_run_id': check_run_id},
+                failure_code='operator-delegation-required', now=self.now_fn(),
+            )
+            return RunOutcome(finished.job_id, finished.status, finished.result)
 
+    def _process(self, job: Job, worker_id: str, started_at: datetime, check_run_id: int) -> RunOutcome:
         if job.policy_digest != self.policy.digest:
             return self._finish_without_workspace(
                 job,
@@ -323,6 +353,15 @@ class JobRunner:
         if existing is not None:
             payload = verify_attestation(existing, self.signer.public_key_pem())
             self._validate_existing_attestation(job, payload)
+            operator_scopes = self.policy.required_scopes(
+                payload.changed_files, authority_source='operator-standing-delegation-v2')
+            if bool(operator_scopes) != payload.operator_review:
+                raise _StandingApprovalRequired
+            self._check_standing(job, operator_scopes, issued_at=parse_datetime(payload.completed_at))
+            if operator_scopes and not self.policy.required_scopes(
+                payload.changed_files, authority_source='human-signed-v1'
+            ).issubset(payload.approved_scopes):
+                raise _StandingApprovalRequired
             self._complete_check(
                 job,
                 check_run_id,
@@ -366,7 +405,10 @@ class JobRunner:
             ) as lease:
                 checkout = workspace.checkout(job)
                 lease.check()
-                required_scopes = self.policy.required_scopes(checkout.changed_files)
+                required_scopes = self.policy.required_scopes(
+                    checkout.changed_files, authority_source='human-signed-v1')
+                operator_scopes = self.policy.required_scopes(
+                    checkout.changed_files, authority_source='operator-standing-delegation-v2')
                 missing = sorted(
                     scope
                     for scope in required_scopes
@@ -405,6 +447,7 @@ class JobRunner:
                     )
                     return RunOutcome(finished.job_id, finished.status, finished.result)
 
+                self._check_standing(job, operator_scopes)
                 try:
                     workspace_relative = checkout.path.resolve().relative_to(self.workspace_root.resolve())
                 except ValueError as exc:
@@ -439,6 +482,7 @@ class JobRunner:
 
                 for command in self.policy.holdout.commands if all(item.status == 'pass' for item in command_results) else ():
                     lease.check()
+                    self._check_standing(job, operator_scopes)
                     if not self._run_command(
                         workspace,
                         command,
@@ -453,6 +497,7 @@ class JobRunner:
                 if all(item.status == 'pass' for item in command_results):
                     for command in self.policy.commands:
                         lease.check()
+                        self._check_standing(job, operator_scopes)
                         if not self._run_command(
                             workspace,
                             command,
@@ -470,11 +515,12 @@ class JobRunner:
                     item.status == 'pass' for item in command_results
                 ) else 'failed'
                 completed_at = self.now_fn()
+                self._check_standing(job, operator_scopes, issued_at=completed_at)
                 payload = AttestationPayload(
-                    schema_version=2 if any(
+                    schema_version=2 if operator_scopes or any(
                         command.attest_argv for command in (*self.policy.commands, *self.policy.holdout.commands)
                     ) else 1,
-                    attestation_id=str(uuid.uuid4()),
+                    attestation_id=new_attestation_id(operator_review=bool(operator_scopes)),
                     job_id=job.job_id,
                     repository=job.repository,
                     pr_number=job.pr_number,
@@ -492,11 +538,13 @@ class JobRunner:
                     criterion_coverage=spec_coverage,
                 )
                 envelope = sign_attestation(payload, self.signer)
+                self._check_standing(job, operator_scopes, issued_at=completed_at)
                 self.store.record_attestation(job.job_id, envelope)
                 summary = '\n'.join(
                     f'{item.name}: {item.status} (exit {item.exit_code})' for item in command_results
                 )
                 summary += f'\nattestation={payload.attestation_id}; signer={payload.key_id}'
+                self._check_standing(job, operator_scopes, issued_at=completed_at)
                 self._complete_check(job, check_run_id, status, summary=summary)
                 details = {
                     'attestation': envelope.to_dict(),

@@ -8,7 +8,7 @@ from fastapi import Depends, FastAPI, Header, HTTPException, Request
 from fastapi.responses import PlainTextResponse
 
 from .metrics import collect_metrics, render_prometheus
-from .models import ApprovalEnvelope, utc_now
+from .models import ApprovalEnvelope, AttestationEnvelope, Job, parse_datetime, utc_now
 from .operator_policy_file import OperatorPolicyFile
 from .policy import Policy, PolicyCatalog, PolicyError, live_repository, read_operator_catalog
 from .settings import ApiSettings
@@ -203,21 +203,65 @@ def create_app(
             'status_publisher': 'worker-github-app',
         }
 
-    @app.get('/jobs/{job_id}', dependencies=[Depends(authorize_read)])
-    def get_job(job_id: str) -> dict[str, Any]:
+    def read_job(job_id: str) -> Job:
         try:
-            job = active_store.get_job(job_id)
+            return active_store.get_job(job_id)
         except KeyError as exc:
             raise HTTPException(status_code=404, detail='job not found') from exc
+
+    def release_attestation(request: Request, job: Job, envelope: AttestationEnvelope | None) -> dict[str, Any]:
+        if envelope is None or not envelope.payload.operator_review:
+            raise HTTPException(status_code=404, detail='attestation not found')
+        data = envelope.to_dict()
+        payload = envelope.payload
+        if job.status not in {'passed', 'failed'} or job.status != payload.status or (
+            payload.job_id, payload.repository, payload.pr_number, payload.base_sha, payload.head_sha,
+            payload.policy_digest,
+        ) != (job.job_id, job.repository, job.pr_number, job.base_sha, job.head_sha, job.policy_digest):
+            raise HTTPException(status_code=404, detail='attestation not released')
+        if job.result.get('attestation') != data:
+            raise HTTPException(status_code=404, detail='attestation not released')
+        try:
+            if repository is None:
+                raise PolicyError('operator source unavailable')
+            policy = current_catalog(request).resolve_bound(job.repository, job.policy_digest)
+            operator_scopes = policy.required_scopes(
+                payload.changed_files, authority_source='operator-standing-delegation-v2')
+            policy.require_operator_review(job, operator_scopes, payload.key_id, utc_now(),
+                                           issued_at=parse_datetime(payload.completed_at))
+            human_scopes = policy.required_scopes(payload.changed_files, authority_source='human-signed-v1')
+            if not human_scopes.issubset(payload.approved_scopes):
+                raise PolicyError('attestation lacks required signed scopes')
+        except (ValueError, TypeError, OverflowError) as exc:
+            raise HTTPException(status_code=404, detail='attestation not released') from exc
+        return data
+
+    @app.get('/jobs/{job_id}', dependencies=[Depends(authorize_read)])
+    def get_job(job_id: str, request: Request) -> dict[str, Any]:
+        job = read_job(job_id)
         data = job.to_dict()
         data['result'] = _public_result(data.get('result'))
+        try:
+            envelope = active_store.get_attestation(job_id)
+            proof = data['result'].get('attestation')
+            claimed_operator = proof is not None and AttestationEnvelope.from_dict(proof).payload.operator_review
+        except (AttributeError, ValueError):
+            claimed_operator, envelope = True, None
+        if claimed_operator or (envelope is not None and envelope.payload.operator_review):
+            data['result'].pop('attestation', None)
+            try:
+                data['result']['attestation'] = release_attestation(request, job, envelope)
+            except HTTPException:
+                data['result']['attestation_withheld'] = True
         return data
 
     @app.get('/attestations/{job_id}', dependencies=[Depends(authorize_read)])
-    def get_attestation(job_id: str) -> dict[str, Any]:
+    def get_attestation(job_id: str, request: Request) -> dict[str, Any]:
         envelope = active_store.get_attestation(job_id)
         if envelope is None:
             raise HTTPException(status_code=404, detail='attestation not found')
+        if envelope.payload.operator_review:
+            return release_attestation(request, read_job(job_id), envelope)
         return envelope.to_dict()
 
     @app.get('/metrics', dependencies=[Depends(authorize_read)], response_class=PlainTextResponse)
