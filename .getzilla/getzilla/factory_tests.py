@@ -48,6 +48,7 @@ _DATABASE_BINDINGS = (
 _DATABASE_CLASSES = {
     "test_decision_persistence_postgres.DecisionPersistencePostgresTests": "FACTORY_TEST_DATABASE_URL must name a disposable database",
     "test_execution_persistence_postgres.ExecutionPersistencePostgresTests": "FACTORY_TEST_DATABASE_URL must name a disposable database",
+    "test_pdf_provenance_postgres.PdfProvenancePostgresTests": "owned disposable PostgreSQL is required",
     "test_postgres_integration.PostgresFactoryTests": "FACTORY_TEST_DATABASE_URL must name a disposable database",
     "test_product_lifecycle_postgres.ProductLifecyclePostgresTests": "requires disposable Factory PostgreSQL",
     "test_runtime_capability_postgres.RuntimeCapabilityPostgresTests": "FACTORY_TEST_DATABASE_URL must name a disposable database",

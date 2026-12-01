@@ -7,12 +7,11 @@ trusted host/OS transport,151 transform or162/200 consumer by construction.
 from __future__ import annotations
 
 from dataclasses import dataclass
-from time import monotonic
 import weakref
 
 from getzilla.native_access import (
-    REQUEST_SECONDS, AuthorityStamp, CapturedRead, ExistingOperationDisposition, NativeAccessBroker,
-    NativeAccessError, NativeAccessHost, PreparedReadResponse, RegisteredQuery, SourceDependency, SourceDocument,
+    AuthorityStamp, CapturedRead, ExistingOperationDisposition, NativeAccessError,
+    NativeAccessHost, PreparedReadResponse, SourceDependency, SourceDocument,
 )
 
 from .access_authority import AccessSession, source_key
@@ -66,6 +65,7 @@ class FactoryNativeAccessHost(NativeAccessHost):
             ('tenant', 'project', 'provider', 'site', 'resource'), key))): key for key in self._sources}
 
     def attach_native_broker(self, broker):
+        from getzilla.native_access import NativeAccessBroker
         if not self._service._retrieval_enabled:
             return
         if (type(broker) is not NativeAccessBroker or broker._host is not self
@@ -160,37 +160,6 @@ class FactoryNativeAccessHost(NativeAccessHost):
             for raw, (key, version, digest) in zip(captured.chunks, captured.lineage, strict=True))
         binding.captured = captured
         return CapturedRead(documents, captured)
-
-    def describe_pdf_pages(self, session, workflow_resource, source_scope):
-        """Return advisory page locations for one current, registered PDF source."""
-        if self._service._retrieval_enabled:
-            raise NativeAccessError('native_access_denied')
-        from .landing_media import PDF_PAGES_DECODER_DIGEST, LandingMediaError, extract_pdf_pages
-
-        query = RegisteredQuery('factory.source-text/v1', (source_scope,), {})
-        broker = NativeAccessBroker._compose(self)
-        deadline = monotonic() + REQUEST_SECONDS
-        handle = broker.bind_native_request(session, workflow_resource)
-        try:
-            cut = broker.load_authorized_cut(handle, query, absolute_deadline=deadline)
-            if len(cut.documents) != 1 or cut.documents[0].dependency.key != self._scopes.get(source_scope):
-                raise NativeAccessError('native_access_denied')
-            document = cut.documents[0]
-            try:
-                pages = tuple({'page': index, 'blank': not text.strip()} for index, text in
-                              enumerate(extract_pdf_pages(document.content, absolute_deadline=deadline), 1))
-            except (LandingMediaError, OSError):
-                code = 'native_access_expired' if monotonic() >= deadline else 'native_access_unavailable'
-                raise NativeAccessError(code) from None
-            result = {'source_scope': source_scope, 'source_version': document.dependency.version,
-                'source_sha256': document.dependency.content_sha256, 'decoder_sha256': PDF_PAGES_DECODER_DIGEST,
-                'authority': False, 'pages': pages}
-            broker.check_current(handle)
-        finally:
-            broker.discard(handle)
-        if monotonic() >= deadline:
-            raise NativeAccessError('native_access_expired')
-        return result
 
     def prepare_owned_response(self, binding, captured, computation, response, deadline):
         self.check_current(binding, deadline)
