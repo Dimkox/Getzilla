@@ -743,7 +743,7 @@ def _has_path(graph: dict[str, set[str]], start: str, target: str) -> bool:
     return False
 
 
-def _adapter_source(root, change_id, route, native, source, candidate_id, covers):
+def _adapter_source(root, change_id, route, native, bundle, candidate_id, covers):
     from .intake_publication import _read_adapter_source_cut
     from .spec import canonical_spec_digest
 
@@ -756,9 +756,12 @@ def _adapter_source(root, change_id, route, native, source, candidate_id, covers
                 candidate is not None
                 and candidate_id == candidate["candidate_id"]
                 and observed["cut"]["S"] == canonical_spec_digest(native)
-                and covers and set(covers).issubset(supplemental["criterion_ids"])
-                and source.identity["path"].casefold() != supplemental["path"].casefold()
-                and source.identity["sha256"] != candidate["snapshot_digest"]
+                and covers and set(covers) == set(supplemental["criterion_ids"])
+                and all(
+                    source.identity["path"].casefold() != supplemental["path"].casefold()
+                    and source.identity["sha256"] != candidate["snapshot_digest"]
+                    for source in bundle.sources
+                )
             ):
                 binding = {
                     "candidate_id": candidate_id,
@@ -850,7 +853,7 @@ def _compile_task_graph(
             if status_value != "pending" or enrichment:
                 raise WorkflowArtifactError("adapter task must be pending and fully defined", code="adapter-source")
             binding, adapter_intake_ready = _adapter_source(
-                root, change_id, route, native, source, raw["adapter_candidate_id"], covers
+                root, change_id, route, native, bundle, raw["adapter_candidate_id"], covers
             )
             source_fields["adapter_source"] = binding
             stable_core.update(source_fields)
@@ -1589,7 +1592,10 @@ def _publish_adapter_task_graph(root: Path, change_id: str, data: bytes, expecte
         route = require_route_owner(root)
         paths = workflow_paths(root, change_id)
         bundle = load_source_manifest(root, paths["manifest"])
-        if canonical_json(compile_task_graph(root, change_id, bundle, route)) != data:
+        if (
+            canonical_json(compile_task_graph(root, change_id, bundle, route)) != data
+            or load_source_manifest(root, paths["manifest"]).manifest_digest != bundle.manifest_digest
+        ):
             raise WorkflowArtifactError("adapter task graph changed before publication", code="adapter-source")
 
     with task_transition(root):

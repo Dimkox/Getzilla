@@ -574,9 +574,9 @@ These rows are dated currency observations for the workflow artifact adapters. T
 
 ### Supplemental source adapter tasks
 
-Run `getzilla artifacts intake inspect --product-sources` as the task owner. If the committed supplemental source reports a missing adapter, copy its `adapter_candidate.candidate_id` into `adapter_candidate_id` in one owner-defined `AGB-TASK` annotation. Set `status` to `pending`. Supply the task's files, interfaces, red and green commands, and a nonempty subset of the reported criterion IDs in `covers`.
+Run `getzilla artifacts intake inspect --product-sources` as the task owner. If the committed supplemental source reports a missing adapter, copy its `adapter_candidate.candidate_id` into `adapter_candidate_id` in one owner-defined `AGB-TASK` annotation. Set `status` to `pending`. Supply the task's files, interfaces, red and green commands, and all reported criterion IDs in `covers`. Keep the supplemental path and copies with the same digest out of the workflow manifest.
 
-Run `getzilla artifacts compile --change-id <id>` to inspect the graph. Use `--write --expected-digest <digest>` to publish it through the graph CAS. The compiler checks the current intake cut and records the verified source binding on the task. Recompile after an intake cut change. Criterion trace can report the task, while acceptance still requires its usual evidence.
+Run `getzilla artifacts compile --change-id <id>` to inspect the graph. Use `--write --expected-digest <digest>` to publish it through the graph CAS. The compiler checks the current intake cut and records the verified source binding on the task. If the write acknowledgment is lost, retry with the same expected digest. CAS checks the retained publication evidence and the current sources. Recompile after an intake cut change. Criterion trace can report the task, while acceptance still requires its usual evidence.
 
 ## Install into a project
 

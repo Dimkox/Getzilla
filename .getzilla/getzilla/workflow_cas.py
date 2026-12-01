@@ -233,6 +233,7 @@ def _cas_write(root: Path, change_id: str, relative_target: str, data: bytes, ex
     recovery = f".agb-recovery-{recovery_token}"
     temporary_exists = False
     temporary_identity: tuple[int, int, int, int, int, int] | None = None
+    desired = hashlib.sha256(data).hexdigest()
     flags_file = 0 if _context.bound_fsx.WINDOWS else os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC | os.O_NONBLOCK
     # Windows walks paths, so the pinned directories are re-confirmed before publication.
     windows_chain: list[_context.bound_fsx.DirHandle] = [root_fd, recovery_dir_fd] if _context.bound_fsx.WINDOWS else []
@@ -270,6 +271,35 @@ def _cas_write(root: Path, change_id: str, relative_target: str, data: bytes, ex
             if source_fd is not None:
                 os.close(source_fd)
 
+    def replay_names(successor_identity):
+        device, inode = successor_identity[:2]
+        token = hashlib.sha256(
+            f"adapter-graph-v1\0{change_id}\0{lock_key}\0{expected_digest}\0{desired}\0{device}\0{inode}".encode()
+        ).hexdigest()[:24]
+        return f".agb-stage-{token}", f".agb-recovery-{token}", f".agb-successor-{token}"
+
+    def has_replay_proof(identity):
+        stage_name, recovery_name, successor_name = replay_names(identity)
+        try:
+            if digest_target(recovery_dir_fd, successor_name) != (desired, identity):
+                return False
+        except FileNotFoundError:
+            return False
+        if expected_digest == "0" * 64:
+            return True
+        # A stopped exchange can leave the exact predecessor at the stage name.
+        # ReplaceFileW can instead leave it at its backup name before renaming it.
+        predecessors = [(parent_fd, stage_name), (recovery_dir_fd, recovery_name)]
+        if _context.bound_fsx.WINDOWS:
+            predecessors.insert(1, (parent_fd, f"{stage_name}.displaced"))
+        for directory, name in predecessors:
+            try:
+                predecessor, _ = digest_target(directory, name)
+                return predecessor == expected_digest
+            except FileNotFoundError:
+                continue
+        return False
+
     def preserve_temporary() -> str | None:
         nonlocal temporary_exists
         if not temporary_exists or parent_fd is None:
@@ -306,17 +336,23 @@ def _cas_write(root: Path, change_id: str, relative_target: str, data: bytes, ex
         parent_fd = directory_fd
         directory_fd = None
 
+        if before_publish is not None and not _context.bound_fsx.WINDOWS:
+            storage = _context.bound_fsx.fstat_dir(recovery_dir_fd)
+            if storage.st_uid != _context.bound_fsx.effective_uid() or storage.st_mode & 0o077:
+                raise _context.bound_workflowartifacterror("CAS recovery directory is not private", code="cas")
         try:
             current, current_identity = digest_target(parent_fd, target_parts[-1])
         except FileNotFoundError:
             current = "0" * 64
             current_identity = None
-        if before_publish is not None and expected_digest in {current, "0" * 64}:
-            desired = hashlib.sha256(data).hexdigest()
-            if current == desired:
+        if before_publish is not None and current_identity is not None and current == desired:
+            matched_predecessor = current == expected_digest
+            if matched_predecessor or has_replay_proof(current_identity):
                 before_publish()
-                if digest_target(parent_fd, target_parts[-1]) != (current, current_identity):
-                    raise _context.bound_workflowartifacterror("CAS target changed during replay", code="race")
+                if (not (matched_predecessor or has_replay_proof(current_identity))
+                        or digest_target(parent_fd, target_parts[-1]) != (current, current_identity)):
+                    raise _context.bound_workflowartifacterror("CAS target or proof changed during replay", code="race")
+                _context.bound_fsx.fsync_dir(recovery_dir_fd)
                 _context.bound_fsx.fsync_dir(parent_fd)
                 return desired
         if current != expected_digest:
@@ -340,6 +376,20 @@ def _cas_write(root: Path, change_id: str, relative_target: str, data: bytes, ex
         if _context.bound_fsx.WINDOWS:
             _context.bound_windows_confirm_directories(windows_chain)
         if before_publish is not None:
+            # Pin the staged inode in the existing recovery directory before the
+            # exchange. A later write of the same bytes uses a different inode.
+            stage_name, retained_name, successor_name = replay_names(temporary_identity)
+            _context.bound_rename_noreplace(parent_fd, temporary, stage_name)
+            temporary, recovery = stage_name, retained_name
+            _context.bound_fsx.link_at(parent_fd, temporary, recovery_dir_fd, successor_name)
+            temporary_digest, linked_identity = digest_target(recovery_dir_fd, successor_name)
+            if (temporary_digest != desired
+                    or not _context.bound_post_exchange_identity_matches(linked_identity, temporary_identity)
+                    or entry_identity(parent_fd, temporary) != linked_identity):
+                raise _context.bound_workflowartifacterror("CAS staged successor changed", code="race")
+            temporary_identity = linked_identity
+            _context.bound_fsx.fsync_dir(recovery_dir_fd)
+            _context.bound_fsx.fsync_dir(parent_fd)
             before_publish()
         if current_identity is None:
             try:
@@ -423,6 +473,8 @@ def _cas_write(root: Path, change_id: str, relative_target: str, data: bytes, ex
                     code="race",
                 )
             preserve_temporary()
+        if before_publish is not None:
+            _context.bound_fsx.fsync_dir(recovery_dir_fd)
         _context.bound_fsx.fsync_dir(parent_fd)
     except _context.bound_workflowartifacterror:
         raise
@@ -440,4 +492,4 @@ def _cas_write(root: Path, change_id: str, relative_target: str, data: bytes, ex
         _context.bound_fsx.unlock_file(lock_fd)
         os.close(lock_fd)
         _context.bound_fsx.close_dir(recovery_dir_fd)
-    return hashlib.sha256(data).hexdigest()
+    return desired
