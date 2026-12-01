@@ -16,7 +16,7 @@ OFFLINE = frozenset(PREFIX + name for name in (
     "landing_normalizer.py", "landing_provider.py", "landing_renderer.py",
     "landing_runtime.py", "landing_service.py", "landing_http.py", "landing_backup.py",
     "landing_media.py", "landing_sse.py", "landing_publication_cli.py",
-    "landing_host_config.py", "resources/landing_pdf_worker.py",
+    "landing_host_config.py", "resources/landing_pdf_worker.py", "resources/landing_pdf_pages_worker.py",
     "landing_observation.py", "landing_failover_contracts.py",
 ))
 GROUPS = {

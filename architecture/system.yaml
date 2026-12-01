@@ -3690,6 +3690,7 @@
         "factory/src/getzilla_factory/shared_landing_contracts.py",
         "factory/src/getzilla_factory/shared_landing_control.py",
         "factory/src/getzilla_factory/resources/landing-normalization-draft.v1.schema.json",
+        "factory/src/getzilla_factory/resources/landing_pdf_pages_worker.py",
         "factory/src/getzilla_factory/resources/landing_pdf_worker.py",
         "factory/contracts/jsonschema/landing-provider-observation.v1.schema.json",
         "factory/contracts/jsonschema/landing-backend-capability.v1.schema.json",

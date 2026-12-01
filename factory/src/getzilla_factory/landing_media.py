@@ -12,15 +12,19 @@ import subprocess
 import sys
 import time
 
-from .landing_contracts import strict_json_object
+from .landing_contracts import LandingContractError, strict_json_object
 from .landing_normalizer import normalize_landing_text
 
 
 PDF_WORKER = Path(__file__).resolve().parent / "resources/landing_pdf_worker.py"
 PDF_DECODER_DIGEST = hashlib.sha256(PDF_WORKER.read_bytes()).hexdigest()
+PDF_PAGES_WORKER = PDF_WORKER.with_name("landing_pdf_pages_worker.py")
+PDF_PAGES_DECODER_DIGEST = "a2f648bbb86060022205e957fa887e5b53d88c6295c8b7926e14b2401787e6f7"
 PDF_PYPDF_VERSION = "6.21.4"
 MAX_AUDIO_BASE64_BYTES = 10_000_000
 MAX_IMAGE_BYTES = 20 * 1_048_576
+_PDF_WORKER_ERRORS = frozenset({"pdf_encrypted", "pdf_page_limit", "pdf_empty_or_scanned", "pdf_text_limit",
+                                "pdf_parser_unavailable", "pdf_sandbox_unavailable", "pdf_invalid"})
 
 
 class LandingMediaError(RuntimeError):
@@ -54,13 +58,13 @@ def prepare_landing_media(source, blob):
     raise LandingMediaError("http_media_unsupported")
 
 
-def extract_pdf_text(payload: bytes) -> str:
+def _run_pdf_worker(payload: bytes, worker: Path, worker_digest: str) -> bytes:
     if not isinstance(payload, bytes) or not 1 <= len(payload) <= 20 * 1_048_576:
         raise LandingMediaError("pdf_input_limit")
-    if hashlib.sha256(PDF_WORKER.read_bytes()).hexdigest() != PDF_DECODER_DIGEST:
+    if hashlib.sha256(worker.read_bytes()).hexdigest() != worker_digest:
         raise LandingMediaError("pdf_decoder_drift")
     process = subprocess.Popen(
-        (str(Path(sys.executable).absolute()), "-B", "-I", str(PDF_WORKER)),
+        (str(Path(sys.executable).absolute()), "-B", "-I", str(worker)),
         cwd="/", env={"PATH": "/usr/bin:/bin", "LANG": "C.UTF-8", "LC_ALL": "C.UTF-8"},
         stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
         start_new_session=True, close_fds=True,
@@ -115,15 +119,48 @@ def extract_pdf_text(payload: bytes) -> str:
             raise LandingMediaError("pdf_decoder_timeout") from None
         if code != 0:
             raise LandingMediaError("pdf_decoder_unavailable")
-        document = strict_json_object(bytes(output), maximum=131_072)
-        if set(document) == {"schema_version", "error"} and document["schema_version"] == 1:
-            reason = document["error"]
-            if reason in {"pdf_encrypted", "pdf_page_limit", "pdf_empty_or_scanned", "pdf_text_limit",
-                          "pdf_parser_unavailable", "pdf_sandbox_unavailable", "pdf_invalid"}:
-                raise LandingMediaError(reason)
-        if set(document) != {"schema_version", "text"} or document["schema_version"] != 1:
+        return bytes(output)
+
+
+def extract_pdf_text(payload: bytes) -> str:
+    output = _run_pdf_worker(payload, PDF_WORKER, PDF_DECODER_DIGEST)
+    document = strict_json_object(output, maximum=131_072)
+    if set(document) == {"schema_version", "error"} and document["schema_version"] == 1:
+        reason = document["error"]
+        if reason in _PDF_WORKER_ERRORS:
+            raise LandingMediaError(reason)
+    if set(document) != {"schema_version", "text"} or document["schema_version"] != 1:
+        raise LandingMediaError("pdf_decoder_protocol")
+    text = document["text"]
+    if not isinstance(text, str):
+        raise LandingMediaError("pdf_decoder_protocol")
+    return normalize_landing_text("text", text.encode("utf-8"))
+
+
+def extract_pdf_pages(payload: bytes) -> tuple[str, ...]:
+    """Return page text in source order, including empty pages."""
+    output = _run_pdf_worker(payload, PDF_PAGES_WORKER, PDF_PAGES_DECODER_DIGEST)
+    try:
+        document = strict_json_object(output, maximum=131_072)
+    except (ValueError, RecursionError):
+        raise LandingMediaError("pdf_decoder_protocol") from None
+    version = document.get("schema_version")
+    if type(version) is not int or version != 2:
+        raise LandingMediaError("pdf_decoder_protocol")
+    if set(document) == {"schema_version", "error"}:
+        reason = document["error"]
+        if type(reason) is str and reason in _PDF_WORKER_ERRORS:
+            raise LandingMediaError(reason)
+    if set(document) != {"schema_version", "pages"}:
+        raise LandingMediaError("pdf_decoder_protocol")
+    pages = document["pages"]
+    if type(pages) is not list or not 1 <= len(pages) <= 100 or any(type(page) is not str for page in pages):
+        raise LandingMediaError("pdf_decoder_protocol")
+    try:
+        text = "\n".join(pages).encode("utf-8")
+        if len(text) + 1 > 65_536:
             raise LandingMediaError("pdf_decoder_protocol")
-        text = document["text"]
-        if not isinstance(text, str):
-            raise LandingMediaError("pdf_decoder_protocol")
-        return normalize_landing_text("text", text.encode("utf-8"))
+        normalize_landing_text("text", text)
+    except (UnicodeError, LandingContractError):
+        raise LandingMediaError("pdf_decoder_protocol") from None
+    return tuple(pages)
