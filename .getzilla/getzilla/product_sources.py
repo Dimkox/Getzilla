@@ -28,6 +28,59 @@ def _digest(payload: bytes) -> str:
     return sha256(payload).hexdigest()
 
 
+def observe_native_sources(root, data, requirements, relative):
+    """Validate the native source cut and hold any supplemental source bytes."""
+    from .requirements_intake import IntakeError
+
+    for source in data["sources"]:
+        if source["uri"] != "native:" + relative or source["locator"]["path"] != relative:
+            raise IntakeError("unsupported_source_acl")
+        if source["sha256"] != _digest(requirements) or source["locator"]["end"] > len(requirements.splitlines()):
+            raise IntakeError("stale_source")
+    if any(row["operation"] != "develop" or row["resource"] != "repository" for row in data["permissions"]):
+        raise IntakeError("unsupported_permission_contract")
+    if "supplemental_source" not in data:
+        return None
+
+    from ._policy_legacy import (
+        DEFAULT_CONTROL_PLANE, DEFAULT_PROTECTED, DEFAULT_SECRET_READ,
+        _configured_patterns, _secret_path_match,
+    )
+    from .architecture import ArchitectureError
+    from .architecture_diff import _GitOperation, _git_blob, _git_blob_entry, _head_commit
+    from .source_admission import sensitive_class
+    from .workflow_inputs import _read_regular
+    from .workflow_storage import _strict_json
+
+    source = data["supplemental_source"]
+    path = source["path"]
+    raw = _read_regular(root, '.getzilla/config/policy.json', limit=262144)
+    if _digest(raw) != data["policy"]["digest"]:
+        raise IntakeError("stale_policy")
+    config = _strict_json(raw, limit=262144)
+    policies = (("control_plane_paths", DEFAULT_CONTROL_PLANE),
+                ("protected_paths", DEFAULT_PROTECTED), ("secret_read_paths", DEFAULT_SECRET_READ))
+    for key, defaults in policies:
+        if _secret_path_match(path, defaults + _configured_patterns(config, key, defaults)):
+            raise IntakeError("unsupported_source_acl")
+    if sensitive_class(path, allow_examples=False) is not None:
+        raise IntakeError("unsupported_source_acl")
+
+    try:
+        with _GitOperation(root) as scope:
+            head = _head_commit(root, _scope=scope)
+            pinned = _git_blob_entry(root, source["commit"], path, _scope=scope)
+            if (pinned is None or pinned[1] > MAX_SOURCE_BYTES or
+                    _git_blob_entry(root, head, path, _scope=scope) != pinned):
+                raise IntakeError("stale_supplemental_source")
+            payload = _git_blob(root, head, path, required=True, _scope=scope)
+            if _digest(payload) != source["sha256"] or _head_commit(root, _scope=scope) != head:
+                raise IntakeError("stale_supplemental_source")
+    except ArchitectureError:
+        raise IntakeError("stale_supplemental_source") from None
+    return payload
+
+
 def _line_locator(source):
     return [{"kind": "lines", "start": source.start, "end": source.end}]
 
@@ -267,11 +320,26 @@ def _previous_native_refs(root, package, route, stored, cut, sources):
     return previous
 
 
-def project_committed_product_sources(root, package, route, stored, cut, data, requirements):
+def project_committed_product_sources(root, package, route, stored, cut, data, requirements, supplemental=None):
     """Project source changes from the current state and its authenticated predecessors."""
     previous = _previous_native_refs(root, package, route, stored, cut, data["sources"])
-    return project_native_product_sources(route["task"], data["sources"], data["requirements"], requirements,
-                                          previous_refs=previous)
+    bundle = project_native_product_sources(route["task"], data["sources"], data["requirements"], requirements,
+                                            previous_refs=previous)
+    if supplemental is not None:
+        source = data["supplemental_source"]
+        end = max(1, len(supplemental.splitlines())) if source["media_type"] in NativeTextAdapter.media_types else 1
+        candidate = SourceInput(source["id"], source["media_type"], supplemental, 1, end,
+                                source["sha256"], source["commit"])
+        projection = collect_product_sources(route["task"], [candidate], include_content=False)["sources"][0]
+        projection["mapping_current"] = False
+        criteria = {criterion for requirement in data["requirements"]
+                    if requirement["id"] in source["requirement_ids"]
+                    for criterion in requirement["criterion_ids"]}
+        bundle["supplemental_source"] = {
+            "path": source["path"], "commit": source["commit"], "projection": projection,
+            "requirement_ids": source["requirement_ids"], "criterion_ids": sorted(criteria),
+        }
+    return bundle
 
 
 def project_native_product_sources(original_goal, sources, obligations, requirements, *, previous_refs=None):

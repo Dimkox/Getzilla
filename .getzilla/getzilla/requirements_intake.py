@@ -7,6 +7,7 @@ from __future__ import annotations
 import copy
 import hashlib
 import itertools
+import re
 from dataclasses import dataclass
 from pathlib import PurePosixPath
 from typing import Any
@@ -89,12 +90,56 @@ def safe_path(value: str) -> bool:
                 all(part not in {'.', '..'} for part in parts) and str(PurePosixPath(value)) == value)
 
 
+def _validate_supplemental_source(source, data):
+    from .fsx import ComponentStateError, path_parts
+
+    fields = {'id', 'path', 'commit', 'sha256', 'media_type', 'requirement_ids'}
+    if not isinstance(source, dict) or set(source) != fields:
+        raise IntakeError('invalid_supplemental_source')
+    patterns = {
+        'id': r'[A-Za-z0-9_.:/-]{1,128}',
+        'commit': r'[0-9a-f]{40}|[0-9a-f]{64}',
+        'sha256': r'[0-9a-f]{64}',
+        'media_type': r'[a-z0-9][a-z0-9.+-]{0,62}/[a-z0-9][a-z0-9.+-]{0,62}',
+    }
+    if any(not isinstance(source[key], str) or re.fullmatch(pattern, source[key]) is None
+           for key, pattern in patterns.items()):
+        raise IntakeError('invalid_supplemental_source')
+    if source['media_type'] == 'text/markdown':
+        raise IntakeError('invalid_supplemental_source')
+    path = source['path']
+    if (not isinstance(path, str) or path not in data['scope'] or not safe_path(path)
+            or any(ord(char) == 127 or char in '*?[]' for char in path)):
+        raise IntakeError('unsupported_source_acl')
+    try:
+        path_parts(path)
+    except ComponentStateError:
+        raise IntakeError('unsupported_source_acl') from None
+    links = source['requirement_ids']
+    requirement_ids = {row['id'] for row in data['requirements']}
+    if (not isinstance(links, list) or not 1 <= len(links) <= len(requirement_ids)
+            or any(not isinstance(link, str) or link not in requirement_ids for link in links)
+            or len(set(links)) != len(links)
+            or any(row['id'] == source['id'] for row in data['sources'])):
+        raise IntakeError('unresolved_reference')
+
+
 def validate_intake(value: object) -> dict:
     from . import STACK_DIR
     try:
         # Reuse the native byte, depth, node, string and nonfinite bounds.
         value = _strict_json(canonical_json(value), limit=MAX_SOURCE_BYTES)
+        version_two = isinstance(value, dict) and value.get('version') == 2 and type(value['version']) is int
+        if version_two:
+            if 'supplemental_source' not in value:
+                raise IntakeError('invalid_supplemental_source')
+            supplemental = value.pop('supplemental_source')
+            value['version'] = 1
         validate_schema(value, load_schema(STACK_DIR.parent / 'schemas/requirement-intake-v1.schema.json'))
+        if version_two:
+            _validate_supplemental_source(supplemental, value)
+            value['version'] = 2
+            value['supplemental_source'] = supplemental
         if 'intake' in value['spec']:
             raise IntakeError('substantive_backreference')
         _validate_document(value['spec'], gate=False)

@@ -3,6 +3,7 @@ import copy
 import hashlib
 import json
 import shutil
+import subprocess
 import sys
 import unittest
 from unittest.mock import patch
@@ -47,6 +48,161 @@ class PublicationTests(unittest.TestCase):
 
     def publish(self, root, intent):
         return prepare_intake(root, intent, expected_cut_digest=None, expected_state_digest='0'*64)
+
+    def supplemental_fixture(self, root):
+        package, intent = self.fixture(root)
+        path = 'source.diagram'
+        content = b'fixture diagram with no native adapter'
+        (root / path).write_bytes(content)
+        commit = self.commit_source(root, path)
+        data = intent['snapshot']
+        data['version'] = 2
+        data['scope'] = [*data['scope'], path]
+        data['supplemental_source'] = {
+            'id': 'diagram-fixture', 'path': path, 'commit': commit,
+            'sha256': hashlib.sha256(content).hexdigest(),
+            'media_type': 'application/x-fixture-diagram',
+            'requirement_ids': [data['requirements'][0]['id']],
+        }
+        return package, intent
+
+    @staticmethod
+    def commit_source(root, path):
+        subprocess.run(['git', 'add', '--', path], cwd=root, check=True)
+        subprocess.run(['git', 'commit', '-qm', 'Commit scoped source'], cwd=root, check=True)
+        return subprocess.check_output(['git', 'rev-parse', 'HEAD'], cwd=root, text=True).strip()
+
+    def test_supplemental_source_publication_cli_returns_advisory_metadata(self):
+        from tests.test_workflow_artifacts_cli import _run_cli_process
+        with project_copy(git=True) as root:
+            package, intent = self.supplemental_fixture(root)
+            descriptor = intent['snapshot']['supplemental_source']
+            request = package / 'request.json'
+            request.write_text(json.dumps(intent))
+            args = ['intake', 'apply', '--request', request.relative_to(root).as_posix(),
+                    '--expected-cut', 'none', '--expected-state', '0' * 64]
+            code, output = _run_cli_process(str(root), args)
+            self.assertEqual(code, 0, output)
+            published = json.loads(output)
+            code, output = _run_cli_process(str(root), args)
+            self.assertEqual(code, 0, output)
+            self.assertEqual(json.loads(output), published)
+            code, output = _run_cli_process(str(root), ['intake', 'inspect', '--product-sources'])
+            self.assertEqual(code, 0, output)
+            supplemental = json.loads(output)['product_sources']['supplemental_source']
+            self.assertEqual(supplemental['path'], descriptor['path'])
+            self.assertEqual(supplemental['commit'], descriptor['commit'])
+            self.assertEqual(supplemental['requirement_ids'], descriptor['requirement_ids'])
+            self.assertEqual(supplemental['criterion_ids'], intent['snapshot']['requirements'][0]['criterion_ids'])
+            projection = supplemental['projection']
+            self.assertEqual(projection['read_status'], 'unsupported')
+            self.assertFalse(projection['authority'])
+            self.assertFalse(projection['adapter_candidate']['receipt_eligible'])
+            self.assertEqual(projection['adapter_candidate']['snapshot_digest'], descriptor['sha256'])
+            self.assertNotIn('extracted_content', projection)
+            self.assertNotIn('fixture diagram with no native adapter', output)
+
+    def test_supplemental_source_recovers_once_and_rejects_changed_replays(self):
+        from getzilla import intake_publication as publisher
+        from tests.test_workflow_artifacts_cli import _run_cli_process
+        with project_copy(git=True) as root:
+            _, intent = self.supplemental_fixture(root)
+            source = intent['snapshot']['supplemental_source']
+
+            def interrupt(point):
+                if point == 'pending':
+                    raise RuntimeError('interrupted')
+
+            with patch.object(publisher, '_boundary', side_effect=interrupt), self.assertRaises(RuntimeError):
+                self.publish(root, intent)
+            pending = state.require_route_owner(root)['context']['intake']['pending']
+            (root / 'unrelated.txt').write_text('Unrelated commit')
+            self.commit_source(root, 'unrelated.txt')
+            recovered = recover_intake(root, pending['publication_id'])
+            self.assertEqual(self.publish(root, intent), recovered)
+            first = read_intake_cut(root)
+            self.assertEqual(first['cut'], recovered['cut'])
+            changed = copy.deepcopy(intent)
+            changed['snapshot']['supplemental_source']['media_type'] = 'application/x-different'
+            with self.assertRaisesRegex(IntakeError, 'event_collision'):
+                self.publish(root, changed)
+            changed = copy.deepcopy(intent)
+            changed['snapshot']['identity']['authority_epoch'] += 1
+            with self.assertRaisesRegex(IntakeError, 'intake_task_epoch_mismatch'):
+                self.publish(root, changed)
+            new_bytes = b'Changed committed bytes'
+            (root / source['path']).write_bytes(new_bytes)
+            new_commit = self.commit_source(root, source['path'])
+            with self.assertRaisesRegex(IntakeError, 'stale_supplemental_source'):
+                recover_intake(root, pending['publication_id'])
+            code, output = _run_cli_process(str(root), ['intake', 'inspect', '--product-sources'])
+            self.assertEqual(code, 1, output)
+            self.assertEqual(json.loads(output)['error'], 'stale_supplemental_source')
+            replacement = copy.deepcopy(intent)
+            replacement['event']['id'] = 'updated-source'
+            replacement['snapshot']['supplemental_source'].update(
+                commit=new_commit, sha256=hashlib.sha256(new_bytes).hexdigest(),
+            )
+            result = prepare_intake(root, replacement, first['cut_digest'], recovered['cut']['M'])
+            code, output = _run_cli_process(str(root), ['intake', 'inspect', '--product-sources'])
+            self.assertEqual(code, 0, output)
+            updated = json.loads(output)
+            self.assertEqual(updated['cut'], result['cut'])
+            supplemental = updated['product_sources']['supplemental_source']
+            self.assertEqual(supplemental['commit'], new_commit)
+            self.assertEqual(supplemental['projection']['adapter_candidate']['snapshot_digest'],
+                             replacement['snapshot']['supplemental_source']['sha256'])
+
+    def test_supplemental_source_rejects_unscoped_or_unsafe_paths_before_git(self):
+        with project_copy(git=True) as root:
+            _, intent = self.supplemental_fixture(root)
+            with patch('getzilla.architecture_diff._git_blob_entry') as entry:
+                for path, scoped in (('not-in-scope.txt', False), ('secrets/fixture.txt', True),
+                                     ('.getzilla/config/policy.json', True)):
+                    with self.subTest(path=path):
+                        changed = copy.deepcopy(intent)
+                        data = changed['snapshot']
+                        data['supplemental_source']['path'] = path
+                        if scoped:
+                            data['scope'].append(path)
+                        with self.assertRaisesRegex(IntakeError, 'unsupported_source_acl'):
+                            self.publish(root, changed)
+                changed = copy.deepcopy(intent)
+                changed['snapshot']['supplemental_source']['requirement_ids'] = ['REQ-999']
+                with self.assertRaisesRegex(IntakeError, 'unresolved_reference'):
+                    self.publish(root, changed)
+                changed = copy.deepcopy(intent)
+                changed['snapshot']['version'] = 1
+                with self.assertRaisesRegex(IntakeError, 'invalid_intake'):
+                    self.publish(root, changed)
+                changed = copy.deepcopy(intent)
+                del changed['snapshot']['supplemental_source']
+                with self.assertRaisesRegex(IntakeError, 'invalid_supplemental_source'):
+                    self.publish(root, changed)
+                entry.assert_not_called()
+            self.assertEqual(read_intake_cut(root)['status'], 'not_run')
+
+    def test_supplemental_source_requires_exact_digest_and_regular_git_blob(self):
+        with project_copy(git=True) as root:
+            _, intent = self.supplemental_fixture(root)
+            wrong = copy.deepcopy(intent)
+            wrong['snapshot']['supplemental_source']['sha256'] = '0' * 64
+            with self.assertRaisesRegex(IntakeError, 'stale_supplemental_source'):
+                self.publish(root, wrong)
+            source = intent['snapshot']['supplemental_source']
+            target = b'source.diagram'
+            blob = subprocess.check_output(['git', 'hash-object', '-w', '--stdin'], cwd=root, input=target).decode().strip()
+            subprocess.run(['git', 'update-index', '--add', '--cacheinfo', f'120000,{blob},link.diagram'],
+                           cwd=root, check=True)
+            subprocess.run(['git', 'commit', '-qm', 'Commit a Git symlink'], cwd=root, check=True)
+            commit = subprocess.check_output(['git', 'rev-parse', 'HEAD'], cwd=root, text=True).strip()
+            source.update(path='link.diagram', commit=commit, sha256=hashlib.sha256(target).hexdigest())
+            intent['snapshot']['scope'].append('link.diagram')
+            with patch('getzilla.architecture_diff._git_blob') as blob_read:
+                with self.assertRaisesRegex(IntakeError, 'stale_supplemental_source'):
+                    self.publish(root, intent)
+                blob_read.assert_not_called()
+            self.assertEqual(read_intake_cut(root)['status'], 'not_run')
 
     def test_real_native_ack_and_committed_cut_recompute_ready(self):
         with project_copy() as root:

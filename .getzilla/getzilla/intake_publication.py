@@ -1,7 +1,7 @@
 """Native intake publication: pending latch, exact CAS/ACK and one commit cut.
 
-Only owned native package requirements are supported here. External source ACL,
-human decisions and provider operations require their real adapters (Task5).
+Supports owned native package requirements and one scoped Git source.
+External source ACL, human decisions and provider operations use separate adapters.
 """
 from __future__ import annotations
 
@@ -151,6 +151,8 @@ def _request(value, *, native_stamp=None):
 
 
 def _inputs(root, route, data, requirements):
+    from .product_sources import observe_native_sources
+
     if data['identity'] != native_identity(root,route):
         raise IntakeError('intake_task_epoch_mismatch')
     policy = native_policy(root)
@@ -160,13 +162,7 @@ def _inputs(root, route, data, requirements):
         raise IntakeError('required_decision_cannot_be_disabled')
     package = _package(root,route)
     relative = (package/'requirements.md').relative_to(root).as_posix()
-    for source in data['sources']:
-        if source['uri'] != 'native:'+relative or source['locator']['path'] != relative:
-            raise IntakeError('unsupported_source_acl')
-        if source['sha256'] != _hash(requirements) or source['locator']['end'] > len(requirements.splitlines()):
-            raise IntakeError('stale_source')
-    if any(row['operation'] != 'develop' or row['resource'] != 'repository' for row in data['permissions']):
-        raise IntakeError('unsupported_permission_contract')
+    return observe_native_sources(root, data, requirements, relative)
 
 
 def _budget(root, package, data, intent_raw, prior):
@@ -234,7 +230,7 @@ def read_intake_cut(root, *, include_product_sources=False, _trace_requirement_i
         if projection['draft_digest'] != cut['D'] or stored['projection'] != projection:
             raise IntakeError('intake_draft_mismatch')
         documents = package_documents(root,route)
-        _inputs(root,route,data,documents['requirements'])
+        supplemental = _inputs(root,route,data,documents['requirements'])
         binding = context_binding(root,route)
         a = digest({'ack':route['context']['last_ack'],'mirror':documents['state'].get('scope_ack')},'native-ack-v1')
         observed = {'D':projection['draft_digest'],'S':binding['spec_digest'],'R':binding['requirements_digest'],'A':a,'C':binding['digest']}
@@ -254,7 +250,8 @@ def read_intake_cut(root, *, include_product_sources=False, _trace_requirement_i
             raise IntakeError('intake_withdrawn')
         if include_product_sources:
             from .product_sources import project_committed_product_sources
-            sources = project_committed_product_sources(root,package,route,stored,cut,data,documents['requirements'])
+            sources = project_committed_product_sources(root,package,route,stored,cut,data,documents['requirements'],
+                                                        supplemental)
         if _trace_requirement_id is not None:
             from .product_sources import project_native_requirement_trace
             trace = project_native_requirement_trace(data, assessment, documents['requirements'], route['task'],
