@@ -106,11 +106,11 @@
       "id": "CONTROL_PLANE",
       "risk": "medium",
       "paths": [
-        "agents.md",
-        "claude.md",
-        "gemini.md",
-        "qwen.md",
-        "**/skill.md",
+        "**/AGENTS.md",
+        "**/CLAUDE.md",
+        "**/GEMINI.md",
+        "**/QWEN.md",
+        "**/SKILL.md",
         ".agents/**",
         ".claude/**",
         ".codex/**",
@@ -118,7 +118,11 @@
         ".grok/**",
         ".qwen/**",
         ".cursor/**",
-        ".getzilla/**"
+        ".getzilla/agents/**",
+        ".getzilla/cursor-rules/**",
+        ".getzilla/hooks/**",
+        ".getzilla/config/hooks.json",
+        ".getzilla/config/codex-hooks.json"
       ]
     },
     {
@@ -147,7 +151,54 @@
         ".getzilla/config/diff-risk-rules.json",
         ".getzilla/config/routing.json",
         ".getzilla/getzilla/review_plan.py",
-        ".getzilla/getzilla/diff_risk.py"
+        ".getzilla/getzilla/diff_risk.py",
+        ".getzilla/config/risk-terms/**"
+      ]
+    },
+    {
+      "id": "ADMISSION",
+      "risk": "high",
+      "paths": [
+        "**/grant_*",
+        "**/*admission*",
+        "**/*native_access*",
+        "**/*protected_write*",
+        "**/*workspace_lease*",
+        "**/*operational_policy*",
+        "**/*local_grant_identity*",
+        "**/*lease_recovery*"
+      ]
+    },
+    {
+      "id": "GATE",
+      "risk": "high",
+      "paths": [
+        ".getzilla/getzilla/verification*.py",
+        ".getzilla/getzilla/light_lane.py",
+        ".getzilla/getzilla/router.py",
+        ".getzilla/getzilla/receipts.py",
+        ".getzilla/getzilla/quality_gates.py",
+        ".getzilla/getzilla/ci_gate.py",
+        ".getzilla/getzilla/human_gates.py",
+        ".getzilla/getzilla/git_ranges.py",
+        ".getzilla/getzilla/git_binding_guard.py",
+        ".getzilla/getzilla/python_test_runner.py",
+        ".getzilla/config/quality-profiles/**",
+        ".getzilla/sast/**",
+        "scripts/getzilla_verify.py",
+        "scripts/getzilla_gate.py",
+        "scripts/getzilla_route.py",
+        "scripts/getzilla_approve.py"
+      ]
+    },
+    {
+      "id": "SPEND",
+      "risk": "high",
+      "paths": [
+        "**/*cost_guard*",
+        "**/*task_budget*",
+        "**/*economics_*",
+        ".getzilla/config/cost-providers.json"
       ]
     }
   ],
@@ -173,11 +224,11 @@
       "**/*.rst"
     ],
     "deny": [
-      "agents.md",
-      "claude.md",
-      "gemini.md",
-      "qwen.md",
-      "**/skill.md",
+      "**/AGENTS.md",
+      "**/CLAUDE.md",
+      "**/GEMINI.md",
+      "**/QWEN.md",
+      "**/SKILL.md",
       "docs/bitrix-local-agents.md",
       "**/evidence/historical-*/**",
       ".agents/**",
@@ -200,6 +251,9 @@
         "MONEY_PATH",
         "SECRET_PATH",
         "ARCHITECTURE_SECRET_NODE",
+        "ADMISSION",
+        "SPEND",
+        "GATE",
         "CONTROL_PLANE",
         "RISK_POLICY"
       ]

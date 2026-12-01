@@ -46,6 +46,13 @@ class ReviewPlanTests(unittest.TestCase):
         from getzilla.review_plan import reconcile_route
         return reconcile_route(self.root)
 
+    def assess(self):
+        from getzilla.git_ranges import GitRangeBase, GitRangeSelection
+        from getzilla.review_plan import assess
+
+        selection = GitRangeSelection(bases=[GitRangeBase('route', 'fixture', self.base, self.base)])
+        return assess(self.root, None, selection)
+
     def test_exact_diff_plan_is_invariant_under_prompt_language_and_risk_words(self):
         self.write('app.py', 'value = 2\n' * 60)
         self.commit()
@@ -78,6 +85,169 @@ class ReviewPlanTests(unittest.TestCase):
                 self.assertTrue(stop_agent(self.root, expected, expected, generation=worker['generation'], final=True))
                 self.base = git(self.root, 'rev-parse', 'HEAD')
                 git(self.root, 'update-ref', 'refs/remotes/origin/main', self.base)
+
+    def test_matrix_paths_select_exact_risk_and_security_audit(self):
+        zones = {
+            'ADMISSION': (
+                'GRANT_record.py',
+                'adaptive-trust-ci/service/admission_check.py',
+                'native_access.go',
+                'scripts/getzilla_protected_write.py',
+                'nested/workspace_lease.py',
+                'nested/operational_policy.py',
+                'nested/local_grant_identity.py',
+                'nested/lease_recovery.py',
+            ),
+            'SPEND': (
+                '.getzilla/getzilla/cost_guard.py',
+                'scripts/getzilla_task_budget.py',
+                'nested/getzilla_economics_snapshot.py',
+                '.getzilla/config/cost-providers.json',
+            ),
+            'GATE': (
+                '.getzilla/getzilla/verification.py',
+                '.getzilla/getzilla/verification_scope.py',
+                '.getzilla/getzilla/light_lane.py',
+                '.getzilla/getzilla/router.py',
+                '.getzilla/getzilla/receipts.py',
+                '.getzilla/getzilla/quality_gates.py',
+                '.getzilla/getzilla/ci_gate.py',
+                '.getzilla/getzilla/human_gates.py',
+                '.getzilla/getzilla/git_ranges.py',
+                '.getzilla/getzilla/git_binding_guard.py',
+                '.getzilla/getzilla/python_test_runner.py',
+                '.getzilla/config/quality-profiles/custom.json',
+                '.getzilla/sast/README.md',
+                '.getzilla/sast/rule.yml',
+                'scripts/getzilla_verify.py',
+                'scripts/getzilla_gate.py',
+                'scripts/getzilla_route.py',
+                'scripts/getzilla_approve.py',
+            ),
+            'CONTROL_PLANE': (
+                'AGENTS.md', 'nested/agents.MD', 'nested/CLAUDE.md', 'nested/GEMINI.md',
+                'nested/QWEN.md', 'nested/SKILL.md',
+                '.agents/rule.txt', '.claude/rule.txt', '.codex/rule.txt', '.gemini/rule.txt',
+                '.grok/rule.txt', '.qwen/rule.txt', '.cursor/rule.txt',
+                '.getzilla/agents/rule.txt', '.getzilla/cursor-rules/rule.txt',
+                '.getzilla/hooks/rule.py', '.getzilla/config/hooks.json', '.getzilla/config/codex-hooks.json',
+            ),
+            'RISK_POLICY': ('.getzilla/config/risk-terms/synonyms.json',),
+        }
+        for rule, paths in zones.items():
+            severity = 'medium' if rule == 'CONTROL_PLANE' else 'high'
+            profile = 'standard' if severity == 'medium' else 'full'
+            for path in paths:
+                with self.subTest(path=path):
+                    self.write(path, 'value = 1\n')
+                    self.commit()
+                    assessment = self.assess()['risk_assessment']
+                    self.assertEqual(assessment['status'], 'complete', assessment['gaps'])
+                    self.assertEqual(assessment['reasons'], [{'rule': rule, 'path': path, 'risk': severity}])
+                    self.assertEqual((assessment['risk'], assessment['profile_candidate']), (severity, profile))
+                    self.assertEqual(assessment['categories'], ['security'])
+                self.advance_base()
+
+    def advance_base(self):
+        self.base = git(self.root, 'rev-parse', 'HEAD')
+        git(self.root, 'update-ref', 'refs/remotes/origin/main', self.base)
+
+    def test_installed_policy_leaves_unrelated_harness_low(self):
+        harmless = (
+            '.getzilla/getzilla/route_display.py', '.getzilla/getzilla/retained_grant_log.py',
+            '.getzilla/getzilla/admit_text.py', '.getzilla/getzilla/economics.py',
+            '.getzilla/config/cost-provider.json',
+        )
+        for path in harmless:
+            self.write(path, 'value = 1\n')
+        self.commit()
+        assessment = self.assess()['risk_assessment']
+        self.assertEqual(assessment['status'], 'complete', assessment['gaps'])
+        self.assertEqual((assessment['risk'], assessment['profile_candidate']), ('low', 'standard'))
+        self.assertEqual((assessment['reasons'], assessment['categories']), ([], []))
+
+    def test_installed_policy_protects_helpers_used_by_high_risk_callers(self):
+        helper = 'fixture_helper.py'
+        self.write(helper, 'def sample():\n    return 1\n')
+        for rule, caller in (('ADMISSION', 'scripts/getzilla_protected_write.py'),
+                             ('SPEND', 'scripts/getzilla_task_budget.py')):
+            with self.subTest(rule=rule):
+                self.write(caller, 'from fixture_helper import sample\nvalue = sample()\n')
+                self.commit()
+                self.advance_base()
+                self.write(helper, 'def sample():\n    return 2\n')
+                self.commit()
+                assessment = self.assess()['risk_assessment']
+                self.assertEqual(assessment['status'], 'complete')
+                self.assertEqual(assessment['risk'], 'medium')
+                self.assertEqual(assessment['reasons'], [
+                    {'rule': f'DEPENDENT_IN_HIGH_RISK_PATH:{rule}:{caller}', 'path': helper, 'risk': 'medium'},
+                ])
+                self.assertEqual(assessment['categories'], ['security'])
+            git(self.root, 'rm', '-q', caller)
+            self.write(helper, 'def sample():\n    return 1\n')
+            self.commit()
+            self.advance_base()
+
+    def test_configured_and_default_audit_mappings_match_the_approved_categories(self):
+        from getzilla.review_plan import _audits
+
+        expected = {
+            'security': {'minimum_risk': 'medium', 'rules': [
+                'AUTH_PATH', 'MONEY_PATH', 'SECRET_PATH', 'ARCHITECTURE_SECRET_NODE',
+                'ADMISSION', 'SPEND', 'GATE', 'CONTROL_PLANE', 'RISK_POLICY',
+            ]},
+            'data': {'minimum_risk': 'medium', 'rules': [
+                'DATA_MIGRATION', 'DATA_SCHEMA', 'ARCHITECTURE_RESTRICTED_NODE',
+            ]},
+            'release': {'minimum_risk': 'medium', 'rules': ['DEPENDENCY_OR_CI', 'RELEASE_PATH']},
+        }
+        configured = json.loads((self.root / '.getzilla/config/diff-risk-rules.json').read_text())
+        for policy in (_audits(configured), _audits({})):
+            self.assertEqual(set(policy), set(expected))
+            for category, contract in expected.items():
+                with self.subTest(category=category):
+                    self.assertEqual(policy[category]['minimum_risk'], contract['minimum_risk'])
+                    self.assertCountEqual(policy[category]['rules'], contract['rules'])
+
+    def test_installed_baseline_keeps_protection_when_candidate_deletes_rule(self):
+        from getzilla.review_plan import RULE_PATH
+
+        protected = 'nested/grant_ledger.py'
+        self.write(protected, 'value = 1\n')
+        self.commit()
+        self.advance_base()
+        rules = json.loads((self.root / RULE_PATH).read_text())
+        rules['rules'] = [rule for rule in rules['rules'] if rule['id'] not in {'RISK_POLICY', 'ADMISSION'}]
+        rules['audits']['security']['rules'] = ['AUTH_PATH']
+        self.write(RULE_PATH, json.dumps(rules))
+        self.write(protected, 'value = 2\n')
+        self.commit()
+        self.route()
+        result = self.reconcile()
+        assessment = result['risk_assessment']
+        self.assertEqual((assessment['status'], result['risk'], assessment['profile_candidate']),
+                         ('complete', 'high', 'full'))
+        self.assertIn({'rule': 'RISK_POLICY', 'path': RULE_PATH, 'risk': 'high'}, assessment['reasons'])
+        self.assertIn({'rule': 'ADMISSION', 'path': protected, 'risk': 'high'}, assessment['reasons'])
+        self.assertEqual(assessment['categories'], ['security'])
+        self.assertEqual(result['review_agents'], ['code_reviewer', 'security_reviewer'])
+
+    def test_parse_gap_and_invalid_committed_policy_assess_high_and_incomplete(self):
+        from getzilla.review_plan import RULE_PATH
+
+        self.write('.getzilla/getzilla/fixture.py', 'def broken(:\n')
+        self.commit()
+        self.route()
+        assessment = self.reconcile()['risk_assessment']
+        self.assertEqual((assessment['status'], assessment['risk']), ('incomplete', 'high'))
+        self.assertIn('PARSE_INCOMPLETE:.getzilla/getzilla/fixture.py', assessment['gaps'])
+        self.write('.getzilla/getzilla/fixture.py', 'value = 1\n')
+        self.write(RULE_PATH, '{')
+        self.commit()
+        assessment = self.reconcile()['risk_assessment']
+        self.assertEqual((assessment['status'], assessment['risk']), ('incomplete', 'high'))
+        self.assertTrue(any(gap.startswith('ASSESSMENT_UNAVAILABLE:') for gap in assessment['gaps']))
 
     def test_dirty_binary_and_policy_weakening_do_not_prove_low_risk(self):
         self.route()
