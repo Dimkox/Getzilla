@@ -1351,6 +1351,7 @@ class PostgresFactoryStore:
         lock_timeout: str | None = None,
         statement_timeout: str | None = None,
         transaction_timeout: str | None = None,
+        consistent_read: bool = False,
     ):
         import psycopg
 
@@ -1361,7 +1362,12 @@ class PostgresFactoryStore:
                 statement_timeout=statement_timeout,
                 transaction_timeout=transaction_timeout,
             ) as connection:
+                if consistent_read:
+                    # Preserve the session role but end its setup transaction.
+                    connection.commit()
                 with connection.transaction(), connection.cursor() as cursor:
+                    if consistent_read:
+                        cursor.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
                     self._set_transaction_bounds(
                         cursor,
                         lock_timeout=lock_timeout,
@@ -4141,6 +4147,34 @@ class PostgresFactoryStore:
         if not row:
             raise FenceError("stale or expired fence")
         return row
+
+    def product_report(self, root: str, repository: str, target: str) -> dict:
+        from .product_lifecycle import read_product_lifecycle
+        from .product_reporting import project_product_report
+
+        with self._transaction(consistent_read=True) as cursor:
+            cursor.execute("""
+                SELECT t.intent_id,t.cost_limit_micros FROM factory.tasks t
+                JOIN factory.accepted_intents i
+                  ON i.intent_id=t.intent_id AND i.repository_id=t.repository_id
+                WHERE t.task_id=%s AND t.repository_id=%s
+            """, (root, repository))
+            identity = cursor.fetchone()
+            if identity is None:
+                raise KeyError(root)
+            intent, budget = identity
+            try:
+                lifecycle = read_product_lifecycle(cursor, root, str(intent), target, budget, max_events=1000)
+                cursor.execute("""
+                    SELECT state FROM factory.runs WHERE task_id=%s ORDER BY fence LIMIT 101
+                """, (root,))
+                states = [state for (state,) in cursor]
+                report = project_product_report(lifecycle, states[:100], attempts_complete=False)
+            except ValueError as exc:
+                raise StoreUnavailable("product report is unavailable") from exc
+            report["attempts"]["scope"] = "root_task"
+            report["attempts"]["root_history_complete"] = len(states) <= 100
+            return report
 
     def record_product_transition(
         self, lease: LeaseGrant, actor: Actor, *, expected_revision: int, kind: str,
