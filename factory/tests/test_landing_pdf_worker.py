@@ -230,6 +230,22 @@ class PdfWorkerSandboxContractTests(unittest.TestCase):
 
 
 class PdfPageProtocolTests(unittest.TestCase):
+    def test_expired_pdf_page_deadline_refuses_before_spawn(self):
+        with mock.patch.object(subprocess, "Popen") as spawn, self.assertRaises(LandingMediaError) as raised:
+            landing_media.extract_pdf_pages(b"public fixture input", absolute_deadline=0)
+        self.assertEqual(raised.exception.code, "pdf_decoder_timeout")
+        spawn.assert_not_called()
+
+    def test_pdf_page_deadline_is_rechecked_after_worker_verification(self):
+        with (
+            mock.patch.object(landing_media.time, "monotonic", side_effect=(1.0, 2.0)),
+            mock.patch.object(subprocess, "Popen") as spawn,
+            self.assertRaises(LandingMediaError) as raised,
+        ):
+            landing_media.extract_pdf_pages(b"public fixture input", absolute_deadline=2.0)
+        self.assertEqual(raised.exception.code, "pdf_decoder_timeout")
+        spawn.assert_not_called()
+
     def test_refuses_open_malformed_or_out_of_bounds_page_results(self):
         invalid_results = (
             {"schema_version": 1, "text": "legacy"},
