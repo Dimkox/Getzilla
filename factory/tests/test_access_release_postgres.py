@@ -16,6 +16,7 @@ import time
 import unittest
 from contextlib import contextmanager
 from concurrent.futures import ThreadPoolExecutor
+from dataclasses import replace
 from datetime import timedelta
 from unittest.mock import patch
 
@@ -141,6 +142,118 @@ class AccessReleasePostgresTests(unittest.TestCase):
 
     def release(self, prepared_id):
         return self.http.post('/v1/access/release', json={'prepared_id': prepared_id}, headers=self.worker_headers)
+
+    def _pdf_write_counts(self):
+        import psycopg
+
+        with psycopg.connect(DATABASE_URL) as connection:
+            return connection.execute('''SELECT
+                (SELECT count(*) FROM factory.result_sources_v1),
+                (SELECT count(*) FROM factory.next_model_request_outbox_v1),
+                (SELECT count(*) FROM factory.command_results),
+                (SELECT count(*) FROM factory.task_events)''').fetchone()
+
+    def _pdf_provenance_fixture(self):
+        import io
+
+        from pypdf import PdfReader, PdfWriter
+        from factory.tests.test_landing_pdf_worker import _single_page_pdf
+        from getzilla_factory.access_release import AccessReleaseService, LocalSourceAdapter
+        from getzilla_factory.native_access import FactoryNativeAccessHost, FactoryTaskBinding, factory_source_scope
+
+        updated = copy.deepcopy(self.policy)
+        updated['revision'] += 1
+        worker = next(actor for actor in updated['actors'] if actor['actor_id'] == 'worker')
+        worker['scopes'].remove('source:release')
+        response = self.http.post('/v1/access/authority',
+            json={'expected_revision': self.policy['revision'], 'authority': updated},
+            headers={'Authorization': 'Bearer synthetic-owned-credential-operator'})
+        self.assertEqual(response.status_code, 200, response.text)
+        self.policy = updated
+        session = self.auth.access_session(self.worker_headers['Authorization'], 'source:read')
+        self.assertNotIn('source:release', self.auth.access_authority.actor(session).scopes)
+
+        writer = PdfWriter()
+        writer.add_page(PdfReader(io.BytesIO(_single_page_pdf('PRIVATE PDF FIRST'))).pages[0])
+        writer.add_blank_page(width=200, height=200)
+        writer.add_page(PdfReader(io.BytesIO(_single_page_pdf('PRIVATE PDF LAST'))).pages[0])
+        with self.source.open('wb') as stream:
+            writer.write(stream)
+        digest = hashlib.sha256(self.source.read_bytes()).hexdigest()
+        key = self.key('a')
+        registered = {'key': key, 'version': 'v1', 'repository_id': self.task.repository_id,
+            'workspace_handle': self.execution.workspace_handle, 'relative_path': 'factory/src/owned.pdf',
+            'file': str(self.source), 'content_digest': digest}
+        service = AccessReleaseService(self.fixture.store, self.auth.access_authority,
+            LocalSourceAdapter([registered]), {'private-a': self.client})
+        baseline = self._pdf_write_counts()
+
+        def verify_read_only():
+            self.assertEqual(self._pdf_write_counts(), baseline)
+            self.assertEqual(service._prepared, {})
+            self.assertEqual(self.received, [])
+
+        self.addCleanup(verify_read_only)
+        return (FactoryNativeAccessHost(service), session,
+                FactoryTaskBinding(self.execution.lease, self.execution.packet_digest),
+                factory_source_scope(key), digest)
+
+    def test_pdf_page_provenance_uses_owned_bytes_without_release_scope(self):
+        from getzilla_factory.landing_media import PDF_PAGES_DECODER_DIGEST
+
+        host, session, workflow, scope, digest = self._pdf_provenance_fixture()
+        self.assertEqual(host.describe_pdf_pages(session, workflow, scope), {
+            'source_scope': scope, 'source_version': 'v1', 'source_sha256': digest,
+            'decoder_sha256': PDF_PAGES_DECODER_DIGEST, 'authority': False,
+            'pages': ({'page': 1, 'blank': False}, {'page': 2, 'blank': True}, {'page': 3, 'blank': False}),
+        })
+
+    def test_pdf_page_provenance_refuses_wrong_scope_and_lease_before_decode(self):
+        from getzilla.native_access import NativeAccessError
+        from getzilla_factory import landing_media
+
+        host, session, workflow, scope, _ = self._pdf_provenance_fixture()
+        for resource, requested_scope in (
+            (workflow, 'factory-source:' + '0' * 64),
+            (replace(workflow, grant=replace(workflow.grant, owner='other-worker')), scope),
+            (replace(workflow, grant=replace(workflow.grant, fence=workflow.grant.fence - 1)), scope),
+        ):
+            with self.subTest(resource=resource, scope_matches=scope == requested_scope):
+                with patch.object(landing_media, 'extract_pdf_pages') as decode, self.assertRaises(NativeAccessError):
+                    host.describe_pdf_pages(session, resource, requested_scope)
+                decode.assert_not_called()
+
+    def _assert_pdf_page_provenance_refuses_after_decode(self, change, *, code=None):
+        from getzilla.native_access import NativeAccessError
+        from getzilla_factory import landing_media
+
+        host, session, workflow, scope, _ = self._pdf_provenance_fixture()
+        original = landing_media.extract_pdf_pages
+
+        def decode_then_change(payload, *, absolute_deadline):
+            pages = original(payload, absolute_deadline=absolute_deadline)
+            self.assertEqual(len(pages), 3)
+            change(absolute_deadline)
+            return pages
+
+        with patch.object(landing_media, 'extract_pdf_pages', side_effect=decode_then_change) as decode:
+            with self.assertRaises(NativeAccessError) as raised:
+                host.describe_pdf_pages(session, workflow, scope)
+        decode.assert_called_once()
+        if code is not None:
+            self.assertEqual(raised.exception.code, code)
+
+    def test_pdf_page_provenance_rechecks_read_revocation_after_decode(self):
+        self._assert_pdf_page_provenance_refuses_after_decode(lambda deadline: self.revoke())
+
+    def test_pdf_page_provenance_rechecks_source_digest_after_decode(self):
+        self._assert_pdf_page_provenance_refuses_after_decode(
+            lambda deadline: self.source.write_bytes(b'changed registered source'))
+
+    def test_pdf_page_provenance_refuses_expiration_after_decode(self):
+        self._assert_pdf_page_provenance_refuses_after_decode(
+            lambda deadline: time.sleep(max(0, deadline - time.monotonic())),
+            code='native_access_expired')
 
     def test_owned_source_reaches_exactly_one_registered_real_sink(self):
         response = self.prepare()

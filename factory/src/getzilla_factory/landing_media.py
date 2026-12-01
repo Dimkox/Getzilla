@@ -58,11 +58,20 @@ def prepare_landing_media(source, blob):
     raise LandingMediaError("http_media_unsupported")
 
 
-def _run_pdf_worker(payload: bytes, worker: Path, worker_digest: str) -> bytes:
+def _check_pdf_deadline(absolute_deadline: float | None) -> None:
+    if absolute_deadline is not None and (type(absolute_deadline) not in (int, float)
+                                          or not time.monotonic() < absolute_deadline < float("inf")):
+        raise LandingMediaError("pdf_decoder_timeout")
+
+
+def _run_pdf_worker(payload: bytes, worker: Path, worker_digest: str,
+                    *, absolute_deadline: float | None = None) -> bytes:
+    _check_pdf_deadline(absolute_deadline)
     if not isinstance(payload, bytes) or not 1 <= len(payload) <= 20 * 1_048_576:
         raise LandingMediaError("pdf_input_limit")
     if hashlib.sha256(worker.read_bytes()).hexdigest() != worker_digest:
         raise LandingMediaError("pdf_decoder_drift")
+    _check_pdf_deadline(absolute_deadline)
     process = subprocess.Popen(
         (str(Path(sys.executable).absolute()), "-B", "-I", str(worker)),
         cwd="/", env={"PATH": "/usr/bin:/bin", "LANG": "C.UTF-8", "LC_ALL": "C.UTF-8"},
@@ -76,6 +85,8 @@ def _run_pdf_worker(payload: bytes, worker: Path, worker_digest: str) -> bytes:
         cleanup.callback(process.wait)
         cleanup.callback(lambda: process.kill() if process.poll() is None else None)
         deadline = time.monotonic() + 20
+        if absolute_deadline is not None:
+            deadline = min(deadline, absolute_deadline)
         output = bytearray()
         stderr_bytes = 0
         offset = 0
@@ -119,6 +130,7 @@ def _run_pdf_worker(payload: bytes, worker: Path, worker_digest: str) -> bytes:
             raise LandingMediaError("pdf_decoder_timeout") from None
         if code != 0:
             raise LandingMediaError("pdf_decoder_unavailable")
+        _check_pdf_deadline(absolute_deadline)
         return bytes(output)
 
 
@@ -137,9 +149,10 @@ def extract_pdf_text(payload: bytes) -> str:
     return normalize_landing_text("text", text.encode("utf-8"))
 
 
-def extract_pdf_pages(payload: bytes) -> tuple[str, ...]:
+def extract_pdf_pages(payload: bytes, *, absolute_deadline: float | None = None) -> tuple[str, ...]:
     """Return page text in source order, including empty pages."""
-    output = _run_pdf_worker(payload, PDF_PAGES_WORKER, PDF_PAGES_DECODER_DIGEST)
+    output = _run_pdf_worker(payload, PDF_PAGES_WORKER, PDF_PAGES_DECODER_DIGEST,
+                             absolute_deadline=absolute_deadline)
     try:
         document = strict_json_object(output, maximum=131_072)
     except (ValueError, RecursionError):
@@ -163,4 +176,5 @@ def extract_pdf_pages(payload: bytes) -> tuple[str, ...]:
         normalize_landing_text("text", text)
     except (UnicodeError, LandingContractError):
         raise LandingMediaError("pdf_decoder_protocol") from None
+    _check_pdf_deadline(absolute_deadline)
     return tuple(pages)
