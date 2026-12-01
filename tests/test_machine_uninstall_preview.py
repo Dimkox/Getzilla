@@ -252,7 +252,7 @@ class MachineUninstallApplyTests(unittest.TestCase):
 
     def test_keep_flags_retain_agent_config_and_toolchains(self):
         self.env['GETZILLA_TOOLCHAINS'] = str(self.project)
-        (self.state / 'openrouter.env').write_bytes(b"export OPENROUTER_API_KEY='fixture-only'\n")
+        (self.state / 'openrouter.env').write_bytes(b"export OPENROUTER_API_KEY='test-key'\n")
         real = self.user / '.claude/settings.json'
         real.parent.mkdir()
         real.write_bytes(b'{"signIn":"native"}')
@@ -260,7 +260,7 @@ class MachineUninstallApplyTests(unittest.TestCase):
         self.assertTrue(self.state.is_dir() and self.install.is_dir() and self.project.is_dir())
         self.assertEqual(real.read_bytes(), b'{"signIn":"native"}')
         self.assertFalse(self.link.is_symlink())
-        self.assertNotIn('fixture-only', result.stdout + result.stderr)
+        self.assertNotIn('test-key', result.stdout + result.stderr)
 
     def script(self):
         spec = importlib.util.spec_from_file_location('fixture_uninstaller', self.install / 'scripts/getzilla_self_uninstall.py')
@@ -322,14 +322,14 @@ class MachineUninstallApplyTests(unittest.TestCase):
         settings.parent.mkdir()
         settings.write_text(json.dumps({'signIn': 'native', 'env': {'ANTHROPIC_BASE_URL': 'https://openrouter.ai/api',
                                                                      'ANTHROPIC_API_KEY': '', 'OTHER': 'keep'}}))
-        (self.state / 'openrouter.env').write_bytes(b"export OPENROUTER_API_KEY='fixture-only'\n")
+        (self.state / 'openrouter.env').write_bytes(b"export OPENROUTER_API_KEY='test-key'\n")
         key_block = b'\n# Getzilla: model keys for coding agents\n[ -f "$HOME/.getzilla/openrouter.env" ] && . "$HOME/.getzilla/openrouter.env"\n'
         path_block = self.profile.read_bytes()[len(b'echo preserved\n'):]
         self.profile.write_bytes(b'echo preserved\n' + key_block + path_block)
         result = self.confirmed()
         self.assertEqual(json.loads(settings.read_bytes()), {'signIn': 'native', 'env': {'OTHER': 'keep'}})
         self.assertEqual(self.profile.read_bytes(), b'echo preserved\n')
-        self.assertNotIn('fixture-only', result.stdout + result.stderr)
+        self.assertNotIn('test-key', result.stdout + result.stderr)
 
     def test_custom_toolchain_removes_only_marked_version(self):
         tools = self.project / 'tools'
@@ -346,17 +346,17 @@ class MachineUninstallApplyTests(unittest.TestCase):
 
     def test_keep_agent_config_preserves_credentials_inside_selected_state(self):
         env = self.state / 'openrouter.env'
-        content = b"export OPENROUTER_API_KEY='fixture-only'\n"
+        content = b"export OPENROUTER_API_KEY='test-key'\n"
         env.write_bytes(content)
         result = self.confirmed('--keep-agent-config')
         self.assertEqual(env.read_bytes(), content)
         self.assertFalse((self.state / 'bin').exists() or self.install.exists())
-        self.assertNotIn('fixture-only', result.stdout + result.stderr)
+        self.assertNotIn('test-key', result.stdout + result.stderr)
 
     def test_keep_state_preserves_operator_env_lines_and_osv(self):
         env = self.state / 'openrouter.env'
         retained = b"# operator\r\nexport GETZILLA_OSV_DB='fixture-osv'\r\n"
-        env.write_bytes(retained + b"export OPENROUTER_API_KEY='fixture-only'\n")
+        env.write_bytes(retained + b"export OPENROUTER_API_KEY='test-key'\n")
         self.confirmed('--keep-state')
         self.assertEqual(env.read_bytes(), retained)
         self.assertTrue((self.state / 'bin/opengrep').exists())
