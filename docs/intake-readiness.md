@@ -59,6 +59,11 @@ the first reached bound stops publication before recovery space is consumed.
 the existing recomputed task graph. Imported PR head/state observations remain
 unqualified; a changed head is stale. Receipt/provider acceptance is NOT_RUN.
 
+Run `python3 scripts/getzilla_artifacts.py intake trace --requirement-id REQ-001`
+to read one substantive requirement's source version, revision and line locators.
+The report includes its mapped criteria or its missing-mapping finding. Use
+`--criterion-id AC-001` for the established criterion report.
+
 Enterprise principal/delegation/source ACL adapters, provider #207 reconciliation
 and live source-to-PR qualification remain separate Task5 work. The local native
 owner action below supports only the selected owned native package/source. Full delivery and

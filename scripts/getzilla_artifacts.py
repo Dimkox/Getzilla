@@ -50,7 +50,9 @@ def _parser() -> argparse.ArgumentParser:
     intake.add_argument('--expected-cut', help='Exact cut digest; none only for initial publication')
     intake.add_argument('--expected-state', help='Exact raw state digest; zero SHA for initial publication')
     intake.add_argument('--publication-id')
-    intake.add_argument('--criterion-id')
+    trace_selector = intake.add_mutually_exclusive_group()
+    trace_selector.add_argument('--criterion-id')
+    trace_selector.add_argument('--requirement-id', help='Trace a substantive requirement from the verified native source')
     intake.add_argument('--product-sources', action='store_true', help='Include verified source references in inspect output')
     intake.add_argument('--decision',choices=('accept','reject'),help='Explicit delegated native owner choice; never human/security approval')
     intake.add_argument('--event-id',help='Stable exact owner action identity')
@@ -74,10 +76,16 @@ def main() -> int:
     try:
         root = find_root(ROOT)
         if args.command == 'intake':
-            from getzilla.intake_publication import prepare_intake, recover_intake, read_intake_cut, trace_requirement, decide_intake, _request
+            from getzilla.intake_publication import (
+                _request, decide_intake, prepare_intake, read_intake_cut, recover_intake,
+                trace_requirement, trace_source_requirement,
+            )
             from getzilla.requirements_intake import IntakeError, project_requirements
             from getzilla.intake_readiness import assess_readiness
             from getzilla.package_status import read_package_file
+
+            if args.requirement_id is not None and args.action != 'trace':
+                raise IntakeError('trace_selector_requires_trace')
             from getzilla.workflow_artifacts import _strict_json
             if args.product_sources and args.action != 'inspect':
                 raise IntakeError('product_sources_requires_inspect')
@@ -90,7 +98,10 @@ def main() -> int:
             elif args.action == 'inspect':
                 result = read_intake_cut(root, include_product_sources=args.product_sources)
             elif args.action == 'trace':
-                result = trace_requirement(root,args.criterion_id)
+                if args.requirement_id is not None:
+                    result = trace_source_requirement(root, args.requirement_id)
+                else:
+                    result = trace_requirement(root,args.criterion_id)
             elif args.action == 'recover':
                 result = recover_intake(root,args.publication_id)
             else:
