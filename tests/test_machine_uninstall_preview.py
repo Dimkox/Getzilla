@@ -52,6 +52,22 @@ class MachineUninstallPreviewTests(unittest.TestCase):
         self.assertNotIn('owned fixture', result.stdout)
         self.assertEqual(self.marker.read_bytes(), b'owned fixture')
 
+    @unittest.skipIf(os.name == 'nt', 'POSIX shell entrypoint')
+    def test_shell_wrapper_ignores_foreign_home_and_preserves_exit_status(self):
+        env = {**self.env, 'GETZILLA_HOME': str(self.project)}
+        for argument, status in (('--dry-run', 0), ('--not-an-uninstall-option', 2)):
+            with self.subTest(argument=argument):
+                result = subprocess.run(['sh', str(ROOT / 'scripts/uninstall.sh'), argument],
+                                        cwd=self.project, env=env, capture_output=True,
+                                        text=True, timeout=20)
+                self.assertEqual(result.returncode, status, result.stdout + result.stderr)
+                if argument == '--dry-run':
+                    self.assertIn(str(ROOT), result.stdout)
+                    self.assertIn(str(self.state), result.stdout)
+                self.assertEqual(self.marker.read_bytes(), b'owned fixture')
+                self.assertEqual((self.project / 'scripts/getzilla_self_uninstall.py').read_text(),
+                                 'raise SystemExit(77)')
+
     @unittest.skipIf(os.name == 'nt', 'POSIX command link')
     def test_identifies_only_the_installed_link(self):
         link = self.home / '.local/bin/getzilla'
