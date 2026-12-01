@@ -273,6 +273,58 @@ class ProductSourceTests(unittest.TestCase):
         self.assertTrue(observed["mapping_current"])
         self.assertEqual(observed["extracted_content"], "second\n")
 
+    def test_missing_adapter_candidate_keeps_only_pinned_source_identity(self):
+        from getzilla.product_sources import SourceInput, collect_product_sources
+
+        payload = b"image"
+        digest = "6105d6cc76af400325e94d588ce511be5bfdbb73b437dc51eca43917d7a43e3d"
+        source = SourceInput("source-a", "image/png", payload, 1, 1, digest, "v1")
+        row = collect_product_sources("goal", [source], include_content=False)["sources"][0]
+        candidate = row["adapter_candidate"]
+        revision = row["original_ref"]["revision"]
+        identity = ["source-adapter-candidate-v1", "source-a", revision, digest, "image/png"]
+        self.assertEqual(candidate, {
+            "candidate_id": hashlib.sha256(json.dumps(identity, separators=(",", ":")).encode()).hexdigest(),
+            "source_id": "source-a",
+            "revision": revision,
+            "snapshot_digest": digest,
+            "media_type": "image/png",
+            "authority": False,
+            "receipt_eligible": False,
+        })
+        self.assertEqual(row["read_status"], "unsupported")
+        self.assertNotIn("extracted_content", row)
+        replay = collect_product_sources("goal", [source])["sources"][0]
+        self.assertEqual(replay["adapter_candidate"], candidate)
+        self.assertIsNone(replay["extracted_content"])
+        updated = SourceInput("source-a", "image/png", payload, 1, 1, digest, "v2")
+        update = collect_product_sources("goal", [updated])["sources"][0]["adapter_candidate"]
+        self.assertNotEqual(update["candidate_id"], candidate["candidate_id"])
+        self.assertEqual(update["snapshot_digest"], digest)
+
+    def test_missing_adapter_candidate_requires_pinned_available_bytes_and_no_adapter(self):
+        from getzilla.product_sources import MAX_SOURCE_BYTES, NativeTextAdapter, SourceInput, collect_product_sources
+
+        payload = b"image"
+        digest = hashlib.sha256(payload).hexdigest()
+        sources = [
+            SourceInput("unpinned", "image/png", payload, 1, 1),
+            SourceInput("mismatched", "image/png", payload, 1, 1, "0" * 64),
+            SourceInput("missing", "image/png", None, 1, 1, digest),
+            SourceInput("oversized", "image/png", b"x" * (MAX_SOURCE_BYTES + 1), 1, 1, digest),
+            SourceInput("supported", "text/plain", payload, 1, 1, digest),
+        ]
+        rows = collect_product_sources("goal", sources)["sources"]
+        self.assertEqual([row["read_status"] for row in rows],
+                         ["unsupported", "changed", "unavailable", "partial", "complete"])
+        self.assertTrue(all("adapter_candidate" not in row for row in rows))
+
+        adapter = NativeTextAdapter()
+        refused = {**rows[0], "original_ref": rows[-1]["original_ref"]}
+        with patch.object(adapter, "read", return_value=refused):
+            row = collect_product_sources("goal", [sources[-1]], adapters=(adapter,))["sources"][0]
+        self.assertEqual(row, refused)
+
     def test_digest_version_and_line_convention_remain_bound(self):
         from getzilla.product_sources import SourceInput, collect_product_sources
         text = "one\u2028still one\r\ntwo\n".encode()
