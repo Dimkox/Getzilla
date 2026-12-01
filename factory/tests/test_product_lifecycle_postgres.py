@@ -135,6 +135,33 @@ class ProductLifecyclePostgresTests(unittest.TestCase):
             self.command(scoped=False)
         self.assert_journal_count(1)
 
+    def test_product_report_reads_reconnected_root_without_private_references(self):
+        from fastapi.testclient import TestClient
+        from getzilla_factory.api import Authenticator, create_app
+        from getzilla_factory.models import Actor
+        from getzilla_factory.service import FactoryService
+
+        self.command()
+        reader = Actor("reader", "operator", frozenset({"task:read"}), frozenset({self.task.repository_id}))
+        service = FactoryService(
+            self.fixture_type.runtime_store(),
+            product_scope=(self.task.repository_id, self.task.task_id, "fixture-target", ()),
+        )
+        client = TestClient(create_app(service, Authenticator({"fixture-reader": reader})))
+        path = f"/v1/tasks/{self.task.task_id}/product-report"
+        self.assertEqual(client.get(path).status_code, 401)
+        response = client.get(path, headers={"Authorization": "Bearer fixture-reader"})
+        self.assertEqual(response.status_code, 200)
+        report = response.json()
+        self.assertEqual(report["phase"], "observing")
+        self.assertFalse(report["currently_working"])
+        self.assertEqual(report["attempts"]["states"], ["leased"])
+        self.assertEqual(report["attempts"]["scope"], "root_task")
+        self.assertTrue(report["attempts"]["root_history_complete"])
+        self.assertIsNone(report["whole_product_cost_micros"])
+        self.assertNotIn(self.task.task_id, repr(report))
+        self.assert_journal_count(1)
+
     def test_conflicting_revision_is_rejected(self):
         from getzilla_factory.store import TransitionError
 
@@ -142,6 +169,52 @@ class ProductLifecyclePostgresTests(unittest.TestCase):
         with self.assertRaisesRegex(TransitionError, "stale product revision"):
             self.command(key="a" * 64, reference="another-observation")
         self.assert_journal_count(1)
+
+    def test_product_report_opt_in_preserves_all_root_attempts_and_retry_outcome(self):
+        from fastapi.testclient import TestClient
+        from getzilla_factory.api import Authenticator, create_app
+        from getzilla_factory.models import Actor, FailureClass
+        from getzilla_factory.service import FactoryService
+
+        writer = self.fixture.service
+        for failure in (FailureClass.WORKER_LOST, FailureClass.DATABASE_UNAVAILABLE):
+            writer.release(self.lease, outcome=failure, actor=self.actor, now=self.now)
+            self.lease = self.claim()
+            self.assertIsNotNone(self.lease)
+
+        reader = Actor("reader", "operator", frozenset({"task:read"}), frozenset({self.task.repository_id}))
+        service = FactoryService(
+            self.fixture_type.runtime_store(),
+            product_scope=(self.task.repository_id, self.task.task_id, "fixture-target", ()),
+        )
+        client = TestClient(create_app(service, Authenticator({"fixture-reader": reader})))
+        path = f"/v1/tasks/{self.task.task_id}/product-report"
+        headers = {"Authorization": "Bearer fixture-reader"}
+        default = client.get(path, headers=headers).json()["attempts"]
+        self.assertNotIn("details", default)
+        open_attempts = client.get(path, headers=headers, params={"attempt_details": True}).json()["attempts"]
+        self.assertEqual(open_attempts["states"], ["failed", "failed", "leased"])
+        self.assertEqual(open_attempts["details"][1]["retry_outcome"], "later_attempt_open")
+
+        writer.reserve_budget(self.lease, cost_usd_micros=0, token_units=0, wall_seconds=1,
+                              reason_digest="a" * 64, idempotency_key="b" * 64, actor=self.actor)
+        writer.observe_usage(self.lease, provider_call_id="settled", price_table_digest="2" * 64,
+                             cost_usd_micros=0, token_units=0, output_bytes=0, actor=self.actor)
+        writer.release(self.lease, outcome="completed", actor=self.actor, now=self.now)
+
+        response = client.get(path, headers=headers, params={"attempt_details": True})
+        self.assertEqual(response.status_code, 200)
+        report = response.json()
+        attempts = report["attempts"]
+        self.assertEqual(attempts["states"], ["failed", "failed", "completed"])
+        self.assertEqual([row["number"] for row in attempts["details"]], [1, 2, 3])
+        self.assertEqual(attempts["details"][1]["failure_class"], "database_unavailable")
+        self.assertEqual(attempts["details"][1]["retry_outcome"], "later_attempt_completed")
+        self.assertNotIn(self.lease.run_id, response.text)
+        self.assertTrue(attempts["root_history_complete"])
+        self.assertIsNone(attempts["total"])
+        self.assertFalse(report["currently_working"])
+        self.assert_journal_count(0)
 
     def test_replaced_fence_refuses_even_exact_replay(self):
         from getzilla_factory.models import FailureClass

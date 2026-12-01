@@ -24,5 +24,58 @@
       }}}},
       "default": {"$ref": "./factory-control.v1.json#/paths/~1v1~1transitions/post/responses/500"}
     }
+  }},
+  "/v1/tasks/{task_id}/product-report": {"get": {
+    "operationId": "productReport", "x-required-scope": "task:read",
+    "description": "Reports the configured root in the actor's repository. Factory permits up to three attempts per task. Missing mission totals are null.",
+    "security": [{"bearerAuth": []}],
+    "parameters": [
+      {"name": "task_id", "in": "path", "required": true, "schema": {"type": "string", "format": "uuid"}},
+      {"name": "attempt_details", "in": "query", "schema": {"type": "boolean", "default": false}}
+    ],
+    "responses": {
+      "200": {"description": "Read-only product status.", "content": {"application/json": {"schema": {
+        "type": "object", "additionalProperties": false,
+        "required": ["schema_version", "phase", "health", "accepted_before", "currently_working", "attempts", "required_questions", "voluntary_new_goals", "whole_product_cost_micros", "cost_per_working_product_micros"],
+        "properties": {
+          "schema_version": {"const": 1},
+          "phase": {"enum": ["received", "observing", "ready"]},
+          "health": {"enum": ["unavailable", "healthy", "degraded"]},
+          "accepted_before": {"type": "boolean"},
+          "currently_working": {"type": "boolean"},
+          "attempts": {
+            "type": "object", "additionalProperties": false,
+            "required": ["scope", "root_history_complete", "complete", "states", "total", "completed"],
+            "properties": {
+              "scope": {"const": "root_task"},
+              "root_history_complete": {"type": "boolean"},
+              "complete": {"const": false},
+              "states": {"type": "array", "maxItems": 100, "items": {"enum": ["leased", "released", "failed", "expired", "completed"]}},
+              "details": {
+                "type": "array", "maxItems": 3,
+                "description": "Present when requested. A later successful run does not establish product or workspace recovery.",
+                "items": {
+                  "type": "object", "additionalProperties": false,
+                  "required": ["number", "state", "failure_class", "retry_outcome"],
+                  "properties": {
+                    "number": {"type": "integer", "minimum": 1, "maximum": 3},
+                    "state": {"enum": ["leased", "released", "failed", "expired", "completed"]},
+                    "failure_class": {"type": ["string", "null"]},
+                    "retry_outcome": {"enum": [null, "no_later_attempt_observed", "later_attempt_completed", "later_attempt_open", "later_attempt_not_completed"]}
+                  }
+                }
+              },
+              "total": {"type": "null"},
+              "completed": {"type": "null"}
+            }
+          },
+          "required_questions": {"type": ["integer", "null"], "minimum": 0},
+          "voluntary_new_goals": {"type": ["integer", "null"], "minimum": 0},
+          "whole_product_cost_micros": {"type": ["integer", "null"], "minimum": 0},
+          "cost_per_working_product_micros": {"type": ["integer", "null"], "minimum": 0}
+        }
+      }}}},
+      "default": {"$ref": "./factory-control.v1.json#/paths/~1v1~1transitions/post/responses/500"}
+    }
   }}}
 }

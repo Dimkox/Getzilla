@@ -1223,6 +1223,19 @@ def create_app(
     if getattr(service, "product_scope", None):
         app.post("/v1/product-transitions", tags=["worker"], operation_id="recordProductTransition")(product_transition)
 
+        @app.get("/v1/tasks/{task_id}/product-report", tags=["tasks"], operation_id="productReport")
+        def product_report(
+            task_id: str, attempt_details: bool = False, authorization: str | None = Header(None),
+        ):
+            actor = authenticator.authenticate(authorization, "task:read")
+            try:
+                report = service.product_report(
+                    _uuid(task_id, "task_id"), actor=actor, attempt_details=attempt_details,
+                )
+            except KeyError:
+                raise HTTPException(404, "product not found")
+            return JSONResponse(report)
+
     @app.post("/v1/transitions", tags=["worker"])
     def transition_phase(
         payload: dict,
