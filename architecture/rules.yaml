@@ -681,6 +681,7 @@
         "factory/src/getzilla_factory/landing_service.py",
         "factory/src/getzilla_factory/landing_sqlite_store.py",
         "factory/src/getzilla_factory/landing_sse.py",
+        "factory/src/getzilla_factory/resources/landing_pdf_pages_worker.py",
         "factory/src/getzilla_factory/resources/landing_pdf_worker.py"
       ]
     },

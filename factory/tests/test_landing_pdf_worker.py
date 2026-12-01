@@ -142,50 +142,57 @@ class PdfWorkerInputGuards(unittest.TestCase):
 
 
 class PdfWorkerSandboxContractTests(unittest.TestCase):
-    def worker(self):
-        spec = importlib.util.spec_from_file_location("public_pdf_worker_contract", landing_media.PDF_WORKER)
-        worker = importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(worker)
-        return worker
+    def workers(self):
+        for schema_version, path in ((1, landing_media.PDF_WORKER), (2, landing_media.PDF_PAGES_WORKER)):
+            spec = importlib.util.spec_from_file_location("public_pdf_worker_contract", path)
+            worker = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(worker)
+            yield schema_version, worker
 
     def test_resource_setup_failure_is_closed_before_parser_or_input(self):
-        worker = self.worker()
-        limits = (worker.resource.RLIMIT_CPU, worker.resource.RLIMIT_AS, worker.resource.RLIMIT_FSIZE,
-                  worker.resource.RLIMIT_CORE, worker.resource.RLIMIT_NOFILE, worker.resource.RLIMIT_NPROC)
-        for failed in limits:
-            for error in (OSError, ValueError, MemoryError):
-                with self.subTest(limit=failed, error=error.__name__):
-                    output, source = io.BytesIO(), io.BytesIO(b"public inert PDF fixture")
-                    def set_limit(kind, bounds):
-                        if kind == failed:
-                            raise error("public resource fixture")
-                    with mock.patch.object(worker.resource, "setrlimit", side_effect=set_limit), \
-                            mock.patch.object(worker.sys, "stdout", type("PublicOutput", (), {"buffer": output})()), \
-                            mock.patch.object(worker.sys, "stdin", type("PublicInput", (), {"buffer": source})()), \
-                            mock.patch.object(importlib.metadata, "version", side_effect=AssertionError("parser reached")):
-                        try:
+        for schema_version, worker in self.workers():
+            limits = (worker.resource.RLIMIT_CPU, worker.resource.RLIMIT_AS, worker.resource.RLIMIT_FSIZE,
+                      worker.resource.RLIMIT_CORE, worker.resource.RLIMIT_NOFILE, worker.resource.RLIMIT_NPROC)
+            for failed in limits:
+                for error in (OSError, ValueError, MemoryError):
+                    with self.subTest(schema_version=schema_version, limit=failed, error=error.__name__):
+                        output, source = io.BytesIO(), io.BytesIO(b"public inert PDF fixture")
+
+                        def set_limit(kind, bounds):
+                            if kind == failed:
+                                raise error("public resource fixture")
+
+                        with (
+                            mock.patch.object(worker.resource, "setrlimit", side_effect=set_limit),
+                            mock.patch.object(worker.sys, "stdout", type("PublicOutput", (), {"buffer": output})()),
+                            mock.patch.object(worker.sys, "stdin", type("PublicInput", (), {"buffer": source})()),
+                            mock.patch.object(importlib.metadata, "version", side_effect=AssertionError("parser reached")),
+                        ):
                             worker.main()
-                        except (OSError, ValueError, MemoryError) as escaped:
-                            self.fail("resource failure escaped the fixed protocol: " + type(escaped).__name__)
-                    self.assertEqual(source.tell(), 0)
-                    self.assertEqual(json.loads(output.getvalue()), {"schema_version": 1, "error": "pdf_sandbox_unavailable"})
+                        self.assertEqual(source.tell(), 0)
+                        self.assertEqual(json.loads(output.getvalue()),
+                                         {"schema_version": schema_version, "error": "pdf_sandbox_unavailable"})
 
     def test_parser_absence_after_exact_unchanged_limits_is_closed(self):
-        worker = self.worker()
-        output, source = io.BytesIO(), io.BytesIO(b"public inert PDF fixture")
-        with mock.patch.object(worker.resource, "setrlimit") as limits, \
-                mock.patch.object(worker.sys, "stdout", type("PublicOutput", (), {"buffer": output})()), \
-                mock.patch.object(worker.sys, "stdin", type("PublicInput", (), {"buffer": source})()), \
-                mock.patch.object(importlib.metadata, "version", side_effect=importlib.metadata.PackageNotFoundError("pypdf")):
-            worker.main()
-        self.assertEqual(source.tell(), 0)
-        self.assertEqual(json.loads(output.getvalue()), {"schema_version": 1, "error": "pdf_parser_unavailable"})
-        self.assertEqual(limits.call_args_list, [
-            mock.call(worker.resource.RLIMIT_CPU, (5, 6)),
-            mock.call(worker.resource.RLIMIT_AS, (512 * 1_048_576, 512 * 1_048_576)),
-            mock.call(worker.resource.RLIMIT_FSIZE, (0, 0)), mock.call(worker.resource.RLIMIT_CORE, (0, 0)),
-            mock.call(worker.resource.RLIMIT_NOFILE, (32, 32)), mock.call(worker.resource.RLIMIT_NPROC, (1, 1)),
-        ])
+        for schema_version, worker in self.workers():
+            with self.subTest(schema_version=schema_version):
+                output, source = io.BytesIO(), io.BytesIO(b"public inert PDF fixture")
+                with (
+                    mock.patch.object(worker.resource, "setrlimit") as limits,
+                    mock.patch.object(worker.sys, "stdout", type("PublicOutput", (), {"buffer": output})()),
+                    mock.patch.object(worker.sys, "stdin", type("PublicInput", (), {"buffer": source})()),
+                    mock.patch.object(importlib.metadata, "version", side_effect=importlib.metadata.PackageNotFoundError("pypdf")),
+                ):
+                    worker.main()
+                self.assertEqual(source.tell(), 0)
+                self.assertEqual(json.loads(output.getvalue()),
+                                 {"schema_version": schema_version, "error": "pdf_parser_unavailable"})
+                self.assertEqual(limits.call_args_list, [
+                    mock.call(worker.resource.RLIMIT_CPU, (5, 6)),
+                    mock.call(worker.resource.RLIMIT_AS, (512 * 1_048_576, 512 * 1_048_576)),
+                    mock.call(worker.resource.RLIMIT_FSIZE, (0, 0)), mock.call(worker.resource.RLIMIT_CORE, (0, 0)),
+                    mock.call(worker.resource.RLIMIT_NOFILE, (32, 32)), mock.call(worker.resource.RLIMIT_NPROC, (1, 1)),
+                ])
 
     def test_parent_preserves_only_the_closed_sandbox_unavailable_status(self):
         actual_popen = subprocess.Popen
@@ -222,13 +229,53 @@ class PdfWorkerSandboxContractTests(unittest.TestCase):
                 self.assertIs(_child_sandbox_available(), expected)
 
 
+class PdfPageProtocolTests(unittest.TestCase):
+    def test_refuses_open_malformed_or_out_of_bounds_page_results(self):
+        invalid_results = (
+            {"schema_version": 1, "text": "legacy"},
+            {"schema_version": 2.0, "pages": ["text"]},
+            {"schema_version": 2, "pages": ["text"], "extra": True},
+            {"schema_version": 2, "pages": []},
+            {"schema_version": 2, "pages": ["text"] * 101},
+            {"schema_version": 2, "pages": ["text", None]},
+            {"schema_version": 2, "pages": [" ", ""]},
+            {"schema_version": 2, "pages": ["text\x00", ""]},
+            {"schema_version": 2, "pages": ["é" * 32_768]},
+            {"schema_version": 2, "error": ["pdf_invalid"]},
+            {"schema_version": 2, "error": "unclassified"},
+        )
+        malformed = (
+            b'{"schema_version":2,"pages":["text"],"pages":["text"]}',
+            b'{"schema_version":2,"pages":["text\\ud800",""]}',
+            b'{"schema_version":2,"pages":' + b'[' * 2_000 + b']' * 2_000 + b'}',
+        )
+        wire_results = tuple(json.dumps(item, ensure_ascii=False).encode("utf-8")
+                             for item in invalid_results) + malformed
+        for index, result in enumerate(wire_results):
+            with self.subTest(index=index), mock.patch.object(landing_media, "_run_pdf_worker", return_value=result):
+                with self.assertRaises(LandingMediaError) as ctx:
+                    landing_media.extract_pdf_pages(b"public fixture input")
+                self.assertEqual(ctx.exception.code, "pdf_decoder_protocol")
+
+    def test_separately_pins_page_worker_before_spawn(self):
+        with (
+            mock.patch.object(landing_media, "PDF_PAGES_DECODER_DIGEST", "0" * 64),
+            mock.patch.object(subprocess, "Popen") as spawn,
+        ):
+            with self.assertRaises(LandingMediaError) as ctx:
+                landing_media.extract_pdf_pages(b"public fixture input")
+        self.assertEqual(ctx.exception.code, "pdf_decoder_drift")
+        spawn.assert_not_called()
+
+
 @unittest.skipIf(CHILD_PYPDF_VERSION is not None, "pypdf present; unavailable branch cannot run")
 class PdfWorkerWithoutParser(unittest.TestCase):
     def test_worker_executes_and_reports_parser_unavailable(self):
-        with self.assertRaises(LandingMediaError) as ctx:
-            extract_pdf_text(b"%PDF-1.4\nnot really a pdf\n%%EOF\n")
         expected = "pdf_parser_unavailable" if CHILD_SANDBOX_AVAILABLE else "pdf_sandbox_unavailable"
-        self.assertEqual(ctx.exception.code, expected)
+        for extract in (extract_pdf_text, landing_media.extract_pdf_pages):
+            with self.subTest(extract=extract.__name__), self.assertRaises(LandingMediaError) as ctx:
+                extract(b"%PDF-1.4\nnot really a pdf\n%%EOF\n")
+            self.assertEqual(ctx.exception.code, expected)
 
 
 @unittest.skipUnless(CHILD_PYPDF_VERSION is not None, "requires pypdf installed for the child interpreter")
@@ -237,27 +284,45 @@ class PdfWorkerWithPinnedParser(unittest.TestCase):
         self.assertEqual(CHILD_PYPDF_VERSION, _declared_pypdf_version())
 
     def test_textual_pdf_returns_normalized_text(self):
-        self.assertEqual(extract_pdf_text(_single_page_pdf("PDFWORKER OK")).strip(), "PDFWORKER OK")
+        from pypdf import PdfReader, PdfWriter
+
+        writer = PdfWriter()
+        writer.add_page(PdfReader(io.BytesIO(_single_page_pdf("PDFWORKER FIRST"))).pages[0])
+        writer.add_blank_page(width=200, height=200)
+        writer.add_page(PdfReader(io.BytesIO(_single_page_pdf("PDFWORKER LAST"))).pages[0])
+        buffer = io.BytesIO()
+        writer.write(buffer)
+        payload = buffer.getvalue()
+
+        self.assertEqual(extract_pdf_text(payload), "PDFWORKER FIRST\n\nPDFWORKER LAST")
+        self.assertEqual(landing_media.extract_pdf_pages(payload), ("PDFWORKER FIRST", "", "PDFWORKER LAST"))
 
     def test_blank_pdf_reports_empty_or_scanned(self):
-        with self.assertRaises(LandingMediaError) as ctx:
-            extract_pdf_text(_blank_pdf())
-        self.assertEqual(ctx.exception.code, "pdf_empty_or_scanned")
+        payload = _blank_pdf()
+        for extract in (extract_pdf_text, landing_media.extract_pdf_pages):
+            with self.subTest(extract=extract.__name__), self.assertRaises(LandingMediaError) as ctx:
+                extract(payload)
+            self.assertEqual(ctx.exception.code, "pdf_empty_or_scanned")
 
     def test_corrupt_pdf_reports_invalid(self):
-        with self.assertRaises(LandingMediaError) as ctx:
-            extract_pdf_text(b"%PDF-1.4\nbroken xref\nstartxref\n999999\n%%EOF\n")
-        self.assertEqual(ctx.exception.code, "pdf_invalid")
+        for extract in (extract_pdf_text, landing_media.extract_pdf_pages):
+            with self.subTest(extract=extract.__name__), self.assertRaises(LandingMediaError) as ctx:
+                extract(b"%PDF-1.4\nbroken xref\nstartxref\n999999\n%%EOF\n")
+            self.assertEqual(ctx.exception.code, "pdf_invalid")
 
     def test_oversized_page_count_reports_page_limit(self):
-        with self.assertRaises(LandingMediaError) as ctx:
-            extract_pdf_text(_blank_pdf(page_count=101))
-        self.assertEqual(ctx.exception.code, "pdf_page_limit")
+        payload = _blank_pdf(page_count=101)
+        for extract in (extract_pdf_text, landing_media.extract_pdf_pages):
+            with self.subTest(extract=extract.__name__), self.assertRaises(LandingMediaError) as ctx:
+                extract(payload)
+            self.assertEqual(ctx.exception.code, "pdf_page_limit")
 
     def test_maximum_page_count_reaches_content_validation(self):
-        with self.assertRaises(LandingMediaError) as ctx:
-            extract_pdf_text(_blank_pdf(page_count=100))
-        self.assertEqual(ctx.exception.code, "pdf_empty_or_scanned")
+        payload = _blank_pdf(page_count=100)
+        for extract in (extract_pdf_text, landing_media.extract_pdf_pages):
+            with self.subTest(extract=extract.__name__), self.assertRaises(LandingMediaError) as ctx:
+                extract(payload)
+            self.assertEqual(ctx.exception.code, "pdf_empty_or_scanned")
 
 
 if __name__ == "__main__":
