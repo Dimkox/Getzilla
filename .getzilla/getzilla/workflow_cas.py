@@ -391,9 +391,19 @@ def _cas_write(root: Path, change_id: str, relative_target: str, data: bytes, ex
             _context.bound_fsx.fsync_dir(recovery_dir_fd)
             _context.bound_fsx.fsync_dir(parent_fd)
             before_publish()
+        bound_create = before_publish is not None and current_identity is None
         if current_identity is None:
             try:
-                if _context.bound_fsx.WINDOWS:
+                if bound_create:
+                    if _context.bound_fsx.WINDOWS:
+                        _context.bound_windows_confirm_directories(windows_chain)
+                    if (entry_identity(parent_fd, temporary) != temporary_identity
+                            or digest_target(recovery_dir_fd, successor_name) != (desired, temporary_identity)):
+                        raise _context.bound_workflowartifacterror("CAS staged successor changed", code="race")
+                    # Publish from the verified private link with no clobber on
+                    # POSIX and NTFS. Retain the same link for exact replay.
+                    _context.bound_fsx.link_at(recovery_dir_fd, successor_name, parent_fd, target_parts[-1])
+                elif _context.bound_fsx.WINDOWS:
                     # MoveFileEx without REPLACE_EXISTING publishes atomically and never
                     # clobbers; the staged name is consumed, so no recovery copy remains.
                     _context.bound_fsx.rename_noreplace_at(parent_fd, temporary, parent_fd, target_parts[-1])
@@ -476,6 +486,20 @@ def _cas_write(root: Path, change_id: str, relative_target: str, data: bytes, ex
         if before_publish is not None:
             _context.bound_fsx.fsync_dir(recovery_dir_fd)
         _context.bound_fsx.fsync_dir(parent_fd)
+        if bound_create:
+            if _context.bound_fsx.WINDOWS:
+                _context.bound_windows_confirm_directories(windows_chain)
+            try:
+                installed_digest, installed_identity = digest_target(parent_fd, target_parts[-1])
+                installed = (
+                    installed_digest == desired
+                    and _context.bound_post_exchange_identity_matches(installed_identity, temporary_identity)
+                    and entry_identity(parent_fd, target_parts[-1]) == installed_identity
+                )
+            except FileNotFoundError:
+                installed = False
+            if not installed:
+                raise _context.bound_workflowartifacterror("CAS installed successor changed", code="race")
     except _context.bound_workflowartifacterror:
         raise
     except OSError as exc:

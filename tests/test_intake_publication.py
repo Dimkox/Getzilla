@@ -156,6 +156,44 @@ class PublicationTests(unittest.TestCase):
             self.assertEqual(json.loads(output)['code'], 'adapter-source')
             self.assertFalse(graph_file.exists())
             requirements.write_bytes(original_requirements)
+
+            def replace_staged_inode(*args):
+                result = observe(*args)
+                staged = sorted(workflow.glob('.agb-stage-*'))
+                if staged:
+                    replacement = workflow / 'competing-stage.json'
+                    replacement.write_bytes(staged[0].read_bytes())
+                    os.replace(replacement, staged[0])
+                return result
+
+            with patch.object(artifacts, '_adapter_source', side_effect=replace_staged_inode):
+                code, output = _run_cli_process(str(root), args)
+            self.assertEqual(code, 1, output)
+            self.assertEqual(json.loads(output)['code'], 'race')
+            self.assertFalse(graph_file.exists())
+            link = artifacts.fsx.link_at
+            competing = b'Concurrent graph file.\n'
+
+            def replace_installed_inode(source_dir, source, target_dir, target):
+                link(source_dir, source, target_dir, target)
+                if target == graph_file.name:
+                    replacement = workflow / 'competing-graph.json'
+                    replacement.write_bytes(competing)
+                    os.replace(replacement, graph_file)
+
+            def create_competing_inode(source_dir, source, target_dir, target):
+                if target == graph_file.name:
+                    graph_file.write_bytes(competing)
+                link(source_dir, source, target_dir, target)
+
+            for interpose in (create_competing_inode, replace_installed_inode):
+                with self.subTest(interpose=interpose.__name__):
+                    with patch.object(artifacts.fsx, 'link_at', side_effect=interpose):
+                        code, output = _run_cli_process(str(root), args)
+                    self.assertEqual(code, 1, output)
+                    self.assertEqual(json.loads(output)['code'], 'race')
+                    self.assertEqual(graph_file.read_bytes(), competing)
+                    graph_file.unlink()
             code, output = _run_cli_process(str(root), args)
             self.assertEqual(code, 0, output)
             graph = json.loads(output)['graph']
