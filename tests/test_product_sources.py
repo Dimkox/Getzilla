@@ -11,7 +11,7 @@ from tests import test_intake_publication
 from tests._support import project_copy
 from tests.test_workflow_artifacts_cli import _run_cli_process
 from getzilla import intake_publication
-from getzilla.intake_publication import BASE, cut_digest, prepare_intake, read_intake_cut, trace_source_requirement
+from getzilla.intake_publication import BASE, cut_digest, prepare_intake, read_intake_cut
 from getzilla.requirements_intake import IntakeError
 
 
@@ -25,11 +25,11 @@ class ProductSourceTests(unittest.TestCase):
         first["sha256"] = hashlib.sha256(intent["requirements"].encode()).hexdigest()
         second = copy.deepcopy(first)
         second["id"] = "source-two"
-        second["locator"].update(start=3, end=3)
-        data["sources"].append(second)
+        second["locator"] = {**second["locator"], "start": 3, "end": 3}
+        data["sources"] = [*data["sources"], second]
         obligation = copy.deepcopy(data["requirements"][0])
         obligation.update(id="REQ-002", source_id="source-two", action_key="keep-audit-trail")
-        data["requirements"].append(obligation)
+        data["requirements"] = [*data["requirements"], obligation]
         return package, intent, fixture.publish(root, intent)
 
     def amend(self, root, intent, previous, event_id):
@@ -110,7 +110,10 @@ class ProductSourceTests(unittest.TestCase):
             history = package / f"{BASE}publications/{second['publication_id']}.json"
             original = history.read_bytes()
             current = read_intake_cut(root)
-            trace = trace_source_requirement(root, "REQ-001")
+            trace_args = ["intake", "trace", "--requirement-id", "REQ-001"]
+            code, raw = _run_cli_process(str(root), trace_args)
+            self.assertEqual(code, 0, raw)
+            trace = json.loads(raw)
             for damage in ("missing", "id", "core", "previous-state", "boolean-version"):
                 with self.subTest(damage=damage):
                     saved = json.loads(original)
@@ -129,7 +132,9 @@ class ProductSourceTests(unittest.TestCase):
                     with self.assertRaises(IntakeError):
                         read_intake_cut(root, include_product_sources=True)
                     self.assertEqual(read_intake_cut(root), current)
-                    self.assertEqual(trace_source_requirement(root, "REQ-001"), trace)
+                    code, raw = _run_cli_process(str(root), trace_args)
+                    self.assertEqual(code, 0, raw)
+                    self.assertEqual(json.loads(raw), trace)
                     history.write_bytes(original)
 
     @unittest.skipUnless(hasattr(os, "link"), "hard links unavailable")
