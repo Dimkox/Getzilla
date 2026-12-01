@@ -51,6 +51,29 @@ class MachineUninstallHelpersTest(unittest.TestCase):
         self.assertTrue(mu.unsafe_target(Path(user.anchor), user))
         self.assertFalse(mu.unsafe_target(user / '.getzilla', user))
 
+    def test_agent_directory_and_file_aliases_protect_only_overlapping_targets(self):
+        cache = self.temp / '.getzilla/cache'
+        cache.mkdir(parents=True)
+        record = cache / 'private-fixture'
+        record.touch()
+        for relative, destination in (('.claude', cache), ('.codex/auth.json', record), ('.qwen/settings.json', record)):
+            alias = self.temp / relative
+            alias.parent.mkdir(exist_ok=True)
+            alias.symlink_to(destination, target_is_directory=destination.is_dir())
+            with self.subTest(relative=relative):
+                self.assertTrue(mu.unsafe_target(cache.parent, self.temp))
+                self.assertTrue(mu.unsafe_target(cache, self.temp))
+                self.assertTrue(mu.unsafe_target(record, self.temp))
+                self.assertFalse(mu.unsafe_target(self.temp / '.getzilla/bin', self.temp))
+            alias.unlink()
+        with mock.patch.object(os, 'scandir', side_effect=PermissionError):
+            self.assertTrue(mu.unsafe_target(cache, self.temp))
+
+    def test_unresolvable_agent_directory_refuses_cleanup(self):
+        alias = self.temp / '.codex'
+        alias.symlink_to(alias, target_is_directory=True)
+        self.assertTrue(mu.unsafe_target(self.temp / '.getzilla', self.temp))
+
     def test_path_block_is_removed_and_other_lines_stay(self) -> None:
         profile = self.temp / '.bashrc'
         profile.write_text('alias ll="ls -l"\n' + PATH_LINES + 'export EDITOR=vi\n', encoding='utf-8')
