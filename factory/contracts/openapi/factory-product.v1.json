@@ -27,9 +27,12 @@
   }},
   "/v1/tasks/{task_id}/product-report": {"get": {
     "operationId": "productReport", "x-required-scope": "task:read",
-    "description": "Reports the configured root in the actor's repository. Root attempt observations are bounded. Missing mission totals are null.",
+    "description": "Reports the configured root in the actor's repository. Factory permits up to three attempts per task. Missing mission totals are null.",
     "security": [{"bearerAuth": []}],
-    "parameters": [{"name": "task_id", "in": "path", "required": true, "schema": {"type": "string", "format": "uuid"}}],
+    "parameters": [
+      {"name": "task_id", "in": "path", "required": true, "schema": {"type": "string", "format": "uuid"}},
+      {"name": "attempt_details", "in": "query", "schema": {"type": "boolean", "default": false}}
+    ],
     "responses": {
       "200": {"description": "Read-only product status.", "content": {"application/json": {"schema": {
         "type": "object", "additionalProperties": false,
@@ -48,6 +51,20 @@
               "root_history_complete": {"type": "boolean"},
               "complete": {"const": false},
               "states": {"type": "array", "maxItems": 100, "items": {"enum": ["leased", "released", "failed", "expired", "completed"]}},
+              "details": {
+                "type": "array", "maxItems": 3,
+                "description": "Present when requested. A later successful run does not establish product or workspace recovery.",
+                "items": {
+                  "type": "object", "additionalProperties": false,
+                  "required": ["number", "state", "failure_class", "retry_outcome"],
+                  "properties": {
+                    "number": {"type": "integer", "minimum": 1, "maximum": 3},
+                    "state": {"enum": ["leased", "released", "failed", "expired", "completed"]},
+                    "failure_class": {"type": ["string", "null"]},
+                    "retry_outcome": {"enum": [null, "no_later_attempt_observed", "later_attempt_completed", "later_attempt_open", "later_attempt_not_completed"]}
+                  }
+                }
+              },
               "total": {"type": "null"},
               "completed": {"type": "null"}
             }

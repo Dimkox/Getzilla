@@ -982,7 +982,7 @@ class FactoryService:
             )
         )
 
-    def product_report(self, task_id: str, *, actor: Actor):
+    def product_report(self, task_id: str, *, actor: Actor, attempt_details: bool = False):
         self._require(actor, "task:read")
         if self.product_scope is None:
             raise KeyError(task_id)
@@ -990,7 +990,7 @@ class FactoryService:
         self._require(actor, "task:read", repository)
         if task_id != root:
             raise KeyError(task_id)
-        return self.store.product_report(root, repository, target)
+        return self.store.product_report(root, repository, target, attempt_details=attempt_details)
 
     def record_product_transition(
         self, lease: LeaseGrant, *, expected_revision: int, kind: str, evidence_ref: str,

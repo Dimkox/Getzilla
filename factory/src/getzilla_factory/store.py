@@ -2473,8 +2473,16 @@ class PostgresFactoryStore:
                 if cursor_row is None:
                     raise ValueError("invalid run cursor")
                 cursor_fence = cursor_row[0]
-            cursor.execute(
-                """WITH page AS MATERIALIZED (
+            all_items = self._load_task_run_attempts(cursor, task_id, cursor_fence, limit + 1)
+
+        has_more = len(all_items) > limit
+        items = all_items[:limit]
+        next_cursor = items[-1].run.run_id if has_more else None
+        return FactoryRunHistoryPageV1(items, next_cursor)
+
+    def _load_task_run_attempts(self, cursor, task_id: str, after_fence: int, limit: int):
+        cursor.execute(
+            """WITH page AS MATERIALIZED (
                   SELECT run_id,task_id,owner_id,role,packet_digest,fence,state,
                     lease_expires_at,deadline_at,created_at,released_at
                   FROM factory.runs
@@ -2488,14 +2496,13 @@ class PostgresFactoryStore:
                   a.failure_code,a.failure_digest,a.created_at,a.finished_at
                 FROM page p LEFT JOIN factory.attempts a ON a.run_id=p.run_id
                 ORDER BY p.fence,a.attempt_no,a.attempt_id""",
-                (task_id, cursor_fence, limit + 1),
-            )
-            rows = cursor.fetchall()
+            (task_id, after_fence, limit),
+        )
 
         try:
             grouped: dict[str, list] = {}
             order: list[str] = []
-            for row in rows:
+            for row in cursor.fetchall():
                 run_id = self._history_uuid(row[0])
                 if run_id not in grouped:
                     grouped[run_id] = []
@@ -2507,17 +2514,12 @@ class PostgresFactoryStore:
             ):
                 raise ValueError("one attempt per run required")
 
-            all_items = tuple(
+            return tuple(
                 self._run_attempt_snapshot(grouped[run_id][0], task_id)
                 for run_id in order
             )
         except (AttributeError, KeyError, TypeError, ValueError) as exc:
             raise StoreUnavailable("run attempt history invariant failed") from exc
-
-        has_more = len(all_items) > limit
-        items = all_items[:limit]
-        next_cursor = items[-1].run.run_id if has_more else None
-        return FactoryRunHistoryPageV1(items, next_cursor)
 
     def list_task_events(
         self,
@@ -4148,9 +4150,9 @@ class PostgresFactoryStore:
             raise FenceError("stale or expired fence")
         return row
 
-    def product_report(self, root: str, repository: str, target: str) -> dict:
+    def product_report(self, root: str, repository: str, target: str, *, attempt_details: bool = False) -> dict:
         from .product_lifecycle import read_product_lifecycle
-        from .product_reporting import project_product_report
+        from .product_reporting import project_product_report, project_root_attempt_details
 
         with self._transaction(consistent_read=True) as cursor:
             cursor.execute("""
@@ -4165,15 +4167,19 @@ class PostgresFactoryStore:
             intent, budget = identity
             try:
                 lifecycle = read_product_lifecycle(cursor, root, str(intent), target, budget, max_events=1000)
-                cursor.execute("""
-                    SELECT state FROM factory.runs WHERE task_id=%s ORDER BY fence LIMIT 101
-                """, (root,))
-                states = [state for (state,) in cursor]
-                report = project_product_report(lifecycle, states[:100], attempts_complete=False)
+                # The existing Factory attempt contract allows at most three
+                # numbered attempts per task. Read one extra to detect drift.
+                attempts = self._load_task_run_attempts(cursor, root, 0, 4)
+                if len(attempts) > 3:
+                    raise ValueError("root attempt history exceeds Factory limit")
+                states = [row.run.state for row in attempts]
+                report = project_product_report(lifecycle, states, attempts_complete=False)
             except ValueError as exc:
                 raise StoreUnavailable("product report is unavailable") from exc
             report["attempts"]["scope"] = "root_task"
-            report["attempts"]["root_history_complete"] = len(states) <= 100
+            report["attempts"]["root_history_complete"] = True
+            if attempt_details:
+                report["attempts"]["details"] = project_root_attempt_details(attempts)
             return report
 
     def record_product_transition(
