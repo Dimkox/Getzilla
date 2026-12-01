@@ -212,7 +212,7 @@ def recover_intake(root, publication_id):
     return authoring.recover_intake(root, publication_id)
 
 
-def read_intake_cut(root, *, include_product_sources=False):
+def read_intake_cut(root, *, include_product_sources=False, _trace_requirement_id=None):
     try:
         from .continuity import context_binding, package_documents, scope_gaps
         route = state.require_route_owner(root)
@@ -257,13 +257,18 @@ def read_intake_cut(root, *, include_product_sources=False):
             sources = project_native_product_sources(
                 route['task'], data['sources'], data['requirements'], documents['requirements']
             )
+        if _trace_requirement_id is not None:
+            from .product_sources import project_native_requirement_trace
+            trace = project_native_requirement_trace(data, assessment, documents['requirements'], route['task'],
+                                                     _trace_requirement_id, cut)
         if (state.canonical_route(root,route['route_id']) != route or
                 _raw(root,package,ACTIVE) != raw or package_documents(root,route) != documents or
                 context_binding(root,route) != binding):
             raise IntakeError('intake_changed_during_read')
         return {'status':'observed','cut':copy.deepcopy(cut),'cut_digest':cut_digest(cut),'assessment':assessment,
                 'native_decision':({**copy.deepcopy(choice),'human_attestation':False} if choice is not None else None),
-                **({'product_sources': sources} if include_product_sources else {})}
+                **({'product_sources': sources} if include_product_sources else {}),
+                **({'requirement_trace': trace} if _trace_requirement_id is not None else {})}
     except IntakeError:
         raise
     except (ValueError,OSError,KeyError,TypeError) as error:
@@ -282,6 +287,16 @@ def require_intake_ready(root, route=None, operation_class='product-write'):
     if result['status'] != 'not_run' and result['assessment']['status'] != 'ready':
         raise IntakeError('intake_not_ready')
     return result
+
+
+def trace_source_requirement(root, requirement_id):
+    """Observe one substantive requirement in the current owned native cut."""
+    if type(requirement_id) is not str or not requirement_id:
+        raise IntakeError('requirement_unmapped')
+    observation = read_intake_cut(root, _trace_requirement_id=requirement_id)
+    if observation['status'] == 'not_run':
+        raise IntakeError('intake_trace_unavailable')
+    return observation['requirement_trace']
 
 
 def trace_requirement(root, criterion_id, delivery=None):
