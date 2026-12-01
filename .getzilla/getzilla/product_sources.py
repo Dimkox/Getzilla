@@ -1,5 +1,6 @@
 """Bounded product source projection. Adapters only see already owned bytes."""
 
+import json
 import re
 import stat
 from contextlib import ExitStack
@@ -102,7 +103,18 @@ def _read(source, adapters):
         return _result(_reference(source, digest, []), "changed", gaps=("snapshot_digest_mismatch",))
     adapter = next((item for item in adapters if source.media_type in item.media_types), None)
     if adapter is None:
-        return _result(_reference(source, digest, []), "unsupported", gaps=("adapter_unavailable",))
+        original = _reference(source, digest, [])
+        result = _result(original, "unsupported", gaps=("adapter_unavailable",))
+        if source.expected_digest is not None:
+            identity = {field: original[field] for field in ("source_id", "revision", "snapshot_digest", "media_type")}
+            encoded = json.dumps(["source-adapter-candidate-v1", *identity.values()], separators=(",", ":"))
+            result["adapter_candidate"] = {
+                "candidate_id": _digest(encoded.encode("utf-8")),
+                **identity,
+                "authority": False,
+                "receipt_eligible": False,
+            }
+        return result
     return adapter.read(source, digest)
 
 
