@@ -4193,14 +4193,32 @@ class PostgresFactoryStore:
                 history.append(attempt)
         return [tuple(history) for history in histories.values() if history is not None]
 
+    def _load_provider_usage(
+        self, cursor, pairs: list[tuple[str, str]], as_of: datetime,
+    ) -> tuple[int, int | None]:
+        if len(pairs) > 1503:
+            raise StoreUnavailable("product report is unavailable")
+        cursor.execute("""
+            SELECT count(usage.subtotal),sum(usage.subtotal)
+            FROM unnest(%s::uuid[],%s::uuid[]) AS eligible(task_id,run_id)
+            CROSS JOIN LATERAL (
+                SELECT sum(u.cost_usd_micros) AS subtotal
+                FROM factory.usage_observations u
+                WHERE u.task_id=eligible.task_id AND u.run_id=eligible.run_id AND u.observed_at<=%s
+            ) usage
+        """, ([task for task, _ in pairs], [run for _, run in pairs], as_of))
+        observed, subtotal = cursor.fetchone()
+        return observed, int(subtotal) if subtotal is not None else None
+
     def product_report(
         self, root: str, repository: str, target: str, *, attempt_details: bool = False,
         phase_timing: bool = False, mission_children: tuple[str, ...] | None = None,
+        provider_usage: bool = False, show_mission_attempts: bool = True,
     ) -> dict:
         from .product_lifecycle import read_product_lifecycle
         from .product_reporting import (
             project_mission_attempts, project_product_report, project_root_attempt_details,
-            project_root_phase_timing,
+            project_provider_usage, project_root_phase_timing, valid_mission_histories,
         )
 
         with self._transaction(consistent_read=True) as cursor:
@@ -4241,9 +4259,17 @@ class PostgresFactoryStore:
                 histories = [attempts]
                 if mission_children:
                     histories.extend(self._load_mission_child_attempts(cursor, repository, mission_children))
-                report["mission_attempts"] = project_mission_attempts(
-                    histories, expected_tasks=1 + len(mission_children),
-                )
+                covered = valid_mission_histories(histories)
+                expected_tasks = 1 + len(mission_children)
+                complete = len(covered) == expected_tasks
+                if show_mission_attempts:
+                    report["mission_attempts"] = project_mission_attempts(
+                        covered, expected_tasks=expected_tasks, complete=complete,
+                    )
+                if provider_usage:
+                    pairs = sorted({(row.run.task_id, row.run.run_id) for history in covered for row in history})
+                    observed, subtotal = self._load_provider_usage(cursor, pairs, as_of)
+                    report["provider_usage"] = project_provider_usage(len(pairs), observed, subtotal, complete=complete)
             return report
 
     def record_product_transition(

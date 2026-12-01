@@ -33,7 +33,8 @@
       {"name": "task_id", "in": "path", "required": true, "schema": {"type": "string", "format": "uuid"}},
       {"name": "attempt_details", "in": "query", "schema": {"type": "boolean", "default": false}},
       {"name": "phase_timing", "in": "query", "schema": {"type": "boolean", "default": false}},
-      {"name": "mission_attempts", "in": "query", "schema": {"type": "boolean", "default": false}}
+      {"name": "mission_attempts", "in": "query", "schema": {"type": "boolean", "default": false}},
+      {"name": "provider_usage", "in": "query", "schema": {"type": "boolean", "default": false}}
     ],
     "responses": {
       "200": {"description": "Read-only product status.", "content": {"application/json": {"schema": {
@@ -118,6 +119,18 @@
                 }
               },
               "completion_rate": {"type": ["number", "null"], "minimum": 0, "maximum": 1, "description": "Completed attempts divided by total attempts. Null when the total is zero or unknown."}
+            }
+          },
+          "provider_usage": {
+            "type": "object", "additionalProperties": false,
+            "description": "Present when requested. Summarizes persisted provider observations through the report timestamp for eligible attempts on the configured root and same-repository child roster. Each covered attempt has at least one eligible observation.",
+            "required": ["attempt_history_complete", "total_attempts", "known_attempts", "attempts_with_observations", "known_subtotal_usd_micros"],
+            "properties": {
+              "attempt_history_complete": {"type": "boolean"},
+              "total_attempts": {"type": ["integer", "null"], "minimum": 0, "maximum": 1503, "description": "Null when the configured attempt history is incomplete."},
+              "known_attempts": {"type": "integer", "minimum": 0, "maximum": 1503, "description": "Validated attempts eligible for this read."},
+              "attempts_with_observations": {"type": "integer", "minimum": 0, "maximum": 1503},
+              "known_subtotal_usd_micros": {"type": ["integer", "null"], "minimum": 0, "description": "Recorded USD micros from eligible observations. Null when there are no observations. Zero is a recorded amount."}
             }
           },
           "required_questions": {"type": ["integer", "null"], "minimum": 0},

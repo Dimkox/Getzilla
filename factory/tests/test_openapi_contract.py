@@ -422,11 +422,12 @@ class CheckedOpenApiContractTests(unittest.TestCase):
         observed = app.openapi()["paths"][path]["get"]
         for operation in (expected, observed):
             query = {item["name"]: item for item in operation["parameters"] if item["in"] == "query"}
-            self.assertEqual(set(query), {"attempt_details", "phase_timing", "mission_attempts"})
-            mission = query["mission_attempts"]
-            self.assertFalse(mission.get("required", False))
-            self.assertEqual(mission["schema"]["type"], "boolean")
-            self.assertIs(mission["schema"]["default"], False)
+            self.assertEqual(set(query), {"attempt_details", "phase_timing", "mission_attempts", "provider_usage"})
+            for name in ("mission_attempts", "provider_usage"):
+                parameter = query[name]
+                self.assertFalse(parameter.get("required", False))
+                self.assertEqual(parameter["schema"]["type"], "boolean")
+                self.assertIs(parameter["schema"]["default"], False)
         report = expected["responses"]["200"]["content"]["application/json"]["schema"]
         self.assertNotIn("mission_attempts", report["required"])
         mission = report["properties"]["mission_attempts"]
@@ -439,6 +440,15 @@ class CheckedOpenApiContractTests(unittest.TestCase):
         self.assertFalse(states["additionalProperties"])
         self.assertEqual(set(states["required"]), {"leased", "released", "failed", "expired", "completed"})
         self.assertEqual(set(states["properties"]), set(states["required"]))
+        self.assertNotIn("provider_usage", report["required"])
+        usage = report["properties"]["provider_usage"]
+        fields = {"attempt_history_complete", "total_attempts", "known_attempts",
+                  "attempts_with_observations", "known_subtotal_usd_micros"}
+        self.assertFalse(usage["additionalProperties"])
+        self.assertEqual(set(usage["required"]), fields)
+        self.assertEqual(set(usage["properties"]), fields)
+        for name in ("total_attempts", "known_subtotal_usd_micros"):
+            self.assertEqual(set(usage["properties"][name]["type"]), {"integer", "null"})
 
     def test_contract_uses_only_inline_closed_object_schemas(self):
         self.assertNotIn("schemas", self.document.get("components", {}))
