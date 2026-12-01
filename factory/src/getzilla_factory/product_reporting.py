@@ -2,7 +2,33 @@
 
 from collections.abc import Mapping, Sequence
 
-from .models import RunStatus
+from .models import FactoryRunAttemptV1, RunStatus
+
+
+def project_root_attempt_details(attempts: Sequence[FactoryRunAttemptV1]) -> list[dict]:
+    """Report observed retries, without attributing product recovery to a run."""
+    details = []
+    for index, row in enumerate(attempts):
+        state = row.run.state
+        failure_class = row.attempt.failure_class
+        retry_outcome = None
+        if failure_class is not None or state in (RunStatus.FAILED, RunStatus.EXPIRED):
+            later = [item.run.state for item in attempts[index + 1:]]
+            if not later:
+                retry_outcome = "no_later_attempt_observed"
+            elif RunStatus.COMPLETED in later:
+                retry_outcome = "later_attempt_completed"
+            elif RunStatus.LEASED in later:
+                retry_outcome = "later_attempt_open"
+            else:
+                retry_outcome = "later_attempt_not_completed"
+        details.append({
+            "number": row.attempt.attempt_no,
+            "state": state.value,
+            "failure_class": failure_class.value if failure_class is not None else None,
+            "retry_outcome": retry_outcome,
+        })
+    return details
 
 
 def project_product_report(

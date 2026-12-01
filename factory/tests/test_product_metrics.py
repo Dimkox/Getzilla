@@ -71,9 +71,55 @@ class ProductReportReadTests(TestCase):
         reader = Actor("reader", "operator", frozenset({"task:read"}), frozenset({"repo"}))
         other = Actor("other", "operator", frozenset({"task:read"}), frozenset({"other"}))
         self.assertEqual(service.product_report("root", actor=reader), {"schema_version": 1})
-        store.product_report.assert_called_once_with("root", "repo", "target")
+        store.product_report.assert_called_once_with("root", "repo", "target", attempt_details=False)
         with self.assertRaises(AuthorizationError):
             service.product_report("root", actor=other)
         with self.assertRaises(KeyError):
             service.product_report("other-root", actor=reader)
         store.product_report.assert_called_once()
+
+
+class ProductAttemptDetailsTests(TestCase):
+    def details(self, *states):
+        from datetime import datetime, timezone
+        from getzilla_factory.models import (
+            FactoryAttemptV1, FactoryRunAttemptV1, FactoryRunV1, FailureClass, RunRole,
+        )
+        from getzilla_factory.product_reporting import project_root_attempt_details
+
+        now = datetime(2026, 12, 1, tzinfo=timezone.utc)
+        rows = []
+        for number, state in enumerate(states, 1):
+            run_id = f"internal-run-{number}"
+            run = FactoryRunV1(
+                run_id, "internal-root", "internal-owner", RunRole.WRITER,
+                "internal-digest", number, state, now, now, now, None,
+            )
+            failed = state in (RunStatus.FAILED, RunStatus.EXPIRED)
+            attempt = FactoryAttemptV1(
+                f"internal-attempt-{number}", run.task_id, run_id, number,
+                FailureClass.WORKER_LOST if failed else None,
+                "internal-code" if failed else None, "internal-failure-digest" if failed else None,
+                now, None,
+            )
+            rows.append(FactoryRunAttemptV1(run, attempt))
+        return project_root_attempt_details(rows)
+
+    def test_completed_retry_records_follow_up_without_private_fields(self):
+        rows = self.details(RunStatus.FAILED, RunStatus.EXPIRED, RunStatus.COMPLETED)
+        self.assertEqual([row["number"] for row in rows], [1, 2, 3])
+        self.assertEqual([row["retry_outcome"] for row in rows], [
+            "later_attempt_completed", "later_attempt_completed", None,
+        ])
+        self.assertEqual(rows[1]["failure_class"], "worker_lost")
+        self.assertNotIn("internal-", repr(rows))
+
+    def test_open_retry_differs_from_absence_of_later_attempt(self):
+        rows = self.details(RunStatus.FAILED, RunStatus.FAILED, RunStatus.LEASED)
+        self.assertEqual([row["retry_outcome"] for row in rows], [
+            "later_attempt_open", "later_attempt_open", None,
+        ])
+        rows = self.details(RunStatus.FAILED, RunStatus.FAILED, RunStatus.FAILED)
+        self.assertEqual([row["retry_outcome"] for row in rows], [
+            "later_attempt_not_completed", "later_attempt_not_completed", "no_later_attempt_observed",
+        ])
