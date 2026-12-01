@@ -572,6 +572,12 @@ The canonical policy and shared hook refuse external MCP calls with `mcp_identit
 
 These rows are dated currency observations for the workflow artifact adapters. The required installed Superpowers, BMAD, Spec Kit and OSV/OpenGrep baseline has its own pinned manifest. `getzilla baseline status --project /path/to/repo` inspects installation and project wiring; `getzilla baseline apply --project /path/to/repo` connects an installed workflow baseline. See [baseline setup](baseline.md) for user-level installation and security tools. Optional tool updates are separate from that requirement. `tests/test_workflow_sources.py` keeps them bound to `.getzilla/config/toolchain.json` and to named parser tests. Accepted document shapes and the known-unparsed list are defined in the upstream format amendments of [2026-09-15](../docs/superpowers/specs/2026-09-15-workflow-artifact-adapters-upstream-amendment.md) and [2026-10-06](../docs/superpowers/specs/2026-10-06-workflow-artifact-adapters-upstream-amendment.md).
 
+### Supplemental source adapter tasks
+
+Run `getzilla artifacts intake inspect --product-sources` as the task owner. If the committed supplemental source reports a missing adapter, copy its `adapter_candidate.candidate_id` into `adapter_candidate_id` in one owner-defined `AGB-TASK` annotation. Set `status` to `pending`. Supply the task's files, interfaces, red and green commands, and a nonempty subset of the reported criterion IDs in `covers`.
+
+Run `getzilla artifacts compile --change-id <id>` to inspect the graph. Use `--write --expected-digest <digest>` to publish it through the graph CAS. The compiler checks the current intake cut and records the verified source binding on the task. Recompile after an intake cut change. Criterion trace can report the task, while acceptance still requires its usual evidence.
+
 ## Install into a project
 
 Existing repositories are read-only installer inputs. Generate a deterministic manifest and dependency advice, then apply an update through a normal reviewed source-change commit:

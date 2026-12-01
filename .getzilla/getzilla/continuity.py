@@ -409,18 +409,23 @@ def scope_gaps(root: Path, route: dict[str, Any] | None = None, *, anchor=None) 
     route = state.get_active_route(root, anchor=anchor) if route is None else route
     if not route:
         return ['task authority unavailable'] if state.route_authority_present(root, anchor=anchor) else []
+    return _scope_gaps(root, route, discovery=False, anchor=anchor)
+
+
+def _scope_gaps(root: Path, route: dict[str, Any], *, discovery: bool, anchor=None) -> list[str]:
     if legacy_evidence_allowed(route):
         return []
     try:
         validate_route(root, route, anchor=anchor)
-        state.require_route_owner(root, route, anchor=anchor)
+        if not discovery:
+            state.require_route_owner(root, route, anchor=anchor)
         context = route['context']
         gaps = []
         if context['pending']:
             gaps.append('scope_sync_required: pending amendments need explicit typed synchronization')
         if context['rejected'] is not None:
             gaps.append('scope_sync_required: NOT-admitted input needs exact explicit resolution')
-        binding = context_binding(root, route, anchor=anchor)
+        binding = context_binding(root, route, discovery=discovery, anchor=anchor)
         if binding['variant'] == 'package':
             documents = package_documents(root, route, anchor=anchor)
             ack = context['last_ack']

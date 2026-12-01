@@ -102,6 +102,145 @@ class PublicationTests(unittest.TestCase):
             self.assertNotIn('extracted_content', projection)
             self.assertNotIn('fixture diagram with no native adapter', output)
 
+    def test_supplemental_adapter_task_compiles_replays_and_traces(self):
+        from tests.test_workflow_artifacts_cli import ARTIFACTS as artifacts, _run_cli_process
+        with project_copy(git=True, source_only_runtime=True) as root:
+            package, intent = self.supplemental_fixture(root)
+            self.publish(root, intent)
+            source = read_intake_cut(root, include_product_sources=True)
+            supplemental = source['product_sources']['supplemental_source']
+            candidate = supplemental['projection']['adapter_candidate']
+            task = dict(key='diagram-adapter', title='Read diagrams', depends_on=[],
+                        covers=supplemental['criterion_ids'], files=['src/diagram.py'],
+                        interfaces=['read_diagram'], red=['python3', '-m', 'unittest', 'tests.test_diagram'],
+                        green=['python3', '-m', 'unittest', 'tests.test_diagram'], status='pending',
+                        adapter_candidate_id=candidate['candidate_id'])
+            task_path = root / '.specify/tasks.md'
+            task_path.parent.mkdir(exist_ok=True)
+
+            def write_tasks(*rows):
+                task_path.write_text(''.join(f'<!-- AGB-TASK {json.dumps(row)} -->\n' for row in rows))
+
+            workflow = package / 'workflow'
+            workflow.mkdir(exist_ok=True)
+            (workflow / 'manifest.json').write_text(json.dumps({'schema_version': 1, 'sources': [
+                dict(source_type='spec-kit', role='tasks', source_version='1', path='.specify/tasks.md'),
+            ]}))
+            compile_args = ['compile', '--change-id', package.name]
+            legacy = {key: value for key, value in task.items() if key != 'adapter_candidate_id'}
+            write_tasks(legacy)
+            code, legacy_output = _run_cli_process(str(root), compile_args)
+            self.assertEqual(code, 0, legacy_output)
+            self.assertNotIn('adapter_source', json.loads(legacy_output)['graph']['tasks'][0])
+            write_tasks(task)
+            args = [*compile_args, '--write', '--expected-digest', '0' * 64]
+            graph_file = workflow / 'task-graph.json'
+            requirements = package / 'requirements.md'
+            original_requirements = requirements.read_bytes()
+            observe = artifacts._adapter_source
+
+            def change_after_derive(*args):
+                result = observe(*args)
+                requirements.write_bytes(original_requirements + b'Changed after compilation.\n')
+                return result
+
+            with patch.object(artifacts, '_adapter_source', side_effect=change_after_derive):
+                code, output = _run_cli_process(str(root), args)
+            self.assertEqual(code, 1, output)
+            self.assertEqual(json.loads(output)['code'], 'adapter-source')
+            self.assertFalse(graph_file.exists())
+            requirements.write_bytes(original_requirements)
+            code, output = _run_cli_process(str(root), args)
+            self.assertEqual(code, 0, output)
+            graph = json.loads(output)['graph']
+            node, = graph['tasks']
+            binding = node['adapter_source']
+            self.assertEqual(binding['candidate_id'], candidate['candidate_id'])
+            self.assertEqual(binding['source_commit'], supplemental['commit'])
+            self.assertEqual(binding['source_sha256'], candidate['snapshot_digest'])
+            self.assertEqual(binding['cut_digest'], source['cut_digest'])
+            self.assertEqual(binding['requirement_ids'], supplemental['requirement_ids'])
+            self.assertEqual(node['source_status'], 'pending')
+            self.assertEqual(node['red'], task['red'])
+            before = graph_file.read_bytes()
+            inode = graph_file.stat().st_ino
+            self.assertEqual(_run_cli_process(str(root), args), (code, output))
+            self.assertEqual(graph_file.read_bytes(), before)
+            self.assertEqual(graph_file.stat().st_ino, inode)
+
+            route = state.require_route_owner(root)
+            bundle = artifacts.load_source_manifest(root, workflow / 'manifest.json')
+            with self.assertRaisesRegex(artifacts.WorkflowArtifactError, 'cut is unavailable'):
+                artifacts.compile_task_graph(root, package.name, bundle, dict(route, session_id='different-owner'))
+            factory_path = str(Path(__file__).resolve().parents[1] / 'factory/src')
+            with patch.object(sys, 'path', [factory_path, *sys.path]):
+                from getzilla_factory.workflow import NativeWorkflowBoundary, WorkflowRejected
+
+            owner_session = state.current_session()
+            boundary = NativeWorkflowBoundary(root, 'fixture-repo', verify_authority=None)
+            try:
+                state.bind_session(None)
+                with self.assertRaises(IntakeError):
+                    read_intake_cut(root, include_product_sources=True)
+                factory = boundary._native_inputs()
+                self.assertEqual(factory['graph'], graph)
+                self.assertEqual(factory['report']['status'], 'pass')
+                with self.assertRaisesRegex(ValueError, 'task owner required'):
+                    artifacts.cas_write(root, package.name, 'task-graph.json', before, '0' * 64)
+            finally:
+                state.bind_session(owner_session)
+
+            code, output = _run_cli_process(str(root), ['intake', 'trace', '--criterion-id', task['covers'][0]])
+            self.assertEqual(code, 0, output)
+            trace = json.loads(output)
+            self.assertEqual(trace['task_ids'], [node['task_id']])
+            self.assertFalse(trace['accepted'])
+            replay = args
+            args = args[:-3]
+            for rows in ((task, dict(task, key='duplicate', files=['src/second.py'])),
+                         (dict(task, covers=['AC-999']),),
+                         (dict(task, adapter_candidate_id='f' * 64),)):
+                write_tasks(*rows)
+                code, output = _run_cli_process(str(root), args)
+                self.assertEqual(code, 1, output)
+                self.assertEqual(json.loads(output)['code'], 'adapter-source')
+                self.assertEqual(graph_file.read_bytes(), before)
+            write_tasks(task)
+            path = root / supplemental['path']
+            committed = path.read_bytes()
+            path.write_bytes(b'a different committed diagram')
+            self.commit_source(root, supplemental['path'])
+            code, output = _run_cli_process(str(root), replay)
+            self.assertEqual(code, 1, output)
+            self.assertEqual(json.loads(output)['code'], 'adapter-source')
+            self.assertEqual(graph_file.read_bytes(), before)
+            path.write_bytes(committed)
+            self.commit_source(root, supplemental['path'])
+            self.assertEqual(_run_cli_process(str(root), replay)[0], 0)
+            intent['event'] = {'id': 'new-intake-cut', 'kind': 'record'}
+            intent['snapshot']['dependencies'].append({'id': 'diagram-format', 'status': 'unknown'})
+            updated = prepare_intake(root, intent, source['cut_digest'], source['cut']['M'])
+            self.assertNotEqual(updated['cut']['M'], source['cut']['M'])
+            code, output = _run_cli_process(str(root), replay)
+            self.assertEqual(code, 1, output)
+            self.assertEqual(json.loads(output)['code'], 'cas')
+            self.assertEqual(graph_file.read_bytes(), before)
+            code, output = _run_cli_process(str(root), ['converge', '--change-id', package.name])
+            self.assertEqual(code, 1, output)
+            self.assertIn('intake-not-ready', [row['code'] for row in json.loads(output)['report']['findings']])
+            write_tasks(legacy)
+            self.assertEqual(_run_cli_process(str(root), compile_args), (0, legacy_output))
+            write_tasks(task)
+            continuity.submit(root, 'Also convert the extracted lines to plain text.', owner_session, event_id='new-scope')
+            self.assertTrue(state.require_route_owner(root)['context']['pending'])
+            try:
+                state.bind_session(None)
+                with self.assertRaisesRegex(WorkflowRejected, 'native-adapter-source'):
+                    boundary._native_inputs()
+            finally:
+                state.bind_session(owner_session)
+            self.assertEqual(graph_file.read_bytes(), before)
+
     def test_supplemental_source_recovers_once_and_rejects_changed_replays(self):
         from getzilla import intake_publication as publisher
         from tests.test_workflow_artifacts_cli import _run_cli_process

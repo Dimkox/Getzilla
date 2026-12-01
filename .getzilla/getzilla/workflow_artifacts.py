@@ -81,7 +81,7 @@ RECEIPT_KINDS = frozenset(
 )
 RUNTIME_ROUTE_KEYS = {
     "task_context_version", "logical_task_id", "origin_session_id", "authority_epoch",
-    "state_revision", "workspace", "context", "handoff",
+    "state_revision", "workspace", "context", "handoff", "workspace_lease_required",
     "allowed_agents",
     "analysis_agents",
     "base_commit",
@@ -177,7 +177,10 @@ TASK_KEYS = {
     "green",
     "status",
     "enrichment_required",
+    "adapter_candidate_id",
 }
+OPTIONAL_TASK_KEYS = {"enrichment_required", "adapter_candidate_id"}
+ADAPTER_SOURCE_KEYS = {"candidate_id", "source_commit", "source_sha256", "cut_digest", "requirement_ids"}
 SOURCE_STATUS_VALUES = {"pending", "in_progress", "complete"}
 # Conservative-superset BMAD story-status vocabulary around
 # bmad-code-org/BMAD-METHOD v6.12.0 (template samples omit `ready-for-review`;
@@ -562,7 +565,7 @@ def _task_metadata(bundle: SourceBundle) -> list[tuple[WorkflowSource, dict[str,
             if (
                 not isinstance(value, dict)
                 or set(value) - TASK_KEYS
-                or not TASK_KEYS.difference({"enrichment_required"}).issubset(value)
+                or not TASK_KEYS.difference(OPTIONAL_TASK_KEYS).issubset(value)
             ):
                 raise WorkflowArtifactError("AGB task metadata has unsupported or missing fields", code="task")
             annotated_keys.add(str(value["key"]))
@@ -740,7 +743,48 @@ def _has_path(graph: dict[str, set[str]], start: str, target: str) -> bool:
     return False
 
 
+def _adapter_source(root, change_id, route, native, source, candidate_id, covers):
+    from .intake_publication import _read_adapter_source_cut
+    from .spec import canonical_spec_digest
+
+    try:
+        observed = _read_adapter_source_cut(root, change_id, route)
+        supplemental = observed.get("supplemental_source")
+        if supplemental is not None:
+            candidate = supplemental["projection"].get("adapter_candidate")
+            if (
+                candidate is not None
+                and candidate_id == candidate["candidate_id"]
+                and observed["cut"]["S"] == canonical_spec_digest(native)
+                and covers and set(covers).issubset(supplemental["criterion_ids"])
+                and source.identity["path"].casefold() != supplemental["path"].casefold()
+                and source.identity["sha256"] != candidate["snapshot_digest"]
+            ):
+                binding = {
+                    "candidate_id": candidate_id,
+                    "source_commit": supplemental["commit"],
+                    "source_sha256": candidate["snapshot_digest"],
+                    "cut_digest": observed["cut_digest"],
+                    "requirement_ids": supplemental["requirement_ids"],
+                }
+                return binding, observed["assessment"]["status"] == "ready"
+    except (ValueError, OSError) as exc:
+        raise WorkflowArtifactError("native adapter source cut is unavailable", code="adapter-source") from exc
+    raise WorkflowArtifactError("adapter task does not match the current source and criteria", code="adapter-source")
+
+
+def _has_adapter_source(graph: dict[str, Any]) -> bool:
+    return any("adapter_source" in task for task in graph["tasks"])
+
+
 def compile_task_graph(root: Path, change_id: str, bundle: SourceBundle, route: dict[str, Any]) -> dict[str, Any]:
+    graph, _ = _compile_task_graph(root, change_id, bundle, route)
+    return graph
+
+
+def _compile_task_graph(
+    root: Path, change_id: str, bundle: SourceBundle, route: dict[str, Any]
+) -> tuple[dict[str, Any], bool]:
     writer, reviewers, _required_evidence = _validate_route(route)
     native = _load_native_spec(root, change_id)
     required_ids = sorted(
@@ -754,6 +798,9 @@ def compile_task_graph(root: Path, change_id: str, bundle: SourceBundle, route: 
         raise WorkflowArtifactError("task graph exceeds the task limit", code="limit")
     keys: set[str] = set()
     interim: list[dict[str, Any]] = []
+    adapter_intake_ready = True
+    if sum("adapter_candidate_id" in raw for _, raw in raw_tasks) > 1:
+        raise WorkflowArtifactError("only one task can bind the supplemental adapter source", code="adapter-source")
     for source, raw in raw_tasks:
         key, title = raw["key"], raw["title"]
         if (
@@ -798,6 +845,15 @@ def compile_task_graph(root: Path, change_id: str, bundle: SourceBundle, route: 
             "enrichment_required": sorted(enrichment),
             "source_sha256": source.identity["sha256"],
         }
+        source_fields = {}
+        if "adapter_candidate_id" in raw:
+            if status_value != "pending" or enrichment:
+                raise WorkflowArtifactError("adapter task must be pending and fully defined", code="adapter-source")
+            binding, adapter_intake_ready = _adapter_source(
+                root, change_id, route, native, source, raw["adapter_candidate_id"], covers
+            )
+            source_fields["adapter_source"] = binding
+            stable_core.update(source_fields)
         task_id = "TASK-" + hashlib.sha256(canonical_json(stable_core)).hexdigest()[:12]
         interim.append(
             {
@@ -813,6 +869,7 @@ def compile_task_graph(root: Path, change_id: str, bundle: SourceBundle, route: 
                 "source_status": status_value,
                 "enrichment_required": sorted(enrichment),
                 "source_sha256": source.identity["sha256"],
+                **source_fields,
             }
         )
     aggregate_references = sum(
@@ -879,7 +936,7 @@ def compile_task_graph(root: Path, change_id: str, bundle: SourceBundle, route: 
     }
     graph["graph_digest"] = digest_without(graph, "graph_digest")
     validate_task_graph(graph)
-    return graph
+    return graph, adapter_intake_ready
 
 
 def raw_tasks_by_key(
@@ -939,8 +996,9 @@ def validate_task_graph(graph: Any) -> dict[str, Any]:
     task_ids: set[str] = set()
     task_keys: set[str] = set()
     aggregate = 0
+    adapter_sources = 0
     for task in tasks:
-        if not isinstance(task, dict) or set(task) != expected_task_keys:
+        if not isinstance(task, dict) or set(task) - {"adapter_source"} != expected_task_keys:
             raise WorkflowArtifactError("task record has an invalid closed shape", code="graph-schema")
         task_id = task.get("task_id")
         key = task.get("key")
@@ -981,12 +1039,34 @@ def validate_task_graph(graph: Any) -> dict[str, Any]:
             raise WorkflowArtifactError("task source status is invalid", code="graph-schema")
         if not isinstance(task.get("source_sha256"), str) or not re.fullmatch(r"[0-9a-f]{64}", task["source_sha256"]):
             raise WorkflowArtifactError("task source digest is invalid", code="graph-schema")
+        if "adapter_source" in task:
+            adapter_sources += 1
+            _validate_adapter_source(task["adapter_source"])
+            if adapter_sources > 1 or task["source_status"] != "pending" or not covers or enrichment:
+                raise WorkflowArtifactError("adapter source task is invalid or duplicate", code="graph-schema")
         aggregate += len(dependencies) + len(covers) + len(files) + len(interfaces)
     if aggregate > MAX_TASK_REFERENCES:
         raise WorkflowArtifactError("task graph aggregate reference limit exceeded", code="graph-schema")
     if any(dependency not in task_ids for task in tasks for dependency in task["depends_on"]):
         raise WorkflowArtifactError("task graph dependency is missing", code="graph-schema")
     return graph
+
+
+def _validate_adapter_source(binding: Any) -> None:
+    if not isinstance(binding, dict) or set(binding) != ADAPTER_SOURCE_KEYS:
+        raise WorkflowArtifactError("adapter source has an invalid closed shape", code="graph-schema")
+    for field in ("candidate_id", "source_sha256", "cut_digest", "source_commit"):
+        pattern = r"(?:[0-9a-f]{40}|[0-9a-f]{64})" if field == "source_commit" else r"[0-9a-f]{64}"
+        if not isinstance(binding[field], str) or not re.fullmatch(pattern, binding[field]):
+            raise WorkflowArtifactError(f"adapter source {field} is invalid", code="graph-schema")
+    requirements = binding["requirement_ids"]
+    if (
+        not isinstance(requirements, list) or not 1 <= len(requirements) <= 500
+        or any(not isinstance(item, str) or not re.fullmatch(r"[A-Za-z0-9_.:/-]{1,128}", item)
+               for item in requirements)
+        or len(set(requirements)) != len(requirements)
+    ):
+        raise WorkflowArtifactError("adapter source requirement id is invalid", code="graph-schema")
 
 
 def validate_convergence_report(report: Any) -> dict[str, Any]:
@@ -1167,6 +1247,16 @@ def converge(
 ) -> dict[str, Any]:
     _writer, _reviewers, _required_evidence = _validate_route(route)
     validate_task_graph(graph)
+    findings: list[dict[str, Any]] = []
+    if _has_adapter_source(graph):
+        if bundle is None:
+            raise WorkflowArtifactError("adapter task graph is stale", code="adapter-source")
+        compiled, intake_ready = _compile_task_graph(root, change_id, bundle, route)
+        if graph != compiled:
+            raise WorkflowArtifactError("adapter task graph is stale", code="adapter-source")
+        if not intake_ready:
+            findings.append(_finding("intake-not-ready", "workflow/task-graph.json",
+                                     "adapter task needs current native intake readiness", "accept-native"))
     if not isinstance(current_fingerprint, str) or not re.fullmatch(r"[0-9a-f]{64}", current_fingerprint):
         raise WorkflowArtifactError("trusted current fingerprint is invalid", code="fingerprint")
     if (
@@ -1176,7 +1266,6 @@ def converge(
     ):
         raise WorkflowArtifactError("canonical receipt validation result is invalid", code="receipt")
     native = _load_native_spec(root, change_id)
-    findings: list[dict[str, Any]] = []
     required = sorted(
         str(item["id"])
         for group in ("acceptance_criteria", "invariants", "forbidden_outcomes")
@@ -1485,7 +1574,30 @@ def _acquire_cas_lock_once(root: Path, change_id: str, relative_target: str) -> 
 
 
 def cas_write(root: Path, change_id: str, relative_target: str, data: bytes, expected_digest: str) -> str:
+    if relative_target == "task-graph.json":
+        graph = _strict_json(data, limit=MAX_SOURCE_BYTES)
+        validate_task_graph(graph)
+        if _has_adapter_source(graph):
+            return _publish_adapter_task_graph(root, change_id, data, expected_digest)
     return _load_cas_writer().cas_write(root, change_id, relative_target, data, expected_digest, _context=_cas_context())
+
+
+def _publish_adapter_task_graph(root: Path, change_id: str, data: bytes, expected_digest: str) -> str:
+    from .state import require_route_owner, task_transition
+
+    def recheck() -> None:
+        route = require_route_owner(root)
+        paths = workflow_paths(root, change_id)
+        bundle = load_source_manifest(root, paths["manifest"])
+        if canonical_json(compile_task_graph(root, change_id, bundle, route)) != data:
+            raise WorkflowArtifactError("adapter task graph changed before publication", code="adapter-source")
+
+    with task_transition(root):
+        require_route_owner(root)
+        return _load_cas_writer()._cas_write(
+            root, change_id, "task-graph.json", data, expected_digest,
+            before_publish=recheck, _context=_cas_context(),
+        )
 
 
 def _cas_write(root: Path, change_id: str, relative_target: str, data: bytes, expected_digest: str, *, package_target: bool=False) -> str:

@@ -185,7 +185,8 @@ def cas_write(root: Path, change_id: str, relative_target: str, data: bytes, exp
     return _context.bound_cas_write(root, change_id, relative_target, data, expected_digest)
 
 
-def _cas_write(root: Path, change_id: str, relative_target: str, data: bytes, expected_digest: str, *, package_target: bool=False, _context) -> str:
+def _cas_write(root: Path, change_id: str, relative_target: str, data: bytes, expected_digest: str, *,
+               package_target: bool=False, before_publish=None, _context) -> str:
     if not re.fullmatch(r"[0-9a-f]{64}", expected_digest):
         raise _context.bound_workflowartifacterror("expected digest must be lowercase SHA-256", code="cas")
     if len(data) > _context.bound_max_source_bytes:
@@ -310,6 +311,14 @@ def _cas_write(root: Path, change_id: str, relative_target: str, data: bytes, ex
         except FileNotFoundError:
             current = "0" * 64
             current_identity = None
+        if before_publish is not None and expected_digest in {current, "0" * 64}:
+            desired = hashlib.sha256(data).hexdigest()
+            if current == desired:
+                before_publish()
+                if digest_target(parent_fd, target_parts[-1]) != (current, current_identity):
+                    raise _context.bound_workflowartifacterror("CAS target changed during replay", code="race")
+                _context.bound_fsx.fsync_dir(parent_fd)
+                return desired
         if current != expected_digest:
             raise _context.bound_workflowartifacterror("CAS expected digest mismatch", code="cas")
 
@@ -330,6 +339,8 @@ def _cas_write(root: Path, change_id: str, relative_target: str, data: bytes, ex
         descriptor = None
         if _context.bound_fsx.WINDOWS:
             _context.bound_windows_confirm_directories(windows_chain)
+        if before_publish is not None:
+            before_publish()
         if current_identity is None:
             try:
                 if _context.bound_fsx.WINDOWS:
