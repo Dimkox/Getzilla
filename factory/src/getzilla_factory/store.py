@@ -1351,6 +1351,7 @@ class PostgresFactoryStore:
         lock_timeout: str | None = None,
         statement_timeout: str | None = None,
         transaction_timeout: str | None = None,
+        consistent_read: bool = False,
     ):
         import psycopg
 
@@ -1361,7 +1362,12 @@ class PostgresFactoryStore:
                 statement_timeout=statement_timeout,
                 transaction_timeout=transaction_timeout,
             ) as connection:
+                if consistent_read:
+                    # Preserve the session role but end its setup transaction.
+                    connection.commit()
                 with connection.transaction(), connection.cursor() as cursor:
+                    if consistent_read:
+                        cursor.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
                     self._set_transaction_bounds(
                         cursor,
                         lock_timeout=lock_timeout,
@@ -1963,11 +1969,13 @@ class PostgresFactoryStore:
         ) as cursor:
             cursor.execute("SELECT factory.increment_fence_rejected()")
 
-    def _command_replay(self, cursor, key: str | None, actor: Actor, action: str, request: dict):
+    def _command_replay(self, cursor, key: str | None, actor: Actor, action: str, request: dict, *, authorize=None):
         if key is None:
             return False, None, canonical_digest(request)
         digest = canonical_digest(request)
         cursor.execute("SELECT pg_advisory_xact_lock(hashtextextended(%s,0))", (key,))
+        if authorize is not None:
+            authorize()
         cursor.execute(
             "SELECT actor_id,action,request_digest,result FROM factory.command_results WHERE idempotency_key=%s",
             (key,),
@@ -2465,8 +2473,16 @@ class PostgresFactoryStore:
                 if cursor_row is None:
                     raise ValueError("invalid run cursor")
                 cursor_fence = cursor_row[0]
-            cursor.execute(
-                """WITH page AS MATERIALIZED (
+            all_items = self._load_task_run_attempts(cursor, task_id, cursor_fence, limit + 1)
+
+        has_more = len(all_items) > limit
+        items = all_items[:limit]
+        next_cursor = items[-1].run.run_id if has_more else None
+        return FactoryRunHistoryPageV1(items, next_cursor)
+
+    def _load_task_run_attempts(self, cursor, task_id: str, after_fence: int, limit: int):
+        cursor.execute(
+            """WITH page AS MATERIALIZED (
                   SELECT run_id,task_id,owner_id,role,packet_digest,fence,state,
                     lease_expires_at,deadline_at,created_at,released_at
                   FROM factory.runs
@@ -2480,14 +2496,13 @@ class PostgresFactoryStore:
                   a.failure_code,a.failure_digest,a.created_at,a.finished_at
                 FROM page p LEFT JOIN factory.attempts a ON a.run_id=p.run_id
                 ORDER BY p.fence,a.attempt_no,a.attempt_id""",
-                (task_id, cursor_fence, limit + 1),
-            )
-            rows = cursor.fetchall()
+            (task_id, after_fence, limit),
+        )
 
         try:
             grouped: dict[str, list] = {}
             order: list[str] = []
-            for row in rows:
+            for row in cursor.fetchall():
                 run_id = self._history_uuid(row[0])
                 if run_id not in grouped:
                     grouped[run_id] = []
@@ -2499,17 +2514,12 @@ class PostgresFactoryStore:
             ):
                 raise ValueError("one attempt per run required")
 
-            all_items = tuple(
+            return tuple(
                 self._run_attempt_snapshot(grouped[run_id][0], task_id)
                 for run_id in order
             )
         except (AttributeError, KeyError, TypeError, ValueError) as exc:
             raise StoreUnavailable("run attempt history invariant failed") from exc
-
-        has_more = len(all_items) > limit
-        items = all_items[:limit]
-        next_cursor = items[-1].run.run_id if has_more else None
-        return FactoryRunHistoryPageV1(items, next_cursor)
 
     def list_task_events(
         self,
@@ -4139,6 +4149,126 @@ class PostgresFactoryStore:
         if not row:
             raise FenceError("stale or expired fence")
         return row
+
+    def product_report(
+        self, root: str, repository: str, target: str, *, attempt_details: bool = False,
+        phase_timing: bool = False,
+    ) -> dict:
+        from .product_lifecycle import read_product_lifecycle
+        from .product_reporting import (
+            project_product_report, project_root_attempt_details, project_root_phase_timing,
+        )
+
+        with self._transaction(consistent_read=True) as cursor:
+            cursor.execute("""
+                SELECT t.intent_id,t.cost_limit_micros,
+                       CASE WHEN %s AND isfinite(t.created_at) THEN t.created_at END,
+                       statement_timestamp()
+                FROM factory.tasks t
+                JOIN factory.accepted_intents i
+                  ON i.intent_id=t.intent_id AND i.repository_id=t.repository_id
+                WHERE t.task_id=%s AND t.repository_id=%s
+            """, (phase_timing, root, repository))
+            identity = cursor.fetchone()
+            if identity is None:
+                raise KeyError(root)
+            intent, budget, created_at, as_of = identity
+            timeline = [] if phase_timing else None
+            try:
+                lifecycle = read_product_lifecycle(
+                    cursor, root, str(intent), target, budget, max_events=1000, timeline=timeline,
+                )
+                # The existing Factory attempt contract allows at most three
+                # numbered attempts per task. Read one extra to detect drift.
+                attempts = self._load_task_run_attempts(cursor, root, 0, 4)
+                if len(attempts) > 3:
+                    raise ValueError("root attempt history exceeds Factory limit")
+                states = [row.run.state for row in attempts]
+                report = project_product_report(lifecycle, states, attempts_complete=False)
+            except ValueError as exc:
+                raise StoreUnavailable("product report is unavailable") from exc
+            report["attempts"]["scope"] = "root_task"
+            report["attempts"]["root_history_complete"] = True
+            if attempt_details:
+                report["attempts"]["details"] = project_root_attempt_details(attempts)
+            if timeline is not None:
+                report["root_timing"] = project_root_phase_timing(created_at, as_of, timeline)
+            return report
+
+    def record_product_transition(
+        self, lease: LeaseGrant, actor: Actor, *, expected_revision: int, kind: str,
+        evidence_ref: str, idempotency_key: str, grant_check, resolve_evidence, product_scope,
+    ) -> dict:
+        from .product_lifecycle import (
+            PRODUCT_TRANSITION_KINDS, read_product_lifecycle, resolve_native_product_usage,
+        )
+
+        if (type(expected_revision) is not int or expected_revision < 0
+                or not isinstance(kind, str) or kind not in PRODUCT_TRANSITION_KINDS
+                or not isinstance(evidence_ref, str) or not evidence_ref.strip()
+                or len(evidence_ref) > 256 or not isinstance(idempotency_key, str) or not HEX64.fullmatch(idempotency_key)):
+            raise TransitionError("invalid lifecycle command")
+        if not product_scope or lease.task_id != product_scope[1]:
+            raise AuthorityError("lease is not for the configured product root")
+        repository, root, target, _ = product_scope
+        action = "product.transition.v1"
+        request = dict(root=root, expected_revision=expected_revision, kind=kind, evidence_ref=evidence_ref, target=target)
+        with self._transaction() as cursor:
+            identity = None
+
+            def authorize():
+                nonlocal identity
+                if self._lock_grant(cursor, lease)[2] != repository:
+                    raise AuthorityError("lease is outside the configured product repository")
+                try:
+                    allowed = grant_check is not None and grant_check(actor, root) is True
+                except Exception as exc:
+                    raise AuthorityError("lifecycle grant check unavailable") from exc
+                if not allowed:
+                    raise AuthorityError("exact lifecycle grant required")
+                if identity is None:
+                    cursor.execute("""SELECT i.intent_id,t.cost_limit_micros FROM factory.tasks t
+                        JOIN factory.accepted_intents i ON i.intent_id=t.intent_id AND i.repository_id=t.repository_id
+                        WHERE t.task_id=%s AND t.repository_id=%s""", (root, repository))
+                    identity = cursor.fetchone()
+                    if identity is None:
+                        raise AuthorityError("configured lifecycle root has no accepted Factory identity")
+
+            replay, prior, digest = self._command_replay(
+                cursor, idempotency_key, actor, action, request, authorize=authorize,
+            )
+            if replay:
+                return prior["projection"]
+            evidence_digest = canonical_digest(dict(kind=kind, evidence_ref=evidence_ref))
+            cursor.execute("""SELECT 1 FROM factory.task_events
+                WHERE task_id=%s AND action=%s AND metadata->>'evidence_digest'=%s""",
+                           (root, action, evidence_digest))
+            if cursor.fetchone() is not None:
+                raise TransitionError("lifecycle evidence already recorded")
+            intent, budget = identity
+            try:
+                if kind == "child_usage":
+                    evidence = resolve_native_product_usage(product_scope, cursor, evidence_ref)
+                else:
+                    evidence = resolve_evidence(cursor, root, kind, evidence_ref) if resolve_evidence else None
+            except Exception as exc:
+                raise AuthorityError("lifecycle evidence check unavailable") from exc
+            if (not isinstance(evidence, dict) or evidence.get("target") != target
+                    or {"root", "intent", "kind", "key", "expected_revision"} & evidence.keys()):
+                raise AuthorityError("verified lifecycle evidence required")
+            event = dict(evidence, kind=kind, key=idempotency_key, root=root,
+                         intent=str(intent), expected_revision=expected_revision)
+            try:
+                projection = read_product_lifecycle(cursor, root, str(intent), target, budget, pending=event)
+            except ValueError as exc:
+                raise TransitionError(str(exc)) from exc
+            authorize()
+            self._event(cursor, root, actor, action, idempotency_key, {"evidence_digest": evidence_digest})
+            if cursor.rowcount != 1:
+                raise TransitionError("lifecycle event key already exists")
+            self._record_command(cursor, idempotency_key, actor, action, digest, None,
+                                 dict(event=event, projection=projection))
+            return projection
 
     def heartbeat(self, grant: LeaseGrant, actor: Actor, now: datetime, *, idempotency_key: str | None = None, correlation_id: str | None = None) -> LeaseGrant:
         with self._transaction() as cursor:

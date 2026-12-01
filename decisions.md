@@ -1218,3 +1218,13 @@ Pin cases and grading rules in one contract digest, and declare model, prompt, t
 ### 2026-11-04 — Neutral hook root discovery
 
 Require the engine initializer when a launcher selects an installed hook root. After shared hooks move into `.getzilla`, checking only that directory also accepts a planted hook-only subtree; the regression must use the neutral path.
+
+## 2026-11-30 — Claw for L5 development and acceptance
+
+Claw is the test executor and the wave 5 target for T12, T13 and T16. The owner permits private Trust CI there in wave 6 and sets a 400-code-line limit per T-task PR. Use focused local tests and full exact-HEAD hosted CI until full local verification passes. Then run full local verification before each push. Require exact-HEAD Linux and Windows checks and route review before merge. [Owner decision](https://github.com/Dimkox/Getzilla/issues/563#issuecomment-7288685917)
+
+## 2026-11-30 — T02 lifecycle write authority
+
+Factory checks the current root lease fence and one fresh, unrevoked lifecycle grant for the exact root before recording or replaying a command. The controller admits verified evidence and records the event and result in one transaction. T01 can replace the grant verifier at the same boundary.
+
+On Claw, run the source controller from the owner-bound checkout with `PYTHONPATH="$PWD/.getzilla" uv run --locked --project factory getzilla-factory-server`. Configure `FACTORY_PRODUCT_REPOSITORY_ROOT`, `FACTORY_PRODUCT_REPOSITORY`, `FACTORY_PRODUCT_ROOT_TASK`, `FACTORY_PRODUCT_TARGET` and the comma-separated `FACTORY_PRODUCT_CHILD_TASKS` in the trusted host environment. The packaged standalone runtime does not carry the Core grant reader. A host that embeds the controller can attach a verified evidence producer through `main(product_evidence=...)`; without that source the server refuses acceptance, target observations and product failure.

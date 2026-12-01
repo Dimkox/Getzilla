@@ -1,0 +1,305 @@
+"""Anonymous public metadata; unavailable never authorizes a narrower review.
+
+This local observation is not external merge authority. POSIX workers bound one
+attempt; Windows and failed observations have no alternate transport or retry.
+"""
+from __future__ import annotations
+
+import json
+import os
+from pathlib import Path
+import re
+import selectors
+import signal
+import ssl
+import struct
+import subprocess
+import sys
+import time
+import urllib.request
+
+import getzilla
+
+
+class MetadataUnavailable(ValueError):
+    """The bounded anonymous observation cannot provide usable metadata."""
+
+
+def _check_time(deadline):
+    if time.monotonic() >= deadline:
+        raise MetadataUnavailable('metadata-deadline')
+
+
+def _url(repository, operation, argument):
+    if (type(repository) is not str or not re.fullmatch(r'[A-Za-z0-9_.-]{1,100}/[A-Za-z0-9_.-]{1,100}', repository)
+            or any(part in {'.', '..'} for part in repository.split('/'))):
+        raise MetadataUnavailable('repository-scope')
+    if operation == 'repository' and argument is None:
+        suffix = ''
+    elif operation == 'pull' and type(argument) is int and 0 < argument <= 9223372036854775807:
+        suffix = '/pulls/' + str(argument)
+    elif operation == 'commit' and type(argument) is str and re.fullmatch(r'[0-9a-f]{40}', argument):
+        suffix = '/git/commits/' + argument
+    else:
+        raise MetadataUnavailable('metadata-operation')
+    return 'https://api.github.com/repos/' + repository + suffix
+
+
+def _json(raw, maximum=1048576):
+    if type(raw) is not bytes or not 0 < len(raw) <= maximum:
+        raise MetadataUnavailable('json-size')
+    try:
+        text = raw.decode('utf-8', 'strict')
+        depth, quoted, escaped = 0, False, False
+        for char in text:
+            if quoted:
+                if escaped:
+                    escaped = False
+                elif char == '\\':
+                    escaped = True
+                elif char == '"':
+                    quoted = False
+            elif char == '"':
+                quoted = True
+            elif char in '[{':
+                depth += 1
+                if depth > 24:
+                    raise MetadataUnavailable('json-depth')
+            elif char in ']}':
+                depth -= 1
+        def pairs(items):
+            value = {}
+            for key, entry in items:
+                if key in value:
+                    raise MetadataUnavailable('json-duplicate-key')
+                value[key] = entry
+            return value
+        def constant(_):
+            raise MetadataUnavailable('json-nonfinite')
+        value = json.loads(text, object_pairs_hook=pairs, parse_constant=constant)
+        if type(value) is not dict:
+            raise MetadataUnavailable('json-object-required')
+        stack, count = [(value, 0)], 0
+        while stack:
+            item, level = stack.pop()
+            count += 1
+            if count > 32768 or level > 24:
+                raise MetadataUnavailable('json-complexity')
+            if type(item) in (dict, list):
+                if len(item) > 4096:
+                    raise MetadataUnavailable('json-members')
+                stack.extend((entry, level + 1) for entry in item)
+                if type(item) is dict:
+                    stack.extend((entry, level + 1) for entry in item.values())
+            elif type(item) is str:
+                if len(item) > 65536:
+                    raise MetadataUnavailable('json-string')
+                item.encode('utf-8', 'strict')
+            elif type(item) is float or type(item) is int and abs(item) > 9223372036854775807:
+                raise MetadataUnavailable('json-number')
+        return value
+    except MetadataUnavailable:
+        raise
+    except (UnicodeError, ValueError, RecursionError, OverflowError) as exc:
+        raise MetadataUnavailable('invalid-json') from exc
+
+
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        raise MetadataUnavailable('redirect-refused')
+
+
+def _opener():
+    return urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoRedirect(),
+                                       urllib.request.HTTPSHandler(context=ssl.create_default_context()))
+
+
+def _read_response(opener, url, deadline, maximum):
+    """The owned parent also bounds blocking DNS, TLS, headers and EOF."""
+    _check_time(deadline)
+    request = urllib.request.Request(url, method='GET', headers={
+        'Accept': 'application/vnd.github+json', 'Accept-Encoding': 'identity',
+        'User-Agent': 'Getzilla-metadata', 'X-GitHub-Api-Version': '2022-11-28'})
+    with opener.open(request, timeout=min(5, deadline - time.monotonic())) as response:
+        _check_time(deadline)
+        if response.status != 200:
+            raise MetadataUnavailable('provider-status')
+        if response.headers.get('Content-Encoding', 'identity').lower() != 'identity':
+            raise MetadataUnavailable('response-encoding')
+        declared = response.headers.get('Content-Length')
+        if declared is not None and (not re.fullmatch(r'[0-9]{1,7}', declared) or not 0 < int(declared) <= maximum):
+            raise MetadataUnavailable('response-length')
+        blocks, length = [], 0
+        while True:
+            _check_time(deadline)
+            sock = getattr(getattr(getattr(response, 'fp', None), 'raw', None), '_sock', None)
+            if sock is not None:
+                sock.settimeout(min(5, deadline - time.monotonic()))
+            block = response.read(min(65536, maximum - length + 1))
+            _check_time(deadline)
+            if type(block) is not bytes:
+                raise MetadataUnavailable('response-type')
+            length += len(block)
+            if length > maximum:
+                raise MetadataUnavailable('response-size')
+            if not block:
+                break
+            blocks.append(block)
+        if declared is not None and int(declared) != length:
+            raise MetadataUnavailable('response-length')
+        encoded = b''.join(blocks)
+        _json(encoded, maximum)
+        _check_time(deadline)
+        return encoded
+
+
+def _command():
+    # The package initializer is physical in both file and lean ZIP installs.
+    bootstrap = ('import sys;sys.path.insert(0,sys.argv.pop(1));'
+                 'from getzilla.github_metadata import _worker_main;raise SystemExit(_worker_main())')
+    return [sys.executable, '-I', '-S', '-B', '-c', bootstrap, str(Path(getzilla.__file__).resolve().parents[1])]
+
+
+def _run_owned(payload, deadline):
+    """Signal only the owned unreaped group; cleanup uses this same deadline."""
+    if (os.name != 'posix' or not all(hasattr(os, name) for name in ('killpg', 'set_blocking'))
+            or len(payload) > 65536 or deadline - time.monotonic() <= 0.2):
+        raise MetadataUnavailable('worker-boundary-unavailable')
+    proc, streams = None, []
+    output, error = bytearray(), bytearray()
+    try:
+        proc = subprocess.Popen(_command(), stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                start_new_session=True, env={'PATH': os.defpath, 'LANG': 'C.UTF-8'})
+        streams = [proc.stdin, proc.stdout, proc.stderr]
+        work_deadline = deadline - 0.15
+        with selectors.DefaultSelector() as selector:
+            for stream, name, events in ((proc.stdin, 'input', selectors.EVENT_WRITE),
+                                         (proc.stdout, 'output', selectors.EVENT_READ),
+                                         (proc.stderr, 'error', selectors.EVENT_READ)):
+                os.set_blocking(stream.fileno(), False)
+                selector.register(stream, events, name)
+            sent = 0
+            while selector.get_map():
+                _check_time(work_deadline)
+                for key, _ in selector.select(max(0, work_deadline - time.monotonic())):
+                    stream, name = key.fileobj, key.data
+                    try:
+                        if name == 'input':
+                            sent += os.write(stream.fileno(), payload[sent:sent + 65536])
+                            if sent == len(payload):
+                                selector.unregister(stream)
+                                stream.close()
+                        else:
+                            data = os.read(stream.fileno(), 65536)
+                            target, maximum = (output, 1048576 + 8) if name == 'output' else (error, 256)
+                            if len(target) + len(data) > maximum:
+                                raise MetadataUnavailable('worker-output-limit')
+                            target.extend(data)
+                            if not data:
+                                selector.unregister(stream)
+                    except BlockingIOError:
+                        continue
+            _check_time(work_deadline)
+            code = proc.wait(timeout=max(0, work_deadline - time.monotonic()))
+            if code != 0 or error:
+                raise MetadataUnavailable('provider-worker-refused')
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        raise MetadataUnavailable('provider-worker-unavailable') from exc
+    finally:
+        cleanup_error = None
+        if proc is not None and proc.returncode is None:
+            try:
+                os.killpg(proc.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+            except OSError as exc:
+                cleanup_error = exc
+            try:
+                proc.wait(timeout=max(0, deadline - time.monotonic()))
+            except (OSError, subprocess.TimeoutExpired) as exc:
+                cleanup_error = exc
+        for stream in streams:
+            try:
+                stream.close()
+            except OSError as exc:
+                cleanup_error = exc
+        if cleanup_error is not None:
+            raise MetadataUnavailable('worker-cleanup-uncertain') from cleanup_error
+    _check_time(deadline)
+    return bytes(output)
+
+
+def _decode_request(raw):
+    request = _json(raw, 65536)
+    if (set(request) != {'repository', 'operation', 'argument', 'remaining_ns', 'maximum'}
+            or type(request['remaining_ns']) is not int or not 0 < request['remaining_ns'] <= 5000000000
+            or type(request['maximum']) is not int or not 0 < request['maximum'] <= 1048576):
+        raise MetadataUnavailable('worker-input')
+    return (_url(request['repository'], request['operation'], request['argument']),
+            request['remaining_ns'] / 1000000000, request['maximum'])
+
+
+def _worker_main():
+    try:
+        url, remaining, maximum = _decode_request(sys.stdin.buffer.read(65537))
+        def no_children(event, args):
+            if event in {'subprocess.Popen', 'os.fork', 'os.forkpty', 'os.posix_spawn', 'os.posix_spawnp', 'os.system'}:
+                raise MetadataUnavailable('worker-descendant-refused')
+        sys.addaudithook(no_children)
+        deadline = time.monotonic() + remaining
+        encoded = _read_response(_opener(), url, deadline, maximum)
+        _check_time(deadline)
+        sys.stdout.buffer.write(struct.pack('!II', 200, len(encoded)) + encoded)
+        sys.stdout.buffer.flush()
+        return 0
+    except Exception:
+        sys.stderr.write('metadata-worker-refused\n')
+        return 1
+
+
+class AnonymousGitHubMetadata:
+    """One attempt: 20 seconds total, 5 per GET, 14 GETs and 4 MiB of bodies.
+
+    First failure ends the attempt. No caller URL, opener, headers or retries.
+    """
+    def __init__(self, repository):
+        _url(repository, 'repository', None)
+        self._repository, self._deadline = repository, time.monotonic() + 20
+        self._calls = self._bytes = 0
+        self._failed = False
+
+    def repository(self):
+        return self._request('repository', None)
+
+    def pull(self, number):
+        return self._request('pull', number)
+
+    def commit(self, exact_sha):
+        return self._request('commit', exact_sha)
+
+    def _request(self, operation, argument):
+        if self._failed:
+            raise MetadataUnavailable('metadata-attempt-ended')
+        self._failed = True
+        _url(self._repository, operation, argument)
+        started = time.monotonic()
+        deadline = min(self._deadline, started + 5)
+        _check_time(deadline)
+        maximum = min(1048576, 4194304 - self._bytes)
+        if self._calls >= 14 or maximum <= 0:
+            raise MetadataUnavailable('metadata-budget')
+        self._calls += 1
+        payload = json.dumps({'repository': self._repository, 'operation': operation, 'argument': argument,
+                              'remaining_ns': int((deadline - started) * 1000000000), 'maximum': maximum}).encode('ascii')
+        output = _run_owned(payload, deadline)
+        _check_time(deadline)
+        if len(output) < 8:
+            raise MetadataUnavailable('worker-framing')
+        status, length = struct.unpack('!II', output[:8])
+        if status != 200 or not 0 < length <= maximum or length != len(output) - 8:
+            raise MetadataUnavailable('worker-framing')
+        self._bytes += length
+        value = _json(output[8:], maximum)
+        _check_time(deadline)
+        self._failed = False
+        return value

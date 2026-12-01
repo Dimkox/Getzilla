@@ -6,7 +6,7 @@ import sys
 sys.dont_write_bytecode = True
 
 try:
-    from _lib import agent_generation, agent_id, agent_type, emit, read_payload, root_from, run_hook
+    from _lib import agent_generation, agent_id, agent_type, emit, native_instance, read_native_payload as read_payload, root_from, run_hook
     from getzilla.policy import WRITE_ROLES
     from getzilla.state import get_active_route, record_agent_start
 except Exception:
@@ -28,8 +28,9 @@ def main() -> None:
         emit({})
         return
     try:
-        record = record_agent_start(root, child, kind, generation=agent_generation(payload))
-    except (ValueError, TimeoutError):
+        record = record_agent_start(root, child, kind, generation=agent_generation(payload),
+                                    native_instance=native_instance(root, payload))
+    except (OSError, ValueError, TimeoutError):
         emit({'systemMessage': 'Local agent start rejected: instance conflict or writer already active.'})
         return
     route = get_active_route(root) or {}

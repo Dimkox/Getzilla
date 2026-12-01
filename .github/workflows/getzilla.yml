@@ -89,6 +89,7 @@ jobs:
       - name: Provide native Git HTTPS build prerequisites
         shell: bash
         run: |
+          for f in /etc/apt/sources.list.d/*; do if grep -q 'packages.microsoft.com' "$f"; then sudo rm -f "$f"; fi; done
           sudo apt-get update
           sudo apt-get install -y build-essential libcurl4-openssl-dev libexpat1-dev libssl-dev zlib1g-dev
       - name: Exercise the real user installer and previous-stable project upgrade
@@ -182,15 +183,9 @@ jobs:
 
   linux-core:
     if: always()
-    needs: platform-install-results
     runs-on: ubuntu-24.04
     timeout-minutes: 90
     steps:
-      - name: Require both declared Linux native installer cells
-        shell: bash
-        env:
-          GETZILLA_PLATFORM_RESULT: ${{ needs.platform-install-results.result }}
-        run: test "$GETZILLA_PLATFORM_RESULT" = success
       - name: Check out the exact commit with full history
         id: source_checkout
         if: always()
@@ -244,6 +239,7 @@ jobs:
         if: (success() || failure()) && steps.source_checkout.outcome == 'success'
         shell: bash
         run: |
+          for f in /etc/apt/sources.list.d/*; do if grep -q 'packages.microsoft.com' "$f"; then sudo rm -f "$f"; fi; done
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends bubblewrap
           # Admit namespaces only for the distro-owned sandbox executable.
@@ -443,6 +439,7 @@ jobs:
         if: (success() || failure()) && steps.source_checkout.outcome == 'success'
         shell: bash
         run: |
+          for f in /etc/apt/sources.list.d/*; do if grep -q 'packages.microsoft.com' "$f"; then sudo rm -f "$f"; fi; done
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends bubblewrap
           # Admit namespaces only for the distro-owned sandbox executable.
@@ -506,6 +503,7 @@ jobs:
           GETZILLA_TEST_CPU_RESERVE: "0"
           SHARD_INDEX: ${{ matrix.shard }}
           SHARD_COUNT: ${{ strategy.job-total }}
+          GETZILLA_EXPECTED_HEAD: ${{ github.event.pull_request.head.sha || github.sha }}
         run: |
           set -euo pipefail
           python - <<'PY'
@@ -521,10 +519,10 @@ jobs:
           import pathlib
           import statistics
 
-          # Same balancing as macos-core: measured seconds per module, longest first onto the least-loaded shard.
+          # Balance Linux by summed parent setup/call/teardown seconds, longest first onto the least-loaded shard.
           modules = sorted(pathlib.Path("tests").rglob("test*.py"))
           count = int(os.environ["SHARD_COUNT"])
-          seconds = json.loads(pathlib.Path(".github/ci/macos-test-seconds.json").read_text(encoding="utf-8"))["seconds"]
+          seconds = json.loads(pathlib.Path(".github/ci/linux-test-seconds.json").read_text(encoding="utf-8"))["seconds"]
           default = statistics.median(seconds.values())
           weight = {path: seconds.get(path.as_posix(), default) for path in modules}
           loads = [0.0] * count
@@ -540,7 +538,7 @@ jobs:
           while IFS= read -r module; do selected+=("$module"); done < "$RUNNER_TEMP/core-shard-files.txt"
           test "${#selected[@]}" -gt 0
           echo "shard ${SHARD_INDEX}/${SHARD_COUNT}: ${#selected[@]} modules"
-          python scripts/getzilla_cli.py test --require-parallel "${selected[@]}" --max-worker-restart=0 --durations=20 -ra 2>&1 | tee "$RUNNER_TEMP/core-tests.log"
+          python scripts/getzilla_cli.py test --require-parallel "${selected[@]}" --max-worker-restart=0 --durations=20 --dist=worksteal -ra -p scripts.pytest_module_timings --getzilla-module-timings "$RUNNER_TEMP/core-module-timings.json" 2>&1 | tee "$RUNNER_TEMP/core-tests.log"
       - name: Require core tests to leave the exact checkout clean
         if: (success() || failure()) && steps.source_checkout.outcome == 'success'
         env:
@@ -559,7 +557,9 @@ jobs:
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: getzilla-core-tests-log-shard-${{ matrix.shard }}-${{ github.run_id }}-${{ github.run_attempt }}
-          path: ${{ runner.temp }}/core-tests.log
+          path: |
+            ${{ runner.temp }}/core-tests.log
+            ${{ runner.temp }}/core-module-timings.json
           retention-days: 30
           if-no-files-found: ignore
       - name: Annotate failing core tests
@@ -774,7 +774,7 @@ jobs:
           if-no-files-found: error
 
   linux:
-    needs: [linux-core, linux-core-tests, live-acceptance, security-expanded]
+    needs: [linux-core, linux-core-tests, live-acceptance, security-expanded, platform-install-results]
     if: always()
     runs-on: ubuntu-24.04
     timeout-minutes: 5
@@ -827,7 +827,9 @@ jobs:
       - name: Doctor
         run: python scripts/getzilla_doctor.py
       - name: Windows-ported tests
-        run: python -m unittest tests.test_fsx tests.test_install_scripts tests.test_workflow_sources tests.test_ci_gate tests.test_review_source tests.test_neutral_hooks tests.test_windows_snapshot_store tests.test_windows_hook_launchers tests.test_installer_cache_cleanup tests.test_installer_windows_current tests.test_installer_windows_nonadmin tests.test_managed_pyyaml tests.test_local_grants tests.test_workflow_baseline_fresh_install tests.test_self_uninstall_windows
+        run: python -m unittest tests.test_fsx tests.test_install_scripts tests.test_workflow_sources tests.test_ci_gate tests.test_review_source tests.test_neutral_hooks tests.test_windows_machine_uninstall tests.test_machine_uninstall_preview tests.test_windows_snapshot_store tests.test_windows_hook_launchers tests.test_installer_cache_cleanup tests.test_installer_windows_current tests.test_installer_windows_nonadmin tests.test_managed_pyyaml tests.test_local_grants tests.test_workflow_baseline_fresh_install tests.test_updater_lock tests.test_native_lifecycle_ci tests.test_release_deadline tests.test_updater_progress tests.test_updater_output tests.test_github_metadata_boundary tests.test_execution_store.LateRegistryObservationTests tests.test_duplicates tests.test_installer_managed_npm.ManagedNpmTests.test_jscpd_windows_activation_publishes_probed_native_bytes tests.test_installer_software_join.SoftwareJoinTests.test_jscpd_qualified_latest_install_and_final_native_probe
+      - name: Native uninstall preservation fixtures
+        run: python -m unittest -v tests.test_machine_uninstall_e2e
       - name: Hooks and CLI smoke
         env:
           GETZILLA_SESSION_ID: ci
@@ -955,86 +957,6 @@ jobs:
               if path.is_file():
                   lines = [line for line in path.read_text(encoding="utf-8", errors="replace").splitlines() if line.strip()]
                   print(f"::error title=macos-{name}::" + " | ".join(line.strip() for line in lines[-40:])[:8000])
-
-  uninstall-e2e:
-    # Informational end-to-end check on every OS: clone a small public project, install Getzilla from
-    # this commit with the real installer, run read-only operations on the project, uninstall Getzilla
-    # and verify that the machine and the project are back to their state before the install.
-    name: Uninstall end-to-end (${{ matrix.os }})
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [ubuntu-24.04, macos-latest, windows-latest]
-    runs-on: ${{ matrix.os }}
-    timeout-minutes: 60
-    defaults:
-      run:
-        shell: bash
-    env:
-      GETZILLA_NONINTERACTIVE: "1"
-      GETZILLA_SKIP_AGENT: "1"
-      GETZILLA_EU_AI_ACT: "0"
-      GETZILLA_REF: ci-uninstall-e2e
-      GETZILLA_GITHUB_METADATA_TOKEN: ${{ github.token }}
-    steps:
-      - name: Keep checkout bytes and executable bits as committed
-        run: |
-          git config --global core.autocrlf false
-          git config --global core.filemode false
-      - name: Check out the exact commit
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          ref: ${{ github.event.pull_request.head.sha || github.sha }}
-          fetch-depth: 0
-          persist-credentials: false
-      - name: Set up Python 3.13
-        uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
-        with:
-          python-version: "3.13"
-      - name: Clone a small public project and record the machine state
-        run: |
-          set -euo pipefail
-          git clone --quiet --depth 1 https://github.com/pypa/sampleproject "$RUNNER_TEMP/sample"
-          git branch -f "$GETZILLA_REF" HEAD
-          python .github/ci/uninstall_e2e.py snapshot "$RUNNER_TEMP/before.json" "$RUNNER_TEMP/sample"
-      - name: Install Getzilla from this commit (Linux, macOS)
-        if: runner.os != 'Windows'
-        run: |
-          set -euo pipefail
-          GETZILLA_REPO="file://$GITHUB_WORKSPACE" GETZILLA_HOME="$RUNNER_TEMP/getzilla-home" \
-            GETZILLA_PROJECT="$RUNNER_TEMP/sample" bash scripts/install.sh
-      - name: Install Getzilla from this commit (Windows)
-        if: runner.os == 'Windows'
-        shell: pwsh
-        run: |
-          $env:GETZILLA_REPO = $env:GITHUB_WORKSPACE
-          $env:GETZILLA_HOME = Join-Path $env:RUNNER_TEMP 'getzilla-home'
-          $env:GETZILLA_PROJECT = Join-Path $env:RUNNER_TEMP 'sample'
-          & ./scripts/install.ps1
-      - name: Use Getzilla on the project
-        run: |
-          set -euo pipefail
-          home="$RUNNER_TEMP/getzilla-home"
-          python="$home/.venv/bin/python"
-          [ "$RUNNER_OS" != Windows ] || python="$home/.venv/Scripts/python.exe"
-          "$python" "$home/scripts/getzilla_cli.py" help > /dev/null
-          "$python" "$home/scripts/getzilla_cli.py" install-into --plan "$RUNNER_TEMP/sample" > "$RUNNER_TEMP/plan.json"
-          "$python" "$home/scripts/getzilla_cli.py" graph build --root "$RUNNER_TEMP/sample" --cache "$RUNNER_TEMP/graph" > "$RUNNER_TEMP/graph.json"
-          grep -q getzilla-graph-cli-v1 "$RUNNER_TEMP/graph.json"
-          "$python" "$home/scripts/getzilla_cli.py" self-uninstall --dry-run
-      - name: Uninstall Getzilla (Linux, macOS)
-        if: runner.os != 'Windows'
-        run: |
-          set -euo pipefail
-          "$HOME/.local/bin/getzilla" self-uninstall --yes
-      - name: Uninstall Getzilla (Windows)
-        if: runner.os == 'Windows'
-        shell: pwsh
-        run: |
-          & (Join-Path $env:RUNNER_TEMP 'getzilla-home\scripts\uninstall.ps1') --yes
-          if ($LASTEXITCODE) { exit $LASTEXITCODE }
-      - name: Verify that the machine and the project are clean
-        run: python .github/ci/uninstall_e2e.py verify "$RUNNER_TEMP/before.json" "$RUNNER_TEMP/sample" "$RUNNER_TEMP/getzilla-home"
 
   macos-core:
     # GitHub runs at most 5 macOS jobs at once on the Free, Pro and Team plans

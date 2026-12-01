@@ -1,0 +1,11 @@
+# BMAD 7.0.0 current workflow installation
+
+The default headless installation includes the core-tools, method and toolsmith groups. The reviewed BMAD Method tag v7.0.0 resolves to commit `43f13e1fb9ac9b7207dcb3d4472b7df36e1c69d9`, tree `3067300ab59e14b901efb5728b0bce9a28d6d159`. Its 29 default skill roots contain 460 regular files. The nested sample SKILL.md belongs to the Toolsmith authoring assets.
+
+Use the official source reader to acquire the three groups plus LICENSE, CONTRIBUTORS.md and TRADEMARK.md. The independently qualified source inventory is the SHA-256 of canonical JSON pairs of source path and SHA-256 of unchanged bytes, sorted by source path. Its digest is `dfa741372cb56eab3f6c02432ecd39a04900fa323df1ce1743d75849b5e87b5d`. Pinning the commit also binds source modes. Preserve 0755 for `skills/core-tools/bmad/scripts/resolve_customization.py` and 0644 for the remaining files.
+
+Project discovery uses the ordinary-file copy layout of the BMAD installer at commit `feca664f0c1f83c3ff8d1090971d7ce6484188d3` and its Skills CLI 1.9.1 dependency. Claude, Qwen and Grok use their respective `.claude/skills`, `.qwen/skills` and `.grok/skills` directories. Codex, Gemini and Copilot share `.agents/skills`. Place each skill directly below its discovery directory, preserve skill-relative files and put the three verbatim upstream notices in `bmad/upstream-notices/`.
+
+Preparation records the source identity. Project application publishes the inert payload under existing custody and policy checks. Inspection revalidates the files and modes. BMAD runtime setup, user configuration, migration scripts and the native package manager's lock remain separate operations. An untouched older GetZilla materialization is recognized by its project-rendered v6 bytes and modes. A conflicting edit stops the transaction before it writes a new custody record.
+
+With a local Git object store at the exact source commit, set `GETZILLA_TEST_BMAD_GIT_SOURCE` to its worktree root and run `python -m unittest -v tests.test_installer_current_workflows`. The pinned-source cases exercise all six profile projections, clean publication, inspection, repeat application and both types of v6 adoption. They skip explicitly when the source store is unavailable.

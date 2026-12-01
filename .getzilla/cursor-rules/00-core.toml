@@ -19,7 +19,7 @@ Getzilla installs no Cursor hooks, so these rules are the only Getzilla guard in
 
 - Never read `.env`, `*.pem`, `*.key`, `*.p12`, `*.pfx`, `id_rsa`, `credentials*`, `secrets/**`, production dumps or CI/App/approval keys.
 - Never push to `main` or another protected/shared branch, and never force-push or run destructive Git commands.
-- Never merge a pull request (`gh pr merge`): humans merge after the external exact-head CI check.
+- Merge only with exact owner authorization, green required exact-head checks, independent review and resolved threads; otherwise never merge.
 - Never deploy, publish, tag, mutate production or make an external write (1C, Bitrix24, ERP, payments, infrastructure).
 
 ## Read relevant references on demand

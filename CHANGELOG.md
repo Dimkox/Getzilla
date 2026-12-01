@@ -1,5 +1,47 @@
 # Changelog
 
+## Unreleased — `main` after v2.3.1
+
+These changes merged into `main` after the v2.3.1 tag (`bf82ca5c`). No published release contains them yet. The L5 program [#563](https://github.com/Dimkox/Getzilla/issues/563) is the live source of current work.
+
+- Updater (`getzilla update`, `scripts/getzilla_update.py`):
+  - `load_installer` now always uses the executing engine's installer. `GETZILLA_HOME` supplies data only.
+  - On a slow link, each result line prints when it is ready. Steps and downloads longer than 2 s show on stderr with size, speed and time limit. A summary groups the FAIL reasons. `--quiet` keeps the old output (#628).
+  - A release or OSV download gets its fixed limit (60 s or 80 s) plus its declared `Content-Length` at 256 KiB/s, so a 50 MiB Node archive no longer fails at 60 s on a 1 MiB/s link. A declared length above the byte bound is refused before the body is read. One absolute deadline bounds each body read (#628, #639).
+  - Release transfers report success only when received wire bytes match the declared length, including compressed metadata.
+  - The entrypoint runs again under Getzilla's `.venv` like `getzilla_verify.py`, so `python3 scripts/getzilla_update.py` passes the `python-environment` check. When the managed `.venv` is missing, the updater creates it with the normal installer before tool updates (#666).
+  - The OSV budget message names the real budget (it said 90 s for an 80 s limit).
+  - One lifetime lock keeps ownership of an update run (#632). A failed or closed output stream no longer loses the completed update record (#649, #659).
+- Installer and managed tools:
+  - BMAD 7.0.0, 7.0.1 and 7.1.0 sources are qualified by exact commit and complete source inventory (#610, #632, #647). The published v2.3.1 installer accepts only the pinned BMAD 6.12.4, so a fresh v2.3.1 install now stops at the workflow-baseline step; this fix is not released yet.
+  - jscpd 5.x installs and its clone reports are supported (#665).
+  - Codex installs resolve the npm platform alias and select only applicable native artifacts (#670).
+  - Managed agent CLIs report their real installed version (#485). Concurrent installs retry an interrupted skill ownership read (#530).
+  - A group-writable checkout can adopt verified installer resources (#517). HTTP 502 failures report safe request context (#611).
+- Machine uninstall preview: `getzilla self-uninstall --dry-run` (and `scripts/uninstall.sh --dry-run` / `scripts/uninstall.ps1 --dry-run`) lists installation paths and changes nothing. `--keep-checkout` and `--keep-state` narrow the preview. A checkout with local Git history is identified. Removing an agent key keeps your own shell commands (#492, #495, #505).
+- Legacy retirement: `--retire-legacy` verifies ownership and the replacement file before it removes a legacy file, using the recorded v2.1.1 vendor file identities (#512, #513, #636).
+- Sessions and workspace ownership:
+  - SessionStart acquires the workspace lease after release or proven owner death; stale worker generations are fenced (#617, #625). See [session takeover](START_HERE.md#session-takeover).
+  - Codex routes move only after confirmed worker termination; the route CLI finds the Codex session (#601, #656).
+  - Supported legacy ownership migrates at SessionStart (#642). Recovery uses an immutable journal and replays with the original generation fences (#643, #650).
+  - After a recorded authority change, a denied hook command gets one fresh attempt (#624).
+  - A resumed long task keeps its scope amendments and its closed scope (#518, #523, #536).
+- Security and supply chain:
+  - Linux admission requires the changed-file secret scan (#480, #481). Expanded security is informational in Linux admission under the temporary waiver #456 (#472).
+  - A lockfile finding blocks when OSV lists a fixed version; Packagist versions compare correctly; local PR verification uses the standalone lockfile OSV check (#482, #510, #511).
+  - Published PyPI and Packagist artifacts are checked for an exact release (#506).
+  - Agents check OSV snapshot freshness at startup (#573).
+- Trust CI (private repositories): approval authority binds to the operator policy identity. The Worker and the private API use the current operator policy without a restart (#606–#609, #612, #613).
+- Free and local models (opt-in, not qualified): an offline Ollama profile can be previewed and applied in a disposable project, and OpenRouter free requests are rehearsed against fixture prices (#533, #539). See [free onboarding](docs/free-onboarding.md).
+- Intake and Factory: intake rejects incomplete native requirement definitions (#524); T02 lifecycle contracts (#587); a retrieval payload retires when its dispatch expires (#578); anonymous GitHub metadata observations are bounded (#651, #652, #662).
+- L5 program records: execution plan, contract freeze, cloud qualification, daily reports, T01 authority inventory and T03 source plans (#569, #571, #576, #582, #583, #586, #588). `START_HERE.md` names the live work source (#614). Cursor rules use the conditional L5 merge consent (#616).
+- CI and tests: measured Linux Core shard weights and timings (#365; #534, #537, #544, #545, #552, #553, #557, #558, #572, #579), Linux Core runs in parallel with the native installer checks (#547), and fixtures are stabilized.
+- Docs: README and REFERENCE list every `getzilla` command; REFERENCE, QUICKSTART, the baseline page and the roadmap describe the published v2.3.1 and the current installer.
+
+## Observed v2.3.1 publication — 2026-11-24
+
+Getzilla v2.3.1 was published on 2026-11-24T21:54:59Z from main commit `bf82ca5c7c26331baa7e86d947057d56179cc753` (tree `630c703be6d5f5251ea115da2b313adb28bc5dda`). Annotated tag object: `a5ec4d0380ace424e02784386a11c021e475ed6a`. ZIP SHA-256 `24401bc11eefdb2c6e1b394f2b3bd6a610b468c420a80f5a9865a72a8d47e344`, sidecar SHA-256 `3934f3a92d7c0e4dc5c774c594c8ec8cd5420433a21ac995552b183c7353143a`. The release reconciliation closed 17 of 68 inventoried issues and left 51 open (#475). The owner deferred Claw acceptance on 2026-11-26 (#479). The publication does not establish installation, provider activation or production acceptance.
+
 ## 2.3.1 — 2026-10-21 (source candidate)
 
 - Security is **UNVERIFIED** for a release admitted with the temporary security-expanded waiver (#456, expires 2026-12-08 00:00 UTC). Deferred coverage includes OSV, licenses, OCI and Python artifacts.

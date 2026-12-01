@@ -2,14 +2,16 @@
 
 Every Getzilla install has the same baseline, with no option to skip any part of it:
 
-| Part | What | Pinned by |
-|---|---|---|
-| Security | OSV CVE database, OpenGrep scanner with Getzilla rules | OpenGrep version and SHA-256 in `updater.py` |
-| Superpowers | skills for brainstorming, plans, TDD, debugging, review | tag + commit in `toolchain.json` |
-| BMAD | `_bmad/` method files and the agent's BMAD skills | full source commit, dependency lock, fixed generation command and asset hash |
-| Spec Kit | `.specify/` and the agent's `/speckit-*` skills | full source commit, hashed dependency closure, sh/ps variant and asset hash |
+| Part | What | Online install (every installer run) | Offline mirror and fixtures |
+|---|---|---|---|
+| Security | OSV CVE database, OpenGrep scanner with Getzilla rules | current OSV data; current OpenGrep release with official integrity | OpenGrep version and SHA-256 in `updater.py` |
+| Superpowers | skills for brainstorming, plans, TDD, debugging, review | latest stable release, exact tag and commit, bounded data payload | tag + commit in `toolchain.json` |
+| BMAD | `_bmad/` method files and the agent's BMAD skills | latest stable release only when its exact tag, commit and source inventory are qualified (now 7.0.0, 7.0.1, 7.1.0); otherwise the step fails | full source commit, dependency lock, fixed generation command and asset hash |
+| Spec Kit | `.specify/` and the agent's `/speckit-*` skills | latest stable release, exact tag and commit, bounded data payload | full source commit, hashed dependency closure, sh/ps variant and asset hash |
 
-The stable workflow baseline observed on 2026-11-09 is Superpowers 7.0.2,
+The online path never falls back to older assets. When the latest release commit equals the pin in `toolchain.json`, the shipped generated assets are used. No upstream installer, `npx` or ambient `specify` runs. The resolved identities are stored in `~/.getzilla/workflow-current.json` (or under `GETZILLA_STATE_HOME`). When that file exists, `getzilla baseline status` rederives the official source and reports `freshness` as `fresh-official-source` or `incomplete`; the file itself grants no authority.
+
+The pinned workflow baseline observed on 2026-11-09 is Superpowers 7.0.2,
 BMAD Method 6.12.4 and GitHub Spec Kit 1.3.2. Exact commits, source archive hashes,
 locked dependency hashes and all 24 selected-agent manifests are bound in
 `toolchain.json`. The source archives were checked against their exact Git trees;
@@ -23,17 +25,19 @@ generation environment. Ordinary project onboarding still copies fixed assets.
 
 1. Agent runtimes remain separate from workflow asset installation.
 2. Ordinary project onboarding requires neither an ambient BMAD/Spec Kit executable nor Bubblewrap.
-3. `scripts/getzilla_update.py --only baseline`: each source is cloned at its pinned tag into
-   `~/.getzilla/baseline/<id>` and must resolve to the pinned commit (`PINNED_COMMIT_MISMATCH` otherwise),
-   and the shipped generated asset hashes are checked. This step does not install a `specify` CLI.
+3. `scripts/getzilla_update.py --only baseline` (online, the same step as `--only sources`) resolves the latest
+   stable release of each source with its exact tag and commit and builds a bounded data payload, as the
+   table above says. BMAD accepts only a qualified exact identity. This step does not install a `specify` CLI.
 
 If any step fails, the installer stops with an error and the command to retry. A new project
 (`GETZILLA_NEW_PROJECT`) is connected right after it is created.
 
-Updating to newer upstream versions is separate: `scripts/getzilla_update.py --only agents --only sources`
-fetches the latest releases for observation; a new version becomes the baseline only when
-`toolchain.json` (`pinned`, `upstream_tag`, `pinned_commit`, `asset_inputs`, `generated_assets`) and the
-bound assets are updated and reviewed together. A Git pin alone is not semantic approval.
+The pins in `toolchain.json` (`pinned`, `upstream_tag`, `pinned_commit`, `asset_inputs`, `generated_assets`)
+still bind the shipped generated assets, the offline mirror below and the test fixtures. With
+`GETZILLA_UPDATE_MIRROR` set, each source is cloned at its pinned tag into `~/.getzilla/baseline/<id>` and
+must resolve to the pinned commit (`PINNED_COMMIT_MISMATCH` otherwise), and the result adds
+`freshness: fail` because an offline snapshot cannot establish current official targets. A Git pin alone
+is not semantic approval.
 
 ## Offline mirror
 
@@ -53,7 +57,8 @@ A mirror of small stand-in files (the installer tests use one, built by `tests/_
 names its own pins in `getzilla-mirror.json` (`{"opengrep": {"<asset>": "<sha256>"}, "baseline":
 {"<id>": "<commit>"}}`), and every result line says `pin from getzilla-mirror.json`. Do not use such a
 mirror for a real install: run `getzilla_update.py --only osv --only opengrep --only baseline` without
-the variable to replace stand-ins with the pinned files.
+the variable to replace stand-ins with current OSV data, the current verified OpenGrep release and
+the latest qualified workflow sources described above.
 
 The installer end-to-end tests use a stand-in mirror and need no network. To run them once against the
 real download hosts as well: `GETZILLA_E2E_TOOLCHAINS=1 python3 -m pytest tests/test_install_scripts.py`.
@@ -65,19 +70,21 @@ getzilla baseline apply --project DIR [--agent claude|codex|qwen|gemini|grok|cop
 getzilla baseline status [--project DIR] [--agent NAME]
 ```
 
-- Superpowers skills and LICENSE files come from the fixed pinned-source assets. Copilot receives
-  canonical context only; no marketplace plugin is installed or trusted by this path.
-- BMAD/Spec Kit files come from fixed generated assets, not `npx` or ambient `specify`. Their generation
-  used pinned source and hash-checked dependencies in a disposable Linux network/PID/user namespace,
-  with read-only source/dependencies, an empty environment and scratch output. Exact source, dependency,
-  command and per-file bindings are retained in each variant manifest and in `toolchain.json`.
-- Generated output is stored as readable UTF-8 content-addressed blobs and24variant manifests, without
-  binary encoding. Blob hashes bind exact original bytes, including upstream CRLF. The scoped Git
-  attribute disables newline conversion while keeping normal text diff detection.
-- Consumer installation validates complete manifest/blob/file custody before copying. It does not execute
-  upstream code, install dependencies or grant network/secret/tool permissions. The reviewed shipped instructions become discoverable in native skill paths; copying is not a semantic safety proof.
-  Existing `_bmad/` and `.specify/` directories remain untouched; conflicting/unsafe new paths refuse.
-  BMAD project-name rendering updates its file manifest and produces a separate materialized digest.
+- `getzilla baseline apply` acquires the latest qualified workflow sources for the selected agent and
+  writes their bounded data payload into the project. It uses the shipped generated assets when the
+  resolved source commit equals the corresponding pin. It does not run `npx`, an upstream installer or
+  an ambient `specify` executable.
+- Each component keeps a ledger of owned paths, content hashes and modes. A repeated apply may update
+  those paths or remove owned paths that the new payload no longer needs, including paths under
+  `_bmad/` and `.specify/`. Existing content must match the new desired bytes or the prior owned bytes;
+  a user edit or unsafe path causes refusal. Each write and removal rechecks the observed file identity.
+- Shipped fallback assets retain their exact source, dependency, generation-command and per-file
+  bindings in `toolchain.json` and the variant manifests. They use readable UTF-8 content-addressed
+  blobs whose hashes preserve original bytes, including upstream CRLF. BMAD project-name rendering
+  produces a separate materialized digest.
+- Workflow files become discoverable in native skill paths. Copying them does not qualify their semantic
+  safety or grant network, secret or tool permissions. Copilot receives canonical context only; this
+  path does not install or trust a marketplace plugin.
 - The entire asset path is code-bearing supply-chain data. Asset-only `.txt`/`.json` edits retain full
   executable verification and security/release risk reviews; they cannot use docs-focused or light lanes.
 - Six agent adapters are covered. Spec Kit has separate `sh` and `ps` assets. Native Windows/macOS

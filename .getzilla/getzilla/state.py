@@ -11,7 +11,7 @@ import sys
 import time
 import urllib.parse
 import contextvars
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from functools import wraps
 from datetime import datetime, timedelta as timedelta, timezone
 from pathlib import Path
@@ -43,7 +43,7 @@ SCOPE_ACTIONS = {
         'npm-publish',
         'github-release',
     },
-    'external-write': {'external-write'},
+    'external-write': {'external-write', 'factory-product-transition'},
     'protected-path': {'protected-path-write'},
 }
 
@@ -64,9 +64,22 @@ def _windows_process_alive(pid: int) -> bool:
     kernel32.CloseHandle.restype = wintypes.BOOL
     handle = kernel32.OpenProcess(0x1000, False, pid)  # PROCESS_QUERY_LIMITED_INFORMATION
     if not handle:
-        # ERROR_ACCESS_DENIED: the process exists but belongs to someone else
-        # (the PermissionError case below); anything else means it is gone.
-        return ctypes.get_last_error() == 5
+        if ctypes.get_last_error() != 87:  # ERROR_INVALID_PARAMETER alone is not proof of exit.
+            return True
+        try:
+            enumerate_processes = kernel32.K32EnumProcesses
+        except AttributeError:
+            return True
+        enumerate_processes.argtypes = [ctypes.POINTER(wintypes.DWORD), wintypes.DWORD,
+                                       ctypes.POINTER(wintypes.DWORD)]
+        enumerate_processes.restype = wintypes.BOOL
+        pids = (wintypes.DWORD * 4096)()
+        needed = wintypes.DWORD()
+        # A full buffer can omit processes, so only a complete snapshot proves absence.
+        if not enumerate_processes(pids, ctypes.sizeof(pids), ctypes.byref(needed)) \
+                or needed.value >= ctypes.sizeof(pids) or needed.value % ctypes.sizeof(wintypes.DWORD):
+            return True
+        return pid in pids[:needed.value // ctypes.sizeof(wintypes.DWORD)]
     try:
         code = wintypes.DWORD()
         if not kernel32.GetExitCodeProcess(handle, ctypes.byref(code)):
@@ -88,7 +101,7 @@ def _process_alive(pid: int) -> bool:
     except PermissionError:
         return True
     except OSError:
-        return False
+        return True
     return True
 
 
@@ -432,12 +445,12 @@ def serialized_task(function):
     return wrapped
 
 
-def _route_document(root: Path, path: Path, *, limit: int = 1_048_576, anchor=None) -> dict[str, Any]:
+def _route_document(root: Path, path: Path, *, limit: int = 1_048_576, anchor=None, private=True) -> dict[str, Any]:
     from .package_status import read_package_file
     from .spec import _pairs_object, _reject_constant
     if anchor is not None:
         anchor.check_root(root)
-    raw = (anchor.read(path.relative_to(root).as_posix(), limit) if anchor is not None
+    raw = (anchor.read(path.relative_to(root).as_posix(), limit, private=private) if anchor is not None
            else read_package_file(root, path.relative_to(root).as_posix(), limit=limit))
     from .native_state_snapshot import metadata_limit,decode
     allocated = metadata_limit(path.relative_to(root))
@@ -449,24 +462,29 @@ def _route_document(root: Path, path: Path, *, limit: int = 1_048_576, anchor=No
     return value
 
 
-def canonical_route(root: Path, route_id: str, *, anchor=None) -> dict[str, Any]:
+def canonical_route(root: Path, route_id: str, *, anchor=None, private=True) -> dict[str, Any]:
     from .continuity import validate_route
     if not isinstance(route_id, str) or not _ROUTE_ID.fullmatch(route_id):
         raise ValueError('invalid-route-id')
-    route = _route_document(root, _runtime(root) / 'routes' / f'{route_id}.json', anchor=anchor)
+    route = _route_document(root, _runtime(root) / 'routes' / f'{route_id}.json', anchor=anchor, private=private)
     if route.get('route_id') != route_id:
         raise ValueError('canonical-route-mismatch')
     validate_route(root, route, anchor=anchor)
     return route
 
 
-def _present(root, path, anchor=None):
+def _present(root, path, anchor=None, *, private=True):
     if anchor is not None:
         anchor.check_root(root)
-    return anchor.exists(path.relative_to(root)) if anchor is not None else path.exists() or path.is_symlink()
+    return anchor.exists(path.relative_to(root), private=private) if anchor is not None else path.exists() or path.is_symlink()
 
 
-def discovered_route(root: Path, *, anchor=None) -> dict[str, Any] | None:
+def _torn_route_read(error: BaseException) -> bool:
+    from .package_status import InspectionError
+    return isinstance(error, InspectionError) and error.code == 'file_changed'
+
+
+def discovered_route(root: Path, *, anchor=None, raise_on_torn_read: bool = False) -> dict[str, Any] | None:
     """Read-only global discovery never changes session or grants mutation authority."""
     from .continuity import has_task_context, validate_route
     path = _runtime(root) / 'active-route.json'
@@ -483,12 +501,20 @@ def discovered_route(root: Path, *, anchor=None) -> dict[str, Any] | None:
         if not has_task_context(locator):
             validate_route(root, locator, anchor=anchor)
             return locator
-    except (OSError, ValueError):
+    except (OSError, ValueError) as error:
+        if raise_on_torn_read and _torn_route_read(error):
+            raise
         return None
     return None
 
 
 def route_authority_present(root: Path, *, anchor=None) -> bool:
+    from . import workspace_lease
+    try:
+        if workspace_lease.load(root, anchor=anchor) is not None:
+            return True
+    except (OSError, ValueError):
+        return True
     paths = [_runtime(root) / 'active-route.json']
     session = current_session()
     if session:
@@ -498,10 +524,13 @@ def route_authority_present(root: Path, *, anchor=None) -> bool:
 
 def require_route_owner(root: Path, route: dict[str, Any] | None = None, *, anchor=None) -> dict[str, Any]:
     from .continuity import has_task_context
-    route = get_active_route(root, anchor=anchor) if route is None else route
+    from . import workspace_lease
+    # Strict ownership checks retain a torn-read refusal for callers with a bounded retry.
+    route = get_active_route(root, anchor=anchor, raise_on_torn_read=True) if route is None else route
     if not route:
         raise ValueError('task authority unavailable; use explicit --session with --continue or --new-task')
-    if has_task_context(route) and current_session() != route.get('session_id'):
+    leased = workspace_lease.require_owner(root, route, anchor=anchor)
+    if not leased and has_task_context(route) and current_session() != route.get('session_id'):
         raise ValueError('task owner required; use explicit --session with --continue or --new-task')
     if anchor is not None and canonical_route(root, route['route_id'], anchor=anchor) != route:
         raise ValueError('canonical task context changed')
@@ -512,8 +541,17 @@ def _session_pointer(root: Path, session_id: str) -> Path:
     return _runtime(root) / 'sessions' / f'{session_id}.json'
 
 
-def get_active_route(root: Path, *, anchor=None) -> dict[str, Any] | None:
+def get_active_route(root: Path, *, anchor=None, raise_on_torn_read: bool = False) -> dict[str, Any] | None:
     from .continuity import has_task_context
+    from . import workspace_lease
+    try:
+        lease = workspace_lease.load(root, anchor=anchor)
+        if lease is not None:
+            return workspace_lease.selected(root, lease, anchor=anchor)
+    except (OSError, ValueError, TypeError) as error:
+        if raise_on_torn_read and _torn_route_read(error):
+            raise
+        return None
     session = current_session()
     if session:
         path = _session_pointer(root, session)
@@ -521,6 +559,8 @@ def get_active_route(root: Path, *, anchor=None) -> dict[str, Any] | None:
             try:
                 pointer = _route_document(root, path, limit=4096, anchor=anchor)
                 route = canonical_route(root, pointer.get('route_id'), anchor=anchor)
+                if workspace_lease.MARKER in route:
+                    return None
                 fields = {'route_id', 'session_id', 'logical_task_id', 'authority_epoch'} if has_task_context(route) else {'route_id', 'session_id'}
                 if set(pointer) != fields or pointer.get('session_id') != session or route.get('session_id') != session:
                     return None
@@ -531,9 +571,13 @@ def get_active_route(root: Path, *, anchor=None) -> dict[str, Any] | None:
                 ):
                     return None
                 return route
-            except (OSError, ValueError, TypeError):
+            except (OSError, ValueError, TypeError) as error:
+                if raise_on_torn_read and _torn_route_read(error):
+                    raise
                 return None
-    route = discovered_route(root, anchor=anchor)
+    route = discovered_route(root, anchor=anchor, raise_on_torn_read=raise_on_torn_read)
+    if route and workspace_lease.MARKER in route:
+        return None
     if route and session and route.get('session_id') != session:
         legacy_owner = route.get('session_id')
         if has_task_context(route) or (isinstance(legacy_owner, str) and legacy_owner != 'manual' and _SESSION_ID.fullmatch(legacy_owner)):
@@ -610,9 +654,23 @@ def _publish_route_projections(root: Path, route: dict[str, Any], *, anchor=None
                     fsx.close_dir(handle)
 
 
+def _prepare_route_transition(root, route, actual, *, native_claim=None, anchor=None):
+    if 'sprint' in route or 'observation_publication' in route:
+        from .sprint_lifecycle import prepare_transition
+        try:
+            return prepare_transition(root, copy.deepcopy(route), actual, native_claim=native_claim, anchor=anchor)
+        except (OSError, ValueError, RuntimeError, TypeError, KeyError):
+            if actual is None or not ('sprint' in actual or 'observation_publication' in actual):
+                raise ValueError('native_sprint_capture_unavailable') from None
+            route = copy.deepcopy(route)
+            route['observation_capture_failed'] = True
+    return route
+
+
 @serialized_task
 def _commit_route(root: Path, route: dict[str, Any], *, expected: dict[str, Any] | None,
-                  observation_only: bool = False, native_claim=None, anchor=None, lock_timeout=5.0) -> dict[str, Any]:
+                  observation_only: bool = False, native_claim=None, anchor=None, lock_timeout=5.0,
+                  lease_publication: bool = False) -> dict[str, Any]:
     from .continuity import validate_route
     if observation_only:
         if expected is None or native_claim is not None:
@@ -626,7 +684,12 @@ def _commit_route(root: Path, route: dict[str, Any], *, expected: dict[str, Any]
         from .observation_privacy import local_identity
         local_identity(root, anchor=anchor)
     validate_route(root, route, anchor=anchor)
-    with runtime_lock(root, 'route', anchor=anchor, timeout=lock_timeout):
+    if lease_publication:
+        from .workspace_lease import publication_guard
+        if observation_only or native_claim is not None or anchor is not None:
+            raise ValueError('invalid workspace lease publication mode')
+    with runtime_lock(root, 'route', anchor=anchor, timeout=lock_timeout), \
+            publication_guard(root, route, expected) if lease_publication else nullcontext():
         path = _runtime(root) / 'routes' / f"{route['route_id']}.json"
         exists = _present(root, path, anchor)
         actual = canonical_route(root, route['route_id'], anchor=anchor) if exists else None
@@ -635,18 +698,15 @@ def _commit_route(root: Path, route: dict[str, Any], *, expected: dict[str, Any]
         if (actual is not None and 'execution_store_required' in actual
                 and route.get('execution_store_required') != actual['execution_store_required']):
             raise ValueError('canonical execution store requirement is monotone')
+        if (actual is not None and 'workspace_lease_required' in actual
+                and route.get('workspace_lease_required') != actual['workspace_lease_required']):
+            raise ValueError('canonical workspace lease requirement is monotone')
         if actual and (actual.get('context') or {}).get('version') == 2 and (
                 (route.get('context') or {}).get('version') != 2 or
                 (route['context'].get('intake') or {}).get('required') is not True):
             raise ValueError('required intake cannot be downgraded')
-        if ('sprint' in route or 'observation_publication' in route) and not observation_only:
-            from .sprint_lifecycle import prepare_transition
-            try:
-                route = prepare_transition(root, copy.deepcopy(route), actual, native_claim=native_claim, anchor=anchor)
-            except (OSError, ValueError, RuntimeError, TypeError, KeyError):
-                if actual is None or not ('sprint' in actual or 'observation_publication' in actual):
-                    raise ValueError('native_sprint_capture_unavailable') from None
-                route['observation_capture_failed'] = True
+        if not observation_only and not lease_publication:
+            route = _prepare_route_transition(root, route, actual, native_claim=native_claim, anchor=anchor)
         durable_json(root, path, route, anchor=anchor)
         if not observation_only:
             _publish_route_projections(root, route, anchor=anchor)
@@ -656,9 +716,10 @@ def _commit_route(root: Path, route: dict[str, Any], *, expected: dict[str, Any]
 @serialized_task
 def set_active_route(root: Path, route: dict[str, Any]) -> None:
     from .continuity import has_task_context
+    from . import workspace_lease
     route = copy.deepcopy(route)
     if has_task_context(route):
-        require_route_owner(root, route)
+        require_route_owner(root, None if workspace_lease.load(root) is not None else route)
     path = _runtime(root) / 'routes' / f"{route['route_id']}.json"
     existing = canonical_route(root, route['route_id']) if path.exists() or path.is_symlink() else None
     if existing is not None and existing != route and (has_task_context(existing) or has_task_context(route)):
@@ -675,7 +736,10 @@ def set_active_route(root: Path, route: dict[str, Any]) -> None:
         binding = open_change_binding(root)
         if binding and binding[1] != route['route_id']:
             raise ActiveChangeConflict(binding[0], binding[1], route['route_id'])
-    _commit_route(root, route, expected=existing)
+    if not workspace_lease.select_route(root, route, existing):
+        _commit_route(root, route, expected=existing)
+    else:
+        route = canonical_route(root, route['route_id'])
     if existing is None:
         from .metrics_journal import record_route
         record_route(root, route)
@@ -699,8 +763,8 @@ def update_route(root: Path, *, expected_route: dict[str, Any] | None = None, **
         from .continuity import assert_finishable
         assert_finishable(root, route, cancel=updates['status'] == 'cancelled')
     immutable = {'route_id', 'task', 'logical_task_id', 'origin_session_id', 'session_id', 'workspace',
-                 'task_context_version', 'authority_epoch', 'state_revision', 'context', 'handoff',
-                 'intent_state', 'sprint', 'observation_publication'}
+                 'task_context_version', 'authority_epoch', 'state_revision', 'context', 'handoff', 'ended_session_binding',
+                 'intent_state', 'sprint', 'observation_publication', 'workspace_lease_required'}
     if has_task_context(route) and any(key in updates and updates[key] != route.get(key) for key in immutable | {'change_id'}):
         raise ValueError('immutable task authority requires an explicit task transition')
     changed = copy.deepcopy(route)
@@ -746,10 +810,12 @@ def get_agent_state(root: Path) -> dict[str, Any]:
 
 def record_agent_start(root: Path, agent_id: str, agent_type: str, *,
                        now: datetime | None = None, generation: str | None = None,
-                       requirement_ids: tuple[str, ...] | None = None) -> dict[str, Any]:
+                       requirement_ids: tuple[str, ...] | None = None,
+                       native_instance: tuple[str, str, str] | None = None) -> dict[str, Any]:
     from .agent_lifecycle import start_agent
     scope = {} if requirement_ids is None else {'requirement_ids': requirement_ids}
-    return start_agent(root, agent_id, agent_type, now=now, generation=generation, **scope)
+    return start_agent(root, agent_id, agent_type, now=now, generation=generation,
+                       native_instance=native_instance, **scope)
 
 
 def record_agent_stop(root: Path, agent_id: str, agent_type: str, *, generation: str | None = None,
@@ -1107,7 +1173,8 @@ def has_valid_approval(
         from .human_gates import gate_block_reason
 
         # Production human gates decide per action; the grant itself binds the exact target.
-        if gate_block_reason(root, scope, action, resource if scope == 'external-write' else None):
+        gate_action = 'external-write' if action == 'factory-product-transition' else action
+        if gate_block_reason(root, scope, gate_action, resource if scope == 'external-write' else None):
             return False
     from .fsx import ReadOnlyBoundRoot
     try:
@@ -1149,8 +1216,13 @@ def has_valid_approval(
 def _approval_matches(root: Path, approval: dict, route: dict, bindings: dict, head: str,
                       now: datetime, *, strict: bool = False) -> bool:
     from .continuity import has_task_context, legacy_evidence_allowed, task_identity
+    from .workspace_lease import require_owner
     scope, action, normalized_resource = bindings['_query']
-    if (bindings.get('repository', '').startswith('local-git-v1:')
+    try:
+        leased = require_owner(root, route)
+    except (OSError, ValueError):
+        return False
+    if (not leased and bindings.get('repository', '').startswith('local-git-v1:')
             and approval.get('session_id') != current_session()):
         return False
     try:

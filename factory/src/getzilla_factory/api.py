@@ -1203,6 +1203,41 @@ def create_app(
             headers={"X-Correlation-ID": correlation},
         )
 
+    def product_transition(
+        payload: dict, authorization: str | None = Header(None),
+        idempotency_key: str | None = Header(None), x_correlation_id: str | None = Header(None),
+    ):
+        actor = authenticator.authenticate(authorization, "task:release")
+        key = _command_key(idempotency_key)
+        correlation = _request_id(x_correlation_id, "X-Correlation-ID")
+        payload = _closed(payload, {"grant", "kind", "expected_revision", "evidence_ref"})
+        result = service.record_product_transition(
+            _grant(payload["grant"]), actor=actor, idempotency_key=key, kind=_text(payload["kind"], "kind"),
+            expected_revision=_integer(payload["expected_revision"], "expected_revision", 0, 2**63 - 1),
+            evidence_ref=_text(payload["evidence_ref"], "evidence_ref", maximum=256),
+        )
+        return JSONResponse(dict(status=result["phase"], revision=result["revision"],
+                                 remaining_budget=result["remaining_budget"]),
+                            headers={"X-Correlation-ID": correlation})
+
+    if getattr(service, "product_scope", None):
+        app.post("/v1/product-transitions", tags=["worker"], operation_id="recordProductTransition")(product_transition)
+
+        @app.get("/v1/tasks/{task_id}/product-report", tags=["tasks"], operation_id="productReport")
+        def product_report(
+            task_id: str, attempt_details: bool = False, phase_timing: bool = False,
+            authorization: str | None = Header(None),
+        ):
+            actor = authenticator.authenticate(authorization, "task:read")
+            try:
+                report = service.product_report(
+                    _uuid(task_id, "task_id"), actor=actor, attempt_details=attempt_details,
+                    phase_timing=phase_timing,
+                )
+            except KeyError:
+                raise HTTPException(404, "product not found")
+            return JSONResponse(report)
+
     @app.post("/v1/transitions", tags=["worker"])
     def transition_phase(
         payload: dict,

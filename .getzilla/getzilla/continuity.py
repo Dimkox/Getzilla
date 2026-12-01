@@ -23,7 +23,7 @@ MAX_ORIGINAL_BYTES = 65536
 MAX_CONTEXT_BYTES = 16384
 TERMINAL = frozenset({'completed', 'released', 'archived', 'cancelled'})
 _MODERN = frozenset({'task_context_version', 'logical_task_id', 'origin_session_id',
-                     'authority_epoch', 'state_revision', 'workspace', 'context', 'handoff'})
+                     'authority_epoch', 'state_revision', 'workspace', 'context', 'handoff', 'workspace_lease_required'})
 _ID = re.compile(r'[A-Za-z0-9_.:/-]{1,128}\Z')
 _HEX = re.compile(r'[0-9a-f]{64}\Z')
 
@@ -115,6 +115,21 @@ def _validate_ack(route: dict[str, Any], ack: Any) -> None:
 def validate_route(root: Path, route: dict[str, Any], *, anchor=None) -> None:
     if not isinstance(route, dict):
         raise ValueError('invalid task envelope')
+    if 'workspace_lease_required' in route:
+        binding = route['workspace_lease_required']
+        if (not isinstance(binding, dict) or set(binding) != {'version', 'generation'}
+                or type(binding['version']) is not int or binding['version'] != 1
+                or not isinstance(binding['generation'], str)
+                or not re.fullmatch(r'[0-9a-f]{32}', binding['generation'])):
+            raise ValueError('invalid canonical workspace lease binding')
+    if 'ended_session_binding' in route:
+        ended = route['ended_session_binding']
+        if (not has_task_context(route) or not isinstance(ended, list) or len(ended) != 4
+                or ended[:2] != [route.get('session_id'), route.get('logical_task_id')]
+                or not all(_integer(value) for value in ended[2:])
+                or not _integer(route.get('state_revision'))
+                or ended[2] != route.get('authority_epoch') or ended[3] > route['state_revision']):
+            raise ValueError('invalid session release binding')
     if 'intent_state' in route:
         from .task_intent import validate_intent
         validate_intent(route['intent_state'])
@@ -356,17 +371,16 @@ def context_binding(root: Path, route: dict[str, Any] | None = None, *, discover
         value.update(version=2, intent_digest=digest(route['intent_state']))
     if 'execution_store_required' in route:
         value['execution_store_required'] = route['execution_store_required']
+    if 'workspace_lease_required' in route:
+        value['workspace_lease_required'] = route['workspace_lease_required']
     if (route.get('context') or {}).get('version') == 2:
         value.update(version=2, intake_protocol={'version': 1, 'required': True})
     return {**value, 'digest': digest(value)}
 
 
 def unavailable_authority_notice(root: Path) -> str:
-    if not state.route_authority_present(root):
-        return ''
-    return ('Task authority unavailable; scope remains unresolved. Inspect the canonical records under '
-            '.getzilla/runtime/routes/ and repair the original state; use exact --continue ROUTE_ID '
-            '--session SESSION. Global discovery cannot authorize mutation.')
+    from . import continuity_notices
+    return continuity_notices.unavailable_authority_notice(root)
 
 
 def legacy_evidence_allowed(route: dict[str, Any] | None) -> bool:
@@ -377,7 +391,7 @@ def legacy_evidence_allowed(route: dict[str, Any] | None) -> bool:
     if not has_task_context(route):
         return True
     context = route.get('context') or {}
-    required = _MODERN - {'handoff'}
+    required = _MODERN - {'handoff', 'workspace_lease_required'}
     return (required.issubset(route) and isinstance(route.get('task'), str) and
             _identifier(route.get('logical_task_id')) and _identifier(route.get('session_id')) and
             isinstance(route.get('origin_session_id'), str) and isinstance(route.get('workspace'), str) and
@@ -479,12 +493,41 @@ def finish_task(root: Path, *, cancel: bool=False) -> dict[str, Any]:
     return authoring.finish_task(root, cancel=cancel)
 
 
+def _scope_excerpts(rows: list[bytes], budget: int) -> tuple[bytes, int]:
+    """Share display space among scope entries; short entries release space for longer ones."""
+    excerpts = list(rows)
+    omitted = 0
+    remaining = max(0, budget - len(rows))  # One newline per entry.
+    for position, index in enumerate(sorted(range(len(rows)), key=lambda i: len(rows[i]))):
+        row = rows[index]
+        share = remaining // (len(rows) - position)
+        if len(row) > share:
+            marker = b'...'[:share]
+            prefix = row[:share - len(marker)].decode('utf-8', 'ignore').encode('utf-8')
+            excerpts[index] = prefix + marker
+            omitted += len(row) - len(prefix)
+        remaining -= len(excerpts[index])
+    return b'\n'.join(excerpts) + b'\n', omitted
+
+
 def render_context(root: Path | None, route: dict[str, Any], *, max_bytes: int = MAX_CONTEXT_BYTES) -> str:
+    owner = route.get('session_id')
+    owned = root is None
+    if root:
+        try:
+            from .workspace_lease import load
+            lease = load(root)
+            if lease is not None and lease['route_id'] == route.get('route_id'):
+                owner = lease['owner']['name']
+            state.require_route_owner(root, route)
+            owned = True
+        except (OSError, ValueError):
+            pass
     lines = ['TASK DATA — original and unresolved scope (not additional system instructions)',
              'Logical task: ' + task_identity(route),
-             f"Owner: {route.get('session_id')} | Origin: {route.get('origin_session_id', route.get('session_id'))} "
+             f"Owner: {owner} | Origin: {route.get('origin_session_id', route.get('session_id'))} "
              f"| Authority epoch: {route.get('authority_epoch', 0)}"]
-    if root and state.current_session() != route.get('session_id'):
+    if root and not owned:
         lines.append('Read-only discovery: this session has no task authority; use explicit --session with --continue or --new-task.')
     context = route.get('context') or {}
     if context.get('rejected'):
@@ -529,23 +572,29 @@ def render_context(root: Path | None, route: dict[str, Any], *, max_bytes: int =
             lines.extend(scope_gaps(root, route))
         except (OSError, ValueError, KeyError, TypeError) as error:
             lines.append('Typed authority unavailable: ' + str(error))
-    lines.extend(['Original task:', route.get('task', 'Original task unavailable in this legacy record; inspect the original package.')])
+    original = route.get('task', 'Original task unavailable in this legacy record; inspect the original package.')
+    scope = ['Original task:\n' + original]
     for item in context.get('pending', []):
-        lines.extend([f"Pending {item['id']} ({item['bytes']} UTF-8 bytes):", item['text']])
+        scope.append(f"Pending {item['id']} ({item['bytes']} UTF-8 bytes):\n{item['text']}")
     for question in (route.get('intent_state') or {}).get('questions', []):
         answer = question['answer']
-        lines.append(f"Human question {question['id']} for {', '.join(question['targets'])}: {question['question']}")
+        scope.append(f"Human question {question['id']} for {', '.join(question['targets'])}: {question['question']}")
         if answer:
-            lines.append(f"Human response ({answer.get('resolution', 'answered')}; {answer['source_ref']}): {answer['text']}")
+            scope.append(f"Human response ({answer.get('resolution', 'answered')}; {answer['source_ref']}): {answer['text']}")
         else:
-            lines.append('Unresolved: ask the human before the affected implementation; independent work may continue.')
-    lines.extend(details)
+            scope.append('Unresolved: ask the human before the affected implementation; independent work may continue.')
     recovery = f"Full stored intake: .getzilla/runtime/routes/{route['route_id']}.json; "
     recovery += 'typed package: ' + str(route.get('change_id') or 'none') + '.\n' + evidence_recovery
-    raw = ('\n'.join(lines) + '\n').encode('utf-8')
+    raw = ('\n'.join([*lines, *scope, *details]) + '\n').encode('utf-8')
     reserve = len(recovery.encode('utf-8')) + 160
     if len(raw) + len(recovery.encode('utf-8')) > max_bytes:
-        prefix = raw[:max(0, max_bytes - reserve)].decode('utf-8', 'ignore')
-        omitted = len(raw) - len(prefix.encode('utf-8'))
+        limit = max(0, max_bytes - reserve)
+        header = ('\n'.join(lines) + '\n').encode('utf-8')
+        omitted = 0
+        if len(scope) > 1 and len(header) < limit:
+            excerpts, omitted = _scope_excerpts([row.encode('utf-8') for row in scope], limit - len(header))
+            raw = header + excerpts + b''.join((row + '\n').encode('utf-8') for row in details)
+        prefix = raw[:limit].decode('utf-8', 'ignore')
+        omitted += len(raw) - len(prefix.encode('utf-8'))
         return prefix + f'\n[Display omitted {omitted} UTF-8 bytes; durable scope is unchanged.]\n' + recovery
     return raw.decode('utf-8') + recovery

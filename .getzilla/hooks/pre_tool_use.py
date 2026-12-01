@@ -659,6 +659,8 @@ try:
         _shell_tokens,
         agent_generation,
         agent_id,
+        bound_agent_generation,
+        is_child_payload,
         emit,
         permission_output,
         root_context,
@@ -697,21 +699,18 @@ except Exception as _lib_error:
 
 _DENIAL_WINDOW_SECONDS = 15 * 60
 _DENIAL_MAX_ENTRIES = 128
+_CIRCUIT_BREAKER_GUIDANCE = (
+    'Do not retry blindly or invent grants. Mark only this operation objective BLOCKED; '
+    'stop dependent agents/checks. Continue independent permitted work under policy. '
+    'Report dependencies and the missing condition. Block the task only if it requires this operation '
+    'and no independent work remains. After the owner or a recorded grant changes that condition, '
+    'make one fresh policy attempt; denial stops it. Cosmetic changes or ledger clearing do not qualify.'
+)
 _EXACT_CIRCUIT_BREAKER_GUIDANCE = (
-    'Circuit breaker: this exact tool invocation was denied again. Do not retry it, mutate it cosmetically, '
-    'or create a speculative grant. Mark only this operation objective BLOCKED and stop only subagents and '
-    'checks that require it. Continue independent permitted work under normal policy. '
-    'Report the denied operation, its actual dependencies and the missing condition; '
-    'do not declare the whole task blocked while independent permitted work remains. '
-    'Changing tools, sessions or routes, or clearing the denial ledger, does not authorize a retry.'
+    'Circuit breaker: this exact tool invocation was denied again. ' + _CIRCUIT_BREAKER_GUIDANCE
 )
 _OBJECTIVE_CIRCUIT_BREAKER_GUIDANCE = (
-    'Circuit breaker: the rewritten invocation was denied for the same objective. Do not retry this objective '
-    'again or create a speculative grant. Mark only this operation objective BLOCKED and stop only subagents '
-    'and checks that require it. Continue independent permitted work under normal policy. '
-    'Report the denied operation, its actual dependencies and the missing condition; '
-    'do not declare the whole task blocked while independent permitted work remains. '
-    'Changing tools, sessions or routes, or clearing the denial ledger, does not authorize a retry.'
+    'Circuit breaker: the rewritten invocation was denied for the same objective. ' + _CIRCUIT_BREAKER_GUIDANCE
 )
 _CONTROL_PLANE_BATCH_GUIDANCE = (
     'Create one exact protected-path grant covering every target, then use Edit/Write/apply_patch. '
@@ -761,6 +760,30 @@ def _grants_digest(context: RootContext) -> str | None:
         return None
 
 
+def _owned_authority(context: RootContext) -> dict[str, Any] | None:
+    from getzilla import state
+    from getzilla.continuity import has_task_context
+
+    root = context.ledger_root
+    if root is None:
+        return None
+    route = state.get_active_route(root, raise_on_torn_read=True)
+    if route is None:
+        if state.route_authority_present(root):
+            raise ValueError('expected canonical task authority is unavailable')
+        return None
+    if not has_task_context(route):
+        # Legacy routes have no epoch; observing a denial must not migrate their authority.
+        return None
+    state.require_route_owner(root, route)
+    return {
+        'route_id': route['route_id'],
+        'owner_session_id': route['session_id'],
+        'authority_epoch': route['authority_epoch'],
+        'state_revision': route['state_revision'],
+    }
+
+
 def _denial_fingerprints(
     session: str,
     tool: str,
@@ -769,15 +792,24 @@ def _denial_fingerprints(
     context: RootContext,
     action: str,
 ) -> tuple[str, str]:
+    authority = _owned_authority(context)
+    principal = session
+    if authority is not None and context.ledger_root is not None:
+        from getzilla.workspace_lease import load
+        lease = load(context.ledger_root)
+        if lease is not None:
+            principal = {'workspace': lease['workspace'], 'generation': lease['generation'],
+                         'epoch': lease['epoch'], 'owner': lease['owner']}
     roots = {
         'session_root': str(context.session_root) if context.session_root else None,
         'effective_root': str(context.effective_root) if context.effective_root else None,
         'resolution_status': context.resolution_status,
         # A grant recorded after a denial makes the retry a new attempt, not a blind repeat.
         'grants_sha256': _grants_digest(context),
+        'owned_authority': authority,
     }
     exact = _fingerprint({
-        'session_id': session,
+        'session_id': principal,
         'tool_name': tool,
         'tool_input': input_data,
         'reason': _ledger_reason(action),
@@ -785,7 +817,7 @@ def _denial_fingerprints(
         'root_context': roots,
     })
     objective_material = {
-        'session_id': session,
+        'session_id': principal,
         'tool_name': tool,
         'reason': reason,
         'action': action,
@@ -1204,8 +1236,16 @@ def main() -> None:
         root = context.effective_root or context.session_root
         if root is not None:
             try:
+                from getzilla.agent_lifecycle import authorize_tool
+                generation = bound_agent_generation(root, payload)
+                authorize_tool(root, agent_id(payload), generation, child=is_child_payload(payload))
+            except Exception:
+                _deny(payload, current_tool, current_input, 'Worker authority is stale or unavailable.',
+                      context=context, action='worker-authority')
+                return
+            try:
                 from getzilla.agent_lifecycle import observe_tool
-                observe_tool(root, agent_id(payload), agent_generation(payload))
+                observe_tool(root, agent_id(payload), generation)
             except Exception:
                 # Observation is advisory; failure must never skip authorization.
                 _warn_observer_failure()
@@ -1229,6 +1269,13 @@ def main() -> None:
                 else:
                     raise
         if allowed:
+            if root is not None:
+                try:
+                    from getzilla.workspace_lease import heartbeat
+                    heartbeat(root)
+                except (OSError, ValueError):
+                    # Read-only diagnostics may run without lease authority.
+                    pass
             miss = (_path_miss(current_tool, current_input, payload, root)
                     or _unread_edit(current_tool, current_input, payload, root)
                     or _serial_batch(current_tool, current_input, payload, root)

@@ -33,6 +33,7 @@ NATIVE_LOGIN = {
 }
 PROFILE_MARKER = '# Getzilla: model keys for coding agents'
 ENV_FILE = '.getzilla/openrouter.env'
+_PROFILE_BLOCK = f'{PROFILE_MARKER}\n[ -f "$HOME/{ENV_FILE}" ] && . "$HOME/{ENV_FILE}"\n'
 CLAUDE_TOKEN_ENV = 'ANTHROPIC_AUTH_TOKEN'  # nosec B105
 NEW_TERMINAL = 'open a new terminal so the agent sees OPENROUTER_API_KEY'
 _KEY_SHAPE = re.compile(r'^[A-Za-z0-9._\-]{16,512}$')
@@ -316,7 +317,7 @@ def _ensure_profiles(home: Path) -> list[str]:
         current = profile.read_text(encoding='utf-8') if profile.exists() else ''
         if PROFILE_MARKER not in current:
             with profile.open('a', encoding='utf-8') as handle:
-                handle.write(f'\n{PROFILE_MARKER}\n[ -f "$HOME/{ENV_FILE}" ] && . "$HOME/{ENV_FILE}"\n')
+                handle.write('\n' + _PROFILE_BLOCK)
             changed.append(str(profile))
     return changed
 
@@ -326,22 +327,16 @@ def _remove_profiles(home: Path) -> list[str]:
     for profile in (home / '.bashrc', home / '.zshrc', home / '.bash_profile', home / '.profile'):
         if not profile.is_file():
             continue
-        lines = profile.read_text(encoding='utf-8').splitlines(keepends=True)
-        kept: list[str] = []
-        skip_next = False
-        for line in lines:
-            if line.strip() == PROFILE_MARKER:
-                skip_next = True
-                if kept and not kept[-1].strip():
-                    kept.pop()
-                continue
-            if skip_next and ENV_FILE in line:
-                skip_next = False
-                continue
-            skip_next = False
-            kept.append(line)
-        if kept != lines:
-            _write_private(profile, ''.join(kept))
+        with profile.open(encoding='utf-8', newline='') as handle:
+            current = handle.read()
+        # At EOF remove the installer's separator even if the original file
+        # lacked its final newline. Inside a profile preserve command boundaries.
+        kept = current
+        if not current.endswith('\r\n' + _PROFILE_BLOCK):
+            kept = current.removesuffix('\n' + _PROFILE_BLOCK)
+        kept = re.sub(r'(?m)^\n?' + re.escape(_PROFILE_BLOCK), '', kept)
+        if kept != current:
+            _write_private(profile, kept)
             changed.append(str(profile))
     return changed
 
@@ -428,3 +423,71 @@ def read_key(stream=None) -> str | None:
     stream = stream or sys.stdin
     value = stream.readline().strip()
     return value or None
+
+
+def ollama_project_profile(root: Path, action: str, token: str | None) -> dict:
+    """Preview or publish an inert project declaration without inspecting user settings."""
+    import difflib
+    from .component_state import BoundRoot, component_transaction
+    from .free_onboarding import LocalAdmission
+    from .model_continuation import MAX_POLICY_BYTES, POLICY_PATH, _parse
+    from .on_demand import is_installed_project, is_source_checkout
+
+    if not is_installed_project(root) or is_source_checkout(root):
+        raise ValueError('run from the root of a disposable installed Getzilla project')
+    preview = action == 'preview'
+    if action not in {'preview', 'apply', 'rollback'} or (preview and token is not None):
+        raise ValueError('invalid local profile operation')
+    if not preview and not re.fullmatch(r'[0-9a-f]{64}:[0-9a-f]{64}', token or ''):
+        raise ValueError('use the token from the reviewed preview')
+    result = dict(path=POLICY_PATH, qualification='NOT_TESTED', dispatch_permitted=False)
+    with BoundRoot(root) if preview else component_transaction(root) as project:
+        current = project.read(POLICY_PATH, limit=MAX_POLICY_BYTES)
+        if current is None:
+            raise ValueError('installed continuation policy missing')
+        if not preview:
+            before, after = token.split(':')
+            backup_path = '.getzilla/runtime/ollama-setup/' + before + '.json'
+            backup = project.read(backup_path, limit=MAX_POLICY_BYTES)
+            if backup is not None and backup.sha256 != before:
+                raise ValueError('saved policy digest mismatch')
+        if action == 'rollback':
+            if current.sha256 != after:
+                raise ValueError('policy changed since apply')
+            if before == after:
+                return dict(result, state='unchanged')
+            if backup is None:
+                raise ValueError('saved policy missing')
+            prior = _parse(backup.content)
+            if prior.enabled or prior.candidates or not isinstance(_parse(current.content).admission, LocalAdmission):
+                raise ValueError('rollback requires an original unconfigured policy and an applied local declaration')
+            project.write(POLICY_PATH, backup.content, current.mode, expected=current)
+            return dict(result, state='restored')
+
+        proposal = project.read('ollama-profile.json', limit=MAX_POLICY_BYTES)
+        if proposal is None:
+            raise ValueError('prepare ollama-profile.json with the exact model digest and local inventory')
+        policy = _parse(proposal.content)
+        if not policy.enabled or not isinstance(policy.admission, LocalAdmission) or len(policy.candidates) != 1:
+            raise ValueError('select one local Ollama model with an exact digest')
+        model = policy.candidates[0].model.lower()
+        if model.endswith((':cloud', '-cloud')):
+            raise ValueError('cloud models are unavailable for this local profile')
+        if current.content != proposal.content:
+            previous = _parse(current.content)
+            if previous.enabled or previous.candidates:
+                raise ValueError('use a disposable project with an unconfigured continuation policy')
+        if preview:
+            diff = difflib.unified_diff(current.content.decode().splitlines(), proposal.content.decode().splitlines(),
+                                        fromfile=POLICY_PATH, tofile=POLICY_PATH, lineterm='')
+            return dict(result, state='preview', diff='\n'.join(diff), token=current.sha256 + ':' + proposal.sha256)
+        if proposal.sha256 != after or current.sha256 not in {before, after}:
+            raise ValueError('preview is stale')
+        if current.sha256 == after:
+            if before != after and backup is None:
+                raise ValueError('saved policy missing')
+            return dict(result, state='unchanged')
+        if backup is None:
+            project.write(backup_path, current.content, 0o600, expected=None)
+        project.write(POLICY_PATH, proposal.content, current.mode, expected=current)
+        return dict(result, state='applied')

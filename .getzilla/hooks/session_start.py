@@ -42,6 +42,13 @@ def _capacity_note(root) -> str | None:
 def main() -> None:
     payload = read_payload()
     root = root_from(payload)
+    takeover_note = ''
+    if harness() == "codex" and payload.get("hook_event_name") == "SessionStart":
+        from getzilla.session_takeover import acquire
+        try:
+            acquire(root)
+        except (ValueError, OSError) as error:
+            takeover_note = f' Workspace takeover refused: {error}.'
     route = get_active_route(root)
     from getzilla.route_metrics import record
     record(root, 'session_start', (route or {}).get('route_id'))
@@ -56,7 +63,7 @@ def main() -> None:
         context = route_context(route, root) + extra
     else:
         context = unavailable_authority_notice(root) or 'No active route. Submit a development task to classify work.'
-    context += package_note
+    context += package_note + takeover_note
     model_note = startup_note(root, harness())
     if os.name == 'nt':
         model_note += (' Installing pwsh does not change this client\'s current tool shell. '

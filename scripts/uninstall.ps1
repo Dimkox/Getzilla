@@ -1,50 +1,32 @@
-# Getzilla uninstaller for Windows: the reverse of scripts/install.ps1.
-#
-#   & "$HOME\Getzilla\scripts\uninstall.ps1"            show the plan and ask
-#   & "$HOME\Getzilla\scripts\uninstall.ps1" --dry-run  show the plan only
-#   & "$HOME\Getzilla\scripts\uninstall.ps1" --yes      do not ask
-#
-# Same options as `getzilla self-uninstall --help`. Windows cannot delete a running
-# Python, so this script removes the remaining folders after Python exits.
-# Your projects, winget packages and vendor-installed agents are not changed.
-
-function Uninstall-Getzilla([string[]]$Arguments) {
-    $GetzillaHome = if ($env:GETZILLA_HOME) { $env:GETZILLA_HOME } else { Split-Path -Parent $PSScriptRoot }
-    $core = Join-Path $GetzillaHome 'scripts\getzilla_self_uninstall.py'
-    if (-not (Test-Path -LiteralPath $core -PathType Leaf)) { throw "$core not found. Set GETZILLA_HOME to the Getzilla folder." }
-    $python = Join-Path $GetzillaHome '.venv\Scripts\python.exe'
-    if (-not (Test-Path -LiteralPath $python -PathType Leaf)) {
-        $found = Get-Command python -ErrorAction SilentlyContinue
-        if (-not $found) { throw 'Python 3.10 or newer is required.' }
-        $python = $found.Source
-    }
-    $deferred = Join-Path $env:TEMP ('getzilla-uninstall-' + [guid]::NewGuid().ToString('N') + '.txt')
-    try {
-        & $python $core --home $GetzillaHome --deferred-file $deferred @Arguments
-        $code = $LASTEXITCODE
-        if (Test-Path -LiteralPath $deferred) {
-            Set-Location -LiteralPath $HOME  # a folder in use as the current location cannot be removed
-            foreach ($folder in Get-Content -LiteralPath $deferred) {
-                if (-not $folder -or -not (Test-Path -LiteralPath $folder)) { continue }
-                Get-ChildItem -LiteralPath $folder -Recurse -Force -ErrorAction SilentlyContinue |
-                    ForEach-Object { try { $_.Attributes = 'Normal' } catch { } }
-                Remove-Item -LiteralPath $folder -Recurse -Force
-                Write-Host "removed: $folder"
-            }
-        }
-        # Drop Getzilla folders from this window's PATH too.
-        $env:Path = (@($env:Path -split ';' | Where-Object { $_ -and (Test-Path -LiteralPath $_) }) -join ';')
-        return $code
-    } finally {
-        if (Test-Path -LiteralPath $deferred) { Remove-Item -LiteralPath $deferred -Force }
-    }
-}
-
+# The probe exits before the external interpreter can retire the checkout.
+$ErrorActionPreference = 'Stop'
 try {
-    $exitCode = Uninstall-Getzilla $args
-    if ($exitCode) { Write-Host "Uninstall finished with exit code $exitCode." }
-    $global:LASTEXITCODE = $exitCode  # no `exit`: it would close an interactive window
+    $root = Split-Path -Parent $PSScriptRoot
+    $core = Join-Path $PSScriptRoot 'getzilla_self_uninstall.py'
+    $forward = @($args)
+    if ($forward.Count -gt 0 -and $forward[0] -ieq 'self-uninstall') {
+        $forward = @($forward | Select-Object -Skip 1)
+    }
+    $probe = Join-Path $root '.venv\Scripts\python.exe'
+    if (-not (Test-Path -LiteralPath $probe -PathType Leaf)) {
+        if ($forward -notcontains '--dry-run') { throw 'Installed virtual environment is unavailable.' }
+        $probe = (Get-Command python.exe -CommandType Application -ErrorAction Stop | Select-Object -First 1).Source
+    }
+    $encoded = & $probe -I -S -B -c 'import base64,sys; print(base64.b64encode(sys._base_executable.encode()).decode())'
+    if ($LASTEXITCODE -ne 0 -or $encoded -isnot [string]) { throw 'Python probe failed.' }
+    $base = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($encoded))
+    if (-not $base -or -not [IO.Path]::IsPathRooted($base)) {
+        throw 'Cannot identify an external Python interpreter.'
+    }
+    $worker = Get-Item -LiteralPath $base
+    if ($worker.PSIsContainer -or ($worker.Attributes -band [IO.FileAttributes]::ReparsePoint) -or
+        $worker.FullName.StartsWith(($root + '\'), [StringComparison]::OrdinalIgnoreCase)) {
+        throw 'Cannot verify an external Python interpreter.'
+    }
+    Set-Location -LiteralPath ([Environment]::SystemDirectory)
+    & $worker.FullName -I -S -B $core @forward
+    exit $LASTEXITCODE
 } catch {
-    Write-Host "ERROR: $_" -ForegroundColor Red
-    $global:LASTEXITCODE = 1
+    [Console]::Error.WriteLine('Could not verify or start the external Python. Check the installed virtual environment or use --dry-run.')
+    exit 2
 }
