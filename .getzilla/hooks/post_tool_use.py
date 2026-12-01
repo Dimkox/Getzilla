@@ -6,7 +6,7 @@ import sys
 sys.dont_write_bytecode = True
 
 try:
-    from _lib import agent_generation, agent_id, emit, read_payload, root_from, run_hook, session_id, tool_input, tool_name
+    from _lib import agent_generation, agent_id, bound_agent_generation, emit, read_native_payload as read_payload, root_from, run_hook, session_id, tool_input, tool_name
     from getzilla.agent_lifecycle import observe_tool
     from getzilla.receipts import invalidate_receipts
     from getzilla.state import get_active_route
@@ -25,7 +25,12 @@ def main() -> None:
     payload = read_payload()
     root = root_from(payload)
     try:
-        observe_tool(root, agent_id(payload), agent_generation(payload), finished=True)
+        generation = bound_agent_generation(root, payload)
+    except (OSError, ValueError, TimeoutError):
+        emit({})
+        return
+    try:
+        observe_tool(root, agent_id(payload), generation, finished=True)
     except (OSError, TimeoutError):
         pass
     marker = runtime_dir(root) / 'last-fingerprint.json'

@@ -408,7 +408,8 @@ class GeneratedHookCommandTests(unittest.TestCase):
             outer_hook.write_text('print(' + repr(json.dumps({'outer-hook': True})) + ')\n')
             config = json.loads((inner / '.codex/hooks.json').read_text())['hooks']
             environment = {key: value for key, value in os.environ.items()
-                           if key not in ('CLAUDE_PROJECT_DIR', 'QWEN_PROJECT_DIR', 'GEMINI_PROJECT_DIR')}
+                           if key not in ('CLAUDE_PROJECT_DIR', 'QWEN_PROJECT_DIR', 'GEMINI_PROJECT_DIR',
+                                          'GETZILLA_SESSION_ID', 'CLAUDE_CODE_SESSION_ID')}
             deep = inner / 'src/deep'
             deep.mkdir(parents=True)
             for directory in (inner, deep):
@@ -424,10 +425,22 @@ class GeneratedHookCommandTests(unittest.TestCase):
                 self.assertIn(route['write_agent'], route['allowed_agents'])
                 self.assertIn(route['route_id'], output['hookSpecificOutput']['additionalContext'])
             self.assertFalse((outer / '.getzilla/runtime/active-route.json').exists())
+            payload = {'cwd': str(inner), 'tool_name': 'exec_command',
+                       'tool_input': {'cmd': 'terraform destroy'}}
+            for session in (None, 'another-route'):
+                with self.subTest(unowned_session=session):
+                    unowned = {**payload, **({'session_id': session} if session else {})}
+                    refusal = subprocess.run(config['PreToolUse'][0]['hooks'][0]['command'], shell=True,
+                        cwd=deep, env=environment, text=True, capture_output=True,
+                        input=json.dumps(unowned), timeout=30)
+                    verdict = json.loads(refusal.stdout)['hookSpecificOutput']
+                    self.assertEqual(verdict['permissionDecision'], 'deny')
+                    self.assertIn('Denial recording unavailable', verdict['permissionDecisionReason'])
+                    self.assertFalse((inner / '.getzilla/runtime/tool-denials.json').exists())
+            payload['session_id'] = 'nested-route'
             denial = subprocess.run(config['PreToolUse'][0]['hooks'][0]['command'], shell=True,
                 cwd=deep, env=environment, text=True, capture_output=True,
-                input=json.dumps({'cwd': str(inner), 'tool_name': 'exec_command',
-                                  'tool_input': {'cmd': 'terraform destroy'}}), timeout=30)
+                input=json.dumps(payload), timeout=30)
             self.assertEqual(json.loads(denial.stdout)['hookSpecificOutput']['permissionDecision'], 'deny')
             self.assertTrue((inner / '.getzilla/runtime/tool-denials.json').is_file())
             self.assertFalse((outer / '.getzilla/runtime/tool-denials.json').exists())

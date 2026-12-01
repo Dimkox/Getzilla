@@ -1,5 +1,7 @@
 # Adaptive Grok Build Pro — Dark Factory Roadmap
 
+> **Status on 2026-11-30.** This file records the M0–M9 milestones that the predecessor project started and Getzilla continued. Getzilla [v2.3.1](https://github.com/Dimkox/Getzilla/releases/tag/v2.3.1) was published on 2026-11-24. The live plan is the L5 program [#563](https://github.com/Dimkox/Getzilla/issues/563); [#167](https://github.com/Dimkox/Getzilla/issues/167) stays the backlog index. The sections below keep dated observations and some pre-rename names: `.grok-stack/adaptive_grok/` is now `.getzilla/getzilla/`, `.grok-stack/` is now `.getzilla/`, `scripts/grok_<name>.py` is now `scripts/getzilla_<name>.py`, and new change packages live in ignored `.getzilla/runtime/changes/`.
+
 > **Execution handoff for Claw / Grok Build CLI.** This is the canonical consolidated roadmap derived from the current `main` tree, the Trust CI work, and the reviewed dark-factory videos. Implement it milestone by milestone. Do not treat a video claim, a prompt, a local receipt, or this document alone as merge authority.
 
 ## 1. Program goal
@@ -39,7 +41,7 @@ original baseline SHA: 73e4ae7c68a95d3a7440378964b8cc1879df9b89 (PR #2 merge, 20
 publication snapshot main SHA: 1751b5855e46782b9a1bfceb6e1ab0102cba03b0 (2026-09-04T16:58:48Z; not a perpetual current-ref assertion)
 v2.0.15 publication snapshot tag target: fd51dcfed6b33f4a8707c0db602328146df17cc9 (GitHub Release published 2026-09-05T20:17:20Z; not a perpetual current-ref assertion)
 L5 landing main SHA: eb9df64bca333f30ec58f8c725a021360e22ed92 (PR #75 union of slices #65-#71, merged 2026-09-13T17:35:51Z; its landed evidence follow-up merged as e737dd5c338793e274285d657354e74ecc812f89 at 2026-09-13T18:26:32Z)
-product version: 2.3.1 source candidate (latest published release: v2.3.0; U5/U6 default-off and not live-qualified)
+product version: 2.3.1 (published as v2.3.1 on 2026-11-24; U5/U6 default-off and not live-qualified)
 Trust CI service version: 2.1.0
 required check: adaptive-trust-ci/verified@06ecf1c875bc
 ```
@@ -60,7 +62,7 @@ Implemented:
 - parallel read-only analysis and review waves;
 - durable local change packages under `engineering/changes/`;
 - fingerprint-bound local verification and review receipts;
-- local quality profiles through `scripts/grok_verify.py`;
+- local quality profiles through `scripts/getzilla_verify.py`;
 - explicit local delegated grants bound to repository, route, change, exact `HEAD`, tree fingerprint, named action/resource, source, and TTL;
 - protected control-plane writer with optimistic SHA-256 locks and rollback;
 - `low` reasoning by default, with `high` reserved for task framing, architecture, security, and release decisions;
@@ -136,7 +138,7 @@ These source/release records are historical. Later installation and artifact acc
 | WIP, cost, and PR flood controls | M4 enforces durable WIP/cost; PR flood remains M7 work | Preserve M4 ceilings and add PR lifecycle bounds only at M7 |
 | Automated PR lifecycle | M7 shadow source delivered; no external PR capability | Add runtime and real outcomes before activation; human merge remains mandatory |
 | Shadow-mode metrics | Synthetic algorithm evidence only | Measure real quality and human disagreement before autonomy |
-| Bounded owner autonomy | One accepted factory-built Liqvera case qualifies enabled M8 owner policy; initial L1 local reads/tests, L2 ceiling | Activate per clone through `scripts/grok_m8.py`; each admission rechecks exact bindings, expiry and revocation. External merge authority remains independent |
+| Bounded owner autonomy | One accepted factory-built Liqvera case qualifies enabled M8 owner policy; initial L1 local reads/tests, L2 ceiling | Activate per clone through `scripts/getzilla_m8.py`; each admission rechecks exact bindings, expiry and revocation. The policy expired on 2026-11-04, so admission denies until a new owner policy exists. External merge authority remains independent |
 | Preview/staging/canary delivery | M9 sealed source delivered; general operational qualification unproven | Require real signed input, environment/provider deployment and recovery evidence; production remains human-owned |
 | L5 multimodal landing dogfood | Source delivered; Qwen primary and Grok secondary observed active/enabled on their distinct installed SHAs; authenticated artifact generation passed; 22-member deploy inventory; source defaults off | Preserve [dated runtime evidence](engineering/runbooks/l5-runtime-observation-2026-09-15.md). Further publication/hosting requires target evidence and exact authority; existing L5 acceptance does not qualify M8 or general M9 |
 | Completed factory product / design-partner outcome | **DONE**: owner accepts working Liqvera Mezo Buildathon demo built by the factory; `v0.0.5` released source pins factory `v2.0.19`. Old `pilot/` target observations stay historical | Accepted-product dependencies and M8/M9 follow-up planning are unblocked. Continue empirical qualification; another first pilot is not required |

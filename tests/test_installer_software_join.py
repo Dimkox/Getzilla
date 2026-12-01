@@ -53,6 +53,34 @@ class SoftwareJoinTests(unittest.TestCase):
             self.assertEqual(result['status'], 'incomplete')
             self.assertIn('PATH shadowing', result['components'][0]['error'])
 
+    def test_jscpd_qualified_latest_install_and_final_native_probe(self):
+        for version in ('5.4.3', '5.4.4', '6.0.0'):
+            targets = {name: Target(name, version, 'https://unused.invalid/'+name)
+                       for name in ('node', 'npm', 'jscpd')}
+            with self.subTest(version=version), tempfile.TemporaryDirectory() as owned, \
+                    patch.object(managed_software, 'plan', side_effect=lambda *a, **kw: (targets, [])), \
+                    patch.object(managed_software, 'verify_environment', return_value={'status': 'complete'}), \
+                    patch.object(managed_software, 'install_runtime', return_value=Path(owned)/'node.exe'), \
+                    patch.object(managed_software, 'install_npm', return_value=Path(owned)/'npm.js'), \
+                    patch.object(managed_software, 'publish_command'), \
+                    patch.object(managed_software, 'install_agent', return_value=Path(owned)/'bin/jscpd.exe') as install:
+                root = Path(owned)
+                for verify in (False, True):
+                    def run(args, cwd):
+                        banner = 'jscpd '+version if args[0].endswith('jscpd.exe') else (
+                            'v'+version if args[0].endswith('node.cmd') else version)
+                        return subprocess.CompletedProcess(args, 0, banner, '')
+                    report = managed_software.install_software(root, root, tools=('jscpd',), fetch=lambda _: b'',
+                        system='windows', architecture='x64', verify_only=verify, run=run,
+                        which=lambda cmd: str(root/'bin'/(cmd+('.exe' if cmd == 'jscpd' else '.cmd'))))
+                    self.assertEqual(report['status'], 'complete' if version != '6.0.0' else 'incomplete', report)
+                    row = next(r for r in report['components'] if r.get('component') == 'jscpd')
+                    if version != '6.0.0':
+                        self.assertEqual(row['actual'], version)
+                    else:
+                        self.assertIn('no old-version fallback', row['error'])
+                self.assertEqual(install.call_count, int(version != '6.0.0'))
+
     def test_update_notice_does_not_satisfy_installed_agent_version(self):
         target = Target('claude', '2.9.0', 'https://unused.invalid/claude', sha256='a'*64)
         cases = [

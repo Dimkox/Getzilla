@@ -385,7 +385,8 @@ class ContinuityTests(unittest.TestCase):
             state.agent_state_path(root).write_text('{broken')
             result = self.cli(root, '--new-task', 'New explicit task', '--session', 's1', '--json')
             self.assertNotEqual(result.returncode, 0)
-            self.assertEqual(state.get_active_route(root), route)
+            self.assertIsNone(state.get_active_route(root))
+            self.assertEqual(state.canonical_route(root, route['route_id']), route)
 
     def test_display_utf8_bound_discloses_recovery_and_stop_keeps_ready(self):
         from getzilla.router import route_context

@@ -1,7 +1,12 @@
 """Bounded official release transport and pinned executable contract.
 
 Updater operations and verification share these exact objects. No installation
-or orchestration runs here; host, redirect, byte and deadline rules are unchanged.
+or orchestration runs here; host, redirect and byte rules are unchanged.
+
+Deadline: one response gets ``RELEASE_DEADLINE_SECONDS`` plus the time its declared
+``Content-Length`` needs at ``MIN_TRANSFER_RATE``. A fixed total alone cannot fit
+both a 2 MiB catalog and a 50 MiB Node archive on a 1 MiB/s link. The byte bound
+caps the declared length, so the deadline stays finite.
 """
 from __future__ import annotations
 
@@ -19,6 +24,8 @@ import urllib.parse
 import urllib.request
 from urllib.error import HTTPError
 import zlib
+
+from .response_deadline import DeadlineReader
 
 
 OPENGREP_VERSION = '1.30.1'
@@ -38,6 +45,102 @@ OPENGREP_ASSETS = {
 
 def home_dir() -> Path:
     return Path(os.environ.get('GETZILLA_STATE_HOME') or Path.home() / '.getzilla')
+
+
+RELEASE_DEADLINE_SECONDS = 60
+MIN_TRANSFER_RATE = 256 * 1024  # bytes per second; a declared body slower than this fails
+
+
+def transfer_deadline(base: float, declared: int | None) -> float:
+    """Total seconds for one response: the fixed base plus the declared body at the floor rate."""
+    return float(base) if declared is None else base + declared / MIN_TRANSFER_RATE
+
+
+def declared_length(headers) -> int | None:
+    """The decimal ``Content-Length``, or None when it is absent or not a plain number."""
+    raw = headers.get('Content-Length') if headers is not None else None
+    return int(raw) if isinstance(raw, str) and raw.isdecimal() else None
+
+
+def _mib(count: int) -> str:
+    return f'{count / 1048576:.1f}'
+
+
+class TransferProgress:
+    """Progress lines for a person who watches a long update. Only the updater enables it."""
+
+    QUIET_SECONDS = 2.0  # a response faster than this prints nothing
+
+    def __init__(self, stream, *, interval: float = 5.0, clock=time.monotonic, wall=time.localtime):
+        self.stream, self.interval, self.clock, self.wall = stream, interval, clock, wall
+
+    def write(self, text: str) -> None:
+        with contextlib.suppress(OSError, ValueError):
+            print(text, file=self.stream, flush=True)
+
+    def step(self, text: str) -> None:
+        self.write(time.strftime('%H:%M:%S', self.wall()) + ' -> ' + text)
+
+    def transfer(self, url: str, declared: int | None, deadline: float) -> '_Transfer':
+        return _Transfer(self, url, declared, deadline)
+
+
+class _Transfer:
+    def __init__(self, owner: TransferProgress, url: str, declared: int | None, deadline: float):
+        parts = urllib.parse.urlsplit(url)
+        self.owner, self.declared, self.deadline = owner, declared, deadline
+        self.name = parts.netloc + ' ' + (parts.path.rstrip('/').rsplit('/', 1)[-1] or '/')
+        self.started = self.shown = owner.clock()
+        self.received = 0
+
+    def advance(self, count: int) -> None:
+        self.received += count
+        now = self.owner.clock()
+        if now - self.shown >= self.owner.interval:
+            self.shown = now
+            self.owner.write(f'     .. {self.line(now)}, limit {self.deadline:.0f} s')
+
+    def finish(self, error: str | None = None) -> None:
+        now = self.owner.clock()
+        if error is None and now - self.started < self.owner.QUIET_SECONDS:
+            return
+        self.owner.write(f'     {"ok" if error is None else "!!"} {self.line(now)}' + (f': {error}' if error else ''))
+
+    def line(self, now: float) -> str:
+        elapsed = max(now - self.started, 1e-6)
+        size = _mib(self.received) + ('' if self.declared is None else '/' + _mib(self.declared))
+        return f'{self.name} {size} MiB, {self.received / elapsed / 1048576:.2f} MiB/s, {elapsed:.0f} s'
+
+
+class _SilentTransfer:
+    def advance(self, count: int) -> None:
+        pass
+
+    def finish(self, error: str | None = None) -> None:
+        pass
+
+
+_PROGRESS: TransferProgress | None = None
+
+
+@contextlib.contextmanager
+def reporting(progress: TransferProgress | None):
+    """Show transfers and steps on ``progress`` while the block runs."""
+    global _PROGRESS
+    previous, _PROGRESS = _PROGRESS, progress
+    try:
+        yield progress
+    finally:
+        _PROGRESS = previous
+
+
+def progress_step(text: str) -> None:
+    if _PROGRESS is not None:
+        _PROGRESS.step(text)
+
+
+def start_transfer(url: str, declared: int | None, deadline: float):
+    return _PROGRESS.transfer(url, declared, deadline) if _PROGRESS is not None else _SilentTransfer()
 
 
 _RELEASE_HOSTS = {'api.github.com', 'github.com', 'nodejs.org', 'www.python.org', 'getcomposer.org',
@@ -62,15 +165,7 @@ class _ReleaseRedirect(urllib.request.HTTPRedirectHandler):
 _RELEASE_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}), _ReleaseRedirect())
 
 
-def _release_refusal(error, origin):
-    values = {}
-    get_all = getattr(error.headers, 'get_all', None)
-    for header, field in (('X-RateLimit-Remaining', 'remaining'), ('X-RateLimit-Reset', 'reset'),
-                          ('Retry-After', 'retry_after')):
-        rows = get_all(header) if callable(get_all) else None
-        if (type(rows) is list and len(rows) == 1 and type(rows[0]) is str
-                and re.fullmatch(r'[0-9]{1,19}', rows[0]) and int(rows[0]) < 2**63):
-            values[field] = int(rows[0])
+def _release_endpoint(origin):
     source = 'github-api' if origin.netloc == 'api.github.com' else 'official-release'
     repository = r'/repos/[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+'
     kinds = (('latest-release', repository + r'/releases/latest'),
@@ -81,6 +176,28 @@ def _release_refusal(error, origin):
     if (origin.netloc == 'github.com' and re.fullmatch(
             r'/[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+/releases/download/[^/]+/[^/]+', origin.path)):
         endpoint = 'release-asset'
+    return source, endpoint
+
+
+class ReleaseUpstreamHTTPError(ValueError):
+    """HTTP 502 at an official requested endpoint, without upstream response data."""
+
+    def __init__(self, origin):
+        source, endpoint = _release_endpoint(origin)
+        super().__init__(f'official release request failed: source={source} status=502 '
+                         f'reason=upstream-http-error endpoint={endpoint}')
+
+
+def _release_refusal(error, origin):
+    source, endpoint = _release_endpoint(origin)
+    values = {}
+    get_all = getattr(error.headers, 'get_all', None)
+    for header, field in (('X-RateLimit-Remaining', 'remaining'), ('X-RateLimit-Reset', 'reset'),
+                          ('Retry-After', 'retry_after')):
+        rows = get_all(header) if callable(get_all) else None
+        if (type(rows) is list and len(rows) == 1 and type(rows[0]) is str
+                and re.fullmatch(r'[0-9]{1,19}', rows[0]) and int(rows[0]) < 2**63):
+            values[field] = int(rows[0])
     reason = ('quota-exhausted' if values.get('remaining') == 0 else
               'rate-limited' if error.code == 429 else 'forbidden')
     detail = f'official release request refused: source={source} status={error.code} reason={reason} endpoint={endpoint}'
@@ -106,13 +223,14 @@ def _release_fetch(url: str) -> bytes:
     try:
         response = _RELEASE_OPENER.open(request, timeout=20)  # nosec B310
     except HTTPError as exc:
-        if exc.code not in {403, 429}:
+        if exc.code not in {403, 429, 502}:
             raise
         try:
-            detail = _release_refusal(exc, origin)
+            if exc.code == 502:
+                raise ReleaseUpstreamHTTPError(origin) from None
+            raise ValueError(_release_refusal(exc, origin)) from None
         finally:
             exc.close()
-        raise ValueError(detail) from None
     with response:
         _release_origin(response.geturl())
         encoding = response.headers.get('Content-Encoding', 'identity')
@@ -120,27 +238,45 @@ def _release_fetch(url: str) -> bytes:
             raise ValueError('unsupported upstream release content encoding')
         decoder = zlib.decompressobj(16+zlib.MAX_WBITS) if encoding == 'gzip' else None
         wire_limit = limit if decoder else decoded_limit
+        declared = declared_length(response.headers)
+        if declared is not None and declared > wire_limit:
+            raise ValueError('upstream release wire byte bound exceeded')
+        deadline = transfer_deadline(RELEASE_DEADLINE_SECONDS, declared)
+        transfer = start_transfer(url, declared, deadline)
         chunks, wire, decoded = [], 0, 0
-        while True:
-            if time.monotonic()-started > 60:
-                raise ValueError('upstream release response exceeded total deadline')
-            block = response.read1(min(65536, wire_limit-wire+1))
-            if not block:
-                break
-            wire += len(block)
-            if wire > wire_limit:
-                raise ValueError('upstream release wire byte bound exceeded')
-            try:
-                body = decoder.decompress(block, decoded_limit-decoded+1) if decoder else block
-            except zlib.error as exc:
-                raise ValueError('invalid compressed release metadata') from exc
-            decoded += len(body)
-            if decoded > decoded_limit or decoder and decoder.unconsumed_tail:
-                raise ValueError('upstream release decoded byte bound exceeded')
-            chunks.append(body)
-        if decoder and (not decoder.eof or decoder.unused_data):
-            raise ValueError('truncated/trailing compressed release metadata')
-    return b''.join(chunks)
+        def failure(detail):
+            received = _mib(wire) + ('' if declared is None else ' of ' + _mib(declared))
+            return ValueError(detail or f'upstream release response exceeded total deadline: '
+                              f'{received} MiB in {deadline:.0f} s')
+        try:
+            reader = DeadlineReader(response, started + deadline, time.monotonic, failure)
+            while True:
+                block = reader.read1(min(65536, wire_limit-wire+1))
+                if not block:
+                    break
+                wire += len(block)
+                transfer.advance(len(block))
+                if wire > wire_limit:
+                    raise ValueError('upstream release wire byte bound exceeded')
+                try:
+                    body = decoder.decompress(block, decoded_limit-decoded+1) if decoder else block
+                except zlib.error as exc:
+                    raise ValueError('invalid compressed release metadata') from exc
+                decoded += len(body)
+                if decoded > decoded_limit or decoder and decoder.unconsumed_tail:
+                    raise ValueError('upstream release decoded byte bound exceeded')
+                chunks.append(body)
+            if decoder and (not decoder.eof or decoder.unused_data):
+                raise ValueError('truncated/trailing compressed release metadata')
+            if declared is not None and wire != declared:
+                raise ValueError('incomplete upstream release response')
+            body = b''.join(chunks)
+            reader.check()
+        except Exception as exc:  # noqa: BLE001 - show the stop, then re-raise unchanged
+            transfer.finish(str(exc)[:120])
+            raise
+        transfer.finish()
+    return body
 
 
 def _platform_key() -> tuple[str, str]:

@@ -68,7 +68,12 @@ class LatestReleaseTests(unittest.TestCase):
                               integrity='sha512-' + base64.b64encode(hashlib.sha512(b'fixture').digest()).decode()))
         target = releases.npm_release('npm', lambda url: encoded(data))
         self.assertEqual(target.version, '12.0.0')
-        self.assertEqual(target.requirements, {'node': '>=26'})
+        self.assertEqual(target.requirements, {'node': '>=26', 'platform': {}})
+        data['engines']['platform'] = {'os': ['win32']}
+        self.assertEqual(releases.npm_release('npm', lambda url: encoded(data)).requirements['platform'], {})
+        data.update(os=['linux'], cpu=['x64'], libc=['glibc'])
+        self.assertEqual(releases.npm_release('npm', lambda url: encoded(data)).requirements['platform'],
+                         {'os': ['linux'], 'cpu': ['x64'], 'libc': ['glibc']})
         data['name'] = 'foreign'
         with self.assertRaises(ValueError):
             releases.npm_release('npm', lambda url: encoded(data))

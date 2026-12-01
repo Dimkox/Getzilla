@@ -59,7 +59,7 @@ COMMANDS: dict[str, tuple[str, str]] = {
     'trust': ('getzilla_trust.py', 'audit existing public source trust declarations offline'),
     'deploy': ('getzilla_deploy.py', 'prepare publish commands or observe a local package with preflight'),
     'harness': ('getzilla_harness.py', 'check or regenerate the selected agent harness files'),
-    'self-uninstall': ('getzilla_self_uninstall.py', 'remove Getzilla from this machine; projects stay unchanged'),
+    'self-uninstall': ('getzilla_self_uninstall.py', 'preview or remove this machine installation'),
     'setup-agent': ('getzilla_setup_agent.py', 'configure the coding agent and its models'),
     'install-into': ('install_into.py', 'install Getzilla into a project (--plan, --materialize-new)'),
     'components': ('getzilla_components.py', 'managed selection: status, add, remove agent:<name>, uninstall, adopt'),
@@ -180,11 +180,14 @@ def main(argv: list[str]) -> int:
     if command not in COMMANDS:
         print(f"getzilla: unknown command '{command}'\n\n{usage()}", file=sys.stderr)
         return 2
+    if command == 'self-uninstall':
+        return subprocess.run([sys.executable, '-I', '-B', str(HOME / 'scripts/getzilla_self_uninstall.py'),
+                               *rest], check=False).returncode
     if command == 'uninstall':
         return subprocess.run([project_python(HOME), str(HOME / 'scripts/getzilla_components.py'),
                                'uninstall', *rest], check=False).returncode
     # `update` changes the project from the Getzilla installation, never from the project's own copy.
-    script = HOME / 'scripts' / COMMANDS[command][0] if command in ('update', 'self-uninstall') else script_path(COMMANDS[command][0])
+    script = HOME / 'scripts' / COMMANDS[command][0] if command == 'update' else script_path(COMMANDS[command][0])
     return subprocess.run([project_python(HOME), str(script), *rest], check=False).returncode
 
 

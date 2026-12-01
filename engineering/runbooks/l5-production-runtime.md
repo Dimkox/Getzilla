@@ -2,7 +2,7 @@
 
 The [ordered provider failover guide](l5-provider-failover.md) describes the new source caller, five independent hosts, private configuration and SQLite observation migration. It supplements this installation/backup procedure. Existing installed revisions do not expose the new capability API. OpenAI metadata reported regional/403; one synthetic POST each through candidate `f079b92` Anthropic and OpenRouter adapters returned permission/403 with no artifact or service activation and an unestablished exact cause. The three added providers and full chain remain unqualified for inference.
 
-Claw is the owner's single on-premises host; production and development share it. Runtime currently not installed (2026-11-26).
+Claw is a test machine. The owner selected it for L5 development and wave 5 acceptance on 2026-11-30. Wave 6 may deploy private Trust CI there.
 
 ## Historical observation — 2026-09-15
 
@@ -14,7 +14,7 @@ The assembled source was delivered as seven dependent slices ending at `feat/l5-
 
 ## Components and selected deployment
 
-The selected runtime is a dedicated `adaptive-l5` user on the existing **Claw** host (`<ci-host>`, historically observed private address `<redacted-ip>`) and an owner-controlled Unix socket. It reuses the native process/service pattern from II-Tonya and Pump Selector without using either project's database, credentials or runtime directories. `getzilla-landing-server --config <private-json>` composes only landing SQLite, the existing authenticated landing routes and bounded normalization/render/evaluation/artifact services. It constructs no PostgreSQL store and requires no database URL. `/health/ready` reports `component=landing-local`, `production_verified=false`; it does not certify a provider, public site or deployment.
+The selected runtime is a dedicated `adaptive-l5` user on the existing **Claw** host and an owner-controlled Unix socket. It reuses the native process/service pattern from II-Tonya and Pump Selector without using either project's database, credentials or runtime directories. `getzilla-landing-server --config <private-json>` composes only landing SQLite, the existing authenticated landing routes and bounded normalization/render/evaluation/artifact services. It constructs no PostgreSQL store and requires no database URL. `/health/ready` reports `component=landing-local`, `production_verified=false`; it does not certify a provider, public site or deployment.
 
 The existing `getzilla-factory-server` retains its M4-M8 composition and PostgreSQL contract. Its landing settings are additive. Unconfigured landing remains absent; quarantine alone retains unavailable process-local behavior; state plus quarantine enables durable unavailable behavior. Native Codex APIs, published M0-M9 boundaries, old retained source epochs, frozen OpenAPI and landing v1 `live_url: null` are preserved. Publication is a separate versioned CLI/result described in [filesystem publication](l5-filesystem-publication.md).
 

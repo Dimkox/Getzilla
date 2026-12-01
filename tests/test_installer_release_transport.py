@@ -18,11 +18,12 @@ from getzilla import updater
 
 
 class Response(io.BytesIO):
-    def __init__(self, raw, encoding='gzip'):
+    def __init__(self, raw, encoding='gzip', url='https://pypi.org/pypi/owned/json'):
         super().__init__(raw)
         self.headers = {'Content-Encoding': encoding}
+        self.url = url
     def geturl(self):
-        return 'https://pypi.org/pypi/owned/json'
+        return self.url
 
 
 class ReleaseTransportTests(unittest.TestCase):
@@ -40,6 +41,82 @@ class ReleaseTransportTests(unittest.TestCase):
             with self.assertRaises((OSError, ValueError)) as caught:
                 updater._release_fetch(url)
         return str(caught.exception)
+
+    def test_prepare_latest_reports_502_without_changing_current_workflows(self):
+        from getzilla.current_workflows import prepare_latest
+
+        error, body = self.refusal(502, [('X-RateLimit-Remaining', '0'), ('Retry-After', 'private-header')])
+        with tempfile.TemporaryDirectory(dir=ROOT/'.getzilla/runtime') as temporary:
+            home = Path(temporary)
+            manifest = home/'workflow-current.json'
+            manifest.write_bytes(b'{"prior":"current"}\n')
+            with patch.object(updater._RELEASE_OPENER, 'open', side_effect=error) as opened:
+                result = prepare_latest(home)
+            self.assertEqual(manifest.read_bytes(), b'{"prior":"current"}\n')
+            self.assertEqual(set(home.iterdir()), {manifest})
+            self.assertEqual(opened.call_count, 1)
+            self.assertEqual([(item.component, item.status) for item in result], [('baseline:current', 'fail')])
+            self.assertEqual(result[0].detail, 'component=superpowers phase=release-resolution: '
+                             'official release request failed: source=github-api status=502 '
+                             'reason=upstream-http-error endpoint=latest-release')
+            self.assertTrue(body.closed)
+
+    def test_prepare_latest_reports_502_during_tag_resolution(self):
+        from getzilla.current_workflows import prepare_latest
+
+        tag = 'v1.2.3'
+        repository = 'https://api.github.com/repos/obra/superpowers'
+        release = Response(json.dumps({'tag_name': tag, 'draft': False, 'prerelease': False}).encode(),
+                           'identity', repository+'/releases/latest')
+        refs = Response(json.dumps([{'ref': 'refs/tags/'+tag}]).encode(),
+                        'identity', repository+'/git/matching-refs/tags/')
+        error, body = self.refusal(502)
+        with tempfile.TemporaryDirectory(dir=ROOT/'.getzilla/runtime') as temporary:
+            home = Path(temporary)
+            with patch.object(updater._RELEASE_OPENER, 'open', side_effect=[release, refs, error]) as opened:
+                result = prepare_latest(home)
+            self.assertEqual([call.args[0].full_url for call in opened.call_args_list],
+                             [release.url, refs.url, repository+'/git/ref/tags/'+tag])
+            self.assertEqual(result[0].detail, 'component=superpowers phase=tag-resolution: '
+                             'official release request failed: source=github-api status=502 '
+                             'reason=upstream-http-error endpoint=tag-refs')
+            self.assertTrue(body.closed)
+            self.assertFalse((home/'workflow-current.json').exists())
+
+    def test_only_502_adds_closed_workflow_component_labels(self):
+        from getzilla import current_workflows
+
+        upstream = ('official release request failed: source=github-api status=502 '
+                    'reason=upstream-http-error endpoint=latest-release')
+        for name, status, expected in (
+                ('bmad', 502, 'component=bmad phase=release-resolution: '+upstream),
+                ('private-config-marker', 502, 'component=unknown phase=release-resolution: '+upstream),
+                ('bmad', 403, 'official release request refused: source=github-api status=403 '
+                              'reason=forbidden endpoint=latest-release')):
+            error, _ = self.refusal(status)
+            spec = {name: {'repository': 'owned/tool'}}
+            with self.subTest(component=name, status=status), \
+                 tempfile.TemporaryDirectory(dir=ROOT/'.getzilla/runtime') as home, \
+                 patch.object(current_workflows, 'components', return_value=spec), \
+                 patch.object(updater._RELEASE_OPENER, 'open', side_effect=error):
+                result = current_workflows.prepare_latest(Path(home))
+                self.assertEqual(result[0].detail, expected)
+
+    def test_502_uses_requested_endpoint_without_reading_response_body(self):
+        for url, source, endpoint in (
+                ('https://github.com/owned/tool/releases/download/v1/asset?private-token',
+                 'official-release', 'release-asset'),
+                ('https://api.github.com/private-path?private-token', 'github-api', 'other')):
+            with self.subTest(endpoint=endpoint):
+                error, body = self.refusal(502, [('Retry-After', '60')])
+                with patch.object(body, 'read', side_effect=AssertionError('read refused response')), \
+                     patch.object(body, 'read1', side_effect=AssertionError('read refused response')), \
+                     patch.object(error, 'close', wraps=error.close) as close:
+                    detail = self.observed_refusal(error, url)
+                self.assertEqual(close.call_count, 1)
+                self.assertEqual(detail, f'official release request failed: source={source} status=502 '
+                                 f'reason=upstream-http-error endpoint={endpoint}')
+                self.assertTrue(body.closed)
 
     def test_opengrep_quota_refusal_keeps_numeric_evidence_and_stays_failed(self):
         error, body = self.refusal(403, (

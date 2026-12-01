@@ -22,6 +22,14 @@ def now() -> datetime:
     return datetime(2026, 8, 23, 12, 0, tzinfo=timezone.utc)
 
 
+def standing_parent():
+    return {
+        'policy_id': 'docs.review', 'scope': 'governance', 'revision': 1, 'pr_number': 15,
+        'principal': '0123456789abcdef', 'repository': 'Dimkox/Getzilla', 'action': 'review',
+        'base_sha': sha('a'), 'head_sha': sha('b'), 'expires_at': now().isoformat(),
+    }
+
+
 def policy_data(
     *,
     holdout_path: str = '/opt/adaptive-trust-ci/holdout',

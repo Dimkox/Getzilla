@@ -1963,11 +1963,13 @@ class PostgresFactoryStore:
         ) as cursor:
             cursor.execute("SELECT factory.increment_fence_rejected()")
 
-    def _command_replay(self, cursor, key: str | None, actor: Actor, action: str, request: dict):
+    def _command_replay(self, cursor, key: str | None, actor: Actor, action: str, request: dict, *, authorize=None):
         if key is None:
             return False, None, canonical_digest(request)
         digest = canonical_digest(request)
         cursor.execute("SELECT pg_advisory_xact_lock(hashtextextended(%s,0))", (key,))
+        if authorize is not None:
+            authorize()
         cursor.execute(
             "SELECT actor_id,action,request_digest,result FROM factory.command_results WHERE idempotency_key=%s",
             (key,),
@@ -4139,6 +4141,81 @@ class PostgresFactoryStore:
         if not row:
             raise FenceError("stale or expired fence")
         return row
+
+    def record_product_transition(
+        self, lease: LeaseGrant, actor: Actor, *, expected_revision: int, kind: str,
+        evidence_ref: str, idempotency_key: str, grant_check, resolve_evidence, product_scope,
+    ) -> dict:
+        from .product_lifecycle import (
+            PRODUCT_TRANSITION_KINDS, read_product_lifecycle, resolve_native_product_usage,
+        )
+
+        if (type(expected_revision) is not int or expected_revision < 0
+                or not isinstance(kind, str) or kind not in PRODUCT_TRANSITION_KINDS
+                or not isinstance(evidence_ref, str) or not evidence_ref.strip()
+                or len(evidence_ref) > 256 or not isinstance(idempotency_key, str) or not HEX64.fullmatch(idempotency_key)):
+            raise TransitionError("invalid lifecycle command")
+        if not product_scope or lease.task_id != product_scope[1]:
+            raise AuthorityError("lease is not for the configured product root")
+        repository, root, target, _ = product_scope
+        action = "product.transition.v1"
+        request = dict(root=root, expected_revision=expected_revision, kind=kind, evidence_ref=evidence_ref, target=target)
+        with self._transaction() as cursor:
+            identity = None
+
+            def authorize():
+                nonlocal identity
+                if self._lock_grant(cursor, lease)[2] != repository:
+                    raise AuthorityError("lease is outside the configured product repository")
+                try:
+                    allowed = grant_check is not None and grant_check(actor, root) is True
+                except Exception as exc:
+                    raise AuthorityError("lifecycle grant check unavailable") from exc
+                if not allowed:
+                    raise AuthorityError("exact lifecycle grant required")
+                if identity is None:
+                    cursor.execute("""SELECT i.intent_id,t.cost_limit_micros FROM factory.tasks t
+                        JOIN factory.accepted_intents i ON i.intent_id=t.intent_id AND i.repository_id=t.repository_id
+                        WHERE t.task_id=%s AND t.repository_id=%s""", (root, repository))
+                    identity = cursor.fetchone()
+                    if identity is None:
+                        raise AuthorityError("configured lifecycle root has no accepted Factory identity")
+
+            replay, prior, digest = self._command_replay(
+                cursor, idempotency_key, actor, action, request, authorize=authorize,
+            )
+            if replay:
+                return prior["projection"]
+            evidence_digest = canonical_digest(dict(kind=kind, evidence_ref=evidence_ref))
+            cursor.execute("""SELECT 1 FROM factory.task_events
+                WHERE task_id=%s AND action=%s AND metadata->>'evidence_digest'=%s""",
+                           (root, action, evidence_digest))
+            if cursor.fetchone() is not None:
+                raise TransitionError("lifecycle evidence already recorded")
+            intent, budget = identity
+            try:
+                if kind == "child_usage":
+                    evidence = resolve_native_product_usage(product_scope, cursor, evidence_ref)
+                else:
+                    evidence = resolve_evidence(cursor, root, kind, evidence_ref) if resolve_evidence else None
+            except Exception as exc:
+                raise AuthorityError("lifecycle evidence check unavailable") from exc
+            if (not isinstance(evidence, dict) or evidence.get("target") != target
+                    or {"root", "intent", "kind", "key", "expected_revision"} & evidence.keys()):
+                raise AuthorityError("verified lifecycle evidence required")
+            event = dict(evidence, kind=kind, key=idempotency_key, root=root,
+                         intent=str(intent), expected_revision=expected_revision)
+            try:
+                projection = read_product_lifecycle(cursor, root, str(intent), target, budget, pending=event)
+            except ValueError as exc:
+                raise TransitionError(str(exc)) from exc
+            authorize()
+            self._event(cursor, root, actor, action, idempotency_key, {"evidence_digest": evidence_digest})
+            if cursor.rowcount != 1:
+                raise TransitionError("lifecycle event key already exists")
+            self._record_command(cursor, idempotency_key, actor, action, digest, None,
+                                 dict(event=event, projection=projection))
+            return projection
 
     def heartbeat(self, grant: LeaseGrant, actor: Actor, now: datetime, *, idempotency_key: str | None = None, correlation_id: str | None = None) -> LeaseGrant:
         with self._transaction() as cursor:

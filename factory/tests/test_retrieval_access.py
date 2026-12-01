@@ -160,3 +160,38 @@ class RetrievalAccessTests(unittest.TestCase):
         self.assertEqual(self.service.run_once(), 0)
         retained = self.service._prepared[prepared.identifier]
         self.assertIsNone(getattr(retained, 'envelope', None))
+
+    def test_dispatch_expiry_retires_payload_before_capture_deadline_without_io(self):
+        self.enable()
+        _, _, prepared = self.prepare_retrieval()
+        clock = [prepared.deadline - 1.0]
+        with patch('getzilla_factory.access_release.time.monotonic', side_effect=lambda: clock[0]):
+            self.service._prepared[prepared.identifier] = replace(prepared, consumed=True)
+            entry = self.service._queue._cut(prepared, None)
+            self.service._queue._finish_commit(entry, 'd' * 64)
+            clock[0] += 0.251
+            self.assertLess(clock[0], prepared.deadline)
+            attempted = []
+
+            def forbidden(operation):
+                def observe(*args, **kwargs):
+                    attempted.append(operation)
+                    raise AssertionError('expired dispatch attempted ' + operation)
+                return observe
+
+            client = self.service._destinations['registered-response']
+            with patch.object(self.service, '_refresh_native_prepared', side_effect=forbidden('refresh')), \
+                    patch('getzilla_factory.access_release._private', side_effect=forbidden('source read')), \
+                    patch.object(self.store, '_transaction', side_effect=forbidden('SQL')), \
+                    patch.object(client, 'dispatch', side_effect=forbidden('transport')):
+                for _ in range(2):
+                    self.assertEqual(self.service.run_once(), 0)
+                    with self.assertRaisesRegex(AccessError, 'access_already_used'):
+                        self.service.release(self.session, prepared.identifier)
+            self.assertEqual(attempted, [])
+            self.assertEqual(self.service._queue._entries, {})
+            retained = self.service._prepared[prepared.identifier]
+            self.assertTrue(retained.consumed)
+            for attribute in ('envelope', 'native_payload', 'native_capture', 'session'):
+                with self.subTest(attribute=attribute):
+                    self.assertIsNone(getattr(retained, attribute, None))

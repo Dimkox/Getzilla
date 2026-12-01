@@ -65,6 +65,9 @@ def main(argv: list[str] | None = None) -> int:
     transition.add_argument(
         "target", choices=("analyzing", "implementing", "verifying", "reviewing")
     )
+    product = sub.add_parser("product-transition")
+    product.add_argument("file", help="Closed lifecycle command JSON for POST /v1/product-transitions")
+    product.add_argument("--idempotency-key", required=True)
     proposal = sub.add_parser("proposal")
     proposal.add_argument("grant_file")
     proposal.add_argument("outcome")
@@ -158,6 +161,9 @@ def main(argv: list[str] | None = None) -> int:
                 headers=headers,
                 json={"grant": _load(args.grant_file), "target": args.target},
             )
+        elif args.command == "product-transition":
+            headers["Idempotency-Key"] = args.idempotency_key
+            response = client.post("/v1/product-transitions", headers=headers, json=_load(args.file))
         elif args.command == "proposal":
             response = client.post(
                 "/v1/proposals", headers=headers, json={"grant": _load(args.grant_file), "outcome": args.outcome}

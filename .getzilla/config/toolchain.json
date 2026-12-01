@@ -278,7 +278,7 @@
     },
     {
       "id": "jscpd",
-      "name": "jscpd (scan supports exactly 4.0.5)",
+      "name": "jscpd (scan supports 4.0.5 and stable 5.x)",
       "required": false,
       "profile": "duplicates",
       "commands": [
@@ -288,10 +288,10 @@
         "--version"
       ],
       "minimum": "4.0.5",
-      "built": "4.0.5",
-      "fallback": "4.0.5",
+      "built": "5.4.3",
+      "fallback": "5.4.3",
       "install": {
-        "generic": "npm install -g --ignore-scripts --no-audit --no-fund jscpd@4.0.5"
+        "generic": "getzilla update --only jscpd"
       }
     }
   ],

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import hmac
+from contextlib import asynccontextmanager
 from typing import Any, Callable
 
 from fastapi import Depends, FastAPI, Header, HTTPException, Request
@@ -8,7 +9,8 @@ from fastapi.responses import PlainTextResponse
 
 from .metrics import collect_metrics, render_prometheus
 from .models import ApprovalEnvelope, utc_now
-from .policy import Policy, PolicyCatalog, PolicyError
+from .operator_policy_file import OperatorPolicyFile
+from .policy import Policy, PolicyCatalog, PolicyError, live_repository, read_operator_catalog
 from .settings import ApiSettings
 from .signing import ApprovalError, TrustStore, verify_approval
 from .store import PostgresStore, ReplayError, Store
@@ -37,6 +39,28 @@ def create_app(
         active_catalog = PolicyCatalog.from_policy(policy)
     else:
         active_catalog = policy
+    repository = live_repository(active_catalog) if policy is None else None
+
+    @asynccontextmanager
+    async def lifespan(app: FastAPI):
+        if repository is None:
+            yield {}
+            return
+        with OperatorPolicyFile.open(settings.common.policy_path) as source:
+            app.state.policy = read_operator_catalog(source, repository)
+            yield {'operator_source': source}
+
+    def current_catalog(request: Request) -> PolicyCatalog:
+        if repository is None:
+            return active_catalog
+        try:
+            source = getattr(request.state, 'operator_source', None)
+            if type(source) is not OperatorPolicyFile:
+                raise PolicyError('operator source lifespan unavailable')
+            return read_operator_catalog(source, repository)
+        except (OSError, ValueError, TypeError, OverflowError, RecursionError) as exc:
+            raise HTTPException(status_code=503, detail='operator policy unavailable') from exc
+
     active_store = store or PostgresStore(settings.common.database_url)
     if trust_store is None:
         TrustStore.load(settings.trust_store_path)
@@ -53,13 +77,14 @@ def create_app(
 
     app = FastAPI(
         title='Adaptive Trust CI',
+        lifespan=lifespan,
         version='2.1.0',
         docs_url=None,
         redoc_url=None,
         openapi_url=None,
     )
     app.state.settings = settings
-    app.state.policy = active_catalog
+    app.state.policy = active_catalog if repository is None else None
     app.state.store = active_store
 
     @app.get('/health/live')
@@ -67,9 +92,10 @@ def create_app(
         return {'status': 'live', 'stopped': settings.common.stopped}
 
     @app.get('/health/ready')
-    def ready() -> dict[str, Any]:
+    def ready(request: Request) -> dict[str, Any]:
         if settings.common.stopped:
             raise HTTPException(status_code=503, detail='global kill switch is active')
+        active_catalog = current_catalog(request)
         try:
             active_store.ping()
             report = current_trust_store().report(utc_now())
@@ -110,7 +136,7 @@ def create_app(
             return {'accepted': False, 'reason': 'ignored-event'}
         job_request = event.request
         try:
-            selected = active_catalog.resolve_repository(job_request.repository)
+            selected = current_catalog(request).resolve_repository(job_request.repository)
         except PolicyError:
             raise HTTPException(status_code=403, detail='repository is not allowed by server policy')
         if event.closed:
@@ -142,6 +168,7 @@ def create_app(
         except (ValueError, TypeError) as exc:
             raise HTTPException(status_code=400, detail='malformed approval envelope') from exc
         payload = envelope.payload
+        active_catalog = current_catalog(request)
         job = active_store.get_job_for_sha(payload.repository, payload.head_sha)
         if job is None:
             raise HTTPException(status_code=404, detail='no Trust CI job exists for this exact SHA')
@@ -194,7 +221,8 @@ def create_app(
         return envelope.to_dict()
 
     @app.get('/metrics', dependencies=[Depends(authorize_read)], response_class=PlainTextResponse)
-    def metrics() -> PlainTextResponse:
+    def metrics(request: Request) -> PlainTextResponse:
+        active_catalog = current_catalog(request)
         snapshot = collect_metrics(
             active_store,
             now=utc_now(),

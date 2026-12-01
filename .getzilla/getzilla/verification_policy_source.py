@@ -15,7 +15,7 @@ from .closed_loader_source import module_source as _module_source
 
 def implementation_source_binding() -> dict:
     implementation = {}
-    for name in ('security_research_catalog.py', 'retrieval/research_use_conditions.py', 'retrieval/public_study_manifest.py', 'retrieval/study_onnx_worker.py', 'security_license_exceptions.py', 'security_license_supplements.py', 'retrieval/public_review_inputs.py', 'retrieval/public_query_lineage.py', 'retrieval/public_review_witness.py', 'language_quality/core.py', 'language_quality/models.py', 'language_quality/sandbox.py', 'language_quality/cache.py', 'language_quality/adapters/__init__.py', 'language_quality/adapters/eslint.py', 'language_quality/adapters/kotlin.py', 'language_quality/adapters/dart.py', 'language_quality/adapters/swift.py', 'queue_source_resolution.py', 'queue_source_scan.py', 'cpu_budget.py', 'architecture_metadata.py', 'security_go_tool_producer.py', 'security_go_contracts.py', 'security_go_tool_inputs.py', 'security_license_texts.py', 'security_license_family_conditions.py', 'security_license_source_conditions.py', 'security_license_go_term_variants.py', 'queue_analysis_profile.py', 'economics_contracts.py', 'economics_reader.py', 'economics_snapshot.py', 'lock_profile_validation.py', 'continuity_authoring.py', 'agent_eval_authoring.py', 'grant_authoring.py', 'security_factory_build.py', 'security_factory_inputs.py', 'security_license_contracts.py', 'live_evidence.py', 'intake_authoring.py', 'workflow_cas.py', 'workflow_storage.py', 'workflow_inputs.py', 'verification_policy_source.py', 'verification_actions.py', 'git_ranges.py', 'verification_plan.py', 'verification.py', 'quality_gates.py', 'criterion_tests.py',
+    for name in ('security_research_catalog.py', 'retrieval/research_use_conditions.py', 'retrieval/public_study_manifest.py', 'retrieval/study_onnx_worker.py', 'security_license_exceptions.py', 'security_license_supplements.py', 'retrieval/public_review_inputs.py', 'retrieval/public_query_lineage.py', 'retrieval/public_review_witness.py', 'language_quality/core.py', 'language_quality/models.py', 'language_quality/sandbox.py', 'language_quality/cache.py', 'language_quality/adapters/__init__.py', 'language_quality/adapters/eslint.py', 'language_quality/adapters/kotlin.py', 'language_quality/adapters/dart.py', 'language_quality/adapters/swift.py', 'queue_source_resolution.py', 'queue_source_scan.py', 'cpu_budget.py', 'architecture_metadata.py', 'security_go_tool_producer.py', 'security_go_contracts.py', 'security_go_tool_inputs.py', 'security_license_texts.py', 'security_license_family_conditions.py', 'security_license_source_conditions.py', 'security_license_go_term_variants.py', 'queue_analysis_profile.py', 'economics_contracts.py', 'economics_reader.py', 'economics_snapshot.py', 'lock_profile_validation.py', 'continuity_authoring.py', 'continuity_notices.py', 'agent_eval_authoring.py', 'grant_authoring.py', 'security_factory_build.py', 'security_factory_inputs.py', 'security_license_contracts.py', 'live_evidence.py', 'intake_authoring.py', 'workflow_cas.py', 'workflow_storage.py', 'workflow_inputs.py', 'verification_policy_source.py', 'verification_actions.py', 'git_ranges.py', 'verification_plan.py', 'verification.py', 'quality_gates.py', 'criterion_tests.py',
                  'stacks.py', 'stack_runners.py', 'stack_toolchains.py',
                  'python_test_runner.py', 'factory_tests.py', 'agent_evals.py',
                  'verification_scope.py', 'verification_tool_workspace.py',
@@ -50,6 +50,7 @@ def implementation_source_binding() -> dict:
         'retrieval/contracts.py', 'retrieval/budget.py',
         'retrieval/evaluation_inputs.py', 'retrieval/evaluation_inputs_io.py',
         'execution.py', 'execution_store.py', 'execution_output.py', 'optional_modules.py',
+        'supervised_execution.py',
         'retrieval/study_driver.py', 'retrieval/study_plan.py', 'retrieval/study_results.py',
         'retrieval/study_run_artifacts.py', 'retrieval/study_inspection_manifest.py',
         'security_corresponding_source.py', 'retrieval/study_codec.py',
@@ -57,7 +58,8 @@ def implementation_source_binding() -> dict:
         'retrieval/study_metrics.py', 'retrieval/study_lexical.py', 'retrieval/study_worker_entry.py',
         'retrieval/study_native_entry.py', 'retrieval/study_worker_dispatch.py', 'retrieval/lines.py',
         'security_source_delivery.py', 'security_deliveries.py',
-        'closed_loader_source.py',
+        'closed_loader_source.py', 'github_metadata.py',
+        'response_deadline.py',
     ):
         identity = name[:-3].replace('/', '.')
         module = importlib.import_module('.' + identity, __package__)

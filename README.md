@@ -107,6 +107,8 @@ echo "8ce2a62a057a75f4c38017bf58d11be293d65e46815d5b6c1cea604c69b86b62  getzilla
 
 The installer is verified before it runs: the commands download it from the `v2.3.1` release tag, compare its SHA-256 with the digest published here (the test suite binds this digest to the installer bytes at the published tag), run it only when the digest matches (the check and the run are one command, so a failed check stops it), and install Getzilla from the same tag. Never pipe the installer straight into `bash` or `iex`. If the check fails, do not run the file: re-download it and report the mismatch.
 
+**Known issue in v2.3.1.** The v2.3.1 installer accepts only the BMAD release that it pins (6.12.4). BMAD 7 is now the latest stable release, so a fresh v2.3.1 install stops at the workflow-baseline step with `no qualified closed adapter`, after OSV and OpenGrep. `main` qualifies BMAD 7.0.0–7.1.0 (#610, #632, #647); no published release contains that fix yet.
+
 To choose without being asked, set `GETZILLA_AGENT` (`qwen`, `codex`, `claude`, `gemini`, `copilot`, `grok`), `GETZILLA_PROVIDER` (`openrouter`, `native`) and `OPENROUTER_API_KEY` first. To configure another agent later, run `getzilla setup-agent --agent codex` (or `python3 scripts/getzilla_setup_agent.py --agent codex` from the Getzilla folder). In current source, running this inside an installed project or its subdirectory adds the adapter to that project's selection before configuring the user-level agent. Existing selections remain; `--forget-key` changes only user-level configuration. See [managed adapter selection](docs/REFERENCE.md#managed-adapter-selection) for legacy projects.
 
 Current source resolves and verifies the latest stable Superpowers, BMAD, Spec Kit and OpenGrep releases on every installer run, including new major versions. It also refreshes the required OSV security data. Incompatible or unverifiable current targets stop the install. Inspect installation and project wiring with `getzilla baseline status --project /path/to/repo`. After installing the user-level tools, connect the workflow baseline with `getzilla baseline apply --project /path/to/repo`; this command does not install the user-level tools or security data. See [baseline setup](docs/baseline.md). This requirement is separate from optional project components. See [current managed software](docs/current-managed-software.md) for exact release, integrity and activation rules.
@@ -115,7 +117,9 @@ Run `getzilla install-managed --agent qwen` from the Getzilla checkout to resolv
 
 To update everything with one command, run `getzilla update` inside your project. It updates Getzilla itself, then writes the new Getzilla files into the project on a new branch `getzilla-update-<version>` and commits them there, then updates the third-party tools. The project must have no uncommitted changes and must have a committed valid v2 component selection; [adopt the complete selection](docs/REFERENCE.md#managed-adapter-selection) first for older installations. The project phase uses that selection, never environment or directory guesses, and stops on ownership conflicts before publishing its branch. Nothing is pushed, and nothing is deleted unless you pass `--retire-legacy`; review the branch and open a pull request. `--no-self` and `--no-tools` skip the first and the last step. If a file your project keeps as its own (`.getzilla/AGBP_SYNC.json`) changed since its digest was recorded, the update stops; `getzilla update --accept-local` records the committed version as the one to keep and continues. This option applies to declared kept-local files, not arbitrary ownership conflicts. The project's own `ruff.toml`, `bandit.yaml` and `.coveragerc` stay as they are. A project without a sync record gets one. On a pre-rename project the update lists the old pre-rename stack files and any file that still imports the old engine; `--retire-legacy` removes the old files in the same commit once nothing imports them.
 
-To remove Getzilla from the machine, run `getzilla self-uninstall` or `bash ~/Getzilla/scripts/uninstall.sh`. It shows the plan and asks first; `--dry-run` only shows it and `--yes` does not ask. It removes the agent OpenRouter settings and model keys that `setup-agent` wrote, the Getzilla PATH lines, the `~/.local/bin/getzilla` link, `~/.getzilla` (managed tools and agents, OSV data, caches) and the checkout. A checkout with uncommitted changes stops it unless you pass `--force`. Your projects, system packages, vendor-installed agents and agent sign-ins stay. `--keep-checkout`, `--keep-state` and `--keep-agent-config` keep those parts. To remove Getzilla files from one project, run `getzilla uninstall` in that project.
+In current source, run `getzilla self-uninstall --dry-run` to inspect the machine installation paths. On Linux and macOS, omit `--dry-run` to review the removal plan and confirm it, or use `--yes` for a previously reviewed plan. You can also run `sh ~/Getzilla/scripts/uninstall.sh`. The launcher uses its own checkout, including from another project's directory; `GETZILLA_HOME` cannot select another deletion target. Windows currently supports preview only: `& "$HOME/Getzilla/scripts/uninstall.ps1" --dry-run`.
+
+Use `--keep-checkout`, `--keep-state` and `--keep-agent-config` to retain the selected checkout, managed state and toolchains, or provider settings. Locally held commits, stash, reflogs, shared worktrees and unreadable Git metadata stop checkout removal even with `--force`. That option permits discarding only the displayed uncommitted changes. A custom state directory without verified ownership is retained. The command checks the plan again before changes, preserves unrelated project and sign-in files, and returns a nonzero status if removal stops partway through. Review the retained paths before retrying.
 
 Then, from the Getzilla folder, take the read-only tour in your browser:
 
@@ -144,13 +148,17 @@ All commands go through one launcher, `getzilla <command>`. The Linux and macOS 
 | | `getzilla install-into --plan <repo>` | Shows, read-only, what Getzilla would add to a project; `--materialize-new <path>` creates a new project |
 | | `getzilla adopt plan\|apply\|status\|resume\|abort` | Adopts a folder without Git into a new local workspace |
 | | `getzilla components status`, `components add <name>`, `components module <operation>`, `components adopt --agents <complete-list>` | Shows selection and manages [optional modules](docs/optional-modules.md); `adopt` declares a legacy project's complete adapter list (`--agents ''` selects none) |
+| | `getzilla components remove agent:<name>`, `components uninstall` (also `getzilla uninstall`) | Removes one or all selected adapters on a recoverable Git branch in a clean installed project; the shared engine stays ([details](engineering/runbooks/getzilla-neutral-hooks.md)) |
+| | `getzilla install-managed --agent <name> [--tool <tool>]` | Resolves, installs and verifies the current managed tools for the selected agent; `--environment-only` builds Getzilla's own Python environment, `--verify-only` checks the installed managed tools without changing them ([current managed software](docs/current-managed-software.md)) |
 | | `getzilla baseline status --project <repo>` | Shows the installed baseline and project wiring |
 | | `getzilla baseline apply --project <repo>` | Connects the installed workflow baseline to a project |
 | | `getzilla harness [--write]` | Checks or regenerates the installed project's selected adapters; source generation uses `--repository-all --write` |
+| | `getzilla hook --script <script> --harness <name>` | Runs one native hook from a source checkout with unchanged stdin and exit status ([hooks](docs/hooks.md)) |
 | Update | `getzilla update [--no-self] [--no-tools] [--accept-local] [--retire-legacy]` | Updates Getzilla, writes the new files into the project on a new branch, then updates third-party tools |
+| | `getzilla self-uninstall --dry-run [--keep-checkout] [--keep-state]` | Lists the machine installation paths; changes nothing (on `main` after v2.3.1) |
 | A task | `getzilla cpu` | Measures and records the usable CPUs (startup step zero) |
 | | `getzilla route "<task>"` | Creates the task route; `--show` prints it, `--reconcile` binds it to the committed diff, `--reconcile --add-reviewer <role>` keeps an extra reviewer |
-| | `getzilla status` | Shows the route, the change package, open evidence gaps and agents |
+| | `getzilla status [--model-continuation] [--onboarding]` | Shows the route, the change package, open evidence gaps and agents; the options show only [model continuation](docs/model-continuation.md) or the opt-in [free/local model profiles](docs/free-onboarding.md) |
 | | `getzilla change start\|transition\|show` | Manages the change package of the task |
 | | `getzilla spec validate\|summary\|coverage\|map\|generate` | Checks typed change specifications |
 | | `getzilla agent start\|heartbeat\|progress\|watchdog\|watch\|...` | Records agent heartbeats and checkpoints, and finds stuck agents |
@@ -169,6 +177,13 @@ All commands go through one launcher, `getzilla <command>`. The Linux and macOS 
 | | `getzilla artifacts import\|compile\|converge\|validate\|export` | Reads Spec Kit, BMAD and Superpowers files as advisory input |
 | | `getzilla risk-terms check\|languages\|scaffold` | Checks the risk vocabulary language packs |
 | | `getzilla compliance scaffold` | Creates an EU AI Act adapter for a registered AI system (optional layer) |
+| | `getzilla trust audit` | Hashes the bounded public source inventory and its trust declarations offline ([audit](docs/security/model-tool-mcp-trust-audit.md)) |
+| Run and extend | `getzilla execution start\|get\|wait\|cancel` | Owned, bounded local execution of a pinned tool on Linux ([owned execution](docs/supervised-execution.md)) |
+| | `getzilla trust provision\|status\|stop\|recover\|run\|get\|cancel` | Controls the explicitly provisioned local execution registry and its emergency stop ([registry contract](docs/execution-registry.md)) |
+| | `getzilla context query\|deliver` | Optional shared source context and explicit plain-text delivery to a client ([shared context](docs/shared-context370.md)) |
+| | `getzilla search install\|enable\|status\|query\|http\|mcp-stdio\|...` | Optional universal web search through CLI, loopback HTTP and MCP stdio ([search](docs/search-gateway.md)) |
+| | `getzilla design-reference install\|enable\|capture\|diff\|...` | Optional local design-token reference ([design reference](docs/design-reference.md)) |
+| | `getzilla reverse providers\|analyze` | Optional static ELF interface and dependency reconstruction ([reverse engineering](docs/reverse-engineering.md)) |
 | Deliver | `getzilla approve <scope> --reason "<why>" --action <action> --resource <exact>` | Records a delegated local grant for one exact operation; no wildcard |
 | | `getzilla protected-write --manifest <file>` | Applies an approved write to a protected path |
 | | `getzilla ci --plan\|--write` | Selects the CI gate by repository visibility and writes the pinned public workflow |
@@ -215,6 +230,8 @@ All commands go through one launcher, `getzilla <command>`. The Linux and macOS 
 - [START_HERE.md](START_HERE.md): where a new AI agent or contributor starts
 - [AGENTS.md](AGENTS.md): the rules every agent follows
 - [docs/INVESTOR_DEMO.md](docs/INVESTOR_DEMO.md): a five-minute demo walkthrough
+- [docs/](docs/): one page per topic, for example the [mandatory baseline](docs/baseline.md), [current managed software](docs/current-managed-software.md), [optional modules](docs/optional-modules.md), [hooks](docs/hooks.md) and [free and local models](docs/free-onboarding.md)
+- [CHANGELOG.md](CHANGELOG.md): what changed in each release, and what is on `main` but not released yet
 
 Getzilla grew out of an [earlier project](https://github.com/Dimkox/adaptive-grok-build-pro/tree/c4e506f3d3a45e000f5b9f9121f698c1d16814e3) and was renamed. Older pull-request numbers and releases mentioned in the docs belong to that project.
 
