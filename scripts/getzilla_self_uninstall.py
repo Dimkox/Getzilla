@@ -264,13 +264,7 @@ def _targets(args, user, mu, binding, windows_path=None):
     link = user / '.local/bin/getzilla'
     paths = []
     dirty = []
-    registration = None
-    if windows_path is not None:
-        from getzilla import windows_uninstall
-        if not args.keep_checkout:
-            current = windows_path.read()
-            updated = windows_uninstall.without_checkout(current[0], ROOT), current[1]
-            registration = current, updated
+    registration = {}
     if not args.keep_checkout:
         # A consumer can carry the same scripts. The POSIX installer registers
         # its selected checkout with this link before declaring installation complete.
@@ -291,7 +285,6 @@ def _targets(args, user, mu, binding, windows_path=None):
         edits, keep_env = {}, True
         local = Path(os.environ.get('LOCALAPPDATA') or user / 'AppData/Local')
         portable = (local / 'Programs/Getzilla').resolve()
-        native = [portable] + [(user / name).parent for name in mu.AGENT_FILES]
         retained.append(portable)
     if not args.keep_state:
         configured = Path(os.environ.get('GETZILLA_STATE_HOME') or state).expanduser()
@@ -336,8 +329,8 @@ def _targets(args, user, mu, binding, windows_path=None):
                          os.environ.get('GETZILLA_TOOLCHAINS')) if value)
     stamps = {}
     for path in sorted(set(paths), key=lambda p: (len(p.parts), str(p))):
-        if windows_path is not None and any(path.is_relative_to(p) or p.is_relative_to(path) for p in native):
-            raise ValueError(f'retain target overlapping native agent data or portable runtimes: {path}')
+        if windows_path is not None and path.is_relative_to(portable):
+            raise ValueError(f'retain portable runtimes: {path}')
         if (mu.unsafe_target(path, user) or path.parent.resolve() != path.parent or os.path.ismount(path)
                 or any(p.is_relative_to(path) for p in [*protected, *retained, *edits])
                 or (path != ROOT and ROOT.is_relative_to(path))):
@@ -345,7 +338,9 @@ def _targets(args, user, mu, binding, windows_path=None):
         if not any(path.is_relative_to(parent) for parent in stamps):
             stamps[path] = _tree_stamp(path, checkout=path == ROOT)
     if windows_path is not None:
+        from getzilla import windows_uninstall
         windows_uninstall.check_worker(stamps)
+        registration = windows_uninstall.path_updates(windows_path, stamps, ROOT, state / 'bin')
     return edits, stamps, dirty, retained, registration
 
 
@@ -378,9 +373,10 @@ def _remove(path, expected, dirty, user, mu, *, commit_path=None):
         except OSError:
             message = f'removal incomplete; recover remaining files at {temporary}'
             try:
-                if path == ROOT and _tree_stamp(temporary, checkout=True) == expected:
+                if (path == ROOT or commit_path is not None) and _tree_stamp(temporary, checkout=path == ROOT) == expected:
                     cas._rename_noreplace(root.handle, held, path.name)
-                    message = 'intact checkout restored; retry uninstall'
+                    restored = 'checkout' if path == ROOT else 'target'
+                    message = f'intact {restored} restored; retry uninstall'
             except (ValueError, OSError):
                 pass  # Keep both entries if another save occupies the original name.
             raise OSError(message) from None
@@ -396,8 +392,9 @@ def _apply(args, windows_path=None):
         edits, targets, dirty, retained, registration = plan
         if windows_path is not None:
             print('Retain native agent settings, sign-ins and user environment credentials.')
-            if ROOT in targets:
-                print(f'Remove user PATH entries: {ROOT / "bin"}, {ROOT / ".venv/Scripts"}')
+            for _, _, entries in registration.values():
+                for entry in entries:
+                    print(f'Remove user PATH entry: {entry}')
         for entry in dirty:
             print(f'Checkout change: {entry!a}')
         sys.stdout.flush()
@@ -415,13 +412,14 @@ def _apply(args, windows_path=None):
             for path, (expected, content) in edits.items():
                 with mu.BoundRoot(path.parent) as parent:
                     mu._publish_profile(parent, path.name, expected, content)
-            if registration and ROOT in targets:
-                from getzilla.windows_uninstall import retire_checkout
-                retire_checkout(windows_path, registration, targets[ROOT], ROOT, _tree_stamp,
-                                lambda commit: _remove(ROOT, targets[ROOT], dirty, user, mu, commit_path=commit))
+            for path, (original, updated, _) in registration.items():
+                from getzilla.windows_uninstall import retiring_path
+                with retiring_path(windows_path, (original, updated), path, targets[path],
+                                   _tree_stamp, checkout=path == ROOT) as commit:
+                    _remove(path, targets[path], dirty, user, mu, commit_path=commit)
             command = user / '.local/bin/getzilla'
             for path in sorted(targets, key=lambda p: (p == command, p == ROOT)):
-                if not (registration and path == ROOT):
+                if path not in registration:
                     _remove(path, targets[path], dirty, user, mu)
         except (ValueError, OSError) as exc:
             print(f'Uninstall stopped; some changes may have been applied. {exc}', file=sys.stderr)

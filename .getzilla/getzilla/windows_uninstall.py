@@ -16,12 +16,32 @@ def check_worker(targets):
         raise ValueError('launch uninstall with a working directory outside the removal targets')
 
 
-def without_checkout(value, checkout):
-    entries = value.split(';')
-    owned = {str(checkout / 'bin').lower(), str(checkout / '.venv' / 'Scripts').lower()}
-    if any(sum(entry.lower() == name for entry in entries) != 1 for name in owned):
-        raise ValueError('retain checkout without both exact installer PATH entries; use --keep-checkout')
-    return ';'.join(entry for entry in entries if entry.lower() not in owned)
+def path_updates(backend, targets, checkout, state_bin):
+    """Plan one checked PATH update per independently retired filesystem target."""
+    required = (checkout / 'bin', checkout / '.venv' / 'Scripts')
+    selected = {checkout: list(required)} if checkout in targets else {}
+    for target in targets:
+        if state_bin.is_relative_to(target) and state_bin not in selected.get(target, ()):
+            selected.setdefault(target, []).append(state_bin)
+    if not selected:
+        return {}
+    current = backend.read()
+    changes = {}
+    for target, names in selected.items():
+        value, kind = current
+        entries = value.split(';')
+        removed = []
+        for name in names:
+            count = sum(entry.lower() == str(name).lower() for entry in entries)
+            if count > 1 or (not count and target == checkout and name in required):
+                raise ValueError(f'retain {target}: missing or ambiguous installer PATH registration')
+            if count:
+                removed.append(name)
+        owned = {str(name).lower() for name in removed}
+        updated = ';'.join(entry for entry in entries if entry.lower() not in owned), kind
+        changes[target] = current, updated, tuple(removed)
+        current = updated
+    return changes
 
 
 class UserPath:
@@ -73,7 +93,8 @@ class UserPath:
                 if self._value(result.value) != expected:
                     raise ValueError('user PATH changed; inspect a fresh plan')
                 value, kind = updated
-                winreg.SetValueEx(result.value, 'Path', 0, kind, value)
+                if updated != expected:
+                    winreg.SetValueEx(result.value, 'Path', 0, kind, value)
             finally:
                 winreg.CloseKey(result.value)
             def commit():
@@ -117,8 +138,9 @@ def observe_tree(path, checkout, observe):
                 check()
 
 
-def retire_checkout(backend, registration, stamp, checkout, tree_stamp, remove):
-    """Commit PATH only after a reversible detach and revalidation of the checkout."""
+@contextmanager
+def retiring_path(backend, registration, path, stamp, tree_stamp, *, checkout):
+    """Commit PATH only after a reversible detach and revalidation of the captured entry."""
     original, updated = registration
     committed = False
     try:
@@ -127,11 +149,12 @@ def retire_checkout(backend, registration, stamp, checkout, tree_stamp, remove):
                 nonlocal committed
                 publish()
                 committed = True
-            remove(commit)
+            yield commit
     except (ValueError, OSError):
-        # If retirement failed with the intact checkout restored, restore its
+        # If retirement failed with the intact target restored, restore its
         # registration only while it still exactly matches our own publication.
-        if committed and checkout.exists() and tree_stamp(checkout, checkout=True) == stamp:
+        if (committed and updated != original and path.exists()
+                and tree_stamp(path, checkout=checkout) == stamp):
             with backend.transaction(updated, original) as restore:
                 restore()
         raise

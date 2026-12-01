@@ -1,4 +1,5 @@
 """Windows uninstall contract. Native calls use only a disposable HKCU subkey."""
+import argparse
 import contextlib
 import json
 import os
@@ -15,6 +16,7 @@ from tests.test_machine_uninstall_preview import ROOT, RUNTIME
 
 sys.path.insert(0, str(ROOT / 'scripts'))
 import getzilla_self_uninstall as core
+from getzilla import machine_uninstall as mu
 from getzilla import windows_uninstall as windows
 
 
@@ -23,9 +25,48 @@ class WindowsUninstallTests(unittest.TestCase):
         checkout = PureWindowsPath(r'C:\Apps\Getzilla')
         prefix = r'%DONT_EXPAND%;C:\missing;;C:\Apps\Getzilla\bin\extra'
         path = prefix + r';C:\Apps\Getzilla\bin;C:\APPS\GETZILLA\.venv\Scripts;'
-        self.assertEqual(windows.without_checkout(path, checkout), prefix + ';')
+        backend = mock.Mock()
+        backend.read.return_value = path, 1
+        state_bin = PureWindowsPath(r'C:\User\.getzilla\bin')
+        updates = windows.path_updates(backend, [checkout], checkout, state_bin)
+        self.assertEqual(updates[checkout][1], (prefix + ';', 1))
+        backend.read.return_value = path + ';' + str(state_bin), 1
+        chain = windows.path_updates(backend, [state_bin.parent, checkout], checkout, state_bin)
+        self.assertEqual(chain[checkout][1], chain[state_bin.parent][0])
+        self.assertEqual(chain[state_bin.parent][1], (prefix + ';', 1))
         with self.assertRaisesRegex(ValueError, 'PATH'):
-            windows.without_checkout(prefix + r';C:\Apps\Getzilla\bin', checkout)
+            backend.read.return_value = prefix + r';C:\Apps\Getzilla\bin', 1
+            windows.path_updates(backend, [checkout], checkout, state_bin)
+
+    def test_state_only_plan_inspects_exact_registry_entry(self):
+        scratch = RUNTIME / 'scratch'
+        scratch.mkdir(parents=True, exist_ok=True)
+        with tempfile.TemporaryDirectory(dir=scratch) as name:
+            user = Path(name).resolve()
+            state = user / '.getzilla'
+            (state / 'bin').mkdir(parents=True)
+            saved = f'missing;{state / "bin"};;%KEEP%', 2
+            backend = mock.Mock()
+            backend.read.return_value = saved
+            @contextlib.contextmanager
+            def transaction(expected, updated):
+                self.assertEqual(backend.read.return_value, expected)
+                yield lambda: setattr(backend.read, 'return_value', updated)
+            backend.transaction = transaction
+            args = argparse.Namespace(keep_checkout=True, keep_state=False, keep_agent_config=True, yes=True, force=False)
+            with mock.patch.object(core, 'ROOT', user / 'checkout'), mu.BoundRoot(user) as binding, \
+                    mock.patch.dict(os.environ, HOME=name, USERPROFILE=name, LOCALAPPDATA=name,
+                                    GETZILLA_STATE_HOME='', GETZILLA_TOOLCHAINS=''):
+                plan = core._targets(args, user, mu, binding, backend)
+                backend.read.assert_called_once_with()
+                self.assertEqual(plan[-1][state][:2], (saved, ('missing;;%KEEP%', 2)))
+                with mock.patch.object(mu, 'remove_tree', side_effect=PermissionError):
+                    self.assertEqual(core._apply(args, backend), 3)
+                self.assertTrue((state / 'bin').is_dir())
+                self.assertEqual(backend.read.return_value, saved)
+                self.assertEqual(core._apply(args, backend), 0)
+                self.assertFalse(state.exists())
+                self.assertEqual(backend.read.return_value, ('missing;;%KEEP%', 2))
 
     def test_worker_must_live_outside_every_selected_target(self):
         external = Path(sys.executable).resolve()
@@ -49,8 +90,9 @@ class WindowsUninstallTests(unittest.TestCase):
             with self.subTest(captured=captured):
                 calls.clear()
                 with self.assertRaisesRegex(OSError, 'injected removal failure'):
-                    windows.retire_checkout(backend, (before, after), b'intact', ROOT, lambda *_a, **_kw: captured,
-                                            fail_after_commit)
+                    with windows.retiring_path(backend, (before, after), ROOT, b'intact',
+                                               lambda *_a, **_kw: captured, checkout=True) as commit:
+                        fail_after_commit(commit)
                 expected = [('prepare', before), ('commit', after)]
                 if captured == b'intact':
                     expected.extend([('prepare', after), ('commit', before)])
@@ -134,13 +176,17 @@ class NativeWindowsUninstallTests(unittest.TestCase):
                'TEMP': str(self.user), 'TMP': str(self.user)}
         subprocess.run([sys.executable, '-I', '-B', '-m', 'venv', '--copies', '--without-pip',
                         str(self.checkout / '.venv')], env=env, check=True, capture_output=True, timeout=30)
-        args = ['--home', str(self.user / 'with spaces'), '--yes', '--keep-state']
-        result = subprocess.run([str(self.checkout / 'bin/getzilla.cmd'), 'self-uninstall', *args],
-                                env=env, cwd=self.user, capture_output=True, text=True, timeout=30)
-        self.assertEqual(result.returncode, 29, result.stderr)
-        worker, *forwarded = json.loads(result.stdout)
-        self.assertFalse(Path(worker).resolve().is_relative_to(self.checkout))
-        self.assertEqual(forwarded, args)
+        args = ['--home', str(self.user / 'with spaces!'), '--yes', '--keep-state']
+        for launcher in (['powershell.exe', '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File',
+                          str(self.checkout / 'scripts/uninstall.ps1')],
+                         [str(self.checkout / 'bin/getzilla.cmd'), 'self-uninstall']):
+            with self.subTest(launcher=launcher[0]):
+                result = subprocess.run([*launcher, *args], env=env, cwd=self.user, capture_output=True,
+                                        text=True, timeout=30)
+                self.assertEqual(result.returncode, 29, result.stderr + result.stdout)
+                worker, *forwarded = json.loads(result.stdout)
+                self.assertFalse(Path(worker).resolve().is_relative_to(self.checkout))
+                self.assertEqual(forwarded, args)
 
     def test_windows_refuses_junction_without_touching_destination(self):
         outside = self.user / 'operator directory'
@@ -154,8 +200,39 @@ class NativeWindowsUninstallTests(unittest.TestCase):
             core._tree_stamp(self.checkout, checkout=True)
         self.assertEqual(marker.read_bytes(), b'keep')
 
+    def test_state_only_registry_and_junction_protection(self):
+        state = self.user / '.getzilla'
+        directory = state / 'bin'
+        directory.mkdir(parents=True)
+        note = directory / 'fixture'
+        note.touch()
+        (state / 'operator-note').touch()
+        alias = self.user / '.claude'
+        subprocess.run(['cmd.exe', '/d', '/c', 'mklink', '/j', str(alias), str(directory)],
+                       check=True, capture_output=True, timeout=15)
+        original = self.original + ';' + str(directory)
+        self.save(original)
+        args = argparse.Namespace(keep_checkout=True, keep_agent_config=True, keep_state=False, force=False, yes=True)
+        with mock.patch.object(core, 'ROOT', self.checkout), mock.patch.dict(os.environ, HOME=str(self.user),
+                USERPROFILE=str(self.user), LOCALAPPDATA=str(self.user / 'Local'), GETZILLA_STATE_HOME='', GETZILLA_TOOLCHAINS=''):
+            with self.assertRaisesRegex(ValueError, 'unsafe target'):
+                core._apply(args, self.backend)
+            self.assertTrue(note.exists())
+            alias.rmdir()
+            with mock.patch.object(mu, 'remove_tree', side_effect=PermissionError):
+                self.assertEqual(core._apply(args, self.backend), 3)
+            self.assertTrue(note.exists())
+            self.assertEqual(self.backend.read(), (original, self.reg.REG_EXPAND_SZ))
+            self.assertEqual(core._apply(args, self.backend), 0)
+            self.assertFalse(directory.exists())
+            self.assertTrue((state / 'operator-note').exists())
+            self.assertEqual(self.backend.read(), (self.original, self.reg.REG_EXPAND_SZ))
+
     def test_git_guards_and_registry_commit_failure_restore_checkout(self):
-        from getzilla import machine_uninstall as mu
+        state_bin = self.user / '.getzilla/bin'
+        state_bin.mkdir(parents=True)
+        self.original += ';' + str(state_bin)
+        self.save(self.original)
         for name in ('bin/getzilla.cmd', 'scripts/getzilla_cli.py', '.getzilla/getzilla/__init__.py'):
             path = self.checkout / name
             path.parent.mkdir(parents=True, exist_ok=True)
@@ -189,4 +266,5 @@ class NativeWindowsUninstallTests(unittest.TestCase):
                 self.assertEqual(self.backend.read()[0], self.original)
             self.assertEqual(core.main(windows_path=self.backend), 0)
             self.assertFalse(self.checkout.exists())
-            self.assertEqual(self.backend.read()[0], 'operator;%UNKNOWN%')
+            self.assertEqual(self.backend.read()[0], 'operator;%UNKNOWN%;' + str(state_bin))
+            self.assertTrue(state_bin.is_dir())
