@@ -4150,23 +4150,34 @@ class PostgresFactoryStore:
             raise FenceError("stale or expired fence")
         return row
 
-    def product_report(self, root: str, repository: str, target: str, *, attempt_details: bool = False) -> dict:
+    def product_report(
+        self, root: str, repository: str, target: str, *, attempt_details: bool = False,
+        phase_timing: bool = False,
+    ) -> dict:
         from .product_lifecycle import read_product_lifecycle
-        from .product_reporting import project_product_report, project_root_attempt_details
+        from .product_reporting import (
+            project_product_report, project_root_attempt_details, project_root_phase_timing,
+        )
 
         with self._transaction(consistent_read=True) as cursor:
             cursor.execute("""
-                SELECT t.intent_id,t.cost_limit_micros FROM factory.tasks t
+                SELECT t.intent_id,t.cost_limit_micros,
+                       CASE WHEN %s AND isfinite(t.created_at) THEN t.created_at END,
+                       statement_timestamp()
+                FROM factory.tasks t
                 JOIN factory.accepted_intents i
                   ON i.intent_id=t.intent_id AND i.repository_id=t.repository_id
                 WHERE t.task_id=%s AND t.repository_id=%s
-            """, (root, repository))
+            """, (phase_timing, root, repository))
             identity = cursor.fetchone()
             if identity is None:
                 raise KeyError(root)
-            intent, budget = identity
+            intent, budget, created_at, as_of = identity
+            timeline = [] if phase_timing else None
             try:
-                lifecycle = read_product_lifecycle(cursor, root, str(intent), target, budget, max_events=1000)
+                lifecycle = read_product_lifecycle(
+                    cursor, root, str(intent), target, budget, max_events=1000, timeline=timeline,
+                )
                 # The existing Factory attempt contract allows at most three
                 # numbered attempts per task. Read one extra to detect drift.
                 attempts = self._load_task_run_attempts(cursor, root, 0, 4)
@@ -4180,6 +4191,8 @@ class PostgresFactoryStore:
             report["attempts"]["root_history_complete"] = True
             if attempt_details:
                 report["attempts"]["details"] = project_root_attempt_details(attempts)
+            if timeline is not None:
+                report["root_timing"] = project_root_phase_timing(created_at, as_of, timeline)
             return report
 
     def record_product_transition(

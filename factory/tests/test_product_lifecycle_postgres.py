@@ -162,6 +162,83 @@ class ProductLifecyclePostgresTests(unittest.TestCase):
         self.assertNotIn(self.task.task_id, repr(report))
         self.assert_journal_count(1)
 
+    def test_product_report_opt_in_measures_journal_phases_and_target_recovery(self):
+        from datetime import UTC, datetime, timedelta
+
+        import psycopg
+        from fastapi.testclient import TestClient
+        from getzilla_factory.api import Authenticator, create_app
+        from getzilla_factory.models import Actor
+        from getzilla_factory.service import FactoryService
+
+        root = self.task.task_id
+        reader = Actor("reader", "operator", frozenset({"task:read"}), frozenset({self.task.repository_id}))
+        service = FactoryService(
+            self.fixture_type.runtime_store(),
+            product_scope=(self.task.repository_id, root, "fixture-target", ()),
+        )
+        client = TestClient(create_app(service, Authenticator({"fixture-reader": reader})))
+        path = f"/v1/tasks/{root}/product-report"
+        headers = {"Authorization": "Bearer fixture-reader"}
+        origin = datetime.now(UTC) - timedelta(seconds=30)
+        events = [
+            (2, "acceptance", {"acceptance_ref": "first-acceptance"}),
+            (3, "target_observed", {"observation_ref": "first-observation", "checks_passed": True}),
+            (5, "product_failure", {"observation_ref": "first-failure"}),
+            (6, "product_failure", {"observation_ref": "repeated-failure"}),
+            (7, "acceptance", {"acceptance_ref": "second-acceptance"}),
+            (8, "target_observed", {"observation_ref": "second-observation", "checks_passed": True}),
+            (12, "product_failure", {"observation_ref": "latest-failure"}),
+        ]
+        with psycopg.connect(DATABASE_URL) as conn, conn.cursor() as cur:
+            cur.execute("UPDATE factory.tasks SET created_at=%s WHERE task_id=%s RETURNING intent_id", (origin, root))
+            intent = str(cur.fetchone()[0])
+            cur.execute("SELECT COALESCE(max(event_sequence),0) FROM factory.task_events WHERE task_id=%s", (root,))
+            seq = cur.fetchone()[0]
+            for revision, (seconds, kind, evidence) in enumerate(events):
+                key = hashlib.sha256(f"{root}:{revision}".encode()).hexdigest()
+                event = dict(evidence, kind=kind, key=key, expected_revision=revision, root=root,
+                             intent=intent, target="fixture-target", release="fixture-release")
+                cur.execute("""INSERT INTO factory.task_events
+                    (event_id,task_id,event_sequence,idempotency_key,actor_id,action,created_at)
+                    VALUES (%s,%s,%s,%s,'fixture-controller','product.transition.v1',%s)""",
+                            (str(uuid.uuid4()), root, seq + revision + 1, key, origin + timedelta(seconds=seconds)))
+                cur.execute("""INSERT INTO factory.command_results
+                    (idempotency_key,actor_id,action,request_digest,correlation_id,result)
+                    VALUES (%s,'fixture-controller','product.transition.v1',%s,%s,%s::jsonb)""",
+                            (key, key, key, json.dumps({"event": event})))
+
+        self.assertNotIn("root_timing", client.get(path, headers=headers).json())
+        response = client.get(path, headers=headers, params={"phase_timing": True})
+        self.assertEqual(response.status_code, 200)
+        report = response.json()
+        self.assertEqual(report["health"], "degraded")
+        self.assertFalse(report["currently_working"])
+        timing = report["root_timing"]
+        self.assertEqual(timing["scope"], "root_lifecycle")
+        self.assertEqual(timing["phase_duration_micros"]["received"], 2_000_000)
+        self.assertEqual(timing["phase_duration_micros"]["ready"], 6_000_000)
+        self.assertGreaterEqual(timing["phase_duration_micros"]["observing"], 22_000_000)
+        self.assertEqual(timing["completed_recovery_micros"], [3_000_000])
+        self.assertTrue(timing["recovery_open"])
+        self.assertNotIn("fixture-release", repr(report))
+        self.assert_journal_count(len(events))
+
+        # A transaction's journal time can precede a lower sequence number.
+        with psycopg.connect(DATABASE_URL) as conn, conn.cursor() as cur:
+            cur.execute("UPDATE factory.task_events SET created_at=%s WHERE task_id=%s AND event_sequence=%s",
+                        (origin + timedelta(seconds=1), root, seq + 2))
+        response = client.get(path, headers=headers, params={"phase_timing": True})
+        self.assertEqual(response.status_code, 200)
+        report = response.json()
+        self.assertEqual(report["health"], "degraded")
+        self.assertFalse(report["currently_working"])
+        self.assertEqual(report["root_timing"], {
+            "scope": "root_lifecycle", "phase_duration_micros": None,
+            "completed_recovery_micros": None, "recovery_open": None,
+        })
+        self.assert_journal_count(len(events))
+
     def test_conflicting_revision_is_rejected(self):
         from getzilla_factory.store import TransitionError
 
