@@ -71,20 +71,24 @@ def project_root_attempt_details(attempts: Sequence[FactoryRunAttemptV1]) -> lis
 
 
 def project_mission_attempts(
-    histories: Sequence[Sequence[tuple[RunStatus, int]]], *, expected_tasks: int,
+    histories: Sequence[Sequence[FactoryRunAttemptV1]], *, expected_tasks: int,
 ) -> dict:
     """Count complete per-task attempt histories from the configured roster."""
     by_state = dict.fromkeys((state.value for state in RunStatus), 0)
     observed_tasks = total = retries = 0
     for history in histories:
-        # A fourth run signals truncation. Numbering gaps also make coverage incomplete.
-        if len(history) > 3 or any(number != expected for expected, (_, number) in enumerate(history, start=1)):
+        if len(history) > 3 or any(
+            row.attempt.attempt_no != number
+            or (row.run.state == RunStatus.COMPLETED
+                and (row.run.released_at is None or row.attempt.finished_at is None))
+            for number, row in enumerate(history, start=1)
+        ):
             continue
         observed_tasks += 1
         total += len(history)
         retries += max(0, len(history) - 1)
-        for state, _ in history:
-            by_state[state] += 1
+        for row in history:
+            by_state[row.run.state] += 1
 
     complete = observed_tasks == expected_tasks
     completed = by_state[RunStatus.COMPLETED]

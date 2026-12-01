@@ -121,11 +121,14 @@ class ProductMissionReportPostgresTests(unittest.TestCase):
                 response = self.mission_client(child).get(path, params={"mission_attempts": True})
                 self.assertEqual(response.status_code, 200)
                 self.assertNotIn(child, response.text)
-                self.assertEqual(response.json().get("mission_attempts"), {
-                    "scope": "configured_mission", "complete": False, "expected_tasks": 2,
-                    "observed_tasks": 1, "total": None, "completed": None, "retries": None,
-                    "by_state": None, "completion_rate": None,
-                })
+                self.assert_incomplete(response.json().get("mission_attempts"))
+
+    def assert_incomplete(self, mission, *, expected=2, observed=1):
+        self.assertEqual(mission, {
+            "scope": "configured_mission", "complete": False, "expected_tasks": expected,
+            "observed_tasks": observed, "total": None, "completed": None, "retries": None,
+            "by_state": None, "completion_rate": None,
+        })
 
     def test_product_report_mission_with_no_attempts_has_no_completion_rate(self):
         empty = self.submit("mission-empty-root")
@@ -147,16 +150,11 @@ class ProductMissionReportPostgresTests(unittest.TestCase):
         self.assertEqual(run.task_id, child.task_id)
         path = f"/v1/tasks/{self.task.task_id}/product-report"
         client = self.mission_client(child.task_id)
-        incomplete = {
-            "scope": "configured_mission", "complete": False, "expected_tasks": 2,
-            "observed_tasks": 1, "total": None, "completed": None, "retries": None,
-            "by_state": None, "completion_rate": None,
-        }
         with psycopg.connect(DATABASE_URL) as conn, conn.cursor() as cur:
             cur.execute("UPDATE factory.attempts SET failure_class='worker_lost' WHERE run_id=%s", (run.run_id,))
         response = client.get(path, params={"mission_attempts": True})
         self.assertEqual(response.status_code, 200)
-        self.assertEqual(response.json().get("mission_attempts"), incomplete)
+        self.assert_incomplete(response.json().get("mission_attempts"))
 
         with psycopg.connect(DATABASE_URL) as conn, conn.cursor() as cur:
             cur.execute("UPDATE factory.attempts SET failure_class=NULL WHERE run_id=%s", (run.run_id,))
@@ -164,7 +162,52 @@ class ProductMissionReportPostgresTests(unittest.TestCase):
                         (uuid.uuid4(), child.task_id, run.run_id))
         response = client.get(path, params={"mission_attempts": True})
         self.assertEqual(response.status_code, 200)
-        self.assertEqual(response.json().get("mission_attempts"), incomplete)
+        self.assert_incomplete(response.json().get("mission_attempts"))
+
+    def test_product_report_keeps_root_when_child_timestamp_cannot_decode(self):
+        import psycopg
+
+        child = self.submit("mission-undecodable")
+        run = self.claim()
+        self.assertEqual(run.task_id, child.task_id)
+        sibling = self.submit("mission-valid-with-undecodable")
+        self.assertEqual(self.claim().task_id, sibling.task_id)
+        client = self.mission_client(child.task_id, sibling.task_id)
+        path = f"/v1/tasks/{self.task.task_id}/product-report"
+        default = client.get(path, params={"attempt_details": True})
+        self.assertEqual(default.status_code, 200)
+
+        for timestamp in ("infinity", "10000-01-01 00:00:00+00"):
+            with self.subTest(timestamp=timestamp):
+                with psycopg.connect(DATABASE_URL) as conn, conn.cursor() as cur:
+                    cur.execute("UPDATE factory.attempts SET finished_at=%s::timestamptz WHERE run_id=%s",
+                                (timestamp, run.run_id))
+                self.assertEqual(client.get(path, params={"attempt_details": True}).json(), default.json())
+                response = client.get(path, params={"attempt_details": True, "mission_attempts": True})
+                self.assertEqual(response.status_code, 200)
+                report = response.json()
+                self.assert_incomplete(report.pop("mission_attempts"), expected=3, observed=2)
+                self.assertEqual(report, default.json())
+
+    def test_product_report_requires_terminal_timestamps_for_completed_child(self):
+        import psycopg
+
+        child = self.submit("mission-unclosed-completion")
+        run = self.claim()
+        self.assertEqual(run.task_id, child.task_id)
+        with psycopg.connect(DATABASE_URL) as conn, conn.cursor() as cur:
+            cur.execute("UPDATE factory.runs SET state='completed' WHERE run_id=%s", (run.run_id,))
+        path = f"/v1/tasks/{self.task.task_id}/product-report"
+        response = self.mission_client(child.task_id).get(path, params={"mission_attempts": True})
+        self.assertEqual(response.status_code, 200)
+        self.assert_incomplete(response.json()["mission_attempts"])
+        root_client = self.mission_client(root=child.task_id)
+        root_path = f"/v1/tasks/{child.task_id}/product-report"
+        default = root_client.get(root_path).json()
+        self.assertEqual(default["attempts"]["states"], ["completed"])
+        report = root_client.get(root_path, params={"mission_attempts": True}).json()
+        self.assert_incomplete(report.pop("mission_attempts"), expected=1, observed=0)
+        self.assertEqual(report, default)
 
     def test_product_report_suppresses_mission_totals_when_child_exceeds_attempt_limit(self):
         import psycopg
@@ -187,7 +230,4 @@ class ProductMissionReportPostgresTests(unittest.TestCase):
         path = f"/v1/tasks/{self.task.task_id}/product-report"
         response = self.mission_client(child.task_id).get(path, params={"mission_attempts": True})
         self.assertEqual(response.status_code, 200)
-        mission = response.json()["mission_attempts"]
-        self.assertFalse(mission["complete"])
-        self.assertEqual(mission["observed_tasks"], 1)
-        self.assertIsNone(mission["total"])
+        self.assert_incomplete(response.json()["mission_attempts"])
