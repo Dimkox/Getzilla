@@ -5090,6 +5090,7 @@
       ],
       "repository_paths": [
         ".getzilla/getzilla/workflow_artifacts.py",
+        ".getzilla/getzilla/product_sources.py",
         "schemas/workflow-convergence-report-v1.schema.json",
         "schemas/workflow-source-v1.schema.json",
         "schemas/workflow-task-graph-v1.schema.json",
