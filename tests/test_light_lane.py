@@ -69,6 +69,12 @@ class LightLaneTests(unittest.TestCase):
         result = self.admit({'docs/tool.py': 'x = 1\n' * 51})
         self.assertFalse(result['admitted'])
 
+    def test_low_risk_harness_path_stays_ineligible(self):
+        path = '.getzilla/getzilla/service.py'
+        result = self.admit({path: 'value = 1\n'})
+        self.assertFalse(result['admitted'])
+        self.assertEqual((result['reason'], result['path']), ('sensitive_path', path))
+
     def test_executable_markdown_is_not_excluded_as_documentation(self):
         from getzilla.light_lane import inspect_light_diff
         path = self.root / 'tool.md'
@@ -106,7 +112,8 @@ class LightLaneVerificationTests(unittest.TestCase):
         from getzilla.verification import verify
         from tests._support import project_copy
         for path, content, reason in [('app.py', 'value = 1\n' * 51, 'code_line_limit_exceeded'),
-                                      ('.getzilla/getzilla/service.py', 'value = 1\n', 'risk_requires_full_lane')]:
+                                      ('.getzilla/getzilla/verification_fixture.py', 'value = 1\n',
+                                       'risk_requires_full_lane')]:
             with self.subTest(path=path), project_copy(git=True) as root:
                 base = git(root, 'rev-parse', 'HEAD')
                 git(root, 'update-ref', 'refs/remotes/origin/main', base)
