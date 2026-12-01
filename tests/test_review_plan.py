@@ -463,7 +463,7 @@ class ReviewPlanTests(unittest.TestCase):
 
     def test_empty_head_comparison_does_not_hide_findings_or_remove_the_only_base(self):
         from getzilla.review_plan import assess
-        from getzilla.verification import GitRangeBase, GitRangeSelection
+        from getzilla.git_ranges import GitRangeBase, GitRangeSelection
         self.write('app.py', 'value = 2\n')
         self.commit()
         route = self.route()
