@@ -157,13 +157,34 @@ class RetrievalAccessPostgresTests(unittest.TestCase):
         self.assertEqual(service.run_once(), 0)
 
     def test_owned_receiver_and_every_local_holder_drop_delivered_derivatives(self):
+        import sys
+        import time
+
         receiver, _client, (service, broker, handle, reference) = self.owned_composition()
         prepared = next(iter(service._prepared.values()))
         cut = broker._requests[handle].cut
         binding = broker._requests[handle].binding
         receiver.arm(service, prepared.identifier)
-        broker.admit_response(handle, reference)
-        self.assertEqual(service.run_once(), 1)
+        admission = broker.admit_response(handle, reference)
+        entry = service._queue._entries.get(prepared.identifier)
+        queue_deadline = entry.expires if entry is not None else None
+        capture_deadline = prepared.native_capture.deadline if prepared.native_capture is not None else None
+        started = time.monotonic()
+        dispatched = service.run_once()
+        if dispatched != 1:
+            elapsed = time.monotonic() - started
+            last_error = service.last_error
+            diagnostic = {
+                'queued': admission.status == 'queued',
+                'entry_present': entry is not None,
+                'queue_remaining_ms': round((queue_deadline - started) * 1000, 3) if queue_deadline is not None else 0,
+                'capture_remaining_ms': round((capture_deadline - started) * 1000, 3) if capture_deadline is not None else 0,
+                'elapsed_ms': round(elapsed * 1000, 3),
+                'dispatch_count': dispatched,
+                'last_error': last_error if last_error in ('AccessError', 'StoreUnavailable', None) else 'other',
+            }
+            print('GZDEV299_DISPATCH_DIAGNOSTIC', json.dumps(diagnostic), file=sys.stderr)
+        self.assertEqual(dispatched, 1)
         self.assertIn(b'OWNED_AUTHORIZED_RESULT', receiver._payload)
         self.revoke(deleted=True)
         outcome = service.retire_retrieval(self.operator(), prepared.envelope.record_digest, reason='source_deleted')
