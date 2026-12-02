@@ -122,7 +122,15 @@
         ".getzilla/cursor-rules/**",
         ".getzilla/hooks/**",
         ".getzilla/config/hooks.json",
-        ".getzilla/config/codex-hooks.json"
+        ".getzilla/config/codex-hooks.json",
+        ".getzilla/templates/baseline/**",
+        ".getzilla/config/license-exception-inputs/factory-source-delivery-v1/vendor/certifi-2026.10.19/certifi/tests/__init__.py",
+        ".getzilla/config/license-exception-inputs/factory-source-delivery-v1/vendor/certifi-2026.10.19/certifi/tests/test_certify.py",
+        ".getzilla/config/license-exception-inputs/factory-source-delivery-v1/vendor/certifi-2026.10.19/pyproject.toml",
+        ".getzilla/config/license-exception-inputs/factory-source-delivery-v1/vendor/certifi-2026.10.19/setup.cfg",
+        ".getzilla/config/license-exception-inputs/factory-source-delivery-v1/vendor/certifi-2026.10.19/setup.py",
+        ".getzilla/config/license-exception-inputs/factory-source-delivery-v1/vendor/psycopg-3.3.4/pyproject.toml",
+        ".getzilla/config/license-exception-inputs/factory-source-delivery-v1/vendor/psycopg-3.3.4/setup.cfg"
       ]
     },
     {
