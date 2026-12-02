@@ -199,7 +199,7 @@ class ReviewPlanTests(unittest.TestCase):
                 'SUPPLY_CHAIN', 'ISOLATION', 'POLICY_SOURCE',
             ]},
             'data': {'minimum_risk': 'medium', 'rules': [
-                'DATA_MIGRATION', 'DATA_SCHEMA', 'ARCHITECTURE_RESTRICTED_NODE',
+                'DATA_MIGRATION', 'DATA_SCHEMA', 'ARCHITECTURE_RESTRICTED_NODE', 'DATA_STORE',
             ]},
             'release': {'minimum_risk': 'medium', 'rules': ['DEPENDENCY_OR_CI', 'RELEASE_PATH']},
         }

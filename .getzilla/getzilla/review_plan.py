@@ -144,7 +144,7 @@ DEFAULT_AUDITS = {
         'ADMISSION', 'SPEND', 'GATE', 'CONTROL_PLANE', 'RISK_POLICY',
         'SUPPLY_CHAIN', 'ISOLATION', 'POLICY_SOURCE',
     ]},
-    'data': {'minimum_risk': 'medium', 'rules': ['DATA_MIGRATION', 'DATA_SCHEMA', 'ARCHITECTURE_RESTRICTED_NODE']},
+    'data': {'minimum_risk': 'medium', 'rules': ['DATA_MIGRATION', 'DATA_SCHEMA', 'ARCHITECTURE_RESTRICTED_NODE', 'DATA_STORE']},
     'release': {'minimum_risk': 'medium', 'rules': ['DEPENDENCY_OR_CI', 'RELEASE_PATH']},
 }
 _SHA = re.compile(r'[0-9a-f]{40}|[0-9a-f]{64}')

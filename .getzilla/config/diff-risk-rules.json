@@ -470,6 +470,15 @@
         ".getzilla/getzilla/retrieval/study_worker_entry.py",
         ".getzilla/getzilla/retrieval/study_worker_inventory.py"
       ]
+    },
+    {
+      "id": "DATA_STORE",
+      "risk": "medium",
+      "paths": [
+        ".getzilla/getzilla/workflow_artifacts.py",
+        ".getzilla/getzilla/intake_publication.py",
+        ".getzilla/getzilla/continuity.py"
+      ]
     }
   ],
   "tests": [
@@ -536,7 +545,8 @@
       "rules": [
         "DATA_MIGRATION",
         "DATA_SCHEMA",
-        "ARCHITECTURE_RESTRICTED_NODE"
+        "ARCHITECTURE_RESTRICTED_NODE",
+        "DATA_STORE"
       ]
     },
     "release": {
