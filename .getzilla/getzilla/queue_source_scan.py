@@ -23,7 +23,7 @@ def _new_queue_sources(
         head_cache = _fitness_owner._queue_module_inventory(root, diff, "head", source_roots)
     with _fitness_owner.diagnostics.span('arch-queue-inventory-base', stage='action'):
         base_cache = _fitness_owner._queue_module_inventory(root, diff, "base", source_roots)
-    for path in _fitness_owner._python_paths(diff):
+    for path in _fitness_owner._queue_subject_paths(diff):
         side = "head"
         stage = "resolve_package"
         try:

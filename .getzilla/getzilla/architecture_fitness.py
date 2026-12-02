@@ -1069,6 +1069,13 @@ def _python_paths(diff: ArchitectureDiff) -> tuple[str, ...]:
     return paths
 
 
+def _queue_subject_paths(diff: ArchitectureDiff) -> tuple[str, ...]:
+    return tuple(
+        path for path in _python_paths(diff)
+        if "tests" not in path.split("/")[:-1] and not PurePosixPath(path).name.startswith("test_")
+    )
+
+
 class _PythonInventory:
     def __init__(self, root: Path, diff: ArchitectureDiff) -> None:
         self.root = root
@@ -3025,28 +3032,26 @@ def _background_jobs(
     python: _PythonInventory,
     queue_provenance: _QueueProvenanceResult,
 ) -> FitnessResult:
-    result = _background_jobs_policy(root, snapshot, diff, python, queue_provenance)
+    result = _background_jobs_policy(snapshot, diff, queue_provenance)
     # Diagnostics are advisory; add them after policy status is determined.
     return replace(result, findings=tuple(sorted(set(
         (*result.findings, *_queue_diagnostic_findings(queue_provenance))))))
 
 
 def _background_jobs_policy(
-    root: Path,
     snapshot: ArchitectureSnapshot,
     diff: ArchitectureDiff,
-    python: _PythonInventory,
     queue_provenance: _QueueProvenanceResult,
 ) -> FitnessResult:
     rules = snapshot.rules["background_job_policies"]
-    predicate = "declared background edges and exact changed-source queue signals are governed"
+    predicate = "declared background edges and exact changed product-source queue signals are governed"
     source_scope = queue_provenance.paths
     if queue_provenance.limits:
         return _result(
             "background_job", status="unsupported",
             rules=(rule["id"] for rule in rules),
             findings=tuple(f"analysis limit exceeded ({side}): {path}: {message}"
-                           for path, side, message in queue_provenance.limits) + _queue_diagnostic_findings(queue_provenance),
+                           for path, side, message in queue_provenance.limits),
             predicate=predicate,
             scope=(*source_scope, *(item[0] for item in queue_provenance.limits)),
             reason="analysis_limit_exceeded",
@@ -3059,7 +3064,7 @@ def _background_jobs_policy(
                 findings=tuple(
                     f"unsupported changed-source background job semantics: {path}"
                     for path in source_scope
-                ) + _queue_diagnostic_findings(queue_provenance),
+                ),
                 predicate=predicate,
                 scope=source_scope,
                 reason="source_signal_without_policy",
@@ -3067,18 +3072,13 @@ def _background_jobs_policy(
         return _not_applicable("background_job", predicate, (), "no_declared_rules")
     if not _model_changed(diff) and not source_scope:
         return _not_applicable(
-            "background_job", predicate, _python_paths(diff), "no_background_signal", (rule["id"] for rule in rules)
+            "background_job", predicate, _queue_subject_paths(diff), "no_background_signal", (rule["id"] for rule in rules)
         )
     nodes = {node["id"]: node for node in snapshot.system["nodes"]}
-    findings: list[str] = []
-    scope: list[str] = []
-    if source_scope:
-        scope.extend(source_scope)
-        findings.extend(
-            f"unsupported changed-source background job semantics: {path}"
-            for path in source_scope
-        )
-        findings.extend(_queue_diagnostic_findings(queue_provenance))
+    scope = list(source_scope)
+    findings = [
+        f"unsupported changed-source background job semantics: {path}" for path in source_scope
+    ]
     for rule in rules:
         for edge in snapshot.system["edges"]:
             node = nodes[edge["from"]]
