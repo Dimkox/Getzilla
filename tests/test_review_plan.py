@@ -196,6 +196,7 @@ class ReviewPlanTests(unittest.TestCase):
             'security': {'minimum_risk': 'medium', 'rules': [
                 'AUTH_PATH', 'MONEY_PATH', 'SECRET_PATH', 'ARCHITECTURE_SECRET_NODE',
                 'ADMISSION', 'SPEND', 'GATE', 'CONTROL_PLANE', 'RISK_POLICY',
+                'SUPPLY_CHAIN', 'ISOLATION',
             ]},
             'data': {'minimum_risk': 'medium', 'rules': [
                 'DATA_MIGRATION', 'DATA_SCHEMA', 'ARCHITECTURE_RESTRICTED_NODE',
