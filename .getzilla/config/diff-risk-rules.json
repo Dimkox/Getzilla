@@ -196,7 +196,26 @@
         "scripts/getzilla_verify.py",
         "scripts/getzilla_gate.py",
         "scripts/getzilla_route.py",
-        "scripts/getzilla_approve.py"
+        "scripts/getzilla_approve.py",
+        ".getzilla/config/policy.json",
+        ".getzilla/getzilla/enforcement.py",
+        ".getzilla/getzilla/policy.py",
+        ".getzilla/getzilla/_policy_legacy.py",
+        ".getzilla/getzilla/completion.py",
+        ".getzilla/getzilla/claim_check.py",
+        ".getzilla/getzilla/review_snapshot.py",
+        ".getzilla/getzilla/review_source.py",
+        ".getzilla/getzilla/*_evidence.py",
+        ".getzilla/getzilla/live_acceptance.py",
+        ".getzilla/getzilla/architecture_fitness.py",
+        ".getzilla/getzilla/criterion_tests.py",
+        ".getzilla/getzilla/factory_tests.py",
+        ".getzilla/getzilla/security_opengrep.py",
+        ".getzilla/getzilla/security_osv_*.py",
+        ".getzilla/getzilla/known_vulns.py",
+        ".getzilla/getzilla/supply_chain.py",
+        ".getzilla/getzilla/expanded_security.py",
+        ".getzilla/getzilla/code_graph/**"
       ]
     },
     {
@@ -206,7 +225,44 @@
         "**/*cost_guard*",
         "**/*task_budget*",
         "**/*economics_*",
-        ".getzilla/config/cost-providers.json"
+        ".getzilla/config/cost-providers.json",
+        ".getzilla/getzilla/openai_model_request.py"
+      ]
+    },
+    {
+      "id": "SUPPLY_CHAIN",
+      "risk": "medium",
+      "paths": [
+        ".getzilla/config/license-exception-inputs/**",
+        ".getzilla/templates/**",
+        ".getzilla/optional-modules/**",
+        ".getzilla/managed-components.json",
+        ".getzilla/config/install-baseline-*.json",
+        ".getzilla/config/ci-image*",
+        ".getzilla/config/*requirements*.txt",
+        ".getzilla/config/toolchain.json",
+        ".getzilla/config/managed.json",
+        ".getzilla/config/skill-catalog.json",
+        ".getzilla/config/*.lock",
+        ".getzilla/getzilla/updater.py",
+        ".getzilla/getzilla/release_transport.py",
+        ".getzilla/getzilla/install_baseline.py",
+        ".getzilla/getzilla/baseline*.py",
+        ".getzilla/getzilla/platform_install.py",
+        ".getzilla/getzilla/managed_*.py",
+        ".getzilla/getzilla/toolchain.py",
+        ".getzilla/getzilla/*_releases.py"
+      ]
+    },
+    {
+      "id": "ISOLATION",
+      "risk": "medium",
+      "paths": [
+        ".getzilla/getzilla/skill_sandbox.py",
+        ".getzilla/getzilla/worktree_safety.py",
+        ".getzilla/getzilla/native_*.py",
+        ".getzilla/getzilla/observation_privacy.py",
+        ".getzilla/getzilla/writer_roles.py"
       ]
     }
   ],
@@ -263,7 +319,9 @@
         "SPEND",
         "GATE",
         "CONTROL_PLANE",
-        "RISK_POLICY"
+        "RISK_POLICY",
+        "SUPPLY_CHAIN",
+        "ISOLATION"
       ]
     },
     "data": {
