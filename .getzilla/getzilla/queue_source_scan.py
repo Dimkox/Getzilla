@@ -1,7 +1,7 @@
 """Changed-source queue delta scan; fitness owns canonical primitives and state."""
 from __future__ import annotations
 
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from .architecture_diff import ArchitectureDiff
 
 
@@ -23,7 +23,9 @@ def _new_queue_sources(
         head_cache = _fitness_owner._queue_module_inventory(root, diff, "head", source_roots)
     with _fitness_owner.diagnostics.span('arch-queue-inventory-base', stage='action'):
         base_cache = _fitness_owner._queue_module_inventory(root, diff, "base", source_roots)
-    for path in _fitness_owner._queue_subject_paths(diff):
+    for path in _fitness_owner._python_paths(diff):
+        if "tests" in path.split("/")[:-1] or PurePosixPath(path).name.startswith("test_"):
+            continue
         side = "head"
         stage = "resolve_package"
         try:
@@ -77,15 +79,13 @@ def _new_queue_sources(
                     causes.append((path, 'base', 'classify', 'complete_empty_head', 'fitness'))
                     continue
             stage = 'compare'
-            delta = set(head.signals) - set(base.signals)
+            delta = set(head.signals).difference(base.signals)
             if delta:
                 changed_signals.update(f"{path}:{signal}" for signal in delta)
                 outcome = head.state if head.state in {"unsupported", "resolved", "not_queue"} else "unknown"
                 causes.append((path, "head", "classify", "returned_queue_signal", outcome))
-                if head.state == "unsupported":
-                    unsupported.append(path)
-                else:
-                    applicable.append(path)
+                affected = unsupported if head.state == "unsupported" else applicable
+                affected.append(path)
         except _fitness_owner.ArchitectureError as exc:
             if exc.code == "limit":
                 limits.append((path, side, _fitness_owner._queue_limit_text(exc)))

@@ -16,7 +16,7 @@ import unittest
 from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import call, patch
 
 from tests.test_architecture_model import _json_schema, _rules, _system
 
@@ -1390,11 +1390,14 @@ class ArchitectureFitnessTests(unittest.TestCase):
                 repo, base = self._repo(system=system, rules=rules)
                 repo.write_text(path, queue_source)
                 head = repo.commit("add queue source")
-                report = self._evaluate(repo, base, head)
+                with patch.object(FIT, "_source_span", wraps=FIT._source_span) as source_spans:
+                    report = self._evaluate(repo, base, head)
                 result = self._results(report)["background_job"]
                 expected_status = "unsupported" if is_product else "not_applicable"
                 self.assertEqual(result.status, expected_status)
-                self.assertEqual(path in result.applicability.scanned_scope, is_product)
+                self.assertEqual(call(path, "head", "read") in source_spans.call_args_list, is_product)
+                if is_product:
+                    self.assertIn(path, result.applicability.scanned_scope)
                 self.assertEqual("new_queue" in report.triggers, is_product)
 
     def test_source_only_queue_signals_fail_background_fitness(self) -> None:
