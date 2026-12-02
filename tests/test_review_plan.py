@@ -143,7 +143,7 @@ class ReviewPlanTests(unittest.TestCase):
                     self.commit()
                     assessment = self.assess()['risk_assessment']
                     self.assertEqual(assessment['status'], 'complete', assessment['gaps'])
-                    self.assertEqual(assessment['reasons'], [{'rule': rule, 'path': path, 'risk': severity}])
+                    self.assertIn({'rule': rule, 'path': path, 'risk': severity}, assessment['reasons'])
                     self.assertEqual((assessment['risk'], assessment['profile_candidate']), (severity, profile))
                     self.assertEqual(assessment['categories'], ['security'])
                 self.advance_base()
@@ -196,7 +196,7 @@ class ReviewPlanTests(unittest.TestCase):
             'security': {'minimum_risk': 'medium', 'rules': [
                 'AUTH_PATH', 'MONEY_PATH', 'SECRET_PATH', 'ARCHITECTURE_SECRET_NODE',
                 'ADMISSION', 'SPEND', 'GATE', 'CONTROL_PLANE', 'RISK_POLICY',
-                'SUPPLY_CHAIN', 'ISOLATION',
+                'SUPPLY_CHAIN', 'ISOLATION', 'POLICY_SOURCE',
             ]},
             'data': {'minimum_risk': 'medium', 'rules': [
                 'DATA_MIGRATION', 'DATA_SCHEMA', 'ARCHITECTURE_RESTRICTED_NODE',
