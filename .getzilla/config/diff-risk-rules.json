@@ -132,7 +132,9 @@
         ".getzilla/config/license-exception-inputs/factory-source-delivery-v1/vendor/psycopg-3.3.4/pyproject.toml",
         ".getzilla/config/license-exception-inputs/factory-source-delivery-v1/vendor/psycopg-3.3.4/setup.cfg",
         ".getzilla/getzilla/agent_setup.py",
-        ".getzilla/runtime/.gitignore"
+        ".getzilla/runtime/.gitignore",
+        ".getzilla/getzilla/hook_health.py",
+        ".getzilla/getzilla/trust_ci_setup.py"
       ]
     },
     {
@@ -221,7 +223,8 @@
         ".getzilla/getzilla/supply_chain.py",
         ".getzilla/getzilla/expanded_security.py",
         ".getzilla/getzilla/code_graph/**",
-        ".getzilla/getzilla/opengrep_contract.py"
+        ".getzilla/getzilla/opengrep_contract.py",
+        ".getzilla/getzilla/release_state.py"
       ]
     },
     {
@@ -269,7 +272,9 @@
         ".getzilla/config/retire-baseline-*.txt",
         ".getzilla/config/optional-modules.json",
         ".getzilla/config/vendored-source-catalog.json",
-        ".getzilla/config/ci-image-blobs/**"
+        ".getzilla/config/ci-image-blobs/**",
+        ".getzilla/getzilla/security_oci_transport.py",
+        ".getzilla/getzilla/security_action_npm_fetch.py"
       ]
     },
     {
