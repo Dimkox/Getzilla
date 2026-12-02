@@ -325,6 +325,7 @@ class CheckedOpenApiContractTests(unittest.TestCase):
             "NativeSpecV1": "change-spec-v1.schema.json",
             "NativeSpecV2": "change-spec.schema.json",
             "WorkflowGraph": "workflow-task-graph-v1.schema.json",
+            "WorkflowGraphV2": "workflow-task-graph-v2.schema.json",
             "WorkflowSource": "workflow-source-v1.schema.json",
         }
         for name, filename in owners.items():

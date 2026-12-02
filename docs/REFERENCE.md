@@ -421,6 +421,7 @@ For a fresh clone, bootstrap state comes from `START_HERE.md` / `PROJECT_STATE.j
 - [`schemas/change-spec.schema.json`](../schemas/change-spec.schema.json)
 - [workflow source schema](../schemas/workflow-source-v1.schema.json)
 - [workflow task graph schema](../schemas/workflow-task-graph-v1.schema.json)
+- [Workflow task graph v2](../schemas/workflow-task-graph-v2.schema.json) is emitted when a graph binds an adapter source. Keep a copy of the active graph and review receipts before rollback. The v1 reader will refuse a v2 graph. Restore the matching v1 source and graph through normal publication, or recompile from unchanged v1-compatible inputs. Do not relabel v2 evidence as v1. Adapter-bound publication can return `workspace_lease_required` until the task has a current workspace lease.
 - [workflow convergence report schema](../schemas/workflow-convergence-report-v1.schema.json)
 - [architecture model](../architecture/system.yaml)
 - [architecture rules](../architecture/rules.yaml)

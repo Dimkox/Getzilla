@@ -930,7 +930,7 @@ def _compile_task_graph(
             f"task criterion coverage mismatch: unknown={sorted(unknown)} missing={sorted(missing)}", code="coverage"
         )
     graph: dict[str, Any] = {
-        "schema_version": 1,
+        "schema_version": 2 if any("adapter_source" in task for task in interim) else 1,
         "change_id": change_id,
         "source_manifest_digest": bundle.manifest_digest,
         "write_agent": writer,
@@ -962,7 +962,7 @@ def validate_task_graph(graph: Any) -> dict[str, Any]:
         "tasks",
         "graph_digest",
     }
-    if not isinstance(graph, dict) or set(graph) != required or graph.get("schema_version") != 1:
+    if not isinstance(graph, dict) or set(graph) != required or type(graph.get("schema_version")) is not int or graph["schema_version"] not in (1, 2):
         raise WorkflowArtifactError("task graph has an invalid closed shape", code="graph-schema")
     _bounded_text(graph.get("change_id"), "change_id", minimum=3, maximum=128)
     _bounded_text(graph.get("write_agent"), "write_agent", maximum=MAX_AGENT_LENGTH)
@@ -1045,9 +1045,11 @@ def validate_task_graph(graph: Any) -> dict[str, Any]:
         if "adapter_source" in task:
             adapter_sources += 1
             _validate_adapter_source(task["adapter_source"])
-            if adapter_sources > 1 or task["source_status"] != "pending" or not covers or enrichment:
+            if graph["schema_version"] != 2 or adapter_sources > 1 or task["source_status"] != "pending" or not covers or enrichment:
                 raise WorkflowArtifactError("adapter source task is invalid or duplicate", code="graph-schema")
         aggregate += len(dependencies) + len(covers) + len(files) + len(interfaces)
+    if graph["schema_version"] == 2 and adapter_sources != 1:
+        raise WorkflowArtifactError("version 2 requires one adapter source task", code="graph-schema")
     if aggregate > MAX_TASK_REFERENCES:
         raise WorkflowArtifactError("task graph aggregate reference limit exceeded", code="graph-schema")
     if any(dependency not in task_ids for task in tasks for dependency in task["depends_on"]):

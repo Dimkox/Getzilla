@@ -137,6 +137,7 @@ class PublicationTests(unittest.TestCase):
             write_tasks(legacy)
             code, legacy_output = _run_cli_process(str(root), compile_args)
             self.assertEqual(code, 0, legacy_output)
+            self.assertEqual(json.loads(legacy_output)["graph"]["schema_version"], 1)
             self.assertNotIn('adapter_source', json.loads(legacy_output)['graph']['tasks'][0])
             write_tasks(task)
             args = [*compile_args, '--write', '--expected-digest', '0' * 64]
@@ -197,6 +198,7 @@ class PublicationTests(unittest.TestCase):
             code, output = _run_cli_process(str(root), args)
             self.assertEqual(code, 0, output)
             graph = json.loads(output)['graph']
+            self.assertEqual(graph["schema_version"], 2)
             node, = graph['tasks']
             binding = node['adapter_source']
             self.assertEqual(binding['candidate_id'], candidate['candidate_id'])
