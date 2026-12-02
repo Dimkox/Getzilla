@@ -1,7 +1,9 @@
 """The small-change lane is admitted from complete source evidence, never task wording."""
 from __future__ import annotations
+import json
 import sys
 import os
+import subprocess
 import tempfile
 import unittest
 from unittest.mock import patch
@@ -97,16 +99,24 @@ class LightLaneTests(unittest.TestCase):
         self.assertFalse(inspect_light_diff(self.root, [self.base], risk='low', complete=True)['admitted'])
 
 class LightLaneVerificationTests(unittest.TestCase):
+    def verify_fast(self, root):
+        result = subprocess.run(
+            [sys.executable, str(ROOT / 'scripts/getzilla_verify.py'), '--mode', 'fast', '--no-record', '--json'],
+            cwd=root, capture_output=True, text=True, encoding='utf-8', check=False,
+        )
+        self.assertTrue(result.stdout, result.stderr)
+        report = json.loads(result.stdout)
+        self.assertEqual(result.returncode, 0 if report['status'] == 'pass' else 1, result.stderr)
+        return report
+
     def test_escalation_authorizes_the_required_reviewers_without_changing_writer(self):
         from getzilla.agent_lifecycle import start_agent
-        from getzilla.policy import evaluate_pre_tool
         from getzilla.router import build_route
         from getzilla.state import get_active_route
-        from tests._support import activate_owned_route
-        from getzilla.verification import verify
-        from tests._support import project_copy
+        from tests._support import activate_owned_route, project_copy, run_hook
         for path, content, reason in [('app.py', 'value = 1\n' * 51, 'code_line_limit_exceeded'),
-                                      ('.getzilla/getzilla/verification_fixture.py', 'value = 1\n', 'risk_requires_full_lane')]:
+                                      ('.getzilla/getzilla/verification_fixture.py', 'value = 1\n',
+                                       'risk_requires_full_lane')]:
             with self.subTest(path=path), project_copy(git=True) as root:
                 base = git(root, 'rev-parse', 'HEAD')
                 git(root, 'update-ref', 'refs/remotes/origin/main', base)
@@ -119,7 +129,7 @@ class LightLaneVerificationTests(unittest.TestCase):
                 source.write_text(content)
                 git(root, 'add', '.')
                 git(root, 'commit', '-qm', 'change requiring full review')
-                report = verify(root, mode='fast', record=False)
+                report = self.verify_fast(root)
                 self.assertEqual(report['light_diff']['reason'], reason)
                 self.assertFalse(report['light_diff']['admitted'])
                 current = get_active_route(root)
@@ -128,9 +138,12 @@ class LightLaneVerificationTests(unittest.TestCase):
                 self.assertTrue(set(original['allowed_agents']) <= set(current['allowed_agents']))
                 self.assertEqual(current['review_agents'], ['code_reviewer', 'security_reviewer'] if path.startswith('.getzilla/') else ['code_reviewer'])
                 reviewer = 'security_reviewer' if path.startswith('.getzilla/') else 'code_reviewer'
-                allowed, refusal = evaluate_pre_tool(root, {'tool_name': 'Agent',
-                    'tool_input': {'agent_type': reviewer}})
-                self.assertTrue(allowed, refusal)
+                code, decision, stderr = run_hook(root, 'pre_tool_use.py', {
+                    'cwd': str(root), 'session_id': current['session_id'],
+                    'tool_name': 'Agent', 'tool_input': {'agent_type': reviewer},
+                })
+                self.assertEqual(code, 0, stderr)
+                self.assertEqual(decision.get('decision'), 'allow', decision)
                 self.assertEqual(start_agent(root, 'test-review', reviewer)['lifecycle'], 'running')
 
     def test_fast_verifier_admits_small_code_without_package_then_restores_full_floor(self):
@@ -140,9 +153,7 @@ class LightLaneVerificationTests(unittest.TestCase):
     def test_light_diff_needs_no_package_but_missing_security_still_blocks_verification(self):
         from getzilla.router import build_route
         from getzilla.state import get_active_route
-        from tests._support import activate_owned_route
-        from getzilla.verification import verify
-        from tests._support import project_copy
+        from tests._support import activate_owned_route, project_copy
         with project_copy(git=True, verification_fixture=True) as root:
             (root / 'requirements.txt').write_text('jinja2==2.11.0\n', encoding='utf-8', newline='\n')
             git(root, 'add', 'requirements.txt')
@@ -161,7 +172,7 @@ class LightLaneVerificationTests(unittest.TestCase):
             git(root, 'commit', '-qm', 'small code and regression')
             missing_data = str(root / '.getzilla/runtime/missing-security-data')
             with patch.dict(os.environ, {'GETZILLA_SECURITY_DB': missing_data, 'GETZILLA_OSV_DB': missing_data}):
-                report = verify(root, mode='fast', record=False)
+                report = self.verify_fast(root)
             self.assertTrue(report['light_diff']['admitted'], report['light_diff'])
             self.assertEqual(report['status'], 'fail', report['checks'])
             self.assertEqual(next(item for item in report['checks'] if item['name'] == 'quality-gate')['status'], 'fail')
@@ -171,7 +182,7 @@ class LightLaneVerificationTests(unittest.TestCase):
             (root / 'app.py').write_text('def greeting():\n    return "hello"\n' + 'value = 1\n' * 51)
             git(root, 'add', '.')
             git(root, 'commit', '-qm', 'larger successor')
-            report = verify(root, mode='fast', record=False)
+            report = self.verify_fast(root)
             self.assertFalse(report['light_diff']['admitted'])
             self.assertEqual(get_active_route(root)['required_evidence'], ['verification', 'code_review'])
             self.assertEqual(report['status'], 'fail')
