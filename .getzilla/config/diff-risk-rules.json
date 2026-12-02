@@ -243,6 +243,7 @@
       "risk": "medium",
       "paths": [
         ".getzilla/config/license-exception-inputs/**",
+        ".getzilla/config/license-policy.json",
         ".getzilla/templates/**",
         ".getzilla/optional-modules/**",
         ".getzilla/managed-components.json",

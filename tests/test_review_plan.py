@@ -86,6 +86,21 @@ class ReviewPlanTests(unittest.TestCase):
                 self.base = git(self.root, 'rev-parse', 'HEAD')
                 git(self.root, 'update-ref', 'refs/remotes/origin/main', self.base)
 
+    def test_license_policy_only_change_requires_security_review(self):
+        path = '.getzilla/config/license-policy.json'
+        self.write(path, '{}\n')
+        self.commit()
+        self.advance_base()
+        self.write(path, '{"fixture": true}\n')
+        self.commit()
+        self.route()
+        result = self.reconcile()
+        assessment = result['risk_assessment']
+        self.assertEqual(assessment['status'], 'complete')
+        self.assertEqual(assessment['risk'], 'medium')
+        self.assertIn({'rule': 'SUPPLY_CHAIN', 'path': path, 'risk': 'medium'}, assessment['reasons'])
+        self.assertEqual(result['review_agents'], ['code_reviewer', 'security_reviewer'])
+
     def test_matrix_paths_select_exact_risk_and_security_audit(self):
         zones = {
             'ADMISSION': (
