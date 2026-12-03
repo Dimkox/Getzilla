@@ -636,7 +636,7 @@ class SourceWorkflowSmokeTests(unittest.TestCase):
     @unittest.skipUnless(importlib.util.find_spec('yaml'), 'PyYAML is not installed')
     def test_macos_installer_runs_once_and_gates_the_aggregate_with_every_shard(self) -> None:
         import yaml
-        workflow = yaml.safe_load((ROOT / ci_gate.SOURCE_WORKFLOW_PATH).read_text(encoding='utf-8'))
+        workflow = yaml.safe_load((ROOT / '.github/workflows/getzilla-macos.yml').read_text(encoding='utf-8'))
         jobs = workflow['jobs']
         install_steps = [step['name'] for step in jobs['macos-install']['steps']]
         self.assertIn('Installer from this commit (non-interactive, no agent)', install_steps)
@@ -661,6 +661,7 @@ class SourceWorkflowSmokeTests(unittest.TestCase):
     def test_every_test_module_runs_in_exactly_one_linux_and_one_macos_shard(self) -> None:
         import yaml
         jobs = yaml.safe_load((ROOT / ci_gate.SOURCE_WORKFLOW_PATH).read_text(encoding='utf-8'))['jobs']
+        jobs.update(yaml.safe_load((ROOT / '.github/workflows/getzilla-macos.yml').read_text())['jobs'])
         modules = sorted(path.relative_to(ROOT).as_posix() for path in (ROOT / 'tests').rglob('test*.py'))
         anchors = modules[:4]
         with tempfile.TemporaryDirectory() as directory:
@@ -794,6 +795,7 @@ class SourceWorkflowSmokeTests(unittest.TestCase):
         import yaml
 
         workflow = yaml.safe_load((ROOT / ci_gate.SOURCE_WORKFLOW_PATH).read_text(encoding='utf-8'))
+        workflow['jobs'].update(yaml.safe_load((ROOT / '.github/workflows/getzilla-macos.yml').read_text())['jobs'])
         for job_name in ('windows', 'macos-install'):
             job = workflow['jobs'][job_name]
             step = next(item for item in job['steps'] if item['name'].startswith('Hooks and CLI smoke'))
