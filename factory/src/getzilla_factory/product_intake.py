@@ -1,0 +1,154 @@
+"""Normalize fixture-supplied product intent and retain original source evidence."""
+
+from dataclasses import dataclass
+import hashlib
+import json
+import re
+
+from .contracts import ContractError, ID, canonical_json
+
+
+_GROUPS = {"AC": "acceptance_criteria", "INV": "invariants", "FORBID": "forbidden_outcomes"}
+_FACT_ID = re.compile(r"(?:FACT|AC|INV|FORBID)-[0-9]{2,6}")
+_LOCATOR = re.compile(r"L([1-9][0-9]{0,6})")
+_MAX_DOCUMENTS = 32
+_MAX_ITEMS = 512
+_MAX_SOURCE_BYTES = 2 * 1024 * 1024
+
+
+@dataclass(frozen=True)
+class ProductIntent:
+    """An immutable normalized snapshot for later independent comparison."""
+
+    _snapshot: bytes
+
+    def to_dict(self):
+        return json.loads(self._snapshot)
+
+
+def _record(value, fields, label):
+    if not isinstance(value, dict) or set(value) != fields:
+        raise ContractError("invalid_intake_record", label)
+    return value
+
+
+def _text(value, label, maximum=4096):
+    if not isinstance(value, str) or not value.strip() or len(value) > maximum:
+        raise ContractError("invalid_intake_text", label)
+    try:
+        if len(value.encode("utf-8")) > maximum:
+            raise ContractError("invalid_intake_text", label)
+    except UnicodeEncodeError as error:
+        raise ContractError("invalid_intake_text", label) from error
+    return value
+
+
+def _id(value, label):
+    if not ID.fullmatch(_text(value, label, 128)):
+        raise ContractError("invalid_intake_id", label)
+    return value
+
+
+def _items(value, label, maximum=_MAX_ITEMS):
+    if not isinstance(value, list) or len(value) > maximum:
+        raise ContractError("invalid_intake_items", label)
+    return value
+
+
+def _unique_add(index, key, value, code):
+    if key in index:
+        raise ContractError(code, key)
+    index[key] = value
+
+
+def _documents(rows):
+    documents = {}
+    total = 0
+    for row in _items(rows, "documents", _MAX_DOCUMENTS):
+        _record(row, {"id", "version", "content", "sha256"}, "document")
+        document_id = _id(row["id"], "document")
+        version = _id(row["version"], "version")
+        content = _text(row["content"], "document content", _MAX_SOURCE_BYTES).encode("utf-8")
+        total += len(content)
+        if total > _MAX_SOURCE_BYTES:
+            raise ContractError("source_bundle_limit")
+        digest = hashlib.sha256(content).hexdigest()
+        if row["sha256"] != digest:
+            raise ContractError("source_digest_mismatch", document_id)
+        metadata = {"document_id": document_id, "version": version, "sha256": digest}
+        _unique_add(documents, document_id, (metadata, content.decode("utf-8").splitlines()), "duplicate_document")
+    return documents
+
+
+def _facts(rows, documents):
+    facts = {}
+    for row in _items(rows, "facts"):
+        _record(row, {"id", "document_id", "locator"}, "fact")
+        fact_id = _id(row["id"], "fact")
+        if not _FACT_ID.fullmatch(fact_id):
+            raise ContractError("invalid_fact_id", fact_id)
+        document = documents.get(_id(row["document_id"], "document"))
+        if document is None:
+            raise ContractError("unknown_fact_document", fact_id)
+        metadata, lines = document
+        locator = _LOCATOR.fullmatch(_text(row["locator"], "locator", 8))
+        if locator is None or int(locator[1]) > len(lines):
+            raise ContractError("invalid_fact_locator", fact_id)
+        statement = _text(lines[int(locator[1]) - 1], "source statement")
+        fact = {"id": fact_id, "statement": statement, "source": {**metadata, "locator": row["locator"]}}
+        _unique_add(facts, fact_id, fact, "duplicate_fact")
+    return facts
+
+
+def _descriptions(rows, label, extra=frozenset()):
+    result = {}
+    for row in _items(rows, label):
+        _record(row, {"id", "statement"} | extra, label)
+        key = _id(row["id"], label)
+        _text(row["statement"], label)
+        _unique_add(result, key, row.copy(), "duplicate_intake_id")
+    return list(result.values())
+
+
+def normalize_product_intent(bundle, context, *, previous: ProductIntent | None = None) -> ProductIntent:
+    """Keep hard requirements derived from located facts, outside author context."""
+    _record(bundle, {"goal", "documents", "facts"}, "bundle")
+    _record(context, {"outcome", "users", "scenarios", "delivery_target", "assumptions"}, "context")
+    documents = _documents(bundle["documents"])
+    facts = _facts(bundle["facts"], documents)
+    groups = {name: [] for name in _GROUPS.values()}
+    for key, fact in facts.items():
+        group = _GROUPS.get(key.split("-", 1)[0])
+        if group is not None:
+            groups[group].append(fact)
+    if previous is not None:
+        if not isinstance(previous, ProductIntent):
+            raise ContractError("invalid_previous_intent")
+        earlier = previous.to_dict()
+        for name, retained in groups.items():
+            missing = {row["id"] for row in earlier[name]} - {row["id"] for row in retained}
+            if missing:
+                raise ContractError("missing_hard_requirement", ",".join(sorted(missing)))
+
+    assumptions = _descriptions(context["assumptions"], "assumptions", {"fact_id", "reversal"})
+    for assumption in assumptions:
+        fact_id = _id(assumption["fact_id"], "assumption fact")
+        if fact_id not in facts:
+            raise ContractError("unknown_assumption_fact", fact_id)
+        if not fact_id.startswith("FACT-"):
+            raise ContractError("assumption_on_hard_requirement", fact_id)
+        _text(assumption["reversal"], "assumption reversal")
+
+    result = {
+        "goal": _text(bundle["goal"], "goal"),
+        "outcome": _text(context["outcome"], "outcome"),
+        "users": [_text(user, "user") for user in _items(context["users"], "users")],
+        "scenarios": _descriptions(context["scenarios"], "scenarios"),
+        "delivery_target": _text(context["delivery_target"], "delivery target"),
+        "facts": list(facts.values()),
+        "source_refs": [metadata for metadata, _ in documents.values()],
+        "assumptions": assumptions,
+        "owner_decisions": [],
+        **groups,
+    }
+    return ProductIntent(canonical_json(result))
