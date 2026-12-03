@@ -152,3 +152,95 @@ class ProductIntakeTests(unittest.TestCase):
                         self.normalize()
                 finally:
                     target[key] = original
+
+    def test_independent_inventory_accepts_exact_facts_in_any_order(self):
+        intent = product_intake.normalize_product_intent(self.bundle, self.context)
+        observed = [
+            {"id": "requirements", "version": "rev-2", "content": self.document["content"],
+             "sha256": self.document["sha256"]},
+        ]
+        observations = [
+            {"id": fact_id, "document_id": "requirements", "locator": f"L{line}"}
+            for line, fact_id in ((5, "FACT-05"), (4, "FORBID-009"), (3, "INV-002"),
+                                  (2, "AC-007"), (1, "FACT-04"))
+        ]
+        product_intake.verify_source_inventory(intent, observed, observations)
+
+    def test_independent_inventory_rejects_missing_fact_on_first_extraction(self):
+        observed_facts = [fact.copy() for fact in self.bundle["facts"]]
+        self.bundle["facts"].pop(3)
+        intent = product_intake.normalize_product_intent(self.bundle, self.context)
+        with self.assertRaisesRegex(ContractError, "source_inventory_mismatch: FORBID-009"):
+            product_intake.verify_source_inventory(intent, [self.document], observed_facts)
+
+    def test_independent_inventory_rejects_same_id_from_a_different_line(self):
+        observed_facts = [fact.copy() for fact in self.bundle["facts"]]
+        self.bundle["facts"][1]["locator"] = "L3"
+        intent = product_intake.normalize_product_intent(self.bundle, self.context)
+        with self.assertRaisesRegex(ContractError, "source_inventory_mismatch: AC-007"):
+            product_intake.verify_source_inventory(intent, [self.document], observed_facts)
+
+    def test_independent_inventory_rejects_stale_document_even_with_same_text(self):
+        intent = product_intake.normalize_product_intent(self.bundle, self.context)
+        observed = [{**self.document, "version": "rev-3"}]
+        with self.assertRaisesRegex(ContractError, "source_inventory_documents_mismatch"):
+            product_intake.verify_source_inventory(intent, observed, self.bundle["facts"])
+
+    def test_native_record_uses_verified_text_and_rejects_dropped_projection(self):
+        intent = product_intake.normalize_product_intent(self.bundle, self.context)
+        path = ".getzilla/runtime/changes/test/requirements.md"
+        source = {
+            "id": "source-ac", "uri": "native:" + path, "version": self.document["version"],
+            "sha256": self.document["sha256"],
+            "locator": {"kind": "lines", "path": path, "start": 2, "end": 2},
+        }
+        snapshot = {
+            "sources": [source],
+            "requirements": [{"id": "REQ-001", "source_id": "source-ac", "criterion_ids": ["AC-007"]}],
+            "spec": {
+                group: [{"id": row["id"], "statement": row["statement"]} for row in intent.to_dict()[group]]
+                for group in ("acceptance_criteria", "invariants", "forbidden_outcomes")
+            },
+        }
+        request = product_intake.verified_native_intake_request(
+            intent, [self.document], self.bundle["facts"], snapshot, path=path, event_id="record-1",
+        )
+        self.assertEqual(request["requirements"], self.document["content"])
+        self.assertEqual(request["event"], {"kind": "record", "id": "record-1"})
+        snapshot["sources"][0]["locator"]["end"] = 3
+        self.assertEqual(request["snapshot"]["sources"][0]["locator"]["end"], 2)
+        with self.assertRaisesRegex(ContractError, "native_criterion_source_mismatch: AC-007"):
+            product_intake.verified_native_intake_request(
+                intent, [self.document], self.bundle["facts"], snapshot, path=path, event_id="record-1",
+            )
+        snapshot["spec"]["forbidden_outcomes"].clear()
+        with self.assertRaisesRegex(ContractError, "native_requirement_projection_mismatch"):
+            product_intake.verified_native_intake_request(
+                intent, [self.document], self.bundle["facts"], snapshot, path=path, event_id="record-1",
+            )
+
+    def test_late_source_addition_preserves_previous_requirement_and_updates_affected_scenario(self):
+        checkout = {"id": "SCN-01", "statement": "Check the total before checkout.", "criterion_ids": ["AC-007"]}
+        receipt = {"id": "SCN-02", "statement": "Check the displayed receipt total.", "criterion_ids": ["AC-007"]}
+        self.context["scenarios"] = [checkout, receipt]
+        original = product_intake.normalize_product_intent(self.bundle, self.context)
+        content = "Show the same total on the receipt.\n"
+        self.bundle["documents"].append({
+            "id": "receipt-addon", "version": "rev-1", "content": content,
+            "sha256": hashlib.sha256(content.encode("utf-8")).hexdigest(),
+        })
+        self.bundle["facts"].append({"id": "AC-008", "document_id": "receipt-addon", "locator": "L1"})
+        receipt["criterion_ids"] = ["AC-007", "AC-008"]
+        revised = product_intake.normalize_product_intent(self.bundle, self.context, previous=original)
+        before, after = original.to_dict(), revised.to_dict()
+        self.assertEqual(after["acceptance_criteria"][0], before["acceptance_criteria"][0])
+        self.assertEqual(after["scenarios"][0], before["scenarios"][0])
+        self.assertEqual(after["scenarios"][1]["criterion_ids"], ["AC-007", "AC-008"])
+        self.assertEqual(after["acceptance_criteria"][1]["source"]["document_id"], "receipt-addon")
+
+    def test_scenario_rejects_duplicate_or_unknown_criterion(self):
+        for ids in (["AC-007", "AC-007"], ["AC-999"]):
+            with self.subTest(ids=ids):
+                self.context["scenarios"][0]["criterion_ids"] = ids
+                with self.assertRaisesRegex(ContractError, "invalid_scenario_criteria: SCN-01"):
+                    self.normalize()

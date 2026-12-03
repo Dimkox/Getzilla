@@ -310,7 +310,7 @@ def trace_requirement(root, criterion_id, delivery=None):
     tasks, graph_status = [],'not_run'
     graph = _json(root,package,'workflow/task-graph.json',missing=True)
     if graph is not None:
-        from .workflow_inputs import validate_task_graph,load_source_manifest,compile_task_graph
+        from .workflow_artifacts import validate_task_graph,load_source_manifest,compile_task_graph
         validate_task_graph(graph)
         bundle = load_source_manifest(root,package/'workflow/manifest.json')
         if graph != compile_task_graph(root,route['change_id'],bundle,route):

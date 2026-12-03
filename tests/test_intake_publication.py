@@ -49,6 +49,66 @@ class PublicationTests(unittest.TestCase):
     def publish(self, root, intent):
         return prepare_intake(root, intent, expected_cut_digest=None, expected_state_digest='0'*64)
 
+    def test_verified_text_product_intake_preserves_source_in_native_trace(self):
+        from getzilla.intake_publication import trace_requirement
+        from getzilla.workflow_artifacts import compile_task_graph, load_source_manifest
+        factory_source = Path(__file__).resolve().parents[1] / "factory" / "src"
+        with patch.object(sys, "path", [str(factory_source), *sys.path]):
+            from getzilla_factory.product_intake import normalize_product_intent, verified_native_intake_request
+
+        with project_copy(git=True) as root:
+            package, record = self.fixture(root)
+            source = record['snapshot']['sources'][0]
+            retention = record['snapshot']['spec']['acceptance_criteria'][0]
+            retention['statement'] = record['requirements'].strip()
+            document = {
+                'id': 'requirements', 'version': source['version'], 'sha256': source['sha256'],
+                'content': record['requirements'],
+            }
+            facts = [{'id': retention['id'], 'document_id': 'requirements', 'locator': 'L1'}]
+            intent = normalize_product_intent(
+                {'goal': 'Retain records.', 'documents': [document], 'facts': facts},
+                {'outcome': 'Preserve the retention period.', 'users': ['Operator'],
+                 'scenarios': [{'id': 'retention', 'statement': 'Check record retention.',
+                                'criterion_ids': [retention['id']]}],
+                 'delivery_target': 'repository', 'assumptions': []},
+            )
+            request = verified_native_intake_request(
+                intent, [document], facts, record['snapshot'],
+                path=(package / 'requirements.md').relative_to(root).as_posix(), event_id='record-text',
+            )
+            self.publish(root, request)
+            workflow_dir = package / "workflow"
+            workflow_dir.mkdir(exist_ok=True)
+            tasks_path = root / ".specify" / "specs" / "tasks.md"
+            tasks_path.parent.mkdir(parents=True, exist_ok=True)
+            task = {
+                "key": "retention", "title": "Retain records", "depends_on": [],
+                "covers": [retention["id"]], "files": ["src/retention.py"], "interfaces": ["retain_records()"],
+                "red": ["python3", "-m", "unittest", "tests.test_requirements_intake"],
+                "green": ["python3", "-m", "unittest", "tests.test_requirements_intake"],
+                "status": "pending",
+            }
+            tasks_path.write_text(f"<!-- AGB-TASK {json.dumps(task)} -->\n")
+            manifest = workflow_dir / "manifest.json"
+            manifest.write_text(json.dumps({"schema_version": 1, "sources": [{
+                "source_type": "spec-kit", "source_version": "1", "role": "tasks",
+                "path": tasks_path.relative_to(root).as_posix(),
+            }]}))
+            route = state.require_route_owner(root)
+            graph = compile_task_graph(root, route["change_id"], load_source_manifest(root, manifest), route)
+            (workflow_dir / "task-graph.json").write_text(json.dumps(graph))
+
+            scenario, = intent.to_dict()['scenarios']
+            self.assertEqual(scenario['id'], 'retention')
+            criterion_id, = scenario['criterion_ids']
+            trace = trace_requirement(root, criterion_id)
+            self.assertEqual(trace['task_ids'], [graph['tasks'][0]['task_id']])
+            self.assertEqual(trace['task_graph_status'], 'observed')
+            self.assertEqual(trace['requirement_ids'], ['REQ-001'])
+            self.assertEqual(trace['source_refs'][0]['sha256'], document['sha256'])
+            self.assertEqual(trace['source_refs'][0]['locator'], source['locator'])
+
     def supplemental_fixture(self, root):
         package, intent = self.fixture(root)
         path = 'source.diagram'
