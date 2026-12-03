@@ -55,7 +55,7 @@ class PublicationTests(unittest.TestCase):
 
     def exercise_verified_text_product_intake(self, root, *, adopted_requirements=None):
         from getzilla.intake_publication import trace_requirement
-        from getzilla.workflow_artifacts import compile_task_graph, load_source_manifest
+        from getzilla.workflow_artifacts import canonical_json, cas_write, compile_task_graph, load_source_manifest
         factory_source = Path(__file__).resolve().parents[1] / "factory" / "src"
         with patch.object(sys, "path", [str(factory_source), *sys.path]):
             from getzilla_factory.product_intake import normalize_product_intent, publish_product_intake, verified_native_intake_request
@@ -126,10 +126,14 @@ class PublicationTests(unittest.TestCase):
         tasks_path.parent.mkdir(parents=True, exist_ok=True)
         task = {
             "key": "retention", "title": "Retain records", "depends_on": [],
-            "covers": [retention["id"], "INV-001"], "files": ["src/retention.py"], "interfaces": ["retain_records()"],
+            "covers": [retention["id"]], "files": ["src/retention.py"], "interfaces": ["retain_records()"],
             "red": ["python3", "-m", "unittest", "tests.test_requirements_intake"],
             "green": ["python3", "-m", "unittest", "tests.test_requirements_intake"],
             "status": "pending",
+        }
+        delivery_task = {
+            **task, "key": "delivery", "title": "Check record identity", "covers": ["INV-001"],
+            "depends_on": ["retention"], "files": ["src/delivery.py"], "interfaces": ["check_identity()"],
         }
         audit_task = {
             **task, "key": "audit", "title": "Check the deletion rule", "covers": ["FORBID-001"],
@@ -138,7 +142,7 @@ class PublicationTests(unittest.TestCase):
 
         def write_tasks(retention_task):
             tasks_path.write_text("".join(
-                f"<!-- AGB-TASK {json.dumps(item)} -->\n" for item in (retention_task, audit_task)
+                f"<!-- AGB-TASK {json.dumps(item)} -->\n" for item in (retention_task, delivery_task, audit_task)
             ), encoding="utf-8")
 
         write_tasks(task)
@@ -222,6 +226,11 @@ class PublicationTests(unittest.TestCase):
         self.assertEqual(after["scenario_tasks"], {"retention": [amended_ids["retention"]]})
         self.assertNotEqual(amended_ids["retention"], task_ids["retention"])
         self.assertEqual(amended_ids["audit"], task_ids["audit"])
+        downstream = next(row for row in after["graph"]["tasks"] if row["key"] == "delivery")
+        self.assertEqual(downstream["depends_on"], [amended_ids["retention"]])
+        old_graph_digest = hashlib.sha256(stored_graph.read_bytes()).hexdigest()
+        cas_write(root, route["change_id"], "task-graph.json", canonical_json(after["graph"]), old_graph_digest)
+        self.assertEqual(trace_requirement(root, criterion_id)["task_ids"], [amended_ids["retention"]])
         request["snapshot"]["sources"][0]["version"] = "3"
         request["event"]["id"] = "record-text-version-only"
         version_only = prepare_intake(root, request, cut_digest(latest["cut"]), latest["cut"]["M"])
