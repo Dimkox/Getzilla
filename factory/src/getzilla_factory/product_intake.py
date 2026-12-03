@@ -222,21 +222,28 @@ def verified_native_intake_request(
     if set(observed_hard_bindings) != hard_facts.keys():
         raise ContractError("native_hard_requirement_binding_mismatch")
 
-    for fact_id, fact in hard_facts.items():
-        line = int(fact["source"]["locator"][1:])
-        requirement = requirements.get(observed_hard_bindings[fact_id])
-        related = [row for row in requirements.values() if fact_id in row["criterion_ids"]]
-        is_criterion = fact_id.startswith("AC-")
-        if requirement is None or (is_criterion and requirement not in related):
-            raise ContractError("native_hard_requirement_binding_mismatch", fact_id)
-        bindings = [sources.get(row["source_id"]) for row in (related if is_criterion else [requirement])]
-        if any(
+    def verify_source(requirement, fact_id):
+        line = int(hard_facts[fact_id]["source"]["locator"][1:])
+        source = sources.get(requirement["source_id"])
+        if (
             source is None or source["uri"] != "native:" + path
             or source["version"] != document["version"] or source["sha256"] != document["sha256"]
             or source["locator"] != {"kind": "lines", "path": path, "start": line, "end": line}
-            for source in bindings
         ):
             raise ContractError("native_hard_requirement_source_mismatch", fact_id)
+
+    for fact_id, requirement_id in observed_hard_bindings.items():
+        requirement = requirements.get(requirement_id)
+        if requirement is None or (fact_id.startswith("AC-") and fact_id not in requirement["criterion_ids"]):
+            raise ContractError("native_hard_requirement_binding_mismatch", fact_id)
+        verify_source(requirement, fact_id)
+
+    directly_observed = set(observed_hard_bindings.values())
+    for requirement_id in sorted(requirements.keys() - directly_observed):
+        requirement = requirements[requirement_id]
+        for criterion_id in requirement["criterion_ids"]:
+            if criterion_id in hard_facts and criterion_id.startswith("AC-"):
+                verify_source(requirement, criterion_id)
 
     draft["product_intent_digest"] = intent.digest
     return {
