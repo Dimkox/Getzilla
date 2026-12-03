@@ -117,7 +117,12 @@ class PublicationTests(unittest.TestCase):
         }]}))
         route = state.require_route_owner(root)
         graph = compile_task_graph(root, route["change_id"], load_source_manifest(root, manifest), route)
-        (workflow_dir / "task-graph.json").write_text(json.dumps(graph))
+        stored_graph = workflow_dir / "task-graph.json"
+        legacy = compile_task_graph(root, route["change_id"], load_source_manifest(root, manifest), route,
+                                    _legacy_identity=True)
+        stored_graph.write_text(json.dumps(legacy))
+        self.assertEqual(trace_requirement(root, retention["id"])["task_ids"], [legacy["tasks"][0]["task_id"]])
+        stored_graph.write_text(json.dumps(graph))
 
         scenario, = intent.to_dict()['scenarios']
         self.assertEqual(scenario['id'], 'retention')

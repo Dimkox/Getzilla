@@ -741,10 +741,9 @@ def _has_path(graph: dict[str, set[str]], start: str, target: str) -> bool:
 
 
 def compile_task_graph(
-    root: Path, change_id: str, bundle: SourceBundle, route: dict[str, Any], *, schema_version: int = 2,
+    root: Path, change_id: str, bundle: SourceBundle, route: dict[str, Any], *,
+    stored_graph: dict[str, Any] | None = None, _legacy_identity: bool = False,
 ) -> dict[str, Any]:
-    if type(schema_version) is not int or schema_version not in (1, 2):
-        raise WorkflowArtifactError("unsupported task identity schema", code="graph-schema")
     writer, reviewers, _required_evidence = _validate_route(route)
     native = _load_native_spec(root, change_id)
     required_ids = sorted(
@@ -797,7 +796,8 @@ def compile_task_graph(
         stable_core = dict(raw, source_path=source.identity["path"], depends_on=sorted(dependencies),
                            covers=sorted(covers), files=sorted(files), interfaces=sorted(interfaces),
                            red=red, green=green, enrichment_required=sorted(enrichment))
-        if schema_version == 1:
+        stable_core.pop("status")
+        if _legacy_identity:
             stable_core = {name: stable_core[name] for name in
                            ("key", "title", "covers", "files", "interfaces", "enrichment_required")}
             stable_core["source_sha256"] = source.identity["sha256"]
@@ -874,7 +874,7 @@ def compile_task_graph(
             f"task criterion coverage mismatch: unknown={sorted(unknown)} missing={sorted(missing)}", code="coverage"
         )
     graph: dict[str, Any] = {
-        "schema_version": schema_version,
+        "schema_version": 1,
         "change_id": change_id,
         "source_manifest_digest": bundle.manifest_digest,
         "write_agent": writer,
@@ -883,6 +883,10 @@ def compile_task_graph(
     }
     graph["graph_digest"] = digest_without(graph, "graph_digest")
     validate_task_graph(graph)
+    if stored_graph is not None and stored_graph != graph:
+        legacy = compile_task_graph(root, change_id, bundle, route, _legacy_identity=True)
+        if legacy == stored_graph:
+            return legacy
     return graph
 
 
@@ -896,7 +900,7 @@ def validate_task_graph(graph: Any) -> dict[str, Any]:
         "tasks",
         "graph_digest",
     }
-    if not isinstance(graph, dict) or set(graph) != required or type(graph["schema_version"]) is not int or graph["schema_version"] not in (1, 2):
+    if not isinstance(graph, dict) or set(graph) != required or graph.get("schema_version") != 1:
         raise WorkflowArtifactError("task graph has an invalid closed shape", code="graph-schema")
     _bounded_text(graph.get("change_id"), "change_id", minimum=3, maximum=128)
     _bounded_text(graph.get("write_agent"), "write_agent", maximum=MAX_AGENT_LENGTH)
@@ -1336,7 +1340,7 @@ def validate_stored_workflow(
     stored_report = _load_stored(root, paths["report"])
     validate_task_graph(stored_graph)
     validate_convergence_report(stored_report)
-    compiled = compile_task_graph(root, change_id, bundle, route, schema_version=stored_graph["schema_version"])
+    compiled = compile_task_graph(root, change_id, bundle, route, stored_graph=stored_graph)
     recomputed = converge(
         root,
         change_id,
