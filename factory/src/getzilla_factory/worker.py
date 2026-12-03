@@ -7,7 +7,8 @@ from math import isfinite
 from threading import Event
 
 from .execution_contracts import ExecutionSelectionV1, TaskPacketV1
-from .models import Actor, ExecutionGrant, RunRole
+from .models import Actor, ExecutionGrant, LeaseGrant, RunRole
+from .recovery import ExecutionRecovery, ExecutionRecoveryCursor
 from .service import FactoryService
 from .workflow import WorkflowRejected
 
@@ -110,3 +111,44 @@ class FactoryWorker:
                 break
             waited = True
         return tuple(results)
+
+
+class WorkerProcess:
+    """Run bounded scheduling cycles with the existing recovery runner and lease renewal."""
+
+    def __init__(
+        self,
+        worker: FactoryWorker,
+        recovery: ExecutionRecovery,
+        dispatch: Callable[[ExecutionGrant, TaskPacketV1, Callable[[], LeaseGrant]], None],
+    ):
+        self.worker = worker
+        self.recovery = recovery
+        self.dispatch = dispatch
+        self.cursor: ExecutionRecoveryCursor | None = None
+
+    def _dispatch(self, grant: ExecutionGrant, packet: TaskPacketV1) -> None:
+        lease = grant.lease
+
+        def renew() -> LeaseGrant:
+            nonlocal lease
+            lease = self.worker.service.heartbeat(
+                lease, actor=self.worker.actor, now=self.worker.clock(),
+            )
+            return lease
+
+        renew()
+        self.dispatch(grant, packet, renew)
+
+    def cycle(self, stop_event: Event) -> tuple[WorkerStep, ...]:
+        if stop_event.is_set():
+            return ()
+        self.cursor = self.recovery.reconcile(cursor=self.cursor).cursor
+        return self.worker.run_until_idle(stop_event, dispatch=self._dispatch)
+
+    def run(self, stop_event: Event) -> None:
+        while not stop_event.is_set():
+            steps = self.cycle(stop_event)
+            if steps and steps[-1].transition == 'idle':
+                delay = max(0.0, (steps[-1].next_due_at - self.worker.clock()).total_seconds())
+                stop_event.wait(delay)

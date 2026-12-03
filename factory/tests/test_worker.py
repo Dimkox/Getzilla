@@ -161,3 +161,32 @@ class FactoryWorkerTests(unittest.TestCase):
         with self.assertRaises(FenceError):
             worker(service).run_until_idle(Event(), dispatch=provider)
         provider.assert_not_called()
+
+    def test_worker_cycle_recovers_with_separate_runner_and_renews_only_claims(self):
+        from getzilla_factory.worker import WorkerProcess
+
+        service = Mock(spec=FactoryService)
+        recovery = Mock()
+        initial_cursor = object()
+        recovery.reconcile.side_effect = [Mock(cursor=initial_cursor), Mock(cursor=None)]
+        candidate = WorkflowCandidate('a', GRANT.task_id, SNAPSHOT)
+        ready = dict(ready=['a'], blocked={}, snapshot_digest=SNAPSHOT)
+        idle = dict(ready=[], blocked={}, snapshot_digest=SNAPSHOT)
+        service.workflow_ready.side_effect = [ready, candidate, idle]
+        grant = Mock(lease=GRANT)
+        packet = object()
+        service.claim_execution.return_value = grant
+        service.execution_packet.return_value = packet
+        service.heartbeat.return_value = GRANT
+        dispatch = Mock(side_effect=lambda _grant, _packet, renew: renew())
+        process = WorkerProcess(worker(service, max_steps=1), recovery, dispatch)
+
+        process.cycle(Event())
+        process.cycle(Event())
+
+        self.assertEqual(recovery.reconcile.call_args_list, [call(cursor=None), call(cursor=initial_cursor)])
+        dispatch.assert_called_once()
+        self.assertEqual(dispatch.call_args.args[:2], (grant, packet))
+        self.assertEqual(service.heartbeat.call_args_list, [
+            call(GRANT, actor=WORKER, now=NOW), call(GRANT, actor=WORKER, now=NOW),
+        ])
