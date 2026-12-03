@@ -212,6 +212,9 @@ class StateMachineTests(_Case):
             run_adoption(plan, plan.plan_id, quiesced=True, home=ROOT, state_root=self.state)
 
         self.assertEqual(journal.load().state, 'INTEGRITY_VERIFIED')
+        with self.assertRaisesRegex(AdoptionError, 'PUBLISHED'):
+            abort_adoption(operation, state_root=self.state)
+        self.assertEqual(journal.load().state, 'INTEGRITY_VERIFIED')
         expected_head = git(self.target, 'rev-parse', 'HEAD').strip()
         parked = self.target.rename(self.base / 'parked')
         self.target.mkdir()
@@ -235,6 +238,23 @@ class StateMachineTests(_Case):
         self.assertEqual(receipt['state'], 'PUBLISHED_LOCAL')
         self.assertEqual(receipt['managed_commit'], expected_head)
         self.assertEqual(json.loads((journal.root / 'receipt.json').read_text()), receipt)
+
+    def test_resume_persists_missing_receipt_after_publication_checkpoint(self) -> None:
+        plan = plan_source(self.source, self.target, IngestPolicy())
+        operation = operation_id_for(plan.plan_id)
+        journal = Journal(self.state, operation)
+        with mock.patch.object(project_adoption, '_write_receipt', side_effect=KeyboardInterrupt):
+            with self.assertRaises(KeyboardInterrupt):
+                run_adoption(plan, plan.plan_id, quiesced=True, home=ROOT, state_root=self.state)
+
+        receipt_path = journal.root / 'receipt.json'
+        self.assertEqual(journal.load().state, 'PUBLISHED_LOCAL')
+        self.assertFalse(receipt_path.exists())
+        with mock.patch.object(project_adoption, 'rename_noreplace', side_effect=AssertionError('republished')):
+            receipt = resume_adoption(operation, quiesced=True, home=ROOT, state_root=self.state)
+        self.assertEqual(json.loads(receipt_path.read_text()), receipt)
+        with mock.patch.object(Journal, 'write_json', side_effect=AssertionError('rewrote receipt')):
+            self.assertEqual(resume_adoption(operation, quiesced=True, home=ROOT, state_root=self.state), receipt)
 
     def test_crash_after_each_transition_can_resume_or_abort(self) -> None:
         # Exercise the real installer and both ordinary files and owned baseline blobs
