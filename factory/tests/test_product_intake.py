@@ -136,3 +136,19 @@ class ProductIntakeTests(unittest.TestCase):
         self.context["assumptions"][0]["fact_id"] = "FORBID-009"
         with self.assertRaisesRegex(ContractError, "assumption_on_hard_requirement"):
             self.normalize()
+
+    def test_requires_located_sources_and_a_delivery_audience(self):
+        for target, key in (
+            (self.bundle, "documents"),
+            (self.bundle, "facts"),
+            (self.context, "users"),
+            (self.context, "scenarios"),
+        ):
+            with self.subTest(field=key):
+                original = target[key]
+                target[key] = []
+                try:
+                    with self.assertRaisesRegex(ContractError, f"invalid_intake_items: {key}"):
+                        self.normalize()
+                finally:
+                    target[key] = original

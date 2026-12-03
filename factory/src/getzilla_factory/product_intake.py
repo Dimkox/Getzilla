@@ -49,8 +49,8 @@ def _id(value, label):
     return value
 
 
-def _items(value, label, maximum=_MAX_ITEMS):
-    if not isinstance(value, list) or len(value) > maximum:
+def _items(value, label, maximum=_MAX_ITEMS, *, required=False):
+    if not isinstance(value, list) or len(value) > maximum or (required and not value):
         raise ContractError("invalid_intake_items", label)
     return value
 
@@ -64,7 +64,7 @@ def _unique_add(index, key, value, code):
 def _documents(rows):
     documents = {}
     total = 0
-    for row in _items(rows, "documents", _MAX_DOCUMENTS):
+    for row in _items(rows, "documents", _MAX_DOCUMENTS, required=True):
         _record(row, {"id", "version", "content", "sha256"}, "document")
         document_id = _id(row["id"], "document")
         version = _id(row["version"], "version")
@@ -82,7 +82,7 @@ def _documents(rows):
 
 def _facts(rows, documents):
     facts = {}
-    for row in _items(rows, "facts"):
+    for row in _items(rows, "facts", required=True):
         _record(row, {"id", "document_id", "locator"}, "fact")
         fact_id = _id(row["id"], "fact")
         if not _FACT_ID.fullmatch(fact_id):
@@ -100,9 +100,9 @@ def _facts(rows, documents):
     return facts
 
 
-def _descriptions(rows, label, extra=frozenset()):
+def _descriptions(rows, label, extra=frozenset(), *, required=False):
     result = {}
-    for row in _items(rows, label):
+    for row in _items(rows, label, required=required):
         _record(row, {"id", "statement"} | extra, label)
         key = _id(row["id"], label)
         _text(row["statement"], label)
@@ -111,7 +111,7 @@ def _descriptions(rows, label, extra=frozenset()):
 
 
 def normalize_product_intent(bundle, context, *, previous: ProductIntent | None = None) -> ProductIntent:
-    """Keep hard requirements derived from located facts, outside author context."""
+    """Normalize a fact inventory. Independent comparison must qualify its completeness."""
     _record(bundle, {"goal", "documents", "facts"}, "bundle")
     _record(context, {"outcome", "users", "scenarios", "delivery_target", "assumptions"}, "context")
     documents = _documents(bundle["documents"])
@@ -143,8 +143,8 @@ def normalize_product_intent(bundle, context, *, previous: ProductIntent | None 
     result = {
         "goal": _text(bundle["goal"], "goal"),
         "outcome": _text(context["outcome"], "outcome"),
-        "users": [_text(user, "user") for user in _items(context["users"], "users")],
-        "scenarios": _descriptions(context["scenarios"], "scenarios"),
+        "users": [_text(user, "user") for user in _items(context["users"], "users", required=True)],
+        "scenarios": _descriptions(context["scenarios"], "scenarios", required=True),
         "delivery_target": _text(context["delivery_target"], "delivery target"),
         "facts": list(facts.values()),
         "source_refs": [metadata for metadata, _ in documents.values()],
