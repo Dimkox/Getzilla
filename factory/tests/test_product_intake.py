@@ -254,6 +254,15 @@ class ProductIntakeTests(unittest.TestCase):
                 observed_requirements=observed_requirements,
                 observed_hard_bindings=observed_hard_bindings, path=path, event_id="record-1",
             )
+        snapshot["sources"][2]["locator"]["start"] = 4
+        extra = {**requirement, "id": "REQ-004", "source_id": "source-inv"}
+        snapshot["requirements"].append(extra)
+        observed_requirements.append(deepcopy(extra))
+        with self.assertRaisesRegex(ContractError, "native_hard_requirement_source_mismatch: AC-007"):
+            product_intake.verified_native_intake_request(
+                intent, [self.document], self.bundle["facts"], snapshot, observed_requirements=observed_requirements,
+                observed_hard_bindings=observed_hard_bindings, path=path, event_id="record-1",
+            )
         snapshot["spec"]["forbidden_outcomes"].clear()
         with self.assertRaisesRegex(ContractError, "native_requirement_projection_mismatch"):
             product_intake.verified_native_intake_request(
