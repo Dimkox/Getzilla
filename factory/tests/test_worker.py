@@ -90,7 +90,9 @@ class FactoryWorkerTests(unittest.TestCase):
         stop.wait.side_effect = [False, True]
         first = WorkflowCandidate('a', GRANT.task_id, SNAPSHOT)
         second = WorkflowCandidate('b', GRANT.run_id, SNAPSHOT)
-        ready = lambda key: dict(ready=[key], blocked={}, snapshot_digest=SNAPSHOT)
+        def ready(key):
+            return dict(ready=[key], blocked={}, snapshot_digest=SNAPSHOT)
+
         idle = dict(ready=[], blocked={}, snapshot_digest=SNAPSHOT)
         service.workflow_ready.side_effect = [idle, ready('a'), first, ready('b'), second, idle]
         service.claim_execution.side_effect = [Mock(lease=GRANT), Mock(lease=replace(GRANT, task_id=second.factory_task_id))]
