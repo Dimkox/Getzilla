@@ -54,7 +54,7 @@ class PublicationTests(unittest.TestCase):
         from getzilla.workflow_artifacts import compile_task_graph, load_source_manifest
         factory_source = Path(__file__).resolve().parents[1] / "factory" / "src"
         with patch.object(sys, "path", [str(factory_source), *sys.path]):
-            from getzilla_factory.product_intake import normalize_product_intent, verified_native_intake_request
+            from getzilla_factory.product_intake import normalize_product_intent, publish_product_intake, verified_native_intake_request
             from getzilla_factory.contracts import ContractError
             from getzilla_factory.product_delivery import compile_product_delivery
 
@@ -88,6 +88,8 @@ class PublicationTests(unittest.TestCase):
                 path=(package / 'requirements.md').relative_to(root).as_posix(), event_id='record-text',
             )
             first = self.publish(root, request)
+            observation = read_intake_cut(root, include_product_sources=True)
+            self.assertEqual(observation["product_intent_digest"], intent.digest)
             workflow_dir = package / "workflow"
             workflow_dir.mkdir(exist_ok=True)
             tasks_path = root / ".specify" / "specs" / "tasks.md"
@@ -153,6 +155,17 @@ class PublicationTests(unittest.TestCase):
                  "delivery_target": "repository", "assumptions": []},
                 previous=intent,
             )
+            with self.assertRaisesRegex(ContractError, "product_intent_binding_mismatch"):
+                compile_delivery(amended, cut_digest(latest["cut"]), latest["cut"]["D"])
+            latest = publish_product_intake(
+                root, amended, request["snapshot"],
+                observe_sources=lambda _root: {
+                    "documents": [amended_document], "facts": facts,
+                    "requirements": record["snapshot"]["requirements"], "hard_bindings": {"AC-001": "REQ-001"},
+                },
+                native_publish=prepare_intake, expected_cut=cut_digest(latest["cut"]), expected_state=latest["cut"]["M"],
+                path=(package / "requirements.md").relative_to(root).as_posix(), event_id="record-text-verified-amendment",
+            )["publication"]
             after = compile_delivery(amended, cut_digest(latest["cut"]), latest["cut"]["D"])
             self.assertEqual(after["intake_cut_digest"], cut_digest(latest["cut"]), latest["cut"]["D"])
             self.assertEqual(after["scenario_tasks"], {"retention": trace["task_ids"]})
