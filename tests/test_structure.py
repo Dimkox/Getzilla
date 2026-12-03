@@ -1056,6 +1056,7 @@ class StructureTests(unittest.TestCase):
 
         sources = {
             ".github/workflows/getzilla.yml": (ROOT / ".github/workflows/getzilla.yml").read_text(encoding="utf-8"),
+            ".github/workflows/getzilla-macos.yml": (ROOT / ".github/workflows/getzilla-macos.yml").read_text(encoding="utf-8"),
             ".github/workflows/windows-full-suite.yml": (
                 ROOT / ".github/workflows/windows-full-suite.yml"
             ).read_text(encoding="utf-8"),
@@ -1065,7 +1066,7 @@ class StructureTests(unittest.TestCase):
         }
         self.assertEqual(
             sorted(path.name for path in (ROOT / ".github/workflows").iterdir()),
-            ["getzilla-public-producer.yml", "getzilla.yml", "windows-full-suite.yml"],
+            ["getzilla-macos.yml", "getzilla-public-producer.yml", "getzilla.yml", "windows-full-suite.yml"],
         )
         self.assertFalse((ROOT / ".github/dependabot.yml").exists())
         for rel, source in sources.items():
