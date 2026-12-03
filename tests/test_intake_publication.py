@@ -54,7 +54,9 @@ class PublicationTests(unittest.TestCase):
         from getzilla.workflow_artifacts import compile_task_graph, load_source_manifest
         factory_source = Path(__file__).resolve().parents[1] / "factory" / "src"
         with patch.object(sys, "path", [str(factory_source), *sys.path]):
-            from getzilla_factory.product_intake import normalize_product_intent, verified_native_intake_request
+            from getzilla_factory.product_intake import normalize_product_intent, publish_product_intake, verified_native_intake_request
+            from getzilla_factory.contracts import ContractError
+            from getzilla_factory.product_delivery import compile_product_delivery
 
         with project_copy(git=True) as root:
             package, record = self.fixture(root)
@@ -101,8 +103,10 @@ class PublicationTests(unittest.TestCase):
                 observed_requirements=copy.deepcopy(snapshot['requirements']),
                 path=(package / 'requirements.md').relative_to(root).as_posix(), event_id='record-text',
             )
-            self.publish(root, request)
-            self.assertEqual(read_intake_cut(root)['assessment']['status'], 'ready')
+            first = self.publish(root, request)
+            observation = read_intake_cut(root, include_product_sources=True)
+            self.assertEqual(observation["product_intent_digest"], intent.digest)
+            self.assertEqual(observation['assessment']['status'], 'ready')
             workflow_dir = package / "workflow"
             workflow_dir.mkdir(exist_ok=True)
             tasks_path = root / ".specify" / "specs" / "tasks.md"
@@ -122,7 +126,12 @@ class PublicationTests(unittest.TestCase):
             }]}))
             route = state.require_route_owner(root)
             graph = compile_task_graph(root, route["change_id"], load_source_manifest(root, manifest), route)
-            (workflow_dir / "task-graph.json").write_text(json.dumps(graph))
+            stored_graph = workflow_dir / "task-graph.json"
+            legacy = compile_task_graph(root, route["change_id"], load_source_manifest(root, manifest), route,
+                                        _legacy_identity=True)
+            stored_graph.write_text(json.dumps(legacy))
+            self.assertEqual(trace_requirement(root, retention["id"])["task_ids"], [legacy["tasks"][0]["task_id"]])
+            stored_graph.write_text(json.dumps(graph))
 
             scenario, = intent.to_dict()['scenarios']
             self.assertEqual(scenario['id'], 'retention')
@@ -134,6 +143,69 @@ class PublicationTests(unittest.TestCase):
             self.assertEqual(trace['source_refs'][0]['sha256'], document['sha256'])
             self.assertCountEqual([row['locator'] for row in trace['source_refs']],
                                   [row['locator'] for row in snapshot['sources']])
+
+            from getzilla.workflow_artifacts import converge
+
+            def compile_delivery(product, expected_cut, verified_draft):
+                return compile_product_delivery(
+                    product, root, route["change_id"], load_source_manifest(root, manifest),
+                    state.require_route_owner(root), target="repository", current_fingerprint="a" * 64,
+                    receipt_errors=[], compile_graph=compile_task_graph, converge=converge,
+                    read_intake=read_intake_cut, expected_intake_cut=expected_cut,
+                    verified_intake_draft=verified_draft,
+                )
+
+            self.assertEqual(
+                compile_delivery(intent, cut_digest(first["cut"]), first["cut"]["D"])["scenario_tasks"],
+                {"retention": trace["task_ids"]},
+            )
+            revised_text = document["content"] + "Review retention evidence after delivery.\n"
+            revised_hash = hashlib.sha256(revised_text.encode()).hexdigest()
+            request["requirements"] = revised_text
+            for row in request["snapshot"]["sources"]:
+                row.update(version="2", sha256=revised_hash)
+            request["event"]["id"] = "record-text-amended"
+            latest = prepare_intake(root, request, cut_digest(first["cut"]), first["cut"]["M"])
+            with self.assertRaisesRegex(ContractError, "product_intake_cut_mismatch"):
+                compile_delivery(intent, cut_digest(first["cut"]), first["cut"]["D"])
+            with self.assertRaisesRegex(ContractError, "product_intake_source_mismatch"):
+                compile_delivery(intent, cut_digest(latest["cut"]), latest["cut"]["D"])
+            amended_document = {**document, "content": revised_text, "sha256": revised_hash, "version": "2"}
+            amended = normalize_product_intent(
+                {"goal": intent.to_dict()["goal"], "documents": [amended_document], "facts": facts},
+                {"outcome": "Preserve the retention period.", "users": ["Operator"],
+                 "scenarios": [{"id": "retention", "statement": "Review retention evidence after delivery.",
+                                "criterion_ids": [retention["id"]]}],
+                 "delivery_target": "repository", "assumptions": []},
+                previous=intent,
+            )
+            with self.assertRaisesRegex(ContractError, "product_intent_binding_mismatch"):
+                compile_delivery(amended, cut_digest(latest["cut"]), latest["cut"]["D"])
+            latest = publish_product_intake(
+                root, amended, request["snapshot"],
+                observe_sources=lambda _root: {
+                    "documents": [amended_document], "facts": facts,
+                    "requirements": record["snapshot"]["requirements"],
+                    "hard_bindings": {"AC-001": "REQ-001", "INV-001": "REQ-002", "FORBID-001": "REQ-003"},
+                },
+                native_publish=prepare_intake, expected_cut=cut_digest(latest["cut"]), expected_state=latest["cut"]["M"],
+                path=(package / "requirements.md").relative_to(root).as_posix(), event_id="record-text-verified-amendment",
+            )["publication"]
+            after = compile_delivery(amended, cut_digest(latest["cut"]), latest["cut"]["D"])
+            self.assertEqual(after["intake_cut_digest"], cut_digest(latest["cut"]), latest["cut"]["D"])
+            self.assertEqual(after["scenario_tasks"], {"retention": trace["task_ids"]})
+            request["snapshot"]["sources"][0]["version"] = "3"
+            request["event"]["id"] = "record-text-version-only"
+            version_only = prepare_intake(root, request, cut_digest(latest["cut"]), latest["cut"]["M"])
+            with self.assertRaisesRegex(ContractError, "product_intake_source_mismatch"):
+                compile_delivery(amended, cut_digest(version_only["cut"]), version_only["cut"]["D"])
+            request["snapshot"]["sources"][0]["version"] = "2"
+            request["snapshot"]["spec"]["acceptance_criteria"][0]["statement"] = "Delete records immediately."
+            request["event"]["id"] = "record-text-unverified-interpretation"
+            changed = prepare_intake(root, request, cut_digest(version_only["cut"]), version_only["cut"]["M"])
+            with self.assertRaisesRegex(ContractError, "product_intake_draft_mismatch"):
+                compile_delivery(amended, cut_digest(changed["cut"]), latest["cut"]["D"])
+
 
     def supplemental_fixture(self, root):
         package, intent = self.fixture(root)

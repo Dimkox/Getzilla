@@ -280,6 +280,140 @@ class WorkflowCompileTests(unittest.TestCase):
             self.assertTrue(first["tasks"][0]["task_id"].startswith("TASK-"))
             self.assertNotIn("tree_fingerprint", json.dumps(first))
 
+            from hashlib import sha256
+
+            source_sha = bundle.sources[0].identity["sha256"]
+            legacy_identity = {key: task[key] for key in ("key", "title", "files", "interfaces")}
+            legacy_identity.update(covers=sorted(task["covers"]), enrichment_required=[], source_sha256=source_sha)
+            legacy_id = "TASK-" + sha256(self.artifacts.canonical_json(legacy_identity)).hexdigest()[:12]
+            legacy = self.artifacts.compile_task_graph(root, "change", bundle, route, _legacy_identity=True)
+            self.assertEqual(legacy["tasks"][0]["task_id"], legacy_id)
+            from getzilla.spec import load_schema, validate_schema
+
+            validate_schema(first, load_schema(ROOT / "schemas/workflow-task-graph-v1.schema.json"))
+            updated_task = {**task, "status": "in_progress"}
+            root.joinpath(".specify/specs/tasks.md").write_text(f"<!-- AGB-TASK {json.dumps(updated_task)} -->\n")
+            updated = self.artifacts.load_source_manifest(root, self.artifacts.workflow_paths(root, "change")["manifest"])
+            changed = self.artifacts.compile_task_graph(root, "change", updated, route)
+            self.assertEqual(changed["tasks"][0]["task_id"], first["tasks"][0]["task_id"])
+            self.assertNotEqual(changed["graph_digest"], first["graph_digest"])
+            root.joinpath(".specify/specs/tasks.md").write_text(f"<!-- AGB-TASK {json.dumps(task)} -->\n")
+            receipt_context = {"current_fingerprint": "a" * 64, "receipt_errors": []}
+            report = self.artifacts.converge(root, "change", bundle, legacy, route, **receipt_context)
+            paths = self.artifacts.workflow_paths(root, "change")
+            paths["graph"].write_bytes(self.artifacts.canonical_json(legacy))
+            paths["report"].write_bytes(self.artifacts.canonical_json(report))
+            validation, _ = self.artifacts.validate_stored_workflow(root, "change", route, **receipt_context)
+            self.assertTrue(validation["ok"], validation["errors"])
+
+    def test_late_product_source_revision_only_changes_affected_graph_paths(self):
+        from dataclasses import replace
+        import hashlib
+        from unittest import mock
+
+        with mock.patch.object(sys, "path", [str(ROOT / "factory" / "src"), *sys.path]):
+            from getzilla_factory.contracts import ContractError
+            from getzilla_factory.product_delivery import compile_product_delivery
+            from getzilla_factory.product_intake import normalize_product_intent
+
+        requirements = "Keep the source.\nPreserve custody.\nDo not elevate.\n"
+        document = {"id": "requirements", "version": "rev-1", "content": requirements,
+                    "sha256": hashlib.sha256(requirements.encode()).hexdigest()}
+        intent = normalize_product_intent(
+            {"goal": "Retain the product sources.", "documents": [document], "facts": [
+                {"id": key, "document_id": "requirements", "locator": f"L{line}"}
+                for line, key in enumerate(("AC-001", "INV-001", "FORBID-001"), 1)
+            ]},
+            {"outcome": "Preserve exact product requirements.", "users": ["operator"],
+             "scenarios": [{"id": "retention", "statement": "Verify source retention.",
+                            "criterion_ids": ["AC-001"]}],
+             "delivery_target": "repository", "assumptions": []},
+        )
+
+        def task(key, covers, dependencies):
+            return {
+                "key": key, "title": key, "depends_on": dependencies, "covers": covers,
+                "files": [f"src/{key}.py"], "interfaces": [f"{key}()"],
+                "red": ["python3", "-m", "unittest", f"tests.test_{key}"],
+                "green": ["python3", "-m", "unittest", f"tests.test_{key}"],
+                "status": "pending",
+            }
+
+        def marker(body):
+            return f"<!-- AGB-TASK {json.dumps(body)} -->\n"
+
+        route = {
+            "write_agent": "integration_implementer", "review_agents": ["code_reviewer"],
+            "required_evidence": ["verification"],
+        }
+        delivery_task = task("delivery", ["INV-001"], ["intake"])
+        audit_task = task("audit", ["FORBID-001"], [])
+        docs = [("spec-kit", "tasks", ".specify/tasks.md",
+                 marker(task("intake", ["AC-001"], [])) + marker(delivery_task) + marker(audit_task))]
+        with tempfile.TemporaryDirectory() as tmp:
+            root, bundle = self._root(tmp, docs)
+            original = self.artifacts.compile_task_graph(root, "change", bundle, route)
+            paths = self.artifacts.workflow_paths(root, "change")
+            source = root / ".specify" / "tasks.md"
+            revised_task = task("intake", ["AC-001"], [])
+            revised_task["interfaces"] = ["intake_with_retained_sources()"]
+            source.write_text(marker(revised_task) + marker(delivery_task) + marker(audit_task), encoding="utf-8")
+            revision = self.artifacts.load_source_manifest(root, paths["manifest"])
+            observed = {
+                "status": "observed", "cut_digest": "b" * 64, "assessment": {"status": "ready"},
+                "cut": {"R": document["sha256"], "D": "c" * 64},
+                "product_intent_digest": hashlib.sha256(
+                    b"product-intent-v1\0" + intent._snapshot,
+                ).hexdigest(),
+                "product_sources": {"sources": [{"original_ref": {
+                    "revision": hashlib.sha256(f"source-v2\0rev-1\0{document['sha256']}".encode()).hexdigest(),
+                }}]},
+            }
+
+            def compile_delivery(product=intent, target="repository"):
+                return compile_product_delivery(
+                    product, root, "change", revision, route, target=target,
+                    current_fingerprint="a" * 64, receipt_errors=[],
+                    compile_graph=self.artifacts.compile_task_graph, converge=self.artifacts.converge,
+                    read_intake=lambda _root, **_kwargs: observed,
+                    expected_intake_cut="b" * 64, verified_intake_draft="c" * 64,
+                )
+
+            delivery = compile_delivery()
+            observed["assessment"] = {"status": "needs_decision"}
+            with self.assertRaisesRegex(ContractError, "product_intake_not_ready"):
+                compile_delivery()
+            observed["assessment"] = {"status": "ready"}
+            for field, value in (("delivery_target", "another-repository"), ("scenarios", [])):
+                with self.subTest(field=field):
+                    modified = intent.to_dict()
+                    modified[field] = value
+                    alternate = replace(intent, _snapshot=self.artifacts.canonical_json(modified))
+                    with self.assertRaisesRegex(ContractError, "product_intent_binding_mismatch"):
+                        compile_delivery(alternate, modified["delivery_target"])
+            revised = delivery["graph"]
+
+            before = {row["key"]: row for row in original["tasks"]}
+            after = {row["key"]: row for row in revised["tasks"]}
+            self.assertEqual(delivery["scenario_tasks"], {"retention": [after["intake"]["task_id"]]})
+            self.assertEqual(delivery["target"], "repository")
+            self.assertEqual(after["audit"]["task_id"], before["audit"]["task_id"])
+            self.assertNotEqual(after["audit"]["source_sha256"], before["audit"]["source_sha256"])
+            self.assertNotEqual(after["intake"]["task_id"], before["intake"]["task_id"])
+            self.assertEqual(after["delivery"]["task_id"], before["delivery"]["task_id"])
+            self.assertEqual(after["delivery"]["depends_on"], [after["intake"]["task_id"]])
+            self.assertNotEqual(after["delivery"]["depends_on"], before["delivery"]["depends_on"])
+
+            stale = self.artifacts.converge(
+                root, "change", revision, original, route, current_fingerprint="a" * 64, receipt_errors=[],
+            )
+            self.assertIn("stale-source", {row["code"] for row in stale["findings"]})
+            current = self.artifacts.converge(
+                root, "change", revision, revised, route, current_fingerprint="a" * 64, receipt_errors=[],
+            )
+            self.assertEqual(current["status"], "pass")
+            self.assertEqual(current["coverage"]["missing"], [])
+
     def test_verification_command_accepts_focused_static_landing_mode(self) -> None:
         command = [
             "python3",

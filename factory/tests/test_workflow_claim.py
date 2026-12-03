@@ -130,6 +130,35 @@ class NativeBoundaryTests(unittest.TestCase):
         self.cursor = NativeCursor(self.rows)
         self.boundary = NativeWorkflowBoundary(self.root, 'owner/repository', verify_authority=lambda c, i: True)
 
+    def test_native_boundary_admits_exact_legacy_graph(self):
+        from contextlib import redirect_stdout
+        from hashlib import sha256
+        from io import StringIO
+        from unittest.mock import patch
+
+        from getzilla import workflow_artifacts as artifacts
+        from scripts import getzilla_artifacts as cli
+
+        paths = artifacts.workflow_paths(self.root, 'change')
+        bundle = artifacts.load_source_manifest(self.root, paths['manifest'])
+        legacy = artifacts.compile_task_graph(self.root, 'change', bundle, self.route, _legacy_identity=True)
+        self.assertNotEqual(legacy['graph_digest'], self.graph['graph_digest'])
+        saved_bytes = artifacts.canonical_json(legacy)
+        paths['graph'].write_bytes(saved_bytes)
+        expected = sha256(saved_bytes).hexdigest()
+        argv = ['getzilla_artifacts.py', 'compile', '--change-id', 'change', '--write', '--expected-digest', expected]
+        with (
+            patch.object(cli, 'find_root', return_value=self.root),
+            patch.object(cli.sys, 'argv', argv),
+            patch('getzilla.state.set_active_change'),
+            patch.object(cli, 'cas_write', return_value=expected) as writer,
+            redirect_stdout(StringIO()) as output,
+        ):
+            self.assertEqual(cli.main(), 0, output.getvalue())
+        writer.assert_called_once_with(self.root, 'change', 'task-graph.json', saved_bytes, expected)
+        self.assertEqual(paths['graph'].read_bytes(), saved_bytes)
+        self.assertEqual(self.boundary.describe()['graph_digest'], legacy['graph_digest'])
+
     def test_real_compile_converge_binding_and_current_result(self):
         self.assertEqual(self.boundary.ready(self.cursor)['ready'], ['a', 'c'])
         self.cursor.proofs[self.rows[0][0]] = ('a' * 64, 'b' * 64, 'c' * 64, 'run-a', 7)
@@ -277,6 +306,9 @@ class AtomicClaimTests(NativeBoundaryTests):
     """Use the production claim implementation; replace only SQL transport."""
     # These inherited controls also run with this subclass's atomic fixture.
     # Declare them here so the closed inventory includes their existing IDs.
+    def test_native_boundary_admits_exact_legacy_graph(self):
+        super().test_native_boundary_admits_exact_legacy_graph()
+
     def test_real_compile_converge_binding_and_current_result(self):
         super().test_real_compile_converge_binding_and_current_result()
 

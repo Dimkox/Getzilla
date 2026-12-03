@@ -740,7 +740,10 @@ def _has_path(graph: dict[str, set[str]], start: str, target: str) -> bool:
     return False
 
 
-def compile_task_graph(root: Path, change_id: str, bundle: SourceBundle, route: dict[str, Any]) -> dict[str, Any]:
+def compile_task_graph(
+    root: Path, change_id: str, bundle: SourceBundle, route: dict[str, Any], *,
+    stored_graph: dict[str, Any] | None = None, _legacy_identity: bool = False,
+) -> dict[str, Any]:
     writer, reviewers, _required_evidence = _validate_route(route)
     native = _load_native_spec(root, change_id)
     required_ids = sorted(
@@ -789,15 +792,15 @@ def compile_task_graph(root: Path, change_id: str, bundle: SourceBundle, route: 
             raise WorkflowArtifactError("task enrichment marker is invalid", code="task")
         if status_value not in SOURCE_STATUS_VALUES:
             raise WorkflowArtifactError("task source status is invalid", code="task")
-        stable_core = {
-            "key": key,
-            "title": title,
-            "covers": sorted(covers),
-            "files": sorted(files),
-            "interfaces": sorted(interfaces),
-            "enrichment_required": sorted(enrichment),
-            "source_sha256": source.identity["sha256"],
-        }
+        # Keep artifact custody below; identify the task by its own normalized marker.
+        stable_core = dict(raw, source_path=source.identity["path"], depends_on=sorted(dependencies),
+                           covers=sorted(covers), files=sorted(files), interfaces=sorted(interfaces),
+                           red=red, green=green, enrichment_required=sorted(enrichment))
+        stable_core.pop("status")
+        if _legacy_identity:
+            stable_core = {name: stable_core[name] for name in
+                           ("key", "title", "covers", "files", "interfaces", "enrichment_required")}
+            stable_core["source_sha256"] = source.identity["sha256"]
         task_id = "TASK-" + hashlib.sha256(canonical_json(stable_core)).hexdigest()[:12]
         interim.append(
             {
@@ -824,10 +827,11 @@ def compile_task_graph(root: Path, change_id: str, bundle: SourceBundle, route: 
     id_by_key = {task["key"]: task["task_id"] for task in interim}
     dependencies: dict[str, set[str]] = {}
     for task in interim:
-        missing = set(task.pop("depends_on_keys")) - set(id_by_key)
+        task_dependencies = task.pop("depends_on_keys")
+        missing = set(task_dependencies) - set(id_by_key)
         if missing:
             raise WorkflowArtifactError(f"task has missing dependencies: {sorted(missing)}", code="dependency")
-        task["depends_on"] = sorted(id_by_key[key] for key in raw_tasks_by_key(interim, task["key"], raw_tasks))
+        task["depends_on"] = sorted(id_by_key[key] for key in task_dependencies)
         if task["task_id"] in task["depends_on"]:
             raise WorkflowArtifactError("task depends on itself", code="self-dependency")
         dependencies[task["task_id"]] = set(task["depends_on"])
@@ -879,17 +883,11 @@ def compile_task_graph(root: Path, change_id: str, bundle: SourceBundle, route: 
     }
     graph["graph_digest"] = digest_without(graph, "graph_digest")
     validate_task_graph(graph)
+    if stored_graph is not None and stored_graph != graph:
+        legacy = compile_task_graph(root, change_id, bundle, route, _legacy_identity=True)
+        if legacy == stored_graph:
+            return legacy
     return graph
-
-
-def raw_tasks_by_key(
-    interim: list[dict[str, Any]], key: str, raw_tasks: list[tuple[WorkflowSource, dict[str, Any]]]
-) -> list[str]:
-    del interim
-    for _source, raw in raw_tasks:
-        if raw["key"] == key:
-            return list(raw["depends_on"])
-    raise WorkflowArtifactError("task dependency source disappeared", code="task")
 
 
 def validate_task_graph(graph: Any) -> dict[str, Any]:
@@ -1342,7 +1340,7 @@ def validate_stored_workflow(
     stored_report = _load_stored(root, paths["report"])
     validate_task_graph(stored_graph)
     validate_convergence_report(stored_report)
-    compiled = compile_task_graph(root, change_id, bundle, route)
+    compiled = compile_task_graph(root, change_id, bundle, route, stored_graph=stored_graph)
     recomputed = converge(
         root,
         change_id,

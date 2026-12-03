@@ -25,6 +25,10 @@ class ProductIntent:
     def to_dict(self):
         return json.loads(self._snapshot)
 
+    @property
+    def digest(self) -> str:
+        return hashlib.sha256(b"product-intent-v1\0" + self._snapshot).hexdigest()
+
 
 def _record(value, fields, label):
     if not isinstance(value, dict) or set(value) != fields:
@@ -241,6 +245,7 @@ def verified_native_intake_request(
             if criterion_id in hard_facts and criterion_id.startswith("AC-"):
                 verify_source(requirement, criterion_id)
 
+    draft["product_intent_digest"] = intent.digest
     return {
         "snapshot": draft,
         "requirements": document["content"],

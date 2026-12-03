@@ -32,7 +32,7 @@ def current_graph_task_ids(root: Path, package: Path, route: dict, graph: dict, 
     from .workflow_artifacts import compile_task_graph, load_source_manifest, validate_task_graph
 
     bundle = load_source_manifest(root, package / 'workflow/manifest.json')
-    if validate_task_graph(graph) != compile_task_graph(root, route['change_id'], bundle, route):
+    if validate_task_graph(graph) != compile_task_graph(root, route['change_id'], bundle, route, stored_graph=graph):
         raise IntakeError('stale_task_graph')
     return [task['task_id'] for task in graph['tasks'] if criterion_id in task['covers']]
 
