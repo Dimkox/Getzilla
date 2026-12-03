@@ -49,6 +49,92 @@ class PublicationTests(unittest.TestCase):
     def publish(self, root, intent):
         return prepare_intake(root, intent, expected_cut_digest=None, expected_state_digest='0'*64)
 
+    def test_verified_text_product_intake_preserves_source_in_native_trace(self):
+        from getzilla.intake_publication import trace_requirement
+        from getzilla.workflow_artifacts import compile_task_graph, load_source_manifest
+        factory_source = Path(__file__).resolve().parents[1] / "factory" / "src"
+        with patch.object(sys, "path", [str(factory_source), *sys.path]):
+            from getzilla_factory.product_intake import normalize_product_intent, verified_native_intake_request
+
+        with project_copy(git=True) as root:
+            package, record = self.fixture(root)
+            source = record['snapshot']['sources'][0]
+            retention = record['snapshot']['spec']['acceptance_criteria'][0]
+            retention['statement'] = record['requirements'].strip()
+            snapshot = record['snapshot']
+            for line, kind, fact_id, statement in (
+                (2, 'invariants', 'INV-001', 'Preserve the record identity.'),
+                (3, 'forbidden_outcomes', 'FORBID-001', 'Never restore a deleted record.'),
+            ):
+                record['requirements'] += statement + '\n'
+                snapshot['spec'][kind] = [{**retention, 'id': fact_id, 'statement': statement}]
+                source_id = f'source-{line}'
+                snapshot['sources'].append({
+                    **source, 'id': source_id, 'locator': {**source['locator'], 'start': line, 'end': line},
+                })
+                requirement = copy.deepcopy(snapshot['requirements'][0])
+                requirement.update(id=f'REQ-00{line}', source_id=source_id, action_key=f'retain-{line}')
+                requirement['facts'][0]['facet'] = kind
+                snapshot['requirements'].append(requirement)
+            (package / 'requirements.md').write_text(record['requirements'])
+            for row in snapshot['sources']:
+                row['sha256'] = hashlib.sha256(record['requirements'].encode()).hexdigest()
+            (package / 'change-spec.yaml').write_text(dump_canonical_spec(snapshot['spec']))
+            document = {
+                'id': 'requirements', 'version': source['version'], 'sha256': source['sha256'],
+                'content': record['requirements'],
+            }
+            facts = [
+                {'id': fact_id, 'document_id': 'requirements', 'locator': f'L{line}'}
+                for line, fact_id in enumerate(('AC-001', 'INV-001', 'FORBID-001'), start=1)
+            ]
+            intent = normalize_product_intent(
+                {'goal': 'Retain records.', 'documents': [document], 'facts': facts},
+                {'outcome': 'Preserve the retention period.', 'users': ['Operator'],
+                 'scenarios': [{'id': 'retention', 'statement': 'Check record retention.',
+                                'criterion_ids': [retention['id']]}],
+                 'delivery_target': 'repository', 'assumptions': []},
+            )
+            request = verified_native_intake_request(
+                intent, [document], facts, record['snapshot'],
+                observed_hard_bindings={'AC-001': 'REQ-001', 'INV-001': 'REQ-002', 'FORBID-001': 'REQ-003'},
+                observed_requirements=copy.deepcopy(snapshot['requirements']),
+                path=(package / 'requirements.md').relative_to(root).as_posix(), event_id='record-text',
+            )
+            self.publish(root, request)
+            self.assertEqual(read_intake_cut(root)['assessment']['status'], 'ready')
+            workflow_dir = package / "workflow"
+            workflow_dir.mkdir(exist_ok=True)
+            tasks_path = root / ".specify" / "specs" / "tasks.md"
+            tasks_path.parent.mkdir(parents=True, exist_ok=True)
+            task = {
+                "key": "retention", "title": "Retain records", "depends_on": [],
+                "covers": [retention["id"], "INV-001", "FORBID-001"], "files": ["src/retention.py"], "interfaces": ["retain_records()"],
+                "red": ["python3", "-m", "unittest", "tests.test_requirements_intake"],
+                "green": ["python3", "-m", "unittest", "tests.test_requirements_intake"],
+                "status": "pending",
+            }
+            tasks_path.write_text(f"<!-- AGB-TASK {json.dumps(task)} -->\n")
+            manifest = workflow_dir / "manifest.json"
+            manifest.write_text(json.dumps({"schema_version": 1, "sources": [{
+                "source_type": "spec-kit", "source_version": "1", "role": "tasks",
+                "path": tasks_path.relative_to(root).as_posix(),
+            }]}))
+            route = state.require_route_owner(root)
+            graph = compile_task_graph(root, route["change_id"], load_source_manifest(root, manifest), route)
+            (workflow_dir / "task-graph.json").write_text(json.dumps(graph))
+
+            scenario, = intent.to_dict()['scenarios']
+            self.assertEqual(scenario['id'], 'retention')
+            criterion_id, = scenario['criterion_ids']
+            trace = trace_requirement(root, criterion_id)
+            self.assertEqual(trace['task_ids'], [graph['tasks'][0]['task_id']])
+            self.assertEqual(trace['task_graph_status'], 'observed')
+            self.assertEqual(trace['requirement_ids'], ['REQ-001', 'REQ-002', 'REQ-003'])
+            self.assertEqual(trace['source_refs'][0]['sha256'], document['sha256'])
+            self.assertCountEqual([row['locator'] for row in trace['source_refs']],
+                                  [row['locator'] for row in snapshot['sources']])
+
     def supplemental_fixture(self, root):
         package, intent = self.fixture(root)
         path = 'source.diagram'

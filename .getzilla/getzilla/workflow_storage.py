@@ -27,6 +27,16 @@ def cas_package_write(root: Path, change_id: str, target: str, data: bytes, expe
     return _cas_write(root, change_id, target, data, expected_digest, package_target=True)
 
 
+def current_graph_task_ids(root: Path, package: Path, route: dict, graph: dict, criterion_id: str) -> list[str]:
+    from .requirements_intake import IntakeError
+    from .workflow_artifacts import compile_task_graph, load_source_manifest, validate_task_graph
+
+    bundle = load_source_manifest(root, package / 'workflow/manifest.json')
+    if validate_task_graph(graph) != compile_task_graph(root, route['change_id'], bundle, route):
+        raise IntakeError('stale_task_graph')
+    return [task['task_id'] for task in graph['tasks'] if criterion_id in task['covers']]
+
+
 def valid_package_path(relative: object, change_id: object) -> bool:
     return (isinstance(change_id, str) and bool(CHANGE_ID.fullmatch(change_id))
             and relative in {f'{RUNTIME_CHANGES}/{change_id}', f'{LEGACY_CHANGES}/{change_id}'})
@@ -56,7 +66,6 @@ def change_directory(root: Path, change_id: str, *, writable: bool = False) -> P
 
 
 MAX_SOURCE_BYTES = 1_000_000
-
 
 MAX_DEPTH = 64
 

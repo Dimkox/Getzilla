@@ -100,10 +100,13 @@ def _facts(rows, documents):
     return facts
 
 
-def _descriptions(rows, label, extra=frozenset(), *, required=False):
+def _descriptions(rows, label, extra=frozenset(), *, required=False, optional=frozenset()):
     result = {}
     for row in _items(rows, label, required=required):
-        _record(row, {"id", "statement"} | extra, label)
+        expected = {"id", "statement"} | extra
+        if isinstance(row, dict):
+            expected |= optional & row.keys()
+        _record(row, expected, label)
         key = _id(row["id"], label)
         _text(row["statement"], label)
         _unique_add(result, key, row.copy(), "duplicate_intake_id")
@@ -140,11 +143,22 @@ def normalize_product_intent(bundle, context, *, previous: ProductIntent | None 
             raise ContractError("assumption_on_hard_requirement", fact_id)
         _text(assumption["reversal"], "assumption reversal")
 
+    scenarios = _descriptions(
+        context["scenarios"], "scenarios", required=True, optional={"criterion_ids"},
+    )
+    criteria = {row["id"] for row in groups["acceptance_criteria"]}
+    for scenario in scenarios:
+        if "criterion_ids" in scenario:
+            links = _items(scenario["criterion_ids"], "scenario criteria", required=True)
+            ids = {_id(link, "scenario criterion") for link in links}
+            if len(ids) != len(links) or not ids <= criteria:
+                raise ContractError("invalid_scenario_criteria", scenario["id"])
+
     result = {
         "goal": _text(bundle["goal"], "goal"),
         "outcome": _text(context["outcome"], "outcome"),
         "users": [_text(user, "user") for user in _items(context["users"], "users", required=True)],
-        "scenarios": _descriptions(context["scenarios"], "scenarios", required=True),
+        "scenarios": scenarios,
         "delivery_target": _text(context["delivery_target"], "delivery target"),
         "facts": list(facts.values()),
         "source_refs": [metadata for metadata, _ in documents.values()],
@@ -153,3 +167,97 @@ def normalize_product_intent(bundle, context, *, previous: ProductIntent | None 
         **groups,
     }
     return ProductIntent(canonical_json(result))
+
+
+def verify_source_inventory(intent: ProductIntent, observed_documents, observed_facts) -> None:
+    """Compare with retained source bytes and an independently captured fact inventory."""
+    snapshot = intent.to_dict()
+    documents = _documents(observed_documents)
+    retained_refs = {source["document_id"]: source for source in snapshot["source_refs"]}
+    observed_refs = {key: metadata for key, (metadata, _) in documents.items()}
+    if observed_refs != retained_refs:
+        raise ContractError("source_inventory_documents_mismatch")
+
+    expected_facts = _facts(observed_facts, documents)
+    actual_facts = {row["id"]: row for row in snapshot["facts"]}
+    mismatches = sorted(
+        key for key in expected_facts.keys() | actual_facts.keys()
+        if expected_facts.get(key) != actual_facts.get(key)
+    )
+    if mismatches:
+        raise ContractError("source_inventory_mismatch", ",".join(mismatches))
+
+
+def verified_native_intake_request(
+    intent: ProductIntent, observed_documents, observed_facts, snapshot, *,
+    observed_requirements, observed_hard_bindings, path: str, event_id: str,
+) -> dict:
+    """Bind one independently observed text source to a native record request."""
+    verify_source_inventory(intent, observed_documents, observed_facts)
+    if len(observed_documents) != 1:
+        raise ContractError("native_intake_requires_one_text_document")
+
+    document = observed_documents[0]
+    draft = json.loads(canonical_json(snapshot))
+    normalized = intent.to_dict()
+    expected_requirements = sorted(canonical_json(row) for row in _items(
+        observed_requirements, "observed native requirements", required=True,
+    ))
+    if sorted(canonical_json(row) for row in draft["requirements"]) != expected_requirements:
+        raise ContractError("native_structured_requirements_mismatch")
+
+    for group in _GROUPS.values():
+        actual = [(row["id"], row["statement"]) for row in draft["spec"][group]]
+        expected = [(row["id"], row["statement"]) for row in normalized[group]]
+        if sorted(actual) != sorted(expected):
+            raise ContractError("native_requirement_projection_mismatch", group)
+
+    sources = {row["id"]: row for row in draft["sources"]}
+    requirements = {row["id"]: row for row in draft["requirements"]}
+    hard_facts = {row["id"]: row for group in _GROUPS.values() for row in normalized[group]}
+    if set(observed_hard_bindings) != hard_facts.keys():
+        raise ContractError("native_hard_requirement_binding_mismatch")
+
+    def verify_source(requirement, fact_id):
+        line = int(hard_facts[fact_id]["source"]["locator"][1:])
+        source = sources.get(requirement["source_id"])
+        if (
+            source is None or source["uri"] != "native:" + path
+            or source["version"] != document["version"] or source["sha256"] != document["sha256"]
+            or source["locator"] != {"kind": "lines", "path": path, "start": line, "end": line}
+        ):
+            raise ContractError("native_hard_requirement_source_mismatch", fact_id)
+
+    for fact_id, requirement_id in observed_hard_bindings.items():
+        requirement = requirements.get(requirement_id)
+        if requirement is None or (fact_id.startswith("AC-") and fact_id not in requirement["criterion_ids"]):
+            raise ContractError("native_hard_requirement_binding_mismatch", fact_id)
+        verify_source(requirement, fact_id)
+
+    directly_observed = set(observed_hard_bindings.values())
+    for requirement_id in sorted(requirements.keys() - directly_observed):
+        requirement = requirements[requirement_id]
+        for criterion_id in requirement["criterion_ids"]:
+            if criterion_id in hard_facts and criterion_id.startswith("AC-"):
+                verify_source(requirement, criterion_id)
+
+    return {
+        "snapshot": draft,
+        "requirements": document["content"],
+        "event": {"kind": "record", "id": _id(event_id, "event")},
+    }
+
+
+def publish_product_intake(
+    root, intent: ProductIntent, proposed_snapshot, *, observe_sources, native_publish,
+    expected_cut, expected_state, path: str, event_id: str,
+) -> dict:
+    """Publish a record after an independent source observation at the native boundary."""
+    observed = observe_sources(root)
+    request = verified_native_intake_request(
+        intent, observed["documents"], observed["facts"], proposed_snapshot,
+        observed_requirements=observed["requirements"], observed_hard_bindings=observed["hard_bindings"],
+        path=path, event_id=event_id,
+    )
+    publication = native_publish(root, request, expected_cut, expected_state)
+    return {"publication": publication, "verified_draft": publication["cut"]["D"]}
