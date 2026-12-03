@@ -38,8 +38,10 @@ class FactoryWorker:
         max_steps: int = 32,
         clock: Callable[[], datetime] = lambda: datetime.now(timezone.utc),
     ):
-        if not isfinite(idle_seconds) or idle_seconds <= 0 or max_steps < 1:
-            raise ValueError('idle_seconds and max_steps must be positive and finite')
+        if type(max_steps) is not int or max_steps < 1:
+            raise ValueError('max_steps must be a positive integer')
+        if not isfinite(idle_seconds) or idle_seconds < timedelta.resolution.total_seconds():
+            raise ValueError('idle_seconds must be finite and at least one microsecond')
         self.service = service
         self.actor = actor
         self.repository = repository

@@ -112,3 +112,10 @@ class FactoryWorkerTests(unittest.TestCase):
         results = worker(service, max_steps=2).run_until_idle(Event())
         self.assertEqual([result.transition for result in results], ['prepared', 'prepared'])
         self.assertEqual(service.claim_execution.call_count, 2)
+
+    def test_rejects_configuration_that_cannot_provide_a_positive_wait_or_step_count(self):
+        service = Mock(spec=FactoryService)
+        for settings in (dict(idle_seconds=1e-10), dict(max_steps=1.5), dict(max_steps=True)):
+            with self.subTest(settings=settings), self.assertRaises(ValueError):
+                worker(service, **settings)
+        service.workflow_ready.assert_not_called()
