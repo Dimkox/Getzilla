@@ -197,6 +197,45 @@ class StateMachineTests(_Case):
             run_adoption(plan, plan.plan_id, quiesced=True, home=ROOT, state_root=self.state)
         self.assertEqual(sorted(path.name for path in self.target.iterdir()), ['foreign.txt'])
 
+    def test_resume_recovers_published_target_after_journal_interruption(self) -> None:
+        plan = plan_source(self.source, self.target, IngestPolicy())
+        operation = operation_id_for(plan.plan_id)
+        journal = Journal(self.state, operation)
+        advance = Journal.advance
+
+        def interrupt(journal, state, new_state, **artifacts):
+            if new_state == 'PUBLISHED_LOCAL':
+                raise KeyboardInterrupt('interrupted after rename')
+            advance(journal, state, new_state, **artifacts)
+
+        with mock.patch.object(Journal, 'advance', interrupt), self.assertRaises(KeyboardInterrupt):
+            run_adoption(plan, plan.plan_id, quiesced=True, home=ROOT, state_root=self.state)
+
+        self.assertEqual(journal.load().state, 'INTEGRITY_VERIFIED')
+        expected_head = git(self.target, 'rev-parse', 'HEAD').strip()
+        parked = self.target.rename(self.base / 'parked')
+        self.target.mkdir()
+        (self.target / 'foreign.txt').write_text('keep')
+        with self.assertRaisesRegex(AdoptionError, 'TARGET_CONFLICT'):
+            resume_adoption(operation, quiesced=True, home=ROOT, state_root=self.state)
+        self.assertEqual((self.target / 'foreign.txt').read_text(), 'keep')
+        self.target.rename(self.base / 'foreign')
+        parked.rename(self.target)
+
+        source_file = self.target / plan.entries[0].path
+        original = source_file.read_bytes()
+        source_file.write_bytes(original + b'changed')
+        with self.assertRaisesRegex(AdoptionError, 'VERIFICATION_FAILED'):
+            resume_adoption(operation, quiesced=True, home=ROOT, state_root=self.state)
+        self.assertEqual(source_file.read_bytes(), original + b'changed')
+        self.assertEqual(journal.load().state, 'INTEGRITY_VERIFIED')
+        source_file.write_bytes(original)
+        with mock.patch.object(project_adoption, 'rename_noreplace', side_effect=AssertionError('republished')):
+            receipt = resume_adoption(operation, quiesced=True, home=ROOT, state_root=self.state)
+        self.assertEqual(receipt['state'], 'PUBLISHED_LOCAL')
+        self.assertEqual(receipt['managed_commit'], expected_head)
+        self.assertEqual(json.loads((journal.root / 'receipt.json').read_text()), receipt)
+
     def test_crash_after_each_transition_can_resume_or_abort(self) -> None:
         # Exercise the real installer and both ordinary files and owned baseline blobs
         # at every transition with one shipped asset set instead of the full distribution.
