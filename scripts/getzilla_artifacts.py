@@ -146,6 +146,10 @@ def main() -> int:
             print(json.dumps({**result, "report": report}, sort_keys=True, indent=2))
             return 0 if result["ok"] else 1
         candidates = adapt_sources(bundle)
+        if args.command in {"compile", "converge"}:
+            graph_path = workflow_paths(root, args.change_id)["graph"]
+            stored = validate_task_graph(_load_stored(root, graph_path)) if graph_path.exists() else None
+            graph = compile_task_graph(root, args.change_id, bundle, route, stored_graph=stored)
         if args.command == "import":
             payload = {
                 "schema_version": 1,
@@ -163,15 +167,11 @@ def main() -> int:
             )
             result = {"status": "imported", "written_digest": digest, **payload}
         elif args.command == "compile":
-            graph = compile_task_graph(root, args.change_id, bundle, route)
             digest = _write_requested(
                 root, args.change_id, "task-graph.json", canonical_json(graph), args.write, args.expected_digest
             )
             result = {"status": "compiled", "written_digest": digest, "graph": graph}
         elif args.command == "converge":
-            graph_path = workflow_paths(root, args.change_id)["graph"]
-            stored = validate_task_graph(_load_stored(root, graph_path)) if graph_path.exists() else None
-            graph = compile_task_graph(root, args.change_id, bundle, route, stored_graph=stored)
             if stored is not None and stored != graph:
                 raise WorkflowArtifactError("stored task graph differs from current sources", code="stale-source")
             current_fingerprint = tree_fingerprint(root)
