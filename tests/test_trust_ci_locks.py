@@ -53,6 +53,7 @@ class TrustCILockTests(unittest.TestCase):
             self.assertNotIn('".[test]"', content)
         import yaml
         jobs = yaml.safe_load((ROOT / ".github/workflows/getzilla.yml").read_text())["jobs"]
+        jobs.update(yaml.safe_load((ROOT / ".github/workflows/getzilla-macos.yml").read_text())["jobs"])
         installs = [step["run"] for job in jobs.values() for step in job.get("steps", [])
                     if "trust-ci-source" in step.get("run", "")]
         workflow = "\n".join(installs)
