@@ -61,11 +61,33 @@ class PublicationTests(unittest.TestCase):
             source = record['snapshot']['sources'][0]
             retention = record['snapshot']['spec']['acceptance_criteria'][0]
             retention['statement'] = record['requirements'].strip()
+            snapshot = record['snapshot']
+            for line, kind, fact_id, statement in (
+                (2, 'invariants', 'INV-001', 'Preserve the record identity.'),
+                (3, 'forbidden_outcomes', 'FORBID-001', 'Never restore a deleted record.'),
+            ):
+                record['requirements'] += statement + '\n'
+                snapshot['spec'][kind] = [{**retention, 'id': fact_id, 'statement': statement}]
+                source_id = f'source-{line}'
+                snapshot['sources'].append({
+                    **source, 'id': source_id, 'locator': {**source['locator'], 'start': line, 'end': line},
+                })
+                requirement = copy.deepcopy(snapshot['requirements'][0])
+                requirement.update(id=f'REQ-00{line}', source_id=source_id, action_key=f'retain-{line}')
+                requirement['facts'][0]['facet'] = kind
+                snapshot['requirements'].append(requirement)
+            (package / 'requirements.md').write_text(record['requirements'])
+            for row in snapshot['sources']:
+                row['sha256'] = hashlib.sha256(record['requirements'].encode()).hexdigest()
+            (package / 'change-spec.yaml').write_text(dump_canonical_spec(snapshot['spec']))
             document = {
                 'id': 'requirements', 'version': source['version'], 'sha256': source['sha256'],
                 'content': record['requirements'],
             }
-            facts = [{'id': retention['id'], 'document_id': 'requirements', 'locator': 'L1'}]
+            facts = [
+                {'id': fact_id, 'document_id': 'requirements', 'locator': f'L{line}'}
+                for line, fact_id in enumerate(('AC-001', 'INV-001', 'FORBID-001'), start=1)
+            ]
             intent = normalize_product_intent(
                 {'goal': 'Retain records.', 'documents': [document], 'facts': facts},
                 {'outcome': 'Preserve the retention period.', 'users': ['Operator'],
@@ -75,24 +97,19 @@ class PublicationTests(unittest.TestCase):
             )
             request = verified_native_intake_request(
                 intent, [document], facts, record['snapshot'],
-                observed_hard_bindings={"AC-001": "REQ-001"},
-                observed_requirements=[{
-                    'id': 'REQ-001', 'source_id': 'source-one', 'criterion_ids': ['AC-001'],
-                    'action_key': 'retain-records',
-                    'facts': [{'subject': 'records', 'scope': 'project', 'facet': 'retention',
-                               'operator': 'equals', 'value': 7, 'unit': 'days'}],
-                    'interpretations': [], 'proposals': [], 'assumptions': [], 'owner_ref': None,
-                }],
+                observed_hard_bindings={'AC-001': 'REQ-001', 'INV-001': 'REQ-002', 'FORBID-001': 'REQ-003'},
+                observed_requirements=copy.deepcopy(snapshot['requirements']),
                 path=(package / 'requirements.md').relative_to(root).as_posix(), event_id='record-text',
             )
             self.publish(root, request)
+            self.assertEqual(read_intake_cut(root)['assessment']['status'], 'ready')
             workflow_dir = package / "workflow"
             workflow_dir.mkdir(exist_ok=True)
             tasks_path = root / ".specify" / "specs" / "tasks.md"
             tasks_path.parent.mkdir(parents=True, exist_ok=True)
             task = {
                 "key": "retention", "title": "Retain records", "depends_on": [],
-                "covers": [retention["id"]], "files": ["src/retention.py"], "interfaces": ["retain_records()"],
+                "covers": [retention["id"], "INV-001", "FORBID-001"], "files": ["src/retention.py"], "interfaces": ["retain_records()"],
                 "red": ["python3", "-m", "unittest", "tests.test_requirements_intake"],
                 "green": ["python3", "-m", "unittest", "tests.test_requirements_intake"],
                 "status": "pending",
@@ -113,9 +130,10 @@ class PublicationTests(unittest.TestCase):
             trace = trace_requirement(root, criterion_id)
             self.assertEqual(trace['task_ids'], [graph['tasks'][0]['task_id']])
             self.assertEqual(trace['task_graph_status'], 'observed')
-            self.assertEqual(trace['requirement_ids'], ['REQ-001'])
+            self.assertEqual(trace['requirement_ids'], ['REQ-001', 'REQ-002', 'REQ-003'])
             self.assertEqual(trace['source_refs'][0]['sha256'], document['sha256'])
-            self.assertEqual(trace['source_refs'][0]['locator'], source['locator'])
+            self.assertCountEqual([row['locator'] for row in trace['source_refs']],
+                                  [row['locator'] for row in snapshot['sources']])
 
     def supplemental_fixture(self, root):
         package, intent = self.fixture(root)
