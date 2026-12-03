@@ -10,6 +10,7 @@ from .execution_contracts import ExecutionSelectionV1, TaskPacketV1
 from .models import Actor, ExecutionGrant, LeaseGrant, RunRole
 from .recovery import ExecutionRecovery, ExecutionRecoveryCursor
 from .service import FactoryService
+from .store import FenceError
 from .workflow import WorkflowRejected
 
 
@@ -88,9 +89,9 @@ class FactoryWorker:
         self,
         stop_event: Event,
         *,
-        dispatch: Callable[[ExecutionGrant, TaskPacketV1], None] | None = None,
+        dispatch: Callable[[ExecutionGrant, TaskPacketV1], bool | None] | None = None,
     ) -> tuple[WorkerStep, ...]:
-        """Drain ready work, handing off each packet before claiming again."""
+        """Drain ready work. A dispatch returning False reports a lost pre-handoff claim."""
         results = []
         waited = False
         for index in range(self.max_steps):
@@ -100,8 +101,16 @@ class FactoryWorker:
             results.append(result)
             if result.grant is not None:
                 if dispatch is not None:
-                    packet = self.service.execution_packet(result.grant, actor=self.actor)
-                    dispatch(result.grant, packet)
+                    try:
+                        packet = self.service.execution_packet(result.grant, actor=self.actor)
+                    except FenceError:
+                        handed_off = False
+                    else:
+                        handed_off = dispatch(result.grant, packet)
+                    if handed_off is False:
+                        results[-1] = replace(
+                            result, transition='claim-lost', grant=None, reason='lease-lost-before-handoff',
+                        )
                 waited = False
                 continue
             if waited or index == self.max_steps - 1:
@@ -127,7 +136,7 @@ class WorkerProcess:
         self.dispatch = dispatch
         self.cursor: ExecutionRecoveryCursor | None = None
 
-    def _dispatch(self, grant: ExecutionGrant, packet: TaskPacketV1) -> None:
+    def _dispatch(self, grant: ExecutionGrant, packet: TaskPacketV1) -> bool:
         lease = grant.lease
 
         def renew() -> LeaseGrant:
@@ -137,12 +146,17 @@ class WorkerProcess:
             )
             return lease
 
-        renewed_grant = replace(grant, lease=renew())
+        try:
+            renewed_grant = replace(grant, lease=renew())
+        except FenceError:
+            return False
         self.dispatch(renewed_grant, packet, renew)
+        return True
 
     def cycle(self, stop_event: Event) -> tuple[WorkerStep, ...]:
         if stop_event.is_set():
             return ()
+        FactoryService.require_heartbeat_scope(self.worker.actor, self.worker.repository)
         self.cursor = self.recovery.reconcile(cursor=self.cursor).cursor
         return self.worker.run_until_idle(stop_event, dispatch=self._dispatch)
 

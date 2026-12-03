@@ -979,6 +979,10 @@ class FactoryService:
             return False
         return True
 
+    @staticmethod
+    def require_heartbeat_scope(actor: Actor, repository: str) -> None:
+        FactoryService._require(actor, "task:heartbeat", repository)
+
     def heartbeat(self, grant: LeaseGrant, *, actor: Actor, now: datetime, idempotency_key: str | None = None, correlation_id: str | None = None):
         self._require_grant_actor(grant, actor, "task:heartbeat")
         return self._fenced(

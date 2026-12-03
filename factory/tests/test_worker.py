@@ -2,13 +2,13 @@ from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 from threading import Event
 import unittest
-from unittest.mock import Mock, call
+from unittest.mock import ANY, Mock, call
 
 from factory.tests.test_execution_service import GRANT, WORKER, selection, trusted_registry
 from getzilla_factory.models import RunRole
-from getzilla_factory.service import FactoryService
+from getzilla_factory.service import AuthorizationError, FactoryService
 from getzilla_factory.store import FenceError
-from getzilla_factory.worker import FactoryWorker
+from getzilla_factory.worker import FactoryWorker, WorkerProcess
 from getzilla_factory.workflow import WorkflowCandidate, WorkflowRejected
 
 from factory.tests import test_workflow_claim
@@ -16,11 +16,12 @@ from factory.tests import test_workflow_claim
 NOW = datetime(2026, 9, 2, tzinfo=timezone.utc)
 REPOSITORY = 'owner/repository'
 SNAPSHOT = 'a' * 64
+RENEWING_WORKER = replace(WORKER, scopes=WORKER.scopes | {'task:heartbeat'})
 
 
-def worker(service, **kwargs):
+def worker(service, *, actor=WORKER, **kwargs):
     return FactoryWorker(
-        service, actor=WORKER, repository=REPOSITORY, role=RunRole.WRITER,
+        service, actor=actor, repository=REPOSITORY, role=RunRole.WRITER,
         selection=selection(), lease_seconds=300, clock=lambda: NOW, **kwargs,
     )
 
@@ -158,12 +159,42 @@ class FactoryWorkerTests(unittest.TestCase):
         service.claim_execution.return_value = Mock(lease=GRANT)
         service.execution_packet.side_effect = FenceError('expired')
         provider = Mock()
-        with self.assertRaises(FenceError):
-            worker(service).run_until_idle(Event(), dispatch=provider)
+        steps = worker(service, max_steps=1).run_until_idle(Event(), dispatch=provider)
+        self.assertEqual(steps[0].transition, 'claim-lost')
+        self.assertIsNone(steps[0].grant)
         provider.assert_not_called()
 
+    def test_worker_cycle_checks_heartbeat_scope_before_claim_or_recovery(self):
+        service = Mock(spec=FactoryService)
+        recovery, dispatch = Mock(), Mock()
+        with self.assertRaisesRegex(AuthorizationError, 'task:heartbeat'):
+            WorkerProcess(worker(service), recovery, dispatch).cycle(Event())
+
+        service.claim_execution.assert_not_called()
+        recovery.reconcile.assert_not_called()
+        dispatch.assert_not_called()
+
+    def test_heartbeat_refusal_leaves_another_ready_task_dispatchable(self):
+        from getzilla_factory.models import ExecutionGrant, ExecutionStage
+
+        service = Mock(spec=FactoryService)
+        first = ExecutionGrant(GRANT, 'a' * 64, 'b' * 64, 'workspace', 'provider', ExecutionStage.PREPARED)
+        second = replace(first, lease=replace(GRANT, task_id='next-task'))
+        ready = dict(ready=['node'], blocked={}, snapshot_digest=SNAPSHOT)
+        service.workflow_ready.side_effect = [
+            ready, WorkflowCandidate('node', GRANT.task_id, SNAPSHOT),
+            ready, WorkflowCandidate('node', second.lease.task_id, SNAPSHOT),
+        ]
+        service.claim_execution.side_effect = [first, second]
+        service.heartbeat.side_effect = [FenceError('expired'), second.lease]
+        dispatch = Mock()
+
+        steps = WorkerProcess(worker(service, actor=RENEWING_WORKER, max_steps=2), Mock(), dispatch).cycle(Event())
+
+        self.assertEqual([step.transition for step in steps], ['claim-lost', 'prepared'])
+        dispatch.assert_called_once_with(second, service.execution_packet.return_value, ANY)
+
     def test_worker_cycle_recovers_with_separate_runner_and_renews_only_claims(self):
-        from getzilla_factory.worker import WorkerProcess
 
         service = Mock(spec=FactoryService)
         recovery = Mock()
@@ -182,7 +213,7 @@ class FactoryWorkerTests(unittest.TestCase):
         service.execution_packet.return_value = packet
         service.heartbeat.return_value = renewed
         dispatch = Mock(side_effect=lambda _grant, _packet, renew: renew())
-        process = WorkerProcess(worker(service, max_steps=1), recovery, dispatch)
+        process = WorkerProcess(worker(service, actor=RENEWING_WORKER, max_steps=1), recovery, dispatch)
 
         process.cycle(Event())
         process.cycle(Event())
@@ -191,5 +222,5 @@ class FactoryWorkerTests(unittest.TestCase):
         dispatch.assert_called_once()
         self.assertEqual(dispatch.call_args.args[:2], (replace(grant, lease=renewed), packet))
         self.assertEqual(service.heartbeat.call_args_list, [
-            call(GRANT, actor=WORKER, now=NOW), call(renewed, actor=WORKER, now=NOW),
+            call(GRANT, actor=RENEWING_WORKER, now=NOW), call(renewed, actor=RENEWING_WORKER, now=NOW),
         ])
