@@ -71,7 +71,7 @@ The published M4 repair supports only a fresh PostgreSQL 17 database bootstrappe
 
 ## Run the continuous worker
 
-A trusted Factory launcher can pass `worker_factory` to `getzilla_factory.server.main`. The launcher supplies the execution registry and brokers, then composes a `WorkerProcess` from the Factory service that startup provides. The worker and its recovery runner must share that service's store. This invocation runs the worker in the foreground without opening a second control socket. Use a separate server invocation for HTTP.
+A trusted Factory launcher can pass `worker_factory` to `getzilla_factory.server.main`. The launcher supplies a PostgreSQL `worker_store` with its native workflow adapter, the execution registry and brokers. It composes a `WorkerProcess` from the Factory service that startup provides. The worker and its recovery runner must share that service's store. This invocation runs the worker in the foreground without opening a second control socket. Use a separate server invocation for HTTP.
 
 The local `run-worker` command accepts a worker supplied by a trusted Python launcher through `worker_process`. It refuses to start without that composition. Worker identity and provider selection come from the launcher. The command accepts no model or credential options. SIGINT and SIGTERM request shutdown.
 

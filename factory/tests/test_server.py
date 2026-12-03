@@ -400,6 +400,7 @@ class ServerTests(unittest.TestCase):
 
         settings = Mock()
         compose_worker = Mock()
+        worker_store = Mock()
         worker = Mock()
         app = Mock()
         app.state.worker_process = worker
@@ -411,8 +412,9 @@ class ServerTests(unittest.TestCase):
             patch.object(server, "prepare_unix_socket") as socket_open,
             patch.object(server, "run_worker_foreground", create=True, return_value=0) as run,
         ):
-            self.assertEqual(server.main(worker_factory=compose_worker), 0)
+            self.assertEqual(server.main(worker_factory=compose_worker, worker_store=worker_store), 0)
         self.assertIs(build.call_args.kwargs["worker_factory"], compose_worker)
+        self.assertIs(build.call_args.kwargs["worker_store"], worker_store)
         run.assert_called_once_with(worker)
         socket_open.assert_not_called()
 
@@ -439,6 +441,18 @@ class ServerTests(unittest.TestCase):
         factory = Mock()
         with self.assertRaisesRegex(ServerError, "worker composition requires execution support"):
             build_app(settings, worker_factory=factory)
+        factory.assert_not_called()
+
+    def test_worker_composition_refuses_unbound_runtime_store(self):
+        from getzilla_factory.store import PostgresFactoryStore
+
+        settings = FactorySettings(
+            "postgresql://runtime", Path("/run/factory.sock"), Path("/run/actors.json"), execution_enabled=True,
+        )
+        worker_store = PostgresFactoryStore(settings.database_url)
+        factory = Mock()
+        with self.assertRaisesRegex(ServerError, "worker requires a workflow-bound runtime store"):
+            build_app(settings, worker_factory=factory, worker_store=worker_store)
         factory.assert_not_called()
 
     def test_settings_require_separate_runtime_and_attestor_urls(self):
