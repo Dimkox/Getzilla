@@ -80,3 +80,13 @@ class ProductBootstrapTests(_Case):
         baseline = self.prepare(existing_repository=self.target)
         self.assertEqual(baseline.state, "dirty")
         self.assertEqual(tree_digest(self.target), before)
+
+
+    def test_adopted_workspace_runs_verified_native_publication_and_delivery_graph(self):
+        from tests.test_intake_publication import PublicationTests
+
+        plan = self.prepare()
+        self.assertFalse(self.target.exists())
+        receipt = self.prepare(expected_digest=plan.plan_id)
+        self.assertEqual(receipt["integrity_status"], "verified")
+        PublicationTests().exercise_verified_text_product_intake(self.target)

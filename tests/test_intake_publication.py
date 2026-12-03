@@ -50,123 +50,131 @@ class PublicationTests(unittest.TestCase):
         return prepare_intake(root, intent, expected_cut_digest=None, expected_state_digest='0'*64)
 
     def test_verified_text_product_intake_preserves_source_in_native_trace(self):
+        with project_copy(git=True) as root:
+            self.exercise_verified_text_product_intake(root)
+
+    def exercise_verified_text_product_intake(self, root):
         from getzilla.intake_publication import trace_requirement
         from getzilla.workflow_artifacts import compile_task_graph, load_source_manifest
         factory_source = Path(__file__).resolve().parents[1] / "factory" / "src"
         with patch.object(sys, "path", [str(factory_source), *sys.path]):
-            from getzilla_factory.product_intake import normalize_product_intent, verified_native_intake_request
+            from getzilla_factory.product_intake import normalize_product_intent, publish_product_intake
             from getzilla_factory.contracts import ContractError
             from getzilla_factory.product_delivery import compile_product_delivery
 
-        with project_copy(git=True) as root:
-            package, record = self.fixture(root)
-            source = record['snapshot']['sources'][0]
-            retention = record['snapshot']['spec']['acceptance_criteria'][0]
-            retention['statement'] = record['requirements'].strip()
-            document = {
-                'id': 'requirements', 'version': source['version'], 'sha256': source['sha256'],
-                'content': record['requirements'],
-            }
-            facts = [{'id': retention['id'], 'document_id': 'requirements', 'locator': 'L1'}]
-            intent = normalize_product_intent(
-                {'goal': 'Retain records.', 'documents': [document], 'facts': facts},
-                {'outcome': 'Preserve the retention period.', 'users': ['Operator'],
-                 'scenarios': [{'id': 'retention', 'statement': 'Check record retention.',
-                                'criterion_ids': [retention['id']]}],
-                 'delivery_target': 'repository', 'assumptions': []},
-            )
-            request = verified_native_intake_request(
-                intent, [document], facts, record['snapshot'],
-                observed_hard_bindings={"AC-001": "REQ-001"},
-                observed_requirements=[{
-                    'id': 'REQ-001', 'source_id': 'source-one', 'criterion_ids': ['AC-001'],
-                    'action_key': 'retain-records',
-                    'facts': [{'subject': 'records', 'scope': 'project', 'facet': 'retention',
-                               'operator': 'equals', 'value': 7, 'unit': 'days'}],
-                    'interpretations': [], 'proposals': [], 'assumptions': [], 'owner_ref': None,
-                }],
-                path=(package / 'requirements.md').relative_to(root).as_posix(), event_id='record-text',
-            )
-            first = self.publish(root, request)
-            workflow_dir = package / "workflow"
-            workflow_dir.mkdir(exist_ok=True)
-            tasks_path = root / ".specify" / "specs" / "tasks.md"
-            tasks_path.parent.mkdir(parents=True, exist_ok=True)
-            task = {
-                "key": "retention", "title": "Retain records", "depends_on": [],
-                "covers": [retention["id"]], "files": ["src/retention.py"], "interfaces": ["retain_records()"],
-                "red": ["python3", "-m", "unittest", "tests.test_requirements_intake"],
-                "green": ["python3", "-m", "unittest", "tests.test_requirements_intake"],
-                "status": "pending",
-            }
-            tasks_path.write_text(f"<!-- AGB-TASK {json.dumps(task)} -->\n")
-            manifest = workflow_dir / "manifest.json"
-            manifest.write_text(json.dumps({"schema_version": 1, "sources": [{
-                "source_type": "spec-kit", "source_version": "1", "role": "tasks",
-                "path": tasks_path.relative_to(root).as_posix(),
-            }]}))
-            route = state.require_route_owner(root)
-            graph = compile_task_graph(root, route["change_id"], load_source_manifest(root, manifest), route)
-            (workflow_dir / "task-graph.json").write_text(json.dumps(graph))
+        package, record = self.fixture(root)
+        source = record['snapshot']['sources'][0]
+        retention = record['snapshot']['spec']['acceptance_criteria'][0]
+        retention['statement'] = record['requirements'].strip()
+        document = {
+            'id': 'requirements', 'version': source['version'], 'sha256': source['sha256'],
+            'content': record['requirements'],
+        }
+        facts = [{'id': retention['id'], 'document_id': 'requirements', 'locator': 'L1'}]
+        intent = normalize_product_intent(
+            {'goal': 'Retain records.', 'documents': [document], 'facts': facts},
+            {'outcome': 'Preserve the retention period.', 'users': ['Operator'],
+             'scenarios': [{'id': 'retention', 'statement': 'Check record retention.',
+                            'criterion_ids': [retention['id']]}],
+             'delivery_target': root.name, 'assumptions': []},
+        )
+        observed = {
+            "documents": [document], "facts": facts,
+            "hard_bindings": {"AC-001": "REQ-001"},
+            "requirements": [{
+                'id': 'REQ-001', 'source_id': 'source-one', 'criterion_ids': ['AC-001'],
+                'action_key': 'retain-records',
+                'facts': [{'subject': 'records', 'scope': 'project', 'facet': 'retention',
+                           'operator': 'equals', 'value': 7, 'unit': 'days'}],
+                'interpretations': [], 'proposals': [], 'assumptions': [], 'owner_ref': None,
+            }],
+        }
+        published = publish_product_intake(
+            root, intent, record['snapshot'], observe_sources=lambda _root: copy.deepcopy(observed),
+            native_publish=prepare_intake, expected_cut=None, expected_state='0' * 64,
+            path=(package / 'requirements.md').relative_to(root).as_posix(), event_id='record-text',
+        )
+        first = published["publication"]
+        request = copy.deepcopy(record)
+        workflow_dir = package / "workflow"
+        workflow_dir.mkdir(exist_ok=True)
+        tasks_path = root / ".specify" / "specs" / "tasks.md"
+        tasks_path.parent.mkdir(parents=True, exist_ok=True)
+        task = {
+            "key": "retention", "title": "Retain records", "depends_on": [],
+            "covers": [retention["id"]], "files": ["src/retention.py"], "interfaces": ["retain_records()"],
+            "red": ["python3", "-m", "unittest", "tests.test_requirements_intake"],
+            "green": ["python3", "-m", "unittest", "tests.test_requirements_intake"],
+            "status": "pending",
+        }
+        tasks_path.write_text(f"<!-- AGB-TASK {json.dumps(task)} -->\n")
+        manifest = workflow_dir / "manifest.json"
+        manifest.write_text(json.dumps({"schema_version": 1, "sources": [{
+            "source_type": "spec-kit", "source_version": "1", "role": "tasks",
+            "path": tasks_path.relative_to(root).as_posix(),
+        }]}))
+        route = state.require_route_owner(root)
+        graph = compile_task_graph(root, route["change_id"], load_source_manifest(root, manifest), route)
+        (workflow_dir / "task-graph.json").write_text(json.dumps(graph))
 
-            scenario, = intent.to_dict()['scenarios']
-            self.assertEqual(scenario['id'], 'retention')
-            criterion_id, = scenario['criterion_ids']
-            trace = trace_requirement(root, criterion_id)
-            self.assertEqual(trace['task_ids'], [graph['tasks'][0]['task_id']])
-            self.assertEqual(trace['task_graph_status'], 'observed')
-            self.assertEqual(trace['requirement_ids'], ['REQ-001'])
-            self.assertEqual(trace['source_refs'][0]['sha256'], document['sha256'])
-            self.assertEqual(trace['source_refs'][0]['locator'], source['locator'])
+        scenario, = intent.to_dict()['scenarios']
+        self.assertEqual(scenario['id'], 'retention')
+        criterion_id, = scenario['criterion_ids']
+        trace = trace_requirement(root, criterion_id)
+        self.assertEqual(trace['task_ids'], [graph['tasks'][0]['task_id']])
+        self.assertEqual(trace['task_graph_status'], 'observed')
+        self.assertEqual(trace['requirement_ids'], ['REQ-001'])
+        self.assertEqual(trace['source_refs'][0]['sha256'], document['sha256'])
+        self.assertEqual(trace['source_refs'][0]['locator'], source['locator'])
 
-            from getzilla.workflow_artifacts import converge
+        from getzilla.workflow_artifacts import converge
 
-            def compile_delivery(product, expected_cut, verified_draft):
-                return compile_product_delivery(
-                    product, root, route["change_id"], load_source_manifest(root, manifest),
-                    state.require_route_owner(root), target="repository", current_fingerprint="a" * 64,
-                    receipt_errors=[], compile_graph=compile_task_graph, converge=converge,
-                    read_intake=read_intake_cut, expected_intake_cut=expected_cut,
-                    verified_intake_draft=verified_draft,
-                )
-
-            self.assertEqual(
-                compile_delivery(intent, cut_digest(first["cut"]), first["cut"]["D"])["scenario_tasks"],
-                {"retention": trace["task_ids"]},
+        def compile_delivery(product, expected_cut, verified_draft):
+            return compile_product_delivery(
+                product, root, route["change_id"], load_source_manifest(root, manifest),
+                state.require_route_owner(root), target=root.name, current_fingerprint="a" * 64,
+                receipt_errors=[], compile_graph=compile_task_graph, converge=converge,
+                read_intake=read_intake_cut, expected_intake_cut=expected_cut,
+                verified_intake_draft=verified_draft,
             )
-            revised_text = document["content"] + "Review retention evidence after delivery.\n"
-            revised_hash = hashlib.sha256(revised_text.encode()).hexdigest()
-            request["requirements"] = revised_text
-            request["snapshot"]["sources"][0].update(version="2", sha256=revised_hash)
-            request["event"]["id"] = "record-text-amended"
-            latest = prepare_intake(root, request, cut_digest(first["cut"]), first["cut"]["M"])
-            with self.assertRaisesRegex(ContractError, "product_intake_cut_mismatch"):
-                compile_delivery(intent, cut_digest(first["cut"]), first["cut"]["D"])
-            with self.assertRaisesRegex(ContractError, "product_intake_source_mismatch"):
-                compile_delivery(intent, cut_digest(latest["cut"]), latest["cut"]["D"])
-            amended_document = {**document, "content": revised_text, "sha256": revised_hash, "version": "2"}
-            amended = normalize_product_intent(
-                {"goal": intent.to_dict()["goal"], "documents": [amended_document], "facts": facts},
-                {"outcome": "Preserve the retention period.", "users": ["Operator"],
-                 "scenarios": [{"id": "retention", "statement": "Review retention evidence after delivery.",
-                                "criterion_ids": [retention["id"]]}],
-                 "delivery_target": "repository", "assumptions": []},
-                previous=intent,
-            )
-            after = compile_delivery(amended, cut_digest(latest["cut"]), latest["cut"]["D"])
-            self.assertEqual(after["intake_cut_digest"], cut_digest(latest["cut"]), latest["cut"]["D"])
-            self.assertEqual(after["scenario_tasks"], {"retention": trace["task_ids"]})
-            request["snapshot"]["sources"][0]["version"] = "3"
-            request["event"]["id"] = "record-text-version-only"
-            version_only = prepare_intake(root, request, cut_digest(latest["cut"]), latest["cut"]["M"])
-            with self.assertRaisesRegex(ContractError, "product_intake_source_mismatch"):
-                compile_delivery(amended, cut_digest(version_only["cut"]), version_only["cut"]["D"])
-            request["snapshot"]["sources"][0]["version"] = "2"
-            request["snapshot"]["spec"]["acceptance_criteria"][0]["statement"] = "Delete records immediately."
-            request["event"]["id"] = "record-text-unverified-interpretation"
-            changed = prepare_intake(root, request, cut_digest(version_only["cut"]), version_only["cut"]["M"])
-            with self.assertRaisesRegex(ContractError, "product_intake_draft_mismatch"):
-                compile_delivery(amended, cut_digest(changed["cut"]), latest["cut"]["D"])
+
+        self.assertEqual(
+            compile_delivery(intent, cut_digest(first["cut"]), published["verified_draft"])["scenario_tasks"],
+            {"retention": trace["task_ids"]},
+        )
+        revised_text = document["content"] + "Review retention evidence after delivery.\n"
+        revised_hash = hashlib.sha256(revised_text.encode()).hexdigest()
+        request["requirements"] = revised_text
+        request["snapshot"]["sources"][0].update(version="2", sha256=revised_hash)
+        request["event"]["id"] = "record-text-amended"
+        latest = prepare_intake(root, request, cut_digest(first["cut"]), first["cut"]["M"])
+        with self.assertRaisesRegex(ContractError, "product_intake_cut_mismatch"):
+            compile_delivery(intent, cut_digest(first["cut"]), first["cut"]["D"])
+        with self.assertRaisesRegex(ContractError, "product_intake_source_mismatch"):
+            compile_delivery(intent, cut_digest(latest["cut"]), latest["cut"]["D"])
+        amended_document = {**document, "content": revised_text, "sha256": revised_hash, "version": "2"}
+        amended = normalize_product_intent(
+            {"goal": intent.to_dict()["goal"], "documents": [amended_document], "facts": facts},
+            {"outcome": "Preserve the retention period.", "users": ["Operator"],
+             "scenarios": [{"id": "retention", "statement": "Review retention evidence after delivery.",
+                            "criterion_ids": [retention["id"]]}],
+             "delivery_target": root.name, "assumptions": []},
+            previous=intent,
+        )
+        after = compile_delivery(amended, cut_digest(latest["cut"]), latest["cut"]["D"])
+        self.assertEqual(after["intake_cut_digest"], cut_digest(latest["cut"]), latest["cut"]["D"])
+        self.assertEqual(after["scenario_tasks"], {"retention": trace["task_ids"]})
+        request["snapshot"]["sources"][0]["version"] = "3"
+        request["event"]["id"] = "record-text-version-only"
+        version_only = prepare_intake(root, request, cut_digest(latest["cut"]), latest["cut"]["M"])
+        with self.assertRaisesRegex(ContractError, "product_intake_source_mismatch"):
+            compile_delivery(amended, cut_digest(version_only["cut"]), version_only["cut"]["D"])
+        request["snapshot"]["sources"][0]["version"] = "2"
+        request["snapshot"]["spec"]["acceptance_criteria"][0]["statement"] = "Delete records immediately."
+        request["event"]["id"] = "record-text-unverified-interpretation"
+        changed = prepare_intake(root, request, cut_digest(version_only["cut"]), version_only["cut"]["M"])
+        with self.assertRaisesRegex(ContractError, "product_intake_draft_mismatch"):
+            compile_delivery(amended, cut_digest(changed["cut"]), latest["cut"]["D"])
 
 
     def supplemental_fixture(self, root):
