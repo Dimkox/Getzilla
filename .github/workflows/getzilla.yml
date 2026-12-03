@@ -95,13 +95,8 @@ jobs:
       - name: Exercise the real user installer and previous-stable project upgrade
         env:
           GETZILLA_GITHUB_METADATA_TOKEN: ${{ github.token }}
-        shell: python
-        run: |
-          import os, pathlib, subprocess, sys
-          cell = os.environ['GETZILLA_PLATFORM_CELL']
-          workspace = pathlib.Path(os.environ['RUNNER_TEMP']) / ('platform-' + cell)
-          sys.exit(subprocess.call([sys.executable, 'scripts/getzilla_platform_install.py',
-              '--cell', cell, '--workspace', str(workspace), '--head', os.environ['GETZILLA_EXPECTED_HEAD']]))
+        shell: bash
+        run: python -B .github/ci/platform_installer_retry.py
       - name: Observe canonical public fixture startup on macOS
         if: ${{ always() && matrix.os == 'macos' }}
         shell: python
@@ -137,6 +132,17 @@ jobs:
             ${{ runner.temp }}/platform-${{ matrix.id }}/*.log
           retention-days: 30
           if-no-files-found: error
+
+      - name: Retain first installer download timeout evidence
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: getzilla-installer-first-failure-${{ matrix.id }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: |
+            ${{ runner.temp }}/platform-${{ matrix.id }}-first-failure/result.json
+            ${{ runner.temp }}/platform-${{ matrix.id }}-first-failure/*.log
+          retention-days: 30
+          if-no-files-found: ignore
 
       - name: Retain canonical public fixture startup observations
         if: ${{ always() && matrix.os == 'macos' }}
