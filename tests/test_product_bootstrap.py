@@ -65,6 +65,26 @@ class ProductBootstrapTests(_Case):
         self.assertEqual(git(self.target, "rev-parse", "HEAD").strip(), resumed["managed_commit"])
         self.assertEqual(self.prepare(expected_digest=plan.plan_id, operation_id=operation_id), resumed)
 
+    def test_resume_uses_published_target_after_checkpoint_interruption(self):
+        plan = self.prepare()
+        operation_id = operation_id_for(plan.plan_id)
+        rename = project_adoption.rename_noreplace
+
+        def interrupt_after_rename(staging, target):
+            rename(staging, target)
+            raise RuntimeError("interrupted after rename")
+
+        with mock.patch.object(project_adoption, "rename_noreplace", side_effect=interrupt_after_rename):
+            with self.assertRaisesRegex(RuntimeError, "interrupted after rename"):
+                self.prepare(expected_digest=plan.plan_id)
+        before = self.target.stat()
+        committed = git(self.target, "rev-parse", "HEAD").strip()
+        receipt = self.prepare(expected_digest=plan.plan_id, operation_id=operation_id)
+        after = self.target.stat()
+        self.assertEqual((after.st_dev, after.st_ino), (before.st_dev, before.st_ino))
+        self.assertEqual(receipt["managed_commit"], committed)
+        self.assertEqual(receipt["integrity_status"], "verified")
+
     def test_existing_repository_preserves_index_worktree_and_untracked_files(self):
         self.target.mkdir()
         git(self.target, "init", "-q")

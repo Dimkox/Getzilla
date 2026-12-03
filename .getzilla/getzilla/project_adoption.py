@@ -110,6 +110,27 @@ def _receipt(state: OperationState, plan: AdmissionPlan) -> dict[str, Any]:
     }
 
 
+
+def _check_workspace_identity(path: Path, state: OperationState) -> None:
+    if path.is_symlink() or list(shadow_identity(path)) != state.artifacts['staging_identity']:
+        raise AdoptionError('TARGET_CONFLICT', 'workspace is not the verified staging directory')
+
+
+def _verify_workspace(path: Path, state: OperationState, plan: AdmissionPlan, home: Path) -> None:
+    _check_workspace_identity(path, state)
+    verified = verify_adoption(path, plan, source_commit=state.artifacts['source_commit'],
+                               managed_commit=state.artifacts['managed_commit'], payload=payload_entries(home),
+                               timestamp=state.timestamp)
+    if verified.integrity_status != 'verified':
+        raise AdoptionError('VERIFICATION_FAILED', ', '.join(verified.problems[:10]))
+    _check_workspace_identity(path, state)
+
+
+def _write_receipt(journal: Journal, state: OperationState, plan: AdmissionPlan) -> dict[str, Any]:
+    receipt = _receipt(state, plan)
+    journal.write_json('receipt.json', receipt)
+    return receipt
+
 def _run_stages(journal: Journal, state: OperationState, plan: AdmissionPlan, home: Path, store: Path,
                 quiesced: bool) -> None:
     source, target, staging = Path(state.source), Path(state.target), Path(state.staging)
@@ -135,14 +156,9 @@ def _run_stages(journal: Journal, state: OperationState, plan: AdmissionPlan, ho
                                   timestamp=state.timestamp, shadow_identity=shadow.identity)
     journal.advance(state, 'MANAGED_LAYER_COMMITTED', managed_commit=managed.managed_commit,
                     managed_tree=managed.managed_tree, payload_digest=managed.payload_digest)
-    verification = verify_adoption(staging, plan, source_commit=baseline.identity.commit_oid or '',
-                                   managed_commit=managed.managed_commit, payload=payload_entries(home),
-                                   timestamp=state.timestamp)
-    if verification.integrity_status != 'verified':
-        raise AdoptionError('VERIFICATION_FAILED', ', '.join(verification.problems[:10]))
+    _verify_workspace(staging, state, plan, home)
     journal.advance(state, 'INTEGRITY_VERIFIED', integrity_status='verified')
-    if list(shadow_identity(staging)) != state.artifacts['staging_identity']:
-        raise AdoptionError('TARGET_CONFLICT', 'staging directory was replaced before publication')
+    _check_workspace_identity(staging, state)
     if os.path.lexists(target):
         raise AdoptionError('TARGET_EXISTS', 'the target appeared before publication')
     rename_noreplace(staging, target)
@@ -153,24 +169,29 @@ def _run_stages(journal: Journal, state: OperationState, plan: AdmissionPlan, ho
 
 def _execute(plan: AdmissionPlan, *, state_root: Path, home: Path, quiesced: bool, resume: bool) -> dict[str, Any]:
     source, target = Path(plan.source_root), Path(plan.target)
-    for root in (state_root,):
-        problem = source_target_problem(source, root)
-        if problem:
-            raise AdoptionError('BLOCKED_UNSAFE_SOURCE', f'state root: {problem}')
+    problem = source_target_problem(source, state_root)
+    if problem:
+        raise AdoptionError('BLOCKED_UNSAFE_SOURCE', f'state root: {problem}')
     operation_id = operation_id_for(plan.plan_id)
     journal = Journal(state_root, operation_id)
     store = state_root / 'store'
     with journal.lock():
         if journal.exists():
             state = journal.load()
-            if state.plan_id != plan.plan_id:
-                raise AdoptionError('STATE_CORRUPT', 'operation belongs to another plan')
+            if (state.plan_id, state.source, state.target, state.staging) != (
+                    plan.plan_id, str(source), str(target), str(staging_path(target, operation_id))):
+                raise AdoptionError('STATE_CORRUPT', 'operation belongs to another plan or workspace')
             if state.state == 'PUBLISHED_LOCAL':
                 return _receipt(state, plan)  # idempotent: the verified receipt, nothing re-run
             if state.state in {'ABORTED', *TERMINAL.values()}:
                 raise AdoptionError(state.reason_code or state.state, 'operation is terminal; plan again')
             if not resume:
                 raise AdoptionError('OPERATION_LOCKED', 'operation in progress; use resume or abort')
+            if (state.state == 'INTEGRITY_VERIFIED' and not os.path.lexists(state.staging)
+                    and os.path.lexists(target)):
+                _verify_workspace(target, state, plan, home)
+                journal.advance(state, 'PUBLISHED_LOCAL', integrity_status='verified')
+                return _write_receipt(journal, state, plan)
             _remove_owned_staging(state)
             state = OperationState(operation_id=operation_id, plan_id=plan.plan_id, source=state.source,
                                    target=state.target, staging=state.staging, timestamp=state.timestamp,
@@ -198,9 +219,7 @@ def _execute(plan: AdmissionPlan, *, state_root: Path, home: Path, quiesced: boo
             else:
                 journal.save(state)
             raise
-        receipt = _receipt(state, plan)
-        journal.write_json('receipt.json', receipt)
-        return receipt
+        return _write_receipt(journal, state, plan)
 
 
 def run_adoption(plan: AdmissionPlan, expected_digest: str, *, quiesced: bool, home: Path,
