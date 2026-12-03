@@ -170,10 +170,10 @@ jobs:
         uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
         with:
           python-version: "3.13"
-      - name: Download only this run and attempt's Linux platform observations
+      - name: Download Linux platform observations across attempts of this run
         uses: actions/download-artifact@634f93cb2916e3fdff6788551b99b062d0335ce0 # v5
         with:
-          pattern: getzilla-platform-linux-*-${{ github.run_id }}-${{ github.run_attempt }}
+          pattern: getzilla-platform-linux-*-${{ github.run_id }}-*
           path: ${{ runner.temp }}/platform-results
       - name: Require complete Linux native install and upgrade observations
         env:
@@ -185,7 +185,7 @@ jobs:
           results = pathlib.Path(os.environ['RUNNER_TEMP']) / 'platform-results'
           sys.exit(subprocess.call([sys.executable, 'scripts/getzilla_platform_install.py',
               '--aggregate', str(results), '--profile', 'linux', '--head', os.environ['GETZILLA_EXPECTED_HEAD'],
-              '--job-result', os.environ['GETZILLA_PLATFORM_JOB_RESULT']]))
+              '--all-attempts', '--job-result', os.environ['GETZILLA_PLATFORM_JOB_RESULT']]))
 
   linux-core:
     if: always()
@@ -795,10 +795,10 @@ jobs:
         uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
         with:
           python-version: "3.13"
-      - name: Download only evidence from this run and attempt
+      - name: Download evidence across attempts of this run
         uses: actions/download-artifact@634f93cb2916e3fdff6788551b99b062d0335ce0 # v5
         with:
-          pattern: getzilla-*-evidence-${{ github.run_id }}-${{ github.run_attempt }}
+          pattern: getzilla-*-evidence-${{ github.run_id }}-*
           path: ${{ runner.temp }}/required-evidence
       - name: Require all jobs and bound evidence before the existing linux check passes
         if: always()

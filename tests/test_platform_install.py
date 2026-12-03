@@ -242,7 +242,7 @@ class CollectedArtifactTests(unittest.TestCase):
         installer = next(s for s in steps if s.get('name') == 'Retain actual install and upgrade observations')
         witness = next((s for s in steps if s.get('name') == 'Retain canonical public fixture startup observations'), None)
         download = next(s for s in document['jobs']['platform-install-results']['steps']
-                        if s.get('name') == "Download only this run and attempt's Linux platform observations")
+                        if s.get('uses', '').startswith('actions/download-artifact@'))
         with tempfile.TemporaryDirectory() as temporary:
             runner = Path(temporary)
 
@@ -514,3 +514,19 @@ class LinuxProfileTests(unittest.TestCase):
         produced = self.invoke(*argv[2:])
         self.assertEqual(produced.returncode,0)
         self.assertEqual({item['id'] for item in json.loads(produced.stdout)['include']}, {'linux-x64','linux-arm64'})
+
+    def test_select_latest_by_platform_and_fail_closed_on_lost_or_invalid_evidence(self):
+        for cell, attempt in (('linux-x64', '1'), ('linux-arm64', '2')):
+            folder = self.root / f'getzilla-platform-{cell}-123-{attempt}'
+            shutil.copytree(self.root / cell, folder)
+            result = folder / 'result.json'
+            record = json.loads(result.read_bytes())
+            record['run_attempt'] = attempt
+            result.write_text(json.dumps(record))
+        args = ('--aggregate', str(self.root), '--head', self.head, '--profile', 'linux', '--all-attempts')
+        self.assertEqual(self.invoke(*args, '--job-result', 'success').returncode, 0)
+        self.assertEqual(self.invoke(*args, '--job-result', 'cancelled').returncode, 1)
+        old = self.root / 'getzilla-platform-linux-x64-123-1'
+        new = self.root / 'getzilla-platform-linux-x64-123-2'
+        shutil.copytree(old, new)
+        self.assertEqual(self.invoke(*args, '--job-result', 'success').returncode, 1)
