@@ -204,7 +204,8 @@ class NativeWorkflowBoundary(WorkflowBoundary):
             native = artifacts._load_native_spec(self.root, change)
             paths = artifacts.workflow_paths(self.root, change)
             bundle = artifacts.load_source_manifest(self.root, paths['manifest'])
-            graph = artifacts.compile_task_graph(self.root, change, bundle, route)
+            stored = artifacts.validate_task_graph(artifacts._load_stored(self.root, paths['graph']))
+            graph = artifacts.compile_task_graph(self.root, change, bundle, route, stored_graph=stored)
             head = git_head(self.root)
             authority = dict(route=route, spec_digest=canonical_spec_digest(native), head_sha=head)
             authority_digest = canonical_digest(authority)
@@ -214,7 +215,6 @@ class NativeWorkflowBoundary(WorkflowBoundary):
                 # Native/imported status never grants execution completion here.
                 receipt_errors=['Factory semantic acceptance is required per node'],
             )
-            stored = artifacts._load_stored(self.root, paths['graph'])
             if stored != graph:
                 raise WorkflowRejected('stale-source')
         except WorkflowRejected:

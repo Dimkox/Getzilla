@@ -286,9 +286,18 @@ class WorkflowCompileTests(unittest.TestCase):
             legacy_identity = {key: task[key] for key in ("key", "title", "files", "interfaces")}
             legacy_identity.update(covers=sorted(task["covers"]), enrichment_required=[], source_sha256=source_sha)
             legacy_id = "TASK-" + sha256(self.artifacts.canonical_json(legacy_identity)).hexdigest()[:12]
-            legacy = self.artifacts.compile_task_graph(root, "change", bundle, route, schema_version=1)
+            legacy = self.artifacts.compile_task_graph(root, "change", bundle, route, _legacy_identity=True)
             self.assertEqual(legacy["tasks"][0]["task_id"], legacy_id)
-            self.assertEqual(first["schema_version"], 2)
+            from getzilla.spec import load_schema, validate_schema
+
+            validate_schema(first, load_schema(ROOT / "schemas/workflow-task-graph-v1.schema.json"))
+            updated_task = {**task, "status": "in_progress"}
+            root.joinpath(".specify/specs/tasks.md").write_text(f"<!-- AGB-TASK {json.dumps(updated_task)} -->\n")
+            updated = self.artifacts.load_source_manifest(root, self.artifacts.workflow_paths(root, "change")["manifest"])
+            changed = self.artifacts.compile_task_graph(root, "change", updated, route)
+            self.assertEqual(changed["tasks"][0]["task_id"], first["tasks"][0]["task_id"])
+            self.assertNotEqual(changed["graph_digest"], first["graph_digest"])
+            root.joinpath(".specify/specs/tasks.md").write_text(f"<!-- AGB-TASK {json.dumps(task)} -->\n")
             receipt_context = {"current_fingerprint": "a" * 64, "receipt_errors": []}
             report = self.artifacts.converge(root, "change", bundle, legacy, route, **receipt_context)
             paths = self.artifacts.workflow_paths(root, "change")

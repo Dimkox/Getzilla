@@ -14,6 +14,7 @@ from getzilla.workflow_artifacts import (  # noqa: E402
     WorkflowArtifactError,
     adapt_sources,
     canonical_json,
+    _load_stored,
     cas_write,
     compile_task_graph,
     converge,
@@ -22,6 +23,7 @@ from getzilla.workflow_artifacts import (  # noqa: E402
     load_runtime_authority,
     projection_bytes,
     validate_stored_workflow,
+    validate_task_graph,
     workflow_paths,
 )
 from getzilla.receipts import validate_evidence  # noqa: E402
@@ -167,7 +169,11 @@ def main() -> int:
             )
             result = {"status": "compiled", "written_digest": digest, "graph": graph}
         elif args.command == "converge":
-            graph = compile_task_graph(root, args.change_id, bundle, route)
+            graph_path = workflow_paths(root, args.change_id)["graph"]
+            stored = validate_task_graph(_load_stored(root, graph_path)) if graph_path.exists() else None
+            graph = compile_task_graph(root, args.change_id, bundle, route, stored_graph=stored)
+            if stored is not None and stored != graph:
+                raise WorkflowArtifactError("stored task graph differs from current sources", code="stale-source")
             current_fingerprint = tree_fingerprint(root)
             receipt_errors = validate_evidence(root, route, current_fingerprint=current_fingerprint)
             report = converge(
