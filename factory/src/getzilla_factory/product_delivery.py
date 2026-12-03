@@ -28,6 +28,8 @@ def compile_product_delivery(
     intake = read_intake(root, include_product_sources=True)
     if intake.get("status") != "observed" or intake["cut_digest"] != expected_intake_cut:
         raise ContractError("product_intake_cut_mismatch")
+    if intake.get("assessment", {}).get("status") != "ready":
+        raise ContractError("product_intake_not_ready")
     sources = product["source_refs"]
     if len(sources) != 1 or sources[0]["sha256"] != intake["cut"]["R"]:
         raise ContractError("product_intake_source_mismatch")
@@ -41,6 +43,8 @@ def compile_product_delivery(
         raise ContractError("product_intake_source_mismatch")
     if intake["cut"]["D"] != verified_intake_draft:
         raise ContractError("product_intake_draft_mismatch")
+    if intake.get("product_intent_digest") != intent.digest:
+        raise ContractError("product_intent_binding_mismatch")
     graph = compile_graph(root, change_id, bundle, route)
     report = converge(
         root, change_id, bundle, graph, route,
