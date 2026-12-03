@@ -173,11 +173,14 @@ class FactoryWorkerTests(unittest.TestCase):
         ready = dict(ready=['a'], blocked={}, snapshot_digest=SNAPSHOT)
         idle = dict(ready=[], blocked={}, snapshot_digest=SNAPSHOT)
         service.workflow_ready.side_effect = [ready, candidate, idle]
-        grant = Mock(lease=GRANT)
+        from getzilla_factory.models import ExecutionGrant, ExecutionStage
+
+        grant = ExecutionGrant(GRANT, "a" * 64, "b" * 64, "workspace", "provider", ExecutionStage.PREPARED)
+        renewed = replace(GRANT, expires_at=GRANT.expires_at - timedelta(seconds=30))
         packet = object()
         service.claim_execution.return_value = grant
         service.execution_packet.return_value = packet
-        service.heartbeat.return_value = GRANT
+        service.heartbeat.return_value = renewed
         dispatch = Mock(side_effect=lambda _grant, _packet, renew: renew())
         process = WorkerProcess(worker(service, max_steps=1), recovery, dispatch)
 
@@ -186,7 +189,7 @@ class FactoryWorkerTests(unittest.TestCase):
 
         self.assertEqual(recovery.reconcile.call_args_list, [call(cursor=None), call(cursor=initial_cursor)])
         dispatch.assert_called_once()
-        self.assertEqual(dispatch.call_args.args[:2], (grant, packet))
+        self.assertEqual(dispatch.call_args.args[:2], (replace(grant, lease=renewed), packet))
         self.assertEqual(service.heartbeat.call_args_list, [
-            call(GRANT, actor=WORKER, now=NOW), call(GRANT, actor=WORKER, now=NOW),
+            call(GRANT, actor=WORKER, now=NOW), call(renewed, actor=WORKER, now=NOW),
         ])

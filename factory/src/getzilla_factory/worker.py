@@ -1,7 +1,7 @@
 """Bounded scheduling over Factory's existing graph and fenced claim."""
 
 from collections.abc import Callable, Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime, timedelta, timezone
 from math import isfinite
 from threading import Event
@@ -137,8 +137,8 @@ class WorkerProcess:
             )
             return lease
 
-        renew()
-        self.dispatch(grant, packet, renew)
+        renewed_grant = replace(grant, lease=renew())
+        self.dispatch(renewed_grant, packet, renew)
 
     def cycle(self, stop_event: Event) -> tuple[WorkerStep, ...]:
         if stop_event.is_set():
