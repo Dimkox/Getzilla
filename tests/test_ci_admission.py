@@ -104,6 +104,23 @@ class CiSchema3RepairTests(unittest.TestCase):
 
 
 class CiAdmissionTests(unittest.TestCase):
+
+    def test_installed_admission_entrypoint_includes_its_attempt_helper(self):
+        source = Path(__file__).resolve().parents[1]
+        with tempfile.TemporaryDirectory() as temporary:
+            installed = Path(temporary) / "consumer"
+            subprocess.run(
+                [sys.executable, "-B", str(source / "scripts/install_into.py"),
+                 "--materialize-new", "--full-layout", str(installed)],
+                cwd=source, check=True, capture_output=True, text=True, timeout=120,
+            )
+            result = subprocess.run(
+                [sys.executable, "-I", "-B", "scripts/getzilla_ci_admission.py", "--help"],
+                cwd=installed, capture_output=True, text=True, timeout=15,
+            )
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertIn("usage:", result.stdout)
+
     def test_required_linux_depends_on_every_new_mandatory_job(self):
         source = (Path(__file__).resolve().parents[1] / ".github/workflows/getzilla.yml").read_text()
         jobs = dict(re.findall(r"^  ([a-z-]+):\n(.*?)(?=^  [a-z-]+:|\Z)", source, re.M | re.S))

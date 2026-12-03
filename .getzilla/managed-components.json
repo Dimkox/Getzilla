@@ -1891,6 +1891,7 @@
         "schemas/workflow-convergence-report-v1.schema.json",
         "schemas/workflow-source-v1.schema.json",
         "schemas/workflow-task-graph-v1.schema.json",
+        "scripts/ci_artifact_attempt.py",
         "scripts/getzilla_agent.py",
         "scripts/getzilla_approve.py",
         "scripts/getzilla_architecture.py",
@@ -2564,7 +2565,7 @@
         },
         ".getzilla/getzilla/platform_install.py": {
           "mode": 420,
-          "sha256": "0884085152a0fde104613274dd9250befd13eae1f7afd890403d9aaeb7ae7100"
+          "sha256": "e68ff55b8e6dc9aa969fb539242e634a7c9d536020302ddb653a0b898f36fc1c"
         },
         ".getzilla/getzilla/policy.py": {
           "mode": 420,
@@ -5338,6 +5339,10 @@
           "mode": 420,
           "sha256": "b50596d656e2bd073763d138758dc26fbf1a45e24f10015ea4817592a50feb13"
         },
+        "scripts/ci_artifact_attempt.py": {
+          "mode": 420,
+          "sha256": "5dd34012f55ace7305626860c4d7d6f24ce1830cc6640082749e7adfd1e0ef79"
+        },
         "scripts/getzilla_agent.py": {
           "mode": 420,
           "sha256": "5d50b5c180035f38d1440bbb218b74beea5eba5a034613dfb6d7a5f668ba147f"
@@ -5420,7 +5425,7 @@
         },
         "scripts/getzilla_platform_install.py": {
           "mode": 420,
-          "sha256": "4fe3b34472ef9f587e1a4fb87a9ea1f7f50d45c8b18333df11f7da00fc8cb049"
+          "sha256": "03a89e6227b1f257f5a7ecec878b11f4867423ef4799dd9ba0d75cea05c748aa"
         },
         "scripts/getzilla_review.py": {
           "mode": 420,
