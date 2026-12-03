@@ -738,6 +738,87 @@ class ExecutionPersistencePostgresTests(unittest.TestCase):
         with self.assertRaisesRegex(WorkflowRejected, 'owner'):
             claim(winner_key)
 
+    def test_worker_process_restart_recovers_expired_native_graph_claim(self):
+        from copy import deepcopy
+        from threading import Event
+
+        import psycopg
+
+        from factory.tests.test_workflow_claim import NativeBoundaryTests
+        from getzilla_factory.worker import FactoryWorker, WorkerProcess
+        from getzilla_factory.workflow import NativeWorkflowBoundary
+
+        fixture = NativeBoundaryTests()
+        fixture.setUp()
+        self.addCleanup(fixture.doCleanups)
+        fixture.route["session_id"] = WORKER.actor_id
+        (fixture.root / ".getzilla/runtime/active-route.json").write_text(json.dumps(fixture.route))
+        sources = {node["source_id"]: node for node in fixture.boundary.describe()["nodes"]}
+        tasks = []
+        for index, row in enumerate(fixture.rows):
+            body = deepcopy(row[3])
+            body.pop("intent_digest")
+            body.pop("idempotency_key")
+            body.update(request_id=f"worker-restart-{index}", source_digest=sources[body["source_id"]]["source_digest"])
+            body["m0_authority"] = valid_intake()["m0_authority"]
+            body["m0_authority"]["observed_at"] = NOW.isoformat()
+            tasks.append(self.service.intake(body, actor=OPERATOR, now=NOW).task)
+
+        selection = self.selection(capabilities=["notes", "structured_output"])
+        broker = FakeWorkspaceBroker()
+
+        def start(dispatch):
+            store = self.runtime_store()
+            store.workflow_boundary = NativeWorkflowBoundary(
+                fixture.root, "owner/repository", verify_authority=store._verify_m0_authority,
+            )
+            service = FactoryService(store, execution_registry=trusted_registry(selection))
+            worker = FactoryWorker(
+                service, actor=WORKER, repository="owner/repository", role=RunRole.WRITER,
+                selection=selection, lease_seconds=60, max_steps=1,
+            )
+            return WorkerProcess(worker, ExecutionRecovery(store, broker, OPERATOR), dispatch)
+
+        crashed = []
+
+        def interrupt(grant, packet, _renew):
+            self.assertEqual(grant.packet_digest, packet.packet_digest)
+            crashed.append(grant)
+            broker.register(
+                WorkspaceHandle(grant.lease.task_id, grant.lease.run_id, grant.workspace_handle),
+                WorkspacePolicy(("factory/src",), ("read", "write"), ("LANG",), ()),
+            )
+            raise RuntimeError("worker interrupted")
+
+        with self.assertRaisesRegex(RuntimeError, "worker interrupted"):
+            start(interrupt).cycle(Event())
+        old, = crashed
+        with psycopg.connect(DATABASE_URL) as connection:
+            connection.execute(
+                "UPDATE factory.runs SET lease_expires_at=clock_timestamp()-interval '1 second' WHERE run_id=%s",
+                (old.lease.run_id,),
+            )
+
+        provider = mock.Mock()
+        restarted = start(provider)
+        new, = restarted.cycle(Event())
+        self.assertEqual(new.task_id, old.lease.task_id)
+        self.assertGreater(new.grant.lease.fence, old.lease.fence)
+        with psycopg.connect(DATABASE_URL) as connection:
+            stage = connection.execute(
+                "SELECT stage FROM factory.execution_manifests WHERE run_id=%s", (old.lease.run_id,),
+            ).fetchone()[0]
+        self.assertEqual(stage, "orphaned")
+        self.assertNotEqual(new.run_id, old.lease.run_id)
+        self.assertEqual(provider.call_args.args[1].packet_digest, new.grant.packet_digest)
+        with self.assertRaises(FenceError):
+            restarted.worker.service.advance_execution(
+                old.lease, packet_digest=old.packet_digest, stage=ExecutionStage.RUNNING, actor=WORKER,
+            )
+        independent, = restarted.cycle(Event())
+        self.assertEqual(independent.task_id, tasks[2].task_id)
+        self.assertEqual(provider.call_count, 2)
+
     def submit(self, source: str):
         payload = valid_intake()
         payload["request_id"] = (
