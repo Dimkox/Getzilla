@@ -2,11 +2,12 @@ from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 from threading import Event
 import unittest
-from unittest.mock import Mock
+from unittest.mock import Mock, call
 
 from factory.tests.test_execution_service import GRANT, WORKER, selection, trusted_registry
 from getzilla_factory.models import RunRole
 from getzilla_factory.service import FactoryService
+from getzilla_factory.store import FenceError
 from getzilla_factory.worker import FactoryWorker
 from getzilla_factory.workflow import WorkflowCandidate, WorkflowRejected
 
@@ -121,3 +122,42 @@ class FactoryWorkerTests(unittest.TestCase):
             with self.subTest(settings=settings), self.assertRaises(ValueError):
                 worker(service, **settings)
         service.workflow_ready.assert_not_called()
+
+    def test_worker_hands_off_each_durable_packet_before_next_claim(self):
+        service = Mock(spec=FactoryService)
+        provider = Mock()
+        chronology = Mock()
+        chronology.attach_mock(service, 'service')
+        chronology.attach_mock(provider, 'provider')
+        candidate = WorkflowCandidate('a', GRANT.task_id, SNAPSHOT)
+        ready = dict(ready=['a'], blocked={}, snapshot_digest=SNAPSHOT)
+        idle = dict(ready=[], blocked={}, snapshot_digest=SNAPSHOT)
+        first, second = Mock(lease=GRANT), Mock(lease=GRANT)
+        first_packet, second_packet = object(), object()
+        service.workflow_ready.side_effect = [ready, candidate, idle, ready, candidate]
+        service.claim_execution.side_effect = [first, second]
+        service.execution_packet.side_effect = [first_packet, second_packet]
+        stop = Mock(spec=Event)
+        stop.is_set.return_value = False
+        stop.wait.return_value = False
+
+        worker(service, max_steps=3).run_until_idle(stop, dispatch=provider)
+
+        self.assertEqual(provider.call_args_list, [call(first, first_packet), call(second, second_packet)])
+        self.assertEqual(
+            [entry[0] for entry in chronology.mock_calls if entry[0] != 'service.workflow_ready'],
+            ['service.claim_execution', 'service.execution_packet', 'provider',
+             'service.claim_execution', 'service.execution_packet', 'provider'],
+        )
+        stop.wait.assert_called_once()
+
+    def test_lost_lease_before_handoff_skips_provider(self):
+        service = Mock(spec=FactoryService)
+        candidate = WorkflowCandidate('a', GRANT.task_id, SNAPSHOT)
+        service.workflow_ready.side_effect = [dict(ready=['a'], blocked={}, snapshot_digest=SNAPSHOT), candidate]
+        service.claim_execution.return_value = Mock(lease=GRANT)
+        service.execution_packet.side_effect = FenceError('expired')
+        provider = Mock()
+        with self.assertRaises(FenceError):
+            worker(service).run_until_idle(Event(), dispatch=provider)
+        provider.assert_not_called()

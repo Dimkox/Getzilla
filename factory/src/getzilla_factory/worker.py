@@ -6,7 +6,7 @@ from datetime import datetime, timedelta, timezone
 from math import isfinite
 from threading import Event
 
-from .execution_contracts import ExecutionSelectionV1
+from .execution_contracts import ExecutionSelectionV1, TaskPacketV1
 from .models import Actor, ExecutionGrant, RunRole
 from .service import FactoryService
 from .workflow import WorkflowRejected
@@ -83,8 +83,13 @@ class FactoryWorker:
         reasons = sorted({reason for blocked in readiness['blocked'].values() for reason in blocked})
         return WorkerStep('idle', next_due_at=due, reason=', '.join(reasons) or 'no-ready-task')
 
-    def run_until_idle(self, stop_event: Event) -> tuple[WorkerStep, ...]:
-        """Drain ready work, with one timed recheck per idle period."""
+    def run_until_idle(
+        self,
+        stop_event: Event,
+        *,
+        dispatch: Callable[[ExecutionGrant, TaskPacketV1], None] | None = None,
+    ) -> tuple[WorkerStep, ...]:
+        """Drain ready work, handing off each packet before claiming again."""
         results = []
         waited = False
         for index in range(self.max_steps):
@@ -92,7 +97,10 @@ class FactoryWorker:
                 break
             result = self.step(self.clock())
             results.append(result)
-            if result.transition == 'prepared':
+            if result.grant is not None:
+                if dispatch is not None:
+                    packet = self.service.execution_packet(result.grant, actor=self.actor)
+                    dispatch(result.grant, packet)
                 waited = False
                 continue
             if waited or index == self.max_steps - 1:

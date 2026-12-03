@@ -779,6 +779,31 @@ class ExecutionPersistencePostgresTests(unittest.TestCase):
         self.assertIsNotNone(execution)
         return task, execution
 
+    def test_worker_reads_exact_durable_packet_only_under_its_live_fence(self):
+        import psycopg
+
+        _task, execution = self.claim_execution("worker-packet-read", capabilities=["notes"])
+        service = FactoryService(self.runtime_store())
+        with psycopg.connect(DATABASE_URL) as connection, connection.cursor() as cursor:
+            cursor.execute(
+                "SELECT body FROM factory.execution_packets WHERE run_id=%s",
+                (execution.lease.run_id,),
+            )
+            (body,) = cursor.fetchone()
+        self.assertEqual(service.execution_packet(execution, actor=WORKER).to_dict(), body)
+        with self.assertRaises(FenceError):
+            service.execution_packet(replace(execution, packet_digest="0" * 64), actor=WORKER)
+        with self.assertRaises(AuthorizationError):
+            service.execution_packet(execution, actor=OPERATOR)
+        with psycopg.connect(DATABASE_URL) as connection, connection.cursor() as cursor:
+            cursor.execute(
+                "UPDATE factory.runs SET lease_expires_at=clock_timestamp()-interval '1 second' "
+                "WHERE run_id=%s",
+                (execution.lease.run_id,),
+            )
+        with self.assertRaises(FenceError):
+            service.execution_packet(execution, actor=WORKER)
+
     @staticmethod
     def proposal_body(execution, sequence, event_type, inner):
         envelope = {
