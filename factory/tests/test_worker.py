@@ -1,0 +1,114 @@
+from dataclasses import replace
+from datetime import datetime, timedelta, timezone
+from threading import Event
+import unittest
+from unittest.mock import Mock
+
+from factory.tests.test_execution_service import GRANT, WORKER, selection, trusted_registry
+from getzilla_factory.models import RunRole
+from getzilla_factory.service import FactoryService
+from getzilla_factory.worker import FactoryWorker
+from getzilla_factory.workflow import WorkflowCandidate, WorkflowRejected
+
+from factory.tests import test_workflow_claim
+
+NOW = datetime(2026, 9, 2, tzinfo=timezone.utc)
+REPOSITORY = 'owner/repository'
+SNAPSHOT = 'a' * 64
+
+
+def worker(service, **kwargs):
+    return FactoryWorker(
+        service, actor=WORKER, repository=REPOSITORY, role=RunRole.WRITER,
+        selection=selection(), lease_seconds=300, clock=lambda: NOW, **kwargs,
+    )
+
+
+class FactoryWorkerTests(unittest.TestCase):
+    def test_graph_blocked_node_does_not_starve_independent_ready_task(self):
+        fixture = test_workflow_claim.AtomicClaimTests()
+        self.addCleanup(fixture.doCleanups)
+        fixture.setUp()
+        service = FactoryService(fixture.store, execution_registry=trusted_registry())
+        self.assertEqual(service.workflow_ready(actor=WORKER)['blocked']['b'], ['dependency:a'])
+        first = worker(service).step(datetime.now(timezone.utc))
+        self.assertEqual(first.task_id, fixture.rows[0][0])
+        second = worker(service).step(datetime.now(timezone.utc))
+        self.assertEqual(second.task_id, fixture.rows[2][0])
+        self.assertEqual(second.transition, 'prepared')
+        self.assertTrue(second.run_id)
+        self.assertEqual(fixture.cursor.lease_count, 2)
+        self.assertEqual({packet.task_id for packet in fixture.store.packets.values()},
+                         {first.task_id, second.task_id})
+
+    def test_no_grant_is_idle_with_a_retry_time_and_no_unscoped_fallback(self):
+        service = Mock(spec=FactoryService)
+        candidate = WorkflowCandidate('a', GRANT.task_id, SNAPSHOT)
+        service.workflow_ready.side_effect = [dict(ready=['a'], blocked={}, snapshot_digest=SNAPSHOT), candidate]
+        service.claim_execution.return_value = None
+        result = worker(service, idle_seconds=2).step(NOW)
+        self.assertEqual((result.transition, result.reason), ('idle', 'no-grant'))
+        self.assertEqual(result.next_due_at, NOW + timedelta(seconds=2))
+        self.assertEqual(result.task_id, GRANT.task_id)
+        self.assertIsNone(result.run_id)
+        service.claim_execution.assert_called_once()
+        self.assertIs(service.claim_execution.call_args.kwargs['workflow_candidate'], candidate)
+        self.assertEqual(service.claim_execution.call_args.kwargs['repositories'], (REPOSITORY,))
+
+    def test_candidate_changed_between_reads_is_not_claimed(self):
+        service = Mock(spec=FactoryService)
+        candidate = WorkflowCandidate('a', GRANT.task_id, 'b' * 64)
+        service.workflow_ready.side_effect = [dict(ready=['a'], blocked={}, snapshot_digest=SNAPSHOT), candidate]
+        self.assertEqual(worker(service).step(NOW).reason, 'stale-candidate')
+        service.claim_execution.assert_not_called()
+
+    def test_claim_race_is_reported_without_retrying_an_unscoped_claim(self):
+        service = Mock(spec=FactoryService)
+        candidate = WorkflowCandidate('a', GRANT.task_id, SNAPSHOT)
+        service.workflow_ready.side_effect = [dict(ready=['a'], blocked={}, snapshot_digest=SNAPSHOT), candidate]
+        service.claim_execution.side_effect = WorkflowRejected('stale-candidate')
+        result = worker(service).step(NOW)
+        self.assertEqual((result.transition, result.reason), ('idle', 'stale-candidate'))
+        service.claim_execution.assert_called_once()
+
+    def test_idle_wait_can_stop_without_claiming_or_resolving_a_provider(self):
+        service = Mock(spec=FactoryService)
+        service.workflow_ready.return_value = dict(ready=[], blocked={'b': ['dependency:a']}, snapshot_digest=SNAPSHOT)
+        stop = Mock(spec=Event)
+        stop.is_set.return_value = False
+        stop.wait.return_value = True
+        result, = worker(service, idle_seconds=2).run_until_idle(stop)
+        self.assertEqual(result.reason, 'dependency:a')
+        self.assertEqual(result.next_due_at, NOW + timedelta(seconds=2))
+        stop.wait.assert_called_once_with(2)
+        service.claim_execution.assert_not_called()
+
+    def test_same_loop_picks_successor_and_observes_new_work_after_timer(self):
+        service = Mock(spec=FactoryService)
+        stop = Mock(spec=Event)
+        stop.is_set.return_value = False
+        stop.wait.side_effect = [False, True]
+        first = WorkflowCandidate('a', GRANT.task_id, SNAPSHOT)
+        second = WorkflowCandidate('b', GRANT.run_id, SNAPSHOT)
+        ready = lambda key: dict(ready=[key], blocked={}, snapshot_digest=SNAPSHOT)
+        idle = dict(ready=[], blocked={}, snapshot_digest=SNAPSHOT)
+        service.workflow_ready.side_effect = [idle, ready('a'), first, ready('b'), second, idle]
+        service.claim_execution.side_effect = [Mock(lease=GRANT), Mock(lease=replace(GRANT, task_id=second.factory_task_id))]
+        results = worker(service).run_until_idle(stop)
+        self.assertEqual([result.grant.lease.task_id for result in results if result.grant],
+                         [first.factory_task_id, second.factory_task_id])
+        result = results[-1]
+        self.assertEqual(result.reason, 'no-ready-task')
+        self.assertEqual([call.kwargs['workflow_candidate'] for call in service.claim_execution.call_args_list],
+                         [first, second])
+        self.assertEqual(stop.wait.call_count, 2)
+
+    def test_loop_is_bounded_even_when_work_stays_ready(self):
+        service = Mock(spec=FactoryService)
+        candidate = WorkflowCandidate('a', GRANT.task_id, SNAPSHOT)
+        ready = dict(ready=['a'], blocked={}, snapshot_digest=SNAPSHOT)
+        service.workflow_ready.side_effect = [ready, candidate] * 2
+        service.claim_execution.return_value = Mock(lease=GRANT)
+        results = worker(service, max_steps=2).run_until_idle(Event())
+        self.assertEqual([result.transition for result in results], ['prepared', 'prepared'])
+        self.assertEqual(service.claim_execution.call_count, 2)
