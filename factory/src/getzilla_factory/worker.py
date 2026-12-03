@@ -1,9 +1,11 @@
 """Bounded scheduling over Factory's existing graph and fenced claim."""
 
 from collections.abc import Callable, Mapping
+from contextlib import ExitStack
 from dataclasses import dataclass, replace
 from datetime import datetime, timedelta, timezone
 from math import isfinite
+import signal
 from threading import Event
 
 from .execution_contracts import ExecutionSelectionV1, TaskPacketV1
@@ -166,3 +168,18 @@ class WorkerProcess:
             if steps and steps[-1].transition == 'idle':
                 delay = max(0.0, (steps[-1].next_due_at - self.worker.clock()).total_seconds())
                 stop_event.wait(delay)
+
+
+def run_worker_foreground(process: WorkerProcess) -> int:
+    """Run the configured consumer until the process receives a stop signal."""
+    stop_event = Event()
+
+    def request_stop(_signum, _frame):
+        stop_event.set()
+
+    with ExitStack() as cleanup:
+        for signum in (signal.SIGINT, signal.SIGTERM):
+            previous = signal.signal(signum, request_stop)
+            cleanup.callback(signal.signal, signum, previous)
+        process.run(stop_event)
+    return 0

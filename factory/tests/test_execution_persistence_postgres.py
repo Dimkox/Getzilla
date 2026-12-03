@@ -741,12 +741,13 @@ class ExecutionPersistencePostgresTests(unittest.TestCase):
     def test_worker_process_restart_recovers_expired_native_graph_claim(self):
         from copy import deepcopy
         from multiprocessing import get_all_start_methods, get_context
-        from os import _exit
-        from threading import Event
+        from os import _exit, getpid, kill
+        from signal import SIGTERM
 
         import psycopg
 
         from factory.tests.test_workflow_claim import NativeBoundaryTests
+        from getzilla_factory.cli import main as worker_cli
         from getzilla_factory.worker import FactoryWorker, WorkerProcess
         from getzilla_factory.workflow import NativeWorkflowBoundary
 
@@ -791,7 +792,7 @@ class ExecutionPersistencePostgresTests(unittest.TestCase):
             sent.send(grant)
             _exit(73)
 
-        child = context.Process(target=lambda: start(interrupt).cycle(Event()))
+        child = context.Process(target=lambda: worker_cli(['run-worker'], worker_process=start(interrupt)))
         child.start()
         sent.close()
         try:
@@ -814,8 +815,13 @@ class ExecutionPersistencePostgresTests(unittest.TestCase):
                 (old.lease.run_id,),
             )
 
+        received, sent = context.Pipe(duplex=False)
+
         def finalize_first(grant, packet, _renew):
+            self.assertEqual(grant.packet_digest, packet.packet_digest)
             if grant.lease.task_id != old.lease.task_id:
+                sent.send(grant)
+                kill(getpid(), SIGTERM)
                 return
             service = restarted.worker.service
             service.commit_execution_proposal(
@@ -828,25 +834,39 @@ class ExecutionPersistencePostgresTests(unittest.TestCase):
                 grant.lease, packet_digest=packet.packet_digest, actor=WORKER, idempotency_key="2" * 64,
             )
             self.assertEqual(terminal.m4_status, "needs_human")
+            sent.send(grant)
 
-        provider = mock.Mock(side_effect=finalize_first)
-        restarted = start(provider, max_steps=2)
-        new, independent = restarted.cycle(Event())
-        self.assertEqual(new.task_id, old.lease.task_id)
-        self.assertGreater(new.grant.lease.fence, old.lease.fence)
+        restarted = start(finalize_first, max_steps=2)
+        child = context.Process(target=lambda: worker_cli(['run-worker'], worker_process=restarted))
+        child.start()
+        sent.close()
+        try:
+            self.assertTrue(received.poll(15), 'replacement worker did not dispatch the recovered task')
+            new = received.recv()
+            self.assertTrue(received.poll(15), 'replacement worker did not dispatch the next task')
+            independent = received.recv()
+            child.join(15)
+            self.assertEqual(child.exitcode, 0)
+            with self.assertRaises(EOFError):
+                received.recv()
+        finally:
+            received.close()
+            if child.is_alive():
+                child.kill()
+                child.join()
+        self.assertEqual(new.lease.task_id, old.lease.task_id)
+        self.assertGreater(new.lease.fence, old.lease.fence)
         with psycopg.connect(DATABASE_URL) as connection:
             stage = connection.execute(
                 "SELECT stage FROM factory.execution_manifests WHERE run_id=%s", (old.lease.run_id,),
             ).fetchone()[0]
         self.assertEqual(stage, "orphaned")
-        self.assertNotEqual(new.run_id, old.lease.run_id)
-        self.assertEqual(provider.call_args_list[0].args[1].packet_digest, new.grant.packet_digest)
+        self.assertNotEqual(new.lease.run_id, old.lease.run_id)
         with self.assertRaises(FenceError):
             restarted.worker.service.advance_execution(
                 old.lease, packet_digest=old.packet_digest, stage=ExecutionStage.RUNNING, actor=WORKER,
             )
-        self.assertEqual(independent.task_id, tasks[2].task_id)
-        self.assertEqual(provider.call_count, 2)
+        self.assertEqual(independent.lease.task_id, tasks[2].task_id)
 
     def submit(self, source: str):
         payload = valid_intake()

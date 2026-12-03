@@ -224,3 +224,31 @@ class FactoryWorkerTests(unittest.TestCase):
         self.assertEqual(service.heartbeat.call_args_list, [
             call(GRANT, actor=RENEWING_WORKER, now=NOW), call(renewed, actor=RENEWING_WORKER, now=NOW),
         ])
+
+
+class WorkerForegroundTests(unittest.TestCase):
+    def test_stop_signal_reaches_the_same_process_and_restores_handlers(self):
+        import signal
+        from unittest.mock import patch
+
+        from getzilla_factory.worker import run_worker_foreground
+
+        previous = object()
+        handlers = {}
+
+        def register(signum, handler):
+            prior = handlers.get(signum, previous)
+            handlers[signum] = handler
+            return prior
+
+        def run(stop_event):
+            self.assertFalse(stop_event.is_set())
+            handlers[signal.SIGTERM](signal.SIGTERM, None)
+            self.assertTrue(stop_event.is_set())
+
+        process = Mock(spec=WorkerProcess)
+        process.run.side_effect = run
+        with patch.object(signal, 'signal', side_effect=register):
+            self.assertEqual(run_worker_foreground(process), 0)
+        process.run.assert_called_once()
+        self.assertEqual(handlers, {signal.SIGINT: previous, signal.SIGTERM: previous})
