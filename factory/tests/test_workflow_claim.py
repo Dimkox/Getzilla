@@ -306,6 +306,9 @@ class AtomicClaimTests(NativeBoundaryTests):
     """Use the production claim implementation; replace only SQL transport."""
     # These inherited controls also run with this subclass's atomic fixture.
     # Declare them here so the closed inventory includes their existing IDs.
+    def test_native_boundary_admits_exact_legacy_graph(self):
+        super().test_native_boundary_admits_exact_legacy_graph()
+
     def test_real_compile_converge_binding_and_current_result(self):
         super().test_real_compile_converge_binding_and_current_result()
 
