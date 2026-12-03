@@ -338,9 +338,14 @@ class WorkflowCompileTests(unittest.TestCase):
                 intent, root, "change", revision, route, target="repository",
                 current_fingerprint="a" * 64, receipt_errors=[],
                 compile_graph=self.artifacts.compile_task_graph, converge=self.artifacts.converge,
-                read_intake=lambda _root: {"status": "observed", "cut_digest": "b" * 64,
-                                          "cut": {"R": document["sha256"]}},
-                expected_intake_cut="b" * 64,
+                read_intake=lambda _root, **_kwargs: {
+                    "status": "observed", "cut_digest": "b" * 64,
+                    "cut": {"R": document["sha256"], "D": "c" * 64},
+                    "product_sources": {"sources": [{"original_ref": {
+                        "revision": hashlib.sha256(f"source-v2\0rev-1\0{document['sha256']}".encode()).hexdigest(),
+                    }}]},
+                },
+                expected_intake_cut="b" * 64, verified_intake_draft="c" * 64,
             )
             revised = delivery["graph"]
 
