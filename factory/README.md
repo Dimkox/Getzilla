@@ -69,6 +69,12 @@ The migration runner uses a factory-only advisory lock and immutable packaged ch
 
 The published M4 repair supports only a fresh PostgreSQL 17 database bootstrapped directly through schema `013` for the M4-only rollout boundary. Release publication did not authorize a persistent rollout, so there is no supported deployed schema-`013` upgrade population and this repair does not add a migration. A database created from an older candidate is unsupported as an operational target: preserve or restore it only into a separately named comparison database, keep it killed, and provision a fresh schema-`013` operational database. Readiness fails closed when legacy terminal accounting has unresolved evidence without an explicit quarantine marker. M5 migrations `014` through `017` and M6 migration `018` remain additive; any future persistent-data repair requires a separately reviewed, dependency-coordinated forward migration. Never down-migrate or delete evidence.
 
+## Run the continuous worker
+
+A trusted Factory launcher can pass `worker_factory` to `getzilla_factory.server.main`. The launcher supplies the execution registry and brokers, then composes a `WorkerProcess` from the Factory service that startup provides. The worker and its recovery runner must share that service's store. This invocation runs the worker in the foreground without opening a second control socket. Use a separate server invocation for HTTP.
+
+The local `run-worker` command accepts a worker supplied by a trusted Python launcher through `worker_process`. It refuses to start without that composition. Worker identity and provider selection come from the launcher. The command accepts no model or credential options. SIGINT and SIGTERM request shutdown.
+
 ## Local API and CLI
 
 The supported composition command is `getzilla-factory-server`. It builds the store, service, authenticator and ASGI application, then pre-binds only an operator-owned Unix socket (default `/run/getzilla-factory/control.sock`) at mode `0660`; there is no TCP option. The socket parent must be owned by the process user and not group/world writable. Actor configuration and every referenced token file require an absolute, owner-pinned, no-follow descriptor walk and a mode-`0600` leaf; see `actors.example.json`. The service login must be a `NOINHERIT` member of `factory_runtime`: every store connection executes `SET ROLE factory_runtime`, while migrations use a separate owner connection.

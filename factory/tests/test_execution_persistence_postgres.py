@@ -747,6 +747,7 @@ class ExecutionPersistencePostgresTests(unittest.TestCase):
         import psycopg
 
         from factory.tests.test_workflow_claim import NativeBoundaryTests
+        from getzilla_factory.cli import main as worker_cli
         from getzilla_factory.worker import FactoryWorker, WorkerProcess
         from getzilla_factory.workflow import NativeWorkflowBoundary
 
@@ -791,7 +792,7 @@ class ExecutionPersistencePostgresTests(unittest.TestCase):
             sent.send(grant)
             _exit(73)
 
-        child = context.Process(target=lambda: start(interrupt).cycle(Event()))
+        child = context.Process(target=lambda: worker_cli(['run-worker'], worker_process=start(interrupt)))
         child.start()
         sent.close()
         try:

@@ -395,6 +395,52 @@ class ServerTests(unittest.TestCase):
         )
         uvicorn_server.return_value.run.assert_called_once_with(sockets=[listener])
 
+    def test_main_serves_explicit_worker_without_opening_control_socket(self):
+        from getzilla_factory import server
+
+        settings = Mock()
+        compose_worker = Mock()
+        worker = Mock()
+        app = Mock()
+        app.state.worker_process = worker
+        app.state.owned_access_runtime = None
+        app.state.owned_landing_runtime = None
+        with (
+            patch.object(server.FactorySettings, "from_environment", return_value=settings),
+            patch.object(server, "build_app", return_value=app) as build,
+            patch.object(server, "prepare_unix_socket") as socket_open,
+            patch.object(server, "run_worker_foreground", create=True, return_value=0) as run,
+        ):
+            self.assertEqual(server.main(worker_factory=compose_worker), 0)
+        self.assertIs(build.call_args.kwargs["worker_factory"], compose_worker)
+        run.assert_called_once_with(worker)
+        socket_open.assert_not_called()
+
+    def test_worker_cli_refuses_missing_trusted_composition(self):
+        from contextlib import redirect_stderr
+        from io import StringIO
+        from getzilla_factory import cli
+        with redirect_stderr(StringIO()) as output, self.assertRaises(SystemExit) as failure:
+            cli.main(["run-worker"])
+        self.assertEqual(failure.exception.code, 2)
+        self.assertIn("requires trusted worker composition", output.getvalue())
+
+    def test_worker_cli_runs_only_the_explicit_process(self):
+        from getzilla_factory import cli
+        from getzilla_factory.worker import WorkerProcess
+
+        worker = Mock(spec=WorkerProcess)
+        with patch("getzilla_factory.worker.run_worker_foreground", return_value=0) as run:
+            self.assertEqual(cli.main(["run-worker"], worker_process=worker), 0)
+        run.assert_called_once_with(worker)
+
+    def test_worker_composition_refuses_disabled_execution(self):
+        settings = FactorySettings("postgresql://runtime", Path("/run/factory.sock"), Path("/run/actors.json"))
+        factory = Mock()
+        with self.assertRaisesRegex(ServerError, "worker composition requires execution support"):
+            build_app(settings, worker_factory=factory)
+        factory.assert_not_called()
+
     def test_settings_require_separate_runtime_and_attestor_urls(self):
         base = {
             "FACTORY_DATABASE_URL": "postgresql://runtime",

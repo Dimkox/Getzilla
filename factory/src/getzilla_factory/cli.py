@@ -24,7 +24,7 @@ def _load(path: str) -> dict:
     return value
 
 
-def main(argv: list[str] | None = None) -> int:
+def main(argv: list[str] | None = None, *, worker_process=None) -> int:
     parser = argparse.ArgumentParser(prog="getzilla-factory")
     parser.add_argument("--socket", default="/run/getzilla-factory/control.sock")
     parser.add_argument("--token-file")
@@ -36,6 +36,7 @@ def main(argv: list[str] | None = None) -> int:
     local.add_argument('--runtime', required=True, type=Path)
     local.add_argument('--writer-command', required=True, help='JSON argv array for the explicitly selected client')
     local.add_argument('--check-command', action='append', required=True, help='JSON argv array; repeat for each check')
+    sub.add_parser("run-worker", help="run the trusted local Factory consumer in the foreground")
     sub.add_parser("health")
     intake = sub.add_parser("intake")
     intake.add_argument("file")
@@ -113,6 +114,11 @@ def main(argv: list[str] | None = None) -> int:
                           'result_head_sha': result.result_head_sha, 'patch': str(result.patch),
                           'report': str(result.report), 'workspace': str(result.workspace)}, sort_keys=True))
         return 0 if result.status == 'checks_passed' else 1
+    if args.command == "run-worker":
+        from .worker import WorkerProcess, run_worker_foreground
+        if not isinstance(worker_process, WorkerProcess):
+            parser.error("run-worker requires trusted worker composition")
+        return run_worker_foreground(worker_process)
     if args.token_file is None:
         parser.error('--token-file is required for Factory service commands')
     token = read_token_file(Path(args.token_file))
