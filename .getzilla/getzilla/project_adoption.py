@@ -110,9 +110,17 @@ def _receipt(state: OperationState, plan: AdmissionPlan) -> dict[str, Any]:
     }
 
 
+def _rename_may_have_completed(state: OperationState) -> bool:
+    return (state.state == 'INTEGRITY_VERIFIED' and not os.path.lexists(state.staging)
+            and os.path.lexists(state.target))
+
+
+def _matches_workspace_identity(path: Path, state: OperationState) -> bool:
+    return not path.is_symlink() and list(shadow_identity(path)) == state.artifacts['staging_identity']
+
 
 def _check_workspace_identity(path: Path, state: OperationState) -> None:
-    if path.is_symlink() or list(shadow_identity(path)) != state.artifacts['staging_identity']:
+    if not _matches_workspace_identity(path, state):
         raise AdoptionError('TARGET_CONFLICT', 'workspace is not the verified staging directory')
 
 
@@ -130,6 +138,7 @@ def _write_receipt(journal: Journal, state: OperationState, plan: AdmissionPlan)
     receipt = _receipt(state, plan)
     journal.write_json('receipt.json', receipt)
     return receipt
+
 
 def _run_stages(journal: Journal, state: OperationState, plan: AdmissionPlan, home: Path, store: Path,
                 quiesced: bool) -> None:
@@ -182,13 +191,14 @@ def _execute(plan: AdmissionPlan, *, state_root: Path, home: Path, quiesced: boo
                     plan.plan_id, str(source), str(target), str(staging_path(target, operation_id))):
                 raise AdoptionError('STATE_CORRUPT', 'operation belongs to another plan or workspace')
             if state.state == 'PUBLISHED_LOCAL':
-                return _receipt(state, plan)  # idempotent: the verified receipt, nothing re-run
+                if not os.path.lexists(journal.root / 'receipt.json'):
+                    return _write_receipt(journal, state, plan)
+                return _receipt(state, plan)
             if state.state in {'ABORTED', *TERMINAL.values()}:
                 raise AdoptionError(state.reason_code or state.state, 'operation is terminal; plan again')
             if not resume:
                 raise AdoptionError('OPERATION_LOCKED', 'operation in progress; use resume or abort')
-            if (state.state == 'INTEGRITY_VERIFIED' and not os.path.lexists(state.staging)
-                    and os.path.lexists(target)):
+            if _rename_may_have_completed(state):
                 _verify_workspace(target, state, plan, home)
                 journal.advance(state, 'PUBLISHED_LOCAL', integrity_status='verified')
                 return _write_receipt(journal, state, plan)
@@ -247,7 +257,8 @@ def abort_adoption(operation_id: str, *, state_root: Path | None = None) -> dict
     journal = Journal(root, operation_id)
     with journal.lock():
         state = journal.load()
-        if state.state == 'PUBLISHED_LOCAL':
+        if state.state == 'PUBLISHED_LOCAL' or (
+                _rename_may_have_completed(state) and _matches_workspace_identity(Path(state.target), state)):
             raise AdoptionError('PUBLISHED', 'a published target belongs to its owner; abort removes nothing')
         _remove_owned_staging(state)  # the shared snapshot store is never removed
         if state.state != 'ABORTED':
