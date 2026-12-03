@@ -2,7 +2,6 @@
 import hashlib
 from pathlib import Path
 import sys
-import unittest
 from unittest import mock
 
 from tests.test_zero_git_adoption import _Case, git
