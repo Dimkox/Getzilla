@@ -280,7 +280,25 @@ class WorkflowCompileTests(unittest.TestCase):
             self.assertTrue(first["tasks"][0]["task_id"].startswith("TASK-"))
             self.assertNotIn("tree_fingerprint", json.dumps(first))
 
+            from hashlib import sha256
+
+            source_sha = bundle.sources[0].identity["sha256"]
+            legacy_identity = {key: task[key] for key in ("key", "title", "files", "interfaces")}
+            legacy_identity.update(covers=sorted(task["covers"]), enrichment_required=[], source_sha256=source_sha)
+            legacy_id = "TASK-" + sha256(self.artifacts.canonical_json(legacy_identity)).hexdigest()[:12]
+            legacy = self.artifacts.compile_task_graph(root, "change", bundle, route, schema_version=1)
+            self.assertEqual(legacy["tasks"][0]["task_id"], legacy_id)
+            self.assertEqual(first["schema_version"], 2)
+            receipt_context = {"current_fingerprint": "a" * 64, "receipt_errors": []}
+            report = self.artifacts.converge(root, "change", bundle, legacy, route, **receipt_context)
+            paths = self.artifacts.workflow_paths(root, "change")
+            paths["graph"].write_bytes(self.artifacts.canonical_json(legacy))
+            paths["report"].write_bytes(self.artifacts.canonical_json(report))
+            validation, _ = self.artifacts.validate_stored_workflow(root, "change", route, **receipt_context)
+            self.assertTrue(validation["ok"], validation["errors"])
+
     def test_late_product_source_revision_only_changes_affected_graph_paths(self):
+        from dataclasses import replace
         import hashlib
         from unittest import mock
 
@@ -335,14 +353,17 @@ class WorkflowCompileTests(unittest.TestCase):
             observed = {
                 "status": "observed", "cut_digest": "b" * 64, "assessment": {"status": "ready"},
                 "cut": {"R": document["sha256"], "D": "c" * 64},
+                "product_intent_digest": hashlib.sha256(
+                    b"product-intent-v1\0" + intent._snapshot,
+                ).hexdigest(),
                 "product_sources": {"sources": [{"original_ref": {
                     "revision": hashlib.sha256(f"source-v2\0rev-1\0{document['sha256']}".encode()).hexdigest(),
                 }}]},
             }
 
-            def compile_delivery():
+            def compile_delivery(product=intent, target="repository"):
                 return compile_product_delivery(
-                    intent, root, "change", revision, route, target="repository",
+                    product, root, "change", revision, route, target=target,
                     current_fingerprint="a" * 64, receipt_errors=[],
                     compile_graph=self.artifacts.compile_task_graph, converge=self.artifacts.converge,
                     read_intake=lambda _root, **_kwargs: observed,
@@ -353,6 +374,14 @@ class WorkflowCompileTests(unittest.TestCase):
             observed["assessment"] = {"status": "needs_decision"}
             with self.assertRaisesRegex(ContractError, "product_intake_not_ready"):
                 compile_delivery()
+            observed["assessment"] = {"status": "ready"}
+            for field, value in (("delivery_target", "another-repository"), ("scenarios", [])):
+                with self.subTest(field=field):
+                    modified = intent.to_dict()
+                    modified[field] = value
+                    alternate = replace(intent, _snapshot=self.artifacts.canonical_json(modified))
+                    with self.assertRaisesRegex(ContractError, "product_intent_binding_mismatch"):
+                        compile_delivery(alternate, modified["delivery_target"])
             revised = delivery["graph"]
 
             before = {row["key"]: row for row in original["tasks"]}

@@ -43,6 +43,8 @@ def compile_product_delivery(
         raise ContractError("product_intake_source_mismatch")
     if intake["cut"]["D"] != verified_intake_draft:
         raise ContractError("product_intake_draft_mismatch")
+    if intake.get("product_intent_digest") != intent.digest:
+        raise ContractError("product_intent_binding_mismatch")
     graph = compile_graph(root, change_id, bundle, route)
     report = converge(
         root, change_id, bundle, graph, route,

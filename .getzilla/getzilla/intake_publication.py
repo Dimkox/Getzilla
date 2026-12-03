@@ -263,6 +263,8 @@ def read_intake_cut(root, *, include_product_sources=False, _trace_requirement_i
         return {'status':'observed','cut':copy.deepcopy(cut),'cut_digest':cut_digest(cut),'assessment':assessment,
                 'native_decision':({**copy.deepcopy(choice),'human_attestation':False} if choice is not None else None),
                 **({'product_sources': sources} if include_product_sources else {}),
+                **({'product_intent_digest':data['product_intent_digest']}
+                   if include_product_sources and 'product_intent_digest' in data else {}),
                 **({'requirement_trace': trace} if _trace_requirement_id is not None else {})}
     except IntakeError:
         raise
