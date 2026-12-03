@@ -815,6 +815,19 @@ class ExecutionPersistencePostgresTests(unittest.TestCase):
             restarted.worker.service.advance_execution(
                 old.lease, packet_digest=old.packet_digest, stage=ExecutionStage.RUNNING, actor=WORKER,
             )
+        service = restarted.worker.service
+        service.commit_execution_proposal(
+            new.grant.lease, packet_digest=new.grant.packet_digest, sequence=1,
+            event_type="run.failed",
+            payload={"failure_class": "validation", "diagnostic": "test provider completed a validation failure"},
+            actor=WORKER, idempotency_key="1" * 64,
+        )
+        finalizer = FactoryService(service.store, snapshot_broker=TrustedSnapshotBroker())
+        terminal = finalizer.finalize_execution(
+            new.grant.lease, packet_digest=new.grant.packet_digest, actor=WORKER,
+            idempotency_key="2" * 64,
+        )
+        self.assertEqual(terminal.m4_status, "needs_human")
         independent, = restarted.cycle(Event())
         self.assertEqual(independent.task_id, tasks[2].task_id)
         self.assertEqual(provider.call_count, 2)
