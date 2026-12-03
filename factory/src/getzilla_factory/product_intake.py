@@ -126,7 +126,8 @@ def normalize_product_intent(bundle, context, *, previous: ProductIntent | None 
             raise ContractError("invalid_previous_intent")
         earlier = previous.to_dict()
         for name, retained in groups.items():
-            missing = {row["id"] for row in earlier[name]} - {row["id"] for row in retained}
+            statements = {row["id"]: row["statement"] for row in retained}
+            missing = {row["id"] for row in earlier[name] if statements.get(row["id"]) != row["statement"]}
             if missing:
                 raise ContractError("missing_hard_requirement", ",".join(sorted(missing)))
 

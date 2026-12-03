@@ -118,3 +118,21 @@ class ProductIntakeTests(unittest.TestCase):
         exported["facts"].clear()
         self.assertEqual(["Shopper"], intent.to_dict()["users"])
         self.assertEqual(5, len(intent.to_dict()["facts"]))
+
+    def test_revision_cannot_reuse_a_hard_id_for_an_unrelated_source_fact(self):
+        previous = product_intake.normalize_product_intent(self.bundle, self.context)
+        self.bundle["facts"][1]["locator"] = "L5"
+        with self.assertRaisesRegex(ContractError, "missing_hard_requirement: AC-007"):
+            product_intake.normalize_product_intent(self.bundle, self.context, previous=previous)
+
+    def test_new_source_version_does_not_authorize_replacing_a_hard_requirement(self):
+        previous = product_intake.normalize_product_intent(self.bundle, self.context)
+        content = self.document["content"].replace("Show the total before checkout.", "Show a confirmation after payment.")
+        self.document.update(version="rev-3", content=content, sha256=hashlib.sha256(content.encode()).hexdigest())
+        with self.assertRaisesRegex(ContractError, "missing_hard_requirement: AC-007"):
+            product_intake.normalize_product_intent(self.bundle, self.context, previous=previous)
+
+    def test_assumption_cannot_override_a_hard_requirement(self):
+        self.context["assumptions"][0]["fact_id"] = "FORBID-009"
+        with self.assertRaisesRegex(ContractError, "assumption_on_hard_requirement"):
+            self.normalize()
