@@ -16,10 +16,18 @@ def compile_product_delivery(
     receipt_errors: list[str],
     compile_graph,
     converge,
+    read_intake,
+    expected_intake_cut: str,
 ) -> dict:
     product = intent.to_dict()
     if product["delivery_target"] != target:
         raise ContractError("product_delivery_target_mismatch")
+    intake = read_intake(root)
+    if intake.get("status") != "observed" or intake["cut_digest"] != expected_intake_cut:
+        raise ContractError("product_intake_cut_mismatch")
+    sources = product["source_refs"]
+    if len(sources) != 1 or sources[0]["sha256"] != intake["cut"]["R"]:
+        raise ContractError("product_intake_source_mismatch")
     graph = compile_graph(root, change_id, bundle, route)
     report = converge(
         root, change_id, bundle, graph, route,
@@ -47,4 +55,9 @@ def compile_product_delivery(
         if not criteria:
             raise ContractError("product_scenario_unmapped", scenario["id"])
         scenario_tasks[scenario["id"]] = sorted({task for key in criteria for task in tasks_by_fact[key]})
-    return {"target": target, "graph": graph, "convergence": report, "scenario_tasks": scenario_tasks}
+    if read_intake(root) != intake:
+        raise ContractError("product_intake_changed_during_compile")
+    return {
+        "target": target, "intake_cut_digest": expected_intake_cut, "graph": graph,
+        "convergence": report, "scenario_tasks": scenario_tasks,
+    }

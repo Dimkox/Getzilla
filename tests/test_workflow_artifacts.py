@@ -338,6 +338,9 @@ class WorkflowCompileTests(unittest.TestCase):
                 intent, root, "change", revision, route, target="repository",
                 current_fingerprint="a" * 64, receipt_errors=[],
                 compile_graph=self.artifacts.compile_task_graph, converge=self.artifacts.converge,
+                read_intake=lambda _root: {"status": "observed", "cut_digest": "b" * 64,
+                                          "cut": {"R": document["sha256"]}},
+                expected_intake_cut="b" * 64,
             )
             revised = delivery["graph"]
 
