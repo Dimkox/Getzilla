@@ -10,7 +10,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[1]
-HELPER = ROOT / '.github/ci/platform_installer_retry.py'
+HELPER = ROOT / 'scripts/getzilla_platform_installer_retry.py'
 HEAD, TREE = 'a' * 40, 'b' * 40
 IDENTITY = {'schema': 'getzilla-platform-install-v1', 'authority': 'observations-only',
             'head': HEAD, 'head_after': HEAD, 'tree': TREE, 'tree_after': TREE,

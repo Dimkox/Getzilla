@@ -96,7 +96,7 @@ jobs:
         env:
           GETZILLA_GITHUB_METADATA_TOKEN: ${{ github.token }}
         shell: bash
-        run: python -B .github/ci/platform_installer_retry.py
+        run: python -B scripts/getzilla_platform_installer_retry.py
       - name: Observe canonical public fixture startup on macOS
         if: ${{ always() && matrix.os == 'macos' }}
         shell: python

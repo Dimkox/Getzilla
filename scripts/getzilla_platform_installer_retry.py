@@ -7,7 +7,7 @@ import subprocess
 import sys
 import tempfile
 
-ROOT = Path(__file__).resolve().parents[2]
+ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / '.getzilla'))
 from getzilla.component_state import BoundRoot
 from getzilla.platform_install import MAX_CELL_LOG_BYTES, MAX_COMMANDS, MAX_LOG_BYTES, MAX_RESULT_BYTES, decode_result
