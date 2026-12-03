@@ -194,29 +194,51 @@ class ProductIntakeTests(unittest.TestCase):
             "sha256": self.document["sha256"],
             "locator": {"kind": "lines", "path": path, "start": 2, "end": 2},
         }
+        requirement = {
+            "id": "REQ-001", "source_id": "source-ac", "criterion_ids": ["AC-007"],
+            "facts": [{"subject": "total", "scope": "checkout", "facet": "visibility",
+                       "operator": "requires", "value": "visible", "unit": None}],
+            "owner_ref": None,
+        }
         snapshot = {
             "sources": [source],
-            "requirements": [{"id": "REQ-001", "source_id": "source-ac", "criterion_ids": ["AC-007"]}],
+            "requirements": [requirement],
             "spec": {
                 group: [{"id": row["id"], "statement": row["statement"]} for row in intent.to_dict()[group]]
                 for group in ("acceptance_criteria", "invariants", "forbidden_outcomes")
             },
         }
+        from copy import deepcopy
+        observed_requirements = deepcopy(snapshot["requirements"])
         request = product_intake.verified_native_intake_request(
-            intent, [self.document], self.bundle["facts"], snapshot, path=path, event_id="record-1",
+            intent, [self.document], self.bundle["facts"], snapshot, observed_requirements=observed_requirements, path=path, event_id="record-1",
         )
         self.assertEqual(request["requirements"], self.document["content"])
         self.assertEqual(request["event"], {"kind": "record", "id": "record-1"})
+        requirement["facts"][0]["value"] = "hidden"
+        with self.assertRaisesRegex(ContractError, "native_structured_requirements_mismatch"):
+            product_intake.verified_native_intake_request(
+                intent, [self.document], self.bundle["facts"], snapshot,
+                observed_requirements=observed_requirements, path=path, event_id="record-1",
+            )
+        requirement["facts"][0]["value"] = "visible"
+        requirement["owner_ref"] = "unreviewed-owner-reference"
+        with self.assertRaisesRegex(ContractError, "native_structured_requirements_mismatch"):
+            product_intake.verified_native_intake_request(
+                intent, [self.document], self.bundle["facts"], snapshot,
+                observed_requirements=observed_requirements, path=path, event_id="record-1",
+            )
+        requirement["owner_ref"] = None
         snapshot["sources"][0]["locator"]["end"] = 3
         self.assertEqual(request["snapshot"]["sources"][0]["locator"]["end"], 2)
         with self.assertRaisesRegex(ContractError, "native_criterion_source_mismatch: AC-007"):
             product_intake.verified_native_intake_request(
-                intent, [self.document], self.bundle["facts"], snapshot, path=path, event_id="record-1",
+                intent, [self.document], self.bundle["facts"], snapshot, observed_requirements=observed_requirements, path=path, event_id="record-1",
             )
         snapshot["spec"]["forbidden_outcomes"].clear()
         with self.assertRaisesRegex(ContractError, "native_requirement_projection_mismatch"):
             product_intake.verified_native_intake_request(
-                intent, [self.document], self.bundle["facts"], snapshot, path=path, event_id="record-1",
+                intent, [self.document], self.bundle["facts"], snapshot, observed_requirements=observed_requirements, path=path, event_id="record-1",
             )
 
     def test_late_source_addition_preserves_previous_requirement_and_updates_affected_scenario(self):

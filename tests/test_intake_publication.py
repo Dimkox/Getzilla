@@ -75,6 +75,13 @@ class PublicationTests(unittest.TestCase):
             )
             request = verified_native_intake_request(
                 intent, [document], facts, record['snapshot'],
+                observed_requirements=[{
+                    'id': 'REQ-001', 'source_id': 'source-one', 'criterion_ids': ['AC-001'],
+                    'action_key': 'retain-records',
+                    'facts': [{'subject': 'records', 'scope': 'project', 'facet': 'retention',
+                               'operator': 'equals', 'value': 7, 'unit': 'days'}],
+                    'interpretations': [], 'proposals': [], 'assumptions': [], 'owner_ref': None,
+                }],
                 path=(package / 'requirements.md').relative_to(root).as_posix(), event_id='record-text',
             )
             self.publish(root, request)

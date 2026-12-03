@@ -189,7 +189,8 @@ def verify_source_inventory(intent: ProductIntent, observed_documents, observed_
 
 
 def verified_native_intake_request(
-    intent: ProductIntent, observed_documents, observed_facts, snapshot, *, path: str, event_id: str,
+    intent: ProductIntent, observed_documents, observed_facts, snapshot, *,
+    observed_requirements, path: str, event_id: str,
 ) -> dict:
     """Bind one independently observed text source to a native record request."""
     verify_source_inventory(intent, observed_documents, observed_facts)
@@ -199,6 +200,12 @@ def verified_native_intake_request(
     document = observed_documents[0]
     draft = json.loads(canonical_json(snapshot))
     normalized = intent.to_dict()
+    expected_requirements = sorted(canonical_json(row) for row in _items(
+        observed_requirements, "observed native requirements", required=True,
+    ))
+    if sorted(canonical_json(row) for row in draft["requirements"]) != expected_requirements:
+        raise ContractError("native_structured_requirements_mismatch")
+
     for group in _GROUPS.values():
         actual = [(row["id"], row["statement"]) for row in draft["spec"][group]]
         expected = [(row["id"], row["statement"]) for row in normalized[group]]
