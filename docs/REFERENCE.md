@@ -421,6 +421,7 @@ For a fresh clone, bootstrap state comes from `START_HERE.md` / `PROJECT_STATE.j
 - [`schemas/change-spec.schema.json`](../schemas/change-spec.schema.json)
 - [workflow source schema](../schemas/workflow-source-v1.schema.json)
 - [workflow task graph schema](../schemas/workflow-task-graph-v1.schema.json)
+- [Workflow task graph v2](../schemas/workflow-task-graph-v2.schema.json) is emitted when a graph binds an adapter source. Keep a copy of the active graph and review receipts before rollback. The v1 reader will refuse a v2 graph. Restore the matching v1 source and graph through normal publication, or recompile from unchanged v1-compatible inputs. Do not relabel v2 evidence as v1. Adapter-bound publication can return `workspace_lease_required` until the task has a current workspace lease.
 - [workflow convergence report schema](../schemas/workflow-convergence-report-v1.schema.json)
 - [architecture model](../architecture/system.yaml)
 - [architecture rules](../architecture/rules.yaml)
@@ -571,6 +572,12 @@ The canonical policy and shared hook refuse external MCP calls with `mcp_identit
 | GitHub Spec Kit | 1.3.2 | github/spec-kit | 1.3.2 | 2026-11-09 |
 
 These rows are dated currency observations for the workflow artifact adapters. The required installed Superpowers, BMAD, Spec Kit and OSV/OpenGrep baseline has its own pinned manifest. `getzilla baseline status --project /path/to/repo` inspects installation and project wiring; `getzilla baseline apply --project /path/to/repo` connects an installed workflow baseline. See [baseline setup](baseline.md) for user-level installation and security tools. Optional tool updates are separate from that requirement. `tests/test_workflow_sources.py` keeps them bound to `.getzilla/config/toolchain.json` and to named parser tests. Accepted document shapes and the known-unparsed list are defined in the upstream format amendments of [2026-09-15](../docs/superpowers/specs/2026-09-15-workflow-artifact-adapters-upstream-amendment.md) and [2026-10-06](../docs/superpowers/specs/2026-10-06-workflow-artifact-adapters-upstream-amendment.md).
+
+### Supplemental source adapter tasks
+
+Run `getzilla artifacts intake inspect --product-sources` as the task owner. If the committed supplemental source reports a missing adapter, copy its `adapter_candidate.candidate_id` into `adapter_candidate_id` in one owner-defined `AGB-TASK` annotation. Set `status` to `pending`. Supply the task's files, interfaces, red and green commands, and all reported criterion IDs in `covers`. Keep the supplemental path and copies with the same digest out of the workflow manifest.
+
+Run `getzilla artifacts compile --change-id <id>` to inspect the graph. Use `--write --expected-digest <digest>` to publish it through the graph CAS. The compiler checks the current intake cut and records the verified source binding on the task. If the write acknowledgment is lost, retry with the same expected digest. CAS checks the retained publication evidence and the current sources. Recompile after an intake cut change. Criterion trace can report the task, while acceptance still requires its usual evidence.
 
 ## Install into a project
 

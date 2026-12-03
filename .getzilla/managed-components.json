@@ -1891,6 +1891,7 @@
         "schemas/workflow-convergence-report-v1.schema.json",
         "schemas/workflow-source-v1.schema.json",
         "schemas/workflow-task-graph-v1.schema.json",
+        "schemas/workflow-task-graph-v2.schema.json",
         "scripts/getzilla_agent.py",
         "scripts/getzilla_approve.py",
         "scripts/getzilla_architecture.py",
@@ -5337,6 +5338,10 @@
         "schemas/workflow-task-graph-v1.schema.json": {
           "mode": 420,
           "sha256": "b50596d656e2bd073763d138758dc26fbf1a45e24f10015ea4817592a50feb13"
+        },
+        "schemas/workflow-task-graph-v2.schema.json": {
+          "mode": 420,
+          "sha256": "42733d7805cc6171e2cb3c0ab8b3bbc2765f6809c5e889b38534dc5ba3564257"
         },
         "scripts/getzilla_agent.py": {
           "mode": 420,

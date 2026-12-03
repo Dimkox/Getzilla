@@ -198,13 +198,18 @@ class NativeWorkflowBoundary(WorkflowBoundary):
         try:
             route = artifacts.load_runtime_authority(self.root, 'route')
             from getzilla.continuity import scope_gaps
-            if scope_gaps(self.root, route):
+            semantic_intake = (route.get('context') or {}).get('version') == 2
+            if not semantic_intake and scope_gaps(self.root, route):
                 raise WorkflowRejected('scope-sync-required')
             change = artifacts.load_runtime_authority(self.root, 'change')['change_id']
             native = artifacts._load_native_spec(self.root, change)
             paths = artifacts.workflow_paths(self.root, change)
             bundle = artifacts.load_source_manifest(self.root, paths['manifest'])
             graph = artifacts.compile_task_graph(self.root, change, bundle, route)
+            # A bound graph rechecks the full scope and committed intake cut
+            # during compilation, using validated runtime read authority.
+            if semantic_intake and not artifacts._has_adapter_source(graph) and scope_gaps(self.root, route):
+                raise WorkflowRejected('scope-sync-required')
             head = git_head(self.root)
             authority = dict(route=route, spec_digest=canonical_spec_digest(native), head_sha=head)
             authority_digest = canonical_digest(authority)

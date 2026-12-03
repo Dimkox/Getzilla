@@ -538,6 +538,48 @@ class SerializedCasTests(unittest.TestCase):
         runtime = root / ".getzilla/runtime/workflow-cas/change"
         return [*runtime.glob(".agb-recovery-*"), *target.parent.glob(".agb-stage-*")]
 
+    @unittest.skipUnless(sys.platform == "linux", "requires Linux atomic exchange and fork")
+    def test_interrupted_publication_replays_with_predecessor_bytes_retained(self) -> None:
+        for checkpoint in ("staged", "exchanged"):
+            with self.subTest(checkpoint=checkpoint), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                target = self._workflow(root) / "task-graph.json"
+                predecessor = self._graph("previous")
+                candidate = self._graph("candidate")
+                target.write_bytes(predecessor)
+                expected = hashlib.sha256(predecessor).hexdigest()
+
+                def publish(before_publish=lambda: None):
+                    return ARTIFACTS._load_cas_writer()._cas_write(
+                        root, "change", target.name, candidate, expected,
+                        before_publish=before_publish, _context=ARTIFACTS._cas_context(),
+                    )
+
+                exchange = ARTIFACTS._rename_exchange
+
+                def stop_after_exchange(*args):
+                    exchange(*args)
+                    os._exit(73)
+
+                child = os.fork()
+                if child == 0:
+                    try:
+                        if checkpoint == "staged":
+                            publish(lambda: os._exit(73))
+                        else:
+                            with patch.object(ARTIFACTS, "_rename_exchange", side_effect=stop_after_exchange):
+                                publish()
+                    finally:
+                        os._exit(74)
+
+                _, outcome = os.waitpid(child, 0)
+                self.assertEqual(os.waitstatus_to_exitcode(outcome), 73)
+                self.assertEqual(target.read_bytes(), predecessor if checkpoint == "staged" else candidate)
+                self.assertEqual(publish(), hashlib.sha256(candidate).hexdigest())
+                self.assertEqual(target.read_bytes(), candidate)
+                self.assertIn(predecessor, [path.read_bytes() for path in self._recovery_paths(root, target)])
+                self.assertEqual(publish(), hashlib.sha256(candidate).hexdigest())
+
     def test_interposed_publication_race_preserves_competing_value(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)

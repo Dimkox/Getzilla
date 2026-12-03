@@ -2,6 +2,7 @@
 import copy
 import hashlib
 import json
+import os
 import shutil
 import subprocess
 import sys
@@ -49,10 +50,10 @@ class PublicationTests(unittest.TestCase):
     def publish(self, root, intent):
         return prepare_intake(root, intent, expected_cut_digest=None, expected_state_digest='0'*64)
 
-    def supplemental_fixture(self, root):
+    def supplemental_fixture(self, root, path='source.diagram'):
         package, intent = self.fixture(root)
-        path = 'source.diagram'
         content = b'fixture diagram with no native adapter'
+        (root / path).parent.mkdir(parents=True, exist_ok=True)
         (root / path).write_bytes(content)
         commit = self.commit_source(root, path)
         data = intent['snapshot']
@@ -101,6 +102,307 @@ class PublicationTests(unittest.TestCase):
             self.assertEqual(projection['adapter_candidate']['snapshot_digest'], descriptor['sha256'])
             self.assertNotIn('extracted_content', projection)
             self.assertNotIn('fixture diagram with no native adapter', output)
+
+    def test_supplemental_adapter_task_compiles_replays_and_traces(self):
+        from tests.test_workflow_artifacts_cli import ARTIFACTS as artifacts, _run_cli_process
+        with project_copy(git=True, source_only_runtime=True) as root:
+            package, intent = self.supplemental_fixture(root, path='specs/advisory.md')
+            extra = copy.deepcopy(intent['snapshot']['spec']['acceptance_criteria'][0])
+            extra.update(id='AC-002', statement='Keep diagrams readable.')
+            intent['snapshot']['spec']['acceptance_criteria'].append(extra)
+            intent['snapshot']['requirements'][0]['criterion_ids'].append('AC-002')
+            (package / 'change-spec.yaml').write_text(dump_canonical_spec(intent['snapshot']['spec']))
+            self.publish(root, intent)
+            source = read_intake_cut(root, include_product_sources=True)
+            supplemental = source['product_sources']['supplemental_source']
+            candidate = supplemental['projection']['adapter_candidate']
+            task = dict(key='diagram-adapter', title='Read diagrams', depends_on=[],
+                        covers=supplemental['criterion_ids'], files=['src/diagram.py'],
+                        interfaces=['read_diagram'], red=['python3', '-m', 'unittest', 'tests.test_diagram'],
+                        green=['python3', '-m', 'unittest', 'tests.test_diagram'], status='pending',
+                        adapter_candidate_id=candidate['candidate_id'])
+            task_path = root / '.specify/tasks.md'
+            task_path.parent.mkdir(exist_ok=True)
+
+            def write_tasks(*rows):
+                task_path.write_text(''.join(f'<!-- AGB-TASK {json.dumps(row)} -->\n' for row in rows))
+
+            workflow = package / 'workflow'
+            workflow.mkdir(exist_ok=True)
+            (workflow / 'manifest.json').write_text(json.dumps({'schema_version': 1, 'sources': [
+                dict(source_type='spec-kit', role='tasks', source_version='1', path='.specify/tasks.md'),
+            ]}))
+            compile_args = ['compile', '--change-id', package.name]
+            legacy = {key: value for key, value in task.items() if key != 'adapter_candidate_id'}
+            write_tasks(legacy)
+            code, legacy_output = _run_cli_process(str(root), compile_args)
+            self.assertEqual(code, 0, legacy_output)
+            self.assertEqual(json.loads(legacy_output)["graph"]["schema_version"], 1)
+            self.assertNotIn('adapter_source', json.loads(legacy_output)['graph']['tasks'][0])
+            write_tasks(task)
+            args = [*compile_args, '--write', '--expected-digest', '0' * 64]
+            graph_file = workflow / 'task-graph.json'
+            requirements = package / 'requirements.md'
+            original_requirements = requirements.read_bytes()
+            observe = artifacts._adapter_source
+
+            def change_after_derive(*args):
+                result = observe(*args)
+                requirements.write_bytes(original_requirements + b'Changed after compilation.\n')
+                return result
+
+            with patch.object(artifacts, '_adapter_source', side_effect=change_after_derive):
+                code, output = _run_cli_process(str(root), args)
+            self.assertEqual(code, 1, output)
+            self.assertEqual(json.loads(output)['code'], 'adapter-source')
+            self.assertFalse(graph_file.exists())
+            requirements.write_bytes(original_requirements)
+
+            def replace_staged_inode(*args):
+                result = observe(*args)
+                staged = sorted(workflow.glob('.agb-stage-*'))
+                if staged:
+                    replacement = workflow / 'competing-stage.json'
+                    replacement.write_bytes(staged[0].read_bytes())
+                    os.replace(replacement, staged[0])
+                return result
+
+            with patch.object(artifacts, '_adapter_source', side_effect=replace_staged_inode):
+                code, output = _run_cli_process(str(root), args)
+            self.assertEqual(code, 1, output)
+            self.assertEqual(json.loads(output)['code'], 'race')
+            self.assertFalse(graph_file.exists())
+            link = artifacts.fsx.link_at
+            competing = b'Concurrent graph file.\n'
+
+            def replace_installed_inode(source_dir, source, target_dir, target):
+                link(source_dir, source, target_dir, target)
+                if target == graph_file.name:
+                    replacement = workflow / 'competing-graph.json'
+                    replacement.write_bytes(competing)
+                    os.replace(replacement, graph_file)
+
+            def create_competing_inode(source_dir, source, target_dir, target):
+                if target == graph_file.name:
+                    graph_file.write_bytes(competing)
+                link(source_dir, source, target_dir, target)
+
+            for interpose in (create_competing_inode, replace_installed_inode):
+                with self.subTest(interpose=interpose.__name__):
+                    with patch.object(artifacts.fsx, 'link_at', side_effect=interpose):
+                        code, output = _run_cli_process(str(root), args)
+                    self.assertEqual(code, 1, output)
+                    self.assertEqual(json.loads(output)['code'], 'race')
+                    self.assertEqual(graph_file.read_bytes(), competing)
+                    graph_file.unlink()
+            code, output = _run_cli_process(str(root), args)
+            self.assertEqual(code, 0, output)
+            graph = json.loads(output)['graph']
+            self.assertEqual(graph["schema_version"], 2)
+            node, = graph['tasks']
+            binding = node['adapter_source']
+            self.assertEqual(binding['candidate_id'], candidate['candidate_id'])
+            self.assertEqual(binding['source_commit'], supplemental['commit'])
+            self.assertEqual(binding['source_sha256'], candidate['snapshot_digest'])
+            self.assertEqual(binding['cut_digest'], source['cut_digest'])
+            self.assertEqual(binding['requirement_ids'], supplemental['requirement_ids'])
+            self.assertEqual(node['source_status'], 'pending')
+            self.assertEqual(node['red'], task['red'])
+            before = graph_file.read_bytes()
+            inode = graph_file.stat().st_ino
+            self.assertEqual(_run_cli_process(str(root), args), (code, output))
+            self.assertEqual(graph_file.read_bytes(), before)
+            self.assertEqual(graph_file.stat().st_ino, inode)
+
+            route = state.require_route_owner(root)
+            bundle = artifacts.load_source_manifest(root, workflow / 'manifest.json')
+            with self.assertRaisesRegex(artifacts.WorkflowArtifactError, 'cut is unavailable'):
+                artifacts.compile_task_graph(root, package.name, bundle, dict(route, session_id='different-owner'))
+            factory_path = str(Path(__file__).resolve().parents[1] / 'factory/src')
+            with patch.object(sys, 'path', [factory_path, *sys.path]):
+                from getzilla_factory.workflow import NativeWorkflowBoundary, WorkflowRejected
+
+            owner_session = state.current_session()
+            boundary = NativeWorkflowBoundary(root, 'fixture-repo', verify_authority=None)
+            try:
+                state.bind_session(None)
+                with self.assertRaises(IntakeError):
+                    read_intake_cut(root, include_product_sources=True)
+                factory = boundary._native_inputs()
+                self.assertEqual(factory['graph'], graph)
+                self.assertEqual(factory['report']['status'], 'pass')
+                with self.assertRaisesRegex(ValueError, 'task owner required'):
+                    artifacts.cas_write(root, package.name, 'task-graph.json', before, '0' * 64)
+            finally:
+                state.bind_session(owner_session)
+
+            code, output = _run_cli_process(str(root), ['intake', 'trace', '--criterion-id', task['covers'][0]])
+            self.assertEqual(code, 0, output)
+            trace = json.loads(output)
+            self.assertEqual(trace['task_ids'], [node['task_id']])
+            self.assertFalse(trace['accepted'])
+            replay = args
+            args = args[:-3]
+            for rows in ((task, dict(task, key='duplicate', files=['src/second.py'])),
+                         (dict(task, covers=['AC-999']),),
+                         (dict(task, adapter_candidate_id='f' * 64),)):
+                write_tasks(*rows)
+                code, output = _run_cli_process(str(root), args)
+                self.assertEqual(code, 1, output)
+                self.assertEqual(json.loads(output)['code'], 'adapter-source')
+                self.assertEqual(graph_file.read_bytes(), before)
+            write_tasks(task)
+            path = root / supplemental['path']
+            committed = path.read_bytes()
+            before_manifest = (workflow / 'manifest.json').read_text()
+            write_tasks(dict(task, covers=['AC-001']),
+                        dict(legacy, key='ordinary', covers=['AC-002'], files=['src/other.py']))
+            code, output = _run_cli_process(str(root), args)
+            self.assertEqual(code, 1, output)
+            self.assertEqual(json.loads(output)['code'], 'adapter-source')
+            write_tasks(task)
+            copy_path = root / '.specify/advisory.md'
+            copy_path.write_bytes(committed)
+            manifest = json.loads(before_manifest)
+            manifest['sources'].append(dict(source_type='spec-kit', role='spec', source_version='1',
+                                            path='.specify/advisory.md'))
+            (workflow / 'manifest.json').write_text(json.dumps(manifest))
+            code, output = _run_cli_process(str(root), args)
+            self.assertEqual(code, 1, output)
+            self.assertEqual(json.loads(output)['code'], 'adapter-source')
+            manifest['sources'][-1]['path'] = supplemental['path']
+            path.write_bytes(b'Edited worktree copy with a different digest.')
+            (workflow / 'manifest.json').write_text(json.dumps(manifest))
+            code, output = _run_cli_process(str(root), args)
+            self.assertEqual(code, 1, output)
+            self.assertEqual(json.loads(output)['code'], 'adapter-source')
+            path.write_bytes(committed)
+            (workflow / 'manifest.json').write_text(before_manifest)
+
+            stable_task = task_path.read_bytes()
+            observations = 0
+
+            def edit_after_cas_derivation(*args):
+                nonlocal observations
+                result = observe(*args)
+                observations += 1
+                if observations == 2:
+                    task_path.write_bytes(stable_task + b'Changed by another editor.\n')
+                return result
+
+            with patch.object(artifacts, '_adapter_source', side_effect=edit_after_cas_derivation):
+                code, output = _run_cli_process(str(root), replay)
+            self.assertEqual(code, 1, output)
+            self.assertEqual(json.loads(output)['code'], 'adapter-source')
+            self.assertEqual(graph_file.stat().st_ino, inode)
+            task_path.write_bytes(stable_task)
+            path.write_bytes(b'a different committed diagram')
+            self.commit_source(root, supplemental['path'])
+            code, output = _run_cli_process(str(root), replay)
+            self.assertEqual(code, 1, output)
+            self.assertEqual(json.loads(output)['code'], 'adapter-source')
+            self.assertEqual(graph_file.read_bytes(), before)
+            path.write_bytes(committed)
+            self.commit_source(root, supplemental['path'])
+            self.assertEqual(_run_cli_process(str(root), replay)[0], 0)
+            intent['event'] = {'id': 'new-intake-cut', 'kind': 'record'}
+            intent['snapshot']['dependencies'].append({'id': 'diagram-format', 'status': 'unknown'})
+            updated = prepare_intake(root, intent, source['cut_digest'], source['cut']['M'])
+            self.assertNotEqual(updated['cut']['M'], source['cut']['M'])
+            code, output = _run_cli_process(str(root), replay)
+            self.assertEqual(code, 1, output)
+            self.assertEqual(json.loads(output)['code'], 'cas')
+            self.assertEqual(graph_file.read_bytes(), before)
+            previous_digest = hashlib.sha256(before).hexdigest()
+            replace = [*compile_args, '--write', '--expected-digest', previous_digest]
+            exchange = artifacts._rename_exchange
+            retain = artifacts._rename_noreplace
+            rename = os.rename
+
+            def skip_retention(source_dir, source, target, target_dir=None):
+                if target.startswith('.agb-recovery-'):
+                    raise OSError('stopped before the recovery name was published')
+                return retain(source_dir, source, target, target_dir)
+
+            def stop_before_windows_backup_move(src, dst, *args, **kwargs):
+                if os.fspath(src).endswith('.displaced'):
+                    raise OSError('stopped after ReplaceFileW')
+                return rename(src, dst, *args, **kwargs)
+
+            def lose_acknowledgment(*args):
+                if artifacts.fsx.WINDOWS:
+                    with patch.object(os, 'rename', side_effect=stop_before_windows_backup_move):
+                        exchange(*args)
+                else:
+                    exchange(*args)
+                raise OSError('lost acknowledgment after the atomic exchange')
+
+            with (
+                patch.object(artifacts, '_rename_exchange', side_effect=lose_acknowledgment),
+                patch.object(artifacts, '_rename_noreplace', side_effect=skip_retention),
+            ):
+                code, output = _run_cli_process(str(root), replace)
+            self.assertEqual(code, 1, output)
+            self.assertEqual(json.loads(output)['code'], 'io')
+            replaced = graph_file.read_bytes()
+            replaced_inode = graph_file.stat().st_ino
+            self.assertNotEqual(replaced, before)
+            for _ in range(2):
+                code, output = _run_cli_process(str(root), replace)
+                self.assertEqual(code, 0, output)
+                self.assertEqual(graph_file.read_bytes(), replaced)
+                self.assertEqual(graph_file.stat().st_ino, replaced_inode)
+            for wrong in ('f' * 64, '0' * 64):
+                code, output = _run_cli_process(str(root), [*replace[:-1], wrong])
+                self.assertEqual(code, 1, output)
+                self.assertEqual(json.loads(output)['code'], 'cas')
+                self.assertEqual(graph_file.stat().st_ino, replaced_inode)
+
+            write_tasks(dict(task, title='Alternative adapter work'))
+            alternative = [*replace[:-1], hashlib.sha256(replaced).hexdigest()]
+
+            def replace_target_before_exchange(parent_fd, temporary, target, *identities):
+                # Another editor installs a different graph after our CAS read.
+                other = workflow / 'other-graph.json'
+                other.write_bytes(before)
+                os.replace(other, graph_file)
+                exchange(parent_fd, temporary, target, *identities)
+
+            with patch.object(artifacts, '_rename_exchange', side_effect=replace_target_before_exchange):
+                code, output = _run_cli_process(str(root), alternative)
+            self.assertEqual(code, 1, output)
+            self.assertEqual(json.loads(output)['code'], 'race')
+            self.assertEqual(graph_file.read_bytes(), before)
+            different = _run_cli_process(str(root), replace)
+            self.assertEqual(different[0], 0, different[1])
+            self.assertNotEqual(graph_file.read_bytes(), replaced)
+            intermediate = json.loads(different[1])['written_digest']
+            write_tasks(task)
+            current_replace = [*replace[:-1], intermediate]
+            successful = _run_cli_process(str(root), current_replace)
+            self.assertEqual(successful[0], 0, successful[1])
+            self.assertEqual(graph_file.read_bytes(), replaced)
+            new_inode = graph_file.stat().st_ino
+            self.assertEqual(_run_cli_process(str(root), current_replace), successful)
+            self.assertEqual(graph_file.stat().st_ino, new_inode)
+            code, output = _run_cli_process(str(root), replace)
+            self.assertEqual(code, 1, output)
+            self.assertEqual(json.loads(output)['code'], 'cas')
+            code, output = _run_cli_process(str(root), ['converge', '--change-id', package.name])
+            self.assertEqual(code, 1, output)
+            self.assertIn('intake-not-ready', [row['code'] for row in json.loads(output)['report']['findings']])
+            write_tasks(legacy)
+            self.assertEqual(_run_cli_process(str(root), compile_args), (0, legacy_output))
+            write_tasks(task)
+            continuity.submit(root, 'Also convert the extracted lines to plain text.', owner_session, event_id='new-scope')
+            self.assertTrue(state.require_route_owner(root)['context']['pending'])
+            try:
+                state.bind_session(None)
+                with self.assertRaisesRegex(WorkflowRejected, 'native-adapter-source'):
+                    boundary._native_inputs()
+            finally:
+                state.bind_session(owner_session)
+            self.assertEqual(graph_file.read_bytes(), replaced)
 
     def test_supplemental_source_recovers_once_and_rejects_changed_replays(self):
         from getzilla import intake_publication as publisher

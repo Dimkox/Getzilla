@@ -136,6 +136,7 @@ MANAGED_FILES = (
     "schemas/governance-handoff-v1.schema.json",
     "schemas/workflow-source-v1.schema.json",
     "schemas/workflow-task-graph-v1.schema.json",
+    "schemas/workflow-task-graph-v2.schema.json",
     "schemas/workflow-convergence-report-v1.schema.json",
     "schemas/skill-preflight.v1.schema.json",
     "docs/skill-preflight.md",

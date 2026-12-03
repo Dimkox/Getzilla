@@ -210,14 +210,35 @@ def recover_intake(root, publication_id):
 
 def read_intake_cut(root, *, include_product_sources=False, _trace_requirement_id=None):
     try:
-        from .continuity import context_binding, package_documents, scope_gaps
         route = state.require_route_owner(root)
+    except (ValueError, OSError, KeyError, TypeError) as error:
+        raise IntakeError('intake_read_unavailable') from error
+    return _read_intake_cut(root, route, include_product_sources=include_product_sources,
+                            trace_requirement_id=_trace_requirement_id)
+
+
+def _read_adapter_source_cut(root, change_id, route):
+    """Read the compiler's narrow source projection through runtime read authority."""
+    from .workflow_artifacts import load_runtime_authority
+
+    if route != load_runtime_authority(root, 'route') or route.get('change_id') != change_id:
+        raise IntakeError('intake_route_changed')
+    observed = _read_intake_cut(root, route, include_supplemental_source=True)
+    if route != load_runtime_authority(root, 'route'):
+        raise IntakeError('intake_route_changed')
+    return observed
+
+
+def _read_intake_cut(root, route, *, include_product_sources=False, trace_requirement_id=None,
+                     include_supplemental_source=False):
+    try:
+        from .continuity import _scope_gaps, context_binding, package_documents
         protocol = _protocol(route)
         if protocol is None:
             return {'status':'not_run','reason':'semantic_intake_undeclared'}
         if protocol['pending'] is not None or protocol['committed'] is None:
             raise IntakeError('intake_publication_pending')
-        if scope_gaps(root,route):
+        if _scope_gaps(root, route, discovery=include_supplemental_source):
             raise IntakeError('scope_sync_required')
         package = _package(root,route)
         cut = protocol['committed']
@@ -231,7 +252,7 @@ def read_intake_cut(root, *, include_product_sources=False, _trace_requirement_i
             raise IntakeError('intake_draft_mismatch')
         documents = package_documents(root,route)
         supplemental = _inputs(root,route,data,documents['requirements'])
-        binding = context_binding(root,route)
+        binding = context_binding(root, route, discovery=include_supplemental_source)
         a = digest({'ack':route['context']['last_ack'],'mirror':documents['state'].get('scope_ack')},'native-ack-v1')
         observed = {'D':projection['draft_digest'],'S':binding['spec_digest'],'R':binding['requirements_digest'],'A':a,'C':binding['digest']}
         if (stored['identity'] != native_identity(root,route) or stored['generation'] != cut['generation'] or
@@ -252,18 +273,23 @@ def read_intake_cut(root, *, include_product_sources=False, _trace_requirement_i
             from .product_sources import project_committed_product_sources
             sources = project_committed_product_sources(root,package,route,stored,cut,data,documents['requirements'],
                                                         supplemental)
-        if _trace_requirement_id is not None:
+        supplemental_projection = None
+        if include_supplemental_source and supplemental is not None:
+            from .product_sources import _project_supplemental_source
+            supplemental_projection = _project_supplemental_source(route, data, supplemental)
+        if trace_requirement_id is not None:
             from .product_sources import project_native_requirement_trace
             trace = project_native_requirement_trace(data, assessment, documents['requirements'], route['task'],
-                                                     _trace_requirement_id, cut)
+                                                     trace_requirement_id, cut)
         if (state.canonical_route(root,route['route_id']) != route or
                 _raw(root,package,ACTIVE) != raw or package_documents(root,route) != documents or
-                context_binding(root,route) != binding):
+                context_binding(root, route, discovery=include_supplemental_source) != binding):
             raise IntakeError('intake_changed_during_read')
         return {'status':'observed','cut':copy.deepcopy(cut),'cut_digest':cut_digest(cut),'assessment':assessment,
                 'native_decision':({**copy.deepcopy(choice),'human_attestation':False} if choice is not None else None),
                 **({'product_sources': sources} if include_product_sources else {}),
-                **({'requirement_trace': trace} if _trace_requirement_id is not None else {})}
+                **({'supplemental_source': supplemental_projection} if include_supplemental_source else {}),
+                **({'requirement_trace': trace} if trace_requirement_id is not None else {})}
     except IntakeError:
         raise
     except (ValueError,OSError,KeyError,TypeError) as error:
@@ -310,7 +336,7 @@ def trace_requirement(root, criterion_id, delivery=None):
     tasks, graph_status = [],'not_run'
     graph = _json(root,package,'workflow/task-graph.json',missing=True)
     if graph is not None:
-        from .workflow_inputs import validate_task_graph,load_source_manifest,compile_task_graph
+        from .workflow_artifacts import validate_task_graph,load_source_manifest,compile_task_graph
         validate_task_graph(graph)
         bundle = load_source_manifest(root,package/'workflow/manifest.json')
         if graph != compile_task_graph(root,route['change_id'],bundle,route):

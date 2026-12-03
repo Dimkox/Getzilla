@@ -320,25 +320,29 @@ def _previous_native_refs(root, package, route, stored, cut, sources):
     return previous
 
 
+def _project_supplemental_source(route, data, supplemental):
+    source = data["supplemental_source"]
+    end = max(1, len(supplemental.splitlines())) if source["media_type"] in NativeTextAdapter.media_types else 1
+    candidate = SourceInput(source["id"], source["media_type"], supplemental, 1, end,
+                            source["sha256"], source["commit"])
+    projection = collect_product_sources(route["task"], [candidate], include_content=False)["sources"][0]
+    projection["mapping_current"] = False
+    criteria = {criterion for requirement in data["requirements"]
+                if requirement["id"] in source["requirement_ids"]
+                for criterion in requirement["criterion_ids"]}
+    return {
+        "path": source["path"], "commit": source["commit"], "projection": projection,
+        "requirement_ids": source["requirement_ids"], "criterion_ids": sorted(criteria),
+    }
+
+
 def project_committed_product_sources(root, package, route, stored, cut, data, requirements, supplemental=None):
     """Project source changes from the current state and its authenticated predecessors."""
     previous = _previous_native_refs(root, package, route, stored, cut, data["sources"])
     bundle = project_native_product_sources(route["task"], data["sources"], data["requirements"], requirements,
                                             previous_refs=previous)
     if supplemental is not None:
-        source = data["supplemental_source"]
-        end = max(1, len(supplemental.splitlines())) if source["media_type"] in NativeTextAdapter.media_types else 1
-        candidate = SourceInput(source["id"], source["media_type"], supplemental, 1, end,
-                                source["sha256"], source["commit"])
-        projection = collect_product_sources(route["task"], [candidate], include_content=False)["sources"][0]
-        projection["mapping_current"] = False
-        criteria = {criterion for requirement in data["requirements"]
-                    if requirement["id"] in source["requirement_ids"]
-                    for criterion in requirement["criterion_ids"]}
-        bundle["supplemental_source"] = {
-            "path": source["path"], "commit": source["commit"], "projection": projection,
-            "requirement_ids": source["requirement_ids"], "criterion_ids": sorted(criteria),
-        }
+        bundle["supplemental_source"] = _project_supplemental_source(route, data, supplemental)
     return bundle
 
 
