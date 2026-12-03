@@ -16,6 +16,9 @@ sys.path.insert(0, str(PROJECT / '.getzilla'))
 from getzilla import agent_lifecycle, continuity, native_owner, session_takeover, state
 
 
+HOOK_SUBPROCESS_TIMEOUT_SECONDS = 15
+
+
 class NativeChildHookTests(unittest.TestCase):
     def setUp(self):
         self.root = Path(self.enterContext(tempfile.TemporaryDirectory(prefix='getzilla-native-child-'))).resolve()
@@ -62,7 +65,7 @@ class NativeChildHookTests(unittest.TestCase):
         proc = subprocess.run([sys.executable, '-B', str(self.root / 'scripts/getzilla_hook.py'),
                                '--script', '.getzilla/hooks/' + script, '--harness', harness],
                               input=json.dumps(request).encode() if raw is None else raw, capture_output=True, cwd=self.root,
-                              timeout=15, check=False)
+                              timeout=HOOK_SUBPROCESS_TIMEOUT_SECONDS, check=False)
         self.assertEqual(proc.returncode, 0, proc.stderr.decode(errors='replace'))
         return json.loads(proc.stdout)
 
