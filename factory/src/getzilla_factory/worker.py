@@ -1,0 +1,185 @@
+"""Bounded scheduling over Factory's existing graph and fenced claim."""
+
+from collections.abc import Callable, Mapping
+from contextlib import ExitStack
+from dataclasses import dataclass, replace
+from datetime import datetime, timedelta, timezone
+from math import isfinite
+import signal
+from threading import Event
+
+from .execution_contracts import ExecutionSelectionV1, TaskPacketV1
+from .models import Actor, ExecutionGrant, LeaseGrant, RunRole
+from .recovery import ExecutionRecovery, ExecutionRecoveryCursor
+from .service import FactoryService
+from .store import FenceError
+from .workflow import WorkflowRejected
+
+
+@dataclass(frozen=True)
+class WorkerStep:
+    transition: str
+    task_id: str | None = None
+    run_id: str | None = None
+    next_due_at: datetime | None = None
+    reason: str | None = None
+    grant: ExecutionGrant | None = None
+
+
+class FactoryWorker:
+    """Prepare execution packets for tasks admitted by the bound graph."""
+
+    def __init__(
+        self,
+        service: FactoryService,
+        *,
+        actor: Actor,
+        repository: str,
+        role: RunRole,
+        selection: ExecutionSelectionV1 | Mapping,
+        lease_seconds: int,
+        idle_seconds: float = 1,
+        max_steps: int = 32,
+        clock: Callable[[], datetime] = lambda: datetime.now(timezone.utc),
+    ):
+        if type(max_steps) is not int or max_steps < 1:
+            raise ValueError('max_steps must be a positive integer')
+        if not isfinite(idle_seconds) or idle_seconds < timedelta.resolution.total_seconds():
+            raise ValueError('idle_seconds must be finite and at least one microsecond')
+        self.service = service
+        self.actor = actor
+        self.repository = repository
+        self.role = role
+        self.selection = selection
+        self.lease_seconds = lease_seconds
+        self.idle_delay = timedelta(seconds=idle_seconds)
+        self.max_steps = max_steps
+        self.clock = clock
+
+    def step(self, now: datetime) -> WorkerStep:
+        """Try the ready nodes in graph order and prepare at most one run."""
+        due = now + self.idle_delay
+        task_id = None
+        try:
+            readiness = self.service.workflow_ready(actor=self.actor)
+            for node_key in readiness['ready']:
+                candidate = self.service.workflow_ready(node_key=node_key, actor=self.actor)
+                task_id = candidate.factory_task_id
+                if candidate.snapshot_digest != readiness['snapshot_digest']:
+                    return WorkerStep('idle', task_id=task_id, next_due_at=due, reason='stale-candidate')
+                grant = self.service.claim_execution(
+                    owner=self.actor.actor_id,
+                    role=self.role,
+                    repositories=(self.repository,),
+                    lease_seconds=self.lease_seconds,
+                    selection=self.selection,
+                    actor=self.actor,
+                    now=now,
+                    workflow_candidate=candidate,
+                )
+                if grant is not None:
+                    return WorkerStep('prepared', grant.lease.task_id, grant.lease.run_id, now, grant=grant)
+        except WorkflowRejected as exc:
+            return WorkerStep('idle', task_id=task_id, next_due_at=due, reason=str(exc))
+
+        if readiness['ready']:
+            return WorkerStep('idle', task_id=task_id, next_due_at=due, reason='no-grant')
+        reasons = sorted({reason for blocked in readiness['blocked'].values() for reason in blocked})
+        return WorkerStep('idle', next_due_at=due, reason=', '.join(reasons) or 'no-ready-task')
+
+    def run_until_idle(
+        self,
+        stop_event: Event,
+        *,
+        dispatch: Callable[[ExecutionGrant, TaskPacketV1], bool | None] | None = None,
+    ) -> tuple[WorkerStep, ...]:
+        """Drain ready work. A dispatch returning False reports a lost pre-handoff claim."""
+        results = []
+        waited = False
+        for index in range(self.max_steps):
+            if stop_event.is_set():
+                break
+            result = self.step(self.clock())
+            results.append(result)
+            if result.grant is not None:
+                if dispatch is not None:
+                    try:
+                        packet = self.service.execution_packet(result.grant, actor=self.actor)
+                    except FenceError:
+                        handed_off = False
+                    else:
+                        handed_off = dispatch(result.grant, packet)
+                    if handed_off is False:
+                        results[-1] = replace(
+                            result, transition='claim-lost', grant=None, reason='lease-lost-before-handoff',
+                        )
+                waited = False
+                continue
+            if waited or index == self.max_steps - 1:
+                break
+            delay = max(0.0, (result.next_due_at - self.clock()).total_seconds())
+            if stop_event.wait(delay):
+                break
+            waited = True
+        return tuple(results)
+
+
+class WorkerProcess:
+    """Run bounded scheduling cycles with the existing recovery runner and lease renewal."""
+
+    def __init__(
+        self,
+        worker: FactoryWorker,
+        recovery: ExecutionRecovery,
+        dispatch: Callable[[ExecutionGrant, TaskPacketV1, Callable[[], LeaseGrant]], None],
+    ):
+        self.worker = worker
+        self.recovery = recovery
+        self.dispatch = dispatch
+        self.cursor: ExecutionRecoveryCursor | None = None
+
+    def _dispatch(self, grant: ExecutionGrant, packet: TaskPacketV1) -> bool:
+        lease = grant.lease
+
+        def renew() -> LeaseGrant:
+            nonlocal lease
+            lease = self.worker.service.heartbeat(
+                lease, actor=self.worker.actor, now=self.worker.clock(),
+            )
+            return lease
+
+        try:
+            renewed_grant = replace(grant, lease=renew())
+        except FenceError:
+            return False
+        self.dispatch(renewed_grant, packet, renew)
+        return True
+
+    def cycle(self, stop_event: Event) -> tuple[WorkerStep, ...]:
+        if stop_event.is_set():
+            return ()
+        FactoryService.require_heartbeat_scope(self.worker.actor, self.worker.repository)
+        self.cursor = self.recovery.reconcile(cursor=self.cursor).cursor
+        return self.worker.run_until_idle(stop_event, dispatch=self._dispatch)
+
+    def run(self, stop_event: Event) -> None:
+        while not stop_event.is_set():
+            steps = self.cycle(stop_event)
+            if steps and steps[-1].transition == 'idle':
+                delay = max(0.0, (steps[-1].next_due_at - self.worker.clock()).total_seconds())
+                stop_event.wait(delay)
+
+
+def run_worker_foreground(process: WorkerProcess) -> int:
+    """Run the configured consumer until the process receives a stop signal."""
+    stop_event = Event()
+
+    def request_stop(_signum, _frame):
+        stop_event.set()
+
+    with ExitStack() as cleanup:
+        for signum in (signal.SIGINT, signal.SIGTERM):
+            previous = signal.signal(signum, request_stop)
+            cleanup.callback(signal.signal, signum, previous)
+        process.run(stop_event)
+    return 0

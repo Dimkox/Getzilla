@@ -296,6 +296,17 @@ class ExecutionServiceTests(unittest.TestCase):
         self.assertEqual(result.stage, ExecutionStage.PREPARED)
         self.assertEqual(tuple(item[0] for item in store.calls), ("claim", "material", "start"))
 
+    def test_execution_packet_passes_the_claim_to_the_store_only_for_the_owner(self):
+        store = FakeExecutionStore()
+        service = FactoryService(store, execution_registry=trusted_registry())
+        grant = service.claim_execution(
+            owner=WORKER.actor_id, role=RunRole.WRITER, repositories=("owner/repository",),
+            lease_seconds=60, selection=selection(), actor=WORKER, now=NOW,
+        )
+        packet = store.calls[-1][2]
+        store.execution_packet = lambda requested: packet if requested == grant else None
+        self.assertIs(service.execution_packet(grant, actor=WORKER), packet)
+
     def test_reader_selection_cannot_request_write_capabilities(self):
         store = FakeExecutionStore()
         with self.assertRaisesRegex(ExecutionContractError, "role_capability_forbidden"):
