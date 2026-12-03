@@ -286,3 +286,24 @@ class ProductIntakeTests(unittest.TestCase):
                 self.context["scenarios"][0]["criterion_ids"] = ids
                 with self.assertRaisesRegex(ContractError, "invalid_scenario_criteria: SCN-01"):
                     self.normalize()
+
+    def test_native_publisher_is_not_called_after_independent_inventory_mismatch(self):
+        from pathlib import Path
+        from unittest.mock import Mock
+
+        intent = product_intake.normalize_product_intent(self.bundle, self.context)
+        observer = Mock(return_value={
+            "documents": [self.document],
+            "facts": [row for row in self.bundle["facts"] if row["id"] != "FORBID-009"],
+            "requirements": [],
+            "hard_bindings": {},
+        })
+        publisher = Mock()
+        root = Path("fixture")
+        with self.assertRaisesRegex(ContractError, "source_inventory_mismatch: FORBID-009"):
+            product_intake.publish_product_intake(
+                root, intent, {}, observe_sources=observer, native_publish=publisher,
+                expected_cut=None, expected_state="0" * 64, path="requirements.md", event_id="record",
+            )
+        observer.assert_called_once_with(root)
+        publisher.assert_not_called()

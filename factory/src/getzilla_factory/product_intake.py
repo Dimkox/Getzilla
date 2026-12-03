@@ -239,3 +239,18 @@ def verified_native_intake_request(
         "requirements": document["content"],
         "event": {"kind": "record", "id": _id(event_id, "event")},
     }
+
+
+def publish_product_intake(
+    root, intent: ProductIntent, proposed_snapshot, *, observe_sources, native_publish,
+    expected_cut, expected_state, path: str, event_id: str,
+) -> dict:
+    """Publish a record after an independent source observation at the native boundary."""
+    observed = observe_sources(root)
+    request = verified_native_intake_request(
+        intent, observed["documents"], observed["facts"], proposed_snapshot,
+        observed_requirements=observed["requirements"], observed_hard_bindings=observed["hard_bindings"],
+        path=path, event_id=event_id,
+    )
+    publication = native_publish(root, request, expected_cut, expected_state)
+    return {"publication": publication, "verified_draft": publication["cut"]["D"]}
