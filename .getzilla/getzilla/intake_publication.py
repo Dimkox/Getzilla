@@ -315,7 +315,7 @@ def trace_requirement(root, criterion_id, delivery=None):
         from .workflow_artifacts import validate_task_graph,load_source_manifest,compile_task_graph
         validate_task_graph(graph)
         bundle = load_source_manifest(root,package/'workflow/manifest.json')
-        if graph != compile_task_graph(root,route['change_id'],bundle,route):
+        if graph != compile_task_graph(root,route['change_id'],bundle,route,stored_graph=graph):
             raise IntakeError('stale_task_graph')
         tasks = [row['task_id'] for row in graph['tasks'] if criterion_id in row['covers']]
         graph_status = 'observed'

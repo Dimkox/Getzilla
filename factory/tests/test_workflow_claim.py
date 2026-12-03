@@ -130,6 +130,16 @@ class NativeBoundaryTests(unittest.TestCase):
         self.cursor = NativeCursor(self.rows)
         self.boundary = NativeWorkflowBoundary(self.root, 'owner/repository', verify_authority=lambda c, i: True)
 
+    def test_native_boundary_admits_exact_legacy_graph(self):
+        from getzilla import workflow_artifacts as artifacts
+
+        paths = artifacts.workflow_paths(self.root, 'change')
+        bundle = artifacts.load_source_manifest(self.root, paths['manifest'])
+        legacy = artifacts.compile_task_graph(self.root, 'change', bundle, self.route, _legacy_identity=True)
+        self.assertNotEqual(legacy['graph_digest'], self.graph['graph_digest'])
+        paths['graph'].write_bytes(artifacts.canonical_json(legacy))
+        self.assertEqual(self.boundary.describe()['graph_digest'], legacy['graph_digest'])
+
     def test_real_compile_converge_binding_and_current_result(self):
         self.assertEqual(self.boundary.ready(self.cursor)['ready'], ['a', 'c'])
         self.cursor.proofs[self.rows[0][0]] = ('a' * 64, 'b' * 64, 'c' * 64, 'run-a', 7)
