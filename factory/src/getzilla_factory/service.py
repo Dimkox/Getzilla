@@ -13,7 +13,7 @@ from .execution_contracts import (
     TaskPacketV1,
     WorkspaceResultV1,
 )
-from .models import Actor, ExecutionStage, FailureClass, LeaseGrant, RunRole, TaskStatus
+from .models import Actor, ExecutionGrant, ExecutionStage, FailureClass, LeaseGrant, RunRole, TaskStatus
 from .protocol import CanonicalEvent, PROTOCOL_VERSION
 from .result_contracts import ResultEnvelopeV2, ordinary_result_wire
 from .semantic_adjudication import adjudicate
@@ -650,6 +650,11 @@ class FactoryService:
                 raise ExecutionContractError("execution_claim_cleanup_failed") from cleanup_error
             raise
 
+    def execution_packet(self, grant: ExecutionGrant, *, actor: Actor) -> TaskPacketV1:
+        """Read the exact durable task packet for this worker's active lease."""
+        self._require_grant_actor(grant.lease, actor, "task:execute")
+        return self._fenced(lambda: self.store.execution_packet(grant))
+
     def advance_execution(
         self,
         grant: LeaseGrant,
@@ -973,6 +978,10 @@ class FactoryService:
         except Exception:
             return False
         return True
+
+    @staticmethod
+    def require_heartbeat_scope(actor: Actor, repository: str) -> None:
+        FactoryService._require(actor, "task:heartbeat", repository)
 
     def heartbeat(self, grant: LeaseGrant, *, actor: Actor, now: datetime, idempotency_key: str | None = None, correlation_id: str | None = None):
         self._require_grant_actor(grant, actor, "task:heartbeat")

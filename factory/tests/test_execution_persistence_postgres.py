@@ -738,6 +738,116 @@ class ExecutionPersistencePostgresTests(unittest.TestCase):
         with self.assertRaisesRegex(WorkflowRejected, 'owner'):
             claim(winner_key)
 
+    def test_worker_process_restart_recovers_expired_native_graph_claim(self):
+        from copy import deepcopy
+        from multiprocessing import get_all_start_methods, get_context
+        from os import _exit
+        from threading import Event
+
+        import psycopg
+
+        from factory.tests.test_workflow_claim import NativeBoundaryTests
+        from getzilla_factory.worker import FactoryWorker, WorkerProcess
+        from getzilla_factory.workflow import NativeWorkflowBoundary
+
+        if 'fork' not in get_all_start_methods():
+            self.skipTest('requires separate forked Factory worker')
+        fixture = NativeBoundaryTests()
+        fixture.setUp()
+        self.addCleanup(fixture.doCleanups)
+        fixture.route["session_id"] = WORKER.actor_id
+        (fixture.root / ".getzilla/runtime/active-route.json").write_text(json.dumps(fixture.route))
+        sources = {node["source_id"]: node for node in fixture.boundary.describe()["nodes"]}
+        tasks = []
+        for index, row in enumerate(fixture.rows):
+            body = deepcopy(row[3])
+            body.pop("intent_digest")
+            body.pop("idempotency_key")
+            body.update(request_id=f"worker-restart-{index}", source_digest=sources[body["source_id"]]["source_digest"])
+            body["m0_authority"] = valid_intake()["m0_authority"]
+            body["m0_authority"]["observed_at"] = NOW.isoformat()
+            tasks.append(self.service.intake(body, actor=OPERATOR, now=NOW).task)
+
+        selection = self.selection(capabilities=["notes", "structured_output"])
+        broker = FakeWorkspaceBroker()
+
+        def start(dispatch, *, max_steps=1):
+            store = self.runtime_store()
+            store.workflow_boundary = NativeWorkflowBoundary(
+                fixture.root, "owner/repository", verify_authority=store._verify_m0_authority,
+            )
+            service = FactoryService(store, execution_registry=trusted_registry(selection))
+            worker = FactoryWorker(
+                service, actor=WORKER, repository="owner/repository", role=RunRole.WRITER,
+                selection=selection, lease_seconds=60, max_steps=max_steps,
+            )
+            return WorkerProcess(worker, ExecutionRecovery(store, broker, OPERATOR), dispatch)
+
+        context = get_context('fork')
+        received, sent = context.Pipe(duplex=False)
+
+        def interrupt(grant, packet, _renew):
+            self.assertEqual(grant.packet_digest, packet.packet_digest)
+            sent.send(grant)
+            _exit(73)
+
+        child = context.Process(target=lambda: start(interrupt).cycle(Event()))
+        child.start()
+        sent.close()
+        try:
+            self.assertTrue(received.poll(15), 'worker did not dispatch the initial packet')
+            old = received.recv()
+            child.join(15)
+            self.assertEqual(child.exitcode, 73)
+        finally:
+            received.close()
+            if child.is_alive():
+                child.kill()
+                child.join()
+        broker.register(
+            WorkspaceHandle(old.lease.task_id, old.lease.run_id, old.workspace_handle),
+            WorkspacePolicy(("factory/src",), ("read", "write"), ("LANG",), ()),
+        )
+        with psycopg.connect(DATABASE_URL) as connection:
+            connection.execute(
+                "UPDATE factory.runs SET lease_expires_at=clock_timestamp()-interval '1 second' WHERE run_id=%s",
+                (old.lease.run_id,),
+            )
+
+        def finalize_first(grant, packet, _renew):
+            if grant.lease.task_id != old.lease.task_id:
+                return
+            service = restarted.worker.service
+            service.commit_execution_proposal(
+                grant.lease, packet_digest=packet.packet_digest, sequence=1, event_type="run.failed",
+                payload={"failure_class": "validation", "diagnostic": "test provider completed a validation failure"},
+                actor=WORKER, idempotency_key="1" * 64,
+            )
+            finalizer = FactoryService(service.store, snapshot_broker=TrustedSnapshotBroker())
+            terminal = finalizer.finalize_execution(
+                grant.lease, packet_digest=packet.packet_digest, actor=WORKER, idempotency_key="2" * 64,
+            )
+            self.assertEqual(terminal.m4_status, "needs_human")
+
+        provider = mock.Mock(side_effect=finalize_first)
+        restarted = start(provider, max_steps=2)
+        new, independent = restarted.cycle(Event())
+        self.assertEqual(new.task_id, old.lease.task_id)
+        self.assertGreater(new.grant.lease.fence, old.lease.fence)
+        with psycopg.connect(DATABASE_URL) as connection:
+            stage = connection.execute(
+                "SELECT stage FROM factory.execution_manifests WHERE run_id=%s", (old.lease.run_id,),
+            ).fetchone()[0]
+        self.assertEqual(stage, "orphaned")
+        self.assertNotEqual(new.run_id, old.lease.run_id)
+        self.assertEqual(provider.call_args_list[0].args[1].packet_digest, new.grant.packet_digest)
+        with self.assertRaises(FenceError):
+            restarted.worker.service.advance_execution(
+                old.lease, packet_digest=old.packet_digest, stage=ExecutionStage.RUNNING, actor=WORKER,
+            )
+        self.assertEqual(independent.task_id, tasks[2].task_id)
+        self.assertEqual(provider.call_count, 2)
+
     def submit(self, source: str):
         payload = valid_intake()
         payload["request_id"] = (
@@ -778,6 +888,31 @@ class ExecutionPersistencePostgresTests(unittest.TestCase):
         )
         self.assertIsNotNone(execution)
         return task, execution
+
+    def test_worker_reads_exact_durable_packet_only_under_its_live_fence(self):
+        import psycopg
+
+        _task, execution = self.claim_execution("worker-packet-read", capabilities=["notes"])
+        service = FactoryService(self.runtime_store())
+        with psycopg.connect(DATABASE_URL) as connection, connection.cursor() as cursor:
+            cursor.execute(
+                "SELECT body FROM factory.execution_packets WHERE run_id=%s",
+                (execution.lease.run_id,),
+            )
+            (body,) = cursor.fetchone()
+        self.assertEqual(service.execution_packet(execution, actor=WORKER).to_dict(), body)
+        with self.assertRaises(FenceError):
+            service.execution_packet(replace(execution, packet_digest="0" * 64), actor=WORKER)
+        with self.assertRaises(AuthorizationError):
+            service.execution_packet(execution, actor=OPERATOR)
+        with psycopg.connect(DATABASE_URL) as connection, connection.cursor() as cursor:
+            cursor.execute(
+                "UPDATE factory.runs SET lease_expires_at=clock_timestamp()-interval '1 second' "
+                "WHERE run_id=%s",
+                (execution.lease.run_id,),
+            )
+        with self.assertRaises(FenceError):
+            service.execution_packet(execution, actor=WORKER)
 
     @staticmethod
     def proposal_body(execution, sequence, event_type, inner):

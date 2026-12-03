@@ -1,14 +1,16 @@
 """Bounded scheduling over Factory's existing graph and fenced claim."""
 
 from collections.abc import Callable, Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime, timedelta, timezone
 from math import isfinite
 from threading import Event
 
-from .execution_contracts import ExecutionSelectionV1
-from .models import Actor, ExecutionGrant, RunRole
+from .execution_contracts import ExecutionSelectionV1, TaskPacketV1
+from .models import Actor, ExecutionGrant, LeaseGrant, RunRole
+from .recovery import ExecutionRecovery, ExecutionRecoveryCursor
 from .service import FactoryService
+from .store import FenceError
 from .workflow import WorkflowRejected
 
 
@@ -83,8 +85,13 @@ class FactoryWorker:
         reasons = sorted({reason for blocked in readiness['blocked'].values() for reason in blocked})
         return WorkerStep('idle', next_due_at=due, reason=', '.join(reasons) or 'no-ready-task')
 
-    def run_until_idle(self, stop_event: Event) -> tuple[WorkerStep, ...]:
-        """Drain ready work, with one timed recheck per idle period."""
+    def run_until_idle(
+        self,
+        stop_event: Event,
+        *,
+        dispatch: Callable[[ExecutionGrant, TaskPacketV1], bool | None] | None = None,
+    ) -> tuple[WorkerStep, ...]:
+        """Drain ready work. A dispatch returning False reports a lost pre-handoff claim."""
         results = []
         waited = False
         for index in range(self.max_steps):
@@ -92,7 +99,18 @@ class FactoryWorker:
                 break
             result = self.step(self.clock())
             results.append(result)
-            if result.transition == 'prepared':
+            if result.grant is not None:
+                if dispatch is not None:
+                    try:
+                        packet = self.service.execution_packet(result.grant, actor=self.actor)
+                    except FenceError:
+                        handed_off = False
+                    else:
+                        handed_off = dispatch(result.grant, packet)
+                    if handed_off is False:
+                        results[-1] = replace(
+                            result, transition='claim-lost', grant=None, reason='lease-lost-before-handoff',
+                        )
                 waited = False
                 continue
             if waited or index == self.max_steps - 1:
@@ -102,3 +120,49 @@ class FactoryWorker:
                 break
             waited = True
         return tuple(results)
+
+
+class WorkerProcess:
+    """Run bounded scheduling cycles with the existing recovery runner and lease renewal."""
+
+    def __init__(
+        self,
+        worker: FactoryWorker,
+        recovery: ExecutionRecovery,
+        dispatch: Callable[[ExecutionGrant, TaskPacketV1, Callable[[], LeaseGrant]], None],
+    ):
+        self.worker = worker
+        self.recovery = recovery
+        self.dispatch = dispatch
+        self.cursor: ExecutionRecoveryCursor | None = None
+
+    def _dispatch(self, grant: ExecutionGrant, packet: TaskPacketV1) -> bool:
+        lease = grant.lease
+
+        def renew() -> LeaseGrant:
+            nonlocal lease
+            lease = self.worker.service.heartbeat(
+                lease, actor=self.worker.actor, now=self.worker.clock(),
+            )
+            return lease
+
+        try:
+            renewed_grant = replace(grant, lease=renew())
+        except FenceError:
+            return False
+        self.dispatch(renewed_grant, packet, renew)
+        return True
+
+    def cycle(self, stop_event: Event) -> tuple[WorkerStep, ...]:
+        if stop_event.is_set():
+            return ()
+        FactoryService.require_heartbeat_scope(self.worker.actor, self.worker.repository)
+        self.cursor = self.recovery.reconcile(cursor=self.cursor).cursor
+        return self.worker.run_until_idle(stop_event, dispatch=self._dispatch)
+
+    def run(self, stop_event: Event) -> None:
+        while not stop_event.is_set():
+            steps = self.cycle(stop_event)
+            if steps and steps[-1].transition == 'idle':
+                delay = max(0.0, (steps[-1].next_due_at - self.worker.clock()).total_seconds())
+                stop_event.wait(delay)

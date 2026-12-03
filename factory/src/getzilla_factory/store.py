@@ -3264,8 +3264,7 @@ class PostgresFactoryStore:
             )
             return stage
 
-    def _proposal_context(self, cursor, grant: LeaseGrant, packet_digest: str) -> ProposalContext:
-        locked_grant = self._lock_grant(cursor, grant)
+    def _execution_packet_body(self, cursor, grant: LeaseGrant, packet_digest: str) -> dict:
         cursor.execute(
             "SELECT factory.execution_proposal_context(%s,%s,%s,%s,%s,%s)",
             (
@@ -3276,7 +3275,35 @@ class PostgresFactoryStore:
         row = cursor.fetchone()
         if row is None or row[0] is None:
             raise FenceError("stale execution packet or terminal manifest")
-        body = json.loads(row[0]) if isinstance(row[0], str) else row[0]
+        return json.loads(row[0]) if isinstance(row[0], str) else row[0]
+
+    def execution_packet(self, grant: ExecutionGrant) -> TaskPacketV1:
+        lease = grant.lease
+        with self._transaction(lock_timeout="5s", statement_timeout="5s") as cursor:
+            self._lock_grant(cursor, lease)
+            body = self._execution_packet_body(cursor, lease, grant.packet_digest)
+            try:
+                wire = dict(body)
+                stored_digest = wire.pop("packet_digest")
+                packet = TaskPacketV1.from_dict(wire)
+            except (KeyError, TypeError, ValueError) as exc:
+                raise IntegrityError("invalid stored execution packet") from exc
+            if (
+                stored_digest != grant.packet_digest
+                or packet.packet_digest != grant.packet_digest
+                or packet.task_id != lease.task_id
+                or packet.run_id != lease.run_id
+                or packet.owner != lease.owner
+                or packet.fence != lease.fence
+                or packet.role != lease.role.value
+                or packet.legacy_intent_digest != lease.packet_digest
+            ):
+                raise IntegrityError("stored execution packet does not match the grant")
+            return packet
+
+    def _proposal_context(self, cursor, grant: LeaseGrant, packet_digest: str) -> ProposalContext:
+        locked_grant = self._lock_grant(cursor, grant)
+        body = self._execution_packet_body(cursor, grant, packet_digest)
         limits = body["limits"]
         return ProposalContext(
             grant.task_id,
