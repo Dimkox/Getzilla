@@ -3,10 +3,8 @@ name: Getzilla macOS
 on:
   pull_request:
   push:
-    branches:
-      - main
-    tags:
-      - "v*"
+    branches: [main]
+    tags: ["v*"]
 
 permissions:
   contents: read
@@ -21,13 +19,14 @@ env:
   GETZILLA_EXPECTED_HEAD: ${{ github.event.pull_request.head.sha || github.sha }}
   GETZILLA_BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.before }}
 
+defaults:
+  run:
+    shell: bash
+
 jobs:
   macos-install:
     runs-on: macos-latest
     timeout-minutes: 30
-    defaults:
-      run:
-        shell: bash
     steps:
       - name: Check out the exact commit with full history
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -101,9 +100,6 @@ jobs:
         shard: [0, 1, 2, 3]
     runs-on: macos-latest
     timeout-minutes: 90
-    defaults:
-      run:
-        shell: bash
     steps:
       - name: Check out the exact commit with full history
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -183,11 +179,6 @@ jobs:
           import re
 
           temp = pathlib.Path(os.environ["RUNNER_TEMP"])
-          for name in ("install.log", "smoke.log"):
-              path = temp / name
-              if path.is_file():
-                  lines = [line for line in path.read_text(encoding="utf-8", errors="replace").splitlines() if line.strip()]
-                  print(f"::error title=macos-{name}::" + " | ".join(line.strip() for line in lines[-40:])[:8000])
           path = temp / "core-tests.log"
           if path.is_file():
               text = path.read_text(encoding="utf-8", errors="replace")
