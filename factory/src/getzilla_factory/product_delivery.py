@@ -28,6 +28,8 @@ def compile_product_delivery(
     intake = read_intake(root, include_product_sources=True)
     if intake.get("status") != "observed" or intake["cut_digest"] != expected_intake_cut:
         raise ContractError("product_intake_cut_mismatch")
+    if intake.get("assessment", {}).get("status") != "ready":
+        raise ContractError("product_intake_not_ready")
     sources = product["source_refs"]
     if len(sources) != 1 or sources[0]["sha256"] != intake["cut"]["R"]:
         raise ContractError("product_intake_source_mismatch")

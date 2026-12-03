@@ -285,6 +285,7 @@ class WorkflowCompileTests(unittest.TestCase):
         from unittest import mock
 
         with mock.patch.object(sys, "path", [str(ROOT / "factory" / "src"), *sys.path]):
+            from getzilla_factory.contracts import ContractError
             from getzilla_factory.product_delivery import compile_product_delivery
             from getzilla_factory.product_intake import normalize_product_intent
 
@@ -318,42 +319,48 @@ class WorkflowCompileTests(unittest.TestCase):
             "write_agent": "integration_implementer", "review_agents": ["code_reviewer"],
             "required_evidence": ["verification"],
         }
-        docs = [
-            ("spec-kit", "tasks", f".specify/{key}.md", marker(task(key, covers, dependencies)))
-            for key, covers, dependencies in (
-                ("intake", ["AC-001"], []), ("delivery", ["INV-001"], ["intake"]),
-                ("audit", ["FORBID-001"], []),
-            )
-        ]
+        delivery_task = task("delivery", ["INV-001"], ["intake"])
+        audit_task = task("audit", ["FORBID-001"], [])
+        docs = [("spec-kit", "tasks", ".specify/tasks.md",
+                 marker(task("intake", ["AC-001"], [])) + marker(delivery_task) + marker(audit_task))]
         with tempfile.TemporaryDirectory() as tmp:
             root, bundle = self._root(tmp, docs)
             original = self.artifacts.compile_task_graph(root, "change", bundle, route)
             paths = self.artifacts.workflow_paths(root, "change")
-            source = root / ".specify" / "intake.md"
+            source = root / ".specify" / "tasks.md"
             revised_task = task("intake", ["AC-001"], [])
             revised_task["interfaces"] = ["intake_with_retained_sources()"]
-            source.write_text(marker(revised_task), encoding="utf-8")
+            source.write_text(marker(revised_task) + marker(delivery_task) + marker(audit_task), encoding="utf-8")
             revision = self.artifacts.load_source_manifest(root, paths["manifest"])
-            delivery = compile_product_delivery(
-                intent, root, "change", revision, route, target="repository",
-                current_fingerprint="a" * 64, receipt_errors=[],
-                compile_graph=self.artifacts.compile_task_graph, converge=self.artifacts.converge,
-                read_intake=lambda _root, **_kwargs: {
-                    "status": "observed", "cut_digest": "b" * 64,
-                    "cut": {"R": document["sha256"], "D": "c" * 64},
-                    "product_sources": {"sources": [{"original_ref": {
-                        "revision": hashlib.sha256(f"source-v2\0rev-1\0{document['sha256']}".encode()).hexdigest(),
-                    }}]},
-                },
-                expected_intake_cut="b" * 64, verified_intake_draft="c" * 64,
-            )
+            observed = {
+                "status": "observed", "cut_digest": "b" * 64, "assessment": {"status": "ready"},
+                "cut": {"R": document["sha256"], "D": "c" * 64},
+                "product_sources": {"sources": [{"original_ref": {
+                    "revision": hashlib.sha256(f"source-v2\0rev-1\0{document['sha256']}".encode()).hexdigest(),
+                }}]},
+            }
+
+            def compile_delivery():
+                return compile_product_delivery(
+                    intent, root, "change", revision, route, target="repository",
+                    current_fingerprint="a" * 64, receipt_errors=[],
+                    compile_graph=self.artifacts.compile_task_graph, converge=self.artifacts.converge,
+                    read_intake=lambda _root, **_kwargs: observed,
+                    expected_intake_cut="b" * 64, verified_intake_draft="c" * 64,
+                )
+
+            delivery = compile_delivery()
+            observed["assessment"] = {"status": "needs_decision"}
+            with self.assertRaisesRegex(ContractError, "product_intake_not_ready"):
+                compile_delivery()
             revised = delivery["graph"]
 
             before = {row["key"]: row for row in original["tasks"]}
             after = {row["key"]: row for row in revised["tasks"]}
             self.assertEqual(delivery["scenario_tasks"], {"retention": [after["intake"]["task_id"]]})
             self.assertEqual(delivery["target"], "repository")
-            self.assertEqual(after["audit"], before["audit"])
+            self.assertEqual(after["audit"]["task_id"], before["audit"]["task_id"])
+            self.assertNotEqual(after["audit"]["source_sha256"], before["audit"]["source_sha256"])
             self.assertNotEqual(after["intake"]["task_id"], before["intake"]["task_id"])
             self.assertEqual(after["delivery"]["task_id"], before["delivery"]["task_id"])
             self.assertEqual(after["delivery"]["depends_on"], [after["intake"]["task_id"]])

@@ -789,15 +789,10 @@ def compile_task_graph(root: Path, change_id: str, bundle: SourceBundle, route: 
             raise WorkflowArtifactError("task enrichment marker is invalid", code="task")
         if status_value not in SOURCE_STATUS_VALUES:
             raise WorkflowArtifactError("task source status is invalid", code="task")
-        stable_core = {
-            "key": key,
-            "title": title,
-            "covers": sorted(covers),
-            "files": sorted(files),
-            "interfaces": sorted(interfaces),
-            "enrichment_required": sorted(enrichment),
-            "source_sha256": source.identity["sha256"],
-        }
+        # Keep artifact custody below; identify the task by its own normalized marker.
+        stable_core = dict(raw, source_path=source.identity["path"], depends_on=sorted(dependencies),
+                           covers=sorted(covers), files=sorted(files), interfaces=sorted(interfaces),
+                           red=red, green=green, enrichment_required=sorted(enrichment))
         task_id = "TASK-" + hashlib.sha256(canonical_json(stable_core)).hexdigest()[:12]
         interim.append(
             {
