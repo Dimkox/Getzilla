@@ -53,7 +53,7 @@ class PublicationTests(unittest.TestCase):
         with project_copy(git=True) as root:
             self.exercise_verified_text_product_intake(root)
 
-    def exercise_verified_text_product_intake(self, root):
+    def exercise_verified_text_product_intake(self, root, *, adopted_requirements=None):
         from getzilla.intake_publication import trace_requirement
         from getzilla.workflow_artifacts import compile_task_graph, load_source_manifest
         factory_source = Path(__file__).resolve().parents[1] / "factory" / "src"
@@ -102,8 +102,12 @@ class PublicationTests(unittest.TestCase):
         )
         hard_bindings = {'AC-001': 'REQ-001', 'INV-001': 'REQ-002', 'FORBID-001': 'REQ-003'}
         requirements_path = (package / 'requirements.md').relative_to(root).as_posix()
+        observed_document = document
+        if adopted_requirements is not None:
+            content = adopted_requirements.read_bytes()
+            observed_document = {**document, 'content': content.decode(), 'sha256': hashlib.sha256(content).hexdigest()}
         observed = {
-            'documents': [document], 'facts': facts, 'hard_bindings': hard_bindings,
+            'documents': [observed_document], 'facts': facts, 'hard_bindings': hard_bindings,
             'requirements': copy.deepcopy(snapshot['requirements']),
         }
         published = publish_product_intake(
@@ -122,12 +126,22 @@ class PublicationTests(unittest.TestCase):
         tasks_path.parent.mkdir(parents=True, exist_ok=True)
         task = {
             "key": "retention", "title": "Retain records", "depends_on": [],
-            "covers": [retention["id"], "INV-001", "FORBID-001"], "files": ["src/retention.py"], "interfaces": ["retain_records()"],
+            "covers": [retention["id"], "INV-001"], "files": ["src/retention.py"], "interfaces": ["retain_records()"],
             "red": ["python3", "-m", "unittest", "tests.test_requirements_intake"],
             "green": ["python3", "-m", "unittest", "tests.test_requirements_intake"],
             "status": "pending",
         }
-        tasks_path.write_text(f"<!-- AGB-TASK {json.dumps(task)} -->\n")
+        audit_task = {
+            **task, "key": "audit", "title": "Check the deletion rule", "covers": ["FORBID-001"],
+            "files": ["src/audit.py"], "interfaces": ["check_deletion()"],
+        }
+
+        def write_tasks(retention_task):
+            tasks_path.write_text("".join(
+                f"<!-- AGB-TASK {json.dumps(item)} -->\n" for item in (retention_task, audit_task)
+            ), encoding="utf-8")
+
+        write_tasks(task)
         manifest = workflow_dir / "manifest.json"
         manifest.write_text(json.dumps({"schema_version": 1, "sources": [{
             "source_type": "spec-kit", "source_version": "1", "role": "tasks",
@@ -139,14 +153,15 @@ class PublicationTests(unittest.TestCase):
         legacy = compile_task_graph(root, route["change_id"], load_source_manifest(root, manifest), route,
                                     _legacy_identity=True)
         stored_graph.write_text(json.dumps(legacy))
-        self.assertEqual(trace_requirement(root, retention["id"])["task_ids"], [legacy["tasks"][0]["task_id"]])
+        self.assertEqual(trace_requirement(root, retention["id"])["task_ids"], [next(row["task_id"] for row in legacy["tasks"] if row["key"] == "retention")])
         stored_graph.write_text(json.dumps(graph))
 
         scenario, = intent.to_dict()['scenarios']
         self.assertEqual(scenario['id'], 'retention')
         criterion_id, = scenario['criterion_ids']
         trace = trace_requirement(root, criterion_id)
-        self.assertEqual(trace['task_ids'], [graph['tasks'][0]['task_id']])
+        task_ids = {row["key"]: row["task_id"] for row in graph["tasks"]}
+        self.assertEqual(trace['task_ids'], [task_ids["retention"]])
         self.assertEqual(trace['task_graph_status'], 'observed')
         self.assertEqual(trace['requirement_ids'], ['REQ-001', 'REQ-002', 'REQ-003'])
         self.assertEqual(trace['source_refs'][0]['sha256'], document['sha256'])
@@ -200,9 +215,13 @@ class PublicationTests(unittest.TestCase):
             native_publish=prepare_intake, expected_cut=cut_digest(latest["cut"]), expected_state=latest["cut"]["M"],
             path=(package / "requirements.md").relative_to(root).as_posix(), event_id="record-text-verified-amendment",
         )["publication"]
+        write_tasks({**task, "interfaces": ["retain_with_review()"]})
         after = compile_delivery(amended, cut_digest(latest["cut"]), latest["cut"]["D"])
         self.assertEqual(after["intake_cut_digest"], cut_digest(latest["cut"]), latest["cut"]["D"])
-        self.assertEqual(after["scenario_tasks"], {"retention": trace["task_ids"]})
+        amended_ids = {row["key"]: row["task_id"] for row in after["graph"]["tasks"]}
+        self.assertEqual(after["scenario_tasks"], {"retention": [amended_ids["retention"]]})
+        self.assertNotEqual(amended_ids["retention"], task_ids["retention"])
+        self.assertEqual(amended_ids["audit"], task_ids["audit"])
         request["snapshot"]["sources"][0]["version"] = "3"
         request["event"]["id"] = "record-text-version-only"
         version_only = prepare_intake(root, request, cut_digest(latest["cut"]), latest["cut"]["M"])
