@@ -1,0 +1,104 @@
+"""Bounded scheduling over Factory's existing graph and fenced claim."""
+
+from collections.abc import Callable, Mapping
+from dataclasses import dataclass
+from datetime import datetime, timedelta, timezone
+from math import isfinite
+from threading import Event
+
+from .execution_contracts import ExecutionSelectionV1
+from .models import Actor, ExecutionGrant, RunRole
+from .service import FactoryService
+from .workflow import WorkflowRejected
+
+
+@dataclass(frozen=True)
+class WorkerStep:
+    transition: str
+    task_id: str | None = None
+    run_id: str | None = None
+    next_due_at: datetime | None = None
+    reason: str | None = None
+    grant: ExecutionGrant | None = None
+
+
+class FactoryWorker:
+    """Prepare execution packets for tasks admitted by the bound graph."""
+
+    def __init__(
+        self,
+        service: FactoryService,
+        *,
+        actor: Actor,
+        repository: str,
+        role: RunRole,
+        selection: ExecutionSelectionV1 | Mapping,
+        lease_seconds: int,
+        idle_seconds: float = 1,
+        max_steps: int = 32,
+        clock: Callable[[], datetime] = lambda: datetime.now(timezone.utc),
+    ):
+        if type(max_steps) is not int or max_steps < 1:
+            raise ValueError('max_steps must be a positive integer')
+        if not isfinite(idle_seconds) or idle_seconds < timedelta.resolution.total_seconds():
+            raise ValueError('idle_seconds must be finite and at least one microsecond')
+        self.service = service
+        self.actor = actor
+        self.repository = repository
+        self.role = role
+        self.selection = selection
+        self.lease_seconds = lease_seconds
+        self.idle_delay = timedelta(seconds=idle_seconds)
+        self.max_steps = max_steps
+        self.clock = clock
+
+    def step(self, now: datetime) -> WorkerStep:
+        """Try the ready nodes in graph order and prepare at most one run."""
+        due = now + self.idle_delay
+        task_id = None
+        try:
+            readiness = self.service.workflow_ready(actor=self.actor)
+            for node_key in readiness['ready']:
+                candidate = self.service.workflow_ready(node_key=node_key, actor=self.actor)
+                task_id = candidate.factory_task_id
+                if candidate.snapshot_digest != readiness['snapshot_digest']:
+                    return WorkerStep('idle', task_id=task_id, next_due_at=due, reason='stale-candidate')
+                grant = self.service.claim_execution(
+                    owner=self.actor.actor_id,
+                    role=self.role,
+                    repositories=(self.repository,),
+                    lease_seconds=self.lease_seconds,
+                    selection=self.selection,
+                    actor=self.actor,
+                    now=now,
+                    workflow_candidate=candidate,
+                )
+                if grant is not None:
+                    return WorkerStep('prepared', grant.lease.task_id, grant.lease.run_id, now, grant=grant)
+        except WorkflowRejected as exc:
+            return WorkerStep('idle', task_id=task_id, next_due_at=due, reason=str(exc))
+
+        if readiness['ready']:
+            return WorkerStep('idle', task_id=task_id, next_due_at=due, reason='no-grant')
+        reasons = sorted({reason for blocked in readiness['blocked'].values() for reason in blocked})
+        return WorkerStep('idle', next_due_at=due, reason=', '.join(reasons) or 'no-ready-task')
+
+    def run_until_idle(self, stop_event: Event) -> tuple[WorkerStep, ...]:
+        """Drain ready work, with one timed recheck per idle period."""
+        results = []
+        waited = False
+        for index in range(self.max_steps):
+            if stop_event.is_set():
+                break
+            result = self.step(self.clock())
+            results.append(result)
+            if result.transition == 'prepared':
+                waited = False
+                continue
+            if waited or index == self.max_steps - 1:
+                break
+            delay = max(0.0, (result.next_due_at - self.clock()).total_seconds())
+            if stop_event.wait(delay):
+                break
+            waited = True
+        return tuple(results)
