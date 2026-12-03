@@ -5,6 +5,7 @@ from pathlib import Path
 import re
 import subprocess
 import sys
+sys.dont_write_bytecode = True
 import tempfile
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -101,9 +102,15 @@ def eligible(workspace, head, tree, env):
 
 def disposable_home(workspace, env):
     home = Path(tempfile.mkdtemp(prefix=workspace.name + '-home-', dir=workspace.parent))
-    return {**env, 'HOME': str(home), 'XDG_CACHE_HOME': str(home / '.cache'),
-            'XDG_CONFIG_HOME': str(home / '.config'), 'XDG_DATA_HOME': str(home / '.local/share'),
-            'XDG_STATE_HOME': str(home / '.local/state')}
+    tool_bin = str(home / '.local/bin')
+    # Historical bootstrap resolves the uv-installed specify executable on PATH.
+    xdg = {'XDG_CACHE_HOME': home / '.cache', 'XDG_CONFIG_HOME': home / '.config',
+           'XDG_DATA_HOME': home / '.local/share', 'XDG_STATE_HOME': home / '.local/state'}
+    for directory in xdg.values():
+        directory.mkdir(mode=0o700, parents=True)
+    return {**env, 'HOME': str(home), 'UV_TOOL_BIN_DIR': tool_bin,
+            'PATH': os.pathsep.join((tool_bin, env.get('PATH', os.defpath))),
+            **{variable: str(directory) for variable, directory in xdg.items()}}
 
 
 def run(cell, workspace, head, env):
@@ -111,7 +118,7 @@ def run(cell, workspace, head, env):
             '--cell', cell, '--workspace', str(workspace), '--head', head]
     if cell != 'linux-x64':
         return subprocess.call(argv, env=env)
-    tree = subprocess.check_output(['git', 'rev-parse', 'HEAD^{tree}'], text=True).strip()
+    tree = subprocess.check_output(['git', 'rev-parse', 'HEAD^{tree}'], encoding='utf-8').strip()
     if not re.fullmatch(r'[0-9a-f]{40}', tree):
         raise ValueError('invalid candidate tree for platform acceptance')
     status = subprocess.call(argv, env=disposable_home(workspace, env))

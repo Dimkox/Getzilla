@@ -3,6 +3,7 @@ import fnmatch
 import hashlib
 import importlib.util
 import json
+import os
 import runpy
 import tempfile
 import unittest
@@ -107,6 +108,21 @@ class InstallerRetryTests(unittest.TestCase):
         self.assertFalse(self.workspace.exists())
         diagnostic = self.workspace.with_name(self.workspace.name + '-first-failure')
         self.assertTrue((diagnostic / 'result.json').is_file())
+
+
+    def test_disposable_home_provides_the_xdg_directories_and_tool_bin_path(self):
+        first = self.api["disposable_home"](self.workspace, {"PATH": "/runner/bin"})
+        second = self.api["disposable_home"](self.workspace, {"PATH": "/runner/bin"})
+        self.assertNotEqual(first["HOME"], second["HOME"])
+        for env in (first, second):
+            home = Path(env["HOME"])
+            self.assertEqual(env["UV_TOOL_BIN_DIR"], str(home / ".local/bin"))
+            self.assertEqual(env["PATH"].split(os.pathsep), [env["UV_TOOL_BIN_DIR"], "/runner/bin"])
+            for variable in ("XDG_CACHE_HOME", "XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_STATE_HOME"):
+                directory = Path(env[variable])
+                self.assertTrue(directory.is_relative_to(home))
+                self.assertTrue(directory.is_dir())
+                self.assertEqual(directory.stat().st_mode & 0o777, 0o700)
 
 
     def test_other_platforms_keep_single_normal_invocation(self):
