@@ -190,7 +190,7 @@ def verify_source_inventory(intent: ProductIntent, observed_documents, observed_
 
 def verified_native_intake_request(
     intent: ProductIntent, observed_documents, observed_facts, snapshot, *,
-    observed_requirements, path: str, event_id: str,
+    observed_requirements, observed_hard_bindings, path: str, event_id: str,
 ) -> dict:
     """Bind one independently observed text source to a native record request."""
     verify_source_inventory(intent, observed_documents, observed_facts)
@@ -213,20 +213,26 @@ def verified_native_intake_request(
             raise ContractError("native_requirement_projection_mismatch", group)
 
     sources = {row["id"]: row for row in draft["sources"]}
-    for criterion in normalized["acceptance_criteria"]:
-        criterion_id = criterion["id"]
-        line = int(criterion["source"]["locator"][1:])
-        bindings = [
-            sources.get(row["source_id"]) for row in draft["requirements"]
-            if criterion_id in row["criterion_ids"]
-        ]
-        if not bindings or any(
+    requirements = {row["id"]: row for row in draft["requirements"]}
+    hard_facts = {row["id"]: row for group in _GROUPS.values() for row in normalized[group]}
+    if set(observed_hard_bindings) != hard_facts.keys():
+        raise ContractError("native_hard_requirement_binding_mismatch")
+
+    for fact_id, fact in hard_facts.items():
+        line = int(fact["source"]["locator"][1:])
+        requirement = requirements.get(observed_hard_bindings[fact_id])
+        related = [row for row in requirements.values() if fact_id in row["criterion_ids"]]
+        is_criterion = fact_id.startswith("AC-")
+        if requirement is None or (is_criterion and requirement not in related):
+            raise ContractError("native_hard_requirement_binding_mismatch", fact_id)
+        bindings = [sources.get(row["source_id"]) for row in (related if is_criterion else [requirement])]
+        if any(
             source is None or source["uri"] != "native:" + path
             or source["version"] != document["version"] or source["sha256"] != document["sha256"]
             or source["locator"] != {"kind": "lines", "path": path, "start": line, "end": line}
             for source in bindings
         ):
-            raise ContractError("native_criterion_source_mismatch", criterion_id)
+            raise ContractError("native_hard_requirement_source_mismatch", fact_id)
 
     return {
         "snapshot": draft,

@@ -75,6 +75,7 @@ class PublicationTests(unittest.TestCase):
             )
             request = verified_native_intake_request(
                 intent, [document], facts, record['snapshot'],
+                observed_hard_bindings={"AC-001": "REQ-001"},
                 observed_requirements=[{
                     'id': 'REQ-001', 'source_id': 'source-one', 'criterion_ids': ['AC-001'],
                     'action_key': 'retain-records',
