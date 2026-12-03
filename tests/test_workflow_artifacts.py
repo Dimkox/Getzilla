@@ -280,6 +280,87 @@ class WorkflowCompileTests(unittest.TestCase):
             self.assertTrue(first["tasks"][0]["task_id"].startswith("TASK-"))
             self.assertNotIn("tree_fingerprint", json.dumps(first))
 
+    def test_late_product_source_revision_only_changes_affected_graph_paths(self):
+        import hashlib
+        from unittest import mock
+
+        with mock.patch.object(sys, "path", [str(ROOT / "factory" / "src"), *sys.path]):
+            from getzilla_factory.product_delivery import compile_product_delivery
+            from getzilla_factory.product_intake import normalize_product_intent
+
+        requirements = "Keep the source.\nPreserve custody.\nDo not elevate.\n"
+        document = {"id": "requirements", "version": "rev-1", "content": requirements,
+                    "sha256": hashlib.sha256(requirements.encode()).hexdigest()}
+        intent = normalize_product_intent(
+            {"goal": "Retain the product sources.", "documents": [document], "facts": [
+                {"id": key, "document_id": "requirements", "locator": f"L{line}"}
+                for line, key in enumerate(("AC-001", "INV-001", "FORBID-001"), 1)
+            ]},
+            {"outcome": "Preserve exact product requirements.", "users": ["operator"],
+             "scenarios": [{"id": "retention", "statement": "Verify source retention.",
+                            "criterion_ids": ["AC-001"]}],
+             "delivery_target": "repository", "assumptions": []},
+        )
+
+        def task(key, covers, dependencies):
+            return {
+                "key": key, "title": key, "depends_on": dependencies, "covers": covers,
+                "files": [f"src/{key}.py"], "interfaces": [f"{key}()"],
+                "red": ["python3", "-m", "unittest", f"tests.test_{key}"],
+                "green": ["python3", "-m", "unittest", f"tests.test_{key}"],
+                "status": "pending",
+            }
+
+        def marker(body):
+            return f"<!-- AGB-TASK {json.dumps(body)} -->\n"
+
+        route = {
+            "write_agent": "integration_implementer", "review_agents": ["code_reviewer"],
+            "required_evidence": ["verification"],
+        }
+        docs = [
+            ("spec-kit", "tasks", f".specify/{key}.md", marker(task(key, covers, dependencies)))
+            for key, covers, dependencies in (
+                ("intake", ["AC-001"], []), ("delivery", ["INV-001"], ["intake"]),
+                ("audit", ["FORBID-001"], []),
+            )
+        ]
+        with tempfile.TemporaryDirectory() as tmp:
+            root, bundle = self._root(tmp, docs)
+            original = self.artifacts.compile_task_graph(root, "change", bundle, route)
+            paths = self.artifacts.workflow_paths(root, "change")
+            source = root / ".specify" / "intake.md"
+            revised_task = task("intake", ["AC-001"], [])
+            revised_task["interfaces"] = ["intake_with_retained_sources()"]
+            source.write_text(marker(revised_task), encoding="utf-8")
+            revision = self.artifacts.load_source_manifest(root, paths["manifest"])
+            delivery = compile_product_delivery(
+                intent, root, "change", revision, route, target="repository",
+                current_fingerprint="a" * 64, receipt_errors=[],
+                compile_graph=self.artifacts.compile_task_graph, converge=self.artifacts.converge,
+            )
+            revised = delivery["graph"]
+
+            before = {row["key"]: row for row in original["tasks"]}
+            after = {row["key"]: row for row in revised["tasks"]}
+            self.assertEqual(delivery["scenario_tasks"], {"retention": [after["intake"]["task_id"]]})
+            self.assertEqual(delivery["target"], "repository")
+            self.assertEqual(after["audit"], before["audit"])
+            self.assertNotEqual(after["intake"]["task_id"], before["intake"]["task_id"])
+            self.assertEqual(after["delivery"]["task_id"], before["delivery"]["task_id"])
+            self.assertEqual(after["delivery"]["depends_on"], [after["intake"]["task_id"]])
+            self.assertNotEqual(after["delivery"]["depends_on"], before["delivery"]["depends_on"])
+
+            stale = self.artifacts.converge(
+                root, "change", revision, original, route, current_fingerprint="a" * 64, receipt_errors=[],
+            )
+            self.assertIn("stale-source", {row["code"] for row in stale["findings"]})
+            current = self.artifacts.converge(
+                root, "change", revision, revised, route, current_fingerprint="a" * 64, receipt_errors=[],
+            )
+            self.assertEqual(current["status"], "pass")
+            self.assertEqual(current["coverage"]["missing"], [])
+
     def test_verification_command_accepts_focused_static_landing_mode(self) -> None:
         command = [
             "python3",
