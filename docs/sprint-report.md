@@ -71,13 +71,9 @@ does not expose even those counts. This local contract is not an enterprise ACL.
 The anchor is storage custody and does not confer tool, customer or credential
 authority. Original task/budget/paid-policy checks remain required.
 
-The empirical forecast targets guarded completion of original selected scope.
-Its pure method uses matching, non-overlapping covered windows, nearest-rank count
-intervals and rolling-origin error/interval coverage. It keeps zero-completion
-covered windows and excludes censored or future data. Eight training windows plus
-eight backtest origins is a display floor, not proof of an 80% probability. Current
-real history has no qualified cohorts, so the report exposes no numerical forecast.
-Synthetic tests do not supply real calibration evidence.
+The forecast field targets guarded completion of the original selected scope.
+It reports `insufficient_history` with zero eligible windows.
+
 The current original finish guard still reaches unanchored receipt/worker/source
 readers. Its factual status change is censored for qualified completion; a path
 bracket cannot manufacture an anchored completion witness.
