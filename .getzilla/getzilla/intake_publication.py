@@ -15,7 +15,7 @@ from .requirements_intake import (IntakeError, digest, normalized as normalized,
                                  earlier_task_epoch as earlier_task_epoch)
 from .intake_readiness import assess_readiness, question_limits
 from .workflow_inputs import canonical_json, _strict_json, _read_regular, WorkflowArtifactError
-from .workflow_storage import cas_package_write as cas_package_write, change_directory
+from .workflow_storage import cas_package_write as cas_package_write, change_directory, current_graph_task_ids
 from .util import now_utc as now_utc
 
 ZERO = '0' * 64
@@ -309,16 +309,8 @@ def trace_requirement(root, criterion_id, delivery=None):
     if not requirements:
         raise IntakeError('criterion_unmapped')
     refs = {row['source_id'] for row in requirements}
-    tasks, graph_status = [],'not_run'
     graph = _json(root,package,'workflow/task-graph.json',missing=True)
-    if graph is not None:
-        from .workflow_artifacts import validate_task_graph,load_source_manifest,compile_task_graph
-        validate_task_graph(graph)
-        bundle = load_source_manifest(root,package/'workflow/manifest.json')
-        if graph != compile_task_graph(root,route['change_id'],bundle,route,stored_graph=graph):
-            raise IntakeError('stale_task_graph')
-        tasks = [row['task_id'] for row in graph['tasks'] if criterion_id in row['covers']]
-        graph_status = 'observed'
+    tasks = current_graph_task_ids(root, package, route, graph, criterion_id) if graph is not None else []
     delivery_status = 'not_run'
     if delivery is not None:
         if (not isinstance(delivery,dict) or set(delivery) != {'number','state','head_sha','observed_head_sha'} or
@@ -327,13 +319,12 @@ def trace_requirement(root, criterion_id, delivery=None):
                 any(not isinstance(delivery[key],str) or re.fullmatch('[0-9a-f]{40}',delivery[key]) is None for key in ('head_sha','observed_head_sha'))):
             raise IntakeError('invalid_delivery_observation')
         delivery_status = 'observed_unqualified' if delivery['head_sha']==delivery['observed_head_sha'] else 'stale'
-    # Current ACL/provider/receipt qualification is deliberately not inferred here.
     if read_intake_cut(root) != observation:
         raise IntakeError('intake_changed_during_trace')
     return {'criterion_id':criterion_id,'draft_digest':observation['cut']['D'],'spec_digest':observation['cut']['S'],
             'requirement_ids':sorted(row['id'] for row in requirements),
             'source_refs':[copy.deepcopy(row) for row in data['sources'] if row['id'] in refs],
-            'task_ids':sorted(tasks),'task_graph_status':graph_status,'delivery_status':delivery_status,
+            'task_ids':sorted(tasks),'task_graph_status':'observed' if graph is not None else 'not_run','delivery_status':delivery_status,
             'receipt_status':'not_run','accepted':False,'authority':False,'receipt_eligible':False}
 
 
