@@ -740,6 +740,7 @@ class ExecutionPersistencePostgresTests(unittest.TestCase):
 
     def test_worker_process_restart_recovers_expired_native_graph_claim(self):
         from copy import deepcopy
+        from dataclasses import replace
         from multiprocessing import get_all_start_methods, get_context
         from os import _exit, getpid, kill
         from signal import SIGTERM
@@ -748,7 +749,8 @@ class ExecutionPersistencePostgresTests(unittest.TestCase):
 
         from factory.tests.test_workflow_claim import NativeBoundaryTests
         from getzilla_factory.cli import main as worker_cli
-        from getzilla_factory.worker import FactoryWorker, WorkerProcess
+        from getzilla_factory.settings import FactorySettings
+        from getzilla_factory.worker import WORKER_SCOPES, compose_worker_from_environment
         from getzilla_factory.workflow import NativeWorkflowBoundary
 
         if 'fork' not in get_all_start_methods():
@@ -777,12 +779,29 @@ class ExecutionPersistencePostgresTests(unittest.TestCase):
             store.workflow_boundary = NativeWorkflowBoundary(
                 fixture.root, "owner/repository", verify_authority=store._verify_m0_authority,
             )
-            service = FactoryService(store, execution_registry=trusted_registry(selection))
-            worker = FactoryWorker(
-                service, actor=WORKER, repository="owner/repository", role=RunRole.WRITER,
-                selection=selection, lease_seconds=60, max_steps=max_steps,
+            service = FactoryService(
+                store, execution_registry=trusted_registry(selection),
+                artifact_broker=mock.Mock(spec=["attest_artifact"]),
+                snapshot_broker=mock.Mock(spec=["snapshot"]),
             )
-            return WorkerProcess(worker, ExecutionRecovery(store, broker, OPERATOR), dispatch)
+            worker = replace(WORKER, scopes=WORKER.scopes | WORKER_SCOPES,
+                             repositories=frozenset({"owner/repository"}))
+            settings = FactorySettings(
+                database_url=store.database_url,
+                socket_path=fixture.root / "control.sock",
+                actors_file=fixture.root / "actors.json",
+                execution_enabled=True,
+                worker_id=worker.actor_id,
+                worker_repository="owner/repository",
+                worker_recovery_actor_id=OPERATOR.actor_id,
+                worker_lease_seconds=60,
+                worker_max_steps=max_steps,
+            )
+            return compose_worker_from_environment(
+                settings, service,
+                actors={worker.actor_id: worker, OPERATOR.actor_id: OPERATOR},
+                dispatch=dispatch, workspace_releaser=broker, selection=selection,
+            )
 
         context = get_context('fork')
         received, sent = context.Pipe(duplex=False)
