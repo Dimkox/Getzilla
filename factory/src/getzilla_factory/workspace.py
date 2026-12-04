@@ -5,6 +5,7 @@ import hashlib
 import os
 from pathlib import Path, PurePosixPath
 import re
+import selectors
 import stat
 import subprocess
 import time
@@ -447,7 +448,12 @@ MAX_DIFF_LINES = 1_000_000
 _GIT_ENVIRONMENT = {
     "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
     "GIT_CONFIG_NOSYSTEM": "1",
-    "GIT_CONFIG_GLOBAL": "/dev/null",
+    "GIT_CONFIG_GLOBAL": os.devnull,
+    "GIT_CONFIG_COUNT": "2",
+    "GIT_CONFIG_KEY_0": "core.hooksPath",
+    "GIT_CONFIG_VALUE_0": os.devnull,
+    "GIT_CONFIG_KEY_1": "core.fsmonitor",
+    "GIT_CONFIG_VALUE_1": "false",
     "GIT_TERMINAL_PROMPT": "0",
     "GIT_OPTIONAL_LOCKS": "0",
     "LC_ALL": "C",
@@ -550,6 +556,9 @@ class TrustedWorkspaceBroker:
             workspace.root, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC | os.O_NOFOLLOW
         )
         try:
+            info = os.fstat(directory)
+            if (info.st_dev, info.st_ino) != (workspace.device, workspace.inode):
+                raise WorkspaceError("workspace_root_changed")
             for part in candidate.parts[:-1]:
                 child = os.open(
                     part,
@@ -604,7 +613,7 @@ class TrustedWorkspaceBroker:
             return ArtifactAttestationUnavailable(reason="artifact_request_refused")
         try:
             matched = self._matches(workspace, candidate, request)
-        except OSError:
+        except (OSError, WorkspaceError):
             return ArtifactAttestationUnavailable(reason="artifact_unreadable")
         if matched is None:
             return ArtifactAttestationUnavailable(reason="artifact_unreadable")
@@ -636,20 +645,38 @@ class TrustedGitBroker:
         return WorkspaceDecision(True, "allowed")
 
     def _git(self, root: Path, arguments: tuple[str, ...], deadline: float) -> bytes | None:
-        remaining = deadline - time.monotonic()
-        if remaining <= 0:
+        if deadline <= time.monotonic():
             return None
         try:
-            done = subprocess.run(
+            with subprocess.Popen(
                 ["git", "--no-optional-locks", "-C", str(root), *arguments],
-                capture_output=True,
-                timeout=remaining,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.DEVNULL,
                 env=_GIT_ENVIRONMENT,
-                check=False,
-            )
+            ) as process:
+                try:
+                    output = bytearray()
+                    with selectors.DefaultSelector() as selector:
+                        selector.register(process.stdout, selectors.EVENT_READ)
+                        while True:
+                            remaining = deadline - time.monotonic()
+                            if remaining <= 0 or not selector.select(remaining):
+                                return None
+                            chunk = os.read(process.stdout.fileno(), min(65536, MAX_DIFF_BYTES + 1 - len(output)))
+                            if not chunk:
+                                break
+                            output.extend(chunk)
+                            if len(output) > MAX_DIFF_BYTES:
+                                return None
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0 or process.wait(timeout=remaining) != 0:
+                        return None
+                    return bytes(output)
+                finally:
+                    if process.poll() is None:
+                        process.kill()
         except (OSError, subprocess.TimeoutExpired):
             return None
-        return done.stdout if done.returncode == 0 else None
 
     def snapshot(
         self,

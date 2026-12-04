@@ -4,6 +4,7 @@ from pathlib import Path
 import subprocess
 import tempfile
 import unittest
+from unittest.mock import patch
 
 from getzilla_factory.workspace import (
     _DIFF_ARGUMENTS,
@@ -201,6 +202,21 @@ class TrustedWorkspaceBrokerTests(Worktree):
             with self.subTest(value=value), self.assertRaisesRegex(WorkspaceError, "workspace_release_timeout"):
                 self.broker.release(HANDLE, timeout_seconds=value)
 
+    def test_open_refuses_a_replaced_directory(self):
+        request = self.request()
+        original_open = self.broker._open
+
+        def replace_before_open(workspace, candidate):
+            self.root.rename(self.root.with_name("moved"))
+            artifact = self.root / "out" / "report.json"
+            artifact.parent.mkdir(parents=True)
+            artifact.write_bytes((self.root.with_name("moved") / candidate).read_bytes())
+            return original_open(workspace, candidate)
+
+        with patch.object(self.broker, "_open", side_effect=replace_before_open):
+            self.assertReason(self.broker.attest_artifact(request), "artifact_unreadable")
+        self.assertEqual(self.recorder.recorded, [])
+
     def test_root_replaced_by_a_link_is_not_the_registered_workspace(self):
         moved = self.root.with_name("moved")
         self.root.rename(moved)
@@ -224,6 +240,11 @@ class TrustedGitBrokerTests(Worktree):
                          (self.head, self.input_head, "trusted_git_broker"))
         self.assertEqual(result.diff_digest, hashlib.sha256(diff).hexdigest())
         self.assertEqual(result.diff_lines, diff.count(b"\n"))
+
+    def test_diff_read_enforces_the_output_budget(self):
+        with patch("getzilla_factory.workspace.MAX_DIFF_BYTES", 64):
+            self.assertReason(self.broker.snapshot(self.snapshot_request(), timeout_seconds=5),
+                              "snapshot_diff_unavailable")
 
     def test_uncommitted_result_is_not_a_snapshot(self):
         (self.root / "out" / "report.json").write_text("{}\n", encoding="utf-8")
