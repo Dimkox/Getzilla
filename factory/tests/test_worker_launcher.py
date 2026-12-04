@@ -1,4 +1,5 @@
 from datetime import datetime, timezone
+from pathlib import Path
 import unittest
 from unittest.mock import Mock
 
@@ -11,6 +12,7 @@ from getzilla_factory.worker import (
     WorkerCompositionError,
     WorkerProcess,
     compose_worker,
+    compose_worker_from_environment,
 )
 from getzilla_factory.workspace import FakeGitBroker, FakeWorkspaceBroker
 
@@ -139,6 +141,121 @@ class ComposeWorkerTests(unittest.TestCase):
         process = compose(service, dispatch=dispatch, clock=lambda: NOW)
         self.assertFalse(process._dispatch(EXECUTION, Mock()))
         dispatch.assert_not_called()
+
+
+
+
+# --- Settings driven composition ---------------------------------------------------------------
+
+
+class ComposeWorkerFromEnvironmentTests(unittest.TestCase):
+    def setUp(self):
+        from dataclasses import replace
+
+        from getzilla_factory.settings import FactorySettings
+
+        base = FactorySettings(
+            database_url="postgresql://factory_runtime@localhost/factory",
+            socket_path=Path("/run/getzilla-factory/control.sock"),
+            actors_file=Path("/etc/getzilla/factory-actors.json"),
+            artifact_attestor_database_url="postgresql://factory_artifact_attestor@localhost/factory",
+            execution_enabled=True,
+            worker_id="worker-01",
+            worker_repository=REPOSITORY,
+            worker_recovery_actor_id="reconcile-01",
+        )
+        self.actors = {"worker-01": WORKER, "reconcile-01": RECOVERY}
+        self.changes = {}
+
+        def compose(**changes):
+            settings = replace(base, **changes) if changes else base
+            return compose_worker_from_environment(
+                settings, Service(), actors=self.actors, dispatch=lambda *arguments: None,
+                workspace_releaser=Releaser(), selection=selection())
+
+        self.compose = compose
+
+    def test_composes_the_named_worker_and_recovery_actor_from_the_settings(self):
+        process = self.compose(
+            worker_id="worker-01", worker_repository=REPOSITORY, worker_recovery_actor_id="reconcile-01",
+            worker_lease_seconds=90, worker_idle_seconds=0.5, worker_max_steps=7)
+        self.assertIsInstance(process, WorkerProcess)
+        self.assertEqual((process.worker.actor, process.worker.repository),
+                         (WORKER, REPOSITORY))
+        self.assertEqual(process.recovery.actor, RECOVERY)
+        self.assertEqual((process.worker.lease_seconds, process.worker.max_steps),
+                         (90, 7))
+        self.assertEqual(process.worker.idle_delay.total_seconds(), 0.5)
+
+    def test_a_name_that_the_actor_file_does_not_hold_is_refused(self):
+        for changes in ({"worker_id": "admin"}, {"worker_recovery_actor_id": "worker-01x"},
+                        {"worker_id": ""}):
+            with self.subTest(changes=changes), self.assertRaisesRegex(
+                    WorkerCompositionError, "^worker_actor_unknown$|^worker_settings_invalid$"):
+                self.compose(**changes)
+        with self.assertRaisesRegex(WorkerCompositionError, "^worker_actor_unknown$"):
+            compose_worker_from_environment(
+                _settings(), Service(), actors=None,
+                dispatch=None, workspace_releaser=None, selection=None)
+
+    def test_invalid_settings_are_refused_before_composition(self):
+        for changes in ({"worker_lease_seconds": 0}, {"worker_idle_seconds": 0}, {"worker_max_steps": 0},
+                        {"worker_repository": ""}, {"worker_id": "bad id"}, {"worker_repository": "*"},
+                        {"worker_idle_seconds": True}):
+            with self.subTest(changes=changes), self.assertRaisesRegex(
+                    WorkerCompositionError, "^worker_settings_invalid$"):
+                self.compose(**changes)
+
+    def test_composition_refusals_still_apply(self):
+        with self.assertRaisesRegex(WorkerCompositionError, "^execution_disabled$"):
+            self.compose(execution_enabled=False)
+        with self.assertRaisesRegex(WorkerCompositionError, "^fake_broker_forbidden$"):
+            compose_worker_from_environment(
+                _settings(), Service(snapshot_broker=FakeWorkspaceBroker()), actors=self.actors,
+                dispatch=lambda *arguments: None, workspace_releaser=Releaser(), selection=selection())
+
+    def test_environment_is_read_into_the_settings(self):
+        import os
+        from unittest.mock import patch
+
+        from getzilla_factory.settings import FactorySettings, SettingsError
+
+        environment = {
+            "FACTORY_DATABASE_URL": "postgresql://factory_runtime@localhost/factory",
+            "FACTORY_ACTORS_FILE": "/etc/getzilla/factory-actors.json",
+            "FACTORY_WORKER_ID": "worker-01",
+            "FACTORY_WORKER_REPOSITORY": REPOSITORY,
+            "FACTORY_WORKER_RECOVERY_ACTOR": "reconcile-01",
+            "FACTORY_WORKER_LEASE_SECONDS": "120",
+            "FACTORY_WORKER_IDLE_SECONDS": "0.25",
+            "FACTORY_WORKER_MAX_STEPS": "5",
+        }
+        with patch.dict(os.environ, environment, clear=True):
+            settings = FactorySettings.from_environment()
+            self.assertEqual(
+                (settings.worker_id, settings.worker_repository, settings.worker_recovery_actor_id,
+                 settings.worker_lease_seconds, settings.worker_idle_seconds, settings.worker_max_steps),
+                ("worker-01", REPOSITORY, "reconcile-01", 120, 0.25, 5))
+            for name, value in (("FACTORY_WORKER_LEASE_SECONDS", "0"), ("FACTORY_WORKER_MAX_STEPS", "x"),
+                                ("FACTORY_WORKER_IDLE_SECONDS", "0"), ("FACTORY_WORKER_ID", "bad id")):
+                with self.subTest(name=name, value=value), self.assertRaises(SettingsError):
+                    with patch.dict(os.environ, {name: value}):
+                        FactorySettings.from_environment()
+
+
+def _settings():
+    from getzilla_factory.settings import FactorySettings
+
+    return FactorySettings(
+        database_url="postgresql://factory_runtime@localhost/factory",
+        socket_path=Path("/run/getzilla-factory/control.sock"),
+        actors_file=Path("/etc/getzilla/factory-actors.json"),
+        artifact_attestor_database_url="postgresql://factory_artifact_attestor@localhost/factory",
+        execution_enabled=True,
+        worker_id="worker-01",
+        worker_repository=REPOSITORY,
+        worker_recovery_actor_id="reconcile-01",
+    )
 
 
 if __name__ == "__main__":
