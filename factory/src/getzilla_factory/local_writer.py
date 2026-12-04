@@ -14,6 +14,7 @@ from pathlib import Path
 import re
 import resource
 import signal
+import stat
 import subprocess
 import time
 from typing import TYPE_CHECKING
@@ -211,12 +212,18 @@ LOCAL_WRITER_SOURCE_OPERATION = "local_writer"
 MAX_LOCAL_RESULT_FILE_BYTES = 8 * 1024 * 1024
 
 
-def _file_facts(path: Path) -> dict[str, object]:
+def _file_facts(directory: int, name: str) -> dict[str, object]:
     """Digest and size of one result file. The content itself never enters the envelope."""
     limit = MAX_LOCAL_RESULT_FILE_BYTES
     digest = hashlib.sha256()
     size = 0
-    with open(path, "rb") as source:
+    descriptor = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=directory)
+    with os.fdopen(descriptor, "rb") as source:
+        before = os.fstat(source.fileno())
+        if not stat.S_ISREG(before.st_mode) or before.st_uid != os.geteuid() or before.st_nlink != 1:
+            raise ValueError("local writer result must be an owned regular file")
+        if before.st_size > limit:
+            raise ValueError("local writer result file is too large to envelope")
         while True:
             block = source.read(1024 * 1024)
             if not block:
@@ -252,14 +259,28 @@ def local_result_envelope(
         raise ValueError("local writer result belongs to another packet")
     passed = result.status == "checks_passed"
     reason = result.status if re.fullmatch(r"[a-z][a-z0-9_]{0,63}", result.status) else "local_writer_failed"
+    root = result.workspace.parent
+    if not root.is_absolute() or any(
+        path.parent != root or path.name in {"", ".", ".."} for path in (result.patch, result.report)
+    ):
+        raise ValueError("local writer results must be inside the run directory")
+    directory = os.open(root, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        info = os.fstat(directory)
+        if info.st_uid != os.geteuid() or info.st_mode & 0o022:
+            raise ValueError("local writer result directory is not private")
+        report_facts = _file_facts(directory, result.report.name)
+        patch_facts = _file_facts(directory, result.patch.name) if passed else None
+    finally:
+        os.close(directory)
     payload = None
     if passed:
         payload = json.dumps(
             {
                 "input_head_sha": result.input_head_sha,
                 "packet_digest": packet_digest,
-                "patch": _file_facts(result.patch),
-                "report": _file_facts(result.report),
+                "patch": patch_facts,
+                "report": report_facts,
                 "result_head_sha": result.result_head_sha,
                 "status": result.status,
             },
@@ -284,6 +305,6 @@ def local_result_envelope(
             "packet_digest": packet_digest,
             "attempt_id": attempt_id,
             "source_operation": LOCAL_WRITER_SOURCE_OPERATION,
-            "source_digest": _file_facts(result.report)["sha256"],
+            "source_digest": report_facts["sha256"],
         }
     )

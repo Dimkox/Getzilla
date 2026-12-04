@@ -3,6 +3,7 @@ import json
 from pathlib import Path
 import tempfile
 import unittest
+from unittest.mock import patch
 from uuid import uuid4
 
 from getzilla_factory.contracts import canonical_digest
@@ -67,6 +68,14 @@ class LocalResultEnvelopeTests(unittest.TestCase):
         for private in (str(self.temp.name), PATCH.decode(), REPORT.decode().strip()):
             self.assertNotIn(private, data["sanitized_payload"])
 
+    def test_report_digest_comes_from_one_observation(self):
+        from getzilla_factory import local_writer
+
+        with patch.object(local_writer, "_file_facts", wraps=local_writer._file_facts) as observe:
+            envelope = self.envelope().to_dict()
+        self.assertEqual(sum(call.args[1] == self.report.name for call in observe.call_args_list), 1)
+        self.assertEqual(envelope["source_digest"], json.loads(envelope["sanitized_payload"])["report"]["sha256"])
+
     def test_same_run_gives_the_same_envelope(self):
         self.assertEqual(self.envelope().to_dict(), self.envelope().to_dict())
 
@@ -99,6 +108,10 @@ class LocalResultEnvelopeTests(unittest.TestCase):
             target.truncate(MAX_LOCAL_RESULT_FILE_BYTES + 1)
         with self.assertRaisesRegex(ValueError, "too large"):
             self.envelope()
+
+    def test_result_outside_run_directory_is_refused(self):
+        with self.assertRaisesRegex(ValueError, "inside the run directory"):
+            self.envelope(self.result(report=self.workspace / self.report.name))
 
     def test_absent_result_file_is_an_error_not_an_envelope(self):
         self.report.unlink()
