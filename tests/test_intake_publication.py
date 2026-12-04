@@ -58,7 +58,7 @@ class PublicationTests(unittest.TestCase):
         from getzilla.workflow_artifacts import canonical_json, cas_write, compile_task_graph, load_source_manifest
         factory_source = Path(__file__).resolve().parents[1] / "factory" / "src"
         with patch.object(sys, "path", [str(factory_source), *sys.path]):
-            from getzilla_factory.product_intake import normalize_product_intent, publish_product_intake, verified_native_intake_request
+            from getzilla_factory.product_intake import normalize_product_intent, publish_product_intake
             from getzilla_factory.contracts import ContractError
             from getzilla_factory.product_delivery import compile_product_delivery
 
