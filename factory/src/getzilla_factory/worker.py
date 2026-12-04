@@ -219,13 +219,16 @@ def compose_worker(
     from .service import AuthorizationError
     from .workspace import FakeGitBroker, FakeWorkspaceBroker
 
-    if getattr(service, "execution_registry", None) is None:
+    registry = getattr(service, "execution_registry", None)
+    if not callable(getattr(registry, "resolve", None)):
         raise WorkerCompositionError("execution_disabled")
-    # Each broker is checked on its own: a tuple as the first argument of isinstance matches nothing.
-    for name in ("artifact_broker", "snapshot_broker"):
-        if isinstance(getattr(service, name, None), (FakeWorkspaceBroker, FakeGitBroker)):
+    for name, method in (("artifact_broker", "attest_artifact"), ("snapshot_broker", "snapshot")):
+        broker = getattr(service, name, None)
+        if isinstance(broker, (FakeWorkspaceBroker, FakeGitBroker)):
             raise WorkerCompositionError("fake_broker_forbidden")
-    if not isinstance(actor, Actor) or not WORKER_SCOPES <= actor.scopes:
+        if not callable(getattr(broker, method, None)):
+            raise WorkerCompositionError("execution_broker_required")
+    if not isinstance(actor, Actor) or actor.kind != "worker" or not WORKER_SCOPES <= actor.scopes:
         raise WorkerCompositionError("worker_scopes_required")
     if "*" in actor.repositories or repository not in actor.repositories:
         raise WorkerCompositionError("worker_repository_required")
@@ -233,7 +236,7 @@ def compose_worker(
         FactoryService.require_heartbeat_scope(actor, repository)
     except AuthorizationError as exc:
         raise WorkerCompositionError("heartbeat_scope_required") from exc
-    if type(lease_seconds) is not int or not 1 <= lease_seconds <= 86_400:
+    if type(lease_seconds) is not int or not 30 <= lease_seconds <= 300:
         raise WorkerCompositionError("lease_seconds_invalid")
     if not callable(dispatch):
         raise WorkerCompositionError("dispatch_required")

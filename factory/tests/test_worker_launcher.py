@@ -46,7 +46,7 @@ class Releaser:
 class Service:
     """The attributes of a FactoryService that the composition reads."""
 
-    execution_registry = object()
+    execution_registry = Mock(resolve=Mock())
     artifact_broker = Broker()
     snapshot_broker = Broker()
     store = object()
@@ -81,8 +81,15 @@ class ComposeWorkerTests(unittest.TestCase):
         self.assertIsNone(process.cursor)
 
     def test_service_without_execution_or_with_a_fake_broker_is_refused(self):
-        with self.assertRaisesRegex(WorkerCompositionError, "^execution_disabled$"):
-            compose(Service(execution_registry=None))
+        for registry in (None, object()):
+            with self.subTest(registry=registry), self.assertRaisesRegex(WorkerCompositionError, "^execution_disabled$"):
+                compose(Service(execution_registry=registry))
+        for name in ("artifact_broker", "snapshot_broker"):
+            for broker in (None, object()):
+                with self.subTest(name=name, broker=broker), self.assertRaisesRegex(
+                    WorkerCompositionError, "^execution_broker_required$"
+                ):
+                    compose(Service(**{name: broker}))
         for broker in (FakeGitBroker(FakeWorkspaceBroker()), FakeWorkspaceBroker()):
             for name in ("artifact_broker", "snapshot_broker"):
                 with self.subTest(broker=type(broker).__name__, attribute=name):
@@ -102,9 +109,11 @@ class ComposeWorkerTests(unittest.TestCase):
             compose(repository="other/repository")
         with self.assertRaisesRegex(WorkerCompositionError, "^worker_scopes_required$"):
             compose(actor="worker-01")
+        with self.assertRaisesRegex(WorkerCompositionError, "^worker_scopes_required$"):
+            compose(actor=Actor("operator-01", "operator", WORKER_SCOPES, frozenset({REPOSITORY})))
 
     def test_unusable_parts_are_refused_before_any_cycle(self):
-        for lease_seconds in (0, -1, 86_401, True, 1.5, "300"):
+        for lease_seconds in (0, -1, 29, 301, 86_401, True, 1.5, "300"):
             with self.subTest(lease_seconds=lease_seconds), self.assertRaisesRegex(
                     WorkerCompositionError, "^lease_seconds_invalid$"):
                 compose(lease_seconds=lease_seconds)
