@@ -156,8 +156,11 @@ def build_app(
     access_payload_profile=None,
     worker_factory=None,
     worker_store=None,
+    t03_pdf_bytes: bytes | None = None,
 ):
     settings.validate_landing()
+    if t03_pdf_bytes is not None and (worker_store is not None or not t03_pdf_bytes.startswith(b"%PDF-")):
+        raise ServerError("invalid isolated T03 PDF configuration")
     if worker_factory is not None and (not callable(worker_factory) or not settings.execution_enabled):
         raise ServerError("trusted worker composition requires execution support")
     if worker_factory is not None and (
@@ -181,7 +184,7 @@ def build_app(
         raise ServerError("trusted execution dependencies are unavailable")
 
     try:
-        store = worker_store if worker_store is not None else PostgresFactoryStore(settings.database_url, **(
+        store = worker_store if worker_store is not None else PostgresFactoryStore(settings.database_url, t03_pdf_bytes=t03_pdf_bytes, **(
             {"workflow_root": workflow_root, "workflow_repository": workflow_repository}
             if workflow_root is not None else {}
         ))
@@ -321,8 +324,10 @@ def main(
                     ("REPOSITORY_ROOT", "REPOSITORY", "ROOT_TASK", "TARGET", "CHILD_TASKS"))
     if any(profile) and not all(profile[:4]):
         raise ServerError("incomplete Factory product lifecycle profile")
+    t03_pdf = os.environ.get("FACTORY_CLAW_T03_BOOTSTRAP_PDF")
     app = build_app(
         settings,
+        **({"t03_pdf_bytes": _read_private_file(Path(t03_pdf), 4_194_304)} if t03_pdf else {}),
         execution_registry=execution_registry,
         artifact_broker=artifact_broker,
         snapshot_broker=snapshot_broker,
