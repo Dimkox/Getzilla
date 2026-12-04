@@ -186,7 +186,9 @@ class TrustedWorkspaceBrokerTests(Worktree):
             broker.register(other, POLICY, link)
         with self.assertRaisesRegex(WorkspaceError, "workspace_root_unavailable"):
             broker.register(other, POLICY, self.root / "absent")
-        (self.root / "shared").mkdir(mode=0o775)
+        (self.root / "shared").mkdir()
+        # The mode of mkdir() passes through the umask; set the group write bit explicitly.
+        (self.root / "shared").chmod(0o775)
         if os.getuid() != 0:
             with self.assertRaisesRegex(WorkspaceError, "workspace_root_not_private"):
                 broker.register(other, POLICY, self.root / "shared")
