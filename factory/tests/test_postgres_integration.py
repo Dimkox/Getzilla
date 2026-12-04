@@ -322,10 +322,11 @@ class PostgresFactoryTests(unittest.TestCase):
             connection.execute(
                 """INSERT INTO factory.m0_bootstrap_exceptions
                 (exception_id,issuer,scope,expires_at,approval_digest,repository_id,policy_digest,action,
-                 pdf_sha256,approved_intent_digest)
-                VALUES (%s,%s,%s,%s,%s,%s,%s,'task:intake',%s,%s)""",
+                 pdf_sha256,approved_intent_digest,approved_runtime_login,approved_actor_id)
+                VALUES (%s,%s,%s,%s,%s,%s,%s,'task:intake',%s,%s,%s,%s)""",
                 (exception_id, "repository-owner", "claw-t03-isolated", expires, "5" * 64,
-                 intent.repository_id, intent.policy_digest, sha256(data).hexdigest(), intent.intent_digest),
+                 intent.repository_id, intent.policy_digest, sha256(data).hexdigest(), intent.intent_digest,
+                 self.runtime_login, OPERATOR.actor_id),
             )
 
         def consume_for(task_id):
@@ -352,6 +353,9 @@ class PostgresFactoryTests(unittest.TestCase):
             failing.intake(payload, actor=OPERATOR, now=NOW)
 
         service = FactoryService(PostgresFactoryStore(self.runtime_url, t03_pdf_bytes=data))
+        wrong_actor = Actor("other-operator", OPERATOR.kind, OPERATOR.scopes, OPERATOR.repositories)
+        with self.assertRaises(StoreError):
+            service.intake(payload, actor=wrong_actor, now=NOW)
         with ThreadPoolExecutor(max_workers=2) as pool:
             attempts = [
                 pool.submit(service.intake, payload, actor=OPERATOR, now=NOW) for _ in range(2)
