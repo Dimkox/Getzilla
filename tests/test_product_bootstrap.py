@@ -99,3 +99,19 @@ class ProductBootstrapTests(_Case):
         baseline = self.prepare(existing_repository=self.target)
         self.assertEqual(baseline.state, "dirty")
         self.assertEqual(tree_digest(self.target), before)
+
+
+    def test_adopted_workspace_runs_verified_native_publication_and_delivery_graph(self):
+        from tests.test_intake_publication import PublicationTests
+
+        requirements = "Retain records for seven days.\nPreserve the record identity.\nNever restore a deleted record.\n"
+        source_path = self.source / "product-requirements.txt"
+        source_path.write_bytes(requirements.encode())
+        plan = self.prepare()
+        self.assertFalse(self.target.exists())
+        receipt = self.prepare(expected_digest=plan.plan_id)
+        self.assertEqual(receipt["integrity_status"], "verified")
+        adopted = self.target / source_path.name
+        self.assertEqual(adopted.read_bytes(), requirements.encode())
+        PublicationTests().exercise_verified_text_product_intake(self.target, adopted_requirements=adopted)
+        self.assertEqual(source_path.read_bytes(), requirements.encode())
