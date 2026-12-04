@@ -296,6 +296,103 @@ class PostgresFactoryTests(unittest.TestCase):
         self.store = self.runtime_store()
         self.service = FactoryService(self.store)
 
+    def test_t03_pdf_bootstrap_checks_bytes_and_consumes_only_committed_root(self):
+        from hashlib import sha256
+        from io import BytesIO
+        from uuid import uuid4
+
+        import psycopg
+        from pypdf import PdfWriter
+
+        stream = BytesIO()
+        pdf = PdfWriter()
+        pdf.add_blank_page(width=100, height=100)
+        pdf.write(stream)
+        data = stream.getvalue()
+        session_id = uuid4()
+        payload = self.payload(source="t03-pdf")
+        expires = NOW + timedelta(minutes=10)
+        exception_id = "claw-t03-synthetic-pdf-bootstrap"
+        payload["m0_authority"] = {
+            "bootstrap_exception": exception_id,
+            "issuer": "repository-owner",
+            "scope": "claw-t03-isolated",
+            "expires_at": expires.isoformat(),
+        }
+        intent = TaskIntakeV1.from_dict(payload, now=NOW)
+        with psycopg.connect(DATABASE_URL) as connection:
+            connection.execute(
+                """INSERT INTO factory.m0_bootstrap_exceptions
+                (exception_id,issuer,scope,expires_at,approval_digest,repository_id,policy_digest,action,
+                 pdf_sha256,approved_intent_digest,approved_runtime_login,approved_actor_id,approved_session_id)
+                VALUES (%s,%s,%s,%s,%s,%s,%s,'task:intake',%s,%s,%s,%s,%s)""",
+                (exception_id, "repository-owner", "claw-t03-isolated", expires, "5" * 64,
+                 intent.repository_id, intent.policy_digest, sha256(data).hexdigest(), intent.intent_digest,
+                 self.runtime_login, OPERATOR.actor_id, session_id),
+            )
+
+        def consume_for(task_id):
+            with psycopg.connect(self.runtime_url) as connection:
+                connection.execute("SET LOCAL ROLE factory_runtime")
+                return connection.execute(
+                    "SELECT factory.consume_t03_pdf_bootstrap(%s,%s,%s,%s,%s,%s,%s,%s,%s)",
+                    ("repository-owner", "claw-t03-isolated", expires, intent.repository_id,
+                     intent.policy_digest, sha256(data).hexdigest(), intent.intent_digest, task_id, session_id),
+                ).fetchone()[0]
+
+        self.assertFalse(consume_for("00000000-0000-0000-0000-000000000001"))
+
+        class InterruptedStore(PostgresFactoryStore):
+            def _record_command(self, *args, **kwargs):
+                raise RuntimeError("test transaction rollback")
+
+        for untrusted in (None, data + b"changed"):
+            service = FactoryService(PostgresFactoryStore(self.runtime_url, t03_pdf_bytes=untrusted, t03_session_id=session_id))
+            with self.assertRaises(StoreError):
+                service.intake(payload, actor=OPERATOR, now=NOW)
+        failing = FactoryService(InterruptedStore(self.runtime_url, t03_pdf_bytes=data, t03_session_id=session_id))
+        with self.assertRaisesRegex(RuntimeError, "test transaction rollback"):
+            failing.intake(payload, actor=OPERATOR, now=NOW)
+
+        service = FactoryService(PostgresFactoryStore(self.runtime_url, t03_pdf_bytes=data, t03_session_id=session_id))
+        wrong_session = FactoryService(PostgresFactoryStore(
+            self.runtime_url, t03_pdf_bytes=data, t03_session_id=uuid4()
+        ))
+        with self.assertRaises(StoreError):
+            wrong_session.intake(payload, actor=OPERATOR, now=NOW)
+        wrong_actor = Actor("other-operator", OPERATOR.kind, OPERATOR.scopes, OPERATOR.repositories)
+        with self.assertRaises(StoreError):
+            service.intake(payload, actor=wrong_actor, now=NOW)
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            attempts = [
+                pool.submit(service.intake, payload, actor=OPERATOR, now=NOW) for _ in range(2)
+            ]
+            first, second = [attempt.result(timeout=10) for attempt in attempts]
+        self.assertEqual(first.task.task_id, second.task.task_id)
+        replay = service.intake(payload, actor=OPERATOR, now=NOW)
+        self.assertEqual(replay.task.task_id, first.task.task_id)
+        with self.assertRaises(StoreError):
+            service.intake({**payload, "request_id": "different-t03-request"}, actor=OPERATOR, now=NOW)
+        self.assertFalse(consume_for(first.task.task_id))
+        with psycopg.connect(DATABASE_URL) as connection:
+            self.assertEqual(connection.execute(
+                """SELECT receipt.task_id::text, receipt.metadata->>'t03_pdf_sha256'
+                   FROM factory.m0_bootstrap_exceptions AS exception
+                   JOIN factory.audit_log AS receipt ON receipt.audit_id=exception.consumed_audit_id
+                   WHERE exception.exception_id=%s AND exception.consumed_at IS NOT NULL""",
+                (exception_id,),
+            ).fetchone(), (first.task.task_id, sha256(data).hexdigest()))
+
+        with service.store._transaction() as cursor:
+            self.assertTrue(service.store._verify_m0_authority(cursor, intent))
+        with psycopg.connect(DATABASE_URL) as connection:
+            connection.execute(
+                "UPDATE factory.m0_bootstrap_exceptions SET revoked_at=clock_timestamp() WHERE exception_id=%s",
+                (exception_id,),
+            )
+        with service.store._transaction() as cursor:
+            self.assertFalse(service.store._verify_m0_authority(cursor, intent))
+
     def payload(self, repository="owner/repository", source=None, authority_at=None):
         value = valid_intake()
         value["request_id"] = f"request-{uuid.uuid4()}"
@@ -6014,7 +6111,7 @@ class PostgresFactoryTests(unittest.TestCase):
             self.runtime_url,
         )
         self.assertEqual(result["database_role"], "factory_runtime")
-        self.assertEqual(result["schema_version"], 31)
+        self.assertEqual(result["schema_version"], 32)
         self.assertEqual(
             PostgresMigrator(DATABASE_URL).apply(
                 expected_runtime_login=self.runtime_login

@@ -5,6 +5,7 @@ import asyncio
 from collections.abc import Callable, Mapping
 from dataclasses import asdict, dataclass
 from datetime import datetime
+import hashlib
 import json
 import math
 import time
@@ -1241,7 +1242,8 @@ class PostgresFactoryStore:
             raise StoreError("locked task state changed during transition")
         return current
 
-    def __init__(self, database_url: str, *, workflow_boundary=None, workflow_root=None, workflow_repository=None) -> None:
+    def __init__(self, database_url: str, *, workflow_boundary=None, workflow_root=None, workflow_repository=None,
+                 t03_pdf_bytes: bytes | None = None, t03_session_id: uuid.UUID | None = None) -> None:
         if not database_url:
             raise StoreError("database URL is required")
         self.database_url = database_url
@@ -1253,6 +1255,12 @@ class PostgresFactoryStore:
                 workflow_root, workflow_repository, verify_authority=self._verify_m0_authority
             )
         self.workflow_boundary = workflow_boundary
+        self._t03_session_id = t03_session_id
+        self._t03_pdf_sha256 = (
+            hashlib.sha256(t03_pdf_bytes).hexdigest()
+            if t03_pdf_bytes and t03_pdf_bytes.startswith(b"%PDF-")
+            else None
+        )
 
     def _connect(
         self,
@@ -2010,6 +2018,16 @@ class PostgresFactoryStore:
                     intake.policy_digest,
                 ),
             )
+        elif authority.bootstrap_exception == "claw-t03-synthetic-pdf-bootstrap":
+            cursor.execute(
+                """SELECT EXISTS (
+                    SELECT 1 FROM factory.m0_bootstrap_exceptions
+                    WHERE exception_id=%s AND approved_intent_digest=%s AND consumed_at IS NOT NULL
+                ) AND factory.m0_exception_valid(%s,%s,%s,%s,%s,%s)""",
+                (authority.bootstrap_exception, intake.intent_digest, authority.bootstrap_exception,
+                 authority.issuer, authority.scope, authority.expires_at,
+                 intake.repository_id, intake.policy_digest),
+            )
         else:
             cursor.execute(
                 "SELECT factory.m0_exception_valid(%s,%s,%s,%s,%s,%s)",
@@ -2256,7 +2274,8 @@ class PostgresFactoryStore:
                     raise StoreError(
                         "repair child intake head does not match proposal parent head"
                     )
-            if not self._verify_m0_authority(cursor, intake):
+            one_shot = intake.m0_authority.bootstrap_exception == "claw-t03-synthetic-pdf-bootstrap"
+            if not one_shot and not self._verify_m0_authority(cursor, intake):
                 raise AuthorityError("M0 authority is not trusted for repository/policy/action")
             cursor.execute(
                 "INSERT INTO factory.intake_identities(repository_id,source_type,source_id) VALUES (%s,%s,%s) ON CONFLICT DO NOTHING",
@@ -2268,6 +2287,8 @@ class PostgresFactoryStore:
             )
             duplicate = cursor.fetchone()
             if duplicate:
+                if one_shot and not self._verify_m0_authority(cursor, intake):
+                    raise AuthorityError("T03 bootstrap authority is not trusted")
                 result = IntakeResult(self._projection(duplicate), False)
                 self._record_command(
                     cursor,
@@ -2391,8 +2412,20 @@ class PostgresFactoryStore:
                 f"task:{task_id}",
                 "accepted",
                 audit_correlation,
-                {"intent_digest": intake.intent_digest},
+                {"intent_digest": intake.intent_digest,
+                 **({"t03_pdf_sha256": self._t03_pdf_sha256,
+                     "t03_session_id": str(self._t03_session_id)} if one_shot else {})},
             )
+            if one_shot:
+                authority = intake.m0_authority
+                cursor.execute(
+                    "SELECT factory.consume_t03_pdf_bootstrap(%s,%s,%s,%s,%s,%s,%s,%s,%s)",
+                    (authority.issuer, authority.scope, authority.expires_at,
+                     intake.repository_id, intake.policy_digest,
+                     self._t03_pdf_sha256, intake.intent_digest, task_id, self._t03_session_id),
+                )
+                if not cursor.fetchone()[0]:
+                    raise AuthorityError("T03 bootstrap authority is not trusted")
             result = IntakeResult(
                 TaskProjection(
                     str(task_id),
