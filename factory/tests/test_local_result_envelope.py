@@ -1,8 +1,10 @@
 import hashlib
 import json
+import os
 from pathlib import Path
 import tempfile
 import unittest
+from types import SimpleNamespace
 from unittest.mock import patch
 from uuid import uuid4
 
@@ -33,11 +35,13 @@ class LocalResultEnvelopeTests(unittest.TestCase):
         self.patch.write_bytes(PATCH)
         self.report.write_bytes(REPORT)
         self.workspace.mkdir()
+        info = root.stat()
+        self.run_identity = (info.st_dev, info.st_ino)
 
     def result(self, status="checks_passed", **changes):
         facts = dict(
             status=status, packet_digest=IDENTITY["packet_digest"], input_head_sha="1" * 40,
-            result_head_sha="2" * 40, patch=self.patch, report=self.report, workspace=self.workspace,
+            result_head_sha="2" * 40, patch=self.patch, report=self.report, workspace=self.workspace, run_identity=self.run_identity,
         )
         facts.update(changes)
         return LocalWriterResult(**facts)
@@ -108,6 +112,30 @@ class LocalResultEnvelopeTests(unittest.TestCase):
             target.truncate(MAX_LOCAL_RESULT_FILE_BYTES + 1)
         with self.assertRaisesRegex(ValueError, "too large"):
             self.envelope()
+
+    def test_report_changed_during_read_is_refused(self):
+        target = self.report.stat()
+        real_fstat = os.fstat
+        observations = 0
+
+        def observe(descriptor):
+            nonlocal observations
+            info = real_fstat(descriptor)
+            if info.st_ino == target.st_ino:
+                observations += 1
+                if observations == 2:
+                    return SimpleNamespace(
+                        st_size=info.st_size, st_mtime_ns=info.st_mtime_ns + 1, st_ctime_ns=info.st_ctime_ns
+                    )
+            return info
+
+        with patch("getzilla_factory.local_writer.os.fstat", side_effect=observe):
+            with self.assertRaisesRegex(ValueError, "changed during reading"):
+                self.envelope()
+
+    def test_result_with_stale_run_identity_is_refused(self):
+        with self.assertRaisesRegex(ValueError, "run directory identity changed"):
+            self.envelope(self.result(run_identity=(0, 0)))
 
     def test_result_outside_run_directory_is_refused(self):
         with self.assertRaisesRegex(ValueError, "inside the run directory"):

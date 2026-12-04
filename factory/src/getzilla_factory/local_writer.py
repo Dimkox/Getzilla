@@ -36,6 +36,7 @@ class LocalWriterResult:
     patch: Path
     report: Path
     workspace: Path
+    run_identity: tuple[int, int]
 
 
 class LocalWriter:
@@ -139,6 +140,10 @@ class LocalWriter:
         self.runtime.mkdir(mode=0o700, parents=True, exist_ok=True)
         run = self.runtime / identity
         run.mkdir(mode=0o700, exist_ok=True)
+        run_info = run.lstat()
+        if not stat.S_ISDIR(run_info.st_mode) or run_info.st_uid != os.geteuid() or run_info.st_mode & 0o022:
+            raise ValueError('local writer run directory is not private')
+        run_identity = (run_info.st_dev, run_info.st_ino)
         lock = os.open(run / 'lock', os.O_RDWR | os.O_CREAT, 0o600)
         try:
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -150,7 +155,7 @@ class LocalWriter:
                         or saved['command_digest'] != command_digest):
                     raise ValueError('run identity already belongs to another task input')
                 return LocalWriterResult(saved['status'], packet.packet_digest, expected,
-                                         saved['result_head_sha'], patch, report, workspace)
+                                         saved['result_head_sha'], patch, report, workspace, run_identity)
             if workspace.exists():
                 raise ValueError('interrupted run requires recovery; not executing twice')
             deadline = time.monotonic() + packet.limits.wall_seconds
@@ -202,7 +207,9 @@ class LocalWriter:
                                 'input_head_sha': expected, 'result_head_sha': result_head,
                                 'writer': invocation, 'checks': checks,
                                 'workspace_snapshot': snapshot.to_dict()})
-            return LocalWriterResult(status, packet.packet_digest, expected, result_head, patch, report, workspace)
+            return LocalWriterResult(
+                status, packet.packet_digest, expected, result_head, patch, report, workspace, run_identity
+            )
         finally:
             os.close(lock)
 
@@ -232,6 +239,11 @@ def _file_facts(directory: int, name: str) -> dict[str, object]:
             if size > limit:
                 raise ValueError("local writer result file is too large to envelope")
             digest.update(block)
+        after = os.fstat(source.fileno())
+        if size != before.st_size or (before.st_size, before.st_mtime_ns, before.st_ctime_ns) != (
+            after.st_size, after.st_mtime_ns, after.st_ctime_ns
+        ):
+            raise ValueError("local writer result file changed during reading")
     return {"sha256": digest.hexdigest(), "bytes": size}
 
 
@@ -267,6 +279,8 @@ def local_result_envelope(
     directory = os.open(root, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
     try:
         info = os.fstat(directory)
+        if (info.st_dev, info.st_ino) != result.run_identity:
+            raise ValueError("local writer run directory identity changed")
         if info.st_uid != os.geteuid() or info.st_mode & 0o022:
             raise ValueError("local writer result directory is not private")
         report_facts = _file_facts(directory, result.report.name)
