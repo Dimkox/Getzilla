@@ -131,7 +131,7 @@ class TrustedWorkspaceBrokerTests(Worktree):
         self.assertEqual(self.recorder.recorded, [])
 
     def test_structural_paths_are_refused_by_the_contract(self):
-        for path in ("../input.txt", "/etc/passwd", ".git/config", "out/../report.json", "out//report.json"):
+        for path in ("../input.txt", "/input.txt", ".git/config", "out/../report.json", "out//report.json"):
             with self.subTest(path=path), self.assertRaises(WorkspaceError):
                 self.request(path=path)
 
