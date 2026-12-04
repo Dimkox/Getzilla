@@ -2301,16 +2301,6 @@ class PostgresFactoryStore:
                 return result
             if repair_intake_status == "bound":
                 raise StoreError("bound repair proposal source cannot be superseded")
-            if one_shot:
-                authority = intake.m0_authority
-                cursor.execute(
-                    "SELECT factory.consume_t03_pdf_bootstrap(%s,%s,%s,%s,%s,%s,%s)",
-                    (authority.issuer, authority.scope, authority.expires_at,
-                     intake.repository_id, intake.policy_digest,
-                     self._t03_pdf_sha256, intake.intent_digest),
-                )
-                if not cursor.fetchone()[0]:
-                    raise AuthorityError("T03 bootstrap authority is not trusted")
             cursor.execute(
                 "SELECT task_id FROM factory.tasks WHERE repository_id=%s AND source_type=%s AND source_id=%s AND state NOT IN ('ready_for_human','dead','cancelled','superseded')",
                 (intake.repository_id, intake.source_type, intake.source_id),
@@ -2421,8 +2411,19 @@ class PostgresFactoryStore:
                 f"task:{task_id}",
                 "accepted",
                 audit_correlation,
-                {"intent_digest": intake.intent_digest},
+                {"intent_digest": intake.intent_digest,
+                 **({"t03_pdf_sha256": self._t03_pdf_sha256} if one_shot else {})},
             )
+            if one_shot:
+                authority = intake.m0_authority
+                cursor.execute(
+                    "SELECT factory.consume_t03_pdf_bootstrap(%s,%s,%s,%s,%s,%s,%s,%s)",
+                    (authority.issuer, authority.scope, authority.expires_at,
+                     intake.repository_id, intake.policy_digest,
+                     self._t03_pdf_sha256, intake.intent_digest, task_id),
+                )
+                if not cursor.fetchone()[0]:
+                    raise AuthorityError("T03 bootstrap authority is not trusted")
             result = IntakeResult(
                 TaskProjection(
                     str(task_id),

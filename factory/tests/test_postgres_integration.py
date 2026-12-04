@@ -328,6 +328,17 @@ class PostgresFactoryTests(unittest.TestCase):
                  intent.repository_id, intent.policy_digest, sha256(data).hexdigest(), intent.intent_digest),
             )
 
+        def consume_for(task_id):
+            with psycopg.connect(self.runtime_url) as connection:
+                connection.execute("SET LOCAL ROLE factory_runtime")
+                return connection.execute(
+                    "SELECT factory.consume_t03_pdf_bootstrap(%s,%s,%s,%s,%s,%s,%s,%s)",
+                    ("repository-owner", "claw-t03-isolated", expires, intent.repository_id,
+                     intent.policy_digest, sha256(data).hexdigest(), intent.intent_digest, task_id),
+                ).fetchone()[0]
+
+        self.assertFalse(consume_for("00000000-0000-0000-0000-000000000001"))
+
         class InterruptedStore(PostgresFactoryStore):
             def _record_command(self, *args, **kwargs):
                 raise RuntimeError("test transaction rollback")
@@ -351,15 +362,15 @@ class PostgresFactoryTests(unittest.TestCase):
         self.assertEqual(replay.task.task_id, first.task.task_id)
         with self.assertRaises(StoreError):
             service.intake({**payload, "request_id": "different-t03-request"}, actor=OPERATOR, now=NOW)
+        self.assertFalse(consume_for(first.task.task_id))
         with psycopg.connect(DATABASE_URL) as connection:
-            self.assertTrue(connection.execute(
-                "SELECT consumed_at IS NOT NULL FROM factory.m0_bootstrap_exceptions WHERE exception_id=%s",
-                (exception_id,),
-            ).fetchone()[0])
             self.assertEqual(connection.execute(
-                "SELECT count(*) FROM factory.audit_log WHERE task_id=%s AND action='intake'",
-                (first.task.task_id,),
-            ).fetchone()[0], 1)
+                """SELECT receipt.task_id::text, receipt.metadata->>'t03_pdf_sha256'
+                   FROM factory.m0_bootstrap_exceptions AS exception
+                   JOIN factory.audit_log AS receipt ON receipt.audit_id=exception.consumed_audit_id
+                   WHERE exception.exception_id=%s AND exception.consumed_at IS NOT NULL""",
+                (exception_id,),
+            ).fetchone(), (first.task.task_id, sha256(data).hexdigest()))
 
     def payload(self, repository="owner/repository", source=None, authority_at=None):
         value = valid_intake()
