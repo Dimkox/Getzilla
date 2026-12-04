@@ -32,8 +32,8 @@ class FactoryStopMigrationTests(unittest.TestCase):
 
     def upgrade(self):
         available = discover_migrations()
-        self.assertEqual([item.version for item in available], list(range(1, 32)))
-        self.assertEqual([item.version for item in PostgresMigrator(DATABASE_URL).apply()], list(range(26, 32)))
+        self.assertEqual([item.version for item in available], list(range(1, 33)))
+        self.assertEqual([item.version for item in PostgresMigrator(DATABASE_URL).apply()], list(range(26, 33)))
         self.assertEqual(PostgresMigrator(DATABASE_URL).apply(), ())
 
     def insert(self, connection, scope, enabled, key, *, created=None):
