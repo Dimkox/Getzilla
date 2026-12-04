@@ -14,6 +14,7 @@ from getzilla import baseline_assets
 
 BMAD_701 = ('v7.0.1', '2d4b685ca8aa79c9d660beddca9f018d74ebe9c7')
 BMAD_710 = ('v7.1.0', 'd3861524fe06d70d3acfe28e993b6671f50ee022')
+BMAD_720 = ('v7.2.0', 'c978bf8542c3f13f734dc70356266d40514c3a94')
 
 
 class CurrentWorkflowTests(unittest.TestCase):
@@ -118,7 +119,7 @@ class CurrentWorkflowTests(unittest.TestCase):
                             ('v7.0.0', BMAD_701[1]), ('v7.0.2', BMAD_701[1]),
                             ('v7.1.0', BMAD_701[1]), ('v7.0.1', BMAD_710[1]),
                             ('v7.1.0', '43f13e1fb9ac9b7207dcb3d4472b7df36e1c69d9'),
-                            ('v7.0.0', BMAD_710[1]), ('v7.2.0', BMAD_710[1]), ('v7.1.0', 'f'*40)]:
+                            ('v7.0.0', BMAD_710[1]), ('v7.2.0', BMAD_710[1]), ('v7.1.0', BMAD_720[1]), ('v7.1.0', 'f'*40)]:
             with self.subTest(tag=tag), patch.object(self.module, '_source', side_effect=AssertionError):
                 home = self.home/(tag+'-'+commit)
                 home.mkdir()
@@ -203,21 +204,34 @@ class CurrentWorkflowTests(unittest.TestCase):
         self.check_pinned_publication(self.pinned_bmad_source(*BMAD_701), expected)
 
     def test_pinned_bmad_710_publication_is_data_only(self):
-        fetch = self.pinned_bmad_source(*BMAD_710)
-        source_root = Path(os.environ['GETZILLA_TEST_BMAD_GIT_SOURCE']).resolve()
-        pinned = self.module.read_pinned_tree(source_root, BMAD_710[1], prefixes=self.module._BMAD_DEFAULT_SOURCES)
-        self.assertFalse(pinned.semantic_safety_qualified)
-        source = dict(pinned.files)
-        self.assertEqual((len(source), sum(map(len, source.values()))), (465, 3111940))
-        self.assertEqual(self.module.digest(self.module.canonical(
-            [[n, self.module.digest(b)] for n, b in sorted(source.items())])),
-            '7427f1e846c36d2bd6bdfac201434ca681117bb86afcfa10213e7f7e7958cc53')
         expected = {
             '.claude': '4445fe2a31bf230f39f9edc493c764d04d8e5f1ce204dd4c3fdff1e9360b8fbc',
             '.qwen': '398db9066fae8b1b5652b9eea34cee7b954ce480ba09361bce034fe23c2291f6',
             '.grok': 'bfb41c9341c48cae15bd31bf2ef2b3b9f01689b1fb8aeda3dd0d518278215179',
             '.agents': 'f51ae916400c79a8cd0bdf9bf1bbf1c3cc4300f6422bae482bb57a074203d96e',
         }
+        self.check_bmad_data_only(BMAD_710, 465, 3111940,
+                                  '7427f1e846c36d2bd6bdfac201434ca681117bb86afcfa10213e7f7e7958cc53', expected)
+
+    def test_pinned_bmad_720_publication_is_data_only(self):
+        expected = {
+            '.claude': '54c5682dedb097470b5d74828f2d6b866d51952031376495339236dcc195b6d7',
+            '.qwen': '47013c94d6a55993d56bdeecb2f4bfa8782eb7001c17f7ed5fe72451c00d9e09',
+            '.grok': '5e833a1c5f7fb7439af97ea7adf1147d25179074a3564151d692b8dc9b75ac87',
+            '.agents': 'a3de41fdd7e233b3af682ca575aa885741a88fd2020e0afbfc2a32ff6ee53815',
+        }
+        self.check_bmad_data_only(BMAD_720, 470, 3213446,
+                                  'ff9acf6a3f78c35eb3c77a766f24fe189f4462af455bc0154899df63dc311a85', expected)
+
+    def check_bmad_data_only(self, identity, count, byte_count, inventory, expected):
+        fetch = self.pinned_bmad_source(*identity)
+        source_root = Path(os.environ['GETZILLA_TEST_BMAD_GIT_SOURCE']).resolve()
+        pinned = self.module.read_pinned_tree(source_root, identity[1], prefixes=self.module._BMAD_DEFAULT_SOURCES)
+        self.assertFalse(pinned.semantic_safety_qualified)
+        source = dict(pinned.files)
+        self.assertEqual((len(source), sum(map(len, source.values()))), (count, byte_count))
+        self.assertEqual(self.module.digest(self.module.canonical(
+            [[n, self.module.digest(b)] for n, b in sorted(source.items())])), inventory)
         for relative in ('_bmad/scripts/config_utils.py', 'sibling/_bmad/scripts/frontmatter.py',
                          'home/.config/bmad/config.toml', 'home/.cache/bmad/keep.txt'):
             path = self.root/relative
@@ -270,7 +284,7 @@ class CurrentWorkflowTests(unittest.TestCase):
             APPDATA=str(self.home/'AppData/Roaming'), LOCALAPPDATA=str(self.home/'AppData/Local'))
         try:
             with patch.dict(os.environ, controlled_home), patch.object(subprocess, 'Popen', side_effect=only_git_reads):
-                self.check_pinned_publication(fetch, expected, count=465, source=source, identity=BMAD_710)
+                self.check_pinned_publication(fetch, expected, count=count, source=source, identity=identity)
         finally:
             active[0] = False
         self.assertTrue({'rev-parse', 'cat-file', 'ls-tree'} <= set(git_reads),
@@ -379,7 +393,7 @@ class CurrentWorkflowTests(unittest.TestCase):
         self.pinned_bmad_source()
         source_root = Path(os.environ['GETZILLA_TEST_BMAD_GIT_SOURCE'])
         old_commit = '43f13e1fb9ac9b7207dcb3d4472b7df36e1c69d9'
-        pairs = (('v7.0.0', old_commit), BMAD_701, BMAD_710)
+        pairs = (('v7.0.0', old_commit), BMAD_701, BMAD_710, BMAD_720)
         sources = [dict(self.module.read_pinned_tree(source_root, commit,
                        prefixes=self.module._BMAD_DEFAULT_SOURCES).files) for _, commit in pairs]
         for index, (tag, commit) in enumerate(pairs):
@@ -393,10 +407,16 @@ class CurrentWorkflowTests(unittest.TestCase):
                     self.module._bmad_v7_payload(wrong, 'qwen', identity)
 
     def test_pinned_bmad_710_every_selected_file_is_required_and_bound(self):
-        self.pinned_bmad_source(*BMAD_710)
+        self.check_bmad_selected_files_bound(BMAD_710)
+
+    def test_pinned_bmad_720_every_selected_file_is_required_and_bound(self):
+        self.check_bmad_selected_files_bound(BMAD_720)
+
+    def check_bmad_selected_files_bound(self, binding):
+        self.pinned_bmad_source(*binding)
         source = dict(self.module.read_pinned_tree(Path(os.environ['GETZILLA_TEST_BMAD_GIT_SOURCE']),
-                      BMAD_710[1], prefixes=self.module._BMAD_DEFAULT_SOURCES).files)
-        identity = dict(tag=BMAD_710[0], commit=BMAD_710[1])
+                      binding[1], prefixes=self.module._BMAD_DEFAULT_SOURCES).files)
+        identity = dict(tag=binding[0], commit=binding[1])
         for name in source:
             altered, missing = dict(source), dict(source)
             altered[name] += b'changed'
@@ -404,20 +424,26 @@ class CurrentWorkflowTests(unittest.TestCase):
             for wrong in (altered, missing):
                 with self.subTest(path=name), self.assertRaisesRegex(ValueError, 'unqualified BMAD source inventory'):
                     self.module._bmad_v7_payload(wrong, 'qwen', identity)
-        for absent in ({}, {'tag': BMAD_710[0]}, {'commit': BMAD_710[1]}):
+        for absent in ({}, {'tag': binding[0]}, {'commit': binding[1]}):
             with self.assertRaisesRegex(ValueError, 'unqualified BMAD source inventory'):
                 self.module._bmad_v7_payload(source, 'qwen', absent)
         with patch.object(self.module, '_source', return_value=missing):
-            self.assertEqual(self.module.prepare_latest(self.home, fetch=self.bmad_fetch(*BMAD_710))[0].status, 'fail')
+            self.assertEqual(self.module.prepare_latest(self.home, fetch=self.bmad_fetch(*binding))[0].status, 'fail')
             self.assertEqual(self.module.apply_latest(self.project, 'qwen', self.home,
-                             fetch=self.bmad_fetch(*BMAD_710))[0].status, 'fail')
+                             fetch=self.bmad_fetch(*binding))[0].status, 'fail')
         self.assertFalse((self.home/'workflow-current.json').exists())
         self.assertEqual(list(self.project.iterdir()), [])
 
     def test_pinned_bmad_710_upgrades_v6_and_701_with_cas_and_custody(self):
-        fetch = self.pinned_bmad_source(*BMAD_710)
+        self.check_bmad_upgrade_with_cas(BMAD_710, (BMAD_701,), count=465)
+
+    def test_pinned_bmad_720_upgrades_v6_and_710_with_cas_and_custody(self):
+        self.check_bmad_upgrade_with_cas(BMAD_720, (BMAD_710,), count=470)
+
+    def check_bmad_upgrade_with_cas(self, binding, prior_bindings, *, count):
+        fetch = self.pinned_bmad_source(*binding)
         legacy = self.module.components()['bmad']
-        for pair in ((legacy['upstream_tag'], legacy['pinned_commit']), BMAD_701):
+        for pair in ((legacy['upstream_tag'], legacy['pinned_commit']), *prior_bindings):
             self.project = self.root/pair[0]
             self.project.mkdir()
             seeded = self.module.apply_latest(self.project, 'codex', self.home, fetch=self.bmad_fetch(*pair))
@@ -448,7 +474,7 @@ class CurrentWorkflowTests(unittest.TestCase):
             payload, _ = self.module._acquire(self.home, 'codex', fetch)['bmad']
             custody = json.loads(record.read_bytes())
             self.assertEqual(custody['asset_digest'], payload.asset_digest)
-            self.assertEqual(len(custody['files']), 465)
+            self.assertEqual(len(custody['files']), count)
             self.assertTrue(self.module.inspect_current(self.home, self.project, 'codex', fetch=fetch,
                             which=lambda _: '/test/opengrep', environ={'GETZILLA_OSV_ONLINE': '1'}).complete)
             self.assertEqual(custom.read_bytes(), b'user customization')
