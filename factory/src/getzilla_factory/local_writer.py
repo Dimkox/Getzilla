@@ -11,13 +11,20 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import re
 import resource
 import signal
+import stat
 import subprocess
 import time
+from typing import TYPE_CHECKING
 
+from .contracts import canonical_digest
 from .execution_contracts import TaskPacketV1
 from .workspace import WorkspaceSnapshotV1
+
+if TYPE_CHECKING:
+    from .result_contracts import ResultEnvelopeV2
 
 
 @dataclass(frozen=True)
@@ -29,6 +36,7 @@ class LocalWriterResult:
     patch: Path
     report: Path
     workspace: Path
+    run_identity: tuple[int, int]
 
 
 class LocalWriter:
@@ -132,6 +140,10 @@ class LocalWriter:
         self.runtime.mkdir(mode=0o700, parents=True, exist_ok=True)
         run = self.runtime / identity
         run.mkdir(mode=0o700, exist_ok=True)
+        run_info = run.lstat()
+        if not stat.S_ISDIR(run_info.st_mode) or run_info.st_uid != os.geteuid() or run_info.st_mode & 0o022:
+            raise ValueError('local writer run directory is not private')
+        run_identity = (run_info.st_dev, run_info.st_ino)
         lock = os.open(run / 'lock', os.O_RDWR | os.O_CREAT, 0o600)
         try:
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -143,7 +155,7 @@ class LocalWriter:
                         or saved['command_digest'] != command_digest):
                     raise ValueError('run identity already belongs to another task input')
                 return LocalWriterResult(saved['status'], packet.packet_digest, expected,
-                                         saved['result_head_sha'], patch, report, workspace)
+                                         saved['result_head_sha'], patch, report, workspace, run_identity)
             if workspace.exists():
                 raise ValueError('interrupted run requires recovery; not executing twice')
             deadline = time.monotonic() + packet.limits.wall_seconds
@@ -195,6 +207,118 @@ class LocalWriter:
                                 'input_head_sha': expected, 'result_head_sha': result_head,
                                 'writer': invocation, 'checks': checks,
                                 'workspace_snapshot': snapshot.to_dict()})
-            return LocalWriterResult(status, packet.packet_digest, expected, result_head, patch, report, workspace)
+            return LocalWriterResult(
+                status, packet.packet_digest, expected, result_head, patch, report, workspace, run_identity
+            )
         finally:
             os.close(lock)
+
+
+# --- Result envelope of a local writer run -----------------------------------------------------
+LOCAL_WRITER_SOURCE_OPERATION = "local_writer"
+MAX_LOCAL_RESULT_FILE_BYTES = 8 * 1024 * 1024
+
+
+def _file_facts(directory: int, name: str) -> dict[str, object]:
+    """Digest and size of one result file. The content itself never enters the envelope."""
+    limit = MAX_LOCAL_RESULT_FILE_BYTES
+    digest = hashlib.sha256()
+    size = 0
+    descriptor = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=directory)
+    with os.fdopen(descriptor, "rb") as source:
+        before = os.fstat(source.fileno())
+        if not stat.S_ISREG(before.st_mode) or before.st_uid != os.geteuid() or before.st_nlink != 1:
+            raise ValueError("local writer result must be an owned regular file")
+        if before.st_size > limit:
+            raise ValueError("local writer result file is too large to envelope")
+        while True:
+            block = source.read(1024 * 1024)
+            if not block:
+                break
+            size += len(block)
+            if size > limit:
+                raise ValueError("local writer result file is too large to envelope")
+            digest.update(block)
+        after = os.fstat(source.fileno())
+        if size != before.st_size or (before.st_size, before.st_mtime_ns, before.st_ctime_ns) != (
+            after.st_size, after.st_mtime_ns, after.st_ctime_ns
+        ):
+            raise ValueError("local writer result file changed during reading")
+    return {"sha256": digest.hexdigest(), "bytes": size}
+
+
+def local_result_envelope(
+    result: LocalWriterResult,
+    *,
+    repository_id: str,
+    task_id: str,
+    run_id: str,
+    fence: int,
+    packet_digest: str,
+    attempt_id: str,
+    policy_version: str,
+) -> ResultEnvelopeV2:
+    """Build the result envelope of one ``LocalWriter`` run for ``POST /v1/result-admissions``.
+
+    The envelope carries no path and no file content. Its payload holds the digests and sizes of the
+    patch and of the report, and the input and result commits. A run whose checks did not pass is
+    reported as ``rejected`` without a payload, as the result contract requires. The envelope is
+    only a request: admission stays the decision of the service and of the store.
+    """
+    from .result_contracts import ResultEnvelopeV2
+
+    if result.packet_digest != packet_digest:
+        raise ValueError("local writer result belongs to another packet")
+    passed = result.status == "checks_passed"
+    reason = result.status if re.fullmatch(r"[a-z][a-z0-9_]{0,63}", result.status) else "local_writer_failed"
+    root = result.workspace.parent
+    if not root.is_absolute() or any(
+        path.parent != root or path.name in {"", ".", ".."} for path in (result.patch, result.report)
+    ):
+        raise ValueError("local writer results must be inside the run directory")
+    directory = os.open(root, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        info = os.fstat(directory)
+        if (info.st_dev, info.st_ino) != result.run_identity:
+            raise ValueError("local writer run directory identity changed")
+        if info.st_uid != os.geteuid() or info.st_mode & 0o022:
+            raise ValueError("local writer result directory is not private")
+        report_facts = _file_facts(directory, result.report.name)
+        patch_facts = _file_facts(directory, result.patch.name) if passed else None
+    finally:
+        os.close(directory)
+    payload = None
+    if passed:
+        payload = json.dumps(
+            {
+                "input_head_sha": result.input_head_sha,
+                "packet_digest": packet_digest,
+                "patch": patch_facts,
+                "report": report_facts,
+                "result_head_sha": result.result_head_sha,
+                "status": result.status,
+            },
+            sort_keys=True,
+            separators=(",", ":"),
+        )
+    return ResultEnvelopeV2.from_dict(
+        {
+            "schema_version": 2,
+            "channel": "external_cli",
+            "content_type": "application/json",
+            "outcome": "allow" if passed else "rejected",
+            "reason_code": reason,
+            "completeness": "complete" if passed else "missing",
+            "policy_version": policy_version,
+            "sanitized_payload": payload,
+            "sanitized_payload_digest": canonical_digest(payload),
+            "repository_id": repository_id,
+            "task_id": task_id,
+            "run_id": run_id,
+            "fence": fence,
+            "packet_digest": packet_digest,
+            "attempt_id": attempt_id,
+            "source_operation": LOCAL_WRITER_SOURCE_OPERATION,
+            "source_digest": report_facts["sha256"],
+        }
+    )
