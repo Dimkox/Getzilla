@@ -188,10 +188,15 @@ def build_app(
         raise ServerError("trusted execution dependencies are unavailable")
 
     try:
-        store = worker_store if worker_store is not None else PostgresFactoryStore(settings.database_url, t03_pdf_bytes=t03_pdf_bytes, t03_session_id=t03_session_id, **(
+        workflow_options = (
             {"workflow_root": workflow_root, "workflow_repository": workflow_repository}
             if workflow_root is not None else {}
-        ))
+        )
+        if t03_session_id is not None:
+            workflow_options.update(t03_pdf_bytes=t03_pdf_bytes, t03_session_id=t03_session_id)
+        store = worker_store if worker_store is not None else PostgresFactoryStore(
+            settings.database_url, **workflow_options
+        )
         runtime_readiness = _runtime_readiness(store)
         if t03_session_id is not None and runtime_readiness["session_user"] != "t03_runtime":
             raise ServerError("T03 bootstrap requires the dedicated Claw runtime login")

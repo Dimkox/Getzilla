@@ -383,6 +383,16 @@ class PostgresFactoryTests(unittest.TestCase):
                 (exception_id,),
             ).fetchone(), (first.task.task_id, sha256(data).hexdigest()))
 
+        with service.store._transaction() as cursor:
+            self.assertTrue(service.store._verify_m0_authority(cursor, intent))
+        with psycopg.connect(DATABASE_URL) as connection:
+            connection.execute(
+                "UPDATE factory.m0_bootstrap_exceptions SET revoked_at=clock_timestamp() WHERE exception_id=%s",
+                (exception_id,),
+            )
+        with service.store._transaction() as cursor:
+            self.assertFalse(service.store._verify_m0_authority(cursor, intent))
+
     def payload(self, repository="owner/repository", source=None, authority_at=None):
         value = valid_intake()
         value["request_id"] = f"request-{uuid.uuid4()}"
