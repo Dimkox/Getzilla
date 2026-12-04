@@ -435,12 +435,12 @@ class CurrentWorkflowTests(unittest.TestCase):
         self.assertEqual(list(self.project.iterdir()), [])
 
     def test_pinned_bmad_710_upgrades_v6_and_701_with_cas_and_custody(self):
-        self.check_bmad_upgrade_with_cas(BMAD_710, (BMAD_701,))
+        self.check_bmad_upgrade_with_cas(BMAD_710, (BMAD_701,), count=465)
 
     def test_pinned_bmad_720_upgrades_v6_and_710_with_cas_and_custody(self):
-        self.check_bmad_upgrade_with_cas(BMAD_720, (BMAD_710,))
+        self.check_bmad_upgrade_with_cas(BMAD_720, (BMAD_710,), count=470)
 
-    def check_bmad_upgrade_with_cas(self, binding, prior_bindings):
+    def check_bmad_upgrade_with_cas(self, binding, prior_bindings, *, count):
         fetch = self.pinned_bmad_source(*binding)
         legacy = self.module.components()['bmad']
         for pair in ((legacy['upstream_tag'], legacy['pinned_commit']), *prior_bindings):
@@ -474,7 +474,7 @@ class CurrentWorkflowTests(unittest.TestCase):
             payload, _ = self.module._acquire(self.home, 'codex', fetch)['bmad']
             custody = json.loads(record.read_bytes())
             self.assertEqual(custody['asset_digest'], payload.asset_digest)
-            self.assertEqual(len(custody['files']), 465)
+            self.assertEqual(len(custody['files']), count)
             self.assertTrue(self.module.inspect_current(self.home, self.project, 'codex', fetch=fetch,
                             which=lambda _: '/test/opengrep', environ={'GETZILLA_OSV_ONLINE': '1'}).complete)
             self.assertEqual(custom.read_bytes(), b'user customization')
