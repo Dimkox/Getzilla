@@ -11,13 +11,19 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import re
 import resource
 import signal
 import subprocess
 import time
+from typing import TYPE_CHECKING
 
+from .contracts import canonical_digest
 from .execution_contracts import TaskPacketV1
 from .workspace import WorkspaceSnapshotV1
+
+if TYPE_CHECKING:
+    from .result_contracts import ResultEnvelopeV2
 
 
 @dataclass(frozen=True)
@@ -198,3 +204,86 @@ class LocalWriter:
             return LocalWriterResult(status, packet.packet_digest, expected, result_head, patch, report, workspace)
         finally:
             os.close(lock)
+
+
+# --- Result envelope of a local writer run -----------------------------------------------------
+LOCAL_WRITER_SOURCE_OPERATION = "local_writer"
+MAX_LOCAL_RESULT_FILE_BYTES = 8 * 1024 * 1024
+
+
+def _file_facts(path: Path) -> dict[str, object]:
+    """Digest and size of one result file. The content itself never enters the envelope."""
+    limit = MAX_LOCAL_RESULT_FILE_BYTES
+    digest = hashlib.sha256()
+    size = 0
+    with open(path, "rb") as source:
+        while True:
+            block = source.read(1024 * 1024)
+            if not block:
+                break
+            size += len(block)
+            if size > limit:
+                raise ValueError("local writer result file is too large to envelope")
+            digest.update(block)
+    return {"sha256": digest.hexdigest(), "bytes": size}
+
+
+def local_result_envelope(
+    result: LocalWriterResult,
+    *,
+    repository_id: str,
+    task_id: str,
+    run_id: str,
+    fence: int,
+    packet_digest: str,
+    attempt_id: str,
+    policy_version: str,
+) -> ResultEnvelopeV2:
+    """Build the result envelope of one ``LocalWriter`` run for ``POST /v1/result-admissions``.
+
+    The envelope carries no path and no file content. Its payload holds the digests and sizes of the
+    patch and of the report, and the input and result commits. A run whose checks did not pass is
+    reported as ``rejected`` without a payload, as the result contract requires. The envelope is
+    only a request: admission stays the decision of the service and of the store.
+    """
+    from .result_contracts import ResultEnvelopeV2
+
+    if result.packet_digest != packet_digest:
+        raise ValueError("local writer result belongs to another packet")
+    passed = result.status == "checks_passed"
+    reason = result.status if re.fullmatch(r"[a-z][a-z0-9_]{0,63}", result.status) else "local_writer_failed"
+    payload = None
+    if passed:
+        payload = json.dumps(
+            {
+                "input_head_sha": result.input_head_sha,
+                "packet_digest": packet_digest,
+                "patch": _file_facts(result.patch),
+                "report": _file_facts(result.report),
+                "result_head_sha": result.result_head_sha,
+                "status": result.status,
+            },
+            sort_keys=True,
+            separators=(",", ":"),
+        )
+    return ResultEnvelopeV2.from_dict(
+        {
+            "schema_version": 2,
+            "channel": "external_cli",
+            "content_type": "application/json",
+            "outcome": "allow" if passed else "rejected",
+            "reason_code": reason,
+            "completeness": "complete" if passed else "missing",
+            "policy_version": policy_version,
+            "sanitized_payload": payload,
+            "sanitized_payload_digest": canonical_digest(payload),
+            "repository_id": repository_id,
+            "task_id": task_id,
+            "run_id": run_id,
+            "fence": fence,
+            "packet_digest": packet_digest,
+            "attempt_id": attempt_id,
+            "source_operation": LOCAL_WRITER_SOURCE_OPERATION,
+            "source_digest": _file_facts(result.report)["sha256"],
+        }
+    )
