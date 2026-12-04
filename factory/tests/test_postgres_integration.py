@@ -299,6 +299,7 @@ class PostgresFactoryTests(unittest.TestCase):
     def test_t03_pdf_bootstrap_checks_bytes_and_consumes_only_committed_root(self):
         from hashlib import sha256
         from io import BytesIO
+        from uuid import uuid4
 
         import psycopg
         from pypdf import PdfWriter
@@ -308,6 +309,7 @@ class PostgresFactoryTests(unittest.TestCase):
         pdf.add_blank_page(width=100, height=100)
         pdf.write(stream)
         data = stream.getvalue()
+        session_id = uuid4()
         payload = self.payload(source="t03-pdf")
         expires = NOW + timedelta(minutes=10)
         exception_id = "claw-t03-synthetic-pdf-bootstrap"
@@ -322,20 +324,20 @@ class PostgresFactoryTests(unittest.TestCase):
             connection.execute(
                 """INSERT INTO factory.m0_bootstrap_exceptions
                 (exception_id,issuer,scope,expires_at,approval_digest,repository_id,policy_digest,action,
-                 pdf_sha256,approved_intent_digest,approved_runtime_login,approved_actor_id)
-                VALUES (%s,%s,%s,%s,%s,%s,%s,'task:intake',%s,%s,%s,%s)""",
+                 pdf_sha256,approved_intent_digest,approved_runtime_login,approved_actor_id,approved_session_id)
+                VALUES (%s,%s,%s,%s,%s,%s,%s,'task:intake',%s,%s,%s,%s,%s)""",
                 (exception_id, "repository-owner", "claw-t03-isolated", expires, "5" * 64,
                  intent.repository_id, intent.policy_digest, sha256(data).hexdigest(), intent.intent_digest,
-                 self.runtime_login, OPERATOR.actor_id),
+                 self.runtime_login, OPERATOR.actor_id, session_id),
             )
 
         def consume_for(task_id):
             with psycopg.connect(self.runtime_url) as connection:
                 connection.execute("SET LOCAL ROLE factory_runtime")
                 return connection.execute(
-                    "SELECT factory.consume_t03_pdf_bootstrap(%s,%s,%s,%s,%s,%s,%s,%s)",
+                    "SELECT factory.consume_t03_pdf_bootstrap(%s,%s,%s,%s,%s,%s,%s,%s,%s)",
                     ("repository-owner", "claw-t03-isolated", expires, intent.repository_id,
-                     intent.policy_digest, sha256(data).hexdigest(), intent.intent_digest, task_id),
+                     intent.policy_digest, sha256(data).hexdigest(), intent.intent_digest, task_id, session_id),
                 ).fetchone()[0]
 
         self.assertFalse(consume_for("00000000-0000-0000-0000-000000000001"))
@@ -345,14 +347,19 @@ class PostgresFactoryTests(unittest.TestCase):
                 raise RuntimeError("test transaction rollback")
 
         for untrusted in (None, data + b"changed"):
-            service = FactoryService(PostgresFactoryStore(self.runtime_url, t03_pdf_bytes=untrusted))
+            service = FactoryService(PostgresFactoryStore(self.runtime_url, t03_pdf_bytes=untrusted, t03_session_id=session_id))
             with self.assertRaises(StoreError):
                 service.intake(payload, actor=OPERATOR, now=NOW)
-        failing = FactoryService(InterruptedStore(self.runtime_url, t03_pdf_bytes=data))
+        failing = FactoryService(InterruptedStore(self.runtime_url, t03_pdf_bytes=data, t03_session_id=session_id))
         with self.assertRaisesRegex(RuntimeError, "test transaction rollback"):
             failing.intake(payload, actor=OPERATOR, now=NOW)
 
-        service = FactoryService(PostgresFactoryStore(self.runtime_url, t03_pdf_bytes=data))
+        service = FactoryService(PostgresFactoryStore(self.runtime_url, t03_pdf_bytes=data, t03_session_id=session_id))
+        wrong_session = FactoryService(PostgresFactoryStore(
+            self.runtime_url, t03_pdf_bytes=data, t03_session_id=uuid4()
+        ))
+        with self.assertRaises(StoreError):
+            wrong_session.intake(payload, actor=OPERATOR, now=NOW)
         wrong_actor = Actor("other-operator", OPERATOR.kind, OPERATOR.scopes, OPERATOR.repositories)
         with self.assertRaises(StoreError):
             service.intake(payload, actor=wrong_actor, now=NOW)

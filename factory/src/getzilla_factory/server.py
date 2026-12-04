@@ -3,6 +3,7 @@ from __future__ import annotations
 from contextlib import asynccontextmanager
 import json
 import os
+from uuid import UUID
 from pathlib import Path
 import socket
 import stat
@@ -157,9 +158,12 @@ def build_app(
     worker_factory=None,
     worker_store=None,
     t03_pdf_bytes: bytes | None = None,
+    t03_session_id: UUID | None = None,
 ):
     settings.validate_landing()
-    if t03_pdf_bytes is not None and (worker_store is not None or not t03_pdf_bytes.startswith(b"%PDF-")):
+    if (t03_pdf_bytes is None) != (t03_session_id is None) or (
+        t03_pdf_bytes is not None and (worker_store is not None or not t03_pdf_bytes.startswith(b"%PDF-"))
+    ):
         raise ServerError("invalid isolated T03 PDF configuration")
     if worker_factory is not None and (not callable(worker_factory) or not settings.execution_enabled):
         raise ServerError("trusted worker composition requires execution support")
@@ -184,11 +188,13 @@ def build_app(
         raise ServerError("trusted execution dependencies are unavailable")
 
     try:
-        store = worker_store if worker_store is not None else PostgresFactoryStore(settings.database_url, t03_pdf_bytes=t03_pdf_bytes, **(
+        store = worker_store if worker_store is not None else PostgresFactoryStore(settings.database_url, t03_pdf_bytes=t03_pdf_bytes, t03_session_id=t03_session_id, **(
             {"workflow_root": workflow_root, "workflow_repository": workflow_repository}
             if workflow_root is not None else {}
         ))
         runtime_readiness = _runtime_readiness(store)
+        if t03_session_id is not None and runtime_readiness["session_user"] != "t03_runtime":
+            raise ServerError("T03 bootstrap requires the dedicated Claw runtime login")
     except Exception as exc:
         raise ServerError("database capabilities are not ready") from exc
 
@@ -325,9 +331,17 @@ def main(
     if any(profile) and not all(profile[:4]):
         raise ServerError("incomplete Factory product lifecycle profile")
     t03_pdf = os.environ.get("FACTORY_CLAW_T03_BOOTSTRAP_PDF")
+    t03_session = os.environ.get("FACTORY_CLAW_T03_BOOTSTRAP_SESSION")
+    if bool(t03_pdf) != bool(t03_session):
+        raise ServerError("incomplete isolated T03 PDF configuration")
+    try:
+        t03_session_id = UUID(t03_session) if t03_session else None
+    except ValueError as exc:
+        raise ServerError("invalid isolated T03 session ID") from exc
     app = build_app(
         settings,
-        **({"t03_pdf_bytes": _read_private_file(Path(t03_pdf), 4_194_304)} if t03_pdf else {}),
+        **({"t03_pdf_bytes": _read_private_file(Path(t03_pdf), 4_194_304),
+            "t03_session_id": t03_session_id} if t03_pdf else {}),
         execution_registry=execution_registry,
         artifact_broker=artifact_broker,
         snapshot_broker=snapshot_broker,

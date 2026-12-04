@@ -1243,7 +1243,7 @@ class PostgresFactoryStore:
         return current
 
     def __init__(self, database_url: str, *, workflow_boundary=None, workflow_root=None, workflow_repository=None,
-                 t03_pdf_bytes: bytes | None = None) -> None:
+                 t03_pdf_bytes: bytes | None = None, t03_session_id: uuid.UUID | None = None) -> None:
         if not database_url:
             raise StoreError("database URL is required")
         self.database_url = database_url
@@ -1255,6 +1255,7 @@ class PostgresFactoryStore:
                 workflow_root, workflow_repository, verify_authority=self._verify_m0_authority
             )
         self.workflow_boundary = workflow_boundary
+        self._t03_session_id = t03_session_id
         self._t03_pdf_sha256 = (
             hashlib.sha256(t03_pdf_bytes).hexdigest()
             if t03_pdf_bytes and t03_pdf_bytes.startswith(b"%PDF-")
@@ -2412,15 +2413,16 @@ class PostgresFactoryStore:
                 "accepted",
                 audit_correlation,
                 {"intent_digest": intake.intent_digest,
-                 **({"t03_pdf_sha256": self._t03_pdf_sha256} if one_shot else {})},
+                 **({"t03_pdf_sha256": self._t03_pdf_sha256,
+                     "t03_session_id": str(self._t03_session_id)} if one_shot else {})},
             )
             if one_shot:
                 authority = intake.m0_authority
                 cursor.execute(
-                    "SELECT factory.consume_t03_pdf_bootstrap(%s,%s,%s,%s,%s,%s,%s,%s)",
+                    "SELECT factory.consume_t03_pdf_bootstrap(%s,%s,%s,%s,%s,%s,%s,%s,%s)",
                     (authority.issuer, authority.scope, authority.expires_at,
                      intake.repository_id, intake.policy_digest,
-                     self._t03_pdf_sha256, intake.intent_digest, task_id),
+                     self._t03_pdf_sha256, intake.intent_digest, task_id, self._t03_session_id),
                 )
                 if not cursor.fetchone()[0]:
                     raise AuthorityError("T03 bootstrap authority is not trusted")
