@@ -207,8 +207,17 @@ class ComposeWorkerFromEnvironmentTests(unittest.TestCase):
                 _settings(), Service(), actors=None,
                 dispatch=None, workspace_releaser=None, selection=None)
 
+    def test_actor_registry_key_must_match_the_selected_actor_id(self):
+        for key, actor in (("worker-01", Actor("other-worker", "worker", WORKER_SCOPES, WORKER.repositories)),
+                           ("reconcile-01", Actor("other-operator", "operator", RECOVERY.scopes, RECOVERY.repositories))):
+            with self.subTest(key=key), self.assertRaisesRegex(WorkerCompositionError, "^worker_actor_unknown$"):
+                compose_worker_from_environment(
+                    _settings(), Service(), actors={**self.actors, key: actor},
+                    dispatch=lambda *arguments: None, workspace_releaser=Releaser(), selection=selection()
+                )
+
     def test_invalid_settings_are_refused_before_composition(self):
-        for changes in ({"worker_lease_seconds": 0}, {"worker_idle_seconds": 0}, {"worker_max_steps": 0},
+        for changes in ({"worker_lease_seconds": 29}, {"worker_lease_seconds": 301}, {"worker_idle_seconds": 0}, {"worker_max_steps": 0},
                         {"worker_repository": ""}, {"worker_id": "bad id"}, {"worker_repository": "*"},
                         {"worker_idle_seconds": True}):
             with self.subTest(changes=changes), self.assertRaisesRegex(

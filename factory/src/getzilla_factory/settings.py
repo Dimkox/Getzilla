@@ -131,7 +131,7 @@ class FactorySettings:
             self.worker_recovery_actor_id
         ):
             raise SettingsError("worker settings name the worker, its repository and its recovery actor together")
-        if type(self.worker_lease_seconds) is not int or not 1 <= self.worker_lease_seconds <= 86_400:
+        if type(self.worker_lease_seconds) is not int or not 30 <= self.worker_lease_seconds <= 300:
             raise SettingsError("invalid worker lease")
         if (
             type(self.worker_idle_seconds) not in {int, float}

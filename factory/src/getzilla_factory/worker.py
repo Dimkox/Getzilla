@@ -289,6 +289,13 @@ def compose_worker_from_environment(
         recovery_actor = actors[settings.worker_recovery_actor_id]
     except (KeyError, TypeError) as exc:
         raise WorkerCompositionError("worker_actor_unknown") from exc
+    if (
+        not isinstance(worker_actor, Actor)
+        or worker_actor.actor_id != settings.worker_id
+        or not isinstance(recovery_actor, Actor)
+        or recovery_actor.actor_id != settings.worker_recovery_actor_id
+    ):
+        raise WorkerCompositionError("worker_actor_unknown")
     return compose_worker(
         service,
         actor=worker_actor,
