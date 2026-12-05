@@ -143,6 +143,8 @@ class WorkspaceSnapshotUnavailable:
     status: str = "unavailable"
     disposition: str = "needs_human"
     reason: str = "fake_runtime_no_git_evidence"
+    # The configuration key that caused the refusal, when a configuration setting caused it.
+    detail: str = ""
 
 
 @dataclass(frozen=True)
@@ -461,6 +463,22 @@ _GIT_ENVIRONMENT = {
 }
 _DIFF_ARGUMENTS = ("diff", "--no-ext-diff", "--no-textconv", "--full-index", "--binary")
 _READ_ONLY_OPERATIONS = frozenset({"status", "diff", "show"})
+MAX_CONFIG_BYTES = 1024 * 1024
+_FILTER_SUFFIXES = (b".clean", b".process")
+_GIT_OFF = frozenset({b"", b"0", b"false", b"no", b"off"})
+
+
+def _configured_program(config: bytes) -> str | None:
+    """The name of the first setting that makes Git start a program in a status read, or None."""
+    for entry in config.split(b"\0"):
+        name, _, value = entry.partition(b"\n")
+        if name.startswith(b"filter.") and name.endswith(_FILTER_SUFFIXES):
+            return name.decode("ascii", "replace").lower()
+        # The broker disables fsmonitor by environment. That setting has an effect only from Git 2.31,
+        # so an older Git would start the hook. Refuse there also.
+        if name == b"core.fsmonitor" and value.strip().lower() not in _GIT_OFF:
+            return "core.fsmonitor"
+    return None
 
 
 class ArtifactAttestationRecorder(Protocol):
@@ -644,7 +662,9 @@ class TrustedGitBroker:
             raise WorkspaceError("git_operation_forbidden")
         return WorkspaceDecision(True, "allowed")
 
-    def _git(self, root: Path, arguments: tuple[str, ...], deadline: float) -> bytes | None:
+    def _git(
+        self, root: Path, arguments: tuple[str, ...], deadline: float, budget: int = MAX_DIFF_BYTES
+    ) -> bytes | None:
         if deadline <= time.monotonic():
             return None
         try:
@@ -662,11 +682,11 @@ class TrustedGitBroker:
                             remaining = deadline - time.monotonic()
                             if remaining <= 0 or not selector.select(remaining):
                                 return None
-                            chunk = os.read(process.stdout.fileno(), min(65536, MAX_DIFF_BYTES + 1 - len(output)))
+                            chunk = os.read(process.stdout.fileno(), min(65536, budget + 1 - len(output)))
                             if not chunk:
                                 break
                             output.extend(chunk)
-                            if len(output) > MAX_DIFF_BYTES:
+                            if len(output) > budget:
                                 return None
                     remaining = deadline - time.monotonic()
                     if remaining <= 0 or process.wait(timeout=remaining) != 0:
@@ -704,6 +724,16 @@ class TrustedGitBroker:
             return WorkspaceSnapshotUnavailable(reason="snapshot_workspace_refused")
         deadline = time.monotonic() + timeout_seconds
         root = workspace.root
+        # A clean filter is a program from the repository configuration that "git status" starts to
+        # compare a file with the index. A filter that returns the committed bytes makes a changed file
+        # look unchanged, so a clean status from such a repository is not evidence. Read the configuration
+        # first: "git status" must not start in a repository that holds such a setting.
+        config = self._git(root, ("config", "--list", "-z"), deadline, budget=MAX_CONFIG_BYTES)
+        if config is None:
+            return WorkspaceSnapshotUnavailable(reason="snapshot_git_unavailable")
+        program = _configured_program(config)
+        if program is not None:
+            return WorkspaceSnapshotUnavailable(reason="snapshot_git_program_configured", detail=program)
         result_head = self._git(root, ("rev-parse", "--verify", "HEAD^{commit}"), deadline)
         status = self._git(root, ("status", "--porcelain=v1", "--untracked=normal"), deadline)
         if result_head is None or status is None:

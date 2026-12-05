@@ -268,6 +268,49 @@ class TrustedGitBrokerTests(Worktree):
             with self.subTest(value=value), self.assertRaisesRegex(WorkspaceError, "snapshot_timeout"):
                 self.broker.snapshot(self.snapshot_request(), timeout_seconds=value)
 
+    def test_filter_settings_refuse_a_snapshot_and_name_the_setting(self):
+        cases = (
+            ("filter.lfs.clean", "git-lfs clean -- %f", "filter.lfs.clean"),
+            ("filter.lfs.process", "git-lfs filter-process", "filter.lfs.process"),
+            ("core.fsmonitor", "true", "core.fsmonitor"),
+            # A smudge filter runs at checkout only. It is not part of a status read: negative control.
+            ("filter.lfs.smudge", "git-lfs smudge -- %f --skip", None),
+        )
+        for key, value, refused in cases:
+            with self.subTest(key=key):
+                git(self.root, "config", key, value)
+                result = self.broker.snapshot(self.snapshot_request(), timeout_seconds=5)
+                if refused is None:
+                    self.assertIsInstance(result, WorkspaceSnapshotV1, result)
+                else:
+                    self.assertReason(result, "snapshot_git_program_configured")
+                    self.assertEqual(result.detail, refused)
+                git(self.root, "config", "--unset", key)
+
+    def test_filter_from_an_included_configuration_file_is_refused(self):
+        included = Path(self.temp.name) / "included"
+        included.write_text('[filter "inc"]\n\tclean = some-program\n', encoding="utf-8")
+        git(self.root, "config", "include.path", str(included))
+        refused = self.broker.snapshot(self.snapshot_request(), timeout_seconds=5)
+        self.assertReason(refused, "snapshot_git_program_configured")
+        self.assertEqual(refused.detail, "filter.inc.clean")
+
+    @unittest.skipIf(os.name == "nt", "the filter is a shell program")
+    def test_filter_that_hides_a_change_does_not_produce_a_snapshot(self):
+        tool = self.root / "tool.sh"
+        tool.write_bytes(b'#!/bin/sh\nprintf "input\\n"\n')
+        tool.chmod(0o755)
+        (self.root / ".gitattributes").write_text("input.txt filter=lie\n", encoding="utf-8")
+        git(self.root, "add", ".gitattributes", "tool.sh")
+        git(self.root, "commit", "-q", "-m", "attributes")
+        # Same byte count as the committed content: Git must convert the file to compare it.
+        (self.root / "input.txt").write_bytes(b"inpuT\n")
+        git(self.root, "config", "filter.lie.clean", str(tool))
+        self.assertEqual(git(self.root, "status", "--porcelain=v1"), b"")
+        refused = self.broker.snapshot(self.snapshot_request(), timeout_seconds=5)
+        self.assertReason(refused, "snapshot_git_program_configured")
+        self.assertEqual(refused.detail, "filter.lie.clean")
+
     def test_only_read_only_git_operations_are_allowed(self):
         self.assertTrue(self.broker.perform(HANDLE, "status").allowed)
         for operation in ("push", "fetch", "remote", "pr", "merge", "tag"):
