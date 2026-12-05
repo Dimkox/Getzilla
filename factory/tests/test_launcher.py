@@ -677,6 +677,10 @@ class UnitTemplateTests(unittest.TestCase):
         self.assertNotIn("RuntimeDirectory=", worker)
         self.assertIn("getzilla_factory.server", server)
         self.assertIn("run-worker", worker)
+        # Without the package of the release tree the worker can not read the graph and stays idle.
+        self.assertIn("Environment=PYTHONPATH=/opt/getzilla-factory/current/repository/.getzilla\n", worker)
+        self.assertIn("After=network.target getzilla-factory.service\n", worker)
+        self.assertIn("Wants=getzilla-factory.service\n", worker)
         for unit in (server, worker):
             self.assertIn("ProtectHome=true", unit)
             self.assertIn("IPAddressDeny=any", unit)
