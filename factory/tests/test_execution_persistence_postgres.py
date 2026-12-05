@@ -966,10 +966,11 @@ class ExecutionPersistencePostgresTests(unittest.TestCase):
             return service.heartbeat(execution.lease, actor=worker, now=NOW)
 
         attempt = self.store.open_attempt_id(execution.lease)
-        token = "regular-dispatch-worker-token-0000"
-        with TestClient(create_app(service, Authenticator({token: worker}), execution_enabled=True)) as client:
+        # A generated value: the changed-file secret scan reads a literal as a committed secret.
+        bearer = "regular-dispatch-worker-" + uuid.uuid4().hex
+        with TestClient(create_app(service, Authenticator({bearer: worker}), execution_enabled=True)) as client:
             dispatch = LocalWriterDispatch(
-                service, actor=worker, profile=profile, runtime=runtime, admit=ResultPoster(client, token),
+                service, actor=worker, profile=profile, runtime=runtime, admit=ResultPoster(client, bearer),
                 pulse_seconds=1.0,
                 janitor=WorkspaceJanitor(profile.runtime_root, runtime.workspace, repository=profile.repository_root),
             )
