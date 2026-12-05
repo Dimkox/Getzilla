@@ -1,3 +1,6 @@
+# Own project name: the deployment .env sets COMPOSE_PROJECT_NAME=adaptive-trust-ci, and the EXIT trap
+# of `make trust-ci-postgres-test` removes the orphans of the project (#766).
+name: adaptive-trust-ci-test
 services:
   postgres-test:
     image: ${TRUST_CI_POSTGRES_IMAGE:?set immutable postgres image name@sha256 digest}
