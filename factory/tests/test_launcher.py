@@ -623,5 +623,22 @@ class WriterIsolationTests(TemporaryRoot):
                 self.assertNotIn(private_path, given.parents)
 
 
+class UnitTemplateTests(unittest.TestCase):
+    """The server listens on the control socket, the worker only connects to it."""
+
+    def test_only_the_server_unit_owns_the_socket_directory(self):
+        runtime = Path(launcher.__file__).resolve().parents[2] / "runtime"
+        server = (runtime / "getzilla-factory.service.in").read_text(encoding="utf-8")
+        worker = (runtime / "getzilla-factory-worker.service.in").read_text(encoding="utf-8")
+        self.assertIn("RuntimeDirectory=getzilla-factory\n", server)
+        self.assertNotIn("RuntimeDirectory=", worker)
+        self.assertIn("getzilla_factory.server", server)
+        self.assertIn("run-worker", worker)
+        for unit in (server, worker):
+            self.assertIn("ProtectHome=true", unit)
+            self.assertIn("IPAddressDeny=any", unit)
+            self.assertNotIn("/home/", unit.replace("outside /home", ""))
+
+
 if __name__ == "__main__":
     unittest.main()

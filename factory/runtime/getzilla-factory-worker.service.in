@@ -12,9 +12,9 @@ UMask=0077
 StateDirectory=getzilla-factory
 StateDirectoryMode=0700
 WorkingDirectory=/var/lib/getzilla-factory
-# The parent of the control socket. The worker process holds the socket; the writer process never gets it.
-RuntimeDirectory=getzilla-factory
-RuntimeDirectoryMode=0750
+# The worker is a client of the control socket. The server unit owns the directory of the socket
+# (its RuntimeDirectory); this unit does not declare it, so a stop or a restart of the worker keeps
+# the socket of the server.
 ExecStart=/opt/getzilla-factory/current/venv/bin/getzilla-factory run-worker
 Environment=PYTHONDONTWRITEBYTECODE=1
 Environment=PYTHONUNBUFFERED=1
