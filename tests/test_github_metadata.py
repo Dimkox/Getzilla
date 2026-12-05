@@ -171,7 +171,7 @@ class MetadataTests(unittest.TestCase):
         self.assertEqual(command[-1], str(ROOT / '.getzilla'))
         self.assertIn('from getzilla.github_metadata import _worker_main', command[-2])
         # The worker removes the variable that the system adds, before it loads the package.
-        self.assertTrue(command[-2].startswith('import os;os.unsetenv("__CF_USER_TEXT_ENCODING");'))
+        self.assertTrue(command[-2].startswith('import os;os.environ.pop("__CF_USER_TEXT_ENCODING",None);'))
         with patch.object(self.module, 'os', SimpleNamespace(name='nt')), patch.object(self.module.subprocess, 'Popen') as launch:
             with self.assertRaises(self.module.MetadataUnavailable):
                 self.module.AnonymousGitHubMetadata('o/r').repository()
