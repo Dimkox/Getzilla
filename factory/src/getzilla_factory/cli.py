@@ -123,7 +123,7 @@ def main(argv: list[str] | None = None, *, worker_process=None) -> int:
             try:
                 worker_process = worker_from_environment()
             except (LauncherError, SettingsError) as exc:
-                raise SystemExit(f"run-worker refused: {exc}")
+                parser.error(f"run-worker requires trusted worker composition from the environment: {exc}")
         if not isinstance(worker_process, WorkerProcess):
             parser.error("run-worker requires trusted worker composition")
         return run_worker_foreground(worker_process)

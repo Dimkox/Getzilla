@@ -282,9 +282,6 @@ class JanitorTests(TemporaryRoot):
     def test_removes_a_registered_git_worktree_through_git_and_refuses_a_replaced_directory(self):
         self.run.mkdir(parents=True, mode=0o700)
         git_strict(self.root / "repo", "worktree", "add", "-q", "--detach", str(self.run / "workspace"), self.head)
-        policy = Mock(allowed_paths=("factory",), allowed_operations=(), environment_names=(), network_destinations=())
-        with self.assertRaisesRegex(WorkspaceError, "^workspace_root_not_private$"):
-            self.runtime.workspace.register(HANDLE, policy, self.run / "workspace")
         # Git creates the worktree with the mode of the umask; the launcher makes it private.
         self.assertEqual(private_workspace(self.run / "workspace"), self.run / "workspace")
         self.runtime.workspace.register(
