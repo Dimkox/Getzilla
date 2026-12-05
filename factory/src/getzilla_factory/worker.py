@@ -252,3 +252,61 @@ def compose_worker(
     except ValueError as exc:
         raise WorkerCompositionError("recovery_actor_required") from exc
     return WorkerProcess(worker, recovery, dispatch)
+
+
+
+
+# --- Worker that the settings describe -----------------------------------------------------------
+def compose_worker_from_environment(
+    settings,
+    service,
+    *,
+    actors,
+    dispatch,
+    workspace_releaser,
+    selection,
+    role: RunRole = RunRole.WRITER,
+    clock=None,
+) -> WorkerProcess:
+    """Compose the worker that ``FactorySettings`` describes, or refuse.
+
+    The settings name the worker actor and the recovery actor by their identifier in the actor
+    file. The composition refuses a name that the actor file does not hold, so an unknown name
+    cannot select an actor with wider scopes. ``dispatch``, ``workspace_releaser`` and
+    ``selection`` stay arguments of the trusted parent: the environment does not select a
+    provider, a plan, or code that runs outside the process.
+    """
+    from .settings import SettingsError
+
+    if settings.execution_enabled is not True:
+        raise WorkerCompositionError("execution_disabled")
+    try:
+        settings.validate_worker()
+    except SettingsError as exc:
+        raise WorkerCompositionError("worker_settings_invalid") from exc
+    try:
+        worker_actor = actors[settings.worker_id]
+        recovery_actor = actors[settings.worker_recovery_actor_id]
+    except (KeyError, TypeError) as exc:
+        raise WorkerCompositionError("worker_actor_unknown") from exc
+    if (
+        not isinstance(worker_actor, Actor)
+        or worker_actor.actor_id != settings.worker_id
+        or not isinstance(recovery_actor, Actor)
+        or recovery_actor.actor_id != settings.worker_recovery_actor_id
+    ):
+        raise WorkerCompositionError("worker_actor_unknown")
+    return compose_worker(
+        service,
+        actor=worker_actor,
+        repository=settings.worker_repository,
+        recovery_actor=recovery_actor,
+        workspace_releaser=workspace_releaser,
+        dispatch=dispatch,
+        selection=selection,
+        role=role,
+        lease_seconds=settings.worker_lease_seconds,
+        idle_seconds=settings.worker_idle_seconds,
+        max_steps=settings.worker_max_steps,
+        clock=clock,
+    )
