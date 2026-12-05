@@ -93,13 +93,20 @@ class CorrespondingSourceTamperTests(unittest.TestCase):
 
     def test_change_outside_the_composition_keeps_the_pin(self):
         from getzilla.security_inventory import collect_inventory
-        document = self.copy / 'AGENTS.md'
-        original = document.read_bytes()
-        try:
-            document.write_bytes(original + b'\nAn unrelated change.\n')
-            self.assertIn('corresponding_sources', collect_inventory(self.copy))
-        finally:
-            document.write_bytes(original)
+        # The pin covers the composition only: a change to any other file needs no new review (GZDEV-340).
+        for name in ('factory/pyproject.toml', 'factory/runtime/build_offline_release.py', 'AGENTS.md'):
+            target = self.copy / name
+            original = target.read_bytes()
+            for action in ('change', 'remove'):
+                with self.subTest(path=name, action=action):
+                    try:
+                        if action == 'remove':
+                            target.unlink()
+                        else:
+                            target.write_bytes(original + b'\n# a change outside the composition\n')
+                        self.assertIn('corresponding_sources', collect_inventory(self.copy))
+                    finally:
+                        target.write_bytes(original)
 
     def test_change_inside_the_composition_refuses(self):
         lock = self.copy / 'factory/uv.lock'
@@ -120,10 +127,8 @@ class CorrespondingSourceTamperTests(unittest.TestCase):
                  LEGAL + 'certifi-2026.10.19-index.json',
                  LEGAL + 'vendor/certifi-2026.10.19/pyproject.toml',
                  LEGAL + 'vendor/psycopg-3.3.4/pyproject.toml',
-                 'factory/uv.lock', 'factory/pyproject.toml',
+                 'factory/uv.lock',
                  'factory/runtime/runtime-wheels-linux-x86_64-cpython312.json',
-                 'factory/runtime/build_offline_release.py',
-                 '.github/workflows/getzilla.yml',
                  '.getzilla/getzilla/security_corresponding_source.py']
         for name in paths:
             target = self.copy / name
@@ -141,7 +146,7 @@ class CorrespondingSourceTamperTests(unittest.TestCase):
                         target.write_bytes(original)
                         target.chmod(original_mode)
 
-    def test_membership_modes_links_and_unrelated_inputs_refuse(self):
+    def test_membership_modes_and_links_refuse_and_unrelated_inputs_pass(self):
         import os
         from getzilla.security_corresponding_source import LEGAL
         target = self.copy / (LEGAL + 'vendor/certifi-2026.10.19/pyproject.toml')
@@ -171,7 +176,12 @@ class CorrespondingSourceTamperTests(unittest.TestCase):
                     else:
                         extra = self.copy / 'factory/runtime/new-launcher.py'
                         extra.write_text("exec(open('.getzilla/config/license-exception-inputs/factory-source-delivery-v1/vendor/certifi-2026.10.19/setup.py').read())\n")
-                    result = self.assert_refused()
+                    if action in ('unrelated-manifest', 'new-launcher'):
+                        # Files outside the composition take no part in the review of the retained sources (GZDEV-340).
+                        result = collect_inventory(self.copy)
+                        self.assertIn('corresponding_sources', result)
+                    else:
+                        result = self.assert_refused()
                     if action == 'unrelated-manifest':
                         self.assertIn('unrelated/pyproject.toml', {g['path'] for g in result['gaps'] if g['code'] == 'unresolved-dependency'})
                 finally:
