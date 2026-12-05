@@ -11,13 +11,17 @@ import sys
 import tempfile
 import time
 import unittest
+from unittest import mock
 from unittest.mock import Mock, call, patch
 from uuid import uuid4
 
 from getzilla_factory.contracts import canonical_digest
 from getzilla_factory.execution_contracts import ExecutionSelectionV1, TaskPacketV1
+from getzilla_factory import launcher
 from getzilla_factory.launcher import (
     LauncherError,
+    LOCAL_WRITER_ADAPTER_ID,
+    LOCAL_WRITER_PROVIDER_ID,
     LocalWriterDispatch,
     WorkspaceJanitor,
     anchor_result,
@@ -85,6 +89,7 @@ def profile_data(root: Path, **changes):
     prompt.chmod(0o600)
     selected = selection()
     selected["prompt_template_digest"] = hashlib.sha256(PROMPT.encode()).hexdigest()
+    selected["provider"].update(provider_id=LOCAL_WRITER_PROVIDER_ID, adapter_id=LOCAL_WRITER_ADAPTER_ID)
     data = {
         "schema_version": 1,
         "selection": selected,
@@ -154,6 +159,11 @@ class ProfileTests(TemporaryRoot):
         refuse({"policy_version": "a" * 129}, "worker_policy_version_invalid")
         refuse({"policy_version": "line\nbreak"}, "worker_policy_version_invalid")
         refuse({"selection": {"provider": {}}}, "worker_selection_invalid")
+        # Zero cost and zero tokens hold only for the local writer that calls no model.
+        base = profile_data(self.root)["selection"]
+        for field, value in (("provider_id", "codex"), ("adapter_id", "adaptive-factory.codex")):
+            model = {**base, "provider": {**base["provider"], field: value}}
+            refuse({"selection": model}, "provider_not_local_writer")
         other = self.root / "another-prompt.txt"
         other.write_text("another text", encoding="utf-8")
         other.chmod(0o600)
@@ -282,15 +292,29 @@ class JanitorTests(TemporaryRoot):
     def test_removes_a_registered_git_worktree_through_git_and_refuses_a_replaced_directory(self):
         self.run.mkdir(parents=True, mode=0o700)
         git_strict(self.root / "repo", "worktree", "add", "-q", "--detach", str(self.run / "workspace"), self.head)
+        (self.run / "result.json").write_text(json.dumps({"status": "checks_failed"}))
         # Git creates the worktree with the mode of the umask; the launcher makes it private.
         self.assertEqual(private_workspace(self.run / "workspace"), self.run / "workspace")
         self.runtime.workspace.register(
             HANDLE, Mock(allowed_paths=("factory",), allowed_operations=(), environment_names=(),
                          network_destinations=()),
             self.run / "workspace")
-        self.assertEqual(self.janitor.release(HANDLE, timeout_seconds=5.0), WorkspaceReleaseOutcome("released"))
+        calls = []
+        original = launcher._git
+
+        def recording(repository, *arguments, **keywords):
+            calls.append((arguments, keywords))
+            return original(repository, *arguments, **keywords)
+
+        with patch("getzilla_factory.launcher._git", recording):
+            self.assertEqual(self.janitor.release(HANDLE, timeout_seconds=5.0), WorkspaceReleaseOutcome("released"))
         self.assertFalse(self.run.exists())
         self.assertEqual(git(self.root / "repo", "worktree", "list", "--porcelain").count("worktree "), 1)
+        # The one Git call of the release goes through the guarded call: no hook, no fsmonitor, a clean
+        # environment, and the time that the release has left.
+        self.assertEqual(calls, [(("worktree", "remove", "--force", str(self.run / "workspace")),
+                                  {"timeout": mock.ANY})])
+        self.assertLessEqual(calls[0][1]["timeout"], 5.0)
         self.assertEqual(self.runtime.workspace.release(HANDLE, timeout_seconds=5.0),
                          WorkspaceReleaseOutcome("already_absent"))
         other = WorkspaceHandle(TASK, str(uuid4()), "other")
@@ -491,6 +515,36 @@ class DispatchTests(TemporaryRoot):
         narrow = replace(ACTOR, scopes=frozenset(ACTOR.scopes - {"task:budget"}))
         with self.assertRaisesRegex(LauncherError, "^worker_budget_scope_required$"):
             self.dispatch(actor=narrow)
+
+    def test_a_renewal_that_does_not_stop_ends_the_dispatch_before_the_result_is_offered(self):
+        import threading
+
+        entered, gate = threading.Event(), threading.Event()
+        self.addCleanup(gate.set)
+
+        def renew():
+            # The main thread renews directly; only the renewal of the pulse thread blocks.
+            if threading.current_thread() is threading.main_thread():
+                return LEASE
+            entered.set()
+            gate.wait(30)
+            return LEASE
+
+        written = FakeWriter.run
+
+        def slow(inner, packet, prompt):
+            time.sleep(0.3)
+            return written(inner, packet, prompt)
+
+        with patch.object(FakeWriter, "commit", self.orphan), patch.object(FakeWriter, "run", slow):
+            dispatch = self.dispatch(pulse_seconds=0.05)
+            with patch.object(launcher, "RENEWAL_STOP_SECONDS", 0.2):
+                dispatch(EXECUTION, PACKET, renew)
+        self.assertTrue(entered.wait(5))
+        # A renewal never runs next to the steps of the main thread: the dispatch ends first.
+        self.assertEqual(dispatch.last_error, "TimeoutError: lease renewal did not stop")
+        self.assertEqual(self.admit.call_args_list, [])
+        self.assertEqual(git(self.root / "repo", "rev-parse", "-q", "--verify", REF), "")
 
     def test_the_lease_is_renewed_while_the_writer_runs(self):
         renew = Mock(return_value=LEASE)

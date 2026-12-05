@@ -49,6 +49,10 @@ MAX_PROFILE_BYTES = 65_536
 MAX_PROMPT_BYTES = 262_144
 ROLES = frozenset({"reader", "writer"})
 RELEASE_TIMEOUT_SECONDS = 5.0
+RENEWAL_STOP_SECONDS = 5.0
+# The only provider whose usage is zero by construction: a local writer that calls no model.
+LOCAL_WRITER_PROVIDER_ID = "local-writer"
+LOCAL_WRITER_ADAPTER_ID = "getzilla-factory.local-writer"
 RESULT_REF_PREFIX = "refs/getzilla-factory/results/"
 # Outside refs/heads: the ref is not pushed, not merged and not listed as a branch by a client.
 RESULT_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}")
@@ -112,6 +116,10 @@ def load_worker_profile(path: Path) -> WorkerProfile:
     except (ValueError, TypeError, KeyError) as exc:
         raise LauncherError("worker_selection_invalid") from exc
     provider = selection.provider
+    # The dispatch records zero cost and zero tokens. That is true only for the local writer that calls
+    # no model, so no other provider can be composed through this launcher.
+    if provider.provider_id != LOCAL_WRITER_PROVIDER_ID or provider.adapter_id != LOCAL_WRITER_ADAPTER_ID:
+        raise LauncherError("provider_not_local_writer")
     # The conformance states exactly the profile that the operator holds; nothing is observed at run time.
     conformance = AdapterConformance(
         provider_id=provider.provider_id,
@@ -221,12 +229,14 @@ def private_workspace(path: Path) -> Path:
     return path
 
 
-def _git(repository: Path, *arguments: str) -> bytes:
+def _git(repository: Path, *arguments: str, timeout: float = 30) -> bytes:
+    """Run Git without the configuration of any working copy: no hook, no fsmonitor, a clean environment."""
     environment = {name: value for name, value in os.environ.items() if not name.startswith("GIT_")}
     environment.update(GIT_TERMINAL_PROMPT="0", GIT_CONFIG_NOSYSTEM="1")
     return subprocess.run(
         ["git", "-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false", *arguments],
-        cwd=repository, env=environment, stdin=subprocess.DEVNULL, check=True, capture_output=True, timeout=30,
+        cwd=repository, env=environment, stdin=subprocess.DEVNULL, check=True, capture_output=True,
+        timeout=timeout,
     ).stdout
 
 
@@ -329,12 +339,9 @@ class WorkspaceJanitor:
             if remaining <= 0:
                 raise TimeoutError("workspace release margin exhausted")
             try:
-                subprocess.run(
-                    ["git", "-C", str(self.repository), "worktree", "remove", "--force", str(workspace)],
-                    stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                    timeout=remaining, check=False,
-                )
-            except (OSError, subprocess.SubprocessError):
+                _git(self.repository, "worktree", "remove", "--force", str(workspace), timeout=remaining)
+            except (OSError, subprocess.SubprocessError, WorkspaceError):
+                # The directory is removed below either way; Git forgets the worktree at the next prune.
                 pass
         try:
             shutil.rmtree(run)
@@ -353,6 +360,7 @@ class _Pulse:
         self.seconds = seconds
         self.lease: LeaseGrant | None = None
         self._stop = threading.Event()
+        self._thread = threading.Thread(target=self._loop, daemon=True)
 
     def _loop(self):
         while not self._stop.wait(self.seconds):
@@ -362,11 +370,15 @@ class _Pulse:
                 return
 
     def __enter__(self):
-        threading.Thread(target=self._loop, daemon=True).start()
+        self._thread.start()
         return self
 
     def __exit__(self, *_exception):
         self._stop.set()
+        # A renewal never runs next to the steps of the main thread: both use the lease of the run.
+        self._thread.join(RENEWAL_STOP_SECONDS)
+        if self._thread.is_alive():
+            raise TimeoutError("lease renewal did not stop")
         return False
 
 
