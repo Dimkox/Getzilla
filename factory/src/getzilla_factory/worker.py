@@ -183,3 +183,72 @@ def run_worker_foreground(process: WorkerProcess) -> int:
             cleanup.callback(signal.signal, signum, previous)
         process.run(stop_event)
     return 0
+
+
+# --- Trusted composition -----------------------------------------------------------------------
+WORKER_SCOPES = frozenset({"task:claim", "task:execute", "task:heartbeat", "task:release"})
+
+
+class WorkerCompositionError(ValueError):
+    """The launcher was asked to compose a worker from parts that cannot be trusted."""
+
+
+def compose_worker(
+    service: FactoryService,
+    *,
+    actor: Actor,
+    repository: str,
+    recovery_actor: Actor,
+    workspace_releaser,
+    dispatch: Callable[[ExecutionGrant, TaskPacketV1, Callable[[], LeaseGrant]], None],
+    selection: ExecutionSelectionV1 | Mapping,
+    role: RunRole = RunRole.WRITER,
+    lease_seconds: int = 300,
+    idle_seconds: float = 1,
+    max_steps: int = 32,
+    clock: Callable[[], datetime] | None = None,
+) -> WorkerProcess:
+    """Compose the production worker from trusted parts, or refuse before anything runs.
+
+    A trusted launcher calls this and hands the result to ``getzilla-factory run-worker``. The
+    function refuses, before any cycle runs, a service without an execution registry, a service
+    that still holds a fake broker of this package, a worker actor that lacks a scope or holds the
+    wildcard repository, and parts that are not usable. It grants nothing: each claim, packet and
+    result keeps its own check in the service and in the store.
+    """
+    from .service import AuthorizationError
+    from .workspace import FakeGitBroker, FakeWorkspaceBroker
+
+    registry = getattr(service, "execution_registry", None)
+    if not callable(getattr(registry, "resolve", None)):
+        raise WorkerCompositionError("execution_disabled")
+    for name, method in (("artifact_broker", "attest_artifact"), ("snapshot_broker", "snapshot")):
+        broker = getattr(service, name, None)
+        if isinstance(broker, (FakeWorkspaceBroker, FakeGitBroker)):
+            raise WorkerCompositionError("fake_broker_forbidden")
+        if not callable(getattr(broker, method, None)):
+            raise WorkerCompositionError("execution_broker_required")
+    if not isinstance(actor, Actor) or actor.kind != "worker" or not WORKER_SCOPES <= actor.scopes:
+        raise WorkerCompositionError("worker_scopes_required")
+    if "*" in actor.repositories or repository not in actor.repositories:
+        raise WorkerCompositionError("worker_repository_required")
+    try:
+        FactoryService.require_heartbeat_scope(actor, repository)
+    except AuthorizationError as exc:
+        raise WorkerCompositionError("heartbeat_scope_required") from exc
+    if type(lease_seconds) is not int or not 30 <= lease_seconds <= 300:
+        raise WorkerCompositionError("lease_seconds_invalid")
+    if not callable(dispatch):
+        raise WorkerCompositionError("dispatch_required")
+    if not callable(getattr(workspace_releaser, "release", None)):
+        raise WorkerCompositionError("workspace_releaser_required")
+    options = {"clock": clock} if clock is not None else {}
+    worker = FactoryWorker(
+        service, actor=actor, repository=repository, role=role, selection=selection,
+        lease_seconds=lease_seconds, idle_seconds=idle_seconds, max_steps=max_steps, **options,
+    )
+    try:
+        recovery = ExecutionRecovery(service.store, workspace_releaser, recovery_actor)
+    except ValueError as exc:
+        raise WorkerCompositionError("recovery_actor_required") from exc
+    return WorkerProcess(worker, recovery, dispatch)
