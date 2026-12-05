@@ -6,8 +6,10 @@ import os
 from pathlib import Path, PurePosixPath
 import re
 import selectors
+import shutil
 import stat
 import subprocess
+import tempfile
 import time
 from typing import Callable, Literal, Mapping, Protocol
 
@@ -143,8 +145,6 @@ class WorkspaceSnapshotUnavailable:
     status: str = "unavailable"
     disposition: str = "needs_human"
     reason: str = "fake_runtime_no_git_evidence"
-    # The configuration key that caused the refusal, when a configuration setting caused it.
-    detail: str = ""
 
 
 @dataclass(frozen=True)
@@ -463,22 +463,9 @@ _GIT_ENVIRONMENT = {
 }
 _DIFF_ARGUMENTS = ("diff", "--no-ext-diff", "--no-textconv", "--full-index", "--binary")
 _READ_ONLY_OPERATIONS = frozenset({"status", "diff", "show"})
-MAX_CONFIG_BYTES = 1024 * 1024
-_FILTER_SUFFIXES = (b".clean", b".process")
-_GIT_OFF = frozenset({b"", b"0", b"false", b"no", b"off"})
-
-
-def _configured_program(config: bytes) -> str | None:
-    """The name of the first setting that makes Git start a program in a status read, or None."""
-    for entry in config.split(b"\0"):
-        name, _, value = entry.partition(b"\n")
-        if name.startswith(b"filter.") and name.endswith(_FILTER_SUFFIXES):
-            return name.decode("ascii", "replace").lower()
-        # The broker disables fsmonitor by environment. That setting has an effect only from Git 2.31,
-        # so an older Git would start the hook. Refuse there also.
-        if name == b"core.fsmonitor" and value.strip().lower() not in _GIT_OFF:
-            return "core.fsmonitor"
-    return None
+MAX_PATH_BYTES = 65536
+MAX_INDEX_BYTES = 512 * 1024 * 1024
+_PRIVATE_GIT_DIRECTORY = "getzilla-broker-git-"
 
 
 class ArtifactAttestationRecorder(Protocol):
@@ -663,7 +650,12 @@ class TrustedGitBroker:
         return WorkspaceDecision(True, "allowed")
 
     def _git(
-        self, root: Path, arguments: tuple[str, ...], deadline: float, budget: int = MAX_DIFF_BYTES
+        self,
+        root: Path,
+        arguments: tuple[str, ...],
+        deadline: float,
+        budget: int = MAX_DIFF_BYTES,
+        environment: dict[str, str] | None = None,
     ) -> bytes | None:
         if deadline <= time.monotonic():
             return None
@@ -672,7 +664,7 @@ class TrustedGitBroker:
                 ["git", "--no-optional-locks", "-C", str(root), *arguments],
                 stdout=subprocess.PIPE,
                 stderr=subprocess.DEVNULL,
-                env=_GIT_ENVIRONMENT,
+                env=_GIT_ENVIRONMENT if environment is None else environment,
             ) as process:
                 try:
                     output = bytearray()
@@ -697,6 +689,90 @@ class TrustedGitBroker:
                         process.kill()
         except (OSError, subprocess.TimeoutExpired):
             return None
+
+    def _private_git(self, root: Path, head: str, deadline: float) -> tuple[dict[str, str], str] | None:
+        """A Git directory that the broker owns for the reads of a snapshot, or None.
+
+        The worker owns the configuration of the worktree repository and can change it between two
+        reads. A program in it (a clean filter, fsmonitor) runs in "git status" and decides what
+        "clean" means. Git reads here only the configuration that this method writes. The result
+        commit, a copy of the index and the objects come from the worktree; nothing there is changed.
+        """
+        located = self._git(
+            root, ("rev-parse", "--git-path", "index", "--git-path", "objects"), deadline, budget=MAX_PATH_BYTES
+        )
+        if located is None or deadline <= time.monotonic():
+            return None
+        paths = located.decode("utf-8", "surrogateescape").splitlines()
+        if len(paths) != 2 or not all(paths):
+            return None
+        index, objects = (Path(path) if Path(path).is_absolute() else root / path for path in paths)
+        directory = Path(tempfile.mkdtemp(prefix=_PRIVATE_GIT_DIRECTORY))
+        try:
+            (directory / "refs").mkdir(mode=0o700)
+            (directory / "objects" / "info").mkdir(mode=0o700, parents=True)
+            (directory / "HEAD").write_text(head + "\n", encoding="ascii")
+            (directory / "config").write_text("[core]\n\tbare = false\n\tfsmonitor = false\n", encoding="ascii")
+            (directory / "objects" / "info" / "alternates").write_bytes(os.fsencode(objects) + b"\n")
+            # A split index refers to its shared parts by name; a shallow clone needs its boundary.
+            copies = [(index, "index"), *((path, path.name) for path in sorted(index.parent.glob("sharedindex.*")))]
+            shallow = index.parent / "shallow"
+            if shallow.is_file():
+                copies.append((shallow, "shallow"))
+            for origin, name in copies:
+                with open(origin, "rb") as stream:
+                    content = stream.read(MAX_INDEX_BYTES + 1)
+                if len(content) > MAX_INDEX_BYTES:
+                    raise OSError("index above bound")
+                (directory / name).write_bytes(content)
+        except (OSError, ValueError):
+            shutil.rmtree(directory, ignore_errors=True)
+            return None
+        return dict(_GIT_ENVIRONMENT, GIT_DIR=directory, GIT_WORK_TREE=str(root)), directory
+
+    def _snapshot_from(
+        self,
+        request: WorkspaceSnapshotRequest,
+        workspace_root: Path,
+        head: str,
+        environment: dict[str, str],
+        deadline: float,
+    ) -> WorkspaceSnapshotV1 | WorkspaceSnapshotUnavailable:
+        status = self._git(
+            workspace_root, ("status", "--porcelain=v1", "--untracked=normal"), deadline, environment=environment
+        )
+        if status is None:
+            return WorkspaceSnapshotUnavailable(reason="snapshot_git_unavailable")
+        # A result that is not committed cannot be evidenced by a commit.
+        if status.strip():
+            return WorkspaceSnapshotUnavailable(reason="snapshot_dirty_workspace")
+        contains = self._git(
+            workspace_root,
+            ("merge-base", "--is-ancestor", request.input_head_sha, head),
+            deadline,
+            environment=environment,
+        )
+        if contains is None:
+            return WorkspaceSnapshotUnavailable(reason="snapshot_input_not_ancestor")
+        diff = self._git(workspace_root, (*_DIFF_ARGUMENTS, request.input_head_sha, head), deadline, environment=environment)
+        if diff is None or len(diff) > MAX_DIFF_BYTES:
+            return WorkspaceSnapshotUnavailable(reason="snapshot_diff_unavailable")
+        lines = diff.count(b"\n") + (1 if diff and not diff.endswith(b"\n") else 0)
+        if lines > MAX_DIFF_LINES:
+            return WorkspaceSnapshotUnavailable(reason="snapshot_diff_unavailable")
+        try:
+            return WorkspaceSnapshotV1.from_facts({
+                "contract_version": 1,
+                "repository_id": request.repository_id,
+                "workspace_handle": request.workspace_handle,
+                "input_head_sha": request.input_head_sha,
+                "result_head_sha": head,
+                "diff_digest": hashlib.sha256(diff).hexdigest(),
+                "diff_lines": lines,
+                "source": "trusted_git_broker",
+            })
+        except WorkspaceError:
+            return WorkspaceSnapshotUnavailable(reason="snapshot_request_refused")
 
     def snapshot(
         self,
@@ -724,45 +800,17 @@ class TrustedGitBroker:
             return WorkspaceSnapshotUnavailable(reason="snapshot_workspace_refused")
         deadline = time.monotonic() + timeout_seconds
         root = workspace.root
-        # A clean filter is a program from the repository configuration that "git status" starts to
-        # compare a file with the index. A filter that returns the committed bytes makes a changed file
-        # look unchanged, so a clean status from such a repository is not evidence. Read the configuration
-        # first: "git status" must not start in a repository that holds such a setting.
-        config = self._git(root, ("config", "--list", "-z"), deadline, budget=MAX_CONFIG_BYTES)
-        if config is None:
-            return WorkspaceSnapshotUnavailable(reason="snapshot_git_unavailable")
-        program = _configured_program(config)
-        if program is not None:
-            return WorkspaceSnapshotUnavailable(reason="snapshot_git_program_configured", detail=program)
         result_head = self._git(root, ("rev-parse", "--verify", "HEAD^{commit}"), deadline)
-        status = self._git(root, ("status", "--porcelain=v1", "--untracked=normal"), deadline)
-        if result_head is None or status is None:
+        if result_head is None or deadline <= time.monotonic():
             return WorkspaceSnapshotUnavailable(reason="snapshot_git_unavailable")
-        # A result that is not committed cannot be evidenced by a commit.
-        if status.strip():
-            return WorkspaceSnapshotUnavailable(reason="snapshot_dirty_workspace")
         head = result_head.decode("ascii", "strict").strip()
-        contains = self._git(root, ("merge-base", "--is-ancestor", request.input_head_sha, head), deadline)
-        if contains is None:
-            return WorkspaceSnapshotUnavailable(reason="snapshot_input_not_ancestor")
-        diff = self._git(root, (*_DIFF_ARGUMENTS, request.input_head_sha, head), deadline)
-        if diff is None or len(diff) > MAX_DIFF_BYTES:
-            return WorkspaceSnapshotUnavailable(reason="snapshot_diff_unavailable")
-        lines = diff.count(b"\n") + (1 if diff and not diff.endswith(b"\n") else 0)
-        if lines > MAX_DIFF_LINES:
-            return WorkspaceSnapshotUnavailable(reason="snapshot_diff_unavailable")
+        if not _HEX40.fullmatch(head):
+            return WorkspaceSnapshotUnavailable(reason="snapshot_git_unavailable")
+        private = self._private_git(root, head, deadline)
+        if private is None:
+            return WorkspaceSnapshotUnavailable(reason="snapshot_git_unavailable")
+        environment, directory = private
         try:
-            return WorkspaceSnapshotV1.from_facts(
-                {
-                    "contract_version": 1,
-                    "repository_id": request.repository_id,
-                    "workspace_handle": request.workspace_handle,
-                    "input_head_sha": request.input_head_sha,
-                    "result_head_sha": head,
-                    "diff_digest": hashlib.sha256(diff).hexdigest(),
-                    "diff_lines": lines,
-                    "source": "trusted_git_broker",
-                }
-            )
-        except WorkspaceError:
-            return WorkspaceSnapshotUnavailable(reason="snapshot_request_refused")
+            return self._snapshot_from(request, root, head, environment, deadline)
+        finally:
+            shutil.rmtree(directory, ignore_errors=True)
