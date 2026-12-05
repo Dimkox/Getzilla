@@ -3,6 +3,7 @@ import os
 from pathlib import Path
 import subprocess
 import tempfile
+import time
 import unittest
 from unittest.mock import patch
 
@@ -304,6 +305,41 @@ class TrustedGitBrokerTests(Worktree):
         refused = self.broker.snapshot(self.snapshot_request(), timeout_seconds=5)
         self.assertReason(refused, "snapshot_dirty_workspace")
 
+    def test_shared_index_parts_are_bounded_together(self):
+        expected = self.broker.snapshot(self.snapshot_request(), timeout_seconds=5)
+        self.assertIsInstance(expected, WorkspaceSnapshotV1)
+        git_directory = Path(git(self.root, "rev-parse", "--absolute-git-dir").decode().strip())
+        parts = [git_directory / ("sharedindex." + str(number) * 40) for number in range(1, 10)]
+        for part in parts[:8]:
+            part.write_bytes(b"unused part: Git reads a shared index only when the index names it")
+        # Negative control: parts that the index does not name do not change the snapshot.
+        result = self.broker.snapshot(self.snapshot_request(), timeout_seconds=5)
+        self.assertIsInstance(result, WorkspaceSnapshotV1, result)
+        self.assertEqual(result.to_dict(), expected.to_dict())
+        for part in parts[8:]:
+            part.write_bytes(b"one part above the bound")
+        self.assertReason(self.broker.snapshot(self.snapshot_request(), timeout_seconds=5), "snapshot_git_unavailable")
+
+    @unittest.skipIf(not hasattr(os, "mkfifo"), "named pipes are a POSIX feature")
+    def test_named_pipe_in_place_of_the_index_does_not_hold_the_broker(self):
+        git_directory = Path(git(self.root, "rev-parse", "--absolute-git-dir").decode().strip())
+        pipe = Path(self.temp.name) / "pipe"
+        os.mkfifo(pipe)
+        for name, entry in (("pipe", pipe), ("link to the pipe", None)):
+            with self.subTest(name=name):
+                (git_directory / "index").unlink()
+                if entry is None:
+                    os.symlink(pipe, git_directory / "index")
+                else:
+                    os.link(pipe, git_directory / "index")
+                started = time.monotonic()
+                refused = self.broker.snapshot(self.snapshot_request(), timeout_seconds=1)
+                self.assertLess(time.monotonic() - started, 4)
+                self.assertReason(refused, "snapshot_git_unavailable")
+        # With the true index in place the broker again gives a snapshot: the refusal came from the entry alone.
+        (git_directory / "index").unlink()
+        git(self.root, "read-tree", "HEAD")
+        self.assertIsInstance(self.broker.snapshot(self.snapshot_request(), timeout_seconds=5), WorkspaceSnapshotV1)
     def test_only_read_only_git_operations_are_allowed(self):
         self.assertTrue(self.broker.perform(HANDLE, "status").allowed)
         for operation in ("push", "fetch", "remote", "pr", "merge", "tag"):

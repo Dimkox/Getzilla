@@ -465,6 +465,7 @@ _DIFF_ARGUMENTS = ("diff", "--no-ext-diff", "--no-textconv", "--full-index", "--
 _READ_ONLY_OPERATIONS = frozenset({"status", "diff", "show"})
 MAX_PATH_BYTES = 65536
 MAX_INDEX_BYTES = 512 * 1024 * 1024
+MAX_INDEX_FILES = 8
 _PRIVATE_GIT_DIRECTORY = "getzilla-broker-git-"
 
 
@@ -690,6 +691,48 @@ class TrustedGitBroker:
         except (OSError, subprocess.TimeoutExpired):
             return None
 
+    @staticmethod
+    def _copy_regular(origin: Path, target: Path, deadline: float, budget: int) -> int | None:
+        """Copy one file of the worker into the private directory; the budget that is left, or None.
+
+        The worker writes the directory. A link or a named pipe in place of a file must not lead the
+        broker out of the directory and must not hold it: the file opens without a link follow and
+        without a wait, must be a regular file, and is read in parts under the deadline and the budget.
+        """
+        descriptor = None
+        try:
+            descriptor = os.open(
+                origin,
+                os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+                | getattr(os, "O_CLOEXEC", 0),
+            )
+            before = os.fstat(descriptor)
+            if not stat.S_ISREG(before.st_mode) or before.st_size > budget:
+                return None
+            with os.fdopen(descriptor, "rb") as stream, open(target, "wb") as output:
+                descriptor = None
+                total = 0
+                while True:
+                    if deadline <= time.monotonic():
+                        return None
+                    part = stream.read(min(65536, budget - total + 1))
+                    if not part:
+                        break
+                    total += len(part)
+                    if total > budget:
+                        return None
+                    output.write(part)
+                after = os.fstat(stream.fileno())
+        except OSError:
+            return None
+        finally:
+            if descriptor is not None:
+                os.close(descriptor)
+        fields = ("st_dev", "st_ino", "st_size", "st_mtime_ns")
+        if any(getattr(before, name) != getattr(after, name) for name in fields) or total != after.st_size:
+            return None
+        return budget - total
+
     def _private_git(self, root: Path, head: str, deadline: float) -> tuple[dict[str, str], str] | None:
         """A Git directory that the broker owns for the reads of a snapshot, or None.
 
@@ -715,16 +758,22 @@ class TrustedGitBroker:
             (directory / "config").write_text("[core]\n\tbare = false\n\tfsmonitor = false\n", encoding="ascii")
             (directory / "objects" / "info" / "alternates").write_bytes(os.fsencode(objects) + b"\n")
             # A split index refers to its shared parts by name; a shallow clone needs its boundary.
-            copies = [(index, "index"), *((path, path.name) for path in sorted(index.parent.glob("sharedindex.*")))]
+            # One budget holds for all files together, and a file that is not there is not an error.
+            shared = sorted(index.parent.glob("sharedindex.*"))
+            copies = [(index, "index"), *((path, path.name) for path in shared)]
             shallow = index.parent / "shallow"
-            if shallow.is_file():
+            if shallow.exists():
                 copies.append((shallow, "shallow"))
+            budget, ready = MAX_INDEX_BYTES, len(shared) <= MAX_INDEX_FILES
             for origin, name in copies:
-                with open(origin, "rb") as stream:
-                    content = stream.read(MAX_INDEX_BYTES + 1)
-                if len(content) > MAX_INDEX_BYTES:
-                    raise OSError("index above bound")
-                (directory / name).write_bytes(content)
+                left = None if not ready else self._copy_regular(origin, directory / name, deadline, budget)
+                if left is None:
+                    ready = False
+                else:
+                    budget = left
+            if not ready:
+                shutil.rmtree(directory, ignore_errors=True)
+                return None
         except (OSError, ValueError):
             shutil.rmtree(directory, ignore_errors=True)
             return None
