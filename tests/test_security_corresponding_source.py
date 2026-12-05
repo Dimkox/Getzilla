@@ -13,7 +13,7 @@ def reviewed_fixture_surface(root):
     """Pin the test checkout before exercising the expanded check or mutating its inputs."""
     from getzilla import security_corresponding_source as adapter
     from getzilla.security_osv_snapshot import _tracked_files
-    return patch.object(adapter, 'SURFACE_SHA256', adapter.surface_digest(root, _tracked_files(root)))
+    return patch.object(adapter, 'SURFACE_SHA256', adapter.retained_digest(root, _tracked_files(root)))
 
 
 @unittest.skipUnless(hasattr(os, 'O_NOFOLLOW') and hasattr(os, 'O_DIRECTORY'), 'requires no-follow source custody')
@@ -90,6 +90,28 @@ class CorrespondingSourceTamperTests(unittest.TestCase):
         self.assertTrue(any(g['code'] == 'corresponding-source-unverified' for g in result['gaps']))
         self.assertTrue(any(g['code'] == 'unresolved-dependency' for g in result['gaps']))
         return result
+
+    def test_change_outside_the_composition_keeps_the_pin(self):
+        from getzilla.security_inventory import collect_inventory
+        document = self.copy / 'AGENTS.md'
+        original = document.read_bytes()
+        try:
+            document.write_bytes(original + b'\nAn unrelated change.\n')
+            self.assertIn('corresponding_sources', collect_inventory(self.copy))
+        finally:
+            document.write_bytes(original)
+
+    def test_change_inside_the_composition_refuses(self):
+        lock = self.copy / 'factory/uv.lock'
+        original = lock.read_bytes()
+        try:
+            lock.write_bytes(original + b'\n# a changed lock\n')
+            result = self.assert_refused()
+            self.assertTrue(any('supported source composition changed' in gap['message']
+                                for gap in result['gaps']))
+        finally:
+            lock.write_bytes(original)
+            self.assertIn('corresponding_sources', collect_inventory(self.copy))
 
     def test_changed_and_missing_fixed_inputs_refuse(self):
         from getzilla.security_corresponding_source import LEGAL
