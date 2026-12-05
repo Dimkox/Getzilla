@@ -331,6 +331,14 @@ def main(
     worker_store=None,
 ) -> int:
     settings = FactorySettings.from_environment()
+    if (settings.execution_enabled and worker_factory is None
+            and execution_registry is None and artifact_broker is None and snapshot_broker is None):
+        # A server that enables execution holds the trusted brokers. No fake broker serves a request.
+        from .launcher import LauncherError, trusted_dependencies_from_environment
+        try:
+            execution_registry, artifact_broker, snapshot_broker = trusted_dependencies_from_environment()
+        except LauncherError as exc:
+            raise ServerError(f"trusted execution dependencies are unavailable: {exc}") from exc
     profile = tuple(os.environ.get(f"FACTORY_PRODUCT_{name}", "") for name in
                     ("REPOSITORY_ROOT", "REPOSITORY", "ROOT_TASK", "TARGET", "CHILD_TASKS"))
     if any(profile) and not all(profile[:4]):

@@ -655,6 +655,11 @@ class FactoryService:
         self._require_grant_actor(grant.lease, actor, "task:execute")
         return self._fenced(lambda: self.store.execution_packet(grant))
 
+    def execution_attempt(self, grant: ExecutionGrant, *, actor: Actor) -> str:
+        """Read the attempt that a result envelope of this run must name."""
+        self._require_grant_actor(grant.lease, actor, "task:execute")
+        return self._fenced(lambda: self.store.open_attempt_id(grant.lease))
+
     def advance_execution(
         self,
         grant: LeaseGrant,

@@ -1,0 +1,35 @@
+[Unit]
+Description=Getzilla Factory regular worker
+After=network.target
+
+[Service]
+Type=simple
+User=@FACTORY_USER@
+Group=@FACTORY_USER@
+UMask=0077
+WorkingDirectory=@RUNTIME_ROOT@
+ExecStart=@RELEASE_ROOT@/venv/bin/getzilla-factory run-worker
+Environment=PYTHONDONTWRITEBYTECODE=1
+Environment=PYTHONUNBUFFERED=1
+# The service environment: database, actors, socket, worker and recovery actor, worker profile.
+EnvironmentFile=/etc/getzilla-factory/factory.env
+EnvironmentFile=/etc/getzilla-factory/worker.env
+Restart=on-failure
+RestartSec=5
+TimeoutStopSec=60
+# The writer runs in its own session; a stop signal ends the whole group of the worker.
+KillMode=control-group
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ReadWritePaths=@RUNTIME_ROOT@ /run/getzilla-factory
+RestrictAddressFamilies=AF_UNIX
+LimitNOFILE=4096
+TasksMax=256
+MemoryMax=4G
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=multi-user.target

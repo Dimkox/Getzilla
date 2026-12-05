@@ -97,7 +97,8 @@ class LocalWriter:
             child = subprocess.Popen(command, cwd=workspace, env=environment,
                                      stdin=input_file or subprocess.DEVNULL,
                                      stdout=output, stderr=subprocess.STDOUT,
-                                     start_new_session=True, close_fds=True, preexec_fn=child_limits)
+                                     start_new_session=True, close_fds=True, pass_fds=(),
+                                     preexec_fn=child_limits)
             status = 'completed'
             try:
                 code = child.wait(timeout=remaining)
@@ -257,6 +258,7 @@ def local_result_envelope(
     packet_digest: str,
     attempt_id: str,
     policy_version: str,
+    run_packet_digest: str | None = None,
 ) -> ResultEnvelopeV2:
     """Build the result envelope of one ``LocalWriter`` run for ``POST /v1/result-admissions``.
 
@@ -264,11 +266,16 @@ def local_result_envelope(
     patch and of the report, and the input and result commits. A run whose checks did not pass is
     reported as ``rejected`` without a payload, as the result contract requires. The envelope is
     only a request: admission stays the decision of the service and of the store.
+
+    A run carries two packet digests. The store binds the envelope to the packet of the lease of the
+    run (``run_packet_digest``); the payload names the execution packet that the writer ran.
     """
     from .result_contracts import ResultEnvelopeV2
 
     if result.packet_digest != packet_digest:
         raise ValueError("local writer result belongs to another packet")
+    if run_packet_digest is not None and not re.fullmatch(r"[0-9a-f]{64}", run_packet_digest):
+        raise ValueError("run packet digest must be a sha256 digest")
     passed = result.status == "checks_passed"
     reason = result.status if re.fullmatch(r"[a-z][a-z0-9_]{0,63}", result.status) else "local_writer_failed"
     root = result.workspace.parent
@@ -316,7 +323,7 @@ def local_result_envelope(
             "task_id": task_id,
             "run_id": run_id,
             "fence": fence,
-            "packet_digest": packet_digest,
+            "packet_digest": packet_digest if run_packet_digest is None else run_packet_digest,
             "attempt_id": attempt_id,
             "source_operation": LOCAL_WRITER_SOURCE_OPERATION,
             "source_digest": report_facts["sha256"],

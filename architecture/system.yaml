@@ -3574,7 +3574,8 @@
         "tests/test_factory_v15_decisions.py",
         "factory/src/getzilla_factory/local_network.py",
         "factory/src/getzilla_factory/workflow.py",
-        "factory/src/getzilla_factory/worker.py"
+        "factory/src/getzilla_factory/worker.py",
+        "factory/src/getzilla_factory/launcher.py"
       ],
       "runtime": {
         "evidence": "source_described",
