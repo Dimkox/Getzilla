@@ -370,6 +370,49 @@ class FakeWriter:
                                  run / "result.json", run / "workspace", (info.st_dev, info.st_ino))
 
 
+class WorkerActorTests(TemporaryRoot):
+    """The worker is found by its token, as the server finds any actor."""
+
+    def actor(self):
+        from getzilla_factory.launcher import _worker_actor
+        from getzilla_factory.settings import FactorySettings
+
+        token = uuid4().hex + uuid4().hex
+        for name, value in (("one", token), ("two", uuid4().hex + uuid4().hex)):
+            path = self.root / (name + ".token")
+            path.write_text(value + "\n", encoding="utf-8")
+            path.chmod(0o600)
+        actors = self.root / "actors.json"
+        actors.write_text(json.dumps({"actors": [
+            {"actor_id": "claw-worker", "kind": "worker", "scopes": ["task:claim"],
+             "repositories": ["owner/repository"], "token_file": str(self.root / "one.token")},
+            {"actor_id": "claw-other", "kind": "worker", "scopes": ["task:claim"],
+             "repositories": ["owner/repository"], "token_file": str(self.root / "two.token")},
+        ]}), encoding="utf-8")
+        actors.chmod(0o600)
+        settings = FactorySettings(database_url="postgresql://unused", socket_path=self.root / "control.sock",
+                                   actors_file=actors, worker_id="claw-worker")
+        with patch.dict(os.environ, {"FACTORY_WORKER_TOKEN_FILE": str(self.root / "one.token")}):
+            return _worker_actor(settings)
+
+    def test_the_token_of_the_worker_names_the_worker(self):
+        _, worker, token_file, token = self.actor()
+        self.assertEqual(worker.actor_id, "claw-worker")
+        self.assertEqual(token_file, self.root / "one.token")
+        self.assertEqual(len(token), 64)
+
+    def test_the_token_of_another_actor_is_refused(self):
+        from getzilla_factory.launcher import _worker_actor
+        from getzilla_factory.settings import FactorySettings
+
+        self.actor()
+        settings = FactorySettings(database_url="postgresql://unused", socket_path=self.root / "control.sock",
+                                   actors_file=self.root / "actors.json", worker_id="claw-worker")
+        with patch.dict(os.environ, {"FACTORY_WORKER_TOKEN_FILE": str(self.root / "two.token")}):
+            with self.assertRaisesRegex(LauncherError, "worker_token_mismatch"):
+                _worker_actor(settings)
+
+
 class DispatchTests(TemporaryRoot):
     def setUp(self):
         super().setUp()

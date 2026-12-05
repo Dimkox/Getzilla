@@ -1,6 +1,8 @@
 [Unit]
 Description=Getzilla Factory regular worker
-After=network.target
+# The worker is a client of the server: it starts after the server and is started with it.
+After=network.target getzilla-factory.service
+Wants=getzilla-factory.service
 
 [Service]
 Type=simple

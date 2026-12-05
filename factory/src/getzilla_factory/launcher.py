@@ -572,7 +572,8 @@ def _worker_actor(settings: FactorySettings) -> tuple[dict[str, Actor], Actor, P
         raise LauncherError("worker_token_unavailable") from exc
     if not isinstance(actors, dict):
         raise LauncherError("worker_actor_file_required")
-    worker = actors.get(hashlib.sha256(token.encode()).digest())
+    # The actor table of the server is keyed by the token value; the server hashes it when it compares.
+    worker = actors.get(token)
     if worker is None or worker.actor_id != settings.worker_id:
         raise LauncherError("worker_token_mismatch")
     return {actor.actor_id: actor for actor in actors.values()}, worker, Path(token_file), token
