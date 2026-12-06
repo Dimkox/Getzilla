@@ -806,7 +806,7 @@ class ExecutionPersistencePostgresTests(unittest.TestCase):
         context = get_context('fork')
         received, sent = context.Pipe(duplex=False)
 
-        def interrupt(grant, packet, _renew):
+        def interrupt(grant, packet, _renew, _stop=None):
             self.assertEqual(grant.packet_digest, packet.packet_digest)
             sent.send(grant)
             _exit(73)
@@ -836,7 +836,7 @@ class ExecutionPersistencePostgresTests(unittest.TestCase):
 
         received, sent = context.Pipe(duplex=False)
 
-        def finalize_first(grant, packet, _renew):
+        def finalize_first(grant, packet, _renew, _stop=None):
             self.assertEqual(grant.packet_digest, packet.packet_digest)
             if grant.lease.task_id != old.lease.task_id:
                 sent.send(grant)
