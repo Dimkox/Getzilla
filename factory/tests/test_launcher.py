@@ -394,6 +394,7 @@ class FakeWriter:
 
     status = "checks_passed"
     commit = None
+    failure_detail = None
 
     def __init__(self, repository, runtime, command, checks, confine=None):
         # The launcher passes the confinement of the real writer; this fake starts no process.
@@ -412,8 +413,11 @@ class FakeWriter:
             "status": self.status, "input_head_sha": source, "result_head_sha": head,
         }))
         info = run.lstat()
-        return LocalWriterResult(self.status, packet.packet_digest, source, head, run / "change.patch",
-                                 run / "result.json", run / "workspace", (info.st_dev, info.st_ino))
+        arguments = (self.status, packet.packet_digest, source, head, run / "change.patch",
+                     run / "result.json", run / "workspace", (info.st_dev, info.st_ino))
+        if self.failure_detail is not None:
+            return LocalWriterResult(*arguments, failure_detail=self.failure_detail)
+        return LocalWriterResult(*arguments)
 
 
 class WorkerActorTests(TemporaryRoot):
@@ -667,6 +671,29 @@ class DispatchTests(TemporaryRoot):
         self.assertEqual((dispatch.outcome.status, dispatch.outcome.anchored_ref), ("rejected", None))
         self.assertEqual(git(self.root / "repo", "rev-parse", "-q", "--verify", REF), "")
         self.assertFalse(self.janitor.run_directory(HANDLE).exists())
+
+    def test_a_failed_check_writes_the_exact_error_to_the_journal_and_to_the_run_report(self):
+        detail = "check 0 (check.py) returned 3; output:\ncheck failed: answer != 42"
+        from contextlib import redirect_stderr
+        from io import StringIO
+
+        with patch.object(FakeWriter, "status", "checks_failed"), \
+                patch.object(FakeWriter, "failure_detail", detail):
+            dispatch = self.dispatch()
+            journal = StringIO()
+            with redirect_stderr(journal):
+                dispatch(EXECUTION, PACKET, self.renew)
+        self.assertIsNone(dispatch.last_error)
+        envelope = self.admit.call_args[0][1]
+        self.assertEqual((envelope.outcome, envelope.reason_code), ("rejected", "checks_failed"))
+        # The exact command, the return code and the output of the check reach the journal and the
+        # diagnostic of the run report, bounded once by the writer.
+        self.assertIn(f"failed checks: {detail}", journal.getvalue())
+        payload = self.service.method_calls[5][2]["payload"]
+        self.assertEqual(payload["failure_class"], "validation")
+        self.assertEqual(payload["diagnostic"], f"local writer result checks_failed: {detail}")
+        self.assertLessEqual(len(payload["diagnostic"]), 2100)
+        self.assertEqual((dispatch.outcome.status, dispatch.outcome.anchored_ref), ("rejected", None))
 
     def test_the_dispatch_verifies_the_exact_parent_result_of_the_accepted_run(self):
         parent_task, parent_run, other_run = str(uuid4()), str(uuid4()), str(uuid4())

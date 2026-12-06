@@ -133,6 +133,32 @@ class LocalWriterTests(unittest.TestCase):
         self.assertNotEqual(json.loads(result.report.read_text())['checks'][0]['returncode'], 0)
         self.assertEqual(self.git('rev-parse', 'HEAD').strip(), self.head)
 
+    def test_a_failing_check_records_the_exact_error_without_secrets(self):
+        self.writer.write_text(self.writer.read_text().replace('return 42', 'return 41'))
+        check = (sys.executable, '-B', '-c',
+                 "import sys\n"
+                 "print('postgresql://factory:pw@db:5432/factory')\n"
+                 "print('/home/pall/.zcode/worker.token: no such file')\n"
+                 "print('check failed: answer != 42', file=sys.stderr)\n"
+                 "raise SystemExit(3)\n")
+        from getzilla_factory.local_writer import LocalWriter
+        runner = LocalWriter(self.repo, self.root / 'runs', (sys.executable, str(self.writer)), (check,))
+        result = runner.run(self.packet, 'Return 42')
+        self.assertEqual(result.status, 'checks_failed')
+        saved = json.loads(result.report.read_text())
+        failure = saved['checks'][0]['failure']
+        self.assertEqual(failure['returncode'], 3)
+        # The exact error stays readable; a database URI and a path that names a token do not.
+        self.assertIn('check failed: answer != 42', failure['tail'])
+        self.assertNotIn('postgresql://', failure['tail'])
+        self.assertNotIn('.zcode/worker.token', failure['tail'])
+        self.assertIn('[REDACTED]', failure['tail'])
+        self.assertTrue(all('postgresql://' not in part for part in failure['command']))
+        detail = result.failure_detail
+        self.assertIn('returned 3', detail)
+        self.assertIn('check failed: answer != 42', detail)
+        self.assertNotIn('postgresql://', detail)
+
     def test_same_task_run_is_not_executed_twice(self):
         runner = self.runner()
         first = runner.run(self.packet, 'Return 42')
