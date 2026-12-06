@@ -669,7 +669,7 @@ class GetzillaPolicyExampleTest(unittest.TestCase):
         profile = self.catalog.resolve_repository('Dimkox/Getzilla')
         self.assertEqual(profile.allowed_repositories, ('Dimkox/Getzilla',))
         with self.assertRaises(PolicyError):
-            self.catalog.resolve_repository('Dimkox/adaptive-grok-build-pro')
+            self.catalog.resolve_repository('Dimkox/retired-product')
         with self.assertRaises(PolicyError):
             self.catalog.resolve_repository('Dimkox/ii-tonya-platform')
 

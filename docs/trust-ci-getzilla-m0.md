@@ -17,9 +17,9 @@ stack is an owner step.
   `trust-ci/tests` unit suites, `compileall` over `.getzilla/getzilla`,
   `scripts`, `trust-ci/src`); sandbox image digest and holdout digest are
   shape-valid placeholders. The deployed `runtime/policy.json` on claw still
-  pairs the Getzilla repository with the grok command set
-  (`scripts/grok_verify.py`, `.grok-stack/adaptive_grok`), which fails on a
-  Getzilla checkout; re-verify the deployed file before relying on it.
+  pairs the Getzilla repository with the command set of the predecessor
+  product (its own verify script and package paths), which fails on a Getzilla
+  checkout; re-verify the deployed file before relying on it.
 * Check name: the worker publishes `adaptive-trust-ci/verified@<first 12 hex of
   the effective policy digest>` (`policy.py` check-name epoch). A change to the
   policy, the holdout, or the runner image rotates the epoch and invalidates
@@ -64,7 +64,10 @@ with a foreign status context.
 
 ## Restore and run on claw (owner)
 
-The compose project lives at `~/grok-projects/adaptive-grok-build-pro/trust-ci`
+`TRUST_CI_DIR` is the directory of the Trust CI compose project on claw (in
+the home directory of the operator, not tracked in this repository).
+
+The compose project lives in `"$TRUST_CI_DIR"`
 and claw starts it with the host-socket overlay
 `~/adaptive-trust-ci-host/compose.host-socket.yaml` (claw-only, deliberately
 untracked). The overlay replaces the DinD service with the host Docker socket
@@ -93,7 +96,7 @@ Order of operations:
 4. Start the stack (this is the exact compose command with the overlay):
 
    ```bash
-   cd ~/grok-projects/adaptive-grok-build-pro/trust-ci
+   cd "$TRUST_CI_DIR"
    docker compose \
      -f compose.yaml \
      -f ~/adaptive-trust-ci-host/compose.host-socket.yaml \
