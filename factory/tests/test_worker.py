@@ -164,6 +164,23 @@ class FactoryWorkerTests(unittest.TestCase):
         self.assertIsNone(steps[0].grant)
         provider.assert_not_called()
 
+    def test_the_worker_hands_its_stop_event_to_the_dispatch(self):
+        from getzilla_factory.models import ExecutionGrant, ExecutionStage
+
+        service = Mock(spec=FactoryService)
+        candidate = WorkflowCandidate('a', GRANT.task_id, SNAPSHOT)
+        ready = dict(ready=['a'], blocked={}, snapshot_digest=SNAPSHOT)
+        service.workflow_ready.side_effect = [ready, candidate]
+        grant = ExecutionGrant(GRANT, 'a' * 64, 'b' * 64, 'workspace', 'provider', ExecutionStage.PREPARED)
+        service.claim_execution.return_value = grant
+        service.execution_packet.return_value = object()
+        service.heartbeat.return_value = GRANT
+        stop = Event()
+        dispatch = Mock()
+        WorkerProcess(worker(service, actor=RENEWING_WORKER, max_steps=1), Mock(), dispatch).cycle(stop)
+        # The dispatch of a run receives the stop event of the worker: a cancelled worker stops its writer.
+        self.assertIs(dispatch.call_args.args[3], stop)
+
     def test_worker_cycle_checks_heartbeat_scope_before_claim_or_recovery(self):
         service = Mock(spec=FactoryService)
         recovery, dispatch = Mock(), Mock()
@@ -192,7 +209,7 @@ class FactoryWorkerTests(unittest.TestCase):
         steps = WorkerProcess(worker(service, actor=RENEWING_WORKER, max_steps=2), Mock(), dispatch).cycle(Event())
 
         self.assertEqual([step.transition for step in steps], ['claim-lost', 'prepared'])
-        dispatch.assert_called_once_with(second, service.execution_packet.return_value, ANY)
+        dispatch.assert_called_once_with(second, service.execution_packet.return_value, ANY, ANY)
 
     def test_worker_cycle_recovers_with_separate_runner_and_renews_only_claims(self):
 
@@ -212,7 +229,7 @@ class FactoryWorkerTests(unittest.TestCase):
         service.claim_execution.return_value = grant
         service.execution_packet.return_value = packet
         service.heartbeat.return_value = renewed
-        dispatch = Mock(side_effect=lambda _grant, _packet, renew: renew())
+        dispatch = Mock(side_effect=lambda _grant, _packet, renew, _stop: renew())
         process = WorkerProcess(worker(service, actor=RENEWING_WORKER, max_steps=1), recovery, dispatch)
 
         process.cycle(Event())

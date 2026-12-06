@@ -137,7 +137,8 @@ class ComposeWorkerTests(unittest.TestCase):
         packet = Mock()
         self.assertTrue(process._dispatch(EXECUTION, packet))
         service.heartbeat.assert_called_once_with(GRANT, actor=WORKER, now=NOW)
-        (grant, handed, renew), _ = dispatch.call_args
+        (grant, handed, renew, stop), _ = dispatch.call_args
+        self.assertIsNone(stop)
         self.assertIs(handed, packet)
         self.assertEqual(grant.lease, GRANT)
         self.assertIs(renew(), GRANT)
