@@ -75,18 +75,18 @@ class LocalWriterTests(unittest.TestCase):
         from getzilla_factory.local_writer import LocalWriter
         from getzilla_factory.writer_confine import BubblewrapConfine
 
-        if not Path('/usr/bin/bwrap').is_file():
+        if not BubblewrapConfine._binary.is_file():
             # The live suite of the CI has one rule for an allowed skip, and this host is not that case.
             # Without the binary only the refusal is provable; the confinement itself is proven on a host
             # that keeps the trusted binary (Claw).
-            from getzilla_factory.launcher import LauncherError, worker_isolation_from_environment
+            from getzilla_factory.launcher import LauncherError, configured_writer_confine
             with self.assertRaisesRegex(ValueError, 'trusted bubblewrap binary is unavailable'):
                 BubblewrapConfine()
             with patch.dict(os.environ, {'FACTORY_WORKER_ISOLATION': 'bubblewrap'}):
                 with self.assertRaisesRegex(LauncherError, 'worker_isolation_unavailable'):
-                    worker_isolation_from_environment()
+                    configured_writer_confine('bubblewrap')
             return
-        probe = subprocess.run(['/usr/bin/bwrap', '--unshare-user', '--unshare-all', '--disable-userns',
+        probe = subprocess.run([str(BubblewrapConfine._binary), '--unshare-user', '--unshare-all', '--disable-userns',
                                 '--ro-bind', '/usr', '/usr', '--ro-bind', '/lib', '/lib',
                                 '--ro-bind-try', '/lib64', '/lib64', '--', '/usr/bin/true'],
                                capture_output=True, timeout=5)
