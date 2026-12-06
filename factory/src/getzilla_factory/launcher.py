@@ -30,7 +30,7 @@ from .adapters import AdapterConformance, AdapterRegistry, TrustedExecutionProfi
 from .contracts import canonical_digest
 from .execution_contracts import ExecutionSelectionV1, TaskPacketV1
 from .local_writer import LocalWriter, WriterStop, local_result_envelope
-from .model_writer import ModelWriterError, ModelWriterProfile, local_model_writer
+from .model_writer import ModelWriterProfile
 from .models import Actor, ExecutionGrant, ExecutionStage, LeaseGrant
 from .pricing import PriceTableV1, price_table_digest
 from .settings import FactorySettings, SettingsError, read_private_file, read_token_file
@@ -488,20 +488,19 @@ def default_writer_port(profile: WorkerProfile, confine: WriterConfine | None) -
     replaceable adapter. The dispatch calls the port and knows no implementation.
 
     The composition refuses a provider with a model that has no boundary: the boundary of the writer
-    is the acceptance condition of T06, and the isolation of the worker stays off by default.
+    is the acceptance condition of T06, and the isolation of the worker stays off by default. The
+    composition also refuses a provider with a model while the usage fact of a model run has no
+    source: the refusal here, at the composition of the worker, keeps the unit from coming up at
+    all, so such a provider never claims a task and never drops it after the claim.
     """
     if profile.selection.provider.provider_id != LOCAL_WRITER_PROVIDER_ID:
         if confine is None:
             raise LauncherError("model_writer_requires_boundary")
         if profile.model is None:
             raise LauncherError("worker_model_profile_invalid")
-        try:
-            return local_model_writer(
-                repository=profile.repository_root, runtime=profile.runtime_root, checks=profile.checks,
-                model=profile.model, confine=confine,
-            )
-        except ModelWriterError as exc:
-            raise LauncherError(str(exc)) from exc
+        # The next PR of T06-3 records the usage from the answer of the model; until then no run of
+        # a model provider may exist, because it would put zero tokens on record.
+        raise LauncherError("model_writer_usage_unavailable")
     try:
         return LocalWriter(
             profile.repository_root, profile.runtime_root, profile.writer, profile.checks, confine=confine,
@@ -560,11 +559,6 @@ class LocalWriterDispatch:
 
     def _dispatch(self, grant: ExecutionGrant, packet: TaskPacketV1, renew: Callable[[], LeaseGrant],
                   stop_event: threading.Event | None = None):
-        if self.profile.selection.provider.provider_id != LOCAL_WRITER_PROVIDER_ID:
-            # The usage fact of a model run has no source yet (the next PR of T06-3 records it from
-            # the answer of the model): a run would put zero tokens on record for a provider that
-            # called a model. The gate refuses before the model is called.
-            raise LauncherError("model_writer_usage_unavailable")
         lease = grant.lease
         command = str(uuid4())
         handle = WorkspaceHandle(packet.task_id, packet.run_id, packet.workspace_handle)
@@ -780,8 +774,8 @@ def worker_from_environment() -> WorkerProcess:
         profile.selection, profile.registry, profile.repository_root, runtime_root, profile.writer,
         profile.checks, profile.prompt, profile.policy_version, model=profile.model,
     )
-    # The composition of the writer happens before any cycle: a provider with a model refuses here
-    # when the isolation of the worker is off, and its proxy socket must already be trustworthy.
+    # The composition of the writer happens before the store and before any cycle: a provider with
+    # a model refuses here, so the unit never comes up and never claims a task it would drop.
     writer_port = default_writer_port(profile, confine)
     try:
         store = PostgresFactoryStore(
