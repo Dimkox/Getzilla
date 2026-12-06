@@ -312,7 +312,11 @@ class PostgresFactoryTests(unittest.TestCase):
         session_id = uuid4()
         payload = self.payload(source="t03-pdf")
         payload.update(route_id="route", change_id="change")
-        expires = NOW + timedelta(minutes=10)
+        # The API validates authority windows against the wall clock, and this test can start
+        # minutes after the module was imported during suite discovery; anchor the window of
+        # the synthetic exception to the current time so its validity does not depend on the
+        # import-to-test delay.
+        expires = datetime.now(timezone.utc).replace(microsecond=0) + timedelta(minutes=10)
         exception_id = "claw-t03-synthetic-pdf-bootstrap"
         payload["m0_authority"] = {
             "bootstrap_exception": exception_id,
@@ -431,8 +435,17 @@ class PostgresFactoryTests(unittest.TestCase):
 
             with self.assertRaisesRegex(WorkflowRejected, 'root-publication-unavailable'):
                 store.workflow_ready(owner=WORKER.actor_id)
+            # The stamps that travel through HTTP are parsed by the API against its request-time
+            # clock, which refuses an observed authority older than 300 seconds (stale_m0), and a
+            # stamp taken at module import can be minutes old by the time this test runs. Stamp
+            # them here, at request time, and persist the matching observation row. The direct
+            # service calls below keep the module NOW, which they pass as their own clock.
+            fresh = datetime.now(timezone.utc).replace(microsecond=0)
+            fresh_authority = self.payload(authority_at=fresh)
+            self.record_authority(fresh_authority)
             payload = dict(graph_digest=plan['graph_digest'], authority_digest=plan['authority_digest'],
                            m0_authority=self.payload()['m0_authority'])
+            publish_payload = dict(payload, m0_authority=fresh_authority['m0_authority'])
             owner_token, other_token = uuid.uuid4().hex, uuid.uuid4().hex
             auth = dict(Authorization=f'Bearer {owner_token}')
             path = f'/v2/workflow/{root_id}/publish'
@@ -448,21 +461,27 @@ class PostgresFactoryTests(unittest.TestCase):
                     service.publish_root_workflow(root_id, plan['graph_digest'], plan['authority_digest'],
                                                   payload['m0_authority'], actor=OPERATOR, now=NOW)
             with psycopg.connect(DATABASE_URL) as connection:
-                self.assertEqual(connection.execute("SELECT count(*) FROM factory.tasks").fetchone()[0], 1)
+                tasks_count = connection.execute("SELECT count(*) FROM factory.tasks").fetchone()[0]
+            if tasks_count != 1:
+                self.fail(self._publication_diagnostics(
+                    f"factory.tasks has {tasks_count} rows after the interrupted publication, expected 1"))
 
             with TestClient(create_app(service, Authenticator({owner_token: OPERATOR, other_token: wrong_actor}))) as client:
-                manual_node = self.payload(source=plan['nodes'][0]['source_id'])
+                manual_node = self.payload(source=plan['nodes'][0]['source_id'], authority_at=fresh)
                 manual_node['source_type'] = 'api'
-                self.assertEqual(client.post('/v1/tasks', headers=dict(auth, **{
+                rejected = client.post('/v1/tasks', headers=dict(auth, **{
                     'Idempotency-Key': manual_node['request_id'], 'X-Correlation-ID': manual_node['request_id'],
-                }), json=manual_node).status_code, 409)
+                }), json=manual_node)
+                if rejected.status_code != 409:
+                    self.fail(self._publication_diagnostics(
+                        f"manual node intake returned {rejected.status_code} != 409, body: {rejected.text[:400]}"))
                 self.assertEqual(client.post(path, headers=dict(Authorization=f'Bearer {other_token}'),
                                              json=payload).status_code, 409)
                 self.assertEqual(client.post(path, headers=auth,
                                              json=dict(payload, graph_digest='0' * 64)).status_code, 409)
-                success = client.post(path, headers=auth, json=payload)
+                success = client.post(path, headers=auth, json=publish_payload)
                 self.assertEqual(success.status_code, 200, success.text)
-                self.assertEqual(client.post(path, headers=auth, json=payload).json(), success.json())
+                self.assertEqual(client.post(path, headers=auth, json=publish_payload).json(), success.json())
             roster = success.json()['nodes']
             self.assertEqual(set(roster), {'a', 'b'})
             self.assertEqual(len(set(roster.values())), 2)
@@ -490,6 +509,34 @@ class PostgresFactoryTests(unittest.TestCase):
                 self.assertEqual(store.workflow_ready(owner=WORKER.actor_id)['ready'], ['a'])
                 self.assertTrue(store.product_report(root_id, root.repository_id, 'claw',
                                                      mission_children=())['mission_attempts']['complete'])
+
+    def _publication_diagnostics(self, headline):
+        """Failure-only evidence: factory.tasks rows, live threads, clock lag against module NOW."""
+        import psycopg
+
+        module_now_age = (datetime.now(timezone.utc) - NOW).total_seconds()
+        try:
+            with psycopg.connect(DATABASE_URL) as connection:
+                rows = connection.execute(
+                    "SELECT task_id::text, source_type, source_id, state, created_at, "
+                    "intake_actor_kind, intake_actor_id FROM factory.tasks ORDER BY created_at"
+                ).fetchall()
+                database_clock, database_now = connection.execute(
+                    "SELECT clock_timestamp(), now()"
+                ).fetchone()
+        except Exception as error:  # diagnostics must not mask the original assertion failure
+            return f"{headline}; diagnostics unavailable: {type(error).__name__}"
+        tasks = "; ".join(
+            f"task_id={row[0]} source_type={row[1]} source_id={row[2]} state={row[3]} "
+            f"created_at={row[4]} intake_actor={row[5]}:{row[6]}"
+            for row in rows
+        ) or "none"
+        threads = ", ".join(thread.name for thread in threading.enumerate())
+        return (
+            f"{headline}; factory.tasks rows ({len(rows)}): {tasks}; "
+            f"live threads: {threads}; module NOW age: {module_now_age:.1f}s; "
+            f"database clock_timestamp: {database_clock.isoformat()}; database now: {database_now.isoformat()}"
+        )
 
     def payload(self, repository="owner/repository", source=None, authority_at=None):
         value = valid_intake()
