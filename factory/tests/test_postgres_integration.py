@@ -476,9 +476,9 @@ class PostgresFactoryTests(unittest.TestCase):
                     self.fail(self._publication_diagnostics(
                         f"manual node intake returned {rejected.status_code} != 409, body: {rejected.text[:400]}"))
                 self.assertEqual(client.post(path, headers=dict(Authorization=f'Bearer {other_token}'),
-                                             json=payload).status_code, 409)
+                                             json=publish_payload).status_code, 409)
                 self.assertEqual(client.post(path, headers=auth,
-                                             json=dict(payload, graph_digest='0' * 64)).status_code, 409)
+                                             json=dict(publish_payload, graph_digest='0' * 64)).status_code, 409)
                 success = client.post(path, headers=auth, json=publish_payload)
                 self.assertEqual(success.status_code, 200, success.text)
                 self.assertEqual(client.post(path, headers=auth, json=publish_payload).json(), success.json())
