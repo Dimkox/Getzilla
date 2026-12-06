@@ -3567,6 +3567,7 @@
         "factory/src/getzilla_factory/retrieval_context_contracts.py",
         "factory/src/getzilla_factory/vibevm_store.py",
         "factory/src/getzilla_factory/service.py",
+        "factory/src/getzilla_factory/verification_runner.py",
         "factory/src/getzilla_factory/state.py",
         "factory/src/getzilla_factory/store.py",
         "factory/src/getzilla_factory/v15_contracts.py",
