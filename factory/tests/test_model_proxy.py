@@ -11,13 +11,13 @@ import unittest
 from getzilla_factory.model_proxy import ModelProxy, ModelProxyError, trusted_proxy_socket
 
 
-def unix_request(socket_path, target, body=b"", headers=None, authority=None):
+def unix_request(socket_path, target, body=b"", headers=None, authority=None, method="POST"):
     """One HTTP/1.1 request over a unix socket, with only the standard library."""
     connection = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
     connection.settimeout(10)
     try:
         connection.connect(str(socket_path))
-        head = [f"POST {target} HTTP/1.1", f"Host: {authority}"]
+        head = [f"{method} {target} HTTP/1.1", f"Host: {authority}"]
         for name, value in (headers or {}).items():
             head.append(f"{name}: {value}")
         head.append(f"Content-Length: {len(body)}")
@@ -68,6 +68,18 @@ class FakeUpstream:
                 self.end_headers()
                 self.wfile.write(answer)
 
+            def do_GET(self):
+                headers = {name.lower(): value for name, value in self.headers.items()}
+                outer.calls.append({"path": self.path, "headers": headers, "body": b""})
+                answer = outer.payload
+                if answer is None:
+                    answer = json.dumps({"models": []}).encode()
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(answer)))
+                self.end_headers()
+                self.wfile.write(answer)
+
             def log_message(self, *arguments):
                 pass
 
@@ -108,8 +120,10 @@ class TemporaryRoot(unittest.TestCase):
         path.chmod(mode)
         return path
 
-    def proxy(self, *, socket_path, key=None, upstream, client=None, **changes):
-        parts = {"socket_path": socket_path, "key_file": key or self.key_file(), "upstream_url": upstream}
+    def proxy(self, *, socket_path, key=None, upstream, client=None,
+              allowed=("POST /v1/chat/completions",), **changes):
+        parts = {"socket_path": socket_path, "key_file": key or self.key_file(), "upstream_url": upstream,
+                 "allowed": allowed}
         parts.update(changes)
         return ModelProxy(**parts)
 
@@ -157,6 +171,16 @@ class ProxyStartTests(TemporaryRoot):
             with self.subTest(upstream=upstream), self.assertRaisesRegex(
                     ModelProxyError, "^model_proxy_upstream_invalid$"):
                 self.proxy(socket_path=socket_path, upstream=upstream)
+
+    def test_the_proxy_refuses_to_start_without_a_repeatable_allow_list(self):
+        socket_path = self.private_directory() / "model.sock"
+        upstream = "https://h.example"
+        for allowed in (None, (), [], [""], ["   "], ["POST"], ["POST noslash"], ["post /v1/x"],
+                        ["POST /a/../b"], ["POST //v1/x"], ["POST /v1/x?y=1"], ["POST /v1/%2e%2e/x"],
+                        ["POST /v1/x ", "GET"]):
+            with self.subTest(allowed=allowed), self.assertRaisesRegex(
+                    ModelProxyError, "^model_proxy_allow_empty$|^model_proxy_allow_invalid$"):
+                self.proxy(socket_path=socket_path, upstream=upstream, allowed=allowed)
 
 
 class ProxyServeTests(TemporaryRoot):
@@ -209,6 +233,44 @@ class ProxyServeTests(TemporaryRoot):
         self.assertEqual(status, 403)
         self.assertEqual(json.loads(payload)["error"]["code"], "model_proxy_host_forbidden")
         self.assertEqual(self.upstream.calls, [])
+
+    def test_requests_outside_the_allow_list_are_refused_without_an_upstream_call(self):
+        self.start_proxy(self.proxy(socket_path=self.socket_path, upstream=f"http://{self.upstream.authority}",
+                                   allowed=("POST /v1/chat/completions",)))
+        refusals = [
+            ("/v1/embeddings", "POST"),              # another path of the allowed host
+            ("/v1/chat/completions", "GET"),         # another method
+            ("/v1/../v1/chat/completions", "POST"),  # a traversal
+            ("/v1/%2e%2e/chat/completions", "POST"),  # an encoded traversal
+            ("//v1/chat/completions", "POST"),       # a doubled slash
+            ("/v1%2fchat%2fcompletions", "POST"),    # encoded slashes
+            ("..%2fchat%2fcompletions", "POST"),     # an encoded dot-dot
+            ("/v1/chat/completions?run=1", "POST"),  # a query is a different target
+        ]
+        for target, method in refusals:
+            raw = unix_request(self.socket_path, target, authority=self.upstream.authority, method=method)
+            with self.subTest(target=target, method=method):
+                status, _, payload = split_response(raw)
+                self.assertEqual(status, 403)
+                self.assertEqual(json.loads(payload)["error"]["code"], "model_proxy_not_allowed")
+        # An absolute request URI is not origin form: the host rule refuses it as well.
+        raw = unix_request(self.socket_path, f"http://127.0.0.1/v1/chat/completions",
+                           authority=self.upstream.authority)
+        status, _, payload = split_response(raw)
+        self.assertEqual(status, 403)
+        self.assertEqual(json.loads(payload)["error"]["code"], "model_proxy_host_forbidden")
+        self.assertEqual(self.upstream.calls, [])
+
+    def test_only_the_exact_method_and_path_of_the_allow_list_reach_the_upstream(self):
+        self.start_proxy(self.proxy(socket_path=self.socket_path, upstream=f"http://{self.upstream.authority}",
+                                   allowed=("POST /v1/chat/completions", "GET /v1/models")))
+        for method, target in (("POST", "/v1/chat/completions"), ("GET", "/v1/models")):
+            raw = unix_request(self.socket_path, target, authority=self.upstream.authority, method=method)
+            status, _, _ = split_response(raw)
+            self.assertEqual(status, 200, (method, target))
+        self.assertEqual([call["path"] for call in self.upstream.calls],
+                         ["/v1/chat/completions", "/v1/models"])
+        self.assertEqual(len(self.upstream.calls), 2)
 
     def test_an_oversized_response_is_refused(self):
         big = FakeUpstream(payload=b"x" * 4096)
