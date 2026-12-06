@@ -57,7 +57,8 @@ class BubblewrapConfine:
             raise ValueError('writer confinement mount roots overlap')
         args = [str(self._binary), '--unshare-all', '--unshare-user', '--disable-userns',
                 '--die-with-parent', '--new-session', '--cap-drop', 'ALL', '--clearenv',
-                '--proc', '/proc', '--dev', '/dev', '--tmpfs', '/tmp',
+                # A private tmpfs inside the sandbox is a mount point, not a temporary file.
+                '--proc', '/proc', '--dev', '/dev', '--tmpfs', '/tmp',  # nosec B108
                 '--setenv', 'PATH', '/usr/bin:/bin', '--setenv', 'HOME', '/home/writer',
                 '--setenv', 'PYTHONDONTWRITEBYTECODE', '1', '--setenv', 'GIT_TERMINAL_PROMPT', '0']
         for path in self._system_paths:
