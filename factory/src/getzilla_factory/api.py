@@ -945,6 +945,16 @@ def create_app(
         _closed(payload, set())
         return _json(service.workflow_intake_bindings(actor=actor))
 
+    @app.post("/v2/workflow/{task_id}/publish", tags=["execution"], operation_id="publishRootWorkflow")
+    def publish_root_workflow(task_id: str, payload: dict, authorization: str | None = Header(None)):
+        actor = authenticator.authenticate(authorization, "task:submit")
+        payload = _closed(payload, {"graph_digest", "authority_digest", "m0_authority"})
+        return _json(service.publish_root_workflow(
+            _uuid(task_id, "task_id"), _digest(payload["graph_digest"], "graph_digest"),
+            _digest(payload["authority_digest"], "authority_digest"), payload["m0_authority"],
+            actor=actor, now=datetime.now(timezone.utc),
+        ))
+
     @app.post("/v2/workflow/ready", tags=["execution"], operation_id="getWorkflowReady")
     def workflow_ready(payload: dict, authorization: str | None = Header(None)):
         actor = authenticator.authenticate(authorization, "task:execute")

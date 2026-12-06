@@ -728,6 +728,7 @@ def worker_from_environment() -> WorkerProcess:
     try:
         store = PostgresFactoryStore(
             settings.database_url, workflow_root=Path(workflow_root), workflow_repository=settings.worker_repository,
+            workflow_product_root=os.environ.get("FACTORY_WORKFLOW_ROOT_TASK") or None,
         )
         runtime_session = _runtime_readiness(store).get("session_user")
     except Exception as exc:
