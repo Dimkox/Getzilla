@@ -676,6 +676,16 @@ class FactoryService:
         self._require_grant_actor(grant.lease, actor, "task:execute")
         return self._fenced(lambda: self.store.open_attempt_id(grant.lease))
 
+    def execution_parent_results(self, grant: ExecutionGrant, *, actor: Actor) -> tuple[dict[str, object], ...]:
+        """The exact parent results of the leased node, from the acceptance proof of the graph.
+
+        The launcher verifies the result ref of every parent before the writer of the node starts.
+        The derivation is one locked read of the boundary, never a search over the refs of the
+        repository, so a fresher run of the same parent task never satisfies the run.
+        """
+        self._require_grant_actor(grant.lease, actor, "task:execute")
+        return self._fenced(lambda: self.store.execution_parent_results(grant.lease))
+
     def advance_execution(
         self,
         grant: LeaseGrant,

@@ -184,11 +184,23 @@ class LocalWriter:
             result['stop_reason'] = stop_reason
         return result
 
-    def run(self, packet: TaskPacketV1, prompt: str, stop: WriterStop | None = None) -> LocalWriterResult:
+    def run(self, packet: TaskPacketV1, prompt: str, stop: WriterStop | None = None,
+            parent_results: tuple[dict, ...] = ()) -> LocalWriterResult:
+        """Run the writer for one packet.
+
+        ``parent_results`` carries the exact task and run of the accepted results behind the node,
+        as the acceptance proof of the store names them. The writer command reads them from the task
+        file of the run: the result ref of that run and no other satisfies the node, never a fresher
+        run of the same parent task and never the ref of a preflight.
+        """
         if os.name != 'posix' or packet.role != 'writer':
             raise ValueError('a Linux/POSIX writer packet is required')
         if not prompt or len(prompt.encode()) > 262144:
             raise ValueError('task prompt must contain at most 256 KiB')
+        if not isinstance(parent_results, tuple) or any(
+                not isinstance(item, dict) or set(item) != {'task_id', 'run_id', 'fence', 'result_digest'}
+                for item in parent_results):
+            raise ValueError('parent results must name the task, the run, the fence and the result digest')
         expected = packet.authority.exact_head_sha
         if self._git(self.repository, 'rev-parse', expected + '^{commit}').decode().strip() != expected:
             raise ValueError('packet source commit unavailable')
@@ -224,7 +236,8 @@ class LocalWriter:
             self._git(self.repository, 'worktree', 'add', '--detach', str(workspace), expected)
             (run / 'home').mkdir(mode=0o700)
             task = run / 'task.json'
-            self._save(task, {'packet': packet.to_dict(), 'prompt': prompt})
+            self._save(task, {'packet': packet.to_dict(), 'prompt': prompt,
+                              'parent_results': list(parent_results)})
             with task.open('rb') as source:
                 invocation = self._process(self.command, workspace, run, 'writer', packet, deadline, stop, source)
             checks = []

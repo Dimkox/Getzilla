@@ -3212,6 +3212,24 @@ class PostgresFactoryStore:
             except (KeyError, TypeError) as exc:
                 raise StoreError("accepted intent cannot build an execution packet") from exc
 
+    def execution_parent_results(self, grant: LeaseGrant) -> tuple[dict[str, object], ...]:
+        """The exact task and run of the accepted results that the leased node depends on.
+
+        The derivation is one locked read of the graph boundary: the acceptance proof names the run
+        that was accepted for every dependency of the node, so the launcher can verify the exact
+        result ref of each parent instead of a fresher run of the same parent task. A task that is
+        not bound to a node of the graph has no parent results.
+        """
+        from .workflow import WorkflowRejected
+        if self.workflow_boundary is None:
+            return ()
+        with self._transaction() as cursor:
+            self._lock_grant(cursor, grant)
+            try:
+                return self.workflow_boundary.parent_results(cursor, grant.task_id, grant.owner)
+            except WorkflowRejected as exc:
+                raise StoreError("workflow_parent_results_unavailable") from exc
+
     def start_execution(
         self,
         grant: LeaseGrant,

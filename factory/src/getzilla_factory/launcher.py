@@ -505,11 +505,29 @@ class LocalWriterDispatch:
                 stop.request("cancelled")
                 return
 
+    def _require_parent_results(self, parents) -> None:
+        """A node runs only when the exact result ref of every accepted parent result exists.
+
+        The parent results come from the acceptance proof of the locked graph boundary: the task and
+        the run that were accepted. The ref of that run alone is verified in the repository; an older
+        or a newer result of the same parent task and the ref of a preflight never satisfy the run.
+        The refusal happens before any stage advances, so the writer of the node never starts on an
+        unverified parent.
+        """
+        for parent in parents:
+            ref = result_ref(parent["task_id"], parent["run_id"])
+            try:
+                _git(self.profile.repository_root, "rev-parse", "--verify", "-q", ref)
+            except (OSError, subprocess.SubprocessError) as exc:
+                raise LauncherError("parent_result_unavailable") from exc
+
     def _dispatch(self, grant: ExecutionGrant, packet: TaskPacketV1, renew: Callable[[], LeaseGrant],
                   stop_event: threading.Event | None = None):
         lease = grant.lease
         command = str(uuid4())
         handle = WorkspaceHandle(packet.task_id, packet.run_id, packet.workspace_handle)
+        parents = self.service.execution_parent_results(grant, actor=self.actor) or ()
+        self._require_parent_results(parents)
         # The stages of the run follow the plan: the store completes a run only from the collecting stage.
         self.service.advance_execution(
             lease, packet_digest=packet.packet_digest, stage=ExecutionStage.RUNNING, actor=self.actor,
@@ -529,7 +547,7 @@ class LocalWriterDispatch:
                     self.profile.repository_root, self.profile.runtime_root,
                     self.profile.writer, self.profile.checks, confine=self.confine,
                 )
-                result = writer.run(packet, self.profile.prompt, stop=stop)
+                result = writer.run(packet, self.profile.prompt, stop=stop, parent_results=parents)
         except Exception:
             if stop.triggered:
                 # A stopped writer keeps its worktree: the janitor moves the run to quarantine, and
