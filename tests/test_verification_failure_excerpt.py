@@ -53,7 +53,9 @@ class PytestFailureExcerptTests(unittest.TestCase):
         from getzilla.python_test_runner import execute
         from getzilla.pytest_progress import read_progress
         from getzilla.verification_progress_evidence import _core_progress_details
-        with tempfile.TemporaryDirectory(dir=ROOT / '.getzilla/runtime') as raw:
+        # Outside the checkout so the repository inventory never walks this fixture
+        # (same mechanism as test_architecture_comparison_selection.py).
+        with tempfile.TemporaryDirectory() as raw:
             root = Path(raw)
             (root / 'tests').mkdir()
             (root / 'progress').mkdir(mode=0o700)

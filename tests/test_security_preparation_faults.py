@@ -23,7 +23,9 @@ class PreparationFaultControls(unittest.TestCase):
         self.addCleanup(effects.close)
         for port in ('socket.socket', 'socket.getaddrinfo', 'subprocess.Popen', 'subprocess.run'):
             effects.enter_context(mock.patch(port, side_effect=AssertionError('outside effects denied')))
-        temporary = tempfile.TemporaryDirectory(dir=ROOT / '.getzilla/runtime')
+        # Outside the checkout so the repository inventory never walks this fixture
+        # (same mechanism as test_architecture_comparison_selection.py).
+        temporary = tempfile.TemporaryDirectory()
         self.addCleanup(temporary.cleanup)
         self.root = Path(temporary.name)
 
