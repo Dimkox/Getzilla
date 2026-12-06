@@ -413,6 +413,27 @@ class WorkerActorTests(TemporaryRoot):
                 _worker_actor(settings)
 
 
+class RenewalIntervalTests(TemporaryRoot):
+    """The interval follows the lease that the store returns, not the configured claim time."""
+
+    def test_the_interval_is_one_third_of_the_returned_lease(self):
+        from datetime import datetime, timedelta, timezone
+        from getzilla_factory.launcher import renewal_seconds
+
+        now = datetime.now(timezone.utc)
+        self.assertAlmostEqual(renewal_seconds(replace(LEASE, expires_at=now + timedelta(seconds=30)), 100.0),
+                               10.0, places=4)
+        self.assertEqual(renewal_seconds(replace(LEASE, expires_at=now + timedelta(seconds=2)), 100.0), 1.0)
+
+    def test_an_expired_or_missing_lease_keeps_the_configured_interval(self):
+        from datetime import datetime, timedelta, timezone
+        from getzilla_factory.launcher import renewal_seconds
+
+        now = datetime.now(timezone.utc)
+        self.assertEqual(renewal_seconds(replace(LEASE, expires_at=now - timedelta(seconds=1)), 100.0), 100.0)
+        self.assertEqual(renewal_seconds(None, 100.0), 100.0)
+
+
 class DispatchTests(TemporaryRoot):
     def setUp(self):
         super().setUp()

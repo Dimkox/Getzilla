@@ -20,6 +20,8 @@ import subprocess
 import sys
 import threading
 import time
+from datetime import datetime, timezone
+from math import isfinite
 from uuid import uuid4
 
 import httpx
@@ -63,6 +65,20 @@ LOCAL_WRITER_PRICE_DIGEST = price_table_digest(PriceTableV1(1, 0, 0, 0, 0, 0))
 
 class LauncherError(RuntimeError):
     """The launcher refuses to compose; the message is a stable code."""
+
+
+def renewal_seconds(lease: LeaseGrant | None, default: float) -> float:
+    """One third of the time that the last lease still has.
+
+    The store sets the length of a lease when it renews it; the configured worker lease is only the time of
+    the first claim. A longer interval than the lease loses the run while the writer still works.
+    """
+    if lease is None:
+        return default
+    remaining = (lease.expires_at - datetime.now(timezone.utc)).total_seconds()
+    if not isfinite(remaining) or remaining <= 0:
+        return default
+    return max(1.0, remaining / 3)
 
 
 def _absolute(value: object, code: str) -> Path:
@@ -368,6 +384,7 @@ class _Pulse:
                 self.lease = self.renew()
             except Exception:
                 return
+            self.seconds = renewal_seconds(self.lease, self.seconds)
 
     def __enter__(self):
         self._thread.start()
@@ -436,7 +453,7 @@ class LocalWriterDispatch:
             correlation_id=command,
         )
         lease = renew()
-        with _Pulse(renew, self.pulse_seconds) as pulse:
+        with _Pulse(renew, renewal_seconds(lease, self.pulse_seconds)) as pulse:
             writer = LocalWriter(
                 self.profile.repository_root, self.profile.runtime_root,
                 self.profile.writer, self.profile.checks,
