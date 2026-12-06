@@ -3,6 +3,9 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import re
+import statistics
+from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from .util import dump_json, git_head, git_output, now_utc, tree_fingerprint
 from . import verification_journal as diagnostics
@@ -342,3 +345,185 @@ def _export_local_evidence(root: Path, output: Path, anchor) -> None:
             # an expected inode and could remove a foreign replacement.
             if descriptor is not None:
                 os.close(descriptor)
+
+
+# --- GZDEV-336 throwaway scaffolding: check review marks and the local age report ---
+# Disposable inventory for the ten-day rule (GZDEV-336). Everything here is
+# read-only: no check is removed, disabled or re-scoped by this code. Delete the
+# registry (.getzilla/check-review.json) and this section together once the
+# owner decisions on the candidate list are applied.
+CHECK_REVIEW_MARKS_RELPATH = '.getzilla/check-review.json'
+_REVIEW_DATE = re.compile(r'\d{4}-\d{2}-\d{2}\Z')
+_SECURITY_SCANNER = 'security-scanner'
+_REQUIRED_MARK_FIELDS = ('owner', 'review_date', 'catches')
+
+
+def load_check_review_marks(root: Path) -> dict:
+    """Load the GZDEV-336 review registry, reporting problems instead of raising."""
+    path = root / CHECK_REVIEW_MARKS_RELPATH
+    try:
+        marks = json.loads(path.read_text(encoding='utf-8'))
+    except FileNotFoundError:
+        return {'marks': None, 'problems': [f'check-review marks are missing: {path}']}
+    except (OSError, ValueError) as exc:
+        return {'marks': None, 'problems': [f'check-review marks are unreadable: {exc}']}
+    problems: list[str] = []
+    if not isinstance(marks, dict) or marks.get('schema_version') != 1:
+        return {'marks': None, 'problems': ['check-review marks need schema_version 1']}
+    for row in marks.get('checks') or []:
+        name = row.get('name') if isinstance(row, dict) else None
+        for field in _REQUIRED_MARK_FIELDS:
+            value = row.get(field) if isinstance(row, dict) else None
+            if not isinstance(value, str) or not value:
+                problems.append(f'check mark {name!r} misses {field}')
+        if isinstance(row, dict) and not _REVIEW_DATE.fullmatch(row.get('review_date') or ''):
+            problems.append(f'check mark {name!r} has a non-ISO review_date')
+    for row in marks.get('pending_decisions') or []:
+        key = row.get('id') if isinstance(row, dict) else None
+        for field in ('created', 'review_date', 'source'):
+            value = row.get(field) if isinstance(row, dict) else None
+            if not isinstance(value, str) or not value:
+                problems.append(f'pending decision {key!r} misses {field}')
+    return {'marks': marks, 'problems': problems}
+
+
+def _mark_is_stale(review_date: object, today: date) -> bool:
+    if not isinstance(review_date, str):
+        return True
+    try:
+        return datetime.fromisoformat(review_date).date() < today
+    except ValueError:
+        return True
+
+
+def _accumulate_check_events(events_path: Path, checks: dict[str, dict[str, object]],
+                             window_start: datetime, moment: datetime, max_events_bytes: int) -> None:
+    try:
+        raw = events_path.read_bytes()[:max_events_bytes]
+    except OSError:
+        return
+    starts: dict[tuple, datetime] = {}
+    for line in raw.splitlines():
+        try:
+            event = json.loads(line)
+        except ValueError:
+            continue
+        if not isinstance(event, dict) or event.get('stage') != 'check':
+            continue
+        name = event.get('step')
+        if not isinstance(name, str) or not name:
+            continue
+        utc = event.get('utc')
+        when = None
+        if isinstance(utc, str):
+            try:
+                when = datetime.fromisoformat(utc)
+            except ValueError:
+                when = None
+        if when is None or not window_start <= when <= moment:
+            continue
+        # 'passed'/'failed' rather than 'pass'/'fail': bandit B105 treats a 'pass'
+        # key as a hardcoded-password candidate for its literal value.
+        stat = checks.setdefault(name, {'runs': 0, 'ends': 0, 'passed': 0, 'failed': 0,
+                                        'unknown': 0, 'median_seconds': None, 'last_seen': None,
+                                        '_durations': [], '_last_when': None})
+        if event.get('state') == 'start':
+            stat['runs'] += 1
+        if event.get('state') == 'end':
+            stat['ends'] += 1
+            outcome = event.get('outcome')
+            if outcome == 'pass':
+                stat['passed'] += 1
+            elif outcome == 'fail':
+                stat['failed'] += 1
+            else:
+                stat['unknown'] += 1
+            started = starts.pop((name, event.get('actor'), event.get('invocation')), None)
+            if started is not None:
+                stat['_durations'].append((when - started).total_seconds())
+        elif event.get('state') == 'start':
+            starts[(name, event.get('actor'), event.get('invocation'))] = when
+        seen_when = stat.get('_last_when')
+        if seen_when is None or when > seen_when:
+            stat['_last_when'] = when
+            stat['last_seen'] = utc
+
+
+def check_age_report(root: Path, *, now: datetime | None = None, window_days: int = 10,
+                     min_runs: int = 3, max_runs_scanned: int = 400,
+                     max_events_bytes: int = 4_000_000) -> dict:
+    """Read-only ten-day-rule inventory (GZDEV-336): runs, firings and review marks.
+
+    Candidates are listed for the owner; nothing is removed or disabled here.
+    Security scanners are reported as insurance because zero firings alone never
+    justify their removal (the GZDEV-336 exception, owner decision only).
+    """
+    moment = now or datetime.now(timezone.utc)
+    window_start = moment - timedelta(days=window_days)
+    checks: dict[str, dict[str, object]] = {}
+    runs_scanned = 0
+    runs_truncated = False
+    history = root / '.getzilla' / 'runtime' / 'verification-history'
+    if history.is_dir():
+        try:
+            run_dirs = sorted((item for item in history.iterdir() if item.is_dir()),
+                              key=lambda item: item.stat().st_mtime, reverse=True)
+        except OSError:
+            run_dirs = []
+        if len(run_dirs) > max_runs_scanned:
+            run_dirs = run_dirs[:max_runs_scanned]
+            runs_truncated = True
+        runs_scanned = len(run_dirs)
+        for run_dir in run_dirs:
+            for events_path in sorted(run_dir.glob('controller*.jsonl')):
+                _accumulate_check_events(events_path, checks, window_start, moment, max_events_bytes)
+    for stat in checks.values():
+        durations = stat.pop('_durations', [])
+        stat.pop('_last_when', None)
+        stat['median_seconds'] = round(statistics.median(durations), 3) if durations else None
+    loaded = load_check_review_marks(root)
+    marks = loaded['marks'] or {}
+    mark_rows = {row.get('name'): row for row in marks.get('checks') or []
+                 if isinstance(row, dict) and isinstance(row.get('name'), str)}
+    today = moment.date()
+    unmarked: list[str] = []
+    removal_candidates: list[str] = []
+    insurance: list[str] = []
+    for name, stat in checks.items():
+        mark = mark_rows.get(name)
+        stat['owner'] = mark.get('owner') if mark else None
+        stat['review_date'] = mark.get('review_date') if mark else None
+        exception = mark.get('exception') if mark else None
+        stat['exception'] = exception
+        if mark is None:
+            stat['review_state'] = 'unmarked'
+            unmarked.append(name)
+        else:
+            stat['review_state'] = 'stale' if _mark_is_stale(mark.get('review_date'), today) else 'ok'
+        if stat['runs'] >= min_runs and stat['failed'] == 0:
+            if exception == _SECURITY_SCANNER:
+                insurance.append(name)
+            else:
+                removal_candidates.append(name)
+    stale_marks = sorted(name for name, mark in mark_rows.items()
+                         if _mark_is_stale(mark.get('review_date'), today))
+    due_pending = []
+    for row in marks.get('pending_decisions') or []:
+        if isinstance(row, dict) and _mark_is_stale(row.get('review_date'), today):
+            due_pending.append(str(row.get('id')))
+    return {
+        'schema_version': 1,
+        'window_days': window_days,
+        'window_start': window_start.isoformat(),
+        'now': moment.isoformat(),
+        'runs_scanned': runs_scanned,
+        'runs_truncated': runs_truncated,
+        'checks': checks,
+        'removal_candidates': sorted(removal_candidates),
+        'insurance': sorted(insurance),
+        'unmarked_checks': sorted(unmarked),
+        'stale_marks': stale_marks,
+        'due_pending_decisions': sorted(due_pending),
+        'marks_problems': loaded['problems'],
+        'authority': 'Read-only GZDEV-336 inventory; this report removes and disables nothing.',
+    }
