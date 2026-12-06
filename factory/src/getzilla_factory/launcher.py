@@ -562,6 +562,11 @@ class LocalWriterDispatch:
             # The run ended because of an outside stop: the result is never offered to Factory.
             self.janitor.release(handle, timeout_seconds=RELEASE_TIMEOUT_SECONDS)
             raise LauncherError("writer_stopped_" + (stop.reason or "cancelled"))
+        if result.status == "checks_failed" and result.failure_detail:
+            # The exact error of the failed check reaches the journal here and the report of the run
+            # below: the log of the phase does not survive the release of the run directory.
+            print(f"factory worker: run {packet.run_id} failed checks: {result.failure_detail}",
+                  file=sys.stderr)
         # The result commit gets its ref before anything else can fail or end this process.
         anchored = None
         if result.status == "checks_passed" and result.result_head_sha != result.input_head_sha:
@@ -626,13 +631,16 @@ class LocalWriterDispatch:
             )
             lease = renew()
             passed = envelope.outcome == "allow"
+            diagnostic = f"local writer result {envelope.reason_code}"
+            if result.failure_detail:
+                diagnostic += f": {result.failure_detail}"
             self.service.commit_execution_proposal(
                 lease,
                 packet_digest=packet.packet_digest,
                 sequence=2,
                 event_type="run.completed" if passed else "run.failed",
                 payload=({"summary": "local writer checks passed"} if passed else
-                         {"failure_class": "validation", "diagnostic": f"local writer result {envelope.reason_code}"}),
+                         {"failure_class": "validation", "diagnostic": diagnostic}),
                 actor=self.actor,
                 idempotency_key=canonical_digest({"command": command, "phase": "proposal"}),
                 correlation_id=command,
