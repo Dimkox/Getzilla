@@ -33,6 +33,7 @@ from getzilla_factory.launcher import (
     validate_writer_boundary,
 )
 from getzilla_factory.local_writer import LocalWriter, LocalWriterResult
+from getzilla_factory.model_proxy import usage_journal_path
 from getzilla_factory.models import Actor, ExecutionGrant, ExecutionStage
 from getzilla_factory.pricing import PriceTableV1, price_table_digest
 from getzilla_factory.worker import WORKER_SCOPES
@@ -938,6 +939,14 @@ def model_worker_profile_data(root, **changes):
         "model_id": "probe-model",
         "client_command": ["/usr/bin/probe-cli", "--socket", "{model_proxy_socket}"],
         "proxy_socket": str(root / "model-proxy" / "model.sock"),
+        "price_table": {
+            "schema_version": 1,
+            "input_usd_micros_per_million": 4_000_000,
+            "output_usd_micros_per_million": 16_000_000,
+            "reasoning_usd_micros_per_million": 8_000_000,
+            "cached_input_usd_micros_per_million": 400_000,
+            "cache_write_usd_micros_per_million": 1_000_000,
+        },
     }
     data.update(changes)
     return data
@@ -991,15 +1000,6 @@ class WriterPortTests(TemporaryRoot):
         with self.assertRaisesRegex(LauncherError, "^model_writer_requires_boundary$"):
             launcher.default_writer_port(profile, None)
 
-    def test_the_default_port_refuses_a_model_provider_until_its_usage_has_a_source(self):
-        profile = load_worker_profile(write_profile(self.root, model_worker_profile_data(self.root)))
-        # The usage fact of a model run has no source yet (the next PR of T06-3 records it from the
-        # answer of the model): the composition refuses, so the unit of the worker never comes up
-        # and no task is claimed for such a provider.
-        with self.assertRaisesRegex(LauncherError, "^model_writer_usage_unavailable$"):
-            launcher.default_writer_port(profile, FakeConfine())
-
-
 class DispatchPortTests(DispatchTests):
     """The dispatch calls the port, and a model provider never reaches a zero usage record."""
 
@@ -1018,57 +1018,117 @@ class DispatchPortTests(DispatchTests):
         self.assertEqual(envelope.outcome, "allow")
 
 
-class WorkerEnvironmentTests(TemporaryRoot):
-    """A model provider refuses at the composition of the worker: no unit, no store, no claim."""
+class ModelUsageTests(TemporaryRoot):
+    """The dispatch prices a model run from the usage journal of the proxy, never with zeros."""
 
     def setUp(self):
         super().setUp()
-        (self.root / "repo").mkdir()
-        (self.root / "runs").mkdir(mode=0o700)
-        (self.root / "control").mkdir(mode=0o700)
-        (self.root / "graph").mkdir()
-        secrets = self.root / "secrets"
-        secrets.mkdir(mode=0o700)
-        self.token = secrets / "worker.token"
-        self.token.write_text(TOKEN_VALUE + "\n", encoding="utf-8")
-        self.token.chmod(0o600)
-        recovery = secrets / "reconcile.token"
-        recovery.write_text("reconcile-token-value-0123456789\n", encoding="utf-8")
-        recovery.chmod(0o600)
-        self.actors = secrets / "actors.json"
-        self.actors.write_text(json.dumps({"actors": [
-            {"actor_id": "writer-01", "kind": "worker",
-             "scopes": ["task:claim", "task:execute", "task:heartbeat", "task:release", "task:budget"],
-             "repositories": ["owner/repository"], "token_file": str(self.token)},
-            {"actor_id": "reconcile-01", "kind": "operator", "scopes": ["factory:reconcile"],
-             "repositories": ["*"], "token_file": str(recovery)},
-        ]}), encoding="utf-8")
-        self.actors.chmod(0o600)
+        init_repository(self.root / "repo")
+        self.profile = load_worker_profile(write_profile(self.root, model_worker_profile_data(self.root)))
+        directory = self.root / "model-proxy"
+        directory.mkdir(mode=0o700)
+        listener = socket.socket(socket.AF_UNIX)
+        listener.bind(str(self.profile.model.proxy_socket))
+        listener.close()
+        self.runtime = compose_trusted_runtime()
+        self.janitor = WorkspaceJanitor(self.profile.runtime_root, self.runtime.workspace,
+                                        repository=self.profile.repository_root)
+        self.service = Mock()
+        self.service.execution_attempt = Mock(return_value=ATTEMPT)
+        self.service.execution_parent_results = lambda *arguments, **keywords: ()
+        self.admit = Mock()
+        self.renew = Mock(return_value=LEASE)
+        self.journal = usage_journal_path(self.profile.model.proxy_socket)
 
-    def test_a_model_profile_refuses_the_unit_before_the_store_and_the_first_claim(self):
-        from unittest.mock import patch
+    def dispatch(self, *, journal_records=(), **changes):
+        # The proxy of the real run appends its usage facts while the writer of this run is its
+        # only caller: the stub of the port records them at the same moment.
+        journal = self.journal
+        fake = FakeWriter(self.profile.repository_root, self.profile.runtime_root, (), ())
 
-        from getzilla_factory.launcher import worker_from_environment
+        def run(packet, prompt, stop=None):
+            if journal_records:
+                journal.parent.mkdir(mode=0o700, exist_ok=True)
+                with journal.open("a", encoding="utf-8") as stream:
+                    for record in journal_records:
+                        stream.write(json.dumps(record, sort_keys=True) + "\n")
+            return FakeWriter.run(fake, packet, prompt, stop)
 
-        environment = {
-            "FACTORY_DATABASE_URL": "postgresql://factory_runtime@localhost/factory",
-            "FACTORY_ACTORS_FILE": str(self.actors),
-            "FACTORY_WORKER_ID": "writer-01",
-            "FACTORY_WORKER_REPOSITORY": "owner/repository",
-            "FACTORY_WORKER_RECOVERY_ACTOR": "reconcile-01",
-            "FACTORY_WORKER_PROFILE_FILE": str(write_profile(self.root, model_worker_profile_data(self.root))),
-            "FACTORY_WORKER_TOKEN_FILE": str(self.token),
-            "FACTORY_WORKER_WORKFLOW_ROOT": str(self.root / "graph"),
-            "FACTORY_SOCKET_PATH": str(self.root / "control" / "control.sock"),
-        }
-        confine = Mock()
-        confine.identity = "fake-confine/v1"
-        with patch.dict(os.environ, environment), \
-                patch("getzilla_factory.launcher.configured_writer_confine", return_value=confine), \
-                patch("getzilla_factory.store.PostgresFactoryStore",
-                      side_effect=AssertionError("the store must not be composed")):
-            with self.assertRaisesRegex(LauncherError, "^model_writer_usage_unavailable$"):
-                worker_from_environment()
+        fake.run = run
+        port = Mock(return_value=fake)
+        writer = patch("getzilla_factory.launcher.LocalWriter", FakeWriter)
+        writer.start()
+        self.addCleanup(writer.stop)
+        options = dict(service=self.service, actor=ACTOR, profile=self.profile, runtime=self.runtime,
+                       admit=self.admit, pulse_seconds=60, janitor=self.janitor, confine=FakeConfine(),
+                       writer_port=port)
+        options.update(changes)
+        return LocalWriterDispatch(**options)
+
+    @staticmethod
+    def record(**usage):
+        fact = {"input_tokens": 0, "output_tokens": 0, "reasoning_tokens": 0,
+                "cached_input_tokens": 0, "cache_write_tokens": 0}
+        fact.update(usage)
+        return {"received_at": "2026-12-07T00:00:00+00:00", "method": "POST", "status": 200,
+                "path": "/v1/chat/completions", "usage": fact}
+
+    def usage_commits(self):
+        return [item for item in self.service.method_calls
+                if item[0] == "commit_execution_proposal" and item[2]["event_type"] == "usage.reported"]
+
+    def test_the_usage_proposal_comes_from_the_journal_of_the_proxy(self):
+        from getzilla_factory.pricing import UsageTokens, calculate_cost_usd_micros
+        from getzilla_factory.protocol import PROTOCOL_VERSION_V2
+
+        dispatch = self.dispatch(journal_records=[self.record(
+            input_tokens=11, output_tokens=7, reasoning_tokens=3, cached_input_tokens=5)])
+        dispatch(EXECUTION, PACKET, self.renew)
+        self.assertIsNone(dispatch.last_error)
+        commits = self.usage_commits()
+        self.assertEqual(len(commits), 1)
+        payload = commits[0][2]["payload"]
+        table = self.profile.model.price_table
+        # The tokens are the fact of the proxy; the price table is the one of the operator profile;
+        # the cost itself is derived by the store from the same table.
+        self.assertEqual(payload["provider_call_id"], f"model:{ATTEMPT}")
+        self.assertEqual(payload["price_table_digest"], price_table_digest(table))
+        self.assertEqual(payload["price_table"], table.to_dict())
+        self.assertEqual((payload["input_tokens"], payload["output_tokens"], payload["reasoning_tokens"],
+                          payload["cached_input_tokens"], payload["cache_write_tokens"]), (11, 7, 3, 5, 0))
+        self.assertNotIn("cost_usd_micros", payload)
+        self.assertEqual(commits[0][2]["protocol_version"], PROTOCOL_VERSION_V2)
+        usage_tokens = UsageTokens(11, 7, 3, 5, 0)
+        expected = calculate_cost_usd_micros(usage_tokens, PriceTableV1.from_dict(table.to_dict()),
+                                             price_table_digest(table))
+        self.assertEqual(expected, (11 * 4_000_000 + 7 * 16_000_000 + 3 * 8_000_000
+                                    + 5 * 400_000) // 1_000_000)
+        self.assertGreater(expected, 0)
+        # The proposal and the fact commit in one store transaction: no separate observation call.
+        self.assertNotIn("observe_usage", [item[0] for item in self.service.method_calls])
+        # A repeated run of the same attempt derives the same command key: the store replays it.
+        dispatch(EXECUTION, PACKET, self.renew)
+        commits = self.usage_commits()
+        self.assertEqual(len(commits), 2)
+        self.assertEqual(commits[1][2]["idempotency_key"], commits[0][2]["idempotency_key"])
+        self.assertEqual(commits[1][2]["payload"]["provider_call_id"], f"model:{ATTEMPT}")
+
+    def test_a_run_whose_model_answers_without_usage_is_refused(self):
+        dispatch = self.dispatch()
+        dispatch(EXECUTION, PACKET, self.renew)
+        self.assertEqual(dispatch.last_error, "LauncherError: model_writer_usage_unavailable")
+        self.assertEqual(self.admit.call_args_list, [])
+        self.assertEqual(self.usage_commits(), [])
+        self.assertNotIn("observe_usage", [item[0] for item in self.service.method_calls])
+
+    def test_the_journal_of_the_proxy_holds_no_key_of_the_writer(self):
+        dispatch = self.dispatch(journal_records=[self.record(input_tokens=2, output_tokens=1)])
+        dispatch(EXECUTION, PACKET, self.renew)
+        self.assertIsNone(dispatch.last_error)
+        # The journal carries only the fact: no header of the writer, no key, no token assignment.
+        text = self.journal.read_text(encoding="utf-8")
+        for secret in ("Bearer", "TOKEN=", "api_key", "Authorization"):
+            self.assertNotIn(secret, text)
 
 
 if __name__ == "__main__":

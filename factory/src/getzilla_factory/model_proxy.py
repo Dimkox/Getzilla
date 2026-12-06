@@ -18,6 +18,7 @@ import argparse
 import contextlib
 import json
 import os
+from datetime import datetime, timezone
 from pathlib import Path
 import re
 import signal
@@ -120,6 +121,49 @@ def trusted_proxy_socket(path: Path) -> Path:
     return resolved
 
 
+def usage_journal_path(socket_path: Path) -> Path:
+    """The journal of the usage facts: beside the socket, in the same private directory.
+
+    The directory of the socket is guarded by ``trusted_proxy_socket`` (one user, mode 0700), and
+    the boundary of the writer mounts the socket file only - the journal is never reachable by the
+    writer, and the dispatcher of the worker reads it as the same user.
+    """
+    socket_path = Path(socket_path)
+    return socket_path.parent / (socket_path.name + ".usage.jsonl")
+
+
+def read_usage_records(socket_path: Path, offset: int = 0) -> tuple[tuple[dict, ...], int]:
+    """Read the usage records that the proxy appended since the byte offset.
+
+    The proxy serves one request at a time and one worker, so the records after the offset belong
+    to the run that called between the two reads. A record carries the five token buckets of the
+    answer and nothing else: no header, no body, no key of the API.
+    """
+    path = usage_journal_path(socket_path)
+    try:
+        info = path.lstat()
+        if not stat.S_ISREG(info.st_mode) or info.st_uid != os.geteuid() or info.st_size < offset:
+            return (), offset
+        descriptor = os.open(path, os.O_RDONLY)
+        with os.fdopen(descriptor, "r", encoding="utf-8") as stream:
+            stream.seek(offset)
+            data = stream.read()
+        after = info.st_size
+    except OSError:
+        return (), offset
+    records = []
+    for line in data.splitlines():
+        if not line.strip():
+            continue
+        try:
+            record = json.loads(line)
+        except ValueError:
+            continue
+        if isinstance(record, dict) and isinstance(record.get("usage"), dict):
+            records.append(record)
+    return tuple(records), after
+
+
 class ModelProxy:
     """Serve the single allowed upstream host behind one unix socket."""
 
@@ -150,6 +194,7 @@ class ModelProxy:
         self._upstream_url = upstream_url
         self._allowed_host = parts.hostname
         self._allowed_port = parts.port or (443 if parts.scheme == "https" else 80)
+        self._usage_path = usage_journal_path(self.socket_path)
         self._client = client
 
     def serve(self, stop: threading.Event | None = None) -> None:
@@ -227,7 +272,53 @@ class ModelProxy:
         except (httpx.HTTPError, OSError):
             self._reply_error(connection, 502, "model_proxy_upstream_unavailable")
             return
+        self._record_usage(payload, method, target, status)
         self._reply(connection, status, reason, headers, payload)
+
+    @staticmethod
+    def _usage_fact(payload: bytes) -> dict | None:
+        """The closed usage fact of one upstream answer, or None when it names no usage.
+
+        The fact carries the five token buckets and nothing else: no header, no body, no key of the
+        API - the request of the writer is never recorded anywhere.
+        """
+        try:
+            answer = json.loads(payload)
+        except ValueError:
+            return None
+        usage = answer.get("usage") if isinstance(answer, dict) else None
+        if not isinstance(usage, dict):
+            return None
+        prompt_details = usage.get("prompt_tokens_details")
+        completion_details = usage.get("completion_tokens_details")
+        prompt_details = prompt_details if isinstance(prompt_details, dict) else {}
+        completion_details = completion_details if isinstance(completion_details, dict) else {}
+
+        def count(value) -> int:
+            return value if type(value) is int and value >= 0 else 0
+
+        return {
+            "input_tokens": count(usage.get("prompt_tokens")),
+            "output_tokens": count(usage.get("completion_tokens")),
+            "reasoning_tokens": count(completion_details.get("reasoning_tokens")),
+            "cached_input_tokens": count(prompt_details.get("cached_tokens")),
+            "cache_write_tokens": count(prompt_details.get("cache_write_tokens")),
+        }
+
+    def _record_usage(self, payload: bytes, method: str, target: str, status: int) -> None:
+        """Append the usage fact of one answer to the journal of the proxy."""
+        fact = self._usage_fact(payload)
+        if fact is None:
+            return
+        record = {"received_at": datetime.now(timezone.utc).isoformat(), "method": method,
+                  "path": target, "status": status, "usage": fact}
+        try:
+            descriptor = os.open(self._usage_path, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
+            with os.fdopen(descriptor, "a", encoding="utf-8") as stream:
+                stream.write(json.dumps(record, sort_keys=True) + "\n")
+        except OSError:
+            # A lost usage record is a refusal of the run at the dispatch, never a wrong zero.
+            return
 
     def _read_request(self, connection: socket.socket):
         buffer = bytearray()

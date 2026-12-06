@@ -11,16 +11,19 @@ from __future__ import annotations
 
 from dataclasses import dataclass, replace
 import hashlib
+import platform
 from pathlib import Path
 from typing import Protocol
 
 from .local_writer import LocalWriter, LocalWriterResult, WriterStop
 from .model_proxy import ModelProxyError, trusted_proxy_socket
+from .pricing import PriceTableV1, PricingContractError
 from .writer_confine import WriterConfine, WriterSpec
 
 MODEL_PROXY_SOCKET_PLACEHOLDER = "{model_proxy_socket}"
 _IDENTITY_LIMITS = {"client_id": 128, "client_version": 64, "model_id": 128}
-_PROFILE_FIELDS = frozenset({"client_id", "client_version", "model_id", "client_command", "proxy_socket"})
+_PROFILE_FIELDS = frozenset({"client_id", "client_version", "model_id", "client_command", "proxy_socket",
+                             "price_table"})
 
 
 class ModelWriterError(ValueError):
@@ -97,6 +100,7 @@ class ModelWriterProfile:
     model_id: str
     client_command: tuple[str, ...]
     proxy_socket: Path
+    price_table: PriceTableV1
 
     @classmethod
     def from_dict(cls, data) -> "ModelWriterProfile":
@@ -112,15 +116,20 @@ class ModelWriterProfile:
         socket = data["proxy_socket"]
         if not isinstance(socket, str) or not socket or not Path(socket).is_absolute() or ".." in Path(socket).parts:
             raise ValueError("the model proxy socket must be an absolute normalized path")
+        try:
+            price_table = PriceTableV1.from_dict(data["price_table"])
+        except PricingContractError as exc:
+            raise ValueError(f"the price table of the model is invalid: {exc}") from exc
         return cls(
             _text(data["client_id"], "client_id"), _text(data["client_version"], "client_version"),
-            _text(data["model_id"], "model_id"), command, Path(socket),
+            _text(data["model_id"], "model_id"), command, Path(socket), price_table,
         )
 
     def to_dict(self) -> dict:
         return {
             "client_id": self.client_id, "client_version": self.client_version, "model_id": self.model_id,
             "client_command": list(self.client_command), "proxy_socket": str(self.proxy_socket),
+            "price_table": self.price_table.to_dict(),
         }
 
 
@@ -158,8 +167,17 @@ class LocalModelWriter:
         self._writer = LocalWriter(
             repository, runtime, command, checks,
             confine=_ProxySocketConfine(confine, socket_path),
-            identity_extra={"model_client": model.identity.to_dict()},
+            # The proof of the run keeps the client, the model, the tooling and the operating
+            # system: the client command and the checks are hashed beside them, and the OS is
+            # added here.
+            identity_extra={"model_client": model.identity.to_dict(),
+                            "runtime_os": f"{platform.system()}/{platform.release()}/{platform.machine()}"},
         )
+
+    @property
+    def identity_extra(self) -> dict:
+        """The extra identity of the run: the client, the model and the operating system."""
+        return self._writer.identity_extra
 
     def run(self, packet, prompt: str, stop: WriterStop | None = None) -> LocalWriterResult:
         return self._writer.run(packet, prompt, stop=stop)

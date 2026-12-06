@@ -8,7 +8,13 @@ import threading
 import time
 import unittest
 
-from getzilla_factory.model_proxy import ModelProxy, ModelProxyError, trusted_proxy_socket
+from getzilla_factory.model_proxy import (
+    ModelProxy,
+    ModelProxyError,
+    read_usage_records,
+    trusted_proxy_socket,
+    usage_journal_path,
+)
 
 
 def unix_request(socket_path, target, body=b"", headers=None, authority=None, method="POST"):
@@ -302,6 +308,47 @@ class ProxyServeTests(TemporaryRoot):
         plain.write_text("occupied")
         with self.assertRaisesRegex(ModelProxyError, "^model_proxy_socket_path_taken$"):
             self.proxy(socket_path=plain, upstream=f"http://{self.upstream.authority}").serve()
+
+    def test_the_proxy_records_the_usage_of_the_answer_in_its_private_journal(self):
+        answer = json.dumps({
+            "choices": [{"message": {"content": "42"}}],
+            "usage": {"prompt_tokens": 11, "completion_tokens": 7, "total_tokens": 18,
+                      "completion_tokens_details": {"reasoning_tokens": 3},
+                      "prompt_tokens_details": {"cached_tokens": 5, "cache_write_tokens": 0}},
+        }).encode()
+        upstream = FakeUpstream(payload=answer)
+        upstream.start()
+        self.addCleanup(upstream.stop)
+        self.start_proxy(self.proxy(socket_path=self.socket_path, upstream=f"http://{upstream.authority}"))
+        raw = unix_request(self.socket_path, "/v1/chat/completions", authority=upstream.authority,
+                           headers={"Authorization": "Bearer writer-key-must-not-travel",
+                                    "SOME_TOKEN": "sekret-value", "api_key": "another-value"})
+        self.assertEqual(split_response(raw)[0], 200)
+        journal = usage_journal_path(self.socket_path)
+        records, size = read_usage_records(self.socket_path, 0)
+        self.assertEqual(len(records), 1)
+        record = records[0]
+        self.assertEqual((record["method"], record["path"], record["status"]),
+                         ("POST", "/v1/chat/completions", 200))
+        self.assertEqual(record["usage"], {"input_tokens": 11, "output_tokens": 7, "reasoning_tokens": 3,
+                                           "cached_input_tokens": 5, "cache_write_tokens": 0})
+        # The journal carries no header of the writer and no key: only the fact of the usage.
+        text = journal.read_text(encoding="utf-8")
+        for secret in ("Bearer", "writer-key-must-not-travel", "sekret-value", "another-value",
+                       "TOKEN=", "api_key", "Authorization"):
+            self.assertNotIn(secret, text)
+        # A repeated read from the same offset returns the same records.
+        again, after = read_usage_records(self.socket_path, 0)
+        self.assertEqual(again, records)
+        self.assertEqual(after, size)
+        self.assertGreater(after, 0)
+
+    def test_an_answer_without_usage_leaves_no_record(self):
+        self.start_proxy(self.proxy(socket_path=self.socket_path, upstream=f"http://{self.upstream.authority}"))
+        raw = unix_request(self.socket_path, "/v1/chat/completions", authority=self.upstream.authority)
+        self.assertEqual(split_response(raw)[0], 200)
+        self.assertFalse(usage_journal_path(self.socket_path).exists())
+        self.assertEqual(read_usage_records(self.socket_path, 0), ((), 0))
 
 
 if __name__ == "__main__":

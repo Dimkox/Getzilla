@@ -96,6 +96,14 @@ def model_profile_data(root, **changes):
         "model_id": "probe-model",
         "client_command": ["/usr/bin/probe-cli", "--socket", MODEL_PROXY_SOCKET_PLACEHOLDER],
         "proxy_socket": str(root / "model-proxy" / "model.sock"),
+        "price_table": {
+            "schema_version": 1,
+            "input_usd_micros_per_million": 4_000_000,
+            "output_usd_micros_per_million": 16_000_000,
+            "reasoning_usd_micros_per_million": 8_000_000,
+            "cached_input_usd_micros_per_million": 400_000,
+            "cache_write_usd_micros_per_million": 1_000_000,
+        },
     }
     data.update(changes)
     return data
@@ -156,17 +164,31 @@ class CompositionTests(unittest.TestCase):
 
     def test_the_model_profile_is_a_closed_shape(self):
         for change in ({"unknown": 1}, {"client_id": ""}, {"client_command": "not-a-list"},
-                       {"proxy_socket": "relative/model.sock"}, {"client_command": []}):
+                       {"proxy_socket": "relative/model.sock"}, {"client_command": []},
+                       {"price_table": {"schema_version": 1}}):
             with self.subTest(change=change), self.assertRaises(ValueError):
                 ModelWriterProfile.from_dict(model_profile_data(self.root, **change))
 
     def test_the_model_profile_round_trips_and_the_adapter_substitutes_the_socket(self):
         profile = ModelWriterProfile.from_dict(model_profile_data(self.root))
         self.assertEqual(ModelWriterProfile.from_dict(profile.to_dict()), profile)
+        # The usage of the run is priced by the table of the operator profile.
+        self.assertEqual(profile.price_table.input_usd_micros_per_million, 4_000_000)
         socket_path = self.root / "model-proxy" / "model.sock"
         command = HeadlessModelClient(identity(), profile.client_command).command(socket_path)
         self.assertEqual(command, ("/usr/bin/probe-cli", "--socket", str(socket_path)))
         self.assertNotIn(MODEL_PROXY_SOCKET_PLACEHOLDER, command)
+
+    def test_the_identity_of_the_run_keeps_the_client_the_model_and_the_os(self):
+        import platform
+        profile = ModelWriterProfile.from_dict(
+            model_profile_data(self.root, proxy_socket=str(self.real_socket(self.root / "model-proxy"))))
+        port = local_model_writer(repository=self.root, runtime=self.root / "runs",
+                                  checks=(("true",),), model=profile, confine=FakeConfine())
+        self.assertEqual(port.identity_extra["model_client"],
+                         {"client_id": "probe-cli", "client_version": "1.2.3", "model_id": "probe-model"})
+        # The operating system of the run enters the proof beside the client and the tooling.
+        self.assertIn(platform.system(), port.identity_extra["runtime_os"])
 
     def test_the_factory_composes_the_default_adapter_of_the_profile(self):
         (self.root / "repo").mkdir()

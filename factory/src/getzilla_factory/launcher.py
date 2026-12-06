@@ -30,9 +30,11 @@ from .adapters import AdapterConformance, AdapterRegistry, TrustedExecutionProfi
 from .contracts import canonical_digest
 from .execution_contracts import ExecutionSelectionV1, TaskPacketV1
 from .local_writer import LocalWriter, WriterStop, local_result_envelope
-from .model_writer import ModelWriterProfile
+from .model_writer import ModelWriterError, ModelWriterProfile, local_model_writer
+from .model_proxy import read_usage_records
 from .models import Actor, ExecutionGrant, ExecutionStage, LeaseGrant
 from .pricing import PriceTableV1, price_table_digest
+from .protocol import PROTOCOL_VERSION_V2
 from .settings import FactorySettings, SettingsError, read_private_file, read_token_file
 from .workspace import (
     TrustedGitBroker,
@@ -488,19 +490,20 @@ def default_writer_port(profile: WorkerProfile, confine: WriterConfine | None) -
     replaceable adapter. The dispatch calls the port and knows no implementation.
 
     The composition refuses a provider with a model that has no boundary: the boundary of the writer
-    is the acceptance condition of T06, and the isolation of the worker stays off by default. The
-    composition also refuses a provider with a model while the usage fact of a model run has no
-    source: the refusal here, at the composition of the worker, keeps the unit from coming up at
-    all, so such a provider never claims a task and never drops it after the claim.
+    is the acceptance condition of T06, and the isolation of the worker stays off by default.
     """
     if profile.selection.provider.provider_id != LOCAL_WRITER_PROVIDER_ID:
         if confine is None:
             raise LauncherError("model_writer_requires_boundary")
         if profile.model is None:
             raise LauncherError("worker_model_profile_invalid")
-        # The next PR of T06-3 records the usage from the answer of the model; until then no run of
-        # a model provider may exist, because it would put zero tokens on record.
-        raise LauncherError("model_writer_usage_unavailable")
+        try:
+            return local_model_writer(
+                repository=profile.repository_root, runtime=profile.runtime_root, checks=profile.checks,
+                model=profile.model, confine=confine,
+            )
+        except ModelWriterError as exc:
+            raise LauncherError(str(exc)) from exc
     try:
         return LocalWriter(
             profile.repository_root, profile.runtime_root, profile.writer, profile.checks, confine=confine,
@@ -562,6 +565,12 @@ class LocalWriterDispatch:
         lease = grant.lease
         command = str(uuid4())
         handle = WorkspaceHandle(packet.task_id, packet.run_id, packet.workspace_handle)
+        model = self.profile.model
+        usage_offset = 0
+        if model is not None:
+            # The usage facts of this run are the records that the proxy appends while the writer
+            # of this run is its only caller.
+            _, usage_offset = read_usage_records(model.proxy_socket, 0)
         # The stages of the run follow the plan: the store completes a run only from the collecting stage.
         self.service.advance_execution(
             lease, packet_digest=packet.packet_digest, stage=ExecutionStage.RUNNING, actor=self.actor,
@@ -593,6 +602,22 @@ class LocalWriterDispatch:
             # The run ended because of an outside stop: the result is never offered to Factory.
             self.janitor.release(handle, timeout_seconds=RELEASE_TIMEOUT_SECONDS)
             raise LauncherError("writer_stopped_" + (stop.reason or "cancelled"))
+        model_usage = None
+        if model is not None:
+            # The usage of a model run is the fact of the proxy: the buckets that the upstream
+            # answers carried while the writer of this run was the only caller of the proxy.
+            records, _ = read_usage_records(model.proxy_socket, usage_offset)
+            model_usage = [0, 0, 0, 0, 0]
+            for record in records:
+                fact = record.get("usage") or {}
+                for index, name in enumerate(("input_tokens", "output_tokens", "reasoning_tokens",
+                                              "cached_input_tokens", "cache_write_tokens")):
+                    value = fact.get(name)
+                    model_usage[index] += value if type(value) is int and value >= 0 else 0
+            if not any(model_usage):
+                # The model answered, but no usage fact arrived from the proxy: the result of the
+                # run is not offered, and a provider that called a model never records zero tokens.
+                raise LauncherError("model_writer_usage_unavailable")
         # The result commit gets its ref before anything else can fail or end this process.
         anchored = None
         if result.status == "checks_passed" and result.result_head_sha != result.input_head_sha:
@@ -620,35 +645,59 @@ class LocalWriterDispatch:
             )
             self.admit(lease, envelope)
             lease = renew()
-            # The local writer calls no model: zero rates, zero cost, zero tokens. The store completes a
-            # run only when the usage of the run is on record.
             output_bytes = result.patch.stat().st_size
-            self.service.commit_execution_proposal(
-                lease,
-                packet_digest=packet.packet_digest,
-                sequence=1,
-                event_type="usage.reported",
-                payload={
-                    "provider_call_id": f"local-writer:{attempt}", "price_table_digest": LOCAL_WRITER_PRICE_DIGEST,
-                    "input_tokens": 0, "output_tokens": 0, "reasoning_tokens": 0, "cost_usd_micros": 0,
-                    "output_bytes": output_bytes,
-                },
-                actor=self.actor,
-                idempotency_key=canonical_digest({"command": command, "phase": "usage"}),
-                correlation_id=command,
-            )
-            # The store holds two records of one usage: the proposal and the fact. They must agree.
-            self.service.observe_usage(
-                lease,
-                provider_call_id=f"local-writer:{attempt}",
-                price_table_digest=LOCAL_WRITER_PRICE_DIGEST,
-                cost_usd_micros=0,
-                token_units=0,
-                output_bytes=output_bytes,
-                actor=self.actor,
-                idempotency_key=canonical_digest({"command": command, "phase": "usage_fact"}),
-                correlation_id=command,
-            )
+            if model is None:
+                # The local writer calls no model: zero rates, zero cost, zero tokens. The store completes a
+                # run only when the usage of the run is on record.
+                self.service.commit_execution_proposal(
+                    lease,
+                    packet_digest=packet.packet_digest,
+                    sequence=1,
+                    event_type="usage.reported",
+                    payload={
+                        "provider_call_id": f"local-writer:{attempt}", "price_table_digest": LOCAL_WRITER_PRICE_DIGEST,
+                        "input_tokens": 0, "output_tokens": 0, "reasoning_tokens": 0, "cost_usd_micros": 0,
+                        "output_bytes": output_bytes,
+                    },
+                    actor=self.actor,
+                    idempotency_key=canonical_digest({"command": command, "phase": "usage"}),
+                    correlation_id=command,
+                )
+                # The store holds two records of one usage: the proposal and the fact. They must agree.
+                self.service.observe_usage(
+                    lease,
+                    provider_call_id=f"local-writer:{attempt}",
+                    price_table_digest=LOCAL_WRITER_PRICE_DIGEST,
+                    cost_usd_micros=0,
+                    token_units=0,
+                    output_bytes=output_bytes,
+                    actor=self.actor,
+                    idempotency_key=canonical_digest({"command": command, "phase": "usage_fact"}),
+                    correlation_id=command,
+                )
+            else:
+                # The proposal and its observation commit in one store transaction (the v2 protocol):
+                # the cost is derived by the store from the price table of the operator profile.
+                provider_call_id = f"model:{attempt}"
+                self.service.commit_execution_proposal(
+                    lease,
+                    packet_digest=packet.packet_digest,
+                    sequence=1,
+                    event_type="usage.reported",
+                    payload={
+                        "provider_call_id": provider_call_id,
+                        "price_table": model.price_table.to_dict(),
+                        "price_table_digest": price_table_digest(model.price_table),
+                        "input_tokens": model_usage[0], "output_tokens": model_usage[1],
+                        "reasoning_tokens": model_usage[2], "cached_input_tokens": model_usage[3],
+                        "cache_write_tokens": model_usage[4],
+                        "output_bytes": output_bytes,
+                    },
+                    actor=self.actor,
+                    idempotency_key=canonical_digest({"provider_call_id": provider_call_id, "phase": "usage"}),
+                    correlation_id=command,
+                    protocol_version=PROTOCOL_VERSION_V2,
+                )
             lease = renew()
             self.service.advance_execution(
                 lease, packet_digest=packet.packet_digest, stage=ExecutionStage.COLLECTING, actor=self.actor,
