@@ -42,6 +42,7 @@ from .workspace import (
     WorkspaceReleaseOutcome,
 )
 from .worker import WorkerProcess, compose_worker_from_environment
+from .writer_confine import BubblewrapConfine, WriterConfine
 
 PROFILE_KEYS = frozenset({
     "schema_version", "selection", "allowed_roles", "execution_eligible", "repository_root",
@@ -420,6 +421,7 @@ class LocalWriterDispatch:
         admit: Callable[[LeaseGrant, object], None],
         pulse_seconds: float,
         janitor: WorkspaceJanitor,
+        confine: WriterConfine | None = None,
     ):
         self.service = service
         self.actor = actor
@@ -428,6 +430,7 @@ class LocalWriterDispatch:
         self.admit = admit
         self.pulse_seconds = pulse_seconds
         self.janitor = janitor
+        self.confine = confine
         if "task:budget" not in actor.scopes:
             # The usage fact of a run is recorded under this scope; the store completes no run without it.
             raise LauncherError("worker_budget_scope_required")
@@ -456,7 +459,7 @@ class LocalWriterDispatch:
         with _Pulse(renew, renewal_seconds(lease, self.pulse_seconds)) as pulse:
             writer = LocalWriter(
                 self.profile.repository_root, self.profile.runtime_root,
-                self.profile.writer, self.profile.checks,
+                self.profile.writer, self.profile.checks, confine=self.confine,
             )
             result = writer.run(packet, self.profile.prompt)
         # The result commit gets its ref before anything else can fail or end this process.
@@ -596,6 +599,17 @@ def _worker_actor(settings: FactorySettings) -> tuple[dict[str, Actor], Actor, P
     return {actor.actor_id: actor for actor in actors.values()}, worker, Path(token_file), token
 
 
+def configured_writer_confine(value: str) -> WriterConfine | None:
+    if not value:
+        return None
+    if value != 'bubblewrap':
+        raise LauncherError('worker_isolation_invalid')
+    try:
+        return BubblewrapConfine()
+    except ValueError as exc:
+        raise LauncherError('worker_isolation_unavailable') from exc
+
+
 def worker_from_environment() -> WorkerProcess:
     """Compose the regular worker from the environment, or refuse before a cycle runs.
 
@@ -611,6 +625,7 @@ def worker_from_environment() -> WorkerProcess:
     settings = FactorySettings.from_environment()
     if not settings.worker_id:
         raise LauncherError("worker_not_configured")
+    confine = configured_writer_confine(os.environ.get('FACTORY_WORKER_ISOLATION', ''))
     profile_path = os.environ.get("FACTORY_WORKER_PROFILE_FILE", "")
     workflow_root = os.environ.get("FACTORY_WORKER_WORKFLOW_ROOT", "")
     if not profile_path or not Path(profile_path).is_absolute():
@@ -656,7 +671,7 @@ def worker_from_environment() -> WorkerProcess:
     )
     dispatch = LocalWriterDispatch(
         service, actor=worker, profile=profile, runtime=runtime, admit=ResultPoster(client, token),
-        pulse_seconds=max(1.0, settings.worker_lease_seconds / 3), janitor=janitor,
+        pulse_seconds=max(1.0, settings.worker_lease_seconds / 3), janitor=janitor, confine=confine,
     )
     return compose_worker_from_environment(
         settings, service, actors=actors, dispatch=dispatch, workspace_releaser=janitor,

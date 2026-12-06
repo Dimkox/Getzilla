@@ -1,7 +1,6 @@
 """Execute an explicitly configured, trusted local writer in its own Git worktree.
 
-This process engine does not grant Factory admission, OS confinement, model
-qualification or publication rights. Factory admission remains the caller's job.
+Factory admission, model qualification and publication remain with the caller.
 """
 from __future__ import annotations
 
@@ -25,6 +24,7 @@ from .workspace import WorkspaceSnapshotV1
 
 if TYPE_CHECKING:
     from .result_contracts import ResultEnvelopeV2
+    from .writer_confine import WriterConfine
 
 
 @dataclass(frozen=True)
@@ -41,7 +41,8 @@ class LocalWriterResult:
 
 class LocalWriter:
     def __init__(self, repository: Path, runtime: Path, command: tuple[str, ...],
-                 checks: tuple[tuple[str, ...], ...], *, tcp_connect_ports: tuple[int, ...] | None = None):
+                 checks: tuple[tuple[str, ...], ...], *, tcp_connect_ports: tuple[int, ...] | None = None,
+                 confine: WriterConfine | None = None):
         if not command or not checks or any(not check for check in checks):
             raise ValueError('writer and verification commands are required')
         self.repository = Path(repository).resolve(strict=True)
@@ -52,6 +53,7 @@ class LocalWriter:
             from .local_network import validate_tcp_ports
             validate_tcp_ports(tcp_connect_ports)
         self.tcp_connect_ports = tcp_connect_ports
+        self.confine = confine
 
     @staticmethod
     def _git(root: Path, *args: str) -> bytes:
@@ -80,6 +82,10 @@ class LocalWriter:
         remaining = deadline - time.monotonic()
         if remaining <= 0:
             return {'phase': phase, 'returncode': None, 'status': 'timeout'}
+        if self.confine is not None:
+            from .writer_confine import WriterSpec
+
+            command = self.confine.command(WriterSpec(self.repository, workspace, run / 'home')) + command
         environment = {name: os.environ[name] for name in packet.capability_policy.environment_names
                        if name in {'PATH', 'LANG', 'LC_ALL', 'TZ'} and name in os.environ}
         environment.update(PATH=environment.get('PATH', os.defpath), HOME=str(run / 'home'),
@@ -137,6 +143,8 @@ class LocalWriter:
         command_identity = [self.command, self.checks]
         if self.tcp_connect_ports is not None:
             command_identity.append({'tcp_connect_ports': self.tcp_connect_ports})
+        if self.confine is not None:
+            command_identity.append({'writer_confine': self.confine.identity})
         command_digest = hashlib.sha256(json.dumps(command_identity).encode()).hexdigest()
         self.runtime.mkdir(mode=0o700, parents=True, exist_ok=True)
         run = self.runtime / identity

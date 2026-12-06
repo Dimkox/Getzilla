@@ -260,6 +260,21 @@ class ComposeWorkerFromEnvironmentTests(unittest.TestCase):
                     with patch.dict(os.environ, {name: value}):
                         FactorySettings.from_environment()
 
+    def test_isolation_request_fails_closed_when_bubblewrap_is_unavailable(self):
+        import sys
+        from unittest.mock import patch
+
+        if sys.platform != 'linux':
+            self.skipTest('the regular worker runs on Linux')
+        from getzilla_factory.launcher import LauncherError, configured_writer_confine
+
+        self.assertIsNone(configured_writer_confine(''))
+        with self.assertRaisesRegex(LauncherError, '^worker_isolation_invalid$'):
+            configured_writer_confine('another-mode')
+        with patch('getzilla_factory.launcher.BubblewrapConfine', side_effect=ValueError('unavailable')):
+            with self.assertRaisesRegex(LauncherError, '^worker_isolation_unavailable$'):
+                configured_writer_confine('bubblewrap')
+
 
 def _settings():
     from getzilla_factory.settings import FactorySettings

@@ -67,6 +67,56 @@ class LocalWriterTests(unittest.TestCase):
         self.assertEqual(saved['workspace_snapshot']['result_head_sha'], result.result_head_sha)
         self.assertEqual(saved['qualification'], 'review_required')
 
+    def test_confined_writer_and_checks_see_only_their_workspace(self):
+        import os
+        import socket
+        from unittest.mock import patch
+
+        from getzilla_factory.local_writer import LocalWriter
+        from getzilla_factory.writer_confine import BubblewrapConfine
+
+        if not Path('/usr/bin/bwrap').is_file():
+            self.skipTest('bubblewrap is not installed')
+        probe = subprocess.run(['/usr/bin/bwrap', '--unshare-user', '--unshare-all', '--disable-userns',
+                                '--ro-bind', '/usr', '/usr', '--ro-bind', '/lib', '/lib',
+                                '--ro-bind-try', '/lib64', '/lib64', '--', '/usr/bin/true'],
+                               capture_output=True, timeout=5)
+        if probe.returncode and b'Operation not permitted' in probe.stderr:
+            self.skipTest('this Linux runner has disabled unprivileged user namespaces')
+        self.assertEqual(probe.returncode, 0, probe.stderr)
+
+        private = self.root / 'worker-private'
+        private.mkdir()
+        markers = [private / name for name in ('token-marker', 'actor-marker', 'profile-marker')]
+        for marker in markers:
+            marker.write_text('fixture marker')
+        control = private / 'control.sock'
+        listener = socket.socket(socket.AF_UNIX)
+        self.addCleanup(listener.close)
+        directory = os.open(private, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            listener.bind(f'/proc/self/fd/{directory}/control.sock')
+        finally:
+            os.close(directory)
+        self.assertTrue(control.is_socket())
+        guarded = (f'assert not any(Path(path).exists() for path in {[str(item) for item in [*markers, control]]!r})\n'
+                   'assert "FACTORY_TEST_PRIVATE_MARKER" not in os.environ\n'
+                   f'assert os.stat("/proc/self/ns/net").st_ino != {os.stat("/proc/self/ns/net").st_ino}\n'
+                   f'assert os.stat("/proc/self/ns/pid").st_ino != {os.stat("/proc/self/ns/pid").st_ino}\n')
+        guarded += ('assert Path(".git").is_file()\n'
+                    'try:\n    Path(".git").open("a").close()\n'
+                    'except OSError:\n    pass\nelse:\n    raise AssertionError("writable worktree link")\n')
+        writer_code = 'import os\n' + self.writer.read_text() + guarded
+        check_code = 'import os\nfrom pathlib import Path\nfrom answer import answer\nassert answer() == 42\n' + guarded
+        runner = LocalWriter(self.repo, self.root / 'runs', ('/usr/bin/python3', '-c', writer_code),
+                             (('/usr/bin/python3', '-c', check_code),), confine=BubblewrapConfine())
+        with patch.dict(os.environ, {'FACTORY_TEST_PRIVATE_MARKER': 'fixture marker'}):
+            result = runner.run(self.packet, 'Return 42')
+        if result.status != 'checks_passed':
+            self.fail({log.name: log.read_text() for log in result.report.parent.glob('*.log')})
+        self.assertIn(b'+    return 42', result.patch.read_bytes())
+        self.assertEqual(self.git('status', '--porcelain'), '')
+
     def test_failing_checks_are_retained_and_never_reported_as_success(self):
         self.writer.write_text(self.writer.read_text().replace('return 42', 'return 41'))
         result = self.runner().run(self.packet, 'Return 42')
