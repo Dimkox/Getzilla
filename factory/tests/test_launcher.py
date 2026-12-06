@@ -439,7 +439,7 @@ class IdleNoticeTests(unittest.TestCase):
 
     def process(self, reason, cycles=2):
         from contextlib import redirect_stderr
-        from datetime import datetime, timedelta, timezone
+        from datetime import datetime, timezone
         from io import StringIO
         from threading import Event
         from getzilla_factory.worker import WorkerProcess, WorkerStep
