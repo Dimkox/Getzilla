@@ -1,0 +1,125 @@
+{
+  "openapi": "3.1.0",
+  "info": {
+    "title": "Getzilla Factory Root Graph API",
+    "version": "1.0.0",
+    "description": "Binds a compiled native graph to its admitted Factory root. The graph comes from the package of the change under the route of the root."
+  },
+  "paths": {
+    "/v1/tasks/{task_id}/intake": {
+      "get": {
+        "operationId": "getTaskIntake",
+        "description": "Requires task:read. Returns the state of the task and its accepted intake body.",
+        "security": [{"bearerAuth": []}],
+        "parameters": [
+          {"name": "task_id", "in": "path", "required": true, "schema": {"type": "string", "format": "uuid"}}
+        ],
+        "responses": {
+          "200": {
+            "description": "The state and the accepted intake body of the task",
+            "content": {"application/json": {"schema": {"$ref": "#/components/schemas/TaskIntake"}}}
+          },
+          "401": {"$ref": "#/components/responses/Error"},
+          "403": {"$ref": "#/components/responses/Error"},
+          "404": {"$ref": "#/components/responses/Error"},
+          "500": {"$ref": "#/components/responses/Error"},
+          "503": {"$ref": "#/components/responses/Error"}
+        }
+      }
+    },
+    "/v1/tasks/{task_id}/graph": {
+      "post": {
+        "operationId": "publishRootGraph",
+        "description": "Requires task:submit. Checks every node against the repository, route, change and policy digest of the root on the database state of the root, then intakes the nodes. The root of each node intake is in its audit row. A retry completes a publication that stopped in the middle.",
+        "security": [{"bearerAuth": []}],
+        "parameters": [
+          {"name": "task_id", "in": "path", "required": true, "schema": {"type": "string", "format": "uuid"}},
+          {"$ref": "#/components/parameters/CorrelationId"}
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["nodes"],
+                "properties": {
+                  "nodes": {
+                    "type": "array",
+                    "minItems": 1,
+                    "maxItems": 64,
+                    "items": {"$ref": "#/components/schemas/TaskIntake"}
+                  }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "The nodes of the graph with their tasks",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "required": ["root_task_id", "root_state", "nodes"],
+                  "properties": {
+                    "root_task_id": {"type": "string", "format": "uuid"},
+                    "root_state": {"type": "string"},
+                    "nodes": {
+                      "type": "array",
+                      "items": {
+                        "type": "object",
+                        "additionalProperties": false,
+                        "required": ["node_key", "task_id", "status", "generation", "created"],
+                        "properties": {
+                          "node_key": {"type": "string"},
+                          "task_id": {"type": "string", "format": "uuid"},
+                          "status": {"type": "string"},
+                          "generation": {"type": "integer", "minimum": 1},
+                          "created": {"type": "boolean"}
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "400": {"$ref": "#/components/responses/Error"},
+          "401": {"$ref": "#/components/responses/Error"},
+          "403": {"$ref": "#/components/responses/Error"},
+          "404": {"$ref": "#/components/responses/Error"},
+          "409": {"$ref": "#/components/responses/Error"},
+          "413": {"$ref": "#/components/responses/Error"},
+          "422": {"$ref": "#/components/responses/Error"},
+          "500": {"$ref": "#/components/responses/Error"},
+          "503": {"$ref": "#/components/responses/Error"}
+        }
+      }
+    }
+  },
+  "components": {
+    "securitySchemes": {"bearerAuth": {"type": "http", "scheme": "bearer"}},
+    "parameters": {
+      "CorrelationId": {"name": "X-Correlation-ID", "in": "header", "required": true, "schema": {"type": "string", "pattern": "^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$"}}
+    },
+    "schemas": {
+      "TaskIntake": {
+        "type": "object",
+        "description": "The intake body of contract TaskIntakeV1"
+      },
+      "Error": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["error", "code", "detail"],
+        "properties": {"error": {"type": "string"}, "code": {"type": "string"}, "detail": {"type": "string"}}
+      }
+    },
+    "responses": {
+      "Error": {"description": "Rejected request", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Error"}}}}
+    }
+  }
+}

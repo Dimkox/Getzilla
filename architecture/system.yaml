@@ -3576,7 +3576,8 @@
         "factory/src/getzilla_factory/workflow.py",
         "factory/src/getzilla_factory/worker.py",
         "factory/src/getzilla_factory/launcher.py",
-        "factory/src/getzilla_factory/acceptance.py"
+        "factory/src/getzilla_factory/acceptance.py",
+        "factory/src/getzilla_factory/root_graph.py"
       ],
       "runtime": {
         "evidence": "source_described",

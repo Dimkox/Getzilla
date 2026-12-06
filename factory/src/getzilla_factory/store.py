@@ -2050,6 +2050,22 @@ class PostgresFactoryStore:
     def _task_select() -> str:
         return "SELECT t.task_id,t.repository_id,t.state,t.generation,i.intent_digest,t.packet_digest,t.deadline_at FROM factory.tasks t JOIN factory.accepted_intents i ON i.intent_id=t.intent_id"
 
+    def task_intake(self, task_id: str) -> tuple[str, dict]:
+        """The state and the accepted intake body of a task, read in one statement."""
+        with self._transaction() as cursor:
+            cursor.execute(
+                """SELECT t.state,i.body FROM factory.tasks t
+                JOIN factory.accepted_intents i ON i.intent_id=t.intent_id WHERE t.task_id=%s""",
+                (task_id,),
+            )
+            row = cursor.fetchone()
+        if row is None:
+            raise KeyError(task_id)
+        body = row[1] if isinstance(row[1], dict) else json.loads(row[1])
+        # The two derived fields are not an input of the contract.
+        body = {key: value for key, value in body.items() if key not in {"intent_digest", "idempotency_key"}}
+        return row[0], body
+
     @staticmethod
     def _intake_command_key(request_id: str) -> str:
         return canonical_digest(
@@ -2213,6 +2229,7 @@ class PostgresFactoryStore:
         now: datetime,
         *,
         correlation_id: str | None = None,
+        root_task_id: str | None = None,
     ) -> IntakeResult:
         with self._transaction() as cursor:
             audit_correlation = correlation_id or intake.request_id
@@ -2413,6 +2430,8 @@ class PostgresFactoryStore:
                 "accepted",
                 audit_correlation,
                 {"intent_digest": intake.intent_digest,
+                 # A node that a root graph published names its root.
+                 **({"root_task_id": root_task_id} if root_task_id is not None else {}),
                  **({"t03_pdf_sha256": self._t03_pdf_sha256,
                      "t03_session_id": str(self._t03_session_id)} if one_shot else {})},
             )

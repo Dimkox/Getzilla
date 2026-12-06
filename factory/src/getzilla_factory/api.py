@@ -870,6 +870,39 @@ def create_app(
         except KeyError:
             raise HTTPException(404, "task not found")
 
+    @app.get("/v1/tasks/{task_id}/intake", tags=["tasks"], operation_id="getTaskIntake")
+    def get_task_intake(task_id: str, authorization: str | None = Header(None)):
+        actor = authenticator.authenticate(authorization, "task:read")
+        task_id = _uuid(task_id, "task_id")
+        try:
+            return JSONResponse(_json(service.task_intake(task_id, actor=actor)))
+        except KeyError:
+            raise HTTPException(404, "task not found")
+
+    @app.post("/v1/tasks/{task_id}/graph", tags=["tasks"], operation_id="publishRootGraph")
+    def publish_root_graph(
+        task_id: str, payload: dict, authorization: str | None = Header(None),
+        x_correlation_id: str | None = Header(None),
+    ):
+        from .root_graph import RootGraphError
+
+        actor = authenticator.authenticate(authorization, "task:submit")
+        task_id = _uuid(task_id, "task_id")
+        correlation = _request_id(x_correlation_id, "X-Correlation-ID")
+        nodes = _closed(payload, {"nodes"})["nodes"]
+        if not isinstance(nodes, list) or any(not isinstance(node, dict) for node in nodes):
+            raise HTTPException(422, "nodes must be a list of objects")
+        try:
+            result = service.publish_root_graph(
+                task_id, {"nodes": nodes}, actor=actor, now=datetime.now(timezone.utc),
+                correlation_id=correlation,
+            )
+        except KeyError:
+            raise HTTPException(404, "task not found")
+        except RootGraphError as exc:
+            raise HTTPException(422, str(exc)) from exc
+        return JSONResponse(_json(result), headers={"X-Correlation-ID": correlation})
+
     @app.get("/v1/tasks/{task_id}/events", tags=["tasks"])
     def list_task_events(
         task_id: str,

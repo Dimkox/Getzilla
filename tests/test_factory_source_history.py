@@ -62,6 +62,7 @@ class FactorySourceHistoryTests(unittest.TestCase):
             and path != Path("factory/contracts/openapi/factory-access-workflow.v1.json")
             and path != Path("factory/contracts/openapi/factory-product.v1.json")
             and path != Path("factory/contracts/openapi/factory-acceptance.v1.json")
+            and path != Path("factory/contracts/openapi/factory-root-graph.v1.json")
         )
         self.assertEqual(
             # Re-anchored after the Getzilla rename (decisions.md 2026-10-08): the 18 files are

@@ -675,6 +675,78 @@ class ExecutionPersistencePostgresTests(unittest.TestCase):
         )
         return {row[0]: row[1:] for row in cursor.fetchall()}
 
+    def test_root_graph_publishes_nodes_bound_to_the_admitted_root(self):
+        """Real native compile, the binding rule and the intake of every node under one root."""
+        from dataclasses import replace as replace_fields
+        from datetime import timedelta
+        import psycopg
+
+        from factory.tests.test_workflow_claim import NativeBoundaryTests
+        from getzilla_factory.root_graph import RootGraphError, build_node_intakes, node_request_id
+        from getzilla_factory.workflow import NativeWorkflowBoundary, WorkflowRejected
+
+        fixture = NativeBoundaryTests()
+        fixture.setUp()
+        fixture.route['session_id'] = WORKER.actor_id
+        (fixture.root / '.getzilla/runtime/active-route.json').write_text(json.dumps(fixture.route))
+        self.addCleanup(fixture.doCleanups)
+        root_body = valid_intake()
+        root_body.update(source_type='manual', source_id='root-of-the-graph',
+                         route_id=fixture.route['route_id'], change_id='change')
+        root_body['m0_authority']['observed_at'] = NOW.isoformat()
+        root_task = self.service.intake(root_body, actor=OPERATOR, now=NOW).task
+        boundary = NativeWorkflowBoundary(fixture.root, 'owner/repository',
+            verify_authority=self.store._verify_m0_authority)
+        with boundary.locked(), self.store._transaction() as cursor:
+            with self.assertRaisesRegex(WorkflowRejected, 'task-mapping-unavailable'):
+                boundary._load_native(cursor)
+        # The nodes enter on an installed exception of the M0 authority, as under the admitted T03 root.
+        from datetime import datetime as datetime_utc, timezone as timezone_utc
+
+        expires = datetime_utc.now(timezone_utc.utc) + timedelta(hours=2)
+        authority = {'bootstrap_exception': 'root-graph-test-nodes', 'issuer': 'test-issuer',
+                     'scope': 'test-scope', 'expires_at': expires.isoformat()}
+        with psycopg.connect(DATABASE_URL) as connection, connection.cursor() as cursor:
+            cursor.execute('''INSERT INTO factory.m0_bootstrap_exceptions
+                (exception_id,issuer,scope,expires_at,approval_digest,repository_id,policy_digest,action)
+                VALUES (%s,%s,%s,%s,%s,'owner/repository',%s,'task:intake')''',
+                (authority['bootstrap_exception'], authority['issuer'], authority['scope'], expires,
+                 'e' * 64, root_body['policy_digest']))
+        nodes = build_node_intakes(fixture.root, root_body, authority)
+        self.assertEqual(sorted(node['source_id'] for node in nodes),
+                         sorted(node['source_id'] for node in fixture.boundary.describe()['nodes']))
+        keys = sorted(node['source_id'].rsplit(':', 1)[1] for node in nodes)
+        publisher = replace_fields(OPERATOR, scopes=OPERATOR.scopes | {'task:read'})
+
+        def api_tasks():
+            with psycopg.connect(DATABASE_URL) as connection, connection.cursor() as cursor:
+                cursor.execute("SELECT count(*) FROM factory.tasks WHERE source_type='api'")
+                return cursor.fetchone()[0]
+
+        foreign = deepcopy(nodes)
+        foreign[0]['route_id'] = 'another-route'
+        with self.assertRaisesRegex(RootGraphError, 'root-route-id'):
+            self.service.publish_root_graph(root_task.task_id, {'nodes': foreign}, actor=publisher, now=NOW)
+        self.assertEqual(api_tasks(), 0)
+        result = self.service.publish_root_graph(root_task.task_id, {'nodes': nodes}, actor=publisher, now=NOW)
+        self.assertEqual([item['node_key'] for item in result['nodes']], keys)
+        self.assertEqual(api_tasks(), len(nodes))
+        again = self.service.publish_root_graph(root_task.task_id, {'nodes': nodes}, actor=publisher, now=NOW)
+        self.assertEqual([item['task_id'] for item in again['nodes']], [item['task_id'] for item in result['nodes']])
+        self.assertFalse(any(item['created'] for item in again['nodes']))
+        with psycopg.connect(DATABASE_URL) as connection, connection.cursor() as cursor:
+            cursor.execute("SELECT task_id,metadata->>'root_task_id' FROM factory.audit_log WHERE action='intake' AND metadata ? 'root_task_id'")
+            self.assertEqual(sorted(row[0] for row in cursor.fetchall()),
+                             sorted(item['task_id'] for item in result['nodes']))
+            self.assertTrue(all(row[1] == root_task.task_id for row in cursor.fetchall()) is not False)
+            cursor.execute("SELECT metadata->>'root_task_id' FROM factory.audit_log WHERE action='intake' AND task_id=%s",
+                           (result['nodes'][0]['task_id'],))
+            self.assertEqual(cursor.fetchone(), (root_task.task_id,))
+        with boundary.locked(), self.store._transaction() as cursor:
+            state = boundary._load_native(cursor)
+        self.assertEqual(sorted(state['bindings']), keys)
+        self.assertEqual(state['permission'], 'allow')
+
     def test_workflow_native_claim_concurrent_replay_and_stale_owner(self):
         """Real native compile and SQL admission; fixture profiles remain test-only."""
         from copy import deepcopy

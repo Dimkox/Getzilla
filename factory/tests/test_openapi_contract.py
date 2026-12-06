@@ -37,6 +37,10 @@ ACCEPTANCE_CONTRACT = (
     Path(__file__).resolve().parents[1]
     / "contracts/openapi/factory-acceptance.v1.json"
 )
+ROOT_GRAPH_CONTRACT = (
+    Path(__file__).resolve().parents[1]
+    / "contracts/openapi/factory-root-graph.v1.json"
+)
 SUCCESSOR_CONTRACT = (
     Path(__file__).resolve().parents[1]
     / "contracts/openapi/factory-access-workflow.v1.json"
@@ -80,6 +84,10 @@ EXPECTED_RESULT_ADMISSION_OPERATIONS = {
 EXPECTED_ACCEPTANCE_OPERATIONS = {
     ("/v1/tasks/{task_id}/results", "get"): "listTaskResults",
 }
+EXPECTED_ROOT_GRAPH_OPERATIONS = {
+    ("/v1/tasks/{task_id}/intake", "get"): "getTaskIntake",
+    ("/v1/tasks/{task_id}/graph", "post"): "publishRootGraph",
+}
 EXPECTED_SEMANTIC_OPERATIONS = {
     ("/v1/semantic/subjects", "post"): "publishSemanticSubject",
     ("/v1/semantic/subjects/{subject_digest}", "get"): "getSemanticSubject",
@@ -113,6 +121,8 @@ EXPECTED_SCOPES = {
     "reconcileFactoryState": "factory:reconcile",
     "listTaskRuns": "task:read",
     "listTaskEvents": "task:read",
+    "getTaskIntake": "task:read",
+    "publishRootGraph": "task:submit",
     "proposeTaskPhaseTransition": "task:release",
     "publishSemanticSubject": "semantic:publish",
     "getSemanticSubject": "semantic:read",
@@ -158,6 +168,10 @@ EXPECTED_RESPONSE_STATUSES = {
         "500",
         "503",
     },
+    ("/v1/tasks/{task_id}/intake", "get"): {
+        "200", "401", "403", "404", "500", "503",
+    },
+    ("/v1/tasks/{task_id}/graph", "post"): STANDARD_POST_STATUSES | {"404"},
     ("/v1/tasks/{task_id}/cancel", "post"): STANDARD_POST_STATUSES | {"404"},
     ("/v1/claims", "post"): STANDARD_POST_STATUSES,
     ("/v1/heartbeats", "post"): STANDARD_POST_STATUSES,
@@ -226,6 +240,9 @@ class CheckedOpenApiContractTests(unittest.TestCase):
             json.loads(path.read_text(encoding="utf-8"))
             for path in EXECUTION_CONTRACTS
         )
+        cls.root_graph_document = json.loads(
+            ROOT_GRAPH_CONTRACT.read_text(encoding="utf-8")
+        )
         cls.acceptance_document = json.loads(
             ACCEPTANCE_CONTRACT.read_text(encoding="utf-8")
         )
@@ -250,6 +267,10 @@ class CheckedOpenApiContractTests(unittest.TestCase):
         self.assertEqual(
             {key: value.get("operationId") for key, value in dict(_operations(self.acceptance_document)).items()},
             EXPECTED_ACCEPTANCE_OPERATIONS,
+        )
+        self.assertEqual(
+            {key: value.get("operationId") for key, value in dict(_operations(self.root_graph_document)).items()},
+            EXPECTED_ROOT_GRAPH_OPERATIONS,
         )
         self.assertEqual(set(control_operations), set(EXPECTED_CONTROL_OPERATIONS))
         self.assertEqual(set(semantic_operations), set(EXPECTED_SEMANTIC_OPERATIONS))
@@ -296,6 +317,7 @@ class CheckedOpenApiContractTests(unittest.TestCase):
                 set(EXPECTED_LANDING_OPERATIONS),
                 set(EXPECTED_RESULT_ADMISSION_OPERATIONS),
                 set(EXPECTED_ACCEPTANCE_OPERATIONS),
+                set(EXPECTED_ROOT_GRAPH_OPERATIONS),
                 set(EXPECTED_SUCCESSOR_OPERATIONS),
                 *(set(items) for items in execution_operations)
             ),
@@ -309,7 +331,8 @@ class CheckedOpenApiContractTests(unittest.TestCase):
         self.assertEqual(runtime_ids, EXPECTED_SUCCESSOR_OPERATIONS)
         predecessor_ids = {value["operationId"] for document in (
             self.document, self.semantic_document, self.landing_document,
-            self.result_admission_document, self.acceptance_document, *self.execution_documents
+            self.result_admission_document, self.acceptance_document, self.root_graph_document,
+            *self.execution_documents
         ) for value in dict(_operations(document)).values()}
         successor_ids = list(EXPECTED_SUCCESSOR_OPERATIONS.values())
         self.assertEqual(len(successor_ids), len(set(successor_ids)))

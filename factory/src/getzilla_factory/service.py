@@ -215,6 +215,29 @@ class FactoryService:
             intake, actor, now, correlation_id=correlation_id
         )
 
+    def task_intake(self, task_id: str, *, actor: Actor):
+        """The accepted intake body of a task: the operator binds a graph to a root with it."""
+        self._require(actor, "task:read")
+        task = self.store.get_task(task_id)
+        self._require(actor, "task:read", task.repository_id)
+        state, body = self.store.task_intake(task_id)
+        return {"task_id": task_id, "state": state, "intake": body}
+
+    def publish_root_graph(self, root_task_id: str, payload, *, actor: Actor, now: datetime,
+                           correlation_id: str | None = None):
+        """Bind each node of a compiled graph to the admitted root on the state of the root, then intake them."""
+        from .root_graph import RootGraphError
+
+        if not isinstance(payload, dict) or set(payload) != {"nodes"} or not isinstance(payload["nodes"], list):
+            raise RootGraphError("payload: one closed object with a list of nodes is required")
+        nodes = payload["nodes"]
+        if any(not isinstance(node, dict) for node in nodes):
+            raise RootGraphError("node-body: every node is an object")
+        from .root_graph import publish
+
+        return publish(self, self.store, root_task_id, nodes, actor=actor, now=now,
+                       correlation_id=correlation_id)
+
     def get_task(self, task_id: str, *, actor: Actor):
         self._require(actor, "task:read")
         task = self.store.get_task(task_id)

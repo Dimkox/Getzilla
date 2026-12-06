@@ -92,6 +92,15 @@ def main(argv: list[str] | None = None, *, worker_process=None) -> int:
     unkill = sub.add_parser("unkill")
     unkill.add_argument("scope_key")
     unkill.add_argument("reason")
+    graph = sub.add_parser(
+        "publish-root-graph",
+        help="bind the compiled graph under the route of the root task to the root and publish its nodes")
+    graph.add_argument("task_id", help="the admitted root task")
+    graph.add_argument("--workflow-root", required=True,
+                       help="checkout that holds the route and the change of the root with the package of the graph")
+    graph.add_argument("--m0-authority-file", required=True,
+                       help="JSON object: one closed form of the M0 authority of the nodes")
+    graph.add_argument("--token-file", required=True)
     accept = sub.add_parser("accept-node", help="accept one workflow node through the semantic path")
     accept.add_argument("task_id")
     accept.add_argument("--coordinator-token-file", required=True)
@@ -166,6 +175,31 @@ def main(argv: list[str] | None = None, *, worker_process=None) -> int:
                 return 2
         print(json.dumps(outcome, sort_keys=True, separators=(",", ":")))
         return 0 if outcome["decision"] == "pass" else 1
+    if args.command == "publish-root-graph":
+        from .root_graph import RootGraphError, build_node_intakes
+        from .workflow import WorkflowRejected
+
+        token = read_token_file(Path(args.token_file))
+        correlation = str(uuid.uuid4())
+        headers = {"Authorization": f"Bearer {token}", "X-Correlation-ID": correlation}
+        try:
+            with httpx.Client(transport=httpx.HTTPTransport(uds=args.socket), base_url="http://factory.local",
+                              timeout=120.0) as client:
+                response = client.get(f"/v1/tasks/{args.task_id}/intake", headers=headers)
+                if response.status_code != 200:
+                    raise RootGraphError(f"root intake: {response.status_code} {response.text[:300]}")
+                root = response.json()["intake"]
+                # The graph is compiled on the exact files of the workflow root: this is the T04 boundary.
+                nodes = build_node_intakes(Path(args.workflow_root), root, _load(args.m0_authority_file))
+                response = client.post(f"/v1/tasks/{args.task_id}/graph", headers=headers, json={"nodes": nodes})
+                if response.status_code != 200:
+                    raise RootGraphError(f"publish: {response.status_code} {response.text[:300]}")
+                outcome = response.json()
+        except (RootGraphError, WorkflowRejected) as exc:
+            print(f"publish-root-graph: {exc}", file=sys.stderr)
+            return 2
+        print(json.dumps(outcome, sort_keys=True, separators=(",", ":")))
+        return 0
     if args.token_file is None:
         parser.error('--token-file is required for Factory service commands')
     token = read_token_file(Path(args.token_file))
