@@ -73,7 +73,10 @@ def accept_node(
         raise AcceptanceError("an acceptance note is required")
     result = completed_result(results)
     result_digest = result["workspace_result_digest"]
-    requirements = sorted(requirement_ref(value) for value in result.get("acceptance_ids") or [])
+    requirements = sorted(
+        (requirement_ref(value) for value in result.get("acceptance_ids") or []),
+        key=lambda item: f"{item['kind']}:{item['requirement_id']}",
+    )
     if not requirements:
         raise AcceptanceError("the result names no requirement")
     status = "proven" if decision == "pass" else "unproven"

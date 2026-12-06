@@ -2727,8 +2727,6 @@ class PostgresFactoryStore:
             metadata["accounting_quarantined"]
         ) is not bool:
             raise ValueError("invalid accounting quarantine marker")
-        if "workspace_result_digest" in metadata:
-            cls._history_digest(metadata["workspace_result_digest"])
         for name in ("from_state", "target"):
             if name in metadata:
                 TaskStatus(metadata[name])
@@ -2746,19 +2744,25 @@ class PostgresFactoryStore:
         sequence = row[2]
         if type(sequence) is not int or not 1 <= sequence <= 9_223_372_036_854_775_807:
             raise ValueError("invalid event sequence")
-        if not isinstance(row[6], Mapping):
+        action = cls._history_text(row[5])
+        metadata = row[6]
+        if not isinstance(metadata, Mapping):
             raise ValueError("event metadata must be an object")
-        cls._validate_event_metadata(row[6])
         if type(row[7]) is not bool:
             raise ValueError("invalid mandatory cleanup marker")
+        if action == "released" and row[7] and set(metadata) == {"target", "workspace_result_digest"}:
+            # The old finalize writer included the result digest in this private event row.
+            cls._history_digest(metadata["workspace_result_digest"])
+            metadata = {"target": metadata["target"]}
+        cls._validate_event_metadata(metadata)
         return FactoryEventV1(
             event_id=event_id,
             task_id=event_task_id,
             event_sequence=sequence,
             idempotency_key=cls._history_digest(row[3]),
             actor_id=cls._history_text(row[4]),
-            action=cls._history_text(row[5]),
-            metadata=row[6],
+            action=action,
+            metadata=metadata,
             mandatory_cleanup=row[7],
             created_at=cls._history_datetime(row[8]),
         )
