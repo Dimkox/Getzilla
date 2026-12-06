@@ -33,7 +33,6 @@ from getzilla_factory.launcher import (
     validate_writer_boundary,
 )
 from getzilla_factory.local_writer import LocalWriter, LocalWriterResult
-from getzilla_factory.model_writer import LocalModelWriter
 from getzilla_factory.models import Actor, ExecutionGrant, ExecutionStage
 from getzilla_factory.pricing import PriceTableV1, price_table_digest
 from getzilla_factory.worker import WORKER_SCOPES
@@ -992,16 +991,13 @@ class WriterPortTests(TemporaryRoot):
         with self.assertRaisesRegex(LauncherError, "^model_writer_requires_boundary$"):
             launcher.default_writer_port(profile, None)
 
-    def test_the_default_port_composes_the_model_writer_behind_a_boundary(self):
+    def test_the_default_port_refuses_a_model_provider_until_its_usage_has_a_source(self):
         profile = load_worker_profile(write_profile(self.root, model_worker_profile_data(self.root)))
-        directory = self.root / "model-proxy"
-        directory.mkdir(mode=0o700)
-        listener = socket.socket(socket.AF_UNIX)
-        listener.bind(str(directory / "model.sock"))
-        listener.close()
-        port = launcher.default_writer_port(profile, FakeConfine())
-        self.assertIsInstance(port, LocalModelWriter)
-        self.assertEqual(port.model.identity.model_id, "probe-model")
+        # The usage fact of a model run has no source yet (the next PR of T06-3 records it from the
+        # answer of the model): the composition refuses, so the unit of the worker never comes up
+        # and no task is claimed for such a provider.
+        with self.assertRaisesRegex(LauncherError, "^model_writer_usage_unavailable$"):
+            launcher.default_writer_port(profile, FakeConfine())
 
 
 class DispatchPortTests(DispatchTests):
@@ -1021,19 +1017,58 @@ class DispatchPortTests(DispatchTests):
         ((lease, envelope), _) = self.admit.call_args
         self.assertEqual(envelope.outcome, "allow")
 
-    def test_a_model_provider_run_is_refused_before_the_model_is_called(self):
-        from contextlib import redirect_stderr
-        from io import StringIO
 
-        profile = load_worker_profile(write_profile(self.root, model_worker_profile_data(self.root)))
-        factory = Mock()
-        dispatch = self.dispatch(profile=profile, confine=FakeConfine(), writer_port=factory)
-        with redirect_stderr(StringIO()):
-            dispatch(EXECUTION, PACKET, self.renew)
-        self.assertIn("model_writer_usage_unavailable", dispatch.last_error)
-        factory.assert_not_called()
-        self.service.advance_execution.assert_not_called()
-        self.admit.assert_not_called()
+class WorkerEnvironmentTests(TemporaryRoot):
+    """A model provider refuses at the composition of the worker: no unit, no store, no claim."""
+
+    def setUp(self):
+        super().setUp()
+        (self.root / "repo").mkdir()
+        (self.root / "runs").mkdir(mode=0o700)
+        (self.root / "control").mkdir(mode=0o700)
+        (self.root / "graph").mkdir()
+        secrets = self.root / "secrets"
+        secrets.mkdir(mode=0o700)
+        self.token = secrets / "worker.token"
+        self.token.write_text(TOKEN_VALUE + "\n", encoding="utf-8")
+        self.token.chmod(0o600)
+        recovery = secrets / "reconcile.token"
+        recovery.write_text("reconcile-token-value-0123456789\n", encoding="utf-8")
+        recovery.chmod(0o600)
+        self.actors = secrets / "actors.json"
+        self.actors.write_text(json.dumps({"actors": [
+            {"actor_id": "writer-01", "kind": "worker",
+             "scopes": ["task:claim", "task:execute", "task:heartbeat", "task:release", "task:budget"],
+             "repositories": ["owner/repository"], "token_file": str(self.token)},
+            {"actor_id": "reconcile-01", "kind": "operator", "scopes": ["factory:reconcile"],
+             "repositories": ["*"], "token_file": str(recovery)},
+        ]}), encoding="utf-8")
+        self.actors.chmod(0o600)
+
+    def test_a_model_profile_refuses_the_unit_before_the_store_and_the_first_claim(self):
+        from unittest.mock import patch
+
+        from getzilla_factory.launcher import worker_from_environment
+
+        environment = {
+            "FACTORY_DATABASE_URL": "postgresql://factory_runtime@localhost/factory",
+            "FACTORY_ACTORS_FILE": str(self.actors),
+            "FACTORY_WORKER_ID": "writer-01",
+            "FACTORY_WORKER_REPOSITORY": "owner/repository",
+            "FACTORY_WORKER_RECOVERY_ACTOR": "reconcile-01",
+            "FACTORY_WORKER_PROFILE_FILE": str(write_profile(self.root, model_worker_profile_data(self.root))),
+            "FACTORY_WORKER_TOKEN_FILE": str(self.token),
+            "FACTORY_WORKER_WORKFLOW_ROOT": str(self.root / "graph"),
+            "FACTORY_SOCKET_PATH": str(self.root / "control" / "control.sock"),
+        }
+        confine = Mock()
+        confine.identity = "fake-confine/v1"
+        with patch.dict(os.environ, environment), \
+                patch("getzilla_factory.launcher.configured_writer_confine", return_value=confine), \
+                patch("getzilla_factory.store.PostgresFactoryStore",
+                      side_effect=AssertionError("the store must not be composed")):
+            with self.assertRaisesRegex(LauncherError, "^model_writer_usage_unavailable$"):
+                worker_from_environment()
 
 
 if __name__ == "__main__":
