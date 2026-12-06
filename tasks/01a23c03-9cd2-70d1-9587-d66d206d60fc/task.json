@@ -1,0 +1,14 @@
+{
+  "tool_use_id": "01a23c03-9cd2-70d1-9587-d66d206d60fc",
+  "agent_id": "01a23c03-9cd2-70d1-9587-d66d206d60fc",
+  "subagent_type": "release_reviewer",
+  "token_usage": {
+    "input_tokens": 77151,
+    "cache_creation_tokens": 0,
+    "cache_read_tokens": 4195072,
+    "output_tokens": 4615,
+    "api_call_count": 21
+  },
+  "started_at": "2026-12-03T13:06:42.774872763Z",
+  "completed_at": "2026-12-03T13:11:40.717544641Z"
+}

@@ -1,0 +1,14 @@
+{
+  "tool_use_id": "01a23987-7771-7452-b0c3-d7259abbae2a",
+  "agent_id": "01a23987-7771-7452-b0c3-d7259abbae2a",
+  "subagent_type": "architect",
+  "token_usage": {
+    "input_tokens": 4730,
+    "cache_creation_tokens": 0,
+    "cache_read_tokens": 628736,
+    "output_tokens": 836,
+    "api_call_count": 6
+  },
+  "started_at": "2026-12-03T01:31:51.308205289Z",
+  "completed_at": "2026-12-03T01:46:03.86766913Z"
+}

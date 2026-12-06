@@ -1,0 +1,14 @@
+{
+  "tool_use_id": "01a24136-0d50-7082-bfb6-15e5d79c7261",
+  "agent_id": "01a24136-0d50-7082-bfb6-15e5d79c7261",
+  "subagent_type": "integration_architect",
+  "token_usage": {
+    "input_tokens": 24921,
+    "cache_creation_tokens": 0,
+    "cache_read_tokens": 2749056,
+    "output_tokens": 2859,
+    "api_call_count": 23
+  },
+  "started_at": "2026-12-04T13:19:54.313769021Z",
+  "completed_at": "2026-12-04T13:29:48.097786801Z"
+}
