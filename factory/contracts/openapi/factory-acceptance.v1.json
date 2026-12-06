@@ -3,9 +3,58 @@
   "info": {
     "title": "Getzilla Factory Node Acceptance API",
     "version": "1.0.0",
-    "description": "Reads that the manual acceptance of a workflow node needs. The semantic routes are in the semantic contract."
+    "description": "Publishes a native workflow under an admitted product root and reads results for manual node acceptance. Semantic routes are in the semantic contract."
   },
   "paths": {
+    "/v2/workflow/{task_id}/publish": {
+      "post": {
+        "operationId": "publishRootWorkflow",
+        "description": "Requires task:submit and the root intake actor. Publishes the complete current graph once for the configured root under its current node authority.",
+        "security": [{"bearerAuth": []}],
+        "parameters": [{"name": "task_id", "in": "path", "required": true, "schema": {"type": "string", "format": "uuid"}}],
+        "requestBody": {
+          "required": true,
+          "content": {"application/json": {"schema": {
+            "type": "object", "additionalProperties": false,
+            "required": ["graph_digest", "authority_digest", "m0_authority"],
+            "properties": {
+              "graph_digest": {"type": "string", "pattern": "^[0-9a-f]{64}$"},
+              "authority_digest": {"type": "string", "pattern": "^[0-9a-f]{64}$"},
+              "m0_authority": {
+                "type": "object", "additionalProperties": false,
+                "required": ["observed_at", "check_name", "exact_head_sha"],
+                "properties": {
+                  "observed_at": {"type": "string", "format": "date-time"},
+                  "check_name": {"type": "string"},
+                  "exact_head_sha": {"type": "string", "pattern": "^[0-9a-f]{40}$"}
+                }
+              }
+            }
+          }}}
+        },
+        "responses": {
+          "200": {
+            "description": "The complete root-bound roster, including replay",
+            "content": {"application/json": {"schema": {
+              "type": "object", "additionalProperties": false,
+              "required": ["root_task_id", "graph_digest", "authority_digest", "nodes"],
+              "properties": {
+                "root_task_id": {"type": "string", "format": "uuid"},
+                "graph_digest": {"type": "string", "pattern": "^[0-9a-f]{64}$"},
+                "authority_digest": {"type": "string", "pattern": "^[0-9a-f]{64}$"},
+                "nodes": {"type": "object", "minProperties": 1, "maxProperties": 500,
+                          "additionalProperties": {"type": "string", "format": "uuid"}}
+              }
+            }}}
+          },
+          "401": {"$ref": "#/components/responses/Error"},
+          "403": {"$ref": "#/components/responses/Error"},
+          "409": {"$ref": "#/components/responses/Error"},
+          "422": {"$ref": "#/components/responses/Error"},
+          "503": {"$ref": "#/components/responses/Error"}
+        }
+      }
+    },
     "/v1/tasks/{task_id}/results": {
       "get": {
         "operationId": "listTaskResults",

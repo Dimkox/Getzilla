@@ -41,6 +41,10 @@ def main(argv: list[str] | None = None, *, worker_process=None) -> int:
     sub.add_parser("health")
     intake = sub.add_parser("intake")
     intake.add_argument("file")
+    sub.add_parser("workflow-bindings", help="read the current workflow intake bindings as the worker")
+    publish = sub.add_parser("publish-workflow", help="publish the native workflow under an admitted product root")
+    publish.add_argument("task_id")
+    publish.add_argument("file", help="graph digest, authority digest, and the M0 authority of the nodes: an observation or an installed exception, as JSON")
     show = sub.add_parser("show")
     show.add_argument("task_id")
     listing = sub.add_parser("list")
@@ -53,6 +57,9 @@ def main(argv: list[str] | None = None, *, worker_process=None) -> int:
     events.add_argument("task_id")
     events.add_argument("--limit", type=int, default=100)
     events.add_argument("--cursor", type=int)
+    report = sub.add_parser("product-report", help="read the product's task and attempt projection")
+    report.add_argument("task_id")
+    report.add_argument("--mission-attempts", action="store_true")
     cancel = sub.add_parser("cancel")
     cancel.add_argument("task_id")
     cancel.add_argument("reason")
@@ -180,6 +187,10 @@ def main(argv: list[str] | None = None, *, worker_process=None) -> int:
             body = _load(args.file)
             headers["Idempotency-Key"] = body.get("request_id", key)
             response = client.post("/v1/tasks", headers=headers, json=body)
+        elif args.command == "workflow-bindings":
+            response = client.post("/v2/workflow/intake-bindings", headers=headers, json={})
+        elif args.command == "publish-workflow":
+            response = client.post(f"/v2/workflow/{args.task_id}/publish", headers=headers, json=_load(args.file))
         elif args.command == "show":
             response = client.get(f"/v1/tasks/{args.task_id}", headers=headers)
         elif args.command == "list":
@@ -194,6 +205,9 @@ def main(argv: list[str] | None = None, *, worker_process=None) -> int:
             if args.cursor is not None:
                 params["cursor"] = args.cursor
             response = client.get(f"/v1/tasks/{args.task_id}/events", headers=headers, params=params)
+        elif args.command == "product-report":
+            response = client.get(f"/v1/tasks/{args.task_id}/product-report", headers=headers,
+                                  params={"mission_attempts": args.mission_attempts})
         elif args.command == "cancel":
             response = client.post(f"/v1/tasks/{args.task_id}/cancel", headers=headers, json={"reason": args.reason})
         elif args.command == "claim":
