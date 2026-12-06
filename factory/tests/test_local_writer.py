@@ -140,6 +140,16 @@ class LocalWriterTests(unittest.TestCase):
         self.assertEqual(first.result_head_sha, second.result_head_sha)
         self.assertEqual(first.report, second.report)
 
+    def test_the_run_task_file_names_the_exact_parent_results(self):
+        parents = (dict(task_id='00000000-0000-0000-0000-000000000009', run_id='run-parent',
+                        fence=2, result_digest='a' * 64),)
+        result = self.runner().run(self.packet, 'Return 42', parent_results=parents)
+        self.assertEqual(result.status, 'checks_passed')
+        task = json.loads((result.report.parent / 'task.json').read_text())
+        # The writer command reads the exact accepted runs from the task file of the run.
+        self.assertEqual(task['parent_results'], list(parents))
+        self.assertEqual(task['packet']['task_id'], self.packet.task_id)
+
     def test_changed_verification_command_cannot_reuse_previous_success(self):
         first = self.runner()
         first.run(self.packet, 'Return 42')

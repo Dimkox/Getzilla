@@ -400,7 +400,7 @@ class FakeWriter:
         self.confine = confine
         self.runtime = Path(runtime)
 
-    def run(self, packet, prompt, stop=None):
+    def run(self, packet, prompt, stop=None, parent_results=()):
         # The fake starts no process, so an outside stop request cannot reach it.
         source = packet.authority.exact_head_sha
         head = self.commit if self.status == "checks_passed" and self.commit else source
@@ -556,6 +556,8 @@ class DispatchTests(TemporaryRoot):
                                         repository=self.profile.repository_root)
         self.service = Mock()
         self.service.execution_attempt = Mock(return_value=ATTEMPT)
+        # A task without a bound node holds no parent results; the real derivation is a store read.
+        self.service.execution_parent_results = lambda *arguments, **keywords: ()
         self.admit = Mock()
         self.renew = Mock(return_value=LEASE)
         writer = patch("getzilla_factory.launcher.LocalWriter", FakeWriter)
@@ -666,6 +668,50 @@ class DispatchTests(TemporaryRoot):
         self.assertEqual(git(self.root / "repo", "rev-parse", "-q", "--verify", REF), "")
         self.assertFalse(self.janitor.run_directory(HANDLE).exists())
 
+    def test_the_dispatch_verifies_the_exact_parent_result_of_the_accepted_run(self):
+        parent_task, parent_run, other_run = str(uuid4()), str(uuid4()), str(uuid4())
+        parents = (dict(task_id=parent_task, run_id=parent_run, fence=3, result_digest="a" * 64),)
+        self.service.execution_parent_results = Mock(return_value=parents)
+        repo = self.profile.repository_root
+        base = git_strict(repo, "rev-parse", "HEAD")
+        # The repository holds an older result of the same parent task and a preflight ref: neither
+        # is the accepted run. Only the exact ref of the accepted run satisfies the dispatch.
+        git_strict(repo, "update-ref", f"refs/getzilla-factory/results/{parent_task}/{other_run}", base)
+        git_strict(repo, "update-ref", "refs/getzilla-factory/results/preflight-1/now", base)
+        git_strict(repo, "update-ref", f"refs/getzilla-factory/results/{parent_task}/{parent_run}", self.orphan)
+        seen = {}
+        written = FakeWriter.run
+
+        def recording(inner, packet, prompt, stop=None, parent_results=()):
+            seen["parents"] = parent_results
+            return written(inner, packet, prompt, stop, parent_results)
+
+        with patch.object(FakeWriter, "run", recording):
+            dispatch = self.dispatch()
+            dispatch(EXECUTION, PACKET, self.renew)
+        self.assertIsNone(dispatch.last_error)
+        # The writer holds the exact parent results of the accepted runs, nothing else.
+        self.assertEqual(seen["parents"], parents)
+        self.assertEqual([item[0] for item in self.service.method_calls][:2],
+                         ["execution_parent_results", "advance_execution"])
+
+    def test_a_missing_parent_result_refuses_the_run_before_any_stage_advances(self):
+        parent_task, parent_run = str(uuid4()), str(uuid4())
+        parents = (dict(task_id=parent_task, run_id=parent_run, fence=1, result_digest="b" * 64),)
+        self.service.execution_parent_results = Mock(return_value=parents)
+        repo = self.profile.repository_root
+        base = git_strict(repo, "rev-parse", "HEAD")
+        # The parent task has results, but from other runs only: an older run and a preflight ref.
+        git_strict(repo, "update-ref", f"refs/getzilla-factory/results/{parent_task}/other", base)
+        git_strict(repo, "update-ref", f"refs/getzilla-factory/results/preflight-1/{parent_run}", base)
+        dispatch = self.dispatch()
+        dispatch(EXECUTION, PACKET, self.renew)
+        self.assertEqual(dispatch.last_error, "LauncherError: parent_result_unavailable")
+        self.assertEqual([item[0] for item in self.service.method_calls], ["execution_parent_results"])
+        self.assertEqual(self.admit.call_args_list, [])
+        self.assertEqual(git(repo, "rev-parse", "-q", "--verify",
+                             f"refs/getzilla-factory/results/{TASK}/{RUN}"), "")
+
     def test_a_refused_admission_leaves_the_run_for_recovery_and_removes_the_workspace(self):
         self.admit.side_effect = ValueError("result admission refused: 403")
         dispatch = self.dispatch()
@@ -707,9 +753,9 @@ class DispatchTests(TemporaryRoot):
 
         written = FakeWriter.run
 
-        def slow(inner, packet, prompt, stop=None):
+        def slow(inner, packet, prompt, stop=None, parent_results=()):
             time.sleep(0.3)
-            return written(inner, packet, prompt)
+            return written(inner, packet, prompt, stop, parent_results)
 
         with patch.object(FakeWriter, "commit", self.orphan), patch.object(FakeWriter, "run", slow):
             dispatch = self.dispatch(pulse_seconds=0.05)
@@ -725,9 +771,9 @@ class DispatchTests(TemporaryRoot):
         renew = Mock(return_value=LEASE)
         written = FakeWriter.run
 
-        def slow(inner, packet, prompt, stop=None):
+        def slow(inner, packet, prompt, stop=None, parent_results=()):
             time.sleep(0.4)
-            return written(inner, packet, prompt)
+            return written(inner, packet, prompt, stop, parent_results)
 
         dispatch = self.dispatch(pulse_seconds=0.05)
         with patch.object(FakeWriter, "run", slow):
@@ -754,6 +800,7 @@ class WriterStopTests(TemporaryRoot):
         self.janitor = WorkspaceJanitor(self.profile.runtime_root, self.runtime.workspace,
                                         repository=self.profile.repository_root)
         self.service = Mock()
+        self.service.execution_parent_results = lambda *arguments, **keywords: ()
         self.admit = Mock()
         authority = {**valid_packet()["authority"], "exact_head_sha": self.head}
         self.packet = TaskPacketV1.from_dict({**valid_packet(), "task_id": TASK, "run_id": RUN,
