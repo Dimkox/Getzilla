@@ -1006,5 +1006,31 @@ class UnitTemplateTests(unittest.TestCase):
             self.assertNotIn("/home/", unit.replace("outside /home", ""))
 
 
+class DeployToolkitTests(unittest.TestCase):
+    """The release toolkit of the runtime restarts the worker beside the server."""
+
+    def test_the_toolkit_restarts_the_worker_and_never_touches_the_t03_units(self):
+        import subprocess as subprocess_module
+
+        toolkit = Path(launcher.__file__).resolve().parents[2] / "runtime" / "gf_deploy.sh"
+        script = toolkit.read_text(encoding="utf-8")
+        # The toolkit is a plain bash script of the release tree: the interpreter accepts it.
+        done = subprocess_module.run(["bash", "-n", str(toolkit)], capture_output=True)
+        self.assertEqual(done.returncode, 0, done.stderr)
+        stage = script.split("start|stop|status|restart)", 1)[1]
+        # A release must not leave the worker on the previous code: the restart of the worker is
+        # not gated on the stage, so `restart` covers the worker beside the server.
+        self.assertIn('systemctl "$1" getzilla-factory.service', stage)
+        self.assertIn('systemctl "$1" getzilla-factory-worker.service', stage)
+        self.assertNotIn('if [ "$1" != restart ]', script)
+        # The units of the T03 graph belong to the operator: no command of the toolkit stops,
+        # starts or installs one. Only comments and the name of the T03 database mention it.
+        for line in script.splitlines():
+            if "getzilla-factory-t03" in line:
+                self.assertTrue(line.lstrip().startswith("#"), line)
+        # The host identity stays outside the file: no home path of the previous custody remains.
+        self.assertNotIn("/home/pall", script)
+
+
 if __name__ == "__main__":
     unittest.main()
