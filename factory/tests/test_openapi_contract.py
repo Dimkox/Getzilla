@@ -79,6 +79,7 @@ EXPECTED_RESULT_ADMISSION_OPERATIONS = {
 }
 EXPECTED_ACCEPTANCE_OPERATIONS = {
     ("/v1/tasks/{task_id}/results", "get"): "listTaskResults",
+    ("/v2/workflow/{task_id}/publish", "post"): "publishRootWorkflow",
 }
 EXPECTED_SEMANTIC_OPERATIONS = {
     ("/v1/semantic/subjects", "post"): "publishSemanticSubject",

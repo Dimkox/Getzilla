@@ -311,6 +311,7 @@ class PostgresFactoryTests(unittest.TestCase):
         data = stream.getvalue()
         session_id = uuid4()
         payload = self.payload(source="t03-pdf")
+        payload.update(route_id="route", change_id="change")
         expires = NOW + timedelta(minutes=10)
         exception_id = "claw-t03-synthetic-pdf-bootstrap"
         payload["m0_authority"] = {
@@ -385,6 +386,7 @@ class PostgresFactoryTests(unittest.TestCase):
 
         with service.store._transaction() as cursor:
             self.assertTrue(service.store._verify_m0_authority(cursor, intent))
+        self._verify_root_workflow_publication(first.task.task_id, intent, wrong_actor)
         with psycopg.connect(DATABASE_URL) as connection:
             connection.execute(
                 "UPDATE factory.m0_bootstrap_exceptions SET revoked_at=clock_timestamp() WHERE exception_id=%s",
@@ -392,6 +394,84 @@ class PostgresFactoryTests(unittest.TestCase):
             )
         with service.store._transaction() as cursor:
             self.assertFalse(service.store._verify_m0_authority(cursor, intent))
+
+    def _verify_root_workflow_publication(self, root_id, root, wrong_actor):
+        from tempfile import TemporaryDirectory
+        from unittest.mock import patch
+
+        import psycopg
+        from fastapi.testclient import TestClient
+        from getzilla import workflow_artifacts as artifacts
+        from getzilla_factory.api import Authenticator, create_app
+        from factory.tests.workflow_fixture import workflow_root
+
+        tasks = [dict(key=key, title='Observable ' + key, depends_on=deps,
+                      covers=['AC-001', 'INV-001', 'FORBID-001'], files=[key + '.py'],
+                      interfaces=['api'], red=['python3', '-m', 'unittest'],
+                      green=['python3', '-m', 'unittest'], status='complete')
+                 for key, deps in [('a', []), ('b', ['a'])]]
+        with (TemporaryDirectory() as temp, patch('getzilla.state.current_session', return_value=None),
+              patch('getzilla.util.git_head', return_value=root.governance.exact_head_sha)):
+            checkout, bundle = workflow_root(artifacts, temp, [('spec-kit', 'tasks', '.specify/specs/tasks.md',
+                ''.join(f'<!-- AGB-TASK {json.dumps(task)} -->\n' for task in tasks))])
+            route = dict(route_id=root.route_id, session_id=WORKER.actor_id, write_agent='writer',
+                         review_agents=['reviewer'], required_evidence=['verification'])
+            runtime = checkout / '.getzilla/runtime'
+            (runtime / 'active-route.json').write_text(json.dumps(route))
+            (runtime / 'active-change.json').write_text(json.dumps(dict(change_id=root.change_id,
+                path='.getzilla/runtime/changes/change')))
+            graph = artifacts.compile_task_graph(checkout, root.change_id, bundle, route)
+            artifacts.workflow_paths(checkout, root.change_id)['graph'].write_bytes(artifacts.canonical_json(graph))
+
+            store = PostgresFactoryStore(self.runtime_url, workflow_root=checkout,
+                                         workflow_repository=root.repository_id, workflow_product_root=root_id)
+            service = FactoryService(store)
+            plan = store.workflow_intake_bindings(owner=WORKER.actor_id)
+            from getzilla_factory.workflow import WorkflowRejected
+
+            with self.assertRaisesRegex(WorkflowRejected, 'root-publication-unavailable'):
+                store.workflow_ready(owner=WORKER.actor_id)
+            payload = dict(graph_digest=plan['graph_digest'], authority_digest=plan['authority_digest'],
+                           m0_authority=self.payload()['m0_authority'])
+            owner_token, other_token = uuid.uuid4().hex, uuid.uuid4().hex
+            auth = dict(Authorization=f'Bearer {owner_token}')
+            path = f'/v2/workflow/{root_id}/publish'
+            release = store._record_command
+
+            def rollback(cursor, key, actor, action, digest, correlation, response):
+                if action == 'workflow.publish/v1':
+                    raise RuntimeError('interrupted publication')
+                return release(cursor, key, actor, action, digest, correlation, response)
+
+            with patch.object(store, '_record_command', side_effect=rollback):
+                with self.assertRaisesRegex(RuntimeError, 'interrupted publication'):
+                    service.publish_root_workflow(root_id, plan['graph_digest'], plan['authority_digest'],
+                                                  payload['m0_authority'], actor=OPERATOR, now=NOW)
+            with psycopg.connect(DATABASE_URL) as connection:
+                self.assertEqual(connection.execute("SELECT count(*) FROM factory.tasks").fetchone()[0], 1)
+
+            with TestClient(create_app(service, Authenticator({owner_token: OPERATOR, other_token: wrong_actor}))) as client:
+                manual_node = self.payload(source=plan['nodes'][0]['source_id'])
+                manual_node['source_type'] = 'api'
+                self.assertEqual(client.post('/v1/tasks', headers=dict(auth, **{
+                    'Idempotency-Key': manual_node['request_id'], 'X-Correlation-ID': manual_node['request_id'],
+                }), json=manual_node).status_code, 409)
+                self.assertEqual(client.post(path, headers=dict(Authorization=f'Bearer {other_token}'),
+                                             json=payload).status_code, 409)
+                self.assertEqual(client.post(path, headers=auth,
+                                             json=dict(payload, graph_digest='0' * 64)).status_code, 409)
+                success = client.post(path, headers=auth, json=payload)
+                self.assertEqual(success.status_code, 200, success.text)
+                self.assertEqual(client.post(path, headers=auth, json=payload).json(), success.json())
+            roster = success.json()['nodes']
+            self.assertEqual(set(roster), {'a', 'b'})
+            self.assertEqual(len(set(roster.values())), 2)
+            snapshot = store.workflow_ready(owner=WORKER.actor_id)
+            self.assertEqual(snapshot['ready'], ['a'])
+            self.assertEqual(snapshot['blocked']['b'], ['dependency:a'])
+            report = store.product_report(root_id, root.repository_id, 'claw', mission_children=())
+            self.assertTrue(report['mission_attempts']['complete'])
+            self.assertEqual(report['mission_attempts']['observed_tasks'], 3)
 
     def payload(self, repository="owner/repository", source=None, authority_at=None):
         value = valid_intake()

@@ -150,6 +150,7 @@ def build_app(
     landing_service=None,
     workflow_root=None,
     workflow_repository=None,
+    workflow_product_root=None,
     product_evidence=None,
     product_profile=None,
     access_sources=None,
@@ -173,6 +174,7 @@ def build_app(
         or worker_store.workflow_boundary is None
         or workflow_root is not None
         or workflow_repository is not None
+        or workflow_product_root is not None
     ):
         raise ServerError("worker requires a workflow-bound runtime store")
     if worker_store is not None and worker_factory is None:
@@ -189,7 +191,8 @@ def build_app(
 
     try:
         workflow_options = (
-            {"workflow_root": workflow_root, "workflow_repository": workflow_repository}
+            {"workflow_root": workflow_root, "workflow_repository": workflow_repository,
+             "workflow_product_root": workflow_product_root}
             if workflow_root is not None else {}
         )
         if t03_session_id is not None:
@@ -343,6 +346,10 @@ def main(
                     ("REPOSITORY_ROOT", "REPOSITORY", "ROOT_TASK", "TARGET", "CHILD_TASKS"))
     if any(profile) and not all(profile[:4]):
         raise ServerError("incomplete Factory product lifecycle profile")
+    workflow = tuple(os.environ.get(f"FACTORY_WORKFLOW_{name}", "") for name in
+                     ("ROOT", "REPOSITORY", "ROOT_TASK"))
+    if any(workflow) and (not all(workflow) or not Path(workflow[0]).is_absolute()):
+        raise ServerError("incomplete Factory root workflow profile")
     t03_pdf = os.environ.get("FACTORY_CLAW_T03_BOOTSTRAP_PDF")
     t03_session = os.environ.get("FACTORY_CLAW_T03_BOOTSTRAP_SESSION")
     if bool(t03_pdf) != bool(t03_session):
@@ -359,6 +366,8 @@ def main(
         artifact_broker=artifact_broker,
         snapshot_broker=snapshot_broker,
         landing_service=landing_service,
+        **({"workflow_root": Path(workflow[0]), "workflow_repository": workflow[1],
+            "workflow_product_root": workflow[2]} if all(workflow) else {}),
         **({"worker_factory": worker_factory, "worker_store": worker_store}
            if worker_factory is not None or worker_store is not None else {}),
         **({"product_profile": profile, "product_evidence": product_evidence} if any(profile) else {}),

@@ -512,6 +512,16 @@ class FactoryService:
             raise AuthorizationError("workflow admission requires worker")
         return self.store.workflow_intake_bindings(owner=actor.actor_id)
 
+    def publish_root_workflow(self, task_id, graph_digest, authority_digest, observation, *, actor, now):
+        from .workflow import NativeWorkflowBoundary, WorkflowRejected
+
+        boundary = self.store.workflow_boundary
+        if not isinstance(boundary, NativeWorkflowBoundary):
+            raise WorkflowRejected('workflow-boundary-unavailable')
+        self._require(actor, 'task:submit', boundary.repository_id)
+        return self.store.publish_root_workflow(task_id, graph_digest, authority_digest, observation,
+                                                actor=actor, now=now)
+
     def workflow_ready(self, *, node_key=None, actor: Actor):
         self._require(actor, "task:execute")
         self._require(actor, "task:claim")

@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 import asyncio
 from collections.abc import Callable, Mapping
 from dataclasses import asdict, dataclass
@@ -1243,7 +1243,8 @@ class PostgresFactoryStore:
         return current
 
     def __init__(self, database_url: str, *, workflow_boundary=None, workflow_root=None, workflow_repository=None,
-                 t03_pdf_bytes: bytes | None = None, t03_session_id: uuid.UUID | None = None) -> None:
+                 workflow_product_root=None, t03_pdf_bytes: bytes | None = None,
+                 t03_session_id: uuid.UUID | None = None) -> None:
         if not database_url:
             raise StoreError("database URL is required")
         self.database_url = database_url
@@ -1252,8 +1253,11 @@ class PostgresFactoryStore:
             if workflow_boundary is not None or not workflow_repository:
                 raise StoreError("workflow native configuration is ambiguous")
             workflow_boundary = NativeWorkflowBoundary(
-                workflow_root, workflow_repository, verify_authority=self._verify_m0_authority
+                workflow_root, workflow_repository, verify_authority=self._verify_m0_authority,
+                product_root=workflow_product_root,
             )
+        elif workflow_product_root is not None:
+            raise StoreError("workflow product root requires native configuration")
         self.workflow_boundary = workflow_boundary
         self._t03_session_id = t03_session_id
         self._t03_pdf_sha256 = (
@@ -2214,7 +2218,14 @@ class PostgresFactoryStore:
         *,
         correlation_id: str | None = None,
     ) -> IntakeResult:
-        with self._transaction() as cursor:
+        from .workflow import WorkflowRejected, is_root_workflow_source
+
+        if intake.source_type == 'api' and is_root_workflow_source(intake.source_id):
+            raise WorkflowRejected('root-workflow-publication-required')
+        return self._intake_transaction(intake, actor, correlation_id=correlation_id)
+
+    def _intake_transaction(self, intake, actor, *, correlation_id, shared_cursor=None) -> IntakeResult:
+        with self._transaction() if shared_cursor is None else nullcontext(shared_cursor) as cursor:
             audit_correlation = correlation_id or intake.request_id
             command_key = self._intake_command_key(intake.request_id)
             replay, prior, request_digest = self._command_replay(
@@ -3104,6 +3115,40 @@ class PostgresFactoryStore:
             if result['owner'] != owner:
                 raise WorkflowRejected("owner")
             return result
+
+    def publish_root_workflow(self, task_id, expected_graph, expected_authority, observation, *, actor, now):
+        from .workflow import (
+            NativeWorkflowBoundary, WorkflowRejected, build_root_workflow_intakes, root_workflow_publication_key,
+        )
+
+        boundary = self.workflow_boundary
+        if not isinstance(boundary, NativeWorkflowBoundary) or task_id != boundary.product_root:
+            raise WorkflowRejected('root-unavailable')
+        with boundary.locked(), self._transaction() as cursor:
+            current = boundary._native_inputs()
+            plan = boundary.describe(current)
+            if (plan['graph_digest'], plan['authority_digest']) != (expected_graph, expected_authority):
+                raise WorkflowRejected('stale-graph-publication')
+            if current['report']['status'] != 'pass':
+                raise WorkflowRejected('requirements-conflict')
+            root = boundary.admitted_root(cursor, current, actor=actor)
+            intakes = build_root_workflow_intakes(root, task_id, plan, observation, now=now)
+            if not self._verify_m0_authority(cursor, intakes[0][1]):
+                raise AuthorityError('M0 authority is not trusted for node publication')
+            request = {'root_task_id': task_id, 'graph_digest': expected_graph,
+                       'authority_digest': expected_authority}
+            action = 'workflow.publish/v1'
+            key = root_workflow_publication_key(task_id)
+            replay, prior, request_digest = self._command_replay(cursor, key, actor, action, request)
+            if replay:
+                return prior
+            tasks = {}
+            for node_key, intake in sorted(intakes, key=lambda pair: pair[1].source_id):
+                result = self._intake_transaction(intake, actor, correlation_id=key, shared_cursor=cursor)
+                tasks[node_key] = result.task.task_id
+            response = dict(request, nodes=tasks)
+            self._record_command(cursor, key, actor, action, request_digest, key, response)
+            return response
 
     def workflow_ready(self, *, owner: str, node_key: str | None = None):
         from .workflow import WorkflowRejected
@@ -4354,6 +4399,25 @@ class PostgresFactoryStore:
             if timeline is not None:
                 report["root_timing"] = project_root_phase_timing(created_at, as_of, timeline)
             if mission_children is not None:
+                boundary = self.workflow_boundary
+                if getattr(boundary, 'product_root', None) == root:
+                    from .workflow import root_workflow_publication_key
+
+                    cursor.execute('''SELECT result FROM factory.command_results
+                        WHERE idempotency_key=%s AND action='workflow.publish/v1' ''',
+                        (root_workflow_publication_key(root),))
+                    publication = cursor.fetchone()
+                    try:
+                        receipt = publication[0]
+                        roster = tuple(receipt['nodes'].values())
+                        if (receipt['root_task_id'] != root or root in roster or not 1 <= len(roster) <= 500
+                                or len(set(roster)) != len(roster)
+                                or any(str(uuid.UUID(task_id)) != task_id for task_id in roster)
+                                or (mission_children and set(mission_children) != set(roster))):
+                            raise ValueError('inconsistent roster')
+                    except (AttributeError, KeyError, TypeError, ValueError) as exc:
+                        raise StoreUnavailable('product workflow roster unavailable') from exc
+                    mission_children = roster
                 histories = [attempts]
                 if mission_children:
                     histories.extend(self._load_mission_child_attempts(cursor, repository, mission_children))

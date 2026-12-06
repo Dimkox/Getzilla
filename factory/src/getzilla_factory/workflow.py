@@ -8,12 +8,55 @@ commit. Imported status and model output are never accepted result evidence.
 from dataclasses import dataclass
 from contextlib import contextmanager
 from collections.abc import Callable, Mapping
+from uuid import UUID, NAMESPACE_URL, uuid5
 
-from .contracts import canonical_digest
+from .contracts import HEX64, TaskIntakeV1, canonical_digest
 
 
 class WorkflowRejected(ValueError):
     pass
+
+
+def is_root_workflow_source(source_id):
+    prefix = 'workflow:v1:'
+    return source_id.startswith(prefix) and HEX64.fullmatch(source_id[len(prefix):]) is not None
+
+
+def root_workflow_publication_key(task_id):
+    return canonical_digest({'action': 'workflow.publish/v1', 'root_task_id': task_id})
+
+
+def build_root_workflow_intakes(root, root_id, plan, observation, *, now):
+    """Derive ordinary node intakes from the admitted root and the server's frozen graph."""
+    if not isinstance(observation, dict) or set(observation) != {'observed_at', 'check_name', 'exact_head_sha'}:
+        raise WorkflowRejected('observed-authority-required')
+    nodes = plan['nodes']
+    if not 1 <= len(nodes) <= 500:
+        raise WorkflowRejected('graph-limit')
+    template = root.to_dict()
+    template.pop('intent_digest')
+    template.pop('idempotency_key')
+    template['m0_authority'] = observation
+    result = []
+    for index, node in enumerate(nodes):
+        key = node['node_key']
+        if (node['repository_id'], node['route_id'], node['change_id'], node['exact_head_sha'],
+                node['source_type'], node['source_id']) != (
+            root.repository_id, root.route_id, root.change_id, root.governance.exact_head_sha, 'api',
+            NativeWorkflowBoundary.source_id(root.change_id, key, root_id),
+        ):
+            raise WorkflowRejected('node-root-mismatch')
+        limits = template['limits'].copy()
+        for field in ('max_cost_usd_micros', 'max_token_units'):
+            share, remainder = divmod(limits[field], len(nodes))
+            limits[field] = share + int(index < remainder)
+        request = canonical_digest({'root': root_id, 'authority': plan['authority_digest'],
+                                    'graph': plan['graph_digest'], 'node': key})
+        payload = dict(template, request_id=str(uuid5(NAMESPACE_URL, request)), source_type='api',
+                       source_id=node['source_id'], source_digest=node['source_digest'],
+                       spec_digest=node['spec_digest'], acceptance_ids=node['acceptance_ids'], limits=limits)
+        result.append((key, TaskIntakeV1.from_dict(payload, now=now)))
+    return result
 
 
 @dataclass(frozen=True)
@@ -154,11 +197,14 @@ class NativeWorkflowBoundary(WorkflowBoundary):
     supersession rules. No separate workflow task or result ledger is created.
     """
 
-    def __init__(self, root, repository_id, *, verify_authority):
+    def __init__(self, root, repository_id, *, verify_authority, product_root=None):
         from pathlib import Path
         self.root = Path(root).resolve(strict=True)
         self.repository_id = repository_id
         self.verify_authority = verify_authority
+        if product_root is not None and str(UUID(product_root)) != product_root:
+            raise WorkflowRejected('invalid-workflow-root')
+        self.product_root = product_root
         super().__init__(self._load_native)
 
     @contextmanager
@@ -183,7 +229,10 @@ class NativeWorkflowBoundary(WorkflowBoundary):
                 artifacts.fsx.close_dir(directory)
 
     @staticmethod
-    def source_id(change_id, node_key):
+    def source_id(change_id, node_key, product_root=None):
+        if product_root is not None:
+            identity = canonical_digest({'change': change_id, 'node': node_key, 'root': product_root})
+            return f'workflow:v1:{identity}'
         value = f'workflow:v1:{change_id}:{node_key}'
         if len(value) > 128:
             raise WorkflowRejected('identity-limit')
@@ -208,6 +257,8 @@ class NativeWorkflowBoundary(WorkflowBoundary):
             graph = artifacts.compile_task_graph(self.root, change, bundle, route, stored_graph=stored)
             head = git_head(self.root)
             authority = dict(route=route, spec_digest=canonical_spec_digest(native), head_sha=head)
+            if self.product_root is not None:
+                authority['product_root_task_id'] = self.product_root
             authority_digest = canonical_digest(authority)
             report = artifacts.converge(
                 self.root, change, bundle, graph, route,
@@ -233,18 +284,48 @@ class NativeWorkflowBoundary(WorkflowBoundary):
         return canonical_digest(dict(contract='adaptive-factory.workflow-intent/v1',
             graph_digest=graph_digest, authority_digest=authority_digest, node_key=node_key))
 
-    def describe(self):
-        current = self._native_inputs()
+    def describe(self, current=None):
+        if current is None:
+            current = self._native_inputs()
         return dict(workflow_binding_version=1, owner=current['route']['session_id'],
             graph_digest=current['graph']['graph_digest'], authority_digest=current['authority_digest'],
             nodes=[dict(node_key=node['key'], repository_id=self.repository_id, source_type='api',
-                source_id=self.source_id(current['change'], node['key']),
+                source_id=self.source_id(current['change'], node['key'], self.product_root),
                 source_digest=self.intent_source_digest(current['graph']['graph_digest'],
                     current['authority_digest'], node['key']),
                 route_id=current['route']['route_id'], change_id=current['change'],
                 spec_digest=current['authority']['spec_digest'], exact_head_sha=current['head'],
                 acceptance_ids=sorted(value for value in node['covers'] if value.startswith('AC-')))
                 for node in sorted(current['graph']['tasks'], key=lambda item: item['key'])])
+
+    def admitted_root(self, cursor, current, *, actor=None):
+        from .contracts import ContractError
+
+        cursor.execute('''SELECT i.body, t.intake_actor_kind, t.intake_actor_id
+            FROM factory.tasks t JOIN factory.accepted_intents i ON i.intent_id=t.intent_id
+            WHERE t.task_id=%s AND t.repository_id=%s AND t.deadline_at>clock_timestamp()
+              AND t.state='queued' AND t.current_run_id IS NULL AND i.source_type='manual'
+            FOR SHARE OF t''', (self.product_root, self.repository_id))
+        row = cursor.fetchone()
+        if row is None:
+            raise WorkflowRejected('root-unavailable')
+        body, actor_kind, actor_id = row
+        if actor is not None and (actor.kind, actor.actor_id) != (actor_kind, actor_id):
+            raise WorkflowRejected('root-intake-actor')
+        if (body['route_id'], body['change_id'], body['governance']['exact_head_sha']) != (
+            current['route']['route_id'], current['change'], current['head'],
+        ):
+            raise WorkflowRejected('root-native-mismatch')
+        data = {key: value for key, value in body.items() if key not in {'intent_digest', 'idempotency_key'}}
+        data['m0_authority'] = {key: value for key, value in body['m0_authority'].items() if value is not None}
+        try:
+            intake = TaskIntakeV1.from_dict(data)
+        except ContractError as exc:
+            raise WorkflowRejected('root-authority-unavailable') from exc
+        if (intake.m0_authority.bootstrap_exception != 'claw-t03-synthetic-pdf-bootstrap'
+                or intake.intent_digest != body['intent_digest'] or not self.verify_authority(cursor, intake)):
+            raise WorkflowRejected('root-authority-unavailable')
+        return intake
 
     def validate(self, cursor, candidate, owner, task_id):
         from getzilla import workflow_artifacts as artifacts
@@ -256,6 +337,16 @@ class NativeWorkflowBoundary(WorkflowBoundary):
         import json
         from .contracts import TaskIntakeV1
         current = self._native_inputs()
+        publication = None
+        if self.product_root is not None:
+            self.admitted_root(cursor, current)
+            cursor.execute('''SELECT result FROM factory.command_results
+                WHERE idempotency_key=%s AND action='workflow.publish/v1' ''',
+                (root_workflow_publication_key(self.product_root),))
+            row = cursor.fetchone()
+            if row is None:
+                raise WorkflowRejected('root-publication-unavailable')
+            publication = row[0]
         route, change, native, graph, head = (current[key] for key in ('route', 'change', 'native', 'graph', 'head'))
         authority, authority_digest, report, bundle = (current[key] for key in ('authority', 'authority_digest', 'report', 'bundle'))
         nodes = graph['tasks']
@@ -264,7 +355,7 @@ class NativeWorkflowBoundary(WorkflowBoundary):
         if any(not any(value.startswith('AC-') for value in node['covers']) for node in nodes):
             raise WorkflowRejected('enrichment-required:AC-coverage')
         bindings, accepted, limits = {}, {}, {}
-        source_ids = {node['key']: self.source_id(change, node['key']) for node in nodes}
+        source_ids = {node['key']: self.source_id(change, node['key'], self.product_root) for node in nodes}
         # Use precisely the intake lock key. Replacement cannot race admission.
         for source_id in sorted(source_ids.values()):
             cursor.execute('SELECT pg_advisory_xact_lock(hashtextextended(%s,0))',
@@ -313,6 +404,9 @@ class NativeWorkflowBoundary(WorkflowBoundary):
                 permission = 'deny'
             bindings[node['key']] = task_id
             limits[node['key']] = body['limits']
+        if publication is not None and publication != dict(root_task_id=self.product_root, nodes=bindings,
+                graph_digest=graph['graph_digest'], authority_digest=authority_digest):
+            raise WorkflowRejected('stale-graph-publication')
         context = dict(workflow_context_version=1, graph_digest=graph['graph_digest'],
                        authority_digest=authority_digest, goal=native.get('objective'), specification=native,
                        decisions=native.get('decisions', []),
