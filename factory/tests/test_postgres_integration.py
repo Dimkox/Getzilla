@@ -472,6 +472,13 @@ class PostgresFactoryTests(unittest.TestCase):
             report = store.product_report(root_id, root.repository_id, 'claw', mission_children=())
             self.assertTrue(report['mission_attempts']['complete'])
             self.assertEqual(report['mission_attempts']['observed_tasks'], 3)
+            # After the publication the graph does not depend on the deadline of the root.
+            with psycopg.connect(DATABASE_URL) as connection:
+                connection.execute("UPDATE factory.tasks SET deadline_at=clock_timestamp()-interval '1 hour' WHERE task_id=%s",
+                                   (root_id,))
+            self.assertEqual(store.workflow_ready(owner=WORKER.actor_id)['ready'], ['a'])
+            self.assertTrue(store.product_report(root_id, root.repository_id, 'claw',
+                                                 mission_children=())['mission_attempts']['complete'])
 
     def payload(self, repository="owner/repository", source=None, authority_at=None):
         value = valid_intake()

@@ -44,7 +44,7 @@ def main(argv: list[str] | None = None, *, worker_process=None) -> int:
     sub.add_parser("workflow-bindings", help="read the current workflow intake bindings as the worker")
     publish = sub.add_parser("publish-workflow", help="publish the native workflow under an admitted product root")
     publish.add_argument("task_id")
-    publish.add_argument("file", help="graph digest, authority digest and current M0 observation JSON")
+    publish.add_argument("file", help="graph digest, authority digest, and the M0 authority of the nodes: an observation or an installed exception, as JSON")
     show = sub.add_parser("show")
     show.add_argument("task_id")
     listing = sub.add_parser("list")

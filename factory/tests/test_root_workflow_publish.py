@@ -46,5 +46,18 @@ class RootWorkflowPublicationTests(unittest.TestCase):
         with self.assertRaisesRegex(WorkflowRejected, 'node-root-mismatch'):
             nodes = [dict(node, change_id='wrong') for node in self.plan['nodes']]
             build_root_workflow_intakes(self.root, self.root_id, dict(self.plan, nodes=nodes), self.proof, now=self.now)
-        with self.assertRaisesRegex(WorkflowRejected, 'observed-authority-required'):
+        with self.assertRaisesRegex(WorkflowRejected, 'node-authority-required'):
             build_root_workflow_intakes(self.root, self.root_id, self.plan, {'bootstrap_exception': 'claw'}, now=self.now)
+        with self.assertRaisesRegex(WorkflowRejected, 'node-authority-required'):
+            build_root_workflow_intakes(self.root, self.root_id, self.plan, dict(self.proof, issuer='extra'), now=self.now)
+
+    def test_nodes_enter_on_an_installed_exception_as_on_an_observation(self):
+        from datetime import timedelta
+
+        exception = dict(bootstrap_exception='claw-root-nodes', issuer='owner', scope='claw',
+                         expires_at=(self.now + timedelta(hours=2)).isoformat())
+        records = build_root_workflow_intakes(self.root, self.root_id, self.plan, exception, now=self.now)
+        self.assertEqual([item.m0_authority.bootstrap_exception for _, item in records], ['claw-root-nodes'] * 2)
+        self.assertEqual([item.m0_authority.expires_at for _, item in records],
+                         [(self.now + timedelta(hours=2))] * 2)
+        self.assertEqual([item.policy_digest for _, item in records], [self.root.policy_digest] * 2)

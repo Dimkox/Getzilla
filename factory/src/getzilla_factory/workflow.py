@@ -26,17 +26,26 @@ def root_workflow_publication_key(task_id):
     return canonical_digest({'action': 'workflow.publish/v1', 'root_task_id': task_id})
 
 
-def build_root_workflow_intakes(root, root_id, plan, observation, *, now):
-    """Derive ordinary node intakes from the admitted root and the server's frozen graph."""
-    if not isinstance(observation, dict) or set(observation) != {'observed_at', 'check_name', 'exact_head_sha'}:
-        raise WorkflowRejected('observed-authority-required')
+OBSERVED_AUTHORITY = frozenset({'observed_at', 'check_name', 'exact_head_sha'})
+EXCEPTION_AUTHORITY = frozenset({'bootstrap_exception', 'issuer', 'scope', 'expires_at'})
+
+
+def build_root_workflow_intakes(root, root_id, plan, authority, *, now):
+    """Derive ordinary node intakes from the admitted root and the server's frozen graph.
+
+    `authority` is one closed form of the M0 authority of the nodes: an observation, or an installed
+    exception. The store decides the trust of the authority on the database, for the nodes of one
+    publication together.
+    """
+    if not isinstance(authority, dict) or set(authority) not in (OBSERVED_AUTHORITY, EXCEPTION_AUTHORITY):
+        raise WorkflowRejected('node-authority-required')
     nodes = plan['nodes']
     if not 1 <= len(nodes) <= 500:
         raise WorkflowRejected('graph-limit')
     template = root.to_dict()
     template.pop('intent_digest')
     template.pop('idempotency_key')
-    template['m0_authority'] = observation
+    template['m0_authority'] = dict(authority)
     result = []
     for index, node in enumerate(nodes):
         key = node['node_key']
@@ -298,14 +307,23 @@ class NativeWorkflowBoundary(WorkflowBoundary):
                 acceptance_ids=sorted(value for value in node['covers'] if value.startswith('AC-')))
                 for node in sorted(current['graph']['tasks'], key=lambda item: item['key'])])
 
-    def admitted_root(self, cursor, current, *, actor=None):
+    def admitted_root(self, cursor, current, *, actor=None, live=True, verify=True):
+        """The intake of the root of the product, bound to the current native inputs.
+
+        `live` asks for a root that admits work now: open, before its deadline, without a run. The
+        validation of a published graph does not ask for it. The nodes carry their own authority, and
+        the receipt of the publication proves that the root admitted them.
+        """
+        from datetime import datetime
+
         from .contracts import ContractError
 
         cursor.execute('''SELECT i.body, t.intake_actor_kind, t.intake_actor_id
             FROM factory.tasks t JOIN factory.accepted_intents i ON i.intent_id=t.intent_id
-            WHERE t.task_id=%s AND t.repository_id=%s AND t.deadline_at>clock_timestamp()
-              AND t.state='queued' AND t.current_run_id IS NULL AND i.source_type='manual'
-            FOR SHARE OF t''', (self.product_root, self.repository_id))
+            WHERE t.task_id=%s AND t.repository_id=%s AND i.source_type='manual'
+              AND t.state NOT IN ('cancelled','superseded','dead')
+              AND (%s OR (t.deadline_at>clock_timestamp() AND t.state='queued' AND t.current_run_id IS NULL))
+            FOR SHARE OF t''', (self.product_root, self.repository_id, not live))
         row = cursor.fetchone()
         if row is None:
             raise WorkflowRejected('root-unavailable')
@@ -319,11 +337,15 @@ class NativeWorkflowBoundary(WorkflowBoundary):
         data = {key: value for key, value in body.items() if key not in {'intent_digest', 'idempotency_key'}}
         data['m0_authority'] = {key: value for key, value in body['m0_authority'].items() if value is not None}
         try:
-            intake = TaskIntakeV1.from_dict(data)
-        except ContractError as exc:
+            observed = data['m0_authority'].get('observed_at')
+            # The immutable intake is parsed at its recorded observation time. The age of the
+            # observation does not decide trust: the database does, below.
+            at = datetime.fromisoformat(observed.replace('Z', '+00:00')) if observed else None
+            intake = TaskIntakeV1.from_dict(data, now=at)
+        except (ContractError, ValueError, TypeError) as exc:
             raise WorkflowRejected('root-authority-unavailable') from exc
-        if (intake.m0_authority.bootstrap_exception != 'claw-t03-synthetic-pdf-bootstrap'
-                or intake.intent_digest != body['intent_digest'] or not self.verify_authority(cursor, intake)):
+        # Any valid form of the authority of the root admits the graph: an observation, or an exception.
+        if intake.intent_digest != body['intent_digest'] or (verify and not self.verify_authority(cursor, intake)):
             raise WorkflowRejected('root-authority-unavailable')
         return intake
 
@@ -339,7 +361,8 @@ class NativeWorkflowBoundary(WorkflowBoundary):
         current = self._native_inputs()
         publication = None
         if self.product_root is not None:
-            self.admitted_root(cursor, current)
+            # The receipt below proves the admission. The deadline of the root does not stop the graph.
+            self.admitted_root(cursor, current, live=False, verify=False)
             cursor.execute('''SELECT result FROM factory.command_results
                 WHERE idempotency_key=%s AND action='workflow.publish/v1' ''',
                 (root_workflow_publication_key(self.product_root),))
