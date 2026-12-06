@@ -434,6 +434,42 @@ class RenewalIntervalTests(TemporaryRoot):
         self.assertEqual(renewal_seconds(None, 100.0), 100.0)
 
 
+class IdleNoticeTests(unittest.TestCase):
+    """A worker that waits writes the reason to the journal."""
+
+    def process(self, reason, cycles=2):
+        from contextlib import redirect_stderr
+        from datetime import datetime, timedelta, timezone
+        from io import StringIO
+        from threading import Event
+        from getzilla_factory.worker import WorkerProcess, WorkerStep
+
+        now = datetime.now(timezone.utc)
+        event = Event()
+        calls = []
+        process = WorkerProcess(worker=Mock(), recovery=Mock(), dispatch=Mock())
+        process.worker.clock.return_value = now
+
+        def cycle(stop_event):
+            calls.append(1)
+            if len(calls) == cycles:
+                stop_event.set()
+            return (WorkerStep(transition="idle", reason=reason, next_due_at=now + timedelta(seconds=60)),)
+        process.cycle = cycle
+        output = StringIO()
+        with redirect_stderr(output):
+            process.run(event)
+        return output.getvalue()
+
+    def test_a_rejected_graph_boundary_is_written_at_once(self):
+        text = self.process("native-runtime-unavailable")
+        self.assertIn("factory worker: no work: native-runtime-unavailable", text)
+        self.assertEqual(text.count("no work"), 1)
+
+    def test_an_ordinary_empty_queue_is_written_too(self):
+        self.assertIn("factory worker: no work: no-ready-task", self.process(None))
+
+
 class DispatchTests(TemporaryRoot):
     def setUp(self):
         super().setUp()
