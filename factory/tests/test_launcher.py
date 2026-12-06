@@ -35,6 +35,7 @@ from getzilla_factory.launcher import (
 from getzilla_factory.local_writer import LocalWriter, LocalWriterResult
 from getzilla_factory.models import Actor, ExecutionGrant, ExecutionStage
 from getzilla_factory.pricing import PriceTableV1, price_table_digest
+from getzilla_factory.store import StoreError
 from getzilla_factory.worker import WORKER_SCOPES
 from getzilla_factory.workspace import WorkspaceError, WorkspaceHandle, WorkspaceReleaseOutcome
 
@@ -722,7 +723,9 @@ class DispatchTests(TemporaryRoot):
         self.assertEqual([item[0] for item in self.service.method_calls][:2],
                          ["execution_parent_results", "advance_execution"])
 
-    def test_a_missing_parent_result_refuses_the_run_before_any_stage_advances(self):
+    def test_a_missing_parent_result_terminates_the_run_as_an_infrastructure_failure(self):
+        from getzilla_factory.models import FailureClass
+
         parent_task, parent_run = str(uuid4()), str(uuid4())
         parents = (dict(task_id=parent_task, run_id=parent_run, fence=1, result_digest="b" * 64),)
         self.service.execution_parent_results = Mock(return_value=parents)
@@ -731,13 +734,41 @@ class DispatchTests(TemporaryRoot):
         # The parent task has results, but from other runs only: an older run and a preflight ref.
         git_strict(repo, "update-ref", f"refs/getzilla-factory/results/{parent_task}/other", base)
         git_strict(repo, "update-ref", f"refs/getzilla-factory/results/preflight-1/{parent_run}", base)
-        dispatch = self.dispatch()
-        dispatch(EXECUTION, PACKET, self.renew)
+        started = FakeWriter.run
+
+        def refuses_to_start(inner, packet, prompt, stop=None, parent_results=()):
+            raise AssertionError("the writer must not start on an unverified parent")
+
+        with patch.object(FakeWriter, "run", refuses_to_start):
+            dispatch = self.dispatch()
+            dispatch(EXECUTION, PACKET, self.renew)
         self.assertEqual(dispatch.last_error, "LauncherError: parent_result_unavailable")
-        self.assertEqual([item[0] for item in self.service.method_calls], ["execution_parent_results"])
+        # Variant B: the claimed run terminates at once as an infrastructure failure whose
+        # diagnostic names the task and the run of the missing parent, and no stage advances.
+        ((lease, released), _) = self.service.release.call_args
+        self.assertEqual((lease, released["outcome"]), (LEASE, FailureClass.PROVIDER_TRANSPORT_UNAVAILABLE))
+        self.assertIn(f"task {parent_task} run {parent_run}", released["diagnostic"])
+        self.assertLessEqual(len(released["diagnostic"]), 500)
+        self.assertEqual([item[0] for item in self.service.method_calls],
+                         ["execution_parent_results", "release"])
         self.assertEqual(self.admit.call_args_list, [])
         self.assertEqual(git(repo, "rev-parse", "-q", "--verify",
                              f"refs/getzilla-factory/results/{TASK}/{RUN}"), "")
+
+    def test_a_store_refusal_of_the_parent_results_terminates_the_run(self):
+        from getzilla_factory.models import FailureClass
+
+        self.service.execution_parent_results = Mock(
+            side_effect=StoreError("workflow_parent_results_unavailable"))
+        dispatch = self.dispatch()
+        dispatch(EXECUTION, PACKET, self.renew)
+        self.assertEqual(dispatch.last_error, "LauncherError: workflow_parent_results_unavailable")
+        ((lease, released), _) = self.service.release.call_args
+        self.assertEqual(released["outcome"], FailureClass.DATABASE_UNAVAILABLE)
+        self.assertIn("workflow_parent_results_unavailable", released["diagnostic"])
+        self.assertEqual([item[0] for item in self.service.method_calls],
+                         ["execution_parent_results", "release"])
+        self.assertEqual(self.admit.call_args_list, [])
 
     def test_a_refused_admission_leaves_the_run_for_recovery_and_removes_the_workspace(self):
         self.admit.side_effect = ValueError("result admission refused: 403")

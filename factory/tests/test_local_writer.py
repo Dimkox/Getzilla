@@ -138,6 +138,8 @@ class LocalWriterTests(unittest.TestCase):
         check = (sys.executable, '-B', '-c',
                  "import sys\n"
                  "print('postgresql://factory:pw@db:5432/factory')\n"
+                 "print('Authorization: Bearer sk-live-abc123def456')\n"
+                 "print('SOME_TOKEN=sekret-value-1234567890')\n"
                  "print('/home/pall/.zcode/worker.token: no such file')\n"
                  "print('check failed: answer != 42', file=sys.stderr)\n"
                  "raise SystemExit(3)\n")
@@ -148,9 +150,12 @@ class LocalWriterTests(unittest.TestCase):
         saved = json.loads(result.report.read_text())
         failure = saved['checks'][0]['failure']
         self.assertEqual(failure['returncode'], 3)
-        # The exact error stays readable; a database URI and a path that names a token do not.
+        # The exact error stays readable; a database URI, a bearer header, a token assignment and a
+        # path that names a token do not. The tail reaches the journal and the run report.
         self.assertIn('check failed: answer != 42', failure['tail'])
         self.assertNotIn('postgresql://', failure['tail'])
+        self.assertNotIn('sk-live-abc123def456', failure['tail'])
+        self.assertNotIn('sekret-value-1234567890', failure['tail'])
         self.assertNotIn('.zcode/worker.token', failure['tail'])
         self.assertIn('[REDACTED]', failure['tail'])
         self.assertTrue(all('postgresql://' not in part for part in failure['command']))
@@ -158,6 +163,8 @@ class LocalWriterTests(unittest.TestCase):
         self.assertIn('returned 3', detail)
         self.assertIn('check failed: answer != 42', detail)
         self.assertNotIn('postgresql://', detail)
+        self.assertNotIn('sk-live-abc123def456', detail)
+        self.assertNotIn('sekret-value-1234567890', detail)
 
     def test_same_task_run_is_not_executed_twice(self):
         runner = self.runner()

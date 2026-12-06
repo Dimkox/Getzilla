@@ -85,6 +85,16 @@ class BoundaryTests(unittest.TestCase):
         self.assertEqual(parent_results(self.state['context'], 'b'), ())
         self.assertEqual(parent_results({}, 'b'), ())
 
+    def test_a_bound_node_with_dependencies_refuses_parents_shorter_than_its_dependencies(self):
+        # A ready node without dependencies has no parents and stays composable.
+        self.assertEqual(self.boundary.parent_results(None, 'factory-a', 'worker'), ())
+        # The context of the plain boundary carries no native graph structures. Once the dependency
+        # is accepted, the node is ready: it must not shrink to zero parents silently — that is the
+        # same substitution the derivation closes, only quieter. It fails closed instead.
+        self.state['accepted']['a'] = self.boundary.acceptance_binding(self.state, 'a')
+        with self.assertRaisesRegex(WorkflowRejected, 'parent-result-unavailable'):
+            self.boundary.parent_results(None, 'factory-b', 'worker')
+
 
 class NativeBoundaryTests(unittest.TestCase):
     def setUp(self):
