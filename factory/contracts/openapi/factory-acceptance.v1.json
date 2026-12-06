@@ -1,0 +1,66 @@
+{
+  "openapi": "3.1.0",
+  "info": {
+    "title": "Getzilla Factory Node Acceptance API",
+    "version": "1.0.0",
+    "description": "Reads that the manual acceptance of a workflow node needs. The semantic routes are in the semantic contract."
+  },
+  "paths": {
+    "/v1/tasks/{task_id}/results": {
+      "get": {
+        "operationId": "listTaskResults",
+        "description": "Requires task:read. Returns the results of the finished runs of the task with the requirement identifiers that the acceptance covers.",
+        "security": [{"bearerAuth": []}],
+        "parameters": [
+          {"name": "task_id", "in": "path", "required": true, "schema": {"type": "string", "format": "uuid"}}
+        ],
+        "responses": {
+          "200": {
+            "description": "The results of the task, oldest run first",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "type": "object",
+                    "additionalProperties": false,
+                    "required": ["run_id", "fence", "workspace_result_digest", "terminal_stage", "exact_head_sha", "created_at", "acceptance_ids"],
+                    "properties": {
+                      "run_id": {"type": "string", "format": "uuid"},
+                      "fence": {"type": "integer", "minimum": 1, "maximum": 9223372036854775807},
+                      "workspace_result_digest": {"type": ["string", "null"], "pattern": "^[0-9a-f]{64}$"},
+                      "terminal_stage": {"type": "string"},
+                      "exact_head_sha": {"type": ["string", "null"], "pattern": "^[0-9a-f]{40}$"},
+                      "created_at": {"type": "string", "format": "date-time"},
+                      "acceptance_ids": {"type": "array", "items": {"type": "string"}}
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "401": {"$ref": "#/components/responses/Error"},
+          "403": {"$ref": "#/components/responses/Error"},
+          "404": {"$ref": "#/components/responses/Error"},
+          "422": {"$ref": "#/components/responses/Error"},
+          "500": {"$ref": "#/components/responses/Error"},
+          "503": {"$ref": "#/components/responses/Error"}
+        }
+      }
+    }
+  },
+  "components": {
+    "securitySchemes": {"bearerAuth": {"type": "http", "scheme": "bearer"}},
+    "schemas": {
+      "Error": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["error", "code", "detail"],
+        "properties": {"error": {"type": "string"}, "code": {"type": "string"}, "detail": {"type": "string"}}
+      }
+    },
+    "responses": {
+      "Error": {"description": "Rejected request", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Error"}}}}
+    }
+  }
+}

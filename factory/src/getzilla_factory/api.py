@@ -861,6 +861,15 @@ def create_app(
             raise HTTPException(422, "invalid cursor") from exc
         return JSONResponse(_json(result))
 
+    @app.get("/v1/tasks/{task_id}/results", tags=["tasks"], operation_id="listTaskResults")
+    def list_task_results(task_id: str, authorization: str | None = Header(None)):
+        actor = authenticator.authenticate(authorization, "task:read")
+        task_id = _uuid(task_id, "task_id")
+        try:
+            return JSONResponse(_json(service.list_task_results(task_id, actor=actor)))
+        except KeyError:
+            raise HTTPException(404, "task not found")
+
     @app.get("/v1/tasks/{task_id}/events", tags=["tasks"])
     def list_task_events(
         task_id: str,

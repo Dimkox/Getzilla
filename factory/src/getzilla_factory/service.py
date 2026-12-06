@@ -462,6 +462,12 @@ class FactoryService:
             ),
         )
 
+    def list_task_results(self, task_id: str, *, actor: Actor):
+        self._require(actor, "task:read")
+        task = self.store.get_task(task_id)
+        self._require(actor, "task:read", task.repository_id)
+        return self.store.task_results(task_id)
+
     def list_task_events(self, task_id: str, *, limit: int, cursor: int | None, actor: Actor):
         self._require(actor, "task:read")
         return self.store.list_task_events(

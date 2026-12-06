@@ -2744,19 +2744,25 @@ class PostgresFactoryStore:
         sequence = row[2]
         if type(sequence) is not int or not 1 <= sequence <= 9_223_372_036_854_775_807:
             raise ValueError("invalid event sequence")
-        if not isinstance(row[6], Mapping):
+        action = cls._history_text(row[5])
+        metadata = row[6]
+        if not isinstance(metadata, Mapping):
             raise ValueError("event metadata must be an object")
-        cls._validate_event_metadata(row[6])
         if type(row[7]) is not bool:
             raise ValueError("invalid mandatory cleanup marker")
+        if action == "released" and row[7] and set(metadata) == {"target", "workspace_result_digest"}:
+            # The old finalize writer included the result digest in this private event row.
+            cls._history_digest(metadata["workspace_result_digest"])
+            metadata = {"target": metadata["target"]}
+        cls._validate_event_metadata(metadata)
         return FactoryEventV1(
             event_id=event_id,
             task_id=event_task_id,
             event_sequence=sequence,
             idempotency_key=cls._history_digest(row[3]),
             actor_id=cls._history_text(row[4]),
-            action=cls._history_text(row[5]),
-            metadata=row[6],
+            action=action,
+            metadata=metadata,
             mandatory_cleanup=row[7],
             created_at=cls._history_datetime(row[8]),
         )
@@ -3893,10 +3899,9 @@ class PostgresFactoryStore:
                 actor,
                 "released",
                 release_key,
-                {
-                    "target": status.value,
-                    "workspace_result_digest": result.workspace_result_digest,
-                },
+                # The metadata of an event is a closed set. The result digest is in the audit row below and
+                # in workspace_results: here it made the history of every finished task unreadable.
+                {"target": status.value},
                 mandatory_cleanup=True,
             )
             self._audit(
@@ -3996,6 +4001,25 @@ class PostgresFactoryStore:
             if result.workspace_result_digest != workspace_result_digest:
                 raise StoreError("requested workspace result digest mismatch")
             return {"result": result, "snapshot": snapshot, "packet": packet, "manifest": manifest}
+
+    def task_results(self, task_id: str) -> list[dict]:
+        """The results of the finished runs of one task, for the person who accepts the node."""
+        with self._transaction() as cursor:
+            cursor.execute("SET LOCAL statement_timeout='5s'")
+            cursor.execute(
+                "SELECT run_id,fence,workspace_result_digest,terminal_stage,exact_head_sha,created_at,"
+                "acceptance_ids FROM factory.workspace_results_of_task(%s)",
+                (task_id,),
+            )
+            return [
+                {
+                    "run_id": str(run_id), "fence": fence,
+                    "workspace_result_digest": digest.strip() if digest else None,
+                    "terminal_stage": stage, "exact_head_sha": head.strip() if head else None,
+                    "created_at": created, "acceptance_ids": list(acceptance or []),
+                }
+                for run_id, fence, digest, stage, head, created, acceptance in cursor.fetchall()
+            ]
 
     @staticmethod
     def _lock_capacity_for_run(cursor, run_id: str) -> bool:
