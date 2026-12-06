@@ -115,7 +115,15 @@ def main(argv: list[str] | None = None, *, worker_process=None) -> int:
                           'report': str(result.report), 'workspace': str(result.workspace)}, sort_keys=True))
         return 0 if result.status == 'checks_passed' else 1
     if args.command == "run-worker":
+        from .settings import SettingsError
         from .worker import WorkerProcess, run_worker_foreground
+        if worker_process is None:
+            # The regular worker: composed from the environment under operator custody, or refused.
+            from .launcher import LauncherError, worker_from_environment
+            try:
+                worker_process = worker_from_environment()
+            except (LauncherError, SettingsError) as exc:
+                parser.error(f"run-worker requires trusted worker composition from the environment: {exc}")
         if not isinstance(worker_process, WorkerProcess):
             parser.error("run-worker requires trusted worker composition")
         return run_worker_foreground(worker_process)

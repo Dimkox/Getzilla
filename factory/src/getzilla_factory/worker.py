@@ -6,6 +6,7 @@ from dataclasses import dataclass, replace
 from datetime import datetime, timedelta, timezone
 from math import isfinite
 import signal
+import sys
 from threading import Event
 
 from .execution_contracts import ExecutionSelectionV1, TaskPacketV1
@@ -163,11 +164,27 @@ class WorkerProcess:
         return self.worker.run_until_idle(stop_event, dispatch=self._dispatch)
 
     def run(self, stop_event: Event) -> None:
+        # A worker that waits writes nothing by itself. The journal holds why it waits: a rejected
+        # graph boundary at once, and any time without work after IDLE_NOTICE_SECONDS.
+        noticed: tuple[str, datetime] | None = None
+        idle_since: datetime | None = None
         while not stop_event.is_set():
             steps = self.cycle(stop_event)
+            now = self.worker.clock()
             if steps and steps[-1].transition == 'idle':
-                delay = max(0.0, (steps[-1].next_due_at - self.worker.clock()).total_seconds())
+                reason = steps[-1].reason or 'no-ready-task'
+                idle_since = idle_since or now
+                changed = noticed is None or noticed[0] != reason
+                if changed or (now - noticed[1]).total_seconds() >= IDLE_NOTICE_SECONDS:
+                    print(f"factory worker: no work: {reason}" + (
+                        "" if changed else f", without work since {idle_since.isoformat()}"), file=sys.stderr)
+                    noticed = (reason, now)
+                delay = max(0.0, (steps[-1].next_due_at - now).total_seconds())
                 stop_event.wait(delay)
+            elif noticed is not None:
+                print(f"factory worker: work resumed after {noticed[0]}", file=sys.stderr)
+                noticed = None
+                idle_since = None
 
 
 def run_worker_foreground(process: WorkerProcess) -> int:
@@ -186,6 +203,8 @@ def run_worker_foreground(process: WorkerProcess) -> int:
 
 
 # --- Trusted composition -----------------------------------------------------------------------
+# An idle reason reaches the journal when it changes, and then after this time without work.
+IDLE_NOTICE_SECONDS = 600.0
 WORKER_SCOPES = frozenset({"task:claim", "task:execute", "task:heartbeat", "task:release"})
 
 

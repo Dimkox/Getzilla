@@ -3310,6 +3310,20 @@ class PostgresFactoryStore:
             raise FenceError("stale execution packet or terminal manifest")
         return json.loads(row[0]) if isinstance(row[0], str) else row[0]
 
+    def open_attempt_id(self, lease: LeaseGrant) -> str:
+        """The identifier of the open attempt of the leased run; a result envelope names it."""
+        with self._transaction(lock_timeout="5s", statement_timeout="5s") as cursor:
+            self._lock_grant(cursor, lease)
+            cursor.execute(
+                "SELECT attempt_id FROM factory.attempts "
+                "WHERE task_id=%s AND run_id=%s AND finished_at IS NULL",
+                (lease.task_id, lease.run_id),
+            )
+            rows = cursor.fetchall()
+        if len(rows) != 1:
+            raise IntegrityError("execution attempt unavailable")
+        return str(rows[0][0])
+
     def execution_packet(self, grant: ExecutionGrant) -> TaskPacketV1:
         lease = grant.lease
         with self._transaction(lock_timeout="5s", statement_timeout="5s") as cursor:

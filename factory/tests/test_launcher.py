@@ -1,0 +1,748 @@
+from dataclasses import replace
+import hashlib
+import json
+import os
+from pathlib import Path
+import shutil
+import socket
+import stat
+import subprocess
+import sys
+import tempfile
+import time
+import unittest
+from unittest import mock
+from unittest.mock import Mock, call, patch
+from uuid import uuid4
+
+from getzilla_factory.contracts import canonical_digest
+from getzilla_factory.execution_contracts import ExecutionSelectionV1, TaskPacketV1
+from getzilla_factory import launcher
+from getzilla_factory.launcher import (
+    LauncherError,
+    LOCAL_WRITER_ADAPTER_ID,
+    LOCAL_WRITER_PROVIDER_ID,
+    LocalWriterDispatch,
+    WorkspaceJanitor,
+    anchor_result,
+    compose_trusted_runtime,
+    load_worker_profile,
+    private_runtime_root,
+    private_workspace,
+    result_ref,
+    validate_writer_boundary,
+)
+from getzilla_factory.local_writer import LocalWriter, LocalWriterResult
+from getzilla_factory.models import Actor, ExecutionGrant, ExecutionStage
+from getzilla_factory.pricing import PriceTableV1, price_table_digest
+from getzilla_factory.worker import WORKER_SCOPES
+from getzilla_factory.workspace import WorkspaceError, WorkspaceHandle, WorkspaceReleaseOutcome
+
+from factory.tests.test_execution_contracts import valid_packet
+from factory.tests.test_execution_service import GRANT, selection
+
+PROMPT = "Add one file below factory/src.\n"
+TASK, RUN = str(uuid4()), str(uuid4())
+PACKET = TaskPacketV1.from_dict({**valid_packet(), "task_id": TASK, "run_id": RUN})
+LEASE = replace(GRANT, task_id=TASK, run_id=RUN, packet_digest=PACKET.packet_digest)
+# The lease carries another packet digest than the execution packet: the envelope must name the first.
+LEASE = replace(LEASE, packet_digest="e" * 64)
+EXECUTION = ExecutionGrant(LEASE, PACKET.packet_digest, "b" * 64, "workspace", "provider", ExecutionStage.PREPARED)
+ATTEMPT = str(uuid4())
+ACTOR = Actor("writer-01", "worker", frozenset(WORKER_SCOPES | {"task:budget"}), frozenset({"owner/repository"}))
+IDENTITY = ("-c", "user.name=test", "-c", "user.email=test@example.invalid", "-c", "commit.gpgsign=false")
+HANDLE = WorkspaceHandle(TASK, RUN, PACKET.workspace_handle)
+REF = f"refs/getzilla-factory/results/{TASK}/{RUN}"
+
+
+def git(repository, *arguments):
+    done = subprocess.run(["git", "-C", str(repository), *arguments], capture_output=True)
+    return done.stdout.decode().strip() if done.returncode == 0 else ""
+
+
+def git_strict(repository, *arguments):
+    return subprocess.run(["git", "-C", str(repository), *arguments], check=True, capture_output=True).stdout.decode().strip()
+
+
+def init_repository(path: Path) -> str:
+    (path / "factory" / "src").mkdir(parents=True)
+    (path / "factory" / "src" / "main.py").write_text("print('base')\n")
+    git_strict(path, "init", "-q")
+    git_strict(path, *IDENTITY[:2], "add", "-A")
+    git_strict(path, *IDENTITY, "commit", "-q", "-m", "base")
+    return git_strict(path, "rev-parse", "HEAD")
+
+
+def orphan_commit(path: Path) -> str:
+    """A commit that no branch holds, like the commit of a detached worktree."""
+    (path / "factory" / "src" / "main.py").write_text("print('result')\n")
+    git_strict(path, *IDENTITY[:2], "add", "-A")
+    git_strict(path, *IDENTITY, "commit", "-q", "-m", "result")
+    orphan = git_strict(path, "rev-parse", "HEAD")
+    git_strict(path, "reset", "-q", "--hard", "HEAD~1")
+    return orphan
+
+
+def profile_data(root: Path, **changes):
+    prompt = root / "prompt.txt"
+    prompt.write_text(PROMPT, encoding="utf-8")
+    prompt.chmod(0o600)
+    selected = selection()
+    selected["prompt_template_digest"] = hashlib.sha256(PROMPT.encode()).hexdigest()
+    selected["provider"].update(provider_id=LOCAL_WRITER_PROVIDER_ID, adapter_id=LOCAL_WRITER_ADAPTER_ID)
+    data = {
+        "schema_version": 1,
+        "selection": selected,
+        "allowed_roles": ["writer"],
+        "execution_eligible": True,
+        "repository_root": str(root / "repo"),
+        "runtime_root": str(root / "runs"),
+        "writer": [sys.executable, "-c", "pass"],
+        "checks": [[sys.executable, "-c", "pass"]],
+        "prompt_file": str(prompt),
+        "policy_version": "factory-worker-test/v1",
+    }
+    data.update(changes)
+    return data
+
+
+def write_profile(root: Path, data) -> Path:
+    path = root / "profile.json"
+    path.write_text(json.dumps(data), encoding="utf-8")
+    path.chmod(0o600)
+    return path
+
+
+class TemporaryRoot(unittest.TestCase):
+    def setUp(self):
+        self.temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temporary.cleanup)
+        self.root = Path(self.temporary.name)
+
+
+class ProfileTests(TemporaryRoot):
+    def test_loads_the_profile_and_resolves_the_bound_roles(self):
+        profile = load_worker_profile(write_profile(self.root, profile_data(self.root)))
+        self.assertIsInstance(profile.selection, ExecutionSelectionV1)
+        self.assertEqual((profile.prompt, profile.writer, profile.checks, profile.policy_version),
+                         (PROMPT, (sys.executable, "-c", "pass"), ((sys.executable, "-c", "pass"),),
+                          "factory-worker-test/v1"))
+        self.assertEqual(profile.registry.resolve(profile.selection, role="writer").to_dict(),
+                         profile.selection.to_dict())
+        with self.assertRaises(ValueError):
+            profile.registry.resolve(profile.selection, role="reader")
+        reader = profile_data(self.root, allowed_roles=["reader"], writer=None, checks=[])
+        self.assertEqual(load_worker_profile(write_profile(self.root, reader)).writer, ())
+
+    def test_refuses_a_profile_that_is_not_under_custody_or_contradicts_itself(self):
+        def refuse(change, code, *, mode=0o600):
+            path = write_profile(self.root, profile_data(self.root, **change))
+            path.chmod(mode)
+            with self.subTest(change=change, mode=oct(mode)), self.assertRaisesRegex(LauncherError, f"^{code}$"):
+                load_worker_profile(path)
+
+        refuse({}, "worker_profile_unavailable", mode=0o644)
+        refuse({"schema_version": 2}, "worker_profile_invalid")
+        refuse({"extra": 1}, "worker_profile_invalid")
+        refuse({"execution_eligible": False}, "provider_ineligible")
+        refuse({"prompt_file": str(self.root / "other.txt")}, "worker_prompt_unavailable")
+        refuse({"allowed_roles": []}, "worker_roles_invalid")
+        refuse({"allowed_roles": ["writer", "writer"]}, "worker_roles_invalid")
+        refuse({"allowed_roles": ["writer", "admin"]}, "worker_roles_invalid")
+        refuse({"checks": []}, "worker_checks_required")
+        refuse({"writer": []}, "writer_command_invalid")
+        refuse({"writer": "python"}, "writer_command_invalid")
+        refuse({"checks": [[]]}, "worker_checks_invalid")
+        refuse({"repository_root": "repo"}, "worker_repository_root_invalid")
+        refuse({"runtime_root": "/var/run/../tmp"}, "worker_runtime_root_invalid")
+        refuse({"policy_version": ""}, "worker_policy_version_invalid")
+        refuse({"policy_version": "a" * 129}, "worker_policy_version_invalid")
+        refuse({"policy_version": "line\nbreak"}, "worker_policy_version_invalid")
+        refuse({"selection": {"provider": {}}}, "worker_selection_invalid")
+        # Zero cost and zero tokens hold only for the local writer that calls no model.
+        base = profile_data(self.root)["selection"]
+        for field, value in (("provider_id", "codex"), ("adapter_id", "adaptive-factory.codex")):
+            model = {**base, "provider": {**base["provider"], field: value}}
+            refuse({"selection": model}, "provider_not_local_writer")
+        other = self.root / "another-prompt.txt"
+        other.write_text("another text", encoding="utf-8")
+        other.chmod(0o600)
+        refuse({"prompt_file": str(other)}, "worker_prompt_digest_mismatch")
+        reader = {"allowed_roles": ["reader"], "writer": None, "checks": []}
+        refuse({**reader, "writer": [sys.executable, "-c", "pass"]}, "reader_commands_forbidden")
+        refuse({**reader, "checks": [[sys.executable, "-c", "pass"]]}, "reader_commands_forbidden")
+
+    def test_runtime_root_must_be_private(self):
+        created = private_runtime_root(self.root / "a" / "runs")
+        self.assertEqual(stat.S_IMODE(created.lstat().st_mode), 0o700)
+        self.root.joinpath("open").mkdir()
+        self.root.joinpath("open").chmod(0o777)
+        with self.assertRaisesRegex(LauncherError, "^worker_runtime_root_not_private$"):
+            private_runtime_root(self.root / "open")
+
+
+class WriterBoundaryTests(TemporaryRoot):
+    """The writer reaches the repository and the runtime root. Nothing private lies below them."""
+
+    def setUp(self):
+        super().setUp()
+        (self.root / "repo").mkdir()
+        (self.root / "runs").mkdir(mode=0o700)
+        (self.root / "control").mkdir(mode=0o700)
+        (self.root / "secrets").mkdir(mode=0o700)
+        self.token = self.root / "secrets" / "worker.token"
+        self.token.write_text("worker-token-value-0123456789", encoding="utf-8")
+        self.token.chmod(0o600)
+        self.actors = self.root / "secrets" / "actors.json"
+        self.actors.write_text("{}", encoding="utf-8")
+        self.actors.chmod(0o600)
+
+    def validate(self, socket_path, *, files=None):
+        validate_writer_boundary(
+            repository_root=self.root / "repo", runtime_root=self.root / "runs", socket_path=Path(socket_path),
+            private_files=(self.token, self.actors) if files is None else files,
+        )
+
+    def test_accepts_a_file_socket_and_private_files_outside_the_reach_of_the_writer(self):
+        self.validate(self.root / "control" / "control.sock")
+        self.validate("/run/getzilla-factory/control.sock")
+
+    def test_refuses_a_private_file_inside_the_reach_of_the_writer(self):
+        for files in ((self.root / "runs" / "worker.token",), (self.root / "repo" / "actors.json",),
+                      (self.root / "runs",), (self.root / "repo",)):
+            with self.subTest(files=files), self.assertRaisesRegex(
+                    LauncherError, "^worker_secret_inside_writer_reach$"):
+                self.validate(self.root / "control" / "control.sock", files=files)
+
+    def test_refuses_a_socket_inside_the_reach_of_the_writer_or_without_a_directory(self):
+        for socket_path in (self.root / "runs" / "control.sock", self.root / "repo" / ".git" / "control.sock",
+                            self.root / "runs"):
+            with self.subTest(socket_path=socket_path), self.assertRaisesRegex(
+                    LauncherError, "^worker_secret_inside_writer_reach$"):
+                self.validate(socket_path)
+        for socket_path in ("control.sock", "@control.sock", "\0control.sock", self.root / "control" / "..",
+                            self.root / ".." / "control.sock"):
+            with self.subTest(socket_path=socket_path), self.assertRaisesRegex(
+                    LauncherError, "^worker_socket_must_be_filesystem$"):
+                self.validate(socket_path)
+
+
+class JanitorTests(TemporaryRoot):
+    def setUp(self):
+        super().setUp()
+        self.head = init_repository(self.root / "repo")
+        self.orphan = orphan_commit(self.root / "repo")
+        self.runtime = compose_trusted_runtime()
+        self.janitor = WorkspaceJanitor(self.root / "runs", self.runtime.workspace, repository=self.root / "repo")
+        self.run = self.janitor.run_directory(HANDLE)
+
+    def report(self, status="checks_passed", head=None):
+        self.run.mkdir(mode=0o700, parents=True)
+        (self.run / "workspace").mkdir(mode=0o700)
+        (self.run / "result.json").write_text(json.dumps({
+            "status": status, "input_head_sha": self.head, "result_head_sha": self.orphan if head is None else head,
+        }))
+
+    def test_anchors_the_result_commit_before_the_directory_is_removed(self):
+        self.report()
+        self.assertEqual(git(self.root / "repo", "rev-parse", "-q", "--verify", REF), "")
+        self.assertEqual(self.janitor.release(HANDLE, timeout_seconds=5.0), WorkspaceReleaseOutcome("released"))
+        self.assertFalse(self.run.exists())
+        self.assertEqual(git(self.root / "repo", "rev-parse", "--verify", REF), self.orphan)
+        # The ref is not a branch: no client lists it, no push sends it, no merge targets it.
+        heads = git(self.root / "repo", "for-each-ref", "--format=%(objectname) %(refname)", "refs/heads")
+        self.assertEqual((len(heads.splitlines()), REF in heads), (1, False))
+        self.assertEqual(git(self.root / "repo", "for-each-ref", "--format=%(objectname) %(refname)",
+                             "refs/getzilla-factory"), f"{self.orphan} {REF}")
+        git_strict(self.root / "repo", "gc", "-q", "--prune=now")
+        self.assertEqual(git(self.root / "repo", "cat-file", "-t", self.orphan), "commit")
+
+    def test_keeps_a_directory_whose_result_commit_has_no_ref_and_can_get_none(self):
+        self.report(head="9" * 40)
+        with self.assertRaisesRegex(WorkspaceError, "^workspace_result_unanchored$"):
+            self.janitor.release(HANDLE, timeout_seconds=5.0)
+        self.assertTrue(self.run.exists())
+        shutil.rmtree(self.run)
+        self.report()
+        with self.assertRaisesRegex(WorkspaceError, "^workspace_result_unanchored$"):
+            WorkspaceJanitor(self.root / "runs", self.runtime.workspace).release(HANDLE, timeout_seconds=5.0)
+        self.assertTrue(self.run.exists())
+        self.assertEqual(git(self.root / "repo", "rev-parse", "-q", "--verify", REF), "")
+        # With a repository, the same directory is anchored and then removed.
+        self.assertEqual(self.janitor.release(HANDLE, timeout_seconds=5.0), WorkspaceReleaseOutcome("released"))
+        self.assertEqual(git(self.root / "repo", "rev-parse", "--verify", REF), self.orphan)
+
+    def test_removes_a_run_without_a_passed_result_and_leaves_no_ref(self):
+        for status in ("checks_failed", "writer_failed", "scope_violation"):
+            with self.subTest(status=status):
+                self.report(status=status)
+                self.assertEqual(self.janitor.release(HANDLE, timeout_seconds=5.0),
+                                 WorkspaceReleaseOutcome("released"))
+                self.assertFalse(self.run.exists())
+                self.assertEqual(git(self.root / "repo", "rev-parse", "-q", "--verify", REF), "")
+
+    def test_removes_a_directory_without_a_report_and_forgets_a_workspace_of_a_former_process(self):
+        self.run.mkdir(mode=0o700, parents=True)
+        (self.run / "workspace").mkdir(mode=0o700)
+        self.assertEqual(self.janitor.release(HANDLE, timeout_seconds=5.0), WorkspaceReleaseOutcome("released"))
+        self.assertFalse(self.run.exists())
+        self.assertEqual(self.janitor.release(HANDLE, timeout_seconds=5.0),
+                         WorkspaceReleaseOutcome("already_absent"))
+
+    def test_removes_a_registered_git_worktree_through_git_and_refuses_a_replaced_directory(self):
+        self.run.mkdir(parents=True, mode=0o700)
+        git_strict(self.root / "repo", "worktree", "add", "-q", "--detach", str(self.run / "workspace"), self.head)
+        (self.run / "result.json").write_text(json.dumps({"status": "checks_failed"}))
+        # Git creates the worktree with the mode of the umask; the launcher makes it private.
+        self.assertEqual(private_workspace(self.run / "workspace"), self.run / "workspace")
+        self.runtime.workspace.register(
+            HANDLE, Mock(allowed_paths=("factory",), allowed_operations=(), environment_names=(),
+                         network_destinations=()),
+            self.run / "workspace")
+        calls = []
+        original = launcher._git
+
+        def recording(repository, *arguments, **keywords):
+            calls.append((arguments, keywords))
+            return original(repository, *arguments, **keywords)
+
+        with patch("getzilla_factory.launcher._git", recording):
+            self.assertEqual(self.janitor.release(HANDLE, timeout_seconds=5.0), WorkspaceReleaseOutcome("released"))
+        self.assertFalse(self.run.exists())
+        self.assertEqual(git(self.root / "repo", "worktree", "list", "--porcelain").count("worktree "), 1)
+        # The one Git call of the release goes through the guarded call: no hook, no fsmonitor, a clean
+        # environment, and the time that the release has left.
+        self.assertEqual(calls, [(("worktree", "remove", "--force", str(self.run / "workspace")),
+                                  {"timeout": mock.ANY})])
+        self.assertLessEqual(calls[0][1]["timeout"], 5.0)
+        self.assertEqual(self.runtime.workspace.release(HANDLE, timeout_seconds=5.0),
+                         WorkspaceReleaseOutcome("already_absent"))
+        other = WorkspaceHandle(TASK, str(uuid4()), "other")
+        self.janitor.run_directory(other).mkdir(parents=True)
+        self.run.symlink_to(self.root)
+        with self.assertRaisesRegex(WorkspaceError, "^workspace_root_changed$"):
+            self.janitor.release(HANDLE, timeout_seconds=5.0)
+        self.assertTrue((self.root / "repo").exists())
+        self.assertTrue(self.janitor.run_directory(other).exists())
+
+    def test_timeout_and_result_identity_are_bounded(self):
+        for timeout in (0, 30, True, "5"):
+            with self.subTest(timeout=timeout), self.assertRaisesRegex(WorkspaceError, "^workspace_release_timeout$"):
+                self.janitor.release(HANDLE, timeout_seconds=timeout)
+        for name in ("../escape", "a b", "", "/etc"):
+            with self.subTest(name=name), self.assertRaisesRegex(WorkspaceError, "^workspace_result_identity_invalid$"):
+                result_ref(name, RUN)
+        for head in ("9" * 39, "g" + "9" * 39, 9, None):
+            with self.subTest(head=head), self.assertRaisesRegex(WorkspaceError, "^workspace_result_invalid$"):
+                anchor_result(self.root / "repo", TASK, RUN, head)
+        with self.assertRaisesRegex(WorkspaceError, "^workspace_result_unanchored$"):
+            anchor_result(self.root / "repo", TASK, RUN, "e" * 40)
+
+    def test_refuses_a_result_report_that_cannot_be_read(self):
+        self.run.mkdir(mode=0o700, parents=True)
+        (self.run / "result.json").write_text("{not json")
+        with self.assertRaisesRegex(WorkspaceError, "^workspace_result_unreadable$"):
+            self.janitor.release(HANDLE, timeout_seconds=5.0)
+        self.assertTrue(self.run.exists())
+
+
+class FakeWriter:
+    """Writes the files of a finished run where ``LocalWriter`` puts them, without a child process."""
+
+    status = "checks_passed"
+    commit = None
+
+    def __init__(self, repository, runtime, command, checks):
+        self.runtime = Path(runtime)
+
+    def run(self, packet, prompt):
+        source = packet.authority.exact_head_sha
+        head = self.commit if self.status == "checks_passed" and self.commit else source
+        run = self.runtime / hashlib.sha256((packet.task_id + "\0" + packet.run_id).encode()).hexdigest()
+        run.mkdir(mode=0o700, parents=True, exist_ok=True)
+        (run / "workspace").mkdir(mode=0o700)
+        (run / "change.patch").write_bytes(b"diff --git a/x b/x\n")
+        (run / "result.json").write_text(json.dumps({
+            "status": self.status, "input_head_sha": source, "result_head_sha": head,
+        }))
+        info = run.lstat()
+        return LocalWriterResult(self.status, packet.packet_digest, source, head, run / "change.patch",
+                                 run / "result.json", run / "workspace", (info.st_dev, info.st_ino))
+
+
+class WorkerActorTests(TemporaryRoot):
+    """The worker is found by its token, as the server finds any actor."""
+
+    def actor(self):
+        from getzilla_factory.launcher import _worker_actor
+        from getzilla_factory.settings import FactorySettings
+
+        token = uuid4().hex + uuid4().hex
+        for name, value in (("one", token), ("two", uuid4().hex + uuid4().hex)):
+            path = self.root / (name + ".token")
+            path.write_text(value + "\n", encoding="utf-8")
+            path.chmod(0o600)
+        actors = self.root / "actors.json"
+        actors.write_text(json.dumps({"actors": [
+            {"actor_id": "claw-worker", "kind": "worker", "scopes": ["task:claim"],
+             "repositories": ["owner/repository"], "token_file": str(self.root / "one.token")},
+            {"actor_id": "claw-other", "kind": "worker", "scopes": ["task:claim"],
+             "repositories": ["owner/repository"], "token_file": str(self.root / "two.token")},
+        ]}), encoding="utf-8")
+        actors.chmod(0o600)
+        settings = FactorySettings(database_url="postgresql://unused", socket_path=self.root / "control.sock",
+                                   actors_file=actors, worker_id="claw-worker")
+        with patch.dict(os.environ, {"FACTORY_WORKER_TOKEN_FILE": str(self.root / "one.token")}):
+            return _worker_actor(settings)
+
+    def test_the_token_of_the_worker_names_the_worker(self):
+        _, worker, token_file, token = self.actor()
+        self.assertEqual(worker.actor_id, "claw-worker")
+        self.assertEqual(token_file, self.root / "one.token")
+        self.assertEqual(len(token), 64)
+
+    def test_the_token_of_another_actor_is_refused(self):
+        from getzilla_factory.launcher import _worker_actor
+        from getzilla_factory.settings import FactorySettings
+
+        self.actor()
+        settings = FactorySettings(database_url="postgresql://unused", socket_path=self.root / "control.sock",
+                                   actors_file=self.root / "actors.json", worker_id="claw-worker")
+        with patch.dict(os.environ, {"FACTORY_WORKER_TOKEN_FILE": str(self.root / "two.token")}):
+            with self.assertRaisesRegex(LauncherError, "worker_token_mismatch"):
+                _worker_actor(settings)
+
+
+class RenewalIntervalTests(TemporaryRoot):
+    """The interval follows the lease that the store returns, not the configured claim time."""
+
+    def test_the_interval_is_one_third_of_the_returned_lease(self):
+        from datetime import datetime, timedelta, timezone
+        from getzilla_factory.launcher import renewal_seconds
+
+        now = datetime.now(timezone.utc)
+        self.assertAlmostEqual(renewal_seconds(replace(LEASE, expires_at=now + timedelta(seconds=30)), 100.0),
+                               10.0, places=4)
+        self.assertEqual(renewal_seconds(replace(LEASE, expires_at=now + timedelta(seconds=2)), 100.0), 1.0)
+
+    def test_an_expired_or_missing_lease_keeps_the_configured_interval(self):
+        from datetime import datetime, timedelta, timezone
+        from getzilla_factory.launcher import renewal_seconds
+
+        now = datetime.now(timezone.utc)
+        self.assertEqual(renewal_seconds(replace(LEASE, expires_at=now - timedelta(seconds=1)), 100.0), 100.0)
+        self.assertEqual(renewal_seconds(None, 100.0), 100.0)
+
+
+class IdleNoticeTests(unittest.TestCase):
+    """A worker that waits writes the reason to the journal."""
+
+    def process(self, reason, cycles=2):
+        from contextlib import redirect_stderr
+        from datetime import datetime, timezone
+        from io import StringIO
+        from threading import Event
+        from getzilla_factory.worker import WorkerProcess, WorkerStep
+
+        now = datetime.now(timezone.utc)
+        event = Event()
+        calls = []
+        process = WorkerProcess(worker=Mock(), recovery=Mock(), dispatch=Mock())
+        process.worker.clock.return_value = now
+
+        def cycle(stop_event):
+            calls.append(1)
+            if len(calls) == cycles:
+                stop_event.set()
+            return (WorkerStep(transition="idle", reason=reason, next_due_at=now),)  # no real wait between the cycles of the test
+        process.cycle = cycle
+        output = StringIO()
+        with redirect_stderr(output):
+            process.run(event)
+        return output.getvalue()
+
+    def test_a_rejected_graph_boundary_is_written_at_once(self):
+        text = self.process("native-runtime-unavailable")
+        self.assertIn("factory worker: no work: native-runtime-unavailable", text)
+        self.assertEqual(text.count("no work"), 1)
+
+    def test_an_ordinary_empty_queue_is_written_too(self):
+        self.assertIn("factory worker: no work: no-ready-task", self.process(None))
+
+
+class DispatchTests(TemporaryRoot):
+    def setUp(self):
+        super().setUp()
+        init_repository(self.root / "repo")
+        self.orphan = orphan_commit(self.root / "repo")
+        self.profile = load_worker_profile(write_profile(self.root, profile_data(self.root)))
+        self.runtime = compose_trusted_runtime()
+        self.janitor = WorkspaceJanitor(self.profile.runtime_root, self.runtime.workspace,
+                                        repository=self.profile.repository_root)
+        self.service = Mock()
+        self.service.execution_attempt = Mock(return_value=ATTEMPT)
+        self.admit = Mock()
+        self.renew = Mock(return_value=LEASE)
+        writer = patch("getzilla_factory.launcher.LocalWriter", FakeWriter)
+        writer.start()
+        self.addCleanup(writer.stop)
+
+    def dispatch(self, **changes):
+        options = dict(service=self.service, actor=ACTOR, profile=self.profile, runtime=self.runtime,
+                       admit=self.admit, pulse_seconds=60, janitor=self.janitor)
+        options.update(changes)
+        return LocalWriterDispatch(**options)
+
+    def test_a_passed_run_is_admitted_completed_finalized_and_released(self):
+        dispatch = self.dispatch()
+        dispatch(EXECUTION, PACKET, self.renew)
+        self.assertIsNone(dispatch.last_error)
+        ((lease, envelope), _), = self.admit.call_args_list
+        # The store binds the envelope to the lease: its packet digest and its open attempt.
+        self.assertEqual((lease, envelope.packet_digest, envelope.attempt_id),
+                         (LEASE, LEASE.packet_digest, ATTEMPT))
+        self.assertEqual(json.loads(envelope.sanitized_payload)["packet_digest"], PACKET.packet_digest)
+        self.service.execution_attempt.assert_called_once_with(EXECUTION, actor=ACTOR)
+        self.assertEqual((lease, envelope.outcome, envelope.reason_code, envelope.policy_version,
+                          envelope.repository_id, envelope.task_id, envelope.run_id, envelope.fence,
+                          envelope.packet_digest),
+                         (LEASE, "allow", "checks_passed", "factory-worker-test/v1", "owner/repository",
+                          TASK, RUN, LEASE.fence, LEASE.packet_digest))
+        self.assertEqual(len(envelope.attempt_id), 36)
+        running, attempt, usage, fact, collecting, proposal, finalization = self.service.method_calls
+        correlation = proposal[2]["correlation_id"]
+        self.assertEqual([item[0] for item in self.service.method_calls], [
+            "advance_execution", "execution_attempt", "commit_execution_proposal", "observe_usage",
+            "advance_execution", "commit_execution_proposal", "finalize_execution"])
+        for position, stage in ((running, ExecutionStage.RUNNING), (collecting, ExecutionStage.COLLECTING)):
+            self.assertEqual((position[1][0], position[2]["stage"], position[2]["actor"],
+                             position[2]["correlation_id"]),
+                             (LEASE, stage, ACTOR, correlation))
+            self.assertEqual(position[2]["packet_digest"], PACKET.packet_digest)
+        self.assertEqual(attempt, call.execution_attempt(EXECUTION, actor=ACTOR))
+        # The local writer calls no model: zero rates, zero cost, zero tokens; the output is the patch.
+        self.assertEqual(usage, call.commit_execution_proposal(
+            LEASE, packet_digest=PACKET.packet_digest, sequence=1, event_type="usage.reported",
+            payload={"provider_call_id": "local-writer:" + envelope.attempt_id,
+                     "price_table_digest": price_table_digest(PriceTableV1(1, 0, 0, 0, 0, 0)),
+                     "input_tokens": 0, "output_tokens": 0, "reasoning_tokens": 0, "cost_usd_micros": 0,
+                     "output_bytes": 19},
+            actor=ACTOR, idempotency_key=canonical_digest({"command": correlation, "phase": "usage"}),
+            correlation_id=correlation))
+        self.assertEqual(fact, call.observe_usage(
+            LEASE, provider_call_id="local-writer:" + envelope.attempt_id,
+            price_table_digest=price_table_digest(PriceTableV1(1, 0, 0, 0, 0, 0)),
+            cost_usd_micros=0, token_units=0, output_bytes=19, actor=ACTOR,
+            idempotency_key=canonical_digest({"command": correlation, "phase": "usage_fact"}),
+            correlation_id=correlation))
+        self.assertEqual(proposal[0], "commit_execution_proposal")
+        self.assertEqual(proposal[2], dict(
+            packet_digest=PACKET.packet_digest, sequence=2, event_type="run.completed",
+            payload={"summary": "local writer checks passed"}, actor=ACTOR,
+            idempotency_key=canonical_digest({"command": correlation, "phase": "proposal"}),
+            correlation_id=correlation))
+        self.assertEqual(finalization[0], "finalize_execution")
+        self.assertEqual(finalization[2], dict(
+            packet_digest=PACKET.packet_digest, actor=ACTOR,
+            idempotency_key=canonical_digest({"command": correlation, "phase": "finalize"}),
+            correlation_id=correlation))
+        self.assertEqual(self.renew.call_count, 4)
+        self.assertEqual((dispatch.outcome.status, dispatch.outcome.result_head_sha, dispatch.outcome.anchored_ref),
+                         ("completed", PACKET.authority.exact_head_sha, None))
+        self.assertFalse(self.janitor.run_directory(HANDLE).exists())
+
+    def test_the_result_commit_is_anchored_by_a_ref_before_the_result_is_offered(self):
+        with patch.object(FakeWriter, "commit", self.orphan):
+            dispatch = self.dispatch()
+
+            def admit(lease, envelope):
+                # The admission is the first step that can fail after the run: the ref exists before it.
+                self.assertEqual(git(self.root / "repo", "rev-parse", "--verify", REF), self.orphan)
+
+            dispatch.admit = admit
+            dispatch(EXECUTION, PACKET, self.renew)
+        self.assertIsNone(dispatch.last_error)
+        self.assertEqual((dispatch.outcome.anchored_ref, dispatch.outcome.result_head_sha), (REF, self.orphan))
+        self.assertFalse(self.janitor.run_directory(HANDLE).exists())
+        # The directory is gone and Git has pruned: the result commit still exists.
+        git_strict(self.root / "repo", "gc", "-q", "--prune=now")
+        self.assertEqual(git(self.root / "repo", "cat-file", "-t", self.orphan), "commit")
+
+    def test_a_run_with_a_commit_that_cannot_be_anchored_keeps_its_directory(self):
+        with patch.object(FakeWriter, "commit", "f" * 40):
+            dispatch = self.dispatch()
+            dispatch(EXECUTION, PACKET, self.renew)
+        self.assertEqual(dispatch.last_error, "WorkspaceError: workspace_result_unanchored")
+        self.assertEqual(self.admit.call_args_list, [])
+        self.assertTrue(self.janitor.run_directory(HANDLE).exists())
+
+    def test_a_failed_check_is_reported_rejected_and_ends_the_run_as_failed(self):
+        with patch.object(FakeWriter, "status", "checks_failed"), patch.object(FakeWriter, "commit", self.orphan):
+            dispatch = self.dispatch()
+            dispatch(EXECUTION, PACKET, self.renew)
+        self.assertIsNone(dispatch.last_error)
+        envelope = self.admit.call_args[0][1]
+        self.assertEqual((envelope.outcome, envelope.reason_code, envelope.completeness),
+                         ("rejected", "checks_failed", "missing"))
+        self.assertEqual(self.service.method_calls[5][2]["event_type"], "run.failed")
+        self.assertEqual(self.service.method_calls[5][2]["payload"],
+                         {"failure_class": "validation", "diagnostic": "local writer result checks_failed"})
+        self.assertEqual((dispatch.outcome.status, dispatch.outcome.anchored_ref), ("rejected", None))
+        self.assertEqual(git(self.root / "repo", "rev-parse", "-q", "--verify", REF), "")
+        self.assertFalse(self.janitor.run_directory(HANDLE).exists())
+
+    def test_a_refused_admission_leaves_the_run_for_recovery_and_removes_the_workspace(self):
+        self.admit.side_effect = ValueError("result admission refused: 403")
+        dispatch = self.dispatch()
+        dispatch(EXECUTION, PACKET, self.renew)
+        self.assertEqual(dispatch.last_error, "ValueError: result admission refused: 403")
+        self.assertEqual([item[0] for item in self.service.method_calls],
+                         ["advance_execution", "execution_attempt"])
+        self.assertEqual(self.service.method_calls[1], call.execution_attempt(EXECUTION, actor=ACTOR))
+        self.assertFalse(self.janitor.run_directory(HANDLE).exists())
+        self.assertEqual(self.runtime.workspace.release(HANDLE, timeout_seconds=5.0),
+                         WorkspaceReleaseOutcome("already_absent"))
+
+    def test_a_failed_finalization_still_removes_the_workspace(self):
+        self.service.finalize_execution.side_effect = RuntimeError("database unavailable")
+        dispatch = self.dispatch()
+        dispatch(EXECUTION, PACKET, self.renew)
+        self.assertEqual(dispatch.last_error, "RuntimeError: database unavailable")
+        self.assertFalse(self.janitor.run_directory(HANDLE).exists())
+        self.assertFalse(hasattr(dispatch, "outcome"))
+
+    def test_a_worker_without_the_budget_scope_is_refused_before_a_cycle(self):
+        narrow = replace(ACTOR, scopes=frozenset(ACTOR.scopes - {"task:budget"}))
+        with self.assertRaisesRegex(LauncherError, "^worker_budget_scope_required$"):
+            self.dispatch(actor=narrow)
+
+    def test_a_renewal_that_does_not_stop_ends_the_dispatch_before_the_result_is_offered(self):
+        import threading
+
+        entered, gate = threading.Event(), threading.Event()
+        self.addCleanup(gate.set)
+
+        def renew():
+            # The main thread renews directly; only the renewal of the pulse thread blocks.
+            if threading.current_thread() is threading.main_thread():
+                return LEASE
+            entered.set()
+            gate.wait(30)
+            return LEASE
+
+        written = FakeWriter.run
+
+        def slow(inner, packet, prompt):
+            time.sleep(0.3)
+            return written(inner, packet, prompt)
+
+        with patch.object(FakeWriter, "commit", self.orphan), patch.object(FakeWriter, "run", slow):
+            dispatch = self.dispatch(pulse_seconds=0.05)
+            with patch.object(launcher, "RENEWAL_STOP_SECONDS", 0.2):
+                dispatch(EXECUTION, PACKET, renew)
+        self.assertTrue(entered.wait(5))
+        # A renewal never runs next to the steps of the main thread: the dispatch ends first.
+        self.assertEqual(dispatch.last_error, "TimeoutError: lease renewal did not stop")
+        self.assertEqual(self.admit.call_args_list, [])
+        self.assertEqual(git(self.root / "repo", "rev-parse", "-q", "--verify", REF), "")
+
+    def test_the_lease_is_renewed_while_the_writer_runs(self):
+        renew = Mock(return_value=LEASE)
+        written = FakeWriter.run
+
+        def slow(inner, packet, prompt):
+            time.sleep(0.4)
+            return written(inner, packet, prompt)
+
+        dispatch = self.dispatch(pulse_seconds=0.05)
+        with patch.object(FakeWriter, "run", slow):
+            dispatch(EXECUTION, PACKET, renew)
+        self.assertIsNone(dispatch.last_error)
+        self.assertGreaterEqual(renew.call_count, 3)
+
+
+REPORT = (
+    "import json, os\n"
+    "fds = {}\n"
+    "for name in sorted(os.listdir('/proc/self/fd')):\n"
+    "    try:\n"
+    "        fds[name] = os.readlink('/proc/self/fd/' + name)\n"
+    "    except OSError:\n"
+    "        pass\n"
+    "json.dump({'environment': dict(os.environ), 'cwd': os.getcwd(), 'fds': fds,\n"
+    "           'cmdline': open('/proc/self/cmdline', 'rb').read().decode().replace('\\0', ' ')},\n"
+    "          open('factory/src/report.json', 'w'))\n"
+)
+TOKEN_VALUE = "worker-token-value-0123456789"
+
+
+class WriterIsolationTests(TemporaryRoot):
+    """The writer process gets a clean environment, three descriptors and no path to the control socket."""
+
+    def setUp(self):
+        super().setUp()
+        self.head = init_repository(self.root / "repo")
+        (self.root / "control").mkdir(mode=0o700)
+        self.socket_path = self.root / "control" / "control.sock"
+        listener = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        listener.bind(str(self.socket_path))
+        self.addCleanup(listener.close)
+        self.token = self.root / "secrets" / "worker.token"
+        self.token.parent.mkdir(mode=0o700)
+        self.token.write_text(TOKEN_VALUE + "\n", encoding="utf-8")
+        self.token.chmod(0o600)
+
+    def test_the_writer_process_holds_no_token_no_socket_path_and_no_inherited_descriptor(self):
+        packet = TaskPacketV1.from_dict({**valid_packet(), "task_id": TASK, "run_id": RUN, "authority": {
+            **valid_packet()["authority"], "exact_head_sha": self.head}})
+        private = {"FACTORY_WORKER_TOKEN_FILE": str(self.token), "FACTORY_SOCKET_PATH": str(self.socket_path),
+                   "FACTORY_WORKER_TOKEN": TOKEN_VALUE, "FACTORY_DATABASE_URL": "postgresql://secret@db/factory",
+                   "LC_ALL": "C.UTF-8", "TZ": "UTC"}
+        with patch.dict(os.environ, private):
+            result = LocalWriter(self.root / "repo", self.root / "runs", (sys.executable, "-c", REPORT),
+                                 ((sys.executable, "-c", "pass"),)).run(packet, PROMPT)
+        self.assertEqual(result.status, "checks_passed")
+        report = json.loads((result.workspace / "factory" / "src" / "report.json").read_text(encoding="utf-8"))
+        environment = report["environment"]
+        # The worker process held every private entry; the writer holds none of them.
+        self.assertLessEqual({"PATH", "HOME", "PYTHONDONTWRITEBYTECODE", "GIT_TERMINAL_PROMPT"}, set(environment))
+        self.assertLessEqual(set(environment), {"PATH", "LANG", "LC_ALL", "TZ", "HOME", "PYTHONDONTWRITEBYTECODE",
+                                                "GIT_TERMINAL_PROMPT"})
+        self.assertFalse(any(name.startswith("FACTORY") or "TOKEN" in name.upper() for name in environment))
+        self.assertNotIn(TOKEN_VALUE, environment.values())
+        self.assertEqual(set(report["fds"]), {"0", "1", "2"})
+        self.assertFalse(any(target.startswith("socket:") for target in report["fds"].values()))
+        text = json.dumps(report)
+        for private_path in (self.socket_path, self.socket_path.parent, self.token, self.token.parent):
+            self.assertNotIn(str(private_path), text)
+        self.assertEqual(Path(environment["HOME"]), result.workspace.parent / "home")
+        # The directories that the writer is given hold neither the socket nor the token.
+        for given in (Path(report["cwd"]), Path(environment["HOME"])):
+            for private_path in (self.socket_path, self.token):
+                self.assertNotIn(given, private_path.parents)
+                self.assertNotIn(private_path, given.parents)
+
+
+class UnitTemplateTests(unittest.TestCase):
+    """The server listens on the control socket, the worker only connects to it."""
+
+    def test_only_the_server_unit_owns_the_socket_directory(self):
+        runtime = Path(launcher.__file__).resolve().parents[2] / "runtime"
+        server = (runtime / "getzilla-factory.service.in").read_text(encoding="utf-8")
+        worker = (runtime / "getzilla-factory-worker.service.in").read_text(encoding="utf-8")
+        self.assertIn("RuntimeDirectory=getzilla-factory\n", server)
+        self.assertNotIn("RuntimeDirectory=", worker)
+        self.assertIn("getzilla_factory.server", server)
+        self.assertIn("run-worker", worker)
+        # Without the package of the release tree the worker can not read the graph and stays idle.
+        self.assertIn("Environment=PYTHONPATH=/opt/getzilla-factory/current/repository/.getzilla\n", worker)
+        self.assertIn("After=network.target getzilla-factory.service\n", worker)
+        self.assertIn("Wants=getzilla-factory.service\n", worker)
+        for unit in (server, worker):
+            self.assertIn("ProtectHome=true", unit)
+            self.assertIn("IPAddressDeny=any", unit)
+            self.assertNotIn("/home/", unit.replace("outside /home", ""))
+
+
+if __name__ == "__main__":
+    unittest.main()

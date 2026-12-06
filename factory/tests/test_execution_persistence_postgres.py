@@ -887,6 +887,146 @@ class ExecutionPersistencePostgresTests(unittest.TestCase):
             )
         self.assertEqual(independent.lease.task_id, tasks[2].task_id)
 
+    def regular_dispatch(self, *, check: str):
+        """One task through the regular dispatch: local writer, public admission, trusted brokers."""
+        import hashlib
+        from pathlib import Path
+        import shutil
+        import subprocess
+        import sys
+        import tempfile
+
+        import psycopg
+        from fastapi.testclient import TestClient
+        from getzilla_factory.api import Authenticator, create_app
+        from getzilla_factory.launcher import (
+            LocalWriterDispatch,
+            ResultPoster,
+            WorkspaceJanitor,
+            compose_trusted_runtime,
+            load_worker_profile,
+        )
+        from getzilla_factory.worker import WORKER_SCOPES
+        from factory.tests.test_contracts import valid_intake as intake_body
+        from factory.tests.test_launcher import profile_data, write_profile
+
+        root = Path(tempfile.mkdtemp(prefix="gz-regular-dispatch-"))
+        self.addCleanup(shutil.rmtree, root, True)
+        (root / "repo" / "factory" / "src").mkdir(parents=True)
+        (root / "repo" / "factory" / "src" / "main.py").write_text("print('base')\n")
+
+        def git(*arguments):
+            return subprocess.run(["git", "-C", str(root / "repo"), *arguments], check=True,
+                                  capture_output=True).stdout
+
+        identity = ("-c", "user.name=test", "-c", "user.email=test@example.invalid", "-c", "commit.gpgsign=false")
+        git("init", "-q")
+        git(*identity[:2], "add", "-A")
+        git(*identity, "commit", "-q", "-m", "base")
+        head = git("rev-parse", "HEAD").decode().strip()
+        writer = [sys.executable, "-c", "from pathlib import Path; "
+                  "Path('factory/src/main.py').write_text('print(\"result\")\\n')"]
+        data = profile_data(root, writer=writer, checks=[[sys.executable, "-c", check]])
+        data["selection"]["capability_policy"]["allowed_paths"] = ["factory/src"]
+        profile = load_worker_profile(write_profile(root, data))
+        runtime = compose_trusted_runtime(attestor=self.attestor_store())
+        worker = replace(WORKER, scopes=WORKER.scopes | WORKER_SCOPES,
+                         repositories=frozenset({"owner/repository"}))
+        service = FactoryService(
+            self.store, execution_registry=profile.registry, artifact_broker=runtime.workspace,
+            artifact_attestation_store=self.attestor_store(), snapshot_broker=runtime.git,
+        )
+        payload = intake_body()
+        payload["request_id"] = "request-regular-dispatch"
+        payload["source_id"] = "worker-regular-dispatch"
+        for section in ("architecture", "governance"):
+            payload[section]["exact_head_sha"] = head
+        # The observation binds the check name, the policy epoch and the exact commit of this task.
+        payload["m0_authority"]["exact_head_sha"] = head
+        payload["m0_authority"]["observed_at"] = NOW.isoformat()
+        with psycopg.connect(DATABASE_URL) as connection:
+            connection.execute(
+                """INSERT INTO factory.m0_authority_observations
+                (observation_id,observed_at,check_name,exact_head_sha,issuer,
+                 evidence_digest,repository_id,policy_digest)
+                VALUES (%s,%s,%s,%s,%s,%s,%s,%s)""",
+                (uuid.uuid4(), NOW, payload["m0_authority"]["check_name"], head,
+                 "external-trust-ci-api", hashlib.sha256(head.encode()).hexdigest(), "owner/repository",
+                 payload["policy_digest"]),
+            )
+        task = service.intake(payload, actor=OPERATOR, now=NOW).task
+        execution = service.claim_execution(
+            owner=worker.actor_id, role=RunRole.WRITER, repositories=(task.repository_id,), lease_seconds=60,
+            selection=profile.selection, actor=worker, now=NOW,
+        )
+        self.assertIsNotNone(execution)
+        packet = service.execution_packet(execution, actor=worker)
+
+        def renew():
+            return service.heartbeat(execution.lease, actor=worker, now=NOW)
+
+        attempt = self.store.open_attempt_id(execution.lease)
+        # A generated value: the changed-file secret scan reads a literal as a committed secret.
+        bearer = "regular-dispatch-worker-" + uuid.uuid4().hex
+        with TestClient(create_app(service, Authenticator({bearer: worker}), execution_enabled=True)) as client:
+            dispatch = LocalWriterDispatch(
+                service, actor=worker, profile=profile, runtime=runtime, admit=ResultPoster(client, bearer),
+                pulse_seconds=1.0,
+                janitor=WorkspaceJanitor(profile.runtime_root, runtime.workspace, repository=profile.repository_root),
+            )
+            dispatch(execution, packet, renew)
+        return dispatch, packet, root, execution.lease, attempt
+
+    def stage_of(self, run_id):
+        import psycopg
+        with psycopg.connect(DATABASE_URL) as connection:
+            return connection.execute(
+                "SELECT stage FROM factory.execution_manifests WHERE run_id=%s", (run_id,)
+            ).fetchone()[0]
+
+    def test_regular_worker_dispatch_completes_a_run_through_the_trusted_brokers(self):
+        import subprocess
+        dispatch, packet, root, lease, attempt = self.regular_dispatch(
+            check="from pathlib import Path; "
+                  "assert Path('factory/src/main.py').read_text() == 'print(\"result\")\\n'",
+        )
+        self.assertIsNone(dispatch.last_error)
+        self.assertEqual(dispatch.outcome.status, "completed")
+        self.assertNotEqual(dispatch.outcome.result_head_sha, packet.authority.exact_head_sha)
+        self.assertEqual(self.stage_of(packet.run_id), "completed")
+        handle = WorkspaceHandle(packet.task_id, packet.run_id, packet.workspace_handle)
+        self.assertFalse(dispatch.janitor.run_directory(handle).exists())
+        repository = root / "repo"
+
+        def git(*arguments):
+            return subprocess.run(["git", "-C", str(repository), *arguments], check=True,
+                                  capture_output=True, text=True).stdout.strip()
+
+        self.assertEqual(git("worktree", "list", "--porcelain").count("worktree "), 1)
+        # The worktree is gone; the ref keeps the result commit through a prune.
+        ref = dispatch.outcome.anchored_ref
+        self.assertTrue(ref.startswith("refs/getzilla-factory/results/"))
+        self.assertEqual(git("rev-parse", "--verify", ref), dispatch.outcome.result_head_sha)
+        git("gc", "-q", "--prune=now")
+        self.assertEqual(git("cat-file", "-t", dispatch.outcome.result_head_sha), "commit")
+        stored = self.store.result_envelope(packet.repository_id, packet.task_id, dispatch.outcome.envelope_digest)
+        self.assertEqual((stored.outcome, stored.source_operation), ("allow", "local_writer"))
+        # The store binds the envelope to the lease of the run: its packet digest and its open attempt.
+        self.assertEqual((stored.packet_digest, stored.attempt_id), (lease.packet_digest, attempt))
+        # A finished run holds no lease: the attempt of the run can no longer be read under it.
+        with self.assertRaises(FenceError):
+            self.store.open_attempt_id(lease)
+        self.assertNotEqual(stored.packet_digest, packet.packet_digest)
+        self.assertEqual(json.loads(stored.sanitized_payload)["packet_digest"], packet.packet_digest)
+
+    def test_regular_worker_dispatch_reports_a_failed_check_and_ends_the_run(self):
+        dispatch, packet, root, lease, attempt = self.regular_dispatch(check="raise SystemExit(3)")
+        self.assertIsNone(dispatch.last_error)
+        self.assertEqual(dispatch.outcome.status, "rejected")
+        self.assertEqual(self.stage_of(packet.run_id), "failed")
+        handle = WorkspaceHandle(packet.task_id, packet.run_id, packet.workspace_handle)
+        self.assertFalse(dispatch.janitor.run_directory(handle).exists())
+
     def submit(self, source: str):
         payload = valid_intake()
         payload["request_id"] = (
