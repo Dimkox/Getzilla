@@ -1,13 +1,15 @@
-"""Red tests for the independent verification runner (T07, GZDEV-266).
+"""Tests for the independent verification runner (T07, GZDEV-266).
 
-The runner must drive the existing semantic path -- publish the exact
-candidate, assign an independent validator session, submit the session's
-evidence and adjudicate deterministically -- so that a broken primary
-scenario is rejected even when the deterministic unit suite is green and so
-that self-approval never satisfies the independence requirement. On the base
-branch these tests fail because the runner module does not exist yet.
+The runner drives the existing semantic path -- publish the exact candidate,
+assign an independent validator session, submit the session's evidence and
+adjudicate deterministically -- so that a broken primary scenario is rejected
+even when the deterministic unit suite is green, self-approval never satisfies
+the independence requirement, a stale revision is refused, and the verifier
+session cannot mutate the candidate.
 """
 
+from copy import deepcopy
+from dataclasses import replace
 from types import SimpleNamespace
 import unittest
 
@@ -17,11 +19,16 @@ from getzilla_factory.semantic_bridge import SemanticValidationInputsV1
 from getzilla_factory.semantic_contracts import (
     RequirementRefV1,
     SemanticFindingV1,
+    SemanticSubjectV1,
     SemanticVerdictV1,
     ValidatorIdentityV1,
 )
-from getzilla_factory.service import FactoryService
-from getzilla_factory.verification_runner import VerificationCheckV1, VerificationRunner
+from getzilla_factory.service import AuthorizationError, FactoryService
+from getzilla_factory.verification_runner import (
+    VerificationCheckV1,
+    VerificationRunner,
+    VerificationStaleError,
+)
 from .test_semantic_bridge import bridge_material
 from .test_semantic_contracts import finding
 
@@ -265,6 +272,53 @@ class VerificationRunnerTests(unittest.TestCase):
 
         self.assertEqual(session_calls, [])
         self.assertIsNone(getattr(fixture.validator_store, "recorded_evidence", None))
+        self.assertIsNone(fixture.adjudicator_store.verdict_call)
+
+    def test_old_sha_review_is_stale(self):
+        fixture = runner_fixture()
+        runner = VerificationRunner(
+            fixture.service,
+            verifier=fixture.verifier,
+            check_provider=lambda subject: verifier_checks(fixture.verifier, subject),
+            adjudicator_actor=fixture.adjudicator_actor,
+        )
+        # A result claimed from another revision: the candidate head moved on
+        # while the caller still presents the old head SHA.
+        old_result = replace(fixture.result, exact_head_sha="f" * 40)
+
+        with self.assertRaises(VerificationStaleError) as stale:
+            runner.verify(old_result, fixture.specification, actor=fixture.coordinator_actor)
+        self.assertEqual(stale.exception.code, "verification_head_sha_stale")
+        # No evidence and no verdict may exist for the stale revision.
+        self.assertIsNone(getattr(fixture.validator_store, "recorded_evidence", None))
+        self.assertIsNone(fixture.adjudicator_store.verdict_call)
+
+    def test_reviewer_cannot_mutate_candidate(self):
+        fixture = runner_fixture()
+
+        def mutating_session(subject):
+            # The verifier session rewrites the candidate before reporting.
+            mutated = deepcopy(subject.to_dict())
+            mutated["exact_head_sha"] = "f" * 40
+            return verifier_checks(fixture.verifier, SemanticSubjectV1.from_dict(mutated))
+
+        runner = VerificationRunner(
+            fixture.service,
+            verifier=fixture.verifier,
+            check_provider=mutating_session,
+            adjudicator_actor=fixture.adjudicator_actor,
+        )
+
+        with self.assertRaises(AuthorizationError) as rejected:
+            runner.verify(fixture.result, fixture.specification, actor=fixture.coordinator_actor)
+        self.assertEqual(str(rejected.exception), "semantic evidence identity mismatch")
+        # The published candidate is unchanged and no verdict was recorded.
+        published = fixture.coordinator.published.subject
+        self.assertNotEqual(published.exact_head_sha, "f" * 40)
+        self.assertEqual(
+            fixture.coordinator.subject_by_digest(TASK_ID, published.digest).subject,
+            published,
+        )
         self.assertIsNone(fixture.adjudicator_store.verdict_call)
 
 
