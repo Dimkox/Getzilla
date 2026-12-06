@@ -313,12 +313,13 @@ class NativeWorkflowBoundary(WorkflowBoundary):
         `live` asks for a root that admits work now: open, before its deadline, without a run. The
         validation of a published graph does not ask for it. The nodes carry their own authority, and
         the receipt of the publication proves that the root admitted them.
-        """
-        from datetime import datetime
 
+        The immutable intake is parsed at the time of its admission. The window of an exception of the
+        root ends after the publication; the admitted graph stays valid.
+        """
         from .contracts import ContractError
 
-        cursor.execute('''SELECT i.body, t.intake_actor_kind, t.intake_actor_id
+        cursor.execute('''SELECT i.body, t.intake_actor_kind, t.intake_actor_id, t.created_at
             FROM factory.tasks t JOIN factory.accepted_intents i ON i.intent_id=t.intent_id
             WHERE t.task_id=%s AND t.repository_id=%s AND i.source_type='manual'
               AND t.state NOT IN ('cancelled','superseded','dead')
@@ -327,7 +328,7 @@ class NativeWorkflowBoundary(WorkflowBoundary):
         row = cursor.fetchone()
         if row is None:
             raise WorkflowRejected('root-unavailable')
-        body, actor_kind, actor_id = row
+        body, actor_kind, actor_id, admitted_at = row
         if actor is not None and (actor.kind, actor.actor_id) != (actor_kind, actor_id):
             raise WorkflowRejected('root-intake-actor')
         if (body['route_id'], body['change_id'], body['governance']['exact_head_sha']) != (
@@ -337,11 +338,10 @@ class NativeWorkflowBoundary(WorkflowBoundary):
         data = {key: value for key, value in body.items() if key not in {'intent_digest', 'idempotency_key'}}
         data['m0_authority'] = {key: value for key, value in body['m0_authority'].items() if value is not None}
         try:
-            observed = data['m0_authority'].get('observed_at')
-            # The immutable intake is parsed at its recorded observation time. The age of the
-            # observation does not decide trust: the database does, below.
-            at = datetime.fromisoformat(observed.replace('Z', '+00:00')) if observed else None
-            intake = TaskIntakeV1.from_dict(data, now=at)
+            # Both forms of the authority are checked against the time of the admission. The age of the
+            # observation and the end of the window of an exception do not decide trust: the database
+            # does, below, when the caller asks for it.
+            intake = TaskIntakeV1.from_dict(data, now=admitted_at)
         except (ContractError, ValueError, TypeError) as exc:
             raise WorkflowRejected('root-authority-unavailable') from exc
         # Any valid form of the authority of the root admits the graph: an observation, or an exception.
@@ -383,7 +383,7 @@ class NativeWorkflowBoundary(WorkflowBoundary):
         for source_id in sorted(source_ids.values()):
             cursor.execute('SELECT pg_advisory_xact_lock(hashtextextended(%s,0))',
                            (f'{self.repository_id}\x1fapi\x1f{source_id}',))
-        cursor.execute('''SELECT t.task_id,t.state,t.current_run_id,i.body
+        cursor.execute('''SELECT t.task_id,t.state,t.current_run_id,i.body,t.created_at
             FROM factory.tasks t JOIN factory.accepted_intents i ON i.intent_id=t.intent_id
             WHERE t.repository_id=%s AND i.source_type='api' AND i.source_id=ANY(%s)
             AND t.generation=(SELECT max(newer.generation) FROM factory.tasks newer
@@ -392,17 +392,22 @@ class NativeWorkflowBoundary(WorkflowBoundary):
             ORDER BY t.task_id FOR UPDATE OF t''', (self.repository_id, sorted(source_ids.values())))
         rows = cursor.fetchall()
         by_source = {}
-        for task_id, task_state, run_id, body in rows:
+        for row in rows:
+            task_id, task_state, run_id, body = row[:4]
             body = json.loads(body) if isinstance(body, str) else body
             if body['source_id'] in by_source:
                 raise WorkflowRejected('task-mapping')
-            by_source[body['source_id']] = (str(task_id), task_state, run_id, body)
+            # The fifth column is the time of the admission of the node.
+            by_source[body['source_id']] = (str(task_id), task_state, run_id, body,
+                                            row[4] if len(row) > 4 else None)
         permission = 'allow'
         for node in nodes:
             row = by_source.get(source_ids[node['key']])
             if row is None:
                 raise WorkflowRejected('task-mapping-unavailable')
-            task_id, task_state, run_id, body = row
+            task_id, task_state, run_id, body = row[:4]
+            # The fifth column is the time of the admission of the node.
+            admitted_at = row[4] if len(row) > 4 else None
             if task_state in {'cancelled', 'superseded', 'dead'}:
                 raise WorkflowRejected('task-cancelled')
             if (body['source_digest'] != self.intent_source_digest(graph['graph_digest'], authority_digest, node['key']) or body['route_id'] != route['route_id']
@@ -414,12 +419,9 @@ class NativeWorkflowBoundary(WorkflowBoundary):
                            if key not in {'intent_digest', 'idempotency_key'}}
             intake_data['m0_authority'] = {key: value for key, value in intake_data['m0_authority'].items() if value is not None}
             try:
-                from datetime import datetime
-                observed = intake_data['m0_authority'].get('observed_at')
-                # Reparse immutable intake at its recorded observation time. Current
-                # revocation/expiry is checked by the existing locked DB function.
-                at = datetime.fromisoformat(observed.replace('Z', '+00:00')) if observed else None
-                intake = TaskIntakeV1.from_dict(intake_data, now=at)
+                # The immutable intake is parsed at the time of its admission, for both forms of the
+                # authority. Current revocation and expiry are checked by the locked database function.
+                intake = TaskIntakeV1.from_dict(intake_data, now=admitted_at)
             except ValueError as exc:
                 raise WorkflowRejected('permission') from exc
             if (intake.intent_digest != body['intent_digest']
@@ -445,7 +447,7 @@ class NativeWorkflowBoundary(WorkflowBoundary):
                      convergence=report['status'], nodes=nodes, bindings=bindings, accepted=accepted,
                      context=context)
         for node in nodes:
-            task_id, _, run_id, _ = by_source[source_ids[node['key']]]
+            task_id, _, run_id, _, _ = by_source[source_ids[node['key']]]
             # A current, fenced completed result plus deterministic semantic pass is
             # acceptance. A terminal proposal or external phase alone cannot pass.
             cursor.execute('SELECT factory.workflow_prerequisite_evidence_v1(%s,%s,%s,%s,%s)',

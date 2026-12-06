@@ -479,6 +479,17 @@ class PostgresFactoryTests(unittest.TestCase):
             self.assertEqual(store.workflow_ready(owner=WORKER.actor_id)['ready'], ['a'])
             self.assertTrue(store.product_report(root_id, root.repository_id, 'claw',
                                                  mission_children=())['mission_attempts']['complete'])
+            # A day passes: the window of the exception that admitted the root is over. The intake of the
+            # root is parsed at the time of its admission, so the graph stays ready.
+            class Tomorrow(datetime):
+                @classmethod
+                def now(cls, tz=None):
+                    return datetime.now(tz) + timedelta(days=1)
+
+            with patch('getzilla_factory.contracts.datetime', Tomorrow):
+                self.assertEqual(store.workflow_ready(owner=WORKER.actor_id)['ready'], ['a'])
+                self.assertTrue(store.product_report(root_id, root.repository_id, 'claw',
+                                                     mission_children=())['mission_attempts']['complete'])
 
     def payload(self, repository="owner/repository", source=None, authority_at=None):
         value = valid_intake()
