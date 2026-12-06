@@ -5064,6 +5064,7 @@
         "trust-ci/src/adaptive_trust_ci/public_process.py",
         "trust-ci/src/adaptive_trust_ci/public_dispatch.py",
         "trust-ci/scripts/install_public_checker.py",
+        "trust-ci/ops/m0_observer_role.sql",
         "trust-ci/ops/public-worker-cgroup.conf",
         "trust-ci/public-checker-inputs",
         "trust-ci/Dockerfile.worker",
