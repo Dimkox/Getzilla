@@ -33,6 +33,7 @@ from getzilla_factory.launcher import (
     validate_writer_boundary,
 )
 from getzilla_factory.local_writer import LocalWriter, LocalWriterResult
+from getzilla_factory.model_writer import LocalModelWriter
 from getzilla_factory.models import Actor, ExecutionGrant, ExecutionStage
 from getzilla_factory.pricing import PriceTableV1, price_table_digest
 from getzilla_factory.worker import WORKER_SCOPES
@@ -101,6 +102,7 @@ def profile_data(root: Path, **changes):
         "checks": [[sys.executable, "-c", "pass"]],
         "prompt_file": str(prompt),
         "policy_version": "factory-worker-test/v1",
+        "model": None,
     }
     data.update(changes)
     return data
@@ -159,11 +161,13 @@ class ProfileTests(TemporaryRoot):
         refuse({"policy_version": "a" * 129}, "worker_policy_version_invalid")
         refuse({"policy_version": "line\nbreak"}, "worker_policy_version_invalid")
         refuse({"selection": {"provider": {}}}, "worker_selection_invalid")
-        # Zero cost and zero tokens hold only for the local writer that calls no model.
+        # The no-model writer keeps its exact adapter. A provider with a model is composable since
+        # T06-3: without its model section the profile is a refusal, not a provider rejection.
         base = profile_data(self.root)["selection"]
-        for field, value in (("provider_id", "codex"), ("adapter_id", "adaptive-factory.codex")):
-            model = {**base, "provider": {**base["provider"], field: value}}
-            refuse({"selection": model}, "provider_not_local_writer")
+        model = {**base, "provider": {**base["provider"], "provider_id": "codex"}}
+        refuse({"selection": model}, "model_profile_required")
+        model = {**base, "provider": {**base["provider"], "adapter_id": "adaptive-factory.codex"}}
+        refuse({"selection": model}, "provider_not_local_writer")
         other = self.root / "another-prompt.txt"
         other.write_text("another text", encoding="utf-8")
         other.chmod(0o600)
@@ -900,6 +904,136 @@ class UnitTemplateTests(unittest.TestCase):
             self.assertIn("ProtectHome=true", unit)
             self.assertIn("IPAddressDeny=any", unit)
             self.assertNotIn("/home/", unit.replace("outside /home", ""))
+
+    def test_the_model_proxy_unit_owns_its_socket_directory(self):
+        runtime = Path(launcher.__file__).resolve().parents[2] / "runtime"
+        proxy = (runtime / "getzilla-factory-model-proxy.service.in").read_text(encoding="utf-8")
+        worker = (runtime / "getzilla-factory-worker.service.in").read_text(encoding="utf-8")
+        self.assertIn("RuntimeDirectory=getzilla-factory-model-proxy\n", proxy)
+        self.assertIn("RuntimeDirectoryMode=0700", proxy)
+        self.assertIn("getzilla_factory.model_proxy", proxy)
+        self.assertIn("ProtectHome=true", proxy)
+        # The isolated worker runs bwrap, and bwrap needs NETLINK_ROUTE to set up its sandbox:
+        # without AF_NETLINK the worker unit cannot start any confined writer.
+        self.assertIn("AF_NETLINK", worker)
+        self.assertNotIn("RuntimeDirectory=", worker)
+
+
+class FakeConfine:
+    """A test boundary without a prefix, like the NoConfine of the T06 contract."""
+
+    identity = "fake-confine/v1"
+
+    def command(self, spec):
+        return ()
+
+
+def model_worker_profile_data(root, **changes):
+    """The profile of a model provider: the fixture provider is not the local writer."""
+    data = profile_data(root)
+    data["selection"]["provider"] = selection()["provider"]
+    data["writer"] = None
+    data["model"] = {
+        "client_id": "probe-cli",
+        "client_version": "1.2.3",
+        "model_id": "probe-model",
+        "client_command": ["/usr/bin/probe-cli", "--socket", "{model_proxy_socket}"],
+        "proxy_socket": str(root / "model-proxy" / "model.sock"),
+    }
+    data.update(changes)
+    return data
+
+
+class ModelProfileTests(TemporaryRoot):
+    def test_the_profile_of_a_model_provider_is_loaded_with_its_identity(self):
+        profile = load_worker_profile(write_profile(self.root, model_worker_profile_data(self.root)))
+        self.assertEqual((profile.model.client_id, profile.model.client_version, profile.model.model_id),
+                         ("probe-cli", "1.2.3", "probe-model"))
+        self.assertEqual(profile.model.proxy_socket, self.root / "model-proxy" / "model.sock")
+        self.assertEqual(profile.writer, ())
+
+    def test_a_model_provider_requires_its_model_section(self):
+        with self.assertRaisesRegex(LauncherError, "^model_profile_required$"):
+            load_worker_profile(write_profile(self.root, model_worker_profile_data(self.root, model=None)))
+
+    def test_a_model_section_contradicts_the_no_model_writer(self):
+        data = profile_data(self.root)
+        data["model"] = model_worker_profile_data(self.root)["model"]
+        with self.assertRaisesRegex(LauncherError, "^model_profile_unexpected$"):
+            load_worker_profile(write_profile(self.root, data))
+
+    def test_a_model_provider_names_no_writer_command(self):
+        data = model_worker_profile_data(self.root, writer=[sys.executable, "-c", "pass"])
+        with self.assertRaisesRegex(LauncherError, "^writer_command_forbidden$"):
+            load_worker_profile(write_profile(self.root, data))
+
+    def test_a_broken_model_section_is_refused(self):
+        for change in ({"unknown": 1}, {"client_id": ""}, {"client_command": "not-a-list"},
+                       {"proxy_socket": "relative/model.sock"}):
+            data = model_worker_profile_data(self.root)
+            data["model"].update(change)
+            with self.subTest(change=change), self.assertRaisesRegex(
+                    LauncherError, "^worker_model_profile_invalid$"):
+                load_worker_profile(write_profile(self.root, data))
+
+
+class WriterPortTests(TemporaryRoot):
+    def setUp(self):
+        super().setUp()
+        # The local writer resolves its repository: the composition proves that it exists.
+        (self.root / "repo").mkdir()
+
+    def test_the_default_port_is_the_local_writer_without_a_model(self):
+        profile = load_worker_profile(write_profile(self.root, profile_data(self.root)))
+        self.assertIsInstance(launcher.default_writer_port(profile, None), LocalWriter)
+
+    def test_the_default_port_refuses_a_model_provider_without_a_boundary(self):
+        profile = load_worker_profile(write_profile(self.root, model_worker_profile_data(self.root)))
+        with self.assertRaisesRegex(LauncherError, "^model_writer_requires_boundary$"):
+            launcher.default_writer_port(profile, None)
+
+    def test_the_default_port_composes_the_model_writer_behind_a_boundary(self):
+        profile = load_worker_profile(write_profile(self.root, model_worker_profile_data(self.root)))
+        directory = self.root / "model-proxy"
+        directory.mkdir(mode=0o700)
+        listener = socket.socket(socket.AF_UNIX)
+        listener.bind(str(directory / "model.sock"))
+        listener.close()
+        port = launcher.default_writer_port(profile, FakeConfine())
+        self.assertIsInstance(port, LocalModelWriter)
+        self.assertEqual(port.model.identity.model_id, "probe-model")
+
+
+class DispatchPortTests(DispatchTests):
+    """The dispatch calls the port, and a model provider never reaches a zero usage record."""
+
+    def test_the_dispatch_runs_the_writer_behind_the_port(self):
+        fake = FakeWriter(self.profile.repository_root, self.profile.runtime_root, (), ())
+        fake.run = Mock(side_effect=fake.run)
+        factory = Mock(return_value=fake)
+        with patch("getzilla_factory.launcher.LocalWriter",
+                   side_effect=AssertionError("the dispatch must call the port")):
+            dispatch = self.dispatch(writer_port=factory)
+            dispatch(EXECUTION, PACKET, self.renew)
+        self.assertIsNone(dispatch.last_error)
+        factory.assert_called_once_with(self.profile, None)
+        fake.run.assert_called_once()
+        ((lease, envelope), _) = self.admit.call_args
+        self.assertEqual(envelope.outcome, "allow")
+
+    def test_a_model_provider_run_is_refused_before_the_model_is_called(self):
+        from contextlib import redirect_stderr
+        from io import StringIO
+
+        profile = load_worker_profile(write_profile(self.root, model_worker_profile_data(self.root)))
+        factory = Mock()
+        dispatch = self.dispatch(profile=profile, confine=FakeConfine(), writer_port=factory)
+        with redirect_stderr(StringIO()):
+            dispatch(EXECUTION, PACKET, self.renew)
+        self.assertIn("model_writer_usage_unavailable", dispatch.last_error)
+        factory.assert_not_called()
+        self.service.advance_execution.assert_not_called()
+        self.admit.assert_not_called()
 
 
 if __name__ == "__main__":

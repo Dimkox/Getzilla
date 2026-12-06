@@ -14,6 +14,9 @@ class WriterSpec:
     repository: Path
     workspace: Path
     home: Path
+    # Extra files that the boundary mounts beside the roots above: today, the file socket of the
+    # model proxy (T06-3). The bind of one socket file needs no mount of its directory.
+    bind_paths: tuple[Path, ...] = ()
 
 
 class WriterConfine(Protocol):
@@ -49,6 +52,11 @@ class BubblewrapConfine:
         git_state = self._directory(repository / '.git')
         workspace = self._directory(spec.workspace)
         home = self._directory(spec.home)
+        binds = tuple(self._file(path) for path in spec.bind_paths)
+        for path in binds:
+            if any(path.is_relative_to(root) or root.is_relative_to(path)
+                   for root in (repository, workspace, home)):
+                raise ValueError('writer confinement mount roots overlap')
         worktree_link = workspace / '.git'
         if not stat.S_ISREG(worktree_link.lstat().st_mode):
             raise ValueError('writer confinement requires a regular worktree link')
@@ -65,6 +73,18 @@ class BubblewrapConfine:
             args.extend(('--ro-bind-try', path, path))
         args.extend(('--ro-bind', str(git_state), str(git_state),
                      '--bind', str(workspace), str(workspace),
-                     '--ro-bind', str(worktree_link), str(worktree_link), '--bind', str(home), '/home/writer',
-                     '--chdir', str(workspace), '--'))
+                     '--ro-bind', str(worktree_link), str(worktree_link), '--bind', str(home), '/home/writer'))
+        for path in binds:
+            args.extend(('--bind', str(path), str(path)))
+        args.extend(('--chdir', str(workspace), '--'))
         return tuple(args)
+
+    @staticmethod
+    def _file(path: Path) -> Path:
+        """One canonical file or socket that the boundary mounts beside the mount roots."""
+        if not path.is_absolute() or path != path.resolve(strict=True) or path.is_dir():
+            raise ValueError('writer confinement binds a canonical file')
+        info = path.lstat()
+        if not stat.S_ISREG(info.st_mode) and not stat.S_ISSOCK(info.st_mode):
+            raise ValueError('writer confinement binds a regular file or a socket')
+        return path
