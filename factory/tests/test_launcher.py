@@ -454,7 +454,7 @@ class IdleNoticeTests(unittest.TestCase):
             calls.append(1)
             if len(calls) == cycles:
                 stop_event.set()
-            return (WorkerStep(transition="idle", reason=reason, next_due_at=now + timedelta(seconds=60)),)
+            return (WorkerStep(transition="idle", reason=reason, next_due_at=now),)  # no real wait between the cycles of the test
         process.cycle = cycle
         output = StringIO()
         with redirect_stderr(output):
