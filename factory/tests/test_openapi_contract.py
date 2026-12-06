@@ -33,6 +33,10 @@ RESULT_ADMISSION_CONTRACT = (
     Path(__file__).resolve().parents[1]
     / "contracts/openapi/factory-result-admission.v1.json"
 )
+ACCEPTANCE_CONTRACT = (
+    Path(__file__).resolve().parents[1]
+    / "contracts/openapi/factory-acceptance.v1.json"
+)
 SUCCESSOR_CONTRACT = (
     Path(__file__).resolve().parents[1]
     / "contracts/openapi/factory-access-workflow.v1.json"
@@ -72,6 +76,9 @@ EXPECTED_CONTROL_OPERATIONS = {
 EXPECTED_RESULT_ADMISSION_OPERATIONS = {
     ("/v1/result-admissions", "post"): "admitResultEnvelope",
     ("/v1/tasks/{task_id}/result-admissions/{envelope_digest}", "get"): "getResultEnvelope",
+}
+EXPECTED_ACCEPTANCE_OPERATIONS = {
+    ("/v1/tasks/{task_id}/results", "get"): "listTaskResults",
 }
 EXPECTED_SEMANTIC_OPERATIONS = {
     ("/v1/semantic/subjects", "post"): "publishSemanticSubject",
@@ -219,6 +226,9 @@ class CheckedOpenApiContractTests(unittest.TestCase):
             json.loads(path.read_text(encoding="utf-8"))
             for path in EXECUTION_CONTRACTS
         )
+        cls.acceptance_document = json.loads(
+            ACCEPTANCE_CONTRACT.read_text(encoding="utf-8")
+        )
         cls.landing_document = json.loads(
             LANDING_CONTRACT.read_text(encoding="utf-8")
         )
@@ -237,6 +247,10 @@ class CheckedOpenApiContractTests(unittest.TestCase):
         control_operations = dict(_operations(self.document))
         semantic_operations = dict(_operations(self.semantic_document))
         result_admission_operations = dict(_operations(self.result_admission_document))
+        self.assertEqual(
+            {key: value.get("operationId") for key, value in dict(_operations(self.acceptance_document)).items()},
+            EXPECTED_ACCEPTANCE_OPERATIONS,
+        )
         self.assertEqual(set(control_operations), set(EXPECTED_CONTROL_OPERATIONS))
         self.assertEqual(set(semantic_operations), set(EXPECTED_SEMANTIC_OPERATIONS))
         self.assertEqual(
@@ -281,6 +295,7 @@ class CheckedOpenApiContractTests(unittest.TestCase):
             set(EXPECTED_OPERATIONS).union(
                 set(EXPECTED_LANDING_OPERATIONS),
                 set(EXPECTED_RESULT_ADMISSION_OPERATIONS),
+                set(EXPECTED_ACCEPTANCE_OPERATIONS),
                 set(EXPECTED_SUCCESSOR_OPERATIONS),
                 *(set(items) for items in execution_operations)
             ),
@@ -294,7 +309,7 @@ class CheckedOpenApiContractTests(unittest.TestCase):
         self.assertEqual(runtime_ids, EXPECTED_SUCCESSOR_OPERATIONS)
         predecessor_ids = {value["operationId"] for document in (
             self.document, self.semantic_document, self.landing_document,
-            self.result_admission_document, *self.execution_documents
+            self.result_admission_document, self.acceptance_document, *self.execution_documents
         ) for value in dict(_operations(document)).values()}
         successor_ids = list(EXPECTED_SUCCESSOR_OPERATIONS.values())
         self.assertEqual(len(successor_ids), len(set(successor_ids)))

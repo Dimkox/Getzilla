@@ -2727,6 +2727,8 @@ class PostgresFactoryStore:
             metadata["accounting_quarantined"]
         ) is not bool:
             raise ValueError("invalid accounting quarantine marker")
+        if "workspace_result_digest" in metadata:
+            cls._history_digest(metadata["workspace_result_digest"])
         for name in ("from_state", "target"):
             if name in metadata:
                 TaskStatus(metadata[name])
@@ -3893,10 +3895,9 @@ class PostgresFactoryStore:
                 actor,
                 "released",
                 release_key,
-                {
-                    "target": status.value,
-                    "workspace_result_digest": result.workspace_result_digest,
-                },
+                # The metadata of an event is a closed set. The result digest is in the audit row below and
+                # in workspace_results: here it made the history of every finished task unreadable.
+                {"target": status.value},
                 mandatory_cleanup=True,
             )
             self._audit(

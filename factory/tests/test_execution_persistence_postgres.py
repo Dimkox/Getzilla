@@ -1004,6 +1004,10 @@ class ExecutionPersistencePostgresTests(unittest.TestCase):
                 (packet.task_id, packet.repository_id, "d" * 64, packet.authority.spec_digest,
                  packet.authority.exact_head_sha),
             ).fetchone()[0]
+        # The history of a finished task stays readable: the released event holds the closed set of fields.
+        events = self.service.list_task_events(packet.task_id, limit=100, cursor=None, actor=OPERATOR).items
+        released = [event for event in events if event.action == "released"]
+        self.assertEqual([event.metadata["target"] for event in released], ["ready_for_human"])
         # A finished result without a verdict is stale evidence, never an acceptance.
         self.assertEqual(json.loads(evidence), {"stale": True})
 
