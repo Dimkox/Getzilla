@@ -54,6 +54,8 @@ class CoordinatorStore:
     def __init__(self, material):
         self.material = material
         self.published = None
+        self.publish_keys = []
+        self.assignment_keys = []
 
     def execution_material(self, task_id, workspace_result_digest):
         self.material_read = (task_id, workspace_result_digest)
@@ -61,6 +63,7 @@ class CoordinatorStore:
 
     def publish_subject(self, material, record, *, idempotency_key):
         self.publish_key = idempotency_key
+        self.publish_keys.append(idempotency_key)
         self.published = record
         return record
 
@@ -71,6 +74,7 @@ class CoordinatorStore:
 
     def create_assignment(self, root, proof, *, idempotency_key):
         self.assignment_call = (root, proof, idempotency_key)
+        self.assignment_keys.append(idempotency_key)
         return {
             "assignment_digest": ASSIGNMENT_DIGEST,
             "subject_digest": root.digest,
@@ -90,6 +94,8 @@ class ValidatorStore:
             coverage_value,
             idempotency_key,
         )
+        self.evidence_keys = getattr(self, "evidence_keys", [])
+        self.evidence_keys.append(idempotency_key)
         return {
             "evidence_set_digest": EVIDENCE_SET_DIGEST,
             "subject_digest": subject_digest,
@@ -106,6 +112,7 @@ class AdjudicatorStore:
         self.coordinator = coordinator
         self.validator_store = validator_store
         self.verdict_call = None
+        self.verdict_keys = []
 
     def adjudication_material(self, task_id, subject_digest):
         if (
@@ -123,6 +130,7 @@ class AdjudicatorStore:
 
     def append_verdict(self, material, verdict, *, idempotency_key):
         self.verdict_call = (material, verdict, idempotency_key)
+        self.verdict_keys.append(idempotency_key)
         return {
             "verdict_digest": verdict.digest,
             "evidence_set_digest": material["evidence_set_digest"],
@@ -320,6 +328,138 @@ class VerificationRunnerTests(unittest.TestCase):
             published,
         )
         self.assertIsNone(fixture.adjudicator_store.verdict_call)
+
+
+class VerifierCompositionTests(unittest.TestCase):
+    """The verifier session actor is composed outside the runner (review 10940)."""
+
+    def composed(self, fixture, validator_actor, verifier=None):
+        return VerificationRunner(
+            fixture.service,
+            verifier=verifier if verifier is not None else fixture.verifier,
+            validator_actor=validator_actor,
+            check_provider=lambda subject: (),
+            adjudicator_actor=fixture.adjudicator_actor,
+        )
+
+    def test_verifier_actor_identity_is_exact(self):
+        fixture = runner_fixture()
+
+        with self.assertRaises(ContractError) as identity:
+            self.composed(
+                fixture,
+                Actor(
+                    "verifier-impostor",
+                    "validator",
+                    frozenset({"semantic:validate"}),
+                    frozenset({REPOSITORY_ID}),
+                ),
+            )
+
+        self.assertEqual(identity.exception.code, "verification_validator_actor_identity")
+        self.assertIsNone(fixture.coordinator.published)
+
+    def test_verifier_actor_needs_validate_scope(self):
+        fixture = runner_fixture()
+
+        with self.assertRaises(ContractError) as capability:
+            self.composed(
+                fixture,
+                Actor(
+                    "verifier-1",
+                    "validator",
+                    frozenset({"semantic:read"}),
+                    frozenset({REPOSITORY_ID}),
+                ),
+            )
+
+        self.assertEqual(capability.exception.code, "verification_validator_actor_capability")
+        self.assertIsNone(fixture.coordinator.published)
+
+    def test_verifier_actor_is_not_coordinator_or_adjudicator(self):
+        fixture = runner_fixture()
+        same_person_validator = Actor(
+            "verifier-1",
+            "validator",
+            frozenset({"semantic:validate"}),
+            frozenset({REPOSITORY_ID}),
+        )
+        runner = self.composed(fixture, same_person_validator)
+        same_person_coordinator = Actor(
+            "verifier-1",
+            "operator",
+            frozenset({"semantic:publish", "semantic:assign", "semantic:read"}),
+            frozenset({REPOSITORY_ID}),
+        )
+
+        with self.assertRaises(ContractError) as coordinator_conflict:
+            runner.verify(fixture.result, fixture.specification, actor=same_person_coordinator)
+        self.assertEqual(coordinator_conflict.exception.code, "verification_validator_actor_conflict")
+        self.assertIsNone(fixture.coordinator.published)
+
+        with self.assertRaises(ContractError) as adjudicator_conflict:
+            VerificationRunner(
+                fixture.service,
+                verifier=ValidatorIdentityV1.from_dict(verifier_identity(validator_id="same-person")),
+                validator_actor=Actor(
+                    "same-person",
+                    "validator",
+                    frozenset({"semantic:validate"}),
+                    frozenset({REPOSITORY_ID}),
+                ),
+                check_provider=lambda subject: (),
+                adjudicator_actor=Actor(
+                    "same-person",
+                    "adjudicator",
+                    frozenset({"semantic:adjudicate"}),
+                    frozenset({REPOSITORY_ID}),
+                ),
+            )
+        self.assertEqual(adjudicator_conflict.exception.code, "verification_validator_actor_conflict")
+
+
+class TwoVerifierTests(unittest.TestCase):
+    """A second verifier on the same result must not reuse the first session keys."""
+
+    def test_two_verifiers_do_not_conflict_on_one_result(self):
+        fixture = runner_fixture()
+        verifier_a = fixture.verifier
+        verifier_b = ValidatorIdentityV1.from_dict(
+            verifier_identity(validator_id="verifier-2", context_digest="1" * 64)
+        )
+        runner_a = VerificationRunner(
+            fixture.service,
+            verifier=verifier_a,
+            check_provider=lambda subject: verifier_checks(verifier_a, subject),
+            adjudicator_actor=fixture.adjudicator_actor,
+        )
+        verdict_a = runner_a.verify(
+            fixture.result, fixture.specification, actor=fixture.coordinator_actor
+        )
+        runner_b = VerificationRunner(
+            fixture.service,
+            verifier=verifier_b,
+            check_provider=lambda subject: verifier_checks(verifier_b, subject),
+            adjudicator_actor=fixture.adjudicator_actor,
+        )
+        verdict_b = runner_b.verify(
+            fixture.result, fixture.specification, actor=fixture.coordinator_actor
+        )
+
+        self.assertIsInstance(verdict_a, SemanticVerdictV1)
+        self.assertIsInstance(verdict_b, SemanticVerdictV1)
+        self.assertEqual(len(fixture.coordinator.assignment_keys), 2)
+        self.assertNotEqual(
+            fixture.coordinator.assignment_keys[0], fixture.coordinator.assignment_keys[1]
+        )
+        self.assertNotEqual(
+            fixture.validator_store.evidence_keys[0], fixture.validator_store.evidence_keys[1]
+        )
+        self.assertNotEqual(
+            fixture.adjudicator_store.verdict_keys[0], fixture.adjudicator_store.verdict_keys[1]
+        )
+        # The subject itself does not depend on the verifier.
+        self.assertEqual(fixture.coordinator.publish_keys[0], fixture.coordinator.publish_keys[1])
 
 
 if __name__ == "__main__":
