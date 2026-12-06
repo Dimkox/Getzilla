@@ -1051,13 +1051,14 @@ class FactoryService:
             product_scope=self.product_scope,
         ))
 
-    def release(self, grant: LeaseGrant, *, outcome: str | FailureClass, actor: Actor, now: datetime, idempotency_key: str | None = None, correlation_id: str | None = None):
+    def release(self, grant: LeaseGrant, *, outcome: str | FailureClass, actor: Actor, now: datetime, idempotency_key: str | None = None, correlation_id: str | None = None, diagnostic: str | None = None):
         self._require_grant_actor(grant, actor, "task:release")
         if isinstance(outcome, str) and outcome != "completed":
             outcome = FailureClass(outcome)
         return self._fenced(
             lambda: self.store.release(
-                grant, outcome, actor, now, idempotency_key=idempotency_key, correlation_id=correlation_id
+                grant, outcome, actor, now, idempotency_key=idempotency_key, correlation_id=correlation_id,
+                diagnostic=diagnostic,
             )
         )
 

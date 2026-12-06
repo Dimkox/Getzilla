@@ -220,7 +220,9 @@ class WorkflowBoundary:
         The acceptance proof of the store names the run that was accepted for every dependency of
         the node, so the launcher verifies the result ref of that run and no other: a fresher run of
         the same parent task and the ref of a preflight never satisfy it. A task outside the graph
-        has no parent results; a node that is not ready under the current proof fails closed.
+        has no parent results; a node that is not ready under the current proof fails closed. A
+        bound node with dependencies must name one parent per dependency: a context that lost the
+        graph structures must never shrink the parents to zero silently.
         """
         state, nodes = self._snapshot(cursor)
         if state['owner'] != owner:
@@ -231,7 +233,10 @@ class WorkflowBoundary:
         readiness = self._ready(state, nodes)
         if key not in readiness['ready']:
             raise WorkflowRejected(','.join(readiness['blocked'].get(key, ['node-unavailable'])))
-        return parent_results(state['context'], key)
+        parents = parent_results(state['context'], key)
+        if len(parents) < len(nodes[key].get('depends_on', [])):
+            raise WorkflowRejected('parent-result-unavailable')
+        return parents
 
     def candidate(self, cursor, key):
         state, nodes = self._snapshot(cursor)

@@ -734,7 +734,6 @@ class DispatchTests(TemporaryRoot):
         # The parent task has results, but from other runs only: an older run and a preflight ref.
         git_strict(repo, "update-ref", f"refs/getzilla-factory/results/{parent_task}/other", base)
         git_strict(repo, "update-ref", f"refs/getzilla-factory/results/preflight-1/{parent_run}", base)
-        started = FakeWriter.run
 
         def refuses_to_start(inner, packet, prompt, stop=None, parent_results=()):
             raise AssertionError("the writer must not start on an unverified parent")
@@ -745,10 +744,10 @@ class DispatchTests(TemporaryRoot):
         self.assertEqual(dispatch.last_error, "LauncherError: parent_result_unavailable")
         # Variant B: the claimed run terminates at once as an infrastructure failure whose
         # diagnostic names the task and the run of the missing parent, and no stage advances.
-        ((lease, released), _) = self.service.release.call_args
-        self.assertEqual((lease, released["outcome"]), (LEASE, FailureClass.PROVIDER_TRANSPORT_UNAVAILABLE))
-        self.assertIn(f"task {parent_task} run {parent_run}", released["diagnostic"])
-        self.assertLessEqual(len(released["diagnostic"]), 500)
+        arguments, keywords = self.service.release.call_args
+        self.assertEqual((arguments[0], keywords["outcome"]), (LEASE, FailureClass.PROVIDER_TRANSPORT_UNAVAILABLE))
+        self.assertIn(f"task {parent_task} run {parent_run}", keywords["diagnostic"])
+        self.assertLessEqual(len(keywords["diagnostic"]), 500)
         self.assertEqual([item[0] for item in self.service.method_calls],
                          ["execution_parent_results", "release"])
         self.assertEqual(self.admit.call_args_list, [])
@@ -763,9 +762,9 @@ class DispatchTests(TemporaryRoot):
         dispatch = self.dispatch()
         dispatch(EXECUTION, PACKET, self.renew)
         self.assertEqual(dispatch.last_error, "LauncherError: workflow_parent_results_unavailable")
-        ((lease, released), _) = self.service.release.call_args
-        self.assertEqual(released["outcome"], FailureClass.DATABASE_UNAVAILABLE)
-        self.assertIn("workflow_parent_results_unavailable", released["diagnostic"])
+        arguments, keywords = self.service.release.call_args
+        self.assertEqual(keywords["outcome"], FailureClass.DATABASE_UNAVAILABLE)
+        self.assertIn("workflow_parent_results_unavailable", keywords["diagnostic"])
         self.assertEqual([item[0] for item in self.service.method_calls],
                          ["execution_parent_results", "release"])
         self.assertEqual(self.admit.call_args_list, [])

@@ -30,9 +30,10 @@ from .adapters import AdapterConformance, AdapterRegistry, TrustedExecutionProfi
 from .contracts import canonical_digest
 from .execution_contracts import ExecutionSelectionV1, TaskPacketV1
 from .local_writer import LocalWriter, WriterStop, local_result_envelope
-from .models import Actor, ExecutionGrant, ExecutionStage, LeaseGrant
+from .models import Actor, ExecutionGrant, ExecutionStage, FailureClass, LeaseGrant
 from .pricing import PriceTableV1, price_table_digest
 from .settings import FactorySettings, SettingsError, read_private_file, read_token_file
+from .store import StoreError
 from .workspace import (
     TrustedGitBroker,
     TrustedWorkspaceBroker,
@@ -505,29 +506,53 @@ class LocalWriterDispatch:
                 stop.request("cancelled")
                 return
 
-    def _require_parent_results(self, parents) -> None:
+    def _require_parent_results(self, grant: LeaseGrant, parents) -> None:
         """A node runs only when the exact result ref of every accepted parent result exists.
 
         The parent results come from the acceptance proof of the locked graph boundary: the task and
         the run that were accepted. The ref of that run alone is verified in the repository; an older
         or a newer result of the same parent task and the ref of a preflight never satisfy the run.
-        The refusal happens before any stage advances, so the writer of the node never starts on an
-        unverified parent.
+        A missing ref terminates the claimed run at once as an infrastructure failure whose
+        diagnostic names the task and the run of the missing parent (variant B of the review): the
+        writer never starts on an unverified parent, the lease is not burned waiting for recovery,
+        and the reason reaches the run report, not only the journal. The refusal happens before any
+        stage advances.
         """
+        missing = []
         for parent in parents:
             ref = result_ref(parent["task_id"], parent["run_id"])
             try:
                 _git(self.profile.repository_root, "rev-parse", "--verify", "-q", ref)
-            except (OSError, subprocess.SubprocessError) as exc:
-                raise LauncherError("parent_result_unavailable") from exc
+            except (OSError, subprocess.SubprocessError):
+                missing.append(parent)
+        if not missing:
+            return
+        diagnostic = "parent_result_unavailable: " + "; ".join(
+            f"task {parent['task_id']} run {parent['run_id']}" for parent in missing)
+        self._release_run_failed(grant.lease, FailureClass.PROVIDER_TRANSPORT_UNAVAILABLE, diagnostic[:500])
+        raise LauncherError("parent_result_unavailable")
+
+    def _release_run_failed(self, lease: LeaseGrant, failure: FailureClass, diagnostic: str) -> None:
+        """Terminate the claimed run as an infrastructure failure with its exact reason."""
+        self.service.release(
+            lease, outcome=failure, actor=self.actor, now=datetime.now(timezone.utc), diagnostic=diagnostic,
+        )
 
     def _dispatch(self, grant: ExecutionGrant, packet: TaskPacketV1, renew: Callable[[], LeaseGrant],
                   stop_event: threading.Event | None = None):
         lease = grant.lease
         command = str(uuid4())
         handle = WorkspaceHandle(packet.task_id, packet.run_id, packet.workspace_handle)
-        parents = self.service.execution_parent_results(grant, actor=self.actor) or ()
-        self._require_parent_results(parents)
+        try:
+            parents = self.service.execution_parent_results(grant, actor=self.actor) or ()
+        except StoreError as exc:
+            # The derivation refused: the graph does not hold the node ready under its proof. The
+            # store owns the refusal, so the failure class is the store's, and the run terminates
+            # at once instead of waiting for recovery on a lease that nothing uses.
+            diagnostic = str(exc)[:500]
+            self._release_run_failed(grant.lease, FailureClass.DATABASE_UNAVAILABLE, diagnostic)
+            raise LauncherError(diagnostic) from exc
+        self._require_parent_results(grant, parents)
         # The stages of the run follow the plan: the store completes a run only from the collecting stage.
         self.service.advance_execution(
             lease, packet_digest=packet.packet_digest, stage=ExecutionStage.RUNNING, actor=self.actor,
