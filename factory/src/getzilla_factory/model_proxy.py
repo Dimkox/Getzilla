@@ -4,6 +4,11 @@ The proxy owns the key of the model API and is the only network egress of a mode
 reaches the model through the unix socket of the proxy, the proxy forwards one request to one allowed
 upstream host and injects the key. The writer sees neither the key nor any other network address.
 
+The requests of the writer follow the allow list of the unit (``--allow 'METHOD /path'``): exact
+match of the method and of the path after the base URL of the upstream, and a 403 before any
+upstream byte for everything else, so no other endpoint of the account behind the key is reachable
+from the writer. A proxy without a list refuses to start.
+
 The proxy qualifies no client and no model, and it records nothing: the usage of a run stays with
 the dispatch of the launcher.
 """
@@ -14,6 +19,7 @@ import contextlib
 import json
 import os
 from pathlib import Path
+import re
 import signal
 import socket
 import stat
@@ -46,6 +52,40 @@ _REASONS = {400: "Bad Request", 403: "Forbidden", 408: "Request Timeout", 413: "
 
 class ModelProxyError(ValueError):
     """The proxy refuses to start or to serve; the message is a stable code."""
+
+
+_ALLOWED_METHOD = re.compile(r"[A-Z]+")
+# No percent escapes, no query, no fragment, no whitespace, no backslash: an entry of the allow
+# list is readable back character for character, so a rule can never match an encoded shape.
+_ALLOWED_PATH = re.compile(r"/[A-Za-z0-9._~/-]+")
+
+
+def parse_allowed_requests(values) -> tuple[tuple[str, str], ...]:
+    """Parse the ``--allow`` entries of the unit into repeatable ``(METHOD, path)`` rules.
+
+    Every entry is ``METHOD /path``: exact match of the method and of the path after the base URL
+    of the upstream. A path with a dot-dot segment, a doubled slash or a percent escape is a
+    refusal at start, never a rule. An empty list is a refusal too: a proxy that holds the key of
+    the API and forwards nothing has no purpose, and a missing rule must end the deployment with a
+    stable code instead of answering 403 to everything from a listening socket.
+    """
+    if not isinstance(values, (list, tuple)) or not values:
+        raise ModelProxyError("model_proxy_allow_empty")
+    allowed: list[tuple[str, str]] = []
+    for value in values:
+        if not isinstance(value, str):
+            raise ModelProxyError("model_proxy_allow_invalid")
+        parts = value.split()
+        if len(parts) != 2:
+            raise ModelProxyError("model_proxy_allow_invalid")
+        method, path = parts
+        if (not _ALLOWED_METHOD.fullmatch(method) or not _ALLOWED_PATH.fullmatch(path)
+                or ".." in path or "//" in path):
+            raise ModelProxyError("model_proxy_allow_invalid")
+        pair = (method, path)
+        if pair not in allowed:
+            allowed.append(pair)
+    return tuple(sorted(allowed))
 
 
 class _BadRequest(Exception):
@@ -83,7 +123,7 @@ def trusted_proxy_socket(path: Path) -> Path:
 class ModelProxy:
     """Serve the single allowed upstream host behind one unix socket."""
 
-    def __init__(self, *, socket_path: Path, key_file: Path, upstream_url: str,
+    def __init__(self, *, socket_path: Path, key_file: Path, upstream_url: str, allowed,
                  client: httpx.Client | None = None,
                  max_request_body_bytes: int = DEFAULT_MAX_REQUEST_BODY_BYTES,
                  max_response_bytes: int = DEFAULT_MAX_RESPONSE_BYTES):
@@ -92,6 +132,9 @@ class ModelProxy:
             raise ModelProxyError("model_proxy_limit_invalid")
         self._max_request_body_bytes = max_request_body_bytes
         self._max_response_bytes = max_response_bytes
+        # The allow list is the repeatable rule of the unit: without it the proxy would forward any
+        # method and any path of the account behind the key.
+        self._allowed = frozenset(parse_allowed_requests(allowed))
         try:
             key = read_private_file(Path(key_file), MAX_KEY_BYTES).decode("utf-8").strip()
         except (SettingsError, UnicodeDecodeError) as exc:
@@ -169,6 +212,12 @@ class ModelProxy:
             # The proxy is not a general forwarder: the request must address the one allowed host
             # in origin form. Everything else is refused before any upstream byte is sent.
             self._reply_error(connection, 403, "model_proxy_host_forbidden")
+            return
+        if (method, target) not in self._allowed:
+            # Exact method and exact path of the unit arguments: the writer reaches the endpoints
+            # of the allow list and nothing else of the account behind the key. A traversal or an
+            # encoded shape never equals an entry, so it is a 403 before any upstream byte.
+            self._reply_error(connection, 403, "model_proxy_not_allowed")
             return
         try:
             status, reason, headers, payload = self._forward(client, method, target, headers, body)
@@ -285,6 +334,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--socket-path", type=Path, required=True)
     parser.add_argument("--key-file", type=Path, required=True)
     parser.add_argument("--upstream-url", required=True)
+    parser.add_argument("--allow", action="append", required=True, metavar="'METHOD /PATH'",
+                        help="Repeatable exact request rule, for example 'POST /v1/chat/completions'.")
     arguments = parser.parse_args(argv)
     stop = threading.Event()
 
@@ -295,7 +346,7 @@ def main(argv: list[str] | None = None) -> int:
     signal.signal(signal.SIGINT, request_stop)
     try:
         ModelProxy(socket_path=arguments.socket_path, key_file=arguments.key_file,
-                   upstream_url=arguments.upstream_url).serve(stop)
+                   upstream_url=arguments.upstream_url, allowed=arguments.allow).serve(stop)
     except ModelProxyError as exc:
         print(f"model proxy: {exc}", file=sys.stderr)
         return 2

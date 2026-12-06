@@ -306,7 +306,8 @@ class ConfinedModelWriterTests(ProofOfRunTests):
         key.chmod(0o600)
         stop = threading.Event()
         proxy = ModelProxy(socket_path=self.proxy_socket, key_file=key,
-                           upstream_url=f"http://{upstream.authority}")
+                           upstream_url=f"http://{upstream.authority}",
+                           allowed=("POST /v1/chat/completions",))
         proxy_thread = threading.Thread(target=proxy.serve, args=(stop,), daemon=True)
         proxy_thread.start()
         self.addCleanup(stop.set)

@@ -238,23 +238,29 @@ class ProxyServeTests(TemporaryRoot):
         self.start_proxy(self.proxy(socket_path=self.socket_path, upstream=f"http://{self.upstream.authority}",
                                    allowed=("POST /v1/chat/completions",)))
         refusals = [
-            ("/v1/embeddings", "POST"),              # another path of the allowed host
-            ("/v1/chat/completions", "GET"),         # another method
-            ("/v1/../v1/chat/completions", "POST"),  # a traversal
-            ("/v1/%2e%2e/chat/completions", "POST"),  # an encoded traversal
-            ("//v1/chat/completions", "POST"),       # a doubled slash
-            ("/v1%2fchat%2fcompletions", "POST"),    # encoded slashes
-            ("..%2fchat%2fcompletions", "POST"),     # an encoded dot-dot
-            ("/v1/chat/completions?run=1", "POST"),  # a query is a different target
+            ("/v1/embeddings", "POST", "model_proxy_not_allowed"),              # another path
+            ("/v1/chat/completions", "GET", "model_proxy_not_allowed"),         # another method
+            ("/v1/../v1/chat/completions", "POST", "model_proxy_not_allowed"),  # a traversal
+            ("/v1/%2e%2e/chat/completions", "POST", "model_proxy_not_allowed"),  # an encoded traversal
+            ("/v1%2fchat%2fcompletions", "POST", "model_proxy_not_allowed"),    # encoded slashes
+            ("/v1/chat/completions?run=1", "POST", "model_proxy_not_allowed"),  # a query is a different target
         ]
-        for target, method in refusals:
+        for target, method, code in refusals:
             raw = unix_request(self.socket_path, target, authority=self.upstream.authority, method=method)
             with self.subTest(target=target, method=method):
                 status, _, payload = split_response(raw)
                 self.assertEqual(status, 403)
-                self.assertEqual(json.loads(payload)["error"]["code"], "model_proxy_not_allowed")
-        # An absolute request URI is not origin form: the host rule refuses it as well.
-        raw = unix_request(self.socket_path, f"http://127.0.0.1/v1/chat/completions",
+                self.assertEqual(json.loads(payload)["error"]["code"], code)
+        # A doubled slash and a leading encoded dot-dot are not origin form at all: the host rule
+        # refuses them, still before any upstream byte.
+        for target, method in (("//v1/chat/completions", "POST"), ("..%2fchat%2fcompletions", "POST")):
+            raw = unix_request(self.socket_path, target, authority=self.upstream.authority, method=method)
+            with self.subTest(target=target, method=method):
+                status, _, payload = split_response(raw)
+                self.assertEqual(status, 403)
+                self.assertEqual(json.loads(payload)["error"]["code"], "model_proxy_host_forbidden")
+        # An absolute request URI is not origin form either.
+        raw = unix_request(self.socket_path, "http://127.0.0.1/v1/chat/completions",
                            authority=self.upstream.authority)
         status, _, payload = split_response(raw)
         self.assertEqual(status, 403)
