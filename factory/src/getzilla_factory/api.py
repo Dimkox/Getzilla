@@ -861,7 +861,7 @@ def create_app(
             raise HTTPException(422, "invalid cursor") from exc
         return JSONResponse(_json(result))
 
-    @app.get("/v1/tasks/{task_id}/results", tags=["tasks"])
+    @app.get("/v1/tasks/{task_id}/results", tags=["tasks"], operation_id="listTaskResults")
     def list_task_results(task_id: str, authorization: str | None = Header(None)):
         actor = authenticator.authenticate(authorization, "task:read")
         task_id = _uuid(task_id, "task_id")

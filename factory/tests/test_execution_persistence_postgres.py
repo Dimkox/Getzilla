@@ -989,7 +989,7 @@ class ExecutionPersistencePostgresTests(unittest.TestCase):
 
         dispatch, packet, _root, _lease, _attempt = self.regular_dispatch(
             check="from pathlib import Path; "
-                  "assert Path('factory/src/main.py').read_text() == 'print(\"result\")\n'",
+                  "assert Path('factory/src/main.py').read_text() == 'print(\"result\")\\n'",
         )
         # The task has no current run after the finalize: the result of the last run stays readable by the
         # runtime role, with the requirements that the acceptance covers.
@@ -1004,8 +1004,17 @@ class ExecutionPersistencePostgresTests(unittest.TestCase):
                 (packet.task_id, packet.repository_id, "d" * 64, packet.authority.spec_digest,
                  packet.authority.exact_head_sha),
             ).fetchone()[0]
+        # The history of a finished task stays readable: the released event holds the closed set of fields.
+        reader = replace(OPERATOR, scopes=OPERATOR.scopes | {"task:read"})
+        token = uuid.uuid4().hex
+        with TestClient(create_app(self.service, Authenticator({token: reader}))) as client:
+            events = client.get(f"/v1/tasks/{packet.task_id}/events?limit=100",
+                                headers={"Authorization": f"Bearer {token}"})
+        self.assertEqual(events.status_code, 200, events.text)
+        released = [event["metadata"] for event in events.json()["items"] if event["action"] == "released"]
+        self.assertEqual(released, [{"target": "ready_for_human"}])
         # A finished result without a verdict is stale evidence, never an acceptance.
-        self.assertEqual(json.loads(evidence), {"stale": True})
+        self.assertEqual(evidence, {"stale": True})
 
     def test_regular_worker_dispatch_completes_a_run_through_the_trusted_brokers(self):
         import subprocess
@@ -6605,7 +6614,7 @@ class FreshClusterArtifactAttestorMigrationTests(unittest.TestCase):
             [(item.version, item.name) for item in migrations[14:-1]],
         )
         prefix = migrator.status()
-        self.assertEqual(prefix[-1].version, 31)
+        self.assertEqual(prefix[-1].version, 32)
         self.assertEqual(migrator.apply(), (migrations[-1],))
         self.assertEqual(migrator.status()[:-1], prefix)
         self.assertEqual(migrator.apply(), ())

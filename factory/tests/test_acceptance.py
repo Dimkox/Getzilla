@@ -137,6 +137,20 @@ class AcceptanceTests(unittest.TestCase):
         self.assertEqual(outcome["decision"], "repair")
         self.assertEqual([entry.status for entry in self.stores.coverage.entries], ["unproven"])
 
+    def test_requirements_are_sorted_in_contract_order(self):
+        calls = []
+
+        def call(role, method, path, body, step):
+            calls.append(body)
+            return {"subject_digest": self.root.digest, "assignment_digest": ASSIGNMENT,
+                    "verdict": {"decision": "pass"}, "verdict_digest": "3" * 64}
+
+        accept_node(call, task_id=TASK, results=[{**result(), "acceptance_ids": ["INV-1", "AC-2", "AC-1"]}],
+                    note="Reviewed.", validator_id="human-validator")
+        expected = [requirement_ref(item) for item in ("AC-1", "AC-2", "INV-1")]
+        self.assertEqual(calls[0]["validation_inputs"]["requirements"], expected)
+        self.assertEqual([entry["requirement"] for entry in calls[2]["coverage"]["entries"]], expected)
+
     def test_a_repeat_reads_the_same_verdict_under_the_same_keys(self):
         options = dict(task_id=TASK, results=[result()], note="Reviewed.", validator_id="human-validator")
         first = accept_node(self.call, **options)

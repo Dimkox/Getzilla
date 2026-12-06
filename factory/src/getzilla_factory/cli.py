@@ -137,23 +137,28 @@ def main(argv: list[str] | None = None, *, worker_process=None) -> int:
             parser.error("run-worker requires trusted worker composition")
         return run_worker_foreground(worker_process)
     if args.command == "accept-node":
-        from .acceptance import AcceptanceError, ROLES, accept_node
+        from .acceptance import AcceptanceError, ROLES, accept_node, completed_result
         tokens = {role: read_token_file(Path(getattr(args, f"{role}_token_file"))) for role in ROLES}
-        key_namespace = uuid.uuid5(uuid.NAMESPACE_URL, "https://factory.local/acceptance/" + args.task_id)
         with httpx.Client(transport=httpx.HTTPTransport(uds=args.socket), base_url="http://factory.local",
                           timeout=30.0) as client:
             def call(role, method, path, body, step):
                 headers = {"Authorization": f"Bearer {tokens[role]}",
-                           "Idempotency-Key": str(uuid.uuid5(key_namespace, step)),
                            "X-Correlation-ID": "acceptance-" + args.task_id[:8]}
+                if method == "POST":
+                    headers["Idempotency-Key"] = str(uuid.uuid5(key_namespace, step))
                 response = client.request(method, path, json=body, headers=headers)
                 if not response.is_success:
                     raise AcceptanceError(f"{role} {path}: {response.status_code} {response.text[:300]}")
                 return response.json()
             try:
+                results = call("coordinator", "GET", f"/v1/tasks/{args.task_id}/results", None, "results")
+                result = completed_result(results)
+                key_namespace = uuid.uuid5(
+                    uuid.NAMESPACE_URL,
+                    f"https://factory.local/acceptance/{args.task_id}/{result['workspace_result_digest']}/{args.decision}",
+                )
                 outcome = accept_node(
-                    call, task_id=args.task_id,
-                    results=call("coordinator", "GET", f"/v1/tasks/{args.task_id}/results", None, "results"),
+                    call, task_id=args.task_id, results=[result],
                     note=Path(args.note_file).read_text(encoding="utf-8"), validator_id=args.validator_id,
                     decision=args.decision)
             except AcceptanceError as exc:
