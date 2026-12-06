@@ -352,7 +352,9 @@ class FakeWriter:
     status = "checks_passed"
     commit = None
 
-    def __init__(self, repository, runtime, command, checks):
+    def __init__(self, repository, runtime, command, checks, confine=None):
+        # The launcher passes the confinement of the real writer; this fake starts no process.
+        self.confine = confine
         self.runtime = Path(runtime)
 
     def run(self, packet, prompt):
