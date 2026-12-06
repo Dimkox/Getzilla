@@ -176,9 +176,18 @@ Factory migration and the Trust CI migrator never applies it.
 
 ```bash
 psql -h <factory-db-host> -d <factory-db> \
-  -v m0_password='<generated password>' \
   -f trust-ci/ops/m0_observer_role.sql
 ```
+
+Then set the password in an interactive psql on the same database:
+
+```
+\password m0_observer
+```
+
+psql asks for the password twice and sends to the server only the SCRAM
+verifier. The password stays out of the shell history, of the process list and
+of the server log.
 
 Verify the grant surface afterwards:
 
@@ -238,7 +247,8 @@ after the closed-host move.
    least one new active human key — the owner key ceremony, not this PR).
 2. Deploy the Getzilla policy profile with real digests and the supply-chain
    release flow; restart the stack.
-3. Run `trust-ci/ops/m0_observer_role.sql` on the Factory database.
+3. Run `trust-ci/ops/m0_observer_role.sql` on the Factory database and set the
+   password with `\password m0_observer`.
 4. Decide the M0 write path: provision `TRUST_CI_M0_DATABASE_URL` for the
    worker (automatic), or keep the `record-observation` fallback per run.
 5. Open a disposable PR; confirm the App-owned Check Run with the exact epoch

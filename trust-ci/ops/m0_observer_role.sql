@@ -4,7 +4,6 @@
 -- factory schema), as a superuser or the factory schema owner:
 --
 --   psql -h <factory-db-host> -d <factory-db> \
---     -v m0_password='<generated password>' \
 --     -f trust-ci/ops/m0_observer_role.sql
 --
 -- This file is deliberately NOT a migration:
@@ -17,8 +16,14 @@
 --     (INSERT on factory.m0_authority_observations) with no SELECT, UPDATE,
 --     DELETE or schema management.
 --
--- The password is provided by the owner through the psql variable above so it
--- never appears in this file or in shell history of the repository.
+-- The role is created LOGIN without a password. The owner sets the password
+-- after this file, in an interactive psql on the same database:
+--
+--   \password m0_observer
+--
+-- psql asks for it twice and sends to the server only the SCRAM verifier.
+-- The password stays out of the shell history, of the process list and of the
+-- server log. Do not pass it with psql -v or ALTER ROLE ... PASSWORD.
 
 BEGIN;
 
@@ -31,7 +36,6 @@ END
 $do$;
 
 ALTER ROLE m0_observer NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION;
-ALTER ROLE m0_observer PASSWORD :'m0_password';
 
 REVOKE ALL ON SCHEMA factory FROM m0_observer;
 GRANT USAGE ON SCHEMA factory TO m0_observer;
