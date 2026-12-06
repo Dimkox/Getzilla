@@ -748,8 +748,7 @@ class ExecutionPersistencePostgresTests(unittest.TestCase):
         import subprocess
         import tempfile
         from psycopg import sql
-        from psycopg.conninfo import conninfo_to_dict, make_conninfo
-        from unittest.mock import patch
+        from psycopg.conninfo import make_conninfo
 
         from factory.tests.test_launcher import profile_data, write_profile
         from factory.tests.test_workflow_claim import NativeBoundaryTests
@@ -759,7 +758,6 @@ class ExecutionPersistencePostgresTests(unittest.TestCase):
             provision_semantic_validator_login,
         )
         from getzilla_factory.launcher import (
-            LauncherError,
             LocalWriterDispatch,
             ResultPoster,
             WorkspaceJanitor,
@@ -902,7 +900,7 @@ class ExecutionPersistencePostgresTests(unittest.TestCase):
         git(repository, '-c', 'user.name=test', '-c', 'user.email=test@example.invalid', 'commit', '-q', '-m', 'base')
         base = git(repository, 'rev-parse', 'HEAD')
         r1_ref = f'refs/getzilla-factory/results/{task_a.task_id}/{execution_a.lease.run_id}'
-        git(repository, 'update-ref', f'refs/getzilla-factory/results/preflight-1/now', base)
+        git(repository, 'update-ref', 'refs/getzilla-factory/results/preflight-1/now', base)
         git(repository, 'update-ref', r1_ref, base)
 
         # The accepted node a unlocks node b, and the derivation names exactly the accepted run.
