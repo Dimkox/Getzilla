@@ -132,12 +132,15 @@ class WorkerProcess:
         self,
         worker: FactoryWorker,
         recovery: ExecutionRecovery,
-        dispatch: Callable[[ExecutionGrant, TaskPacketV1, Callable[[], LeaseGrant]], None],
+        dispatch: Callable[[ExecutionGrant, TaskPacketV1, Callable[[], LeaseGrant], Event | None], None],
     ):
         self.worker = worker
         self.recovery = recovery
         self.dispatch = dispatch
         self.cursor: ExecutionRecoveryCursor | None = None
+        # The stop event of the running cycle: the dispatch hands it to the writer of a run, so a
+        # worker that is asked to stop does not leave its writer running.
+        self.stop_event: Event | None = None
 
     def _dispatch(self, grant: ExecutionGrant, packet: TaskPacketV1) -> bool:
         lease = grant.lease
@@ -153,13 +156,14 @@ class WorkerProcess:
             renewed_grant = replace(grant, lease=renew())
         except FenceError:
             return False
-        self.dispatch(renewed_grant, packet, renew)
+        self.dispatch(renewed_grant, packet, renew, self.stop_event)
         return True
 
     def cycle(self, stop_event: Event) -> tuple[WorkerStep, ...]:
         if stop_event.is_set():
             return ()
         FactoryService.require_heartbeat_scope(self.worker.actor, self.worker.repository)
+        self.stop_event = stop_event
         self.cursor = self.recovery.reconcile(cursor=self.cursor).cursor
         return self.worker.run_until_idle(stop_event, dispatch=self._dispatch)
 
@@ -219,7 +223,7 @@ def compose_worker(
     repository: str,
     recovery_actor: Actor,
     workspace_releaser,
-    dispatch: Callable[[ExecutionGrant, TaskPacketV1, Callable[[], LeaseGrant]], None],
+    dispatch: Callable[[ExecutionGrant, TaskPacketV1, Callable[[], LeaseGrant], Event | None], None],
     selection: ExecutionSelectionV1 | Mapping,
     role: RunRole = RunRole.WRITER,
     lease_seconds: int = 300,
