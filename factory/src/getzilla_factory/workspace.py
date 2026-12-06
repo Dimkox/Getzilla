@@ -40,12 +40,14 @@ class WorkspaceHandle:
 
 @dataclass(frozen=True)
 class WorkspaceReleaseOutcome:
-    status: Literal["released", "already_absent"]
+    # "quarantined": the run directory moved to quarantine, it is kept for an operator decision.
+    status: Literal["released", "already_absent", "quarantined"]
 
     def __post_init__(self) -> None:
         if type(self.status) is not str or self.status not in {
             "released",
             "already_absent",
+            "quarantined",
         }:
             raise WorkspaceError("workspace_release_outcome")
 
