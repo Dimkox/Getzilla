@@ -5,7 +5,7 @@ import copy
 import math
 import re
 from collections import Counter
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import AbstractSet, Literal, NamedTuple, TypeAlias
 
 from .python_source_proof import binding_events, binding_owner, namespace_is_closed
@@ -792,12 +792,18 @@ class _AliasState:
     groups: dict[int, set[str]]
     next_group: int = 0
 
+    shared: bool = field(default=False, compare=False, repr=False)
+
     def fork(self) -> "_AliasState":
-        return _AliasState(
-            dict(self.by_name),
-            {group: set(members) for group, members in self.groups.items()},
-            self.next_group,
-        )
+        self.shared = True
+        return _AliasState(self.by_name, self.groups, self.next_group, shared=True)
+
+    def own(self, charge) -> None:
+        if self.shared:
+            charge(len(self.by_name))
+            self.by_name = dict(self.by_name)
+            self.groups = {group: set(members) for group, members in self.groups.items()}
+            self.shared = False
 
 
 class _Environment(NamedTuple):
@@ -1150,13 +1156,13 @@ class _Interpreter:
             raise QueueAnalysisLimit("queue alias limit exceeded")
 
     def _fork(self, environment: _Environment) -> _Environment:
-        self._alias_charge(len(environment.aliases.by_name))
         return _Environment(dict(environment.values), environment.aliases.fork())
 
     def _alias_detach(self, name: str, aliases: _AliasState) -> None:
-        group = aliases.by_name.pop(name, None)
-        if group is None:
+        if name not in aliases.by_name:
             return
+        aliases.own(self._alias_charge)
+        group = aliases.by_name.pop(name)
         members = aliases.groups[group]
         members.remove(name)
         if not members:
@@ -1165,6 +1171,7 @@ class _Interpreter:
     def _alias_create(self, name: str, aliases: _AliasState) -> None:
         self._alias_detach(name, aliases)
         self._alias_charge()
+        aliases.own(self._alias_charge)
         group = aliases.next_group
         aliases.next_group += 1
         aliases.by_name[name] = group
@@ -1176,6 +1183,7 @@ class _Interpreter:
         if left_group is None or right_group is None or left_group == right_group:
             return
         self._alias_charge()
+        aliases.own(self._alias_charge)
         left_members = aliases.groups[left_group]
         right_members = aliases.groups[right_group]
         if len(left_members) < len(right_members):
