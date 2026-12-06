@@ -677,12 +677,13 @@ class ExecutionPersistencePostgresTests(unittest.TestCase):
 
     def test_root_graph_publishes_nodes_bound_to_the_admitted_root(self):
         """Real native compile, the binding rule and the intake of every node under one root."""
+        from copy import deepcopy
         from dataclasses import replace as replace_fields
         from datetime import timedelta
         import psycopg
 
         from factory.tests.test_workflow_claim import NativeBoundaryTests
-        from getzilla_factory.root_graph import RootGraphError, build_node_intakes, node_request_id
+        from getzilla_factory.root_graph import RootGraphError, build_node_intakes
         from getzilla_factory.workflow import NativeWorkflowBoundary, WorkflowRejected
 
         fixture = NativeBoundaryTests()
@@ -733,15 +734,16 @@ class ExecutionPersistencePostgresTests(unittest.TestCase):
         self.assertEqual(api_tasks(), len(nodes))
         again = self.service.publish_root_graph(root_task.task_id, {'nodes': nodes}, actor=publisher, now=NOW)
         self.assertEqual([item['task_id'] for item in again['nodes']], [item['task_id'] for item in result['nodes']])
-        self.assertFalse(any(item['created'] for item in again['nodes']))
+        # The replay creates no task. Its flag `created` is the stored answer of the first command.
+        self.assertEqual(api_tasks(), len(nodes))
+        self.assertTrue(all(item['created'] for item in again['nodes']))
         with psycopg.connect(DATABASE_URL) as connection, connection.cursor() as cursor:
             cursor.execute("SELECT task_id,metadata->>'root_task_id' FROM factory.audit_log WHERE action='intake' AND metadata ? 'root_task_id'")
-            self.assertEqual(sorted(row[0] for row in cursor.fetchall()),
-                             sorted(item['task_id'] for item in result['nodes']))
-            self.assertTrue(all(row[1] == root_task.task_id for row in cursor.fetchall()) is not False)
-            cursor.execute("SELECT metadata->>'root_task_id' FROM factory.audit_log WHERE action='intake' AND task_id=%s",
-                           (result['nodes'][0]['task_id'],))
-            self.assertEqual(cursor.fetchone(), (root_task.task_id,))
+            # Every intake of a node has a receipt with its root, and the root is the same in all of them.
+            receipts = cursor.fetchall()
+            self.assertEqual(sorted(str(row[0]) for row in receipts), sorted(item['task_id'] for item in result['nodes']))
+            self.assertEqual(len(receipts), len(result['nodes']))
+            self.assertEqual({row[1] for row in receipts}, {root_task.task_id})
         with boundary.locked(), self.store._transaction() as cursor:
             state = boundary._load_native(cursor)
         self.assertEqual(sorted(state['bindings']), keys)

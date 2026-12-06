@@ -63,8 +63,8 @@ def build_node_intakes(workflow_root, root: Mapping[str, Any], m0_authority: Map
     """Bodies of the nodes of the compiled graph under `workflow_root`, one per node key.
 
     `root` is the accepted intake body of the root task. The handoff and the limits of a node
-    are those of the root at the head of the graph. `m0_authority` is one closed form with the
-    observation time of its record; a missing head receives the head of the graph.
+    are those of the root at the head of the graph. `m0_authority` is one closed form; in the
+    observed form the head is the head of the graph.
     """
     from .workflow import NativeWorkflowBoundary
 
@@ -81,7 +81,8 @@ def build_node_intakes(workflow_root, root: Mapping[str, Any], m0_authority: Map
             for name in HANDOFF_COMMITS:
                 body[section][name] = node["exact_head_sha"]
         authority = deepcopy(dict(m0_authority))
-        if authority.get("exact_head_sha") is None:
+        if "observed_at" in authority:
+            # The observed form names the head; the exception form is closed without it.
             authority["exact_head_sha"] = node["exact_head_sha"]
         body.update(
             contract_version=1,
