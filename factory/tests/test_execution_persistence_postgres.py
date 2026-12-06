@@ -984,6 +984,29 @@ class ExecutionPersistencePostgresTests(unittest.TestCase):
                 "SELECT stage FROM factory.execution_manifests WHERE run_id=%s", (run_id,)
             ).fetchone()[0]
 
+    def test_regular_worker_dispatch_exposes_its_result_for_the_acceptance(self):
+        import psycopg
+
+        dispatch, packet, _root, _lease, _attempt = self.regular_dispatch(
+            check="from pathlib import Path; "
+                  "assert Path('factory/src/main.py').read_text() == 'print(\"result\")\n'",
+        )
+        # The task has no current run after the finalize: the result of the last run stays readable by the
+        # runtime role, with the requirements that the acceptance covers.
+        results = self.runtime_store().task_results(packet.task_id)
+        self.assertEqual([(item["fence"], item["terminal_stage"]) for item in results], [(1, "completed")])
+        self.assertRegex(results[0]["workspace_result_digest"], r"^[0-9a-f]{64}$")
+        self.assertEqual(results[0]["acceptance_ids"], list(packet.acceptance_ids))
+        self.assertEqual(results[0]["exact_head_sha"], dispatch.outcome.result_head_sha)
+        with psycopg.connect(DATABASE_URL) as connection:
+            evidence = connection.execute(
+                "SELECT factory.workflow_prerequisite_evidence_v1(%s,%s,%s,%s,%s)",
+                (packet.task_id, packet.repository_id, "d" * 64, packet.authority.spec_digest,
+                 packet.authority.exact_head_sha),
+            ).fetchone()[0]
+        # A finished result without a verdict is stale evidence, never an acceptance.
+        self.assertEqual(json.loads(evidence), {"stale": True})
+
     def test_regular_worker_dispatch_completes_a_run_through_the_trusted_brokers(self):
         import subprocess
         dispatch, packet, root, lease, attempt = self.regular_dispatch(
@@ -6510,10 +6533,10 @@ class FreshClusterArtifactAttestorMigrationTests(unittest.TestCase):
             )
 
         migrations = discover_migrations()
-        if (len(migrations) != 32 or
-                [item.version for item in migrations] != list(range(1, 33)) or
+        if (len(migrations) != 33 or
+                [item.version for item in migrations] != list(range(1, 34)) or
                 migrations[14].name != "015_execution_canonical_persistence.sql"):
-            raise AssertionError("fresh-cluster test requires the complete current migration history 001..032")
+            raise AssertionError("fresh-cluster test requires the complete current migration history 001..033")
         with psycopg.connect(FRESH_CLUSTER_DATABASE_URL) as connection:
             with connection.cursor() as cursor:
                 cursor.execute("SELECT to_regnamespace('factory'),to_regrole('factory_artifact_attestor')")

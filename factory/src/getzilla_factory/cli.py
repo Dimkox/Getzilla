@@ -8,6 +8,7 @@ import uuid
 
 import httpx
 
+from .acceptance import DECISIONS
 from .settings import read_token_file
 
 
@@ -91,6 +92,14 @@ def main(argv: list[str] | None = None, *, worker_process=None) -> int:
     unkill = sub.add_parser("unkill")
     unkill.add_argument("scope_key")
     unkill.add_argument("reason")
+    accept = sub.add_parser("accept-node", help="accept one workflow node through the semantic path")
+    accept.add_argument("task_id")
+    accept.add_argument("--coordinator-token-file", required=True)
+    accept.add_argument("--validator-token-file", required=True)
+    accept.add_argument("--adjudicator-token-file", required=True)
+    accept.add_argument("--validator-id", required=True, help="identifier of the validator actor")
+    accept.add_argument("--note-file", required=True, help="what the person saw in the result")
+    accept.add_argument("--decision", choices=DECISIONS, default="pass")
     reconcile = sub.add_parser("reconcile")
     reconcile.add_argument("--limit", type=int, default=100)
     args = parser.parse_args(argv)
@@ -127,6 +136,31 @@ def main(argv: list[str] | None = None, *, worker_process=None) -> int:
         if not isinstance(worker_process, WorkerProcess):
             parser.error("run-worker requires trusted worker composition")
         return run_worker_foreground(worker_process)
+    if args.command == "accept-node":
+        from .acceptance import AcceptanceError, ROLES, accept_node
+        tokens = {role: read_token_file(Path(getattr(args, f"{role}_token_file"))) for role in ROLES}
+        key_namespace = uuid.uuid5(uuid.NAMESPACE_URL, "https://factory.local/acceptance/" + args.task_id)
+        with httpx.Client(transport=httpx.HTTPTransport(uds=args.socket), base_url="http://factory.local",
+                          timeout=30.0) as client:
+            def call(role, method, path, body, step):
+                headers = {"Authorization": f"Bearer {tokens[role]}",
+                           "Idempotency-Key": str(uuid.uuid5(key_namespace, step)),
+                           "X-Correlation-ID": "acceptance-" + args.task_id[:8]}
+                response = client.request(method, path, json=body, headers=headers)
+                if not response.is_success:
+                    raise AcceptanceError(f"{role} {path}: {response.status_code} {response.text[:300]}")
+                return response.json()
+            try:
+                outcome = accept_node(
+                    call, task_id=args.task_id,
+                    results=call("coordinator", "GET", f"/v1/tasks/{args.task_id}/results", None, "results"),
+                    note=Path(args.note_file).read_text(encoding="utf-8"), validator_id=args.validator_id,
+                    decision=args.decision)
+            except AcceptanceError as exc:
+                print(f"accept-node: {exc}", file=sys.stderr)
+                return 2
+        print(json.dumps(outcome, sort_keys=True, separators=(",", ":")))
+        return 0 if outcome["decision"] == "pass" else 1
     if args.token_file is None:
         parser.error('--token-file is required for Factory service commands')
     token = read_token_file(Path(args.token_file))

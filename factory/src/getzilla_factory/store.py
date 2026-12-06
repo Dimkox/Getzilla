@@ -3997,6 +3997,25 @@ class PostgresFactoryStore:
                 raise StoreError("requested workspace result digest mismatch")
             return {"result": result, "snapshot": snapshot, "packet": packet, "manifest": manifest}
 
+    def task_results(self, task_id: str) -> list[dict]:
+        """The results of the finished runs of one task, for the person who accepts the node."""
+        with self._transaction() as cursor:
+            cursor.execute("SET LOCAL statement_timeout='5s'")
+            cursor.execute(
+                "SELECT run_id,fence,workspace_result_digest,terminal_stage,exact_head_sha,created_at,"
+                "acceptance_ids FROM factory.workspace_results_of_task(%s)",
+                (task_id,),
+            )
+            return [
+                {
+                    "run_id": str(run_id), "fence": fence,
+                    "workspace_result_digest": digest.strip() if digest else None,
+                    "terminal_stage": stage, "exact_head_sha": head.strip() if head else None,
+                    "created_at": created, "acceptance_ids": list(acceptance or []),
+                }
+                for run_id, fence, digest, stage, head, created, acceptance in cursor.fetchall()
+            ]
+
     @staticmethod
     def _lock_capacity_for_run(cursor, run_id: str) -> bool:
         cursor.execute("SELECT factory.capacity_lock_run(%s)", (run_id,))
