@@ -1,7 +1,6 @@
 """Execute an explicitly configured, trusted local writer in its own Git worktree.
 
-This process engine does not grant Factory admission, OS confinement, model
-qualification or publication rights. Factory admission remains the caller's job.
+Factory admission, model qualification and publication remain with the caller.
 """
 from __future__ import annotations
 
@@ -16,6 +15,7 @@ import resource
 import signal
 import stat
 import subprocess
+import threading
 import time
 from typing import TYPE_CHECKING
 
@@ -25,6 +25,7 @@ from .workspace import WorkspaceSnapshotV1
 
 if TYPE_CHECKING:
     from .result_contracts import ResultEnvelopeV2
+    from .writer_confine import WriterConfine
 
 
 @dataclass(frozen=True)
@@ -39,9 +40,42 @@ class LocalWriterResult:
     run_identity: tuple[int, int]
 
 
+class WriterStop:
+    """The stop request of one run from outside the writer: one reason, the first one wins.
+
+    The launcher requests ``lease_lost`` when the renewal of the lease fails, and the worker
+    requests ``cancelled`` when its own stop event is set. The deadline of the packet is not a
+    request from outside: it ends the run through the same group termination and is recorded
+    as the reason ``deadline``.
+    """
+
+    _REASONS = frozenset({'lease_lost', 'cancelled'})
+
+    def __init__(self):
+        self._event = threading.Event()
+        self._lock = threading.Lock()
+        self.reason: str | None = None
+
+    def request(self, reason: str) -> bool:
+        """Request the stop with one reason. A later request changes nothing."""
+        if reason not in self._REASONS:
+            raise ValueError('writer stop reason must be "lease_lost" or "cancelled"')
+        with self._lock:
+            if self._event.is_set():
+                return False
+            self.reason = reason
+            self._event.set()
+            return True
+
+    @property
+    def triggered(self) -> bool:
+        return self._event.is_set()
+
+
 class LocalWriter:
     def __init__(self, repository: Path, runtime: Path, command: tuple[str, ...],
-                 checks: tuple[tuple[str, ...], ...], *, tcp_connect_ports: tuple[int, ...] | None = None):
+                 checks: tuple[tuple[str, ...], ...], *, tcp_connect_ports: tuple[int, ...] | None = None,
+                 confine: WriterConfine | None = None):
         if not command or not checks or any(not check for check in checks):
             raise ValueError('writer and verification commands are required')
         self.repository = Path(repository).resolve(strict=True)
@@ -52,6 +86,7 @@ class LocalWriter:
             from .local_network import validate_tcp_ports
             validate_tcp_ports(tcp_connect_ports)
         self.tcp_connect_ports = tcp_connect_ports
+        self.confine = confine
 
     @staticmethod
     def _git(root: Path, *args: str) -> bytes:
@@ -73,13 +108,20 @@ class LocalWriter:
             os.fsync(stream.fileno())
         os.replace(temporary, path)
 
-    def _process(self, command, workspace, run, phase, packet, deadline, input_file=None):
+    def _process(self, command, workspace, run, phase, packet, deadline, stop=None, input_file=None):
         if (not all(hasattr(os, name) for name in ('waitid', 'WNOWAIT', 'WEXITED', 'WNOHANG'))
                 or signal.getsignal(signal.SIGCHLD) != signal.SIG_DFL):
             raise ValueError('owned child wait identity is unavailable')
+        if stop is not None and stop.triggered:
+            # The run was stopped before this command could start: no process, no log.
+            return {'phase': phase, 'returncode': None, 'status': 'stopped', 'stop_reason': stop.reason}
         remaining = deadline - time.monotonic()
         if remaining <= 0:
-            return {'phase': phase, 'returncode': None, 'status': 'timeout'}
+            return {'phase': phase, 'returncode': None, 'status': 'timeout', 'stop_reason': 'deadline'}
+        if self.confine is not None:
+            from .writer_confine import WriterSpec
+
+            command = self.confine.command(WriterSpec(self.repository, workspace, run / 'home')) + command
         environment = {name: os.environ[name] for name in packet.capability_policy.environment_names
                        if name in {'PATH', 'LANG', 'LC_ALL', 'TZ'} and name in os.environ}
         environment.update(PATH=environment.get('PATH', os.defpath), HOME=str(run / 'home'),
@@ -100,10 +142,24 @@ class LocalWriter:
                                      start_new_session=True, close_fds=True, pass_fds=(),
                                      preexec_fn=child_limits)
             status = 'completed'
-            try:
-                code = child.wait(timeout=remaining)
-            except subprocess.TimeoutExpired:
-                status = 'timeout'
+            stop_reason = None
+            while True:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    status = 'timeout'
+                    stop_reason = 'deadline'
+                    break
+                try:
+                    code = child.wait(timeout=min(0.05, remaining))
+                    break
+                except subprocess.TimeoutExpired:
+                    if stop is not None and stop.triggered:
+                        # An outside stop ends the wait: the same group termination as a deadline
+                        # follows, so a stopped run leaves no live descendant behind.
+                        status = 'stopped'
+                        stop_reason = stop.reason
+                        break
+            if status != 'completed':
                 # The timed-out leader remains our unreaped child. WNOWAIT
                 # retains its PID through the final group signal, including
                 # when TERM already made it a zombie. A foreign reaper fails
@@ -122,10 +178,13 @@ class LocalWriter:
                     pass
                 # Reap only after the last signal to the owned group.
                 code = child.wait()
-        return {'phase': phase, 'returncode': code, 'status': status,
-                'log': log.name, 'log_sha256': hashlib.sha256(log.read_bytes()).hexdigest()}
+        result = {'phase': phase, 'returncode': code, 'status': status,
+                  'log': log.name, 'log_sha256': hashlib.sha256(log.read_bytes()).hexdigest()}
+        if stop_reason is not None:
+            result['stop_reason'] = stop_reason
+        return result
 
-    def run(self, packet: TaskPacketV1, prompt: str) -> LocalWriterResult:
+    def run(self, packet: TaskPacketV1, prompt: str, stop: WriterStop | None = None) -> LocalWriterResult:
         if os.name != 'posix' or packet.role != 'writer':
             raise ValueError('a Linux/POSIX writer packet is required')
         if not prompt or len(prompt.encode()) > 262144:
@@ -137,6 +196,8 @@ class LocalWriter:
         command_identity = [self.command, self.checks]
         if self.tcp_connect_ports is not None:
             command_identity.append({'tcp_connect_ports': self.tcp_connect_ports})
+        if self.confine is not None:
+            command_identity.append({'writer_confine': self.confine.identity})
         command_digest = hashlib.sha256(json.dumps(command_identity).encode()).hexdigest()
         self.runtime.mkdir(mode=0o700, parents=True, exist_ok=True)
         run = self.runtime / identity
@@ -165,17 +226,36 @@ class LocalWriter:
             task = run / 'task.json'
             self._save(task, {'packet': packet.to_dict(), 'prompt': prompt})
             with task.open('rb') as source:
-                invocation = self._process(self.command, workspace, run, 'writer', packet, deadline, source)
+                invocation = self._process(self.command, workspace, run, 'writer', packet, deadline, stop, source)
             checks = []
             status = 'writer_failed'
-            if invocation['returncode'] == 0 and invocation['status'] == 'completed':
+            if invocation['status'] == 'stopped':
+                status = 'stopped'
+            elif invocation['returncode'] == 0 and invocation['status'] == 'completed':
                 status = 'checks_passed'
                 for index, command in enumerate(self.checks):
-                    result = self._process(command, workspace, run, 'check-' + str(index), packet, deadline)
+                    result = self._process(command, workspace, run, 'check-' + str(index), packet, deadline, stop)
                     checks.append(result)
+                    if result['status'] == 'stopped':
+                        status = 'stopped'
+                        break
                     if result['returncode'] != 0 or result['status'] != 'completed':
                         status = 'checks_failed'
                         break
+            stop_reason = invocation.get('stop_reason')
+            if stop_reason is None:
+                stop_reason = next((item['stop_reason'] for item in checks if item.get('stop_reason')), None)
+            if status == 'stopped':
+                # A stopped run holds partial work and no result: the reason is the report, and the
+                # worktree stays in place for the quarantine that the caller performs. No patch file
+                # is written: a stopped run offers no result.
+                self._save(report, {'status': status, 'stop_reason': stop_reason,
+                                    'packet_digest': packet.packet_digest, 'command_digest': command_digest,
+                                    'prompt_sha256': hashlib.sha256(prompt.encode()).hexdigest(),
+                                    'input_head_sha': expected, 'result_head_sha': expected,
+                                    'writer': invocation, 'checks': checks})
+                return LocalWriterResult(status, packet.packet_digest, expected, expected,
+                                         patch, report, workspace, run_identity)
             self._git(workspace, 'add', '-A')
             names = self._git(workspace, 'diff', '--cached', '--name-only', '-z').decode().split('\0')
             allowed = packet.capability_policy.allowed_paths
@@ -201,13 +281,16 @@ class LocalWriter:
                 'result_head_sha': result_head, 'diff_digest': hashlib.sha256(diff).hexdigest(),
                 'diff_lines': len(diff.splitlines()), 'source': 'trusted_git_broker',
             })
-            self._save(report, {'status': status, 'qualification': 'review_required',
-                                'packet_digest': packet.packet_digest,
-                                'command_digest': command_digest,
-                                'prompt_sha256': hashlib.sha256(prompt.encode()).hexdigest(),
-                                'input_head_sha': expected, 'result_head_sha': result_head,
-                                'writer': invocation, 'checks': checks,
-                                'workspace_snapshot': snapshot.to_dict()})
+            saved = {'status': status, 'qualification': 'review_required',
+                     'packet_digest': packet.packet_digest,
+                     'command_digest': command_digest,
+                     'prompt_sha256': hashlib.sha256(prompt.encode()).hexdigest(),
+                     'input_head_sha': expected, 'result_head_sha': result_head,
+                     'writer': invocation, 'checks': checks,
+                     'workspace_snapshot': snapshot.to_dict()}
+            if stop_reason is not None:
+                saved['stop_reason'] = stop_reason
+            self._save(report, saved)
             return LocalWriterResult(
                 status, packet.packet_digest, expected, result_head, patch, report, workspace, run_identity
             )

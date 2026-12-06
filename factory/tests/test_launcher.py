@@ -345,6 +345,49 @@ class JanitorTests(TemporaryRoot):
             self.janitor.release(HANDLE, timeout_seconds=5.0)
         self.assertTrue(self.run.exists())
 
+    def test_a_stopped_run_is_quarantined_with_its_worktree_and_a_reason_record(self):
+        self.run.mkdir(mode=0o700, parents=True)
+        (self.run / "workspace").mkdir(mode=0o700)
+        (self.run / "result.json").write_text(json.dumps(
+            {"status": "stopped", "stop_reason": "lease_lost"}))
+        self.assertEqual(self.janitor.release(HANDLE, timeout_seconds=5.0),
+                         WorkspaceReleaseOutcome("quarantined"))
+        destination = self.root / "runs" / "quarantine" / self.run.name
+        info = destination.lstat()
+        self.assertTrue(stat.S_ISDIR(info.st_mode))
+        self.assertEqual(stat.S_IMODE(info.st_mode), 0o700)
+        self.assertFalse(self.run.exists())
+        # The worktree of the stopped run is kept verbatim: nothing prunes or rewrites it here.
+        self.assertTrue((destination / "workspace").is_dir())
+        self.assertTrue((destination / "result.json").is_file())
+        record = json.loads((destination / "quarantine.json").read_text())
+        self.assertEqual((record["reason"], record["task_id"], record["run_id"]),
+                         ("lease_lost", TASK, RUN))
+        # A repeated release finds nothing: the quarantined run is never touched twice.
+        self.assertEqual(self.janitor.release(HANDLE, timeout_seconds=5.0),
+                         WorkspaceReleaseOutcome("already_absent"))
+
+    def test_an_ordinary_failed_run_is_removed_and_no_quarantine_is_created(self):
+        self.report(status="writer_failed")
+        self.assertEqual(self.janitor.release(HANDLE, timeout_seconds=5.0),
+                         WorkspaceReleaseOutcome("released"))
+        self.assertFalse(self.run.exists())
+        self.assertFalse((self.root / "runs" / "quarantine").exists())
+
+    def test_a_quarantine_conflict_keeps_the_run_directory(self):
+        self.run.mkdir(mode=0o700, parents=True)
+        (self.run / "result.json").write_text(json.dumps(
+            {"status": "stopped", "stop_reason": "cancelled"}))
+        quarantine = self.root / "runs" / "quarantine"
+        quarantine.mkdir(mode=0o700)
+        destination = quarantine / self.run.name
+        destination.mkdir(mode=0o700)
+        (destination / "kept").write_text("earlier quarantine")
+        with self.assertRaisesRegex(WorkspaceError, "^workspace_quarantine_conflict$"):
+            self.janitor.release(HANDLE, timeout_seconds=5.0)
+        self.assertTrue(self.run.exists())
+        self.assertTrue((destination / "kept").is_file())
+
 
 class FakeWriter:
     """Writes the files of a finished run where ``LocalWriter`` puts them, without a child process."""
@@ -352,10 +395,13 @@ class FakeWriter:
     status = "checks_passed"
     commit = None
 
-    def __init__(self, repository, runtime, command, checks):
+    def __init__(self, repository, runtime, command, checks, confine=None):
+        # The launcher passes the confinement of the real writer; this fake starts no process.
+        self.confine = confine
         self.runtime = Path(runtime)
 
-    def run(self, packet, prompt):
+    def run(self, packet, prompt, stop=None):
+        # The fake starts no process, so an outside stop request cannot reach it.
         source = packet.authority.exact_head_sha
         head = self.commit if self.status == "checks_passed" and self.commit else source
         run = self.runtime / hashlib.sha256((packet.task_id + "\0" + packet.run_id).encode()).hexdigest()
@@ -432,6 +478,35 @@ class RenewalIntervalTests(TemporaryRoot):
         now = datetime.now(timezone.utc)
         self.assertEqual(renewal_seconds(replace(LEASE, expires_at=now - timedelta(seconds=1)), 100.0), 100.0)
         self.assertEqual(renewal_seconds(None, 100.0), 100.0)
+
+
+class PulseStopTests(unittest.TestCase):
+    """A failed renewal stops the writer through the stop request and ends the dispatch with its error."""
+
+    def test_a_failed_renewal_requests_the_lease_lost_stop_and_reraises_its_error(self):
+        import threading
+        from getzilla_factory.launcher import RENEWAL_STOP_SECONDS, _Pulse
+        from getzilla_factory.local_writer import WriterStop
+
+        stop = WriterStop()
+        pulse = _Pulse(Mock(side_effect=ConnectionError("lease lost")), 0.01, stop=stop)
+        entered = threading.Event()
+
+        def wait_for_the_stop():
+            deadline = time.monotonic() + 30
+            while not stop.triggered and time.monotonic() < deadline:
+                time.sleep(0.01)
+            entered.set()
+
+        watcher = threading.Thread(target=wait_for_the_stop)
+        watcher.start()
+        with self.assertRaises(ConnectionError):
+            # The error of the renewal is raised when the context ends, after the writer stopped.
+            with pulse:
+                entered.wait(30)
+        watcher.join(RENEWAL_STOP_SECONDS)
+        self.assertEqual(stop.reason, "lease_lost")
+        self.assertIsNone(pulse.lease)
 
 
 class IdleNoticeTests(unittest.TestCase):
@@ -632,7 +707,7 @@ class DispatchTests(TemporaryRoot):
 
         written = FakeWriter.run
 
-        def slow(inner, packet, prompt):
+        def slow(inner, packet, prompt, stop=None):
             time.sleep(0.3)
             return written(inner, packet, prompt)
 
@@ -650,7 +725,7 @@ class DispatchTests(TemporaryRoot):
         renew = Mock(return_value=LEASE)
         written = FakeWriter.run
 
-        def slow(inner, packet, prompt):
+        def slow(inner, packet, prompt, stop=None):
             time.sleep(0.4)
             return written(inner, packet, prompt)
 
@@ -659,6 +734,89 @@ class DispatchTests(TemporaryRoot):
             dispatch(EXECUTION, PACKET, renew)
         self.assertIsNone(dispatch.last_error)
         self.assertGreaterEqual(renew.call_count, 3)
+
+
+class WriterStopTests(TemporaryRoot):
+    """A run that an outside stop ended keeps its worktree: the janitor moves it to quarantine."""
+
+    def setUp(self):
+        super().setUp()
+        self.head = init_repository(self.root / "repo")
+        writer_script = (
+            "import os, time\nfrom pathlib import Path\n"
+            f"Path({str(self.root / 'leader.pid')!r}).write_text(str(os.getpid()))\n"
+            "time.sleep(5)\n"
+        )
+        profile = profile_data(self.root, writer=[sys.executable, "-c", writer_script],
+                               checks=[[sys.executable, "-c", "pass"]])
+        self.profile = load_worker_profile(write_profile(self.root, profile))
+        self.runtime = compose_trusted_runtime()
+        self.janitor = WorkspaceJanitor(self.profile.runtime_root, self.runtime.workspace,
+                                        repository=self.profile.repository_root)
+        self.service = Mock()
+        self.admit = Mock()
+        authority = {**valid_packet()["authority"], "exact_head_sha": self.head}
+        self.packet = TaskPacketV1.from_dict({**valid_packet(), "task_id": TASK, "run_id": RUN,
+                                              "authority": authority})
+        self.addCleanup(self._kill_leftovers)
+
+    def _kill_leftovers(self):
+        import signal
+        pid_file = self.root / "leader.pid"
+        if not pid_file.is_file():
+            return
+        try:
+            os.killpg(int(pid_file.read_text()), signal.SIGKILL)
+        except (ProcessLookupError, PermissionError, ValueError):
+            pass
+
+    def dispatch(self, **changes):
+        options = dict(service=self.service, actor=ACTOR, profile=self.profile, runtime=self.runtime,
+                       admit=self.admit, pulse_seconds=60, janitor=self.janitor)
+        options.update(changes)
+        return LocalWriterDispatch(**options)
+
+    def assert_quarantined(self, reason):
+        destination = self.profile.runtime_root / "quarantine" / self.janitor.run_directory(HANDLE).name
+        info = destination.lstat()
+        self.assertTrue(stat.S_ISDIR(info.st_mode))
+        self.assertEqual(stat.S_IMODE(info.st_mode), 0o700)
+        self.assertFalse(self.janitor.run_directory(HANDLE).exists())
+        report = json.loads((destination / "result.json").read_text())
+        self.assertEqual(report["status"], "stopped")
+        self.assertEqual(report["stop_reason"], reason)
+        record = json.loads((destination / "quarantine.json").read_text())
+        self.assertEqual((record["reason"], record["task_id"], record["run_id"]), (reason, TASK, RUN))
+        # The worktree of the stopped run is inside the quarantine, not pruned from the repository.
+        self.assertTrue((destination / "workspace").is_dir())
+        self.admit.assert_not_called()
+        self.assertEqual(git(self.root / "repo", "rev-parse", "-q", "--verify", REF), "")
+
+    def test_a_lost_lease_stops_the_writer_and_quarantines_the_worktree(self):
+        renew = Mock(side_effect=[LEASE, ConnectionError("lease lost")])
+        # The first pulse renewal fires after the writer process is up: the stop reaches a live group.
+        dispatch = self.dispatch(pulse_seconds=2.0)
+        dispatch(EXECUTION, self.packet, renew)
+        self.assertTrue(dispatch.last_error.startswith("ConnectionError"), dispatch.last_error)
+        self.assert_quarantined("lease_lost")
+        # The stopped writer leader is reaped: it did not survive the failed renewal.
+        leader = int((self.root / "leader.pid").read_text())
+        deadline = time.monotonic() + 5
+        while time.monotonic() < deadline and Path(f"/proc/{leader}").exists():
+            time.sleep(0.02)
+        self.assertFalse(Path(f"/proc/{leader}").exists())
+
+    def test_a_worker_stop_event_cancels_the_run_and_quarantines_the_worktree(self):
+        import threading
+        stop_event = threading.Event()
+        # The worker is asked to stop while the writer process is up, not before its launch.
+        timer = threading.Timer(1.0, stop_event.set)
+        timer.start()
+        dispatch = self.dispatch()
+        dispatch(EXECUTION, self.packet, Mock(return_value=LEASE), stop_event)
+        self.assertEqual(dispatch.last_error, "LauncherError: writer_stopped_cancelled")
+        self.assert_quarantined("cancelled")
+        timer.join()
 
 
 REPORT = (

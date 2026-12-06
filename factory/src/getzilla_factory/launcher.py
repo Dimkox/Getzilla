@@ -29,7 +29,7 @@ import httpx
 from .adapters import AdapterConformance, AdapterRegistry, TrustedExecutionProfile
 from .contracts import canonical_digest
 from .execution_contracts import ExecutionSelectionV1, TaskPacketV1
-from .local_writer import LocalWriter, local_result_envelope
+from .local_writer import LocalWriter, WriterStop, local_result_envelope
 from .models import Actor, ExecutionGrant, ExecutionStage, LeaseGrant
 from .pricing import PriceTableV1, price_table_digest
 from .settings import FactorySettings, SettingsError, read_private_file, read_token_file
@@ -42,6 +42,7 @@ from .workspace import (
     WorkspaceReleaseOutcome,
 )
 from .worker import WorkerProcess, compose_worker_from_environment
+from .writer_confine import BubblewrapConfine, WriterConfine
 
 PROFILE_KEYS = frozenset({
     "schema_version", "selection", "allowed_roles", "execution_eligible", "repository_root",
@@ -290,6 +291,8 @@ class WorkspaceJanitor:
 
     A run directory is removed only when its passed result commit has its ref, or when the run holds no
     passed result. A commit that cannot be anchored keeps its directory: the result is never dropped.
+    A run that an outside stop ended (``lease_lost``, ``cancelled``) is never removed: it moves to
+    ``<runtime root>/quarantine/<run identity>`` and stays there until an operator decides.
     """
 
     def __init__(self, runtime_root: Path, broker: TrustedWorkspaceBroker, *, repository: Path | None = None):
@@ -311,16 +314,48 @@ class WorkspaceJanitor:
         if remaining <= 0:
             raise TimeoutError("workspace release margin exhausted")
         forgotten = self.broker.release(handle, timeout_seconds=remaining)
-        status = "released" if removed or forgotten.status == "released" else "already_absent"
+        if removed == "quarantined":
+            status = "quarantined"
+        elif removed == "removed" or forgotten.status == "released":
+            status = "released"
+        else:
+            status = "already_absent"
         return WorkspaceReleaseOutcome(status)
 
-    def _anchor(self, run: Path, handle: WorkspaceHandle, deadline: float) -> None:
+    @staticmethod
+    def _report(run: Path) -> dict | None:
+        """The result report of a run, or None when the run holds no readable report."""
         try:
             report = json.loads((run / "result.json").read_bytes())
         except FileNotFoundError:
-            return
+            return None
         except (OSError, ValueError) as exc:
             raise WorkspaceError("workspace_result_unreadable") from exc
+        return report if isinstance(report, dict) else None
+
+    def _quarantine(self, run: Path, handle: WorkspaceHandle, report: dict) -> None:
+        """Move a run that an outside stop ended to quarantine: the worktree is kept for the operator."""
+        target = self.runtime_root / "quarantine"
+        destination = target / run.name
+        if destination.exists():
+            # The identity is already quarantined: the run stays in place and nothing is overwritten.
+            raise WorkspaceError("workspace_quarantine_conflict")
+        try:
+            target.mkdir(mode=0o700, parents=True, exist_ok=True)
+            os.rename(run, destination)
+        except OSError as exc:
+            raise WorkspaceError("workspace_quarantine_failed") from exc
+        os.chmod(destination, 0o700)
+        record = {"reason": report.get("stop_reason"), "task_id": handle.task_id, "run_id": handle.run_id,
+                  "quarantined_at": datetime.now(timezone.utc).isoformat()}
+        try:
+            descriptor = os.open(destination / "quarantine.json", os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+            with os.fdopen(descriptor, "w", encoding="utf-8") as stream:
+                json.dump(record, stream, sort_keys=True)
+        except OSError as exc:
+            raise WorkspaceError("workspace_quarantine_failed") from exc
+
+    def _anchor(self, report, handle: WorkspaceHandle, deadline: float) -> None:
         if not isinstance(report, dict) or report.get("status") != "checks_passed":
             return
         head = report.get("result_head_sha")
@@ -338,16 +373,20 @@ class WorkspaceJanitor:
                 raise TimeoutError("workspace release margin exhausted")
             anchor_result(self.repository, handle.task_id, handle.run_id, head)
 
-    def _remove(self, run: Path, handle: WorkspaceHandle, deadline: float) -> bool:
+    def _remove(self, run: Path, handle: WorkspaceHandle, deadline: float) -> str:
         try:
             info = run.lstat()
         except FileNotFoundError:
-            return False
+            return "absent"
         except OSError as exc:
             raise WorkspaceError("workspace_root_unavailable") from exc
         if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.geteuid():
             raise WorkspaceError("workspace_root_changed")
-        self._anchor(run, handle, deadline)
+        report = self._report(run)
+        if isinstance(report, dict) and report.get("status") == "stopped":
+            self._quarantine(run, handle, report)
+            return "quarantined"
+        self._anchor(report, handle, deadline)
         # A Git worktree is removed through Git first, so that the repository keeps no stale record.
         workspace = run / "workspace"
         if self.repository is not None and workspace.exists():
@@ -365,16 +404,22 @@ class WorkspaceJanitor:
             pass
         except OSError as exc:
             raise WorkspaceError("workspace_cleanup_failed") from exc
-        return True
+        return "removed"
 
 
 class _Pulse:
-    """Renew the lease while the writer runs. A renewal that fails stops the pulse; the store fences the run."""
+    """Renew the lease while the writer runs.
 
-    def __init__(self, renew: Callable[[], LeaseGrant], seconds: float):
+    A renewal that fails stops the pulse, requests the ``lease_lost`` stop of the writer and
+    carries its error to the main thread: the store fences a run whose lease is gone.
+    """
+
+    def __init__(self, renew: Callable[[], LeaseGrant], seconds: float, stop: WriterStop | None = None):
         self.renew = renew
         self.seconds = seconds
+        self.stop = stop
         self.lease: LeaseGrant | None = None
+        self.error: Exception | None = None
         self._stop = threading.Event()
         self._thread = threading.Thread(target=self._loop, daemon=True)
 
@@ -382,7 +427,11 @@ class _Pulse:
         while not self._stop.wait(self.seconds):
             try:
                 self.lease = self.renew()
-            except Exception:
+            except Exception as exc:
+                # The lease may already be lost: the writer must not outlive it.
+                self.error = exc
+                if self.stop is not None:
+                    self.stop.request("lease_lost")
                 return
             self.seconds = renewal_seconds(self.lease, self.seconds)
 
@@ -396,6 +445,9 @@ class _Pulse:
         self._thread.join(RENEWAL_STOP_SECONDS)
         if self._thread.is_alive():
             raise TimeoutError("lease renewal did not stop")
+        if self.error is not None:
+            # The writer was stopped on the failed renewal: the dispatch ends with that error.
+            raise self.error
         return False
 
 
@@ -420,6 +472,7 @@ class LocalWriterDispatch:
         admit: Callable[[LeaseGrant, object], None],
         pulse_seconds: float,
         janitor: WorkspaceJanitor,
+        confine: WriterConfine | None = None,
     ):
         self.service = service
         self.actor = actor
@@ -428,21 +481,32 @@ class LocalWriterDispatch:
         self.admit = admit
         self.pulse_seconds = pulse_seconds
         self.janitor = janitor
+        self.confine = confine
         if "task:budget" not in actor.scopes:
             # The usage fact of a run is recorded under this scope; the store completes no run without it.
             raise LauncherError("worker_budget_scope_required")
         self.last_error: str | None = None
 
-    def __call__(self, grant: ExecutionGrant, packet: TaskPacketV1, renew: Callable[[], LeaseGrant]) -> None:
+    def __call__(self, grant: ExecutionGrant, packet: TaskPacketV1, renew: Callable[[], LeaseGrant],
+                 stop_event: threading.Event | None = None) -> None:
         self.last_error = None
         try:
-            self._dispatch(grant, packet, renew)
+            self._dispatch(grant, packet, renew, stop_event)
         except Exception as exc:
             # The run stays claimed: when the lease ends, recovery terminalizes it and removes the workspace.
             self.last_error = f"{type(exc).__name__}: {exc}"[:300]
             print(f"factory worker: dispatch failed: {self.last_error}", file=sys.stderr)
 
-    def _dispatch(self, grant: ExecutionGrant, packet: TaskPacketV1, renew: Callable[[], LeaseGrant]):
+    @staticmethod
+    def _follow(stop_event: threading.Event, stop: WriterStop, finished: threading.Event) -> None:
+        # The worker asked to stop: the writer of a run must not outlive the worker that owns it.
+        while not finished.is_set():
+            if stop_event.wait(0.25):
+                stop.request("cancelled")
+                return
+
+    def _dispatch(self, grant: ExecutionGrant, packet: TaskPacketV1, renew: Callable[[], LeaseGrant],
+                  stop_event: threading.Event | None = None):
         lease = grant.lease
         command = str(uuid4())
         handle = WorkspaceHandle(packet.task_id, packet.run_id, packet.workspace_handle)
@@ -453,12 +517,33 @@ class LocalWriterDispatch:
             correlation_id=command,
         )
         lease = renew()
-        with _Pulse(renew, renewal_seconds(lease, self.pulse_seconds)) as pulse:
-            writer = LocalWriter(
-                self.profile.repository_root, self.profile.runtime_root,
-                self.profile.writer, self.profile.checks,
-            )
-            result = writer.run(packet, self.profile.prompt)
+        stop = WriterStop()
+        finished = threading.Event()
+        watcher = None
+        if stop_event is not None:
+            watcher = threading.Thread(target=self._follow, args=(stop_event, stop, finished), daemon=True)
+            watcher.start()
+        try:
+            with _Pulse(renew, renewal_seconds(lease, self.pulse_seconds), stop=stop) as pulse:
+                writer = LocalWriter(
+                    self.profile.repository_root, self.profile.runtime_root,
+                    self.profile.writer, self.profile.checks, confine=self.confine,
+                )
+                result = writer.run(packet, self.profile.prompt, stop=stop)
+        except Exception:
+            if stop.triggered:
+                # A stopped writer keeps its worktree: the janitor moves the run to quarantine, and
+                # only a decision of an operator removes it.
+                self.janitor.release(handle, timeout_seconds=RELEASE_TIMEOUT_SECONDS)
+            raise
+        finally:
+            finished.set()
+            if watcher is not None:
+                watcher.join(1.0)
+        if stop.triggered:
+            # The run ended because of an outside stop: the result is never offered to Factory.
+            self.janitor.release(handle, timeout_seconds=RELEASE_TIMEOUT_SECONDS)
+            raise LauncherError("writer_stopped_" + (stop.reason or "cancelled"))
         # The result commit gets its ref before anything else can fail or end this process.
         anchored = None
         if result.status == "checks_passed" and result.result_head_sha != result.input_head_sha:
@@ -596,6 +681,17 @@ def _worker_actor(settings: FactorySettings) -> tuple[dict[str, Actor], Actor, P
     return {actor.actor_id: actor for actor in actors.values()}, worker, Path(token_file), token
 
 
+def configured_writer_confine(value: str) -> WriterConfine | None:
+    if not value:
+        return None
+    if value != 'bubblewrap':
+        raise LauncherError('worker_isolation_invalid')
+    try:
+        return BubblewrapConfine()
+    except ValueError as exc:
+        raise LauncherError('worker_isolation_unavailable') from exc
+
+
 def worker_from_environment() -> WorkerProcess:
     """Compose the regular worker from the environment, or refuse before a cycle runs.
 
@@ -611,6 +707,7 @@ def worker_from_environment() -> WorkerProcess:
     settings = FactorySettings.from_environment()
     if not settings.worker_id:
         raise LauncherError("worker_not_configured")
+    confine = configured_writer_confine(os.environ.get('FACTORY_WORKER_ISOLATION', ''))
     profile_path = os.environ.get("FACTORY_WORKER_PROFILE_FILE", "")
     workflow_root = os.environ.get("FACTORY_WORKER_WORKFLOW_ROOT", "")
     if not profile_path or not Path(profile_path).is_absolute():
@@ -657,7 +754,7 @@ def worker_from_environment() -> WorkerProcess:
     )
     dispatch = LocalWriterDispatch(
         service, actor=worker, profile=profile, runtime=runtime, admit=ResultPoster(client, token),
-        pulse_seconds=max(1.0, settings.worker_lease_seconds / 3), janitor=janitor,
+        pulse_seconds=max(1.0, settings.worker_lease_seconds / 3), janitor=janitor, confine=confine,
     )
     return compose_worker_from_environment(
         settings, service, actors=actors, dispatch=dispatch, workspace_releaser=janitor,
