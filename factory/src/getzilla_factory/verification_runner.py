@@ -4,8 +4,11 @@ Drives the existing semantic subject flow -- publish the exact candidate,
 assign an independent validator session, submit the session's evidence and
 adjudicate deterministically -- so a broken primary scenario is rejected even
 when the deterministic unit suite is green, and self-approval never satisfies
-independence. The verifier session cannot mutate the candidate: evidence is
-bound to the exact published subject digest by the existing semantic path.
+independence. The verifier session actor arrives from composition with its own
+authorities; the runner never mints it. Evidence is bound to the exact
+published subject digest, so the verifier session cannot mutate the candidate,
+and session keys carry the verifier identity digest, so a second verifier on
+the same result neither collides with nor replays the first session.
 """
 
 from __future__ import annotations
@@ -28,6 +31,7 @@ from .semantic_contracts import (
 
 
 CHECK_STATUSES = frozenset({"proven", "unproven", "contradicted"})
+VALIDATOR_SCOPE = "semantic:validate"
 
 
 class VerificationStaleError(ContractError):
@@ -53,14 +57,34 @@ class VerificationCheckV1:
 CheckProvider = Callable[[SemanticSubjectV1], Sequence[VerificationCheckV1]]
 
 
-def _run_key(workspace_result_digest: str, validation_inputs_digest: str, stage: str) -> str:
-    # Deterministic idempotency keys: retrying the same verification run must
-    # not create duplicate subjects, assignments, evidence sets or verdicts.
+def _publication_key(workspace_result_digest: str, validation_inputs_digest: str) -> str:
+    # The subject does not depend on the verifier, so its publication key stays
+    # keyed by the candidate and the specification only; retrying the same run
+    # must not create duplicate subjects.
+    return canonical_digest(
+        {
+            "contract": "adaptive-factory.verification-run/v1",
+            "workspace_result_digest": workspace_result_digest,
+            "validation_inputs_digest": validation_inputs_digest,
+        }
+    )
+
+
+def _session_key(
+    workspace_result_digest: str,
+    validation_inputs_digest: str,
+    verifier_digest: str,
+    stage: str,
+) -> str:
+    # Assignment, evidence and adjudication keys include the verifier identity
+    # digest: a second verifier on the same result must not collide with, or
+    # replay, the first verifier's session keys.
     return canonical_digest(
         {
             "contract": f"adaptive-factory.verification-{stage}/v1",
             "workspace_result_digest": workspace_result_digest,
             "validation_inputs_digest": validation_inputs_digest,
+            "verifier": verifier_digest,
         }
     )
 
@@ -69,8 +93,9 @@ class VerificationRunner:
     """Chooses applicable checks by the original criteria and adjudicates them.
 
     The runner drives the coordinator, validator and adjudicator commands of
-    the existing semantic path; the verifier session is a separate actor with
-    the minimal capability set, never the original writer.
+    the existing semantic path. The verifier session is composed externally:
+    its actor must carry the verifier identity, hold only the validation
+    capability, and be distinct from both the coordinator and the adjudicator.
     """
 
     def __init__(
@@ -78,6 +103,7 @@ class VerificationRunner:
         service,
         *,
         verifier: ValidatorIdentityV1,
+        validator_actor: Actor,
         check_provider: CheckProvider,
         adjudicator_actor: Actor,
     ) -> None:
@@ -86,14 +112,25 @@ class VerificationRunner:
             if isinstance(verifier, ValidatorIdentityV1)
             else ValidatorIdentityV1.from_dict(verifier)
         )
+        if not isinstance(validator_actor, Actor):
+            raise ContractError("verification_validator_actor_type")
         if not isinstance(adjudicator_actor, Actor):
             raise ContractError("verification_adjudicator_actor_invalid")
+        if validator_actor.actor_id != verifier_value.validator_id:
+            raise ContractError("verification_validator_actor_identity")
+        if VALIDATOR_SCOPE not in validator_actor.scopes:
+            raise ContractError("verification_validator_actor_capability")
+        if validator_actor.actor_id == adjudicator_actor.actor_id:
+            raise ContractError("verification_validator_actor_conflict")
         self.service = service
         self.verifier = verifier_value
+        self.validator_actor = validator_actor
         self.check_provider = check_provider
         self.adjudicator_actor = adjudicator_actor
 
     def verify(self, execution_result, specification, *, actor: Actor) -> SemanticVerdictV1:
+        if self.validator_actor.actor_id == actor.actor_id:
+            raise ContractError("verification_validator_actor_conflict")
         if not isinstance(execution_result, WorkspaceResultV1):
             raise ContractError("verification_result_type")
         inputs = (
@@ -109,8 +146,8 @@ class VerificationRunner:
             execution_result.workspace_result_digest,
             inputs,
             actor=actor,
-            idempotency_key=_run_key(
-                execution_result.workspace_result_digest, inputs.digest, "run"
+            idempotency_key=_publication_key(
+                execution_result.workspace_result_digest, inputs.digest
             ),
         )
         subject = record.subject
@@ -123,15 +160,12 @@ class VerificationRunner:
             subject.digest,
             self.verifier,
             actor=actor,
-            idempotency_key=_run_key(
-                execution_result.workspace_result_digest, inputs.digest, "assignment"
+            idempotency_key=_session_key(
+                execution_result.workspace_result_digest,
+                inputs.digest,
+                self.verifier.digest,
+                "assignment",
             ),
-        )
-        validator_actor = Actor(
-            self.verifier.validator_id,
-            "validator",
-            frozenset({"semantic:validate"}),
-            actor.repositories,
         )
         checks = self._session_checks(subject)
         coverage = self._coverage(subject, checks)
@@ -142,17 +176,23 @@ class VerificationRunner:
             assignment["assignment_digest"],
             findings,
             coverage,
-            actor=validator_actor,
-            idempotency_key=_run_key(
-                execution_result.workspace_result_digest, inputs.digest, "evidence"
+            actor=self.validator_actor,
+            idempotency_key=_session_key(
+                execution_result.workspace_result_digest,
+                inputs.digest,
+                self.verifier.digest,
+                "evidence",
             ),
         )
         verdict_record = self.service.adjudicate_semantic_subject(
             task_id,
             subject.digest,
             actor=self.adjudicator_actor,
-            idempotency_key=_run_key(
-                execution_result.workspace_result_digest, inputs.digest, "adjudication"
+            idempotency_key=_session_key(
+                execution_result.workspace_result_digest,
+                inputs.digest,
+                self.verifier.digest,
+                "adjudication",
             ),
         )
         verdict = SemanticVerdictV1.from_dict(verdict_record["verdict"])

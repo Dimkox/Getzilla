@@ -5,7 +5,8 @@ assign an independent validator session, submit the session's evidence and
 adjudicate deterministically -- so that a broken primary scenario is rejected
 even when the deterministic unit suite is green, self-approval never satisfies
 the independence requirement, a stale revision is refused, and the verifier
-session cannot mutate the candidate.
+session cannot mutate the candidate. The verifier session actor is composed
+outside the runner and session keys carry the verifier identity digest.
 """
 
 from copy import deepcopy
@@ -181,6 +182,12 @@ def runner_fixture():
         result=result,
         specification=SemanticValidationInputsV1.from_dict(inputs),
         verifier=verifier,
+        validator_actor=Actor(
+            "verifier-1",
+            "validator",
+            frozenset({"semantic:validate"}),
+            frozenset({REPOSITORY_ID}),
+        ),
         coordinator_actor=Actor(
             "verification-coordinator",
             "operator",
@@ -229,6 +236,7 @@ class VerificationRunnerTests(unittest.TestCase):
         runner = VerificationRunner(
             fixture.service,
             verifier=fixture.verifier,
+            validator_actor=fixture.validator_actor,
             check_provider=lambda subject: verifier_checks(fixture.verifier, subject),
             adjudicator_actor=fixture.adjudicator_actor,
         )
@@ -259,6 +267,12 @@ class VerificationRunnerTests(unittest.TestCase):
         same_writer = VerificationRunner(
             fixture.service,
             verifier=ValidatorIdentityV1.from_dict(verifier_identity(validator_id="writer-01")),
+            validator_actor=Actor(
+                "writer-01",
+                "validator",
+                frozenset({"semantic:validate"}),
+                frozenset({REPOSITORY_ID}),
+            ),
             check_provider=writer_session,
             adjudicator_actor=fixture.adjudicator_actor,
         )
@@ -270,6 +284,7 @@ class VerificationRunnerTests(unittest.TestCase):
         same_context = VerificationRunner(
             fixture.service,
             verifier=ValidatorIdentityV1.from_dict(verifier_identity(context_digest="d" * 64)),
+            validator_actor=fixture.validator_actor,
             check_provider=writer_session,
             adjudicator_actor=fixture.adjudicator_actor,
         )
@@ -287,6 +302,7 @@ class VerificationRunnerTests(unittest.TestCase):
         runner = VerificationRunner(
             fixture.service,
             verifier=fixture.verifier,
+            validator_actor=fixture.validator_actor,
             check_provider=lambda subject: verifier_checks(fixture.verifier, subject),
             adjudicator_actor=fixture.adjudicator_actor,
         )
@@ -313,6 +329,7 @@ class VerificationRunnerTests(unittest.TestCase):
         runner = VerificationRunner(
             fixture.service,
             verifier=fixture.verifier,
+            validator_actor=fixture.validator_actor,
             check_provider=mutating_session,
             adjudicator_actor=fixture.adjudicator_actor,
         )
@@ -333,13 +350,15 @@ class VerificationRunnerTests(unittest.TestCase):
 class VerifierCompositionTests(unittest.TestCase):
     """The verifier session actor is composed outside the runner (review 10940)."""
 
-    def composed(self, fixture, validator_actor, verifier=None):
+    def composed(self, fixture, validator_actor, verifier=None, adjudicator_actor=None):
         return VerificationRunner(
             fixture.service,
             verifier=verifier if verifier is not None else fixture.verifier,
             validator_actor=validator_actor,
             check_provider=lambda subject: (),
-            adjudicator_actor=fixture.adjudicator_actor,
+            adjudicator_actor=(
+                adjudicator_actor if adjudicator_actor is not None else fixture.adjudicator_actor
+            ),
         )
 
     def test_verifier_actor_identity_is_exact(self):
@@ -398,18 +417,14 @@ class VerifierCompositionTests(unittest.TestCase):
         self.assertIsNone(fixture.coordinator.published)
 
         with self.assertRaises(ContractError) as adjudicator_conflict:
-            VerificationRunner(
-                fixture.service,
-                verifier=ValidatorIdentityV1.from_dict(verifier_identity(validator_id="same-person")),
-                validator_actor=Actor(
-                    "same-person",
-                    "validator",
-                    frozenset({"semantic:validate"}),
-                    frozenset({REPOSITORY_ID}),
+            self.composed(
+                fixture,
+                same_person_validator,
+                verifier=ValidatorIdentityV1.from_dict(
+                    verifier_identity(validator_id="verifier-1", context_digest="1" * 64)
                 ),
-                check_provider=lambda subject: (),
                 adjudicator_actor=Actor(
-                    "same-person",
+                    "verifier-1",
                     "adjudicator",
                     frozenset({"semantic:adjudicate"}),
                     frozenset({REPOSITORY_ID}),
@@ -430,6 +445,7 @@ class TwoVerifierTests(unittest.TestCase):
         runner_a = VerificationRunner(
             fixture.service,
             verifier=verifier_a,
+            validator_actor=fixture.validator_actor,
             check_provider=lambda subject: verifier_checks(verifier_a, subject),
             adjudicator_actor=fixture.adjudicator_actor,
         )
@@ -439,6 +455,12 @@ class TwoVerifierTests(unittest.TestCase):
         runner_b = VerificationRunner(
             fixture.service,
             verifier=verifier_b,
+            validator_actor=Actor(
+                "verifier-2",
+                "validator",
+                frozenset({"semantic:validate"}),
+                frozenset({REPOSITORY_ID}),
+            ),
             check_provider=lambda subject: verifier_checks(verifier_b, subject),
             adjudicator_actor=fixture.adjudicator_actor,
         )
