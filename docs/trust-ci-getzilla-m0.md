@@ -29,8 +29,38 @@ stack is an owner step.
   `exact_head_sha`, `revoked_at IS NULL`, and `check_name =
   'adaptive-trust-ci/verified@' || left(policy_digest, 12)`. The intake payload
   itself must be 0–300 seconds old at intake time (`contracts.py`
-  `M0AuthorityV1`). Nobody in production code INSERTs that row; the write path
-  below makes it an explicit, least-privilege command.
+  `M0AuthorityV1`). The write path below makes the INSERT an explicit,
+  least-privilege act that only follows evidence the GitHub API itself produced.
+
+## How an M0 observation gets written
+
+The evidence chain is enforced in code (`trust-ci/src/adaptive_trust_ci/m0_observation.py`):
+before any row is written, a check-run response must show the configured Trust
+CI App (`app.id == TRUST_CI_GITHUB_APP_ID`), the deployed policy-epoch name,
+the exact head SHA, and `conclusion == "success"`, for the exact repository.
+`evidence_digest` stores the SHA-256 of that API response: the raw HTTP body
+for the CLI path, its canonical JSON for the worker path. Operator-supplied
+files never become evidence.
+
+Preferred path — automatic, no human step. When the owner configures
+`TRUST_CI_M0_DATABASE_URL` in the worker environment, the worker appends the
+observation right after it publishes a successful App-owned check run, using
+the completion response it just received from the GitHub API as the evidence.
+Failures to record never invalidate an already published check; the worker
+prints `M0 observation not recorded: ...` and the operator can repair with the
+command below. This needs the owner to provision the INSERT-only role and the
+network path from the worker to the Factory database — see the role step and
+`trust-ci/env/worker.env.example`.
+
+Fallback path — operator command. `adaptive-trust-ci record-observation`
+fetches the check runs for the exact SHA from the GitHub API itself (a read
+token in `TRUST_CI_GITHUB_TOKEN`, the App id in `TRUST_CI_GITHUB_APP_ID`),
+re-verifies the same four facts, and only then writes. It prints `recorded`,
+`check_name`, `policy_digest`, `evidence_digest` and the check-run identity.
+It is idempotent (`recorded: false` when the exact row already exists) and
+refuses rows the table or intake would reject: wrong-length or non-hex SHA,
+future `observed_at`, repository outside the deployed policy, a check name
+with a foreign status context.
 
 ## Restore and run on claw (owner)
 
@@ -133,7 +163,7 @@ Order of operations:
    `trust-ci/README.md` "GitHub configuration" — `branch-protect` reads the
    effective protection back and fails closed).
 
-## Write the M0 observation (owner)
+## M0 observation role and runs (owner)
 
 One-time role grant on the Factory database. The command runs against the
 Factory PostgreSQL instance, creates the `m0_observer` login role with exactly
@@ -155,34 +185,49 @@ WHERE grantee = 'm0_observer' AND table_schema = 'factory';
 -- expect exactly one row: INSERT | m0_authority_observations
 ```
 
-Per observation, immediately before starting the intake that consumes it
-(remember the 300-second intake window):
+Then choose the write path:
 
-```bash
-# 1. Save the evidence: the check-run API response for the exact head SHA.
-gh api repos/Dimkox/Getzilla/commits/<sha>/check-runs > /tmp/check-runs-<sha>.json
+* Automatic: add `TRUST_CI_M0_DATABASE_URL` to the worker environment
+  (placeholder in `trust-ci/env/worker.env.example`) and give the worker
+  network reachability to the Factory database. From then on every published
+  success records its own observation.
+* Fallback, per observation, immediately before the intake that consumes it
+  (remember the 300-second intake window):
 
-# 2. Record one observation row (idempotent: a repeated run keeps the first row).
-TRUST_CI_M0_DATABASE_URL=postgresql://m0_observer:<password>@<factory-db-host>/<factory-db> \
-adaptive-trust-ci record-observation \
-  --repository Dimkox/Getzilla \
-  --head-sha <40-hex head sha> \
-  --issuer <operator identity> \
-  --policy runtime/policy.json \
-  --evidence /tmp/check-runs-<sha>.json
-```
+  ```bash
+  TRUST_CI_M0_DATABASE_URL=postgresql://m0_observer:<password>@<factory-db-host>/<factory-db> \
+  TRUST_CI_GITHUB_TOKEN=<read token> \
+  TRUST_CI_GITHUB_APP_ID=<Trust CI app id> \
+  adaptive-trust-ci record-observation \
+    --repository Dimkox/Getzilla \
+    --head-sha <40-hex head sha> \
+    --issuer <operator identity> \
+    --policy runtime/policy.json
+  ```
 
-The command resolves the deployed policy, prints `check_name` and
-`policy_digest`, stores `sha256(evidence file)` as `evidence_digest`, normalizes
-an uppercase SHA to lowercase, and refuses rows the table or intake would reject
-(wrong-length or non-hex SHA, future `observed_at`, repository outside the
-deployed policy, a check name with a foreign status context). `recorded: false`
-means the exact row already exists. The command is INSERT-only by construction;
-revocation and deletion stay with the database owner.
+  Run it from a context that has the Trust CI code and `psycopg` available —
+  for example a checkout with `PYTHONPATH=trust-ci/src`; reaching both the
+  GitHub API and the Factory database from that context is an owner network
+  decision.
 
-Run it from a context that has the Trust CI code and `psycopg` available — for
-example a checkout with `PYTHONPATH=trust-ci/src`; reaching the Factory database
-from that context is an owner network decision.
+## Why M0 is not independent on claw (yet)
+
+Trust CI runs on claw, and on claw the coding agents hold root: the GitHub App
+private key, the CI signing key and the trust store all live on that host.
+Any writer with host root can publish a green App-owned check run, so today an
+M0 observation proves "the claw Trust CI stack concluded success", not an
+independent statement from a party outside the agent boundary. Full
+independence requires moving the Trust CI control plane — keys included — to
+a separate, closed host that agents cannot reach.
+
+Until that move happens, the honest mechanism for L5 admission runs is a
+one-off bootstrap exception, not a self-issued observation:
+`factory.m0_bootstrap_exceptions` (the `bootstrap_exception` form of the M0
+authority contract, action `task:intake`) is granted by the Factory database
+owner against a recorded human approval, with an explicit expiry, for one
+exact run. An exception says "a human accepted the risk for this run"; an M0
+observation recorded under the claw topology does not yet say what it will say
+after the closed-host move.
 
 ## Owner steps, in order
 
@@ -191,19 +236,23 @@ from that context is an owner network decision.
 2. Deploy the Getzilla policy profile with real digests and the supply-chain
    release flow; restart the stack.
 3. Run `trust-ci/ops/m0_observer_role.sql` on the Factory database.
-4. Open a disposable PR; confirm the App-owned Check Run with the exact epoch
+4. Decide the M0 write path: provision `TRUST_CI_M0_DATABASE_URL` for the
+   worker (automatic), or keep the `record-observation` fallback per run.
+5. Open a disposable PR; confirm the App-owned Check Run with the exact epoch
    name (step 7); verify a signed attestation offline.
-5. Configure branch protection with the exact context and App id (step 8).
-6. For a real M0 intake: verify the check run, run `record-observation`, start
-   intake within 300 seconds.
+6. Configure branch protection with the exact context and App id (step 8).
+7. For a real M0 intake: verify the check run, ensure the observation exists
+   (automatic recording or `record-observation`), start intake within
+   300 seconds.
 
 ## Boundaries
 
 * Nothing in the linked pull request was executed against claw, GitHub or the
   Factory database; no key was created, moved or requested; the trust store was
-  not modified.
+  not modified; the approved `m0_observer` role definition is unchanged.
 * The pull request contains no Factory changes: no migration, no schema or role
   change, no change to `factory_runtime`.
 * Open owner questions: reconcile the stale systemd unit with the actual
   compose project and overlay; add the standing "port 18080 has no listener"
-  guard requested in issue #766 (host-level, not compose).
+  guard requested in issue #766 (host-level, not compose); plan the closed-host
+  move that would make M0 observations independent.

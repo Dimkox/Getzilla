@@ -5051,6 +5051,7 @@
         "trust-ci/src/adaptive_trust_ci/http_response.py",
         "trust-ci/src/adaptive_trust_ci/github_app.py",
         "trust-ci/src/adaptive_trust_ci/lookup.py",
+        "trust-ci/src/adaptive_trust_ci/m0_observation.py",
         "trust-ci/src/adaptive_trust_ci/models.py",
         "trust-ci/src/adaptive_trust_ci/onboarding.py",
         "trust-ci/src/adaptive_trust_ci/policy.py",

@@ -1,16 +1,13 @@
 from __future__ import annotations
 
 import argparse
-import hashlib
 import json
 import os
-import re
 import sys
 import urllib.error
+import urllib.parse
 import urllib.request
-import uuid
 from contextlib import closing, nullcontext
-from datetime import datetime
 from pathlib import Path
 
 
@@ -45,16 +42,12 @@ def build_parser() -> argparse.ArgumentParser:
 
     observation = sub.add_parser(
         'record-observation',
-        help='Record one M0 authority observation row for Factory intake',
+        help='Verify the App-owned check run via the GitHub API and record one M0 observation',
     )
     observation.add_argument('--repository', required=True)
     observation.add_argument('--head-sha', required=True)
     observation.add_argument(
         '--issuer', required=True, help='Identity recording the observation, for example the operator account'
-    )
-    observation.add_argument(
-        '--evidence', required=True, type=Path,
-        help='Evidence file (for example the saved check-run response); its SHA-256 digest is stored as evidence_digest',
     )
     observation.add_argument('--policy', type=Path, help='Deployed policy file; defaults to TRUST_CI_POLICY_PATH')
     observation.add_argument('--observed-at', help='ISO-8601 observation time with timezone; defaults to now')
@@ -223,25 +216,55 @@ def main(argv: list[str] | None = None) -> int:
         return _doctor()
 
     if args.command == 'record-observation':
-        from .models import parse_datetime, utc_now
+        from .m0_observation import (
+            ObservationError,
+            build_observation_row,
+            insert_observation,
+            verified_check_run,
+        )
+        from .models import parse_datetime, require_sha
+        from .policy import PolicyCatalog, PolicyError
 
         database_url = os.environ.get('TRUST_CI_M0_DATABASE_URL', '').strip()
         if not database_url:
             raise SystemExit('TRUST_CI_M0_DATABASE_URL is required only for this administration command')
+        token = os.environ.get('TRUST_CI_GITHUB_TOKEN', '').strip()
+        if not token:
+            raise SystemExit('TRUST_CI_GITHUB_TOKEN is required only for this administration command')
+        app_id = _required_int_env('TRUST_CI_GITHUB_APP_ID')
         policy_path = args.policy or _required_path_env('TRUST_CI_POLICY_PATH')
         try:
             observed_at = None if args.observed_at is None else parse_datetime(args.observed_at)
         except ValueError as exc:
             raise SystemExit(str(exc)) from exc
-        row, policy_digest = _build_observation_row(
-            repository=args.repository,
-            head_sha=args.head_sha,
-            issuer=args.issuer,
-            policy_path=policy_path,
-            evidence_bytes=_read_evidence(args.evidence),
-            observed_at=observed_at,
-        )
-        recorded = _insert_observation(database_url, row)
+        try:
+            profile = PolicyCatalog.load(policy_path).resolve_repository(args.repository)
+        except PolicyError as exc:
+            raise SystemExit(f'deployed policy does not cover {args.repository}: {exc}') from exc
+        try:
+            exact_head_sha = require_sha(args.head_sha, 'head-sha')
+            response_body = _fetch_check_run_response(
+                repository=args.repository,
+                head_sha=exact_head_sha,
+                check_name=profile.check_name,
+                token=token,
+            )
+            response = json.loads(response_body)
+            run = verified_check_run(response, check_name=profile.check_name, head_sha=exact_head_sha, app_id=app_id)
+            row, policy_digest = build_observation_row(
+                repository=args.repository,
+                head_sha=exact_head_sha,
+                issuer=args.issuer,
+                policy=profile,
+                evidence_bytes=response_body,
+                observed_at=observed_at,
+            )
+        except ObservationError as exc:
+            raise SystemExit(str(exc)) from exc
+        except json.JSONDecodeError as exc:
+            raise SystemExit(f'check-run response is not JSON: {exc}') from exc
+        recorded = insert_observation(database_url, row)
+        app = run.get('app') if isinstance(run.get('app'), dict) else {}
         print(json.dumps(
             {
                 'recorded': recorded,
@@ -251,7 +274,13 @@ def main(argv: list[str] | None = None) -> int:
                 'exact_head_sha': row['exact_head_sha'],
                 'evidence_digest': row['evidence_digest'],
                 'observed_at': row['observed_at'].isoformat(),
-                'evidence_path': str(args.evidence),
+                'check_run': {
+                    'id': run.get('id'),
+                    'app_id': app.get('id'),
+                    'app_slug': app.get('slug'),
+                    'conclusion': run.get('conclusion'),
+                    'html_url': run.get('html_url'),
+                },
             },
             ensure_ascii=False,
             indent=2,
@@ -533,98 +562,32 @@ def _doctor() -> int:
     return 1 if any(item['status'] == 'fail' for item in checks) else 0
 
 
-# factory.m0_authority_observations only accepts rows whose check_name carries the
-# deployed policy epoch in this exact shape (005_security_accounting_commands.sql).
-_OBSERVATION_CHECK_NAME_RE = re.compile(r'^adaptive-trust-ci/verified@[0-9a-f]{12}$')
-_MAX_EVIDENCE_BYTES = 1_000_000
+def _fetch_check_run_response(*, repository: str, head_sha: str, check_name: str, token: str) -> bytes:
+    """GET the check runs for the exact commit; the raw body is the stored evidence."""
+    from .http_response import request_bytes
 
-# One conflict-safe INSERT is the entire write surface: the command never updates,
-# deletes or reads existing observations. A conflict (same evidence_digest, or the
-# same observed_at/check_name/exact_head_sha triple) keeps the existing row.
-_INSERT_OBSERVATION_SQL = """
-            INSERT INTO factory.m0_authority_observations (
-                observation_id, observed_at, check_name, exact_head_sha,
-                issuer, evidence_digest, revoked_at
-            ) VALUES (%s, %s, %s, %s, %s, %s, NULL)
-            ON CONFLICT DO NOTHING
-            """
-
-
-def _read_evidence(path: Path) -> bytes:
-    try:
-        if path.stat().st_size > _MAX_EVIDENCE_BYTES:
-            raise SystemExit(f'evidence file exceeds {_MAX_EVIDENCE_BYTES} bytes: {path}')
-        return path.read_bytes()
-    except OSError as exc:
-        raise SystemExit(f'cannot read evidence file {path}: {exc}') from exc
-
-
-def _build_observation_row(
-    *,
-    repository: str,
-    head_sha: str,
-    issuer: str,
-    policy_path: Path,
-    evidence_bytes: bytes,
-    observed_at: datetime | None,
-) -> tuple[dict, str]:
-    from .models import require_repository, require_sha, utc_now
-    from .policy import PolicyCatalog, PolicyError
-
-    try:
-        require_repository(repository)
-    except ValueError as exc:
-        raise SystemExit(f'repository: {exc}') from exc
-    try:
-        exact_head_sha = require_sha(head_sha, 'head-sha')
-    except ValueError as exc:
-        raise SystemExit(str(exc)) from exc
-    if len(evidence_bytes) > _MAX_EVIDENCE_BYTES:
-        raise SystemExit(f'evidence exceeds {_MAX_EVIDENCE_BYTES} bytes')
-    issuer = issuer.strip()
-    if not issuer or len(issuer) > 256:
-        raise SystemExit('issuer must be 1..256 characters')
-    if observed_at is not None and observed_at > utc_now():
-        # Intake refuses a negative observation age, so a future timestamp could
-        # never satisfy the contract.
-        raise SystemExit('observed_at is in the future')
-    try:
-        profile = PolicyCatalog.load(policy_path).resolve_repository(repository)
-    except PolicyError as exc:
-        raise SystemExit(f'deployed policy does not cover {repository}: {exc}') from exc
-    check_name = profile.check_name
-    if _OBSERVATION_CHECK_NAME_RE.fullmatch(check_name) is None:
-        raise SystemExit(
-            f'deployed policy check name {check_name!r} is not accepted by factory.m0_authority_observations'
-        )
-    row = {
-        'observation_id': str(uuid.uuid4()),
-        'observed_at': utc_now() if observed_at is None else observed_at,
-        'check_name': check_name,
-        'exact_head_sha': exact_head_sha,
-        'issuer': issuer,
-        'evidence_digest': hashlib.sha256(evidence_bytes).hexdigest(),
-    }
-    return row, profile.digest
-
-
-def _insert_observation(database_url: str, row: dict) -> bool:
-    """Append one observation through the INSERT-only m0_observer role; True when the row is new."""
-    try:
-        import psycopg
-    except ImportError as exc:
-        raise RuntimeError('psycopg is required to record M0 observations') from exc
-    parameters = (
-        row['observation_id'],
-        row['observed_at'],
-        row['check_name'],
-        row['exact_head_sha'],
-        row['issuer'],
-        row['evidence_digest'],
+    encoded_name = urllib.parse.quote(check_name, safe='')
+    url = (
+        f'https://api.github.com/repos/{repository}/commits/{head_sha}/check-runs'
+        f'?check_name={encoded_name}&filter=latest&per_page=100'
     )
-    with psycopg.connect(database_url, autocommit=True) as connection, connection.cursor() as cursor:
-        cursor.execute(_INSERT_OBSERVATION_SQL, parameters)
-        return cursor.rowcount == 1
+    request = urllib.request.Request(
+        url,
+        method='GET',
+        headers={
+            'Accept': 'application/vnd.github+json',
+            'Authorization': f'Bearer {token}',
+            'User-Agent': 'adaptive-trust-ci/2.1.0',
+            'X-GitHub-Api-Version': '2026-03-10',
+        },
+    )
+    try:
+        status, body = request_bytes(request)
+    except OSError as exc:
+        raise SystemExit(f'check-run request failed: {exc}') from exc
+    if status != 200:
+        raise SystemExit(f'check-run request returned {status}')
+    return body
 
 
 def _required_int_env(name: str) -> int:
