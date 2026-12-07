@@ -16,7 +16,7 @@ UMask=0077
 # reach it, and no other user can connect beside the confined writer or replace the socket.
 RuntimeDirectory=getzilla-factory-model-proxy
 RuntimeDirectoryMode=0700
-ExecStart=/opt/getzilla-factory/current/venv/bin/python -m getzilla_factory.model_proxy --socket-path /run/getzilla-factory-model-proxy/model.sock --key-file /etc/getzilla-factory/model-proxy.key --upstream-url https://model-api.example.invalid
+ExecStart=/opt/getzilla-factory/current/venv/bin/python -m getzilla_factory.model_proxy --socket-path /run/getzilla-factory-model-proxy/model.sock --key-file /etc/getzilla-factory/model-proxy.key --upstream-url https://model-api.example.invalid --allow 'POST /chat/completions'
 Environment=PYTHONDONTWRITEBYTECODE=1
 Environment=PYTHONUNBUFFERED=1
 Restart=on-failure

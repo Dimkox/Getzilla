@@ -610,6 +610,10 @@ class LocalWriterDispatch:
             model_usage = [0, 0, 0, 0, 0]
             for record in records:
                 fact = record.get("usage") or {}
+                if record.get("complete") is not True:
+                    # An answer whose usage named no input or output tokens is an unknown spend:
+                    # the window refuses as a whole instead of a fabricated zero beside the known.
+                    raise LauncherError("model_writer_usage_unavailable")
                 for index, name in enumerate(("input_tokens", "output_tokens", "reasoning_tokens",
                                               "cached_input_tokens", "cache_write_tokens")):
                     value = fact.get(name)

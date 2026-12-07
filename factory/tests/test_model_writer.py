@@ -190,6 +190,18 @@ class CompositionTests(unittest.TestCase):
         # The operating system of the run enters the proof beside the client and the tooling.
         self.assertIn(platform.system(), port.identity_extra["runtime_os"])
 
+    def test_a_second_composition_on_the_same_proxy_refuses(self):
+        # The lock of the proxy is held for the lifetime of the composition: two workers on one
+        # proxy would mix the usage facts of their runs.
+        profile = ModelWriterProfile.from_dict(
+            model_profile_data(self.root, proxy_socket=str(self.real_socket(self.root / "model-proxy"))))
+        held = local_model_writer(repository=self.root, runtime=self.root / "runs",
+                                  checks=(("true",),), model=profile, confine=FakeConfine())
+        self.assertIsNotNone(held)
+        with self.assertRaisesRegex(ModelWriterError, "^model_proxy_in_use$"):
+            local_model_writer(repository=self.root, runtime=self.root / "runs-two",
+                               checks=(("true",),), model=profile, confine=FakeConfine())
+
     def test_the_factory_composes_the_default_adapter_of_the_profile(self):
         (self.root / "repo").mkdir()
         socket_path = self.real_socket(self.root / "model-proxy")
@@ -259,9 +271,14 @@ class ProofOfRunTests(unittest.TestCase):
         other_model = self.writer(identity(model_id="other-model"))
         with self.assertRaisesRegex(ValueError, "run identity already belongs to another task input"):
             other_model.run(self.packet, "Return 42")
+        # The lock of the proxy is held while the composition lives: the next identity composes
+        # after the previous one is released.
+        del other_model
         other_client = self.writer(identity(client_version="9.9.9"))
         with self.assertRaisesRegex(ValueError, "run identity already belongs to another task input"):
             other_client.run(self.packet, "Return 42")
+        # The lock of the proxy is released with the composition: the repeat composes fresh.
+        del other_client
         # The same identity repeats the same run instead of executing twice.
         repeated = self.writer().run(self.packet, "Return 42")
         self.assertEqual(json.loads(repeated.report.read_text())["command_digest"], saved["command_digest"])

@@ -10,6 +10,7 @@ not the port, and no signature here holds a type of any model vendor.
 from __future__ import annotations
 
 from dataclasses import dataclass, replace
+import fcntl
 import hashlib
 import platform
 from pathlib import Path
@@ -161,6 +162,15 @@ class LocalModelWriter:
             socket_path = trusted_proxy_socket(proxy_socket)
         except ModelProxyError as exc:
             raise ModelWriterError(str(exc)) from exc
+        # One worker per proxy: the lock is held for the whole lifetime of the process, so the
+        # usage facts of two runs can never mix in one journal window. A second worker on the same
+        # socket refuses here, before any task is claimed.
+        self._proxy_lock = open(socket_path.parent / (socket_path.name + ".lock"), "a+")
+        try:
+            fcntl.flock(self._proxy_lock.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError as exc:
+            self._proxy_lock.close()
+            raise ModelWriterError("model_proxy_in_use") from exc
         command = model.command(socket_path)
         self.model = model
         self.proxy_socket = socket_path

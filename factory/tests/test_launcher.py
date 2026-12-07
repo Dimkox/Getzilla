@@ -913,6 +913,9 @@ class UnitTemplateTests(unittest.TestCase):
         self.assertIn("RuntimeDirectoryMode=0700", proxy)
         self.assertIn("getzilla_factory.model_proxy", proxy)
         self.assertIn("ProtectHome=true", proxy)
+        # The proxy refuses to start without an allow list: the template carries a sample rule,
+        # the operator replaces it with the endpoints of the profile.
+        self.assertIn("--allow 'POST /chat/completions'", proxy)
         # The isolated worker runs bwrap, and bwrap needs NETLINK_ROUTE to set up its sandbox:
         # without AF_NETLINK the worker unit cannot start any confined writer.
         self.assertIn("AF_NETLINK", worker)
@@ -1000,6 +1003,20 @@ class WriterPortTests(TemporaryRoot):
         with self.assertRaisesRegex(LauncherError, "^model_writer_requires_boundary$"):
             launcher.default_writer_port(profile, None)
 
+    def test_a_second_worker_on_the_same_proxy_refuses_at_composition(self):
+        # The lock of the proxy is held for the lifetime of the worker: two workers on one proxy
+        # would mix the usage facts of their runs in one window.
+        profile = load_worker_profile(write_profile(self.root, model_worker_profile_data(self.root)))
+        directory = self.root / "model-proxy"
+        directory.mkdir(mode=0o700)
+        listener = socket.socket(socket.AF_UNIX)
+        listener.bind(str(profile.model.proxy_socket))
+        listener.close()
+        held = launcher.default_writer_port(profile, FakeConfine())
+        self.assertIsNotNone(held)
+        with self.assertRaisesRegex(LauncherError, "^model_proxy_in_use$"):
+            launcher.default_writer_port(profile, FakeConfine())
+
 class DispatchPortTests(DispatchTests):
     """The dispatch calls the port, and a model provider never reaches a zero usage record."""
 
@@ -1071,7 +1088,7 @@ class ModelUsageTests(TemporaryRoot):
                 "cached_input_tokens": 0, "cache_write_tokens": 0}
         fact.update(usage)
         return {"received_at": "2026-12-07T00:00:00+00:00", "method": "POST", "status": 200,
-                "path": "/v1/chat/completions", "usage": fact}
+                "path": "/v1/chat/completions", "usage": fact, "complete": True}
 
     def usage_commits(self):
         return [item for item in self.service.method_calls
@@ -1120,6 +1137,18 @@ class ModelUsageTests(TemporaryRoot):
         self.assertEqual(self.admit.call_args_list, [])
         self.assertEqual(self.usage_commits(), [])
         self.assertNotIn("observe_usage", [item[0] for item in self.service.method_calls])
+
+    def test_a_window_with_an_incomplete_record_refuses_the_run(self):
+        complete = self.record(input_tokens=11, output_tokens=7)
+        incomplete = self.record(output_tokens=5)
+        incomplete["complete"] = False
+        dispatch = self.dispatch(journal_records=[complete, incomplete])
+        dispatch(EXECUTION, PACKET, self.renew)
+        # An answer whose usage named no input tokens is an unknown spend: the window refuses as a
+        # whole instead of recording a fabricated zero beside the known tokens.
+        self.assertEqual(dispatch.last_error, "LauncherError: model_writer_usage_unavailable")
+        self.assertEqual(self.usage_commits(), [])
+        self.assertEqual(self.admit.call_args_list, [])
 
     def test_the_journal_of_the_proxy_holds_no_key_of_the_writer(self):
         dispatch = self.dispatch(journal_records=[self.record(input_tokens=2, output_tokens=1)])

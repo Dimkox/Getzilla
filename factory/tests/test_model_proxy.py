@@ -330,6 +330,7 @@ class ProxyServeTests(TemporaryRoot):
         record = records[0]
         self.assertEqual((record["method"], record["path"], record["status"]),
                          ("POST", "/v1/chat/completions", 200))
+        self.assertTrue(record["complete"])
         self.assertEqual(record["usage"], {"input_tokens": 11, "output_tokens": 7, "reasoning_tokens": 3,
                                            "cached_input_tokens": 5, "cache_write_tokens": 0})
         # The journal carries no header of the writer and no key: only the fact of the usage.
@@ -342,6 +343,43 @@ class ProxyServeTests(TemporaryRoot):
         self.assertEqual(again, records)
         self.assertEqual(after, size)
         self.assertGreater(after, 0)
+
+    def test_an_answer_without_the_mandatory_tokens_is_marked_incomplete(self):
+        answer = json.dumps({
+            "choices": [{"message": {"content": "42"}}],
+            "usage": {"total_tokens": 5, "completion_tokens": 5},
+        }).encode()
+        upstream = FakeUpstream(payload=answer)
+        upstream.start()
+        self.addCleanup(upstream.stop)
+        self.start_proxy(self.proxy(socket_path=self.socket_path, upstream=f"http://{upstream.authority}"))
+        raw = unix_request(self.socket_path, "/v1/chat/completions", authority=upstream.authority)
+        self.assertEqual(split_response(raw)[0], 200)
+        records, _ = read_usage_records(self.socket_path, 0)
+        self.assertEqual(len(records), 1)
+        # The answer named no input tokens: the record is kept, but marked incomplete - the
+        # dispatcher refuses such a window instead of recording a fabricated zero.
+        self.assertFalse(records[0]["complete"])
+        self.assertEqual(records[0]["usage"]["output_tokens"], 5)
+        self.assertEqual(records[0]["usage"]["input_tokens"], 0)
+
+    def test_a_lost_usage_record_is_a_502_and_the_answer_is_not_delivered(self):
+        # The journal path is a directory: the write of the fact fails, and the answer that named
+        # its usage is refused instead of being delivered with a lost fact.
+        answer = json.dumps({
+            "choices": [{"message": {"content": "42"}}],
+            "usage": {"prompt_tokens": 3, "completion_tokens": 2, "total_tokens": 5},
+        }).encode()
+        usage_journal_path(self.socket_path).parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        usage_journal_path(self.socket_path).mkdir()
+        upstream = FakeUpstream(payload=answer)
+        upstream.start()
+        self.addCleanup(upstream.stop)
+        self.start_proxy(self.proxy(socket_path=self.socket_path, upstream=f"http://{upstream.authority}"))
+        raw = unix_request(self.socket_path, "/v1/chat/completions", authority=upstream.authority)
+        status, _, payload = split_response(raw)
+        self.assertEqual(status, 502)
+        self.assertEqual(json.loads(payload)["error"]["code"], "model_proxy_usage_unrecorded")
 
     def test_an_answer_without_usage_leaves_no_record(self):
         self.start_proxy(self.proxy(socket_path=self.socket_path, upstream=f"http://{self.upstream.authority}"))

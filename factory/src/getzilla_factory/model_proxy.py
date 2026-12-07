@@ -272,15 +272,20 @@ class ModelProxy:
         except (httpx.HTTPError, OSError):
             self._reply_error(connection, 502, "model_proxy_upstream_unavailable")
             return
-        self._record_usage(payload, method, target, status)
+        if not self._record_usage(payload, method, target, status):
+            # The fact of the spend is recorded before the answer is delivered: a lost record is a
+            # 502, never a delivered answer whose usage the dispatcher would fabricate as zero.
+            self._reply_error(connection, 502, "model_proxy_usage_unrecorded")
+            return
         self._reply(connection, status, reason, headers, payload)
 
     @staticmethod
-    def _usage_fact(payload: bytes) -> dict | None:
+    def _usage_fact(payload: bytes) -> tuple[dict, bool] | None:
         """The closed usage fact of one upstream answer, or None when it names no usage.
 
-        The fact carries the five token buckets and nothing else: no header, no body, no key of the
-        API - the request of the writer is never recorded anywhere.
+        The fact carries the five token buckets, whether the mandatory input and output buckets
+        were named, and nothing else: no header, no body, no key of the API - the request of the
+        writer is never recorded anywhere.
         """
         try:
             answer = json.loads(payload)
@@ -297,29 +302,40 @@ class ModelProxy:
         def count(value) -> int:
             return value if type(value) is int and value >= 0 else 0
 
-        return {
-            "input_tokens": count(usage.get("prompt_tokens")),
-            "output_tokens": count(usage.get("completion_tokens")),
+        # The input and the output are the mandatory buckets: an answer that names neither names no
+        # usable spend, and the record is marked incomplete. The dispatcher refuses such a window
+        # instead of summing a fabricated zero. The optional buckets stay counted as zero.
+        prompt = usage.get("prompt_tokens")
+        completion = usage.get("completion_tokens")
+        complete = type(prompt) is int and prompt >= 0 and type(completion) is int and completion >= 0
+        fact = {
+            "input_tokens": count(prompt),
+            "output_tokens": count(completion),
             "reasoning_tokens": count(completion_details.get("reasoning_tokens")),
             "cached_input_tokens": count(prompt_details.get("cached_tokens")),
             "cache_write_tokens": count(prompt_details.get("cache_write_tokens")),
         }
+        return fact, complete
 
-    def _record_usage(self, payload: bytes, method: str, target: str, status: int) -> None:
-        """Append the usage fact of one answer to the journal of the proxy."""
-        fact = self._usage_fact(payload)
-        if fact is None:
-            return
+    def _record_usage(self, payload: bytes, method: str, target: str, status: int) -> bool:
+        """Append the usage fact of one answer to the journal of the proxy.
+
+        Returns False when the record could not be written: the caller then refuses the answer, so
+        a lost record is never replaced by a fabricated zero at the dispatch.
+        """
+        extracted = self._usage_fact(payload)
+        if extracted is None:
+            return True
+        fact, complete = extracted
         record = {"received_at": datetime.now(timezone.utc).isoformat(), "method": method,
-                  "path": target, "status": status, "usage": fact}
+                  "path": target, "status": status, "usage": fact, "complete": complete}
         try:
             descriptor = os.open(self._usage_path, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
             with os.fdopen(descriptor, "a", encoding="utf-8") as stream:
                 stream.write(json.dumps(record, sort_keys=True) + "\n")
         except OSError:
-            # A lost usage record is a refusal of the run at the dispatch, never a wrong zero.
-            return
-
+            return False
+        return True
     def _read_request(self, connection: socket.socket):
         buffer = bytearray()
         while b"\r\n\r\n" not in buffer:
