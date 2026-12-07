@@ -173,7 +173,12 @@ class FactoryFailureDiagnosticTests(unittest.TestCase):
             and node.name == 'test_archived_engine_verifier_runs_complete_installed_factory_inventory')
         source = ast.get_source_segment((ROOT / 'tests/test_installer.py').read_text(), method)
         self.assertIn('verification._factory_unit(root)[0]', source)
-        self.assertIn('timeout=180', source)
+        # The deadline is the named constant of the installer module (owner's decision 2026-12-07: 900 s).
+        self.assertIn('timeout=INSTALLED_FACTORY_UNIT_TIMEOUT_SECONDS', source)
+        limits = [node.value.value for node in ast.walk(tree) if isinstance(node, ast.Assign)
+                  and any(isinstance(target, ast.Name) and target.id == 'INSTALLED_FACTORY_UNIT_TIMEOUT_SECONDS'
+                          for target in node.targets)]
+        self.assertEqual(limits, [900])
         self.assertNotIn("patch.object(verification", source)
         assertions = [node for node in ast.walk(method) if isinstance(node, ast.Call)
             and isinstance(node.func, ast.Attribute) and node.func.attr == 'assertEqual'
