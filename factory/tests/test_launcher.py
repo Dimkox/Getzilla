@@ -548,7 +548,7 @@ class IdleNoticeTests(unittest.TestCase):
         self.assertIn("factory worker: no work: no-ready-task", self.process(None))
 
 
-class DispatchTests(TemporaryRoot):
+class DispatchFixture(TemporaryRoot):
     def setUp(self):
         super().setUp()
         init_repository(self.root / "repo")
@@ -570,174 +570,6 @@ class DispatchTests(TemporaryRoot):
                        admit=self.admit, pulse_seconds=60, janitor=self.janitor)
         options.update(changes)
         return LocalWriterDispatch(**options)
-
-    def test_a_passed_run_is_admitted_completed_finalized_and_released(self):
-        dispatch = self.dispatch()
-        dispatch(EXECUTION, PACKET, self.renew)
-        self.assertIsNone(dispatch.last_error)
-        ((lease, envelope), _), = self.admit.call_args_list
-        # The store binds the envelope to the lease: its packet digest and its open attempt.
-        self.assertEqual((lease, envelope.packet_digest, envelope.attempt_id),
-                         (LEASE, LEASE.packet_digest, ATTEMPT))
-        self.assertEqual(json.loads(envelope.sanitized_payload)["packet_digest"], PACKET.packet_digest)
-        self.service.execution_attempt.assert_called_once_with(EXECUTION, actor=ACTOR)
-        self.assertEqual((lease, envelope.outcome, envelope.reason_code, envelope.policy_version,
-                          envelope.repository_id, envelope.task_id, envelope.run_id, envelope.fence,
-                          envelope.packet_digest),
-                         (LEASE, "allow", "checks_passed", "factory-worker-test/v1", "owner/repository",
-                          TASK, RUN, LEASE.fence, LEASE.packet_digest))
-        self.assertEqual(len(envelope.attempt_id), 36)
-        running, attempt, usage, fact, collecting, proposal, finalization = self.service.method_calls
-        correlation = proposal[2]["correlation_id"]
-        self.assertEqual([item[0] for item in self.service.method_calls], [
-            "advance_execution", "execution_attempt", "commit_execution_proposal", "observe_usage",
-            "advance_execution", "commit_execution_proposal", "finalize_execution"])
-        for position, stage in ((running, ExecutionStage.RUNNING), (collecting, ExecutionStage.COLLECTING)):
-            self.assertEqual((position[1][0], position[2]["stage"], position[2]["actor"],
-                             position[2]["correlation_id"]),
-                             (LEASE, stage, ACTOR, correlation))
-            self.assertEqual(position[2]["packet_digest"], PACKET.packet_digest)
-        self.assertEqual(attempt, call.execution_attempt(EXECUTION, actor=ACTOR))
-        # The local writer calls no model: zero rates, zero cost, zero tokens; the output is the patch.
-        self.assertEqual(usage, call.commit_execution_proposal(
-            LEASE, packet_digest=PACKET.packet_digest, sequence=1, event_type="usage.reported",
-            payload={"provider_call_id": "local-writer:" + envelope.attempt_id,
-                     "price_table_digest": price_table_digest(PriceTableV1(1, 0, 0, 0, 0, 0)),
-                     "input_tokens": 0, "output_tokens": 0, "reasoning_tokens": 0, "cost_usd_micros": 0,
-                     "output_bytes": 19},
-            actor=ACTOR, idempotency_key=canonical_digest({"command": correlation, "phase": "usage"}),
-            correlation_id=correlation))
-        self.assertEqual(fact, call.observe_usage(
-            LEASE, provider_call_id="local-writer:" + envelope.attempt_id,
-            price_table_digest=price_table_digest(PriceTableV1(1, 0, 0, 0, 0, 0)),
-            cost_usd_micros=0, token_units=0, output_bytes=19, actor=ACTOR,
-            idempotency_key=canonical_digest({"command": correlation, "phase": "usage_fact"}),
-            correlation_id=correlation))
-        self.assertEqual(proposal[0], "commit_execution_proposal")
-        self.assertEqual(proposal[2], dict(
-            packet_digest=PACKET.packet_digest, sequence=2, event_type="run.completed",
-            payload={"summary": "local writer checks passed"}, actor=ACTOR,
-            idempotency_key=canonical_digest({"command": correlation, "phase": "proposal"}),
-            correlation_id=correlation))
-        self.assertEqual(finalization[0], "finalize_execution")
-        self.assertEqual(finalization[2], dict(
-            packet_digest=PACKET.packet_digest, actor=ACTOR,
-            idempotency_key=canonical_digest({"command": correlation, "phase": "finalize"}),
-            correlation_id=correlation))
-        self.assertEqual(self.renew.call_count, 4)
-        self.assertEqual((dispatch.outcome.status, dispatch.outcome.result_head_sha, dispatch.outcome.anchored_ref),
-                         ("completed", PACKET.authority.exact_head_sha, None))
-        self.assertFalse(self.janitor.run_directory(HANDLE).exists())
-
-    def test_the_result_commit_is_anchored_by_a_ref_before_the_result_is_offered(self):
-        with patch.object(FakeWriter, "commit", self.orphan):
-            dispatch = self.dispatch()
-
-            def admit(lease, envelope):
-                # The admission is the first step that can fail after the run: the ref exists before it.
-                self.assertEqual(git(self.root / "repo", "rev-parse", "--verify", REF), self.orphan)
-
-            dispatch.admit = admit
-            dispatch(EXECUTION, PACKET, self.renew)
-        self.assertIsNone(dispatch.last_error)
-        self.assertEqual((dispatch.outcome.anchored_ref, dispatch.outcome.result_head_sha), (REF, self.orphan))
-        self.assertFalse(self.janitor.run_directory(HANDLE).exists())
-        # The directory is gone and Git has pruned: the result commit still exists.
-        git_strict(self.root / "repo", "gc", "-q", "--prune=now")
-        self.assertEqual(git(self.root / "repo", "cat-file", "-t", self.orphan), "commit")
-
-    def test_a_run_with_a_commit_that_cannot_be_anchored_keeps_its_directory(self):
-        with patch.object(FakeWriter, "commit", "f" * 40):
-            dispatch = self.dispatch()
-            dispatch(EXECUTION, PACKET, self.renew)
-        self.assertEqual(dispatch.last_error, "WorkspaceError: workspace_result_unanchored")
-        self.assertEqual(self.admit.call_args_list, [])
-        self.assertTrue(self.janitor.run_directory(HANDLE).exists())
-
-    def test_a_failed_check_is_reported_rejected_and_ends_the_run_as_failed(self):
-        with patch.object(FakeWriter, "status", "checks_failed"), patch.object(FakeWriter, "commit", self.orphan):
-            dispatch = self.dispatch()
-            dispatch(EXECUTION, PACKET, self.renew)
-        self.assertIsNone(dispatch.last_error)
-        envelope = self.admit.call_args[0][1]
-        self.assertEqual((envelope.outcome, envelope.reason_code, envelope.completeness),
-                         ("rejected", "checks_failed", "missing"))
-        self.assertEqual(self.service.method_calls[5][2]["event_type"], "run.failed")
-        self.assertEqual(self.service.method_calls[5][2]["payload"],
-                         {"failure_class": "validation", "diagnostic": "local writer result checks_failed"})
-        self.assertEqual((dispatch.outcome.status, dispatch.outcome.anchored_ref), ("rejected", None))
-        self.assertEqual(git(self.root / "repo", "rev-parse", "-q", "--verify", REF), "")
-        self.assertFalse(self.janitor.run_directory(HANDLE).exists())
-
-    def test_a_refused_admission_leaves_the_run_for_recovery_and_removes_the_workspace(self):
-        self.admit.side_effect = ValueError("result admission refused: 403")
-        dispatch = self.dispatch()
-        dispatch(EXECUTION, PACKET, self.renew)
-        self.assertEqual(dispatch.last_error, "ValueError: result admission refused: 403")
-        self.assertEqual([item[0] for item in self.service.method_calls],
-                         ["advance_execution", "execution_attempt"])
-        self.assertEqual(self.service.method_calls[1], call.execution_attempt(EXECUTION, actor=ACTOR))
-        self.assertFalse(self.janitor.run_directory(HANDLE).exists())
-        self.assertEqual(self.runtime.workspace.release(HANDLE, timeout_seconds=5.0),
-                         WorkspaceReleaseOutcome("already_absent"))
-
-    def test_a_failed_finalization_still_removes_the_workspace(self):
-        self.service.finalize_execution.side_effect = RuntimeError("database unavailable")
-        dispatch = self.dispatch()
-        dispatch(EXECUTION, PACKET, self.renew)
-        self.assertEqual(dispatch.last_error, "RuntimeError: database unavailable")
-        self.assertFalse(self.janitor.run_directory(HANDLE).exists())
-        self.assertFalse(hasattr(dispatch, "outcome"))
-
-    def test_a_worker_without_the_budget_scope_is_refused_before_a_cycle(self):
-        narrow = replace(ACTOR, scopes=frozenset(ACTOR.scopes - {"task:budget"}))
-        with self.assertRaisesRegex(LauncherError, "^worker_budget_scope_required$"):
-            self.dispatch(actor=narrow)
-
-    def test_a_renewal_that_does_not_stop_ends_the_dispatch_before_the_result_is_offered(self):
-        import threading
-
-        entered, gate = threading.Event(), threading.Event()
-        self.addCleanup(gate.set)
-
-        def renew():
-            # The main thread renews directly; only the renewal of the pulse thread blocks.
-            if threading.current_thread() is threading.main_thread():
-                return LEASE
-            entered.set()
-            gate.wait(30)
-            return LEASE
-
-        written = FakeWriter.run
-
-        def slow(inner, packet, prompt, stop=None):
-            time.sleep(0.3)
-            return written(inner, packet, prompt)
-
-        with patch.object(FakeWriter, "commit", self.orphan), patch.object(FakeWriter, "run", slow):
-            dispatch = self.dispatch(pulse_seconds=0.05)
-            with patch.object(launcher, "RENEWAL_STOP_SECONDS", 0.2):
-                dispatch(EXECUTION, PACKET, renew)
-        self.assertTrue(entered.wait(5))
-        # A renewal never runs next to the steps of the main thread: the dispatch ends first.
-        self.assertEqual(dispatch.last_error, "TimeoutError: lease renewal did not stop")
-        self.assertEqual(self.admit.call_args_list, [])
-        self.assertEqual(git(self.root / "repo", "rev-parse", "-q", "--verify", REF), "")
-
-    def test_the_lease_is_renewed_while_the_writer_runs(self):
-        renew = Mock(return_value=LEASE)
-        written = FakeWriter.run
-
-        def slow(inner, packet, prompt, stop=None):
-            time.sleep(0.4)
-            return written(inner, packet, prompt)
-
-        dispatch = self.dispatch(pulse_seconds=0.05)
-        with patch.object(FakeWriter, "run", slow):
-            dispatch(EXECUTION, PACKET, renew)
-        self.assertIsNone(dispatch.last_error)
-        self.assertGreaterEqual(renew.call_count, 3)
-
 
 class WriterStopTests(TemporaryRoot):
     """A run that an outside stop ended keeps its worktree: the janitor moves it to quarantine."""
@@ -1000,7 +832,176 @@ class WriterPortTests(TemporaryRoot):
             launcher.default_writer_port(profile, FakeConfine())
 
 
-class DispatchPortTests(DispatchTests):
+class DispatchPortTests(DispatchFixture, unittest.TestCase):
+    """The dispatch calls the port, and a model provider never reaches a zero usage record."""
+    def test_a_passed_run_is_admitted_completed_finalized_and_released(self):
+        dispatch = self.dispatch()
+        dispatch(EXECUTION, PACKET, self.renew)
+        self.assertIsNone(dispatch.last_error)
+        ((lease, envelope), _), = self.admit.call_args_list
+        # The store binds the envelope to the lease: its packet digest and its open attempt.
+        self.assertEqual((lease, envelope.packet_digest, envelope.attempt_id),
+                         (LEASE, LEASE.packet_digest, ATTEMPT))
+        self.assertEqual(json.loads(envelope.sanitized_payload)["packet_digest"], PACKET.packet_digest)
+        self.service.execution_attempt.assert_called_once_with(EXECUTION, actor=ACTOR)
+        self.assertEqual((lease, envelope.outcome, envelope.reason_code, envelope.policy_version,
+                          envelope.repository_id, envelope.task_id, envelope.run_id, envelope.fence,
+                          envelope.packet_digest),
+                         (LEASE, "allow", "checks_passed", "factory-worker-test/v1", "owner/repository",
+                          TASK, RUN, LEASE.fence, LEASE.packet_digest))
+        self.assertEqual(len(envelope.attempt_id), 36)
+        running, attempt, usage, fact, collecting, proposal, finalization = self.service.method_calls
+        correlation = proposal[2]["correlation_id"]
+        self.assertEqual([item[0] for item in self.service.method_calls], [
+            "advance_execution", "execution_attempt", "commit_execution_proposal", "observe_usage",
+            "advance_execution", "commit_execution_proposal", "finalize_execution"])
+        for position, stage in ((running, ExecutionStage.RUNNING), (collecting, ExecutionStage.COLLECTING)):
+            self.assertEqual((position[1][0], position[2]["stage"], position[2]["actor"],
+                             position[2]["correlation_id"]),
+                             (LEASE, stage, ACTOR, correlation))
+            self.assertEqual(position[2]["packet_digest"], PACKET.packet_digest)
+        self.assertEqual(attempt, call.execution_attempt(EXECUTION, actor=ACTOR))
+        # The local writer calls no model: zero rates, zero cost, zero tokens; the output is the patch.
+        self.assertEqual(usage, call.commit_execution_proposal(
+            LEASE, packet_digest=PACKET.packet_digest, sequence=1, event_type="usage.reported",
+            payload={"provider_call_id": "local-writer:" + envelope.attempt_id,
+                     "price_table_digest": price_table_digest(PriceTableV1(1, 0, 0, 0, 0, 0)),
+                     "input_tokens": 0, "output_tokens": 0, "reasoning_tokens": 0, "cost_usd_micros": 0,
+                     "output_bytes": 19},
+            actor=ACTOR, idempotency_key=canonical_digest({"command": correlation, "phase": "usage"}),
+            correlation_id=correlation))
+        self.assertEqual(fact, call.observe_usage(
+            LEASE, provider_call_id="local-writer:" + envelope.attempt_id,
+            price_table_digest=price_table_digest(PriceTableV1(1, 0, 0, 0, 0, 0)),
+            cost_usd_micros=0, token_units=0, output_bytes=19, actor=ACTOR,
+            idempotency_key=canonical_digest({"command": correlation, "phase": "usage_fact"}),
+            correlation_id=correlation))
+        self.assertEqual(proposal[0], "commit_execution_proposal")
+        self.assertEqual(proposal[2], dict(
+            packet_digest=PACKET.packet_digest, sequence=2, event_type="run.completed",
+            payload={"summary": "local writer checks passed"}, actor=ACTOR,
+            idempotency_key=canonical_digest({"command": correlation, "phase": "proposal"}),
+            correlation_id=correlation))
+        self.assertEqual(finalization[0], "finalize_execution")
+        self.assertEqual(finalization[2], dict(
+            packet_digest=PACKET.packet_digest, actor=ACTOR,
+            idempotency_key=canonical_digest({"command": correlation, "phase": "finalize"}),
+            correlation_id=correlation))
+        self.assertEqual(self.renew.call_count, 4)
+        self.assertEqual((dispatch.outcome.status, dispatch.outcome.result_head_sha, dispatch.outcome.anchored_ref),
+                         ("completed", PACKET.authority.exact_head_sha, None))
+        self.assertFalse(self.janitor.run_directory(HANDLE).exists())
+
+    def test_the_result_commit_is_anchored_by_a_ref_before_the_result_is_offered(self):
+        with patch.object(FakeWriter, "commit", self.orphan):
+            dispatch = self.dispatch()
+
+            def admit(lease, envelope):
+                # The admission is the first step that can fail after the run: the ref exists before it.
+                self.assertEqual(git(self.root / "repo", "rev-parse", "--verify", REF), self.orphan)
+
+            dispatch.admit = admit
+            dispatch(EXECUTION, PACKET, self.renew)
+        self.assertIsNone(dispatch.last_error)
+        self.assertEqual((dispatch.outcome.anchored_ref, dispatch.outcome.result_head_sha), (REF, self.orphan))
+        self.assertFalse(self.janitor.run_directory(HANDLE).exists())
+        # The directory is gone and Git has pruned: the result commit still exists.
+        git_strict(self.root / "repo", "gc", "-q", "--prune=now")
+        self.assertEqual(git(self.root / "repo", "cat-file", "-t", self.orphan), "commit")
+
+    def test_a_run_with_a_commit_that_cannot_be_anchored_keeps_its_directory(self):
+        with patch.object(FakeWriter, "commit", "f" * 40):
+            dispatch = self.dispatch()
+            dispatch(EXECUTION, PACKET, self.renew)
+        self.assertEqual(dispatch.last_error, "WorkspaceError: workspace_result_unanchored")
+        self.assertEqual(self.admit.call_args_list, [])
+        self.assertTrue(self.janitor.run_directory(HANDLE).exists())
+
+    def test_a_failed_check_is_reported_rejected_and_ends_the_run_as_failed(self):
+        with patch.object(FakeWriter, "status", "checks_failed"), patch.object(FakeWriter, "commit", self.orphan):
+            dispatch = self.dispatch()
+            dispatch(EXECUTION, PACKET, self.renew)
+        self.assertIsNone(dispatch.last_error)
+        envelope = self.admit.call_args[0][1]
+        self.assertEqual((envelope.outcome, envelope.reason_code, envelope.completeness),
+                         ("rejected", "checks_failed", "missing"))
+        self.assertEqual(self.service.method_calls[5][2]["event_type"], "run.failed")
+        self.assertEqual(self.service.method_calls[5][2]["payload"],
+                         {"failure_class": "validation", "diagnostic": "local writer result checks_failed"})
+        self.assertEqual((dispatch.outcome.status, dispatch.outcome.anchored_ref), ("rejected", None))
+        self.assertEqual(git(self.root / "repo", "rev-parse", "-q", "--verify", REF), "")
+        self.assertFalse(self.janitor.run_directory(HANDLE).exists())
+
+    def test_a_refused_admission_leaves_the_run_for_recovery_and_removes_the_workspace(self):
+        self.admit.side_effect = ValueError("result admission refused: 403")
+        dispatch = self.dispatch()
+        dispatch(EXECUTION, PACKET, self.renew)
+        self.assertEqual(dispatch.last_error, "ValueError: result admission refused: 403")
+        self.assertEqual([item[0] for item in self.service.method_calls],
+                         ["advance_execution", "execution_attempt"])
+        self.assertEqual(self.service.method_calls[1], call.execution_attempt(EXECUTION, actor=ACTOR))
+        self.assertFalse(self.janitor.run_directory(HANDLE).exists())
+        self.assertEqual(self.runtime.workspace.release(HANDLE, timeout_seconds=5.0),
+                         WorkspaceReleaseOutcome("already_absent"))
+
+    def test_a_failed_finalization_still_removes_the_workspace(self):
+        self.service.finalize_execution.side_effect = RuntimeError("database unavailable")
+        dispatch = self.dispatch()
+        dispatch(EXECUTION, PACKET, self.renew)
+        self.assertEqual(dispatch.last_error, "RuntimeError: database unavailable")
+        self.assertFalse(self.janitor.run_directory(HANDLE).exists())
+        self.assertFalse(hasattr(dispatch, "outcome"))
+
+    def test_a_worker_without_the_budget_scope_is_refused_before_a_cycle(self):
+        narrow = replace(ACTOR, scopes=frozenset(ACTOR.scopes - {"task:budget"}))
+        with self.assertRaisesRegex(LauncherError, "^worker_budget_scope_required$"):
+            self.dispatch(actor=narrow)
+
+    def test_a_renewal_that_does_not_stop_ends_the_dispatch_before_the_result_is_offered(self):
+        import threading
+
+        entered, gate = threading.Event(), threading.Event()
+        self.addCleanup(gate.set)
+
+        def renew():
+            # The main thread renews directly; only the renewal of the pulse thread blocks.
+            if threading.current_thread() is threading.main_thread():
+                return LEASE
+            entered.set()
+            gate.wait(30)
+            return LEASE
+
+        written = FakeWriter.run
+
+        def slow(inner, packet, prompt, stop=None):
+            time.sleep(0.3)
+            return written(inner, packet, prompt)
+
+        with patch.object(FakeWriter, "commit", self.orphan), patch.object(FakeWriter, "run", slow):
+            dispatch = self.dispatch(pulse_seconds=0.05)
+            with patch.object(launcher, "RENEWAL_STOP_SECONDS", 0.2):
+                dispatch(EXECUTION, PACKET, renew)
+        self.assertTrue(entered.wait(5))
+        # A renewal never runs next to the steps of the main thread: the dispatch ends first.
+        self.assertEqual(dispatch.last_error, "TimeoutError: lease renewal did not stop")
+        self.assertEqual(self.admit.call_args_list, [])
+        self.assertEqual(git(self.root / "repo", "rev-parse", "-q", "--verify", REF), "")
+
+    def test_the_lease_is_renewed_while_the_writer_runs(self):
+        renew = Mock(return_value=LEASE)
+        written = FakeWriter.run
+
+        def slow(inner, packet, prompt, stop=None):
+            time.sleep(0.4)
+            return written(inner, packet, prompt)
+
+        dispatch = self.dispatch(pulse_seconds=0.05)
+        with patch.object(FakeWriter, "run", slow):
+            dispatch(EXECUTION, PACKET, renew)
+        self.assertIsNone(dispatch.last_error)
+        self.assertGreaterEqual(renew.call_count, 3)
+
+
     """The dispatch calls the port, and a model provider never reaches a zero usage record."""
 
     def test_the_dispatch_runs_the_writer_behind_the_port(self):
