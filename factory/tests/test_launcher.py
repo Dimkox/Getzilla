@@ -1176,6 +1176,85 @@ class WorkerEnvironmentTests(TemporaryRoot):
                 worker_from_environment()
 
 
+    def test_the_composed_unit_runs_one_node_to_the_end_through_the_writer_factory(self):
+        """The worker from the environment holds the port factory of the dispatch: one run builds
+        its own writer at claim time and reaches admissions and every completing call."""
+        from getzilla_factory.launcher import worker_from_environment
+
+        environment = {
+            "FACTORY_DATABASE_URL": "postgresql://factory_runtime@localhost/factory",
+            "FACTORY_ARTIFACT_ATTESTOR_DATABASE_URL": "postgresql://factory_attestor@localhost/factory_attestor",
+            "FACTORY_ACTORS_FILE": str(self.actors),
+            "FACTORY_WORKER_ID": "writer-01",
+            "FACTORY_WORKER_REPOSITORY": "owner/repository",
+            "FACTORY_WORKER_RECOVERY_ACTOR": "reconcile-01",
+            "FACTORY_WORKER_PROFILE_FILE": str(write_profile(self.root, profile_data(self.root))),
+            "FACTORY_WORKER_TOKEN_FILE": str(self.token),
+            "FACTORY_WORKER_WORKFLOW_ROOT": str(self.root / "graph"),
+            "FACTORY_SOCKET_PATH": str(self.root / "control" / "control.sock"),
+            "FACTORY_EXECUTION_ENABLED": "true",
+        }
+        made = []
+
+        class RecordingWriter(FakeWriter):
+            def __init__(self, *arguments, **keywords):
+                super().__init__(*arguments, **keywords)
+                made.append(self)
+
+        assembled = []
+
+        class SpyDispatch(launcher.LocalWriterDispatch):
+            def __init__(self, *arguments, **keywords):
+                super().__init__(*arguments, **keywords)
+                assembled.append(self)
+
+        attestor = Mock()
+        attestor.readiness.return_value = {
+            "database_role": "factory_artifact_attestor", "session_user": "attestor-session",
+        }
+        # The port factory resolves the writer class when the run claims: the fake stays in place
+        # for the whole test, so the run builds its own writer instead of a real one.
+        writer = patch("getzilla_factory.launcher.LocalWriter", RecordingWriter)
+        writer.start()
+        self.addCleanup(writer.stop)
+        with patch.dict(os.environ, environment), \
+                patch("getzilla_factory.launcher.LocalWriterDispatch", SpyDispatch), \
+                patch("getzilla_factory.launcher.ResultPoster", Mock()), \
+                patch("getzilla_factory.store.PostgresFactoryStore", Mock()), \
+                patch("getzilla_factory.store.PostgresArtifactAttestationStore", return_value=attestor), \
+                patch("getzilla_factory.server._runtime_readiness",
+                      return_value={"session_user": "runtime-session"}):
+            worker_from_environment()
+        # The composition holds exactly one writer instance of the early refusal check; the run of
+        # the packet below builds its own writer through the port factory instead of calling it.
+        self.assertEqual(len(made), 1)
+        dispatch = assembled[-1]
+        # The store-backed service of the unit is a stand-in, as in the dispatch tests above: the
+        # packet runs through the assembled dispatch itself, with its runtime, janitor and port.
+        dispatch.service = Mock()
+        dispatch.service.execution_parent_results = lambda *arguments, **keywords: ()
+        dispatch.service.execution_attempt = Mock(return_value=ATTEMPT)
+        renew = Mock(return_value=LEASE)
+        dispatch(EXECUTION, PACKET, renew)
+        self.assertIsNone(dispatch.last_error)
+        self.assertEqual(len(made), 2)
+        self.assertIsNot(made[0], made[1])
+        # The run reached admissions and the completing calls of the store, in the order of the
+        # dispatch: running, attempt, usage, usage fact, collecting, proposal, finalization.
+        dispatch.admit.assert_called_once()
+        ((lease, envelope), _) = dispatch.admit.call_args
+        self.assertEqual((lease, envelope.outcome, envelope.attempt_id), (LEASE, "allow", ATTEMPT))
+        running, attempt, usage, fact, collecting, proposal, finalization = dispatch.service.method_calls
+        self.assertEqual([item[0] for item in dispatch.service.method_calls], [
+            "advance_execution", "execution_attempt", "commit_execution_proposal", "observe_usage",
+            "advance_execution", "commit_execution_proposal", "finalize_execution"])
+        self.assertEqual((running[2]["stage"], collecting[2]["stage"]),
+                         (ExecutionStage.RUNNING, ExecutionStage.COLLECTING))
+        self.assertEqual((usage[2]["event_type"], proposal[2]["event_type"]),
+                         ("usage.reported", "run.completed"))
+        self.assertEqual(dispatch.outcome.status, "completed")
+
+
 class DeployToolkitTests(unittest.TestCase):
     """The release toolkit of the runtime restarts the worker beside the server."""
 
