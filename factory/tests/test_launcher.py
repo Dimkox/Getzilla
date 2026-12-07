@@ -566,8 +566,6 @@ class DispatchFixture(TemporaryRoot):
         self.service.execution_attempt = Mock(return_value=ATTEMPT)
         # A task without a bound node holds no parent results; the real derivation is a store read.
         self.service.execution_parent_results = lambda *arguments, **keywords: ()
-        # A task without a bound node holds no parent results; the real derivation is a store read.
-        self.service.execution_parent_results = lambda *arguments, **keywords: ()
         self.admit = Mock()
         self.renew = Mock(return_value=LEASE)
         writer = patch("getzilla_factory.launcher.LocalWriter", FakeWriter)
