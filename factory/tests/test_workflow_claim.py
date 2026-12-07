@@ -360,6 +360,12 @@ class AtomicClaimTests(NativeBoundaryTests):
     def test_native_boundary_admits_exact_legacy_graph(self):
         super().test_native_boundary_admits_exact_legacy_graph()
 
+    def test_parent_results_name_the_exact_accepted_run_of_each_dependency(self):
+        super().test_parent_results_name_the_exact_accepted_run_of_each_dependency()
+
+    def test_parent_results_of_a_bound_task_come_from_its_accepted_proof(self):
+        super().test_parent_results_of_a_bound_task_come_from_its_accepted_proof()
+
     def test_real_compile_converge_binding_and_current_result(self):
         super().test_real_compile_converge_binding_and_current_result()
 
