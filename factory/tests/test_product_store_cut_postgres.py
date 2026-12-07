@@ -98,15 +98,65 @@ class ProductStoreCutPostgresTests(unittest.TestCase):
             )
         return digest
 
-    def status_client(self, *, root=None):
+    def composition_store(self):
+        """A runtime store whose configured boundary admits this root as the product root.
+
+        Only the ``product_root`` attribute participates in the composition read; the
+        stub stands in for the native boundary the runtime carries in production.
+        """
+        from types import SimpleNamespace
+
+        store = self.fixture_type.runtime_store()
+        store.workflow_boundary = SimpleNamespace(product_root=self.task.task_id)
+        return store
+
+    def seed_publication(self, *children, root_task_id=None):
+        """Record the workflow.publish/v1 receipt the way the store persists one:
+        the nodes map node keys to the composed child task identifiers."""
+        import json
+        import psycopg
+        from getzilla_factory.workflow import root_workflow_publication_key
+
+        key = root_workflow_publication_key(self.task.task_id)
+        receipt = {
+            "root_task_id": root_task_id or self.task.task_id,
+            "graph_digest": "c" * 64, "authority_digest": "d" * 64,
+            "nodes": {f"node-{index}": child for index, child in enumerate(children)},
+        }
+        with psycopg.connect(DATABASE_URL) as conn, conn.cursor() as cur:
+            cur.execute(
+                """INSERT INTO factory.command_results
+                (idempotency_key,actor_id,action,request_digest,correlation_id,result)
+                VALUES (%s,%s,'workflow.publish/v1',%s,%s,%s::jsonb)""",
+                (key, self.actor.actor_id, uuid.uuid4().hex + uuid.uuid4().hex, key,
+                 json.dumps(receipt)),
+            )
+
+    def composition_summary(self, store, children):
+        from getzilla_factory.service import FactoryService
+
+        service = FactoryService(
+            store,
+            product_scope=(self.task.repository_id, self.task.task_id, "fixture-target", children),
+        )
+        return service.product_status(self.task.task_id, actor=READER)
+
+    def status_client(self, *, root=None, children=(), boundary=False):
+        from types import SimpleNamespace
+
         from fastapi.testclient import TestClient
         from getzilla_factory.api import Authenticator, create_app
         from getzilla_factory.service import FactoryService
 
         repository = self.task.repository_id
+        store = self.fixture_type.runtime_store()
+        if boundary:
+            store.workflow_boundary = SimpleNamespace(
+                product_root=root or self.task.task_id,
+            )
         service = FactoryService(
-            self.fixture_type.runtime_store(),
-            product_scope=(repository, root or self.task.task_id, "fixture-target", ()),
+            store,
+            product_scope=(repository, root or self.task.task_id, "fixture-target", children),
         )
         scopes = frozenset({"task:read"})
         return TestClient(create_app(service, Authenticator({
@@ -205,12 +255,140 @@ class ProductStoreCutPostgresTests(unittest.TestCase):
                 (self.root_lease.run_id,),
             )
         cut = self.cut()
+        # The corrupted history is not covered: the cut carries no covered attempt and
+        # no priced fact of it, and declares the composition incomplete.
         self.assertFalse(cut["attempts_complete"])
+        self.assertEqual(cut["attempts"], [])
+        self.assertEqual(cut["usage_observations"], [])
         summary = self.summary()
         self.assertFalse(summary["attempts"]["complete"])
         self.assertIsNone(summary["attempts"]["total"])
         self.assertFalse(summary["cost"]["known"])
+        self.assertFalse(summary["cost"]["priced"])
+
+    def test_cut_covers_the_published_composition_and_node_usage(self):
+        from getzilla_factory.pricing import (
+            WRITER_WITHOUT_MODEL_PRICE_TABLE, price_table_digest,
+        )
+
+        zero = price_table_digest(WRITER_WITHOUT_MODEL_PRICE_TABLE)
+        node_a = self.submit("composition-node-a")
+        node_a_lease = self.claim("reader")
+        self.assertEqual(node_a_lease.task_id, node_a.task_id)
+        self.assertTrue(self.observe_usage(
+            node_a_lease, "node-call", 7, tokens=11, digest=zero,
+        ).created)
+        self.fixture.service.release(
+            node_a_lease, outcome="completed", actor=self.actor, now=self.now,
+        )
+        node_b = self.submit("composition-node-b")
+        node_b_lease = self.claim("reader")
+        self.assertEqual(node_b_lease.task_id, node_b.task_id)
+        children = (node_a.task_id, node_b.task_id)
+        store = self.composition_store()
+        self.seed_publication(*children)
+        cut = store.product_store_cut(
+            self.task.task_id, self.task.repository_id, "fixture-target",
+            mission_children=children,
+        )
+        self.assertTrue(cut["attempts_complete"])
+        # The observed node usage is in the cut, next to the root's runs.
+        self.assertEqual(cut["usage_observations"], [
+            {"run_id": node_a_lease.run_id, "cost_usd_micros": 7, "token_units": 11},
+        ])
+        self.assertEqual(
+            {row.run.run_id for row in cut["attempts"]},
+            {self.root_lease.run_id, node_a_lease.run_id, node_b_lease.run_id},
+        )
+        summary = self.composition_summary(store, children)
         self.assertTrue(summary["cost"]["priced"])
+        self.assertFalse(summary["cost"]["known"])
+        self.assertEqual(summary["cost"]["known_subtotal_micros"], 7)
+        self.assertEqual(summary["attempts"], {"complete": True, "total": 3, "completed": 1})
+
+    def test_node_without_a_covered_history_keeps_the_cut_incomplete_and_cost_unknown(self):
+        import psycopg
+
+        from getzilla_factory.pricing import (
+            WRITER_WITHOUT_MODEL_PRICE_TABLE, price_table_digest,
+        )
+
+        zero = price_table_digest(WRITER_WITHOUT_MODEL_PRICE_TABLE)
+        node_a = self.submit("composition-covered-node")
+        node_a_lease = self.claim("reader")
+        self.assertEqual(node_a_lease.task_id, node_a.task_id)
+        self.assertTrue(self.observe_usage(
+            node_a_lease, "node-call", 7, tokens=11, digest=zero,
+        ).created)
+        self.fixture.service.release(
+            node_a_lease, outcome="completed", actor=self.actor, now=self.now,
+        )
+        node_b = self.submit("composition-corrupt-node")
+        node_b_lease = self.claim("reader")
+        self.assertEqual(node_b_lease.task_id, node_b.task_id)
+        with psycopg.connect(DATABASE_URL) as conn, conn.cursor() as cur:
+            # A completed run without terminal timestamps is a history the store
+            # cannot vouch for: the node loses its coverage.
+            cur.execute(
+                "UPDATE factory.runs SET state='completed' WHERE run_id=%s",
+                (node_b_lease.run_id,),
+            )
+        self.assertTrue(self.observe_usage(self.root_lease, "root-call", 0, digest=zero).created)
+        children = (node_a.task_id, node_b.task_id)
+        store = self.composition_store()
+        self.seed_publication(*children)
+        cut = store.product_store_cut(
+            self.task.task_id, self.task.repository_id, "fixture-target",
+            mission_children=children,
+        )
+        # Every covered attempt is observed, yet the uncovered node breaks the
+        # composition: it stays incomplete and its cost stays unknown - the observed
+        # subtotal never poses as the whole cost.
+        self.assertFalse(cut["attempts_complete"])
+        self.assertEqual(
+            {row.run.run_id for row in cut["attempts"]},
+            {self.root_lease.run_id, node_a_lease.run_id},
+        )
+        self.assertEqual(
+            {row["run_id"] for row in cut["usage_observations"]},
+            {self.root_lease.run_id, node_a_lease.run_id},
+        )
+        summary = self.composition_summary(store, children)
+        self.assertFalse(summary["attempts"]["complete"])
+        self.assertIsNone(summary["attempts"]["total"])
+        self.assertTrue(summary["cost"]["priced"])
+        self.assertFalse(summary["cost"]["known"])
+        self.assertEqual(summary["cost"]["known_subtotal_micros"], 7)
+
+    def test_missing_publication_receipt_is_unavailable(self):
+        from getzilla_factory.store import StoreUnavailable
+
+        node = self.submit("receipt-node")
+        store = self.composition_store()
+        with self.assertRaises(StoreUnavailable):
+            store.product_store_cut(
+                self.task.task_id, self.task.repository_id, "fixture-target",
+                mission_children=(node.task_id,),
+            )
+        client = self.status_client(children=(node.task_id,), boundary=True)
+        self.assertEqual(
+            client.get(f"/v1/tasks/{self.task.task_id}/product-status").status_code, 503,
+        )
+
+    def test_inconsistent_publication_receipt_is_unavailable(self):
+        from getzilla_factory.store import StoreUnavailable
+
+        node_a = self.submit("receipt-node-a")
+        node_b = self.submit("receipt-node-b")
+        children = (node_a.task_id, node_b.task_id)
+        store = self.composition_store()
+        # The recorded receipt lists only one of the two configured nodes.
+        self.seed_publication(node_a.task_id)
+        with self.assertRaises(StoreUnavailable):
+            store.product_store_cut(
+                self.task.task_id, self.task.repository_id, "fixture-target",
+                mission_children=children,
+            )
 
     def test_status_authorization_matches_the_neighbor_report(self):
         client = self.status_client()

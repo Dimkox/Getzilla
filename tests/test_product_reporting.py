@@ -404,8 +404,8 @@ class ProductStatusServiceTests(TestCase):
             def __init__(self):
                 self.calls = []
 
-            def product_store_cut(self, root, repository, target):
-                self.calls.append((root, repository, target))
+            def product_store_cut(self, root, repository, target, *, mission_children=None):
+                self.calls.append((root, repository, target, mission_children))
                 return cut
 
         store = RecordingStore()
@@ -426,7 +426,25 @@ class ProductStatusServiceTests(TestCase):
         self.assertEqual(
             summary, product_status_summary(build_product_report_from_store_cut(self.cut())),
         )
-        self.assertEqual(store.calls, [("root-task", "owner/repository", "fixture-target")])
+        self.assertEqual(
+            store.calls, [("root-task", "owner/repository", "fixture-target", ())],
+        )
+
+    def test_passes_the_configured_children_to_the_cut(self):
+        from getzilla_factory.product_reporting import (
+            build_product_report_from_store_cut, product_status_summary,
+        )
+
+        service, store = self.service(
+            self.cut(), scope=("owner/repository", "root-task", "fixture-target", ("child-task",)),
+        )
+        summary = service.product_status("root-task", actor=self.reader())
+        self.assertEqual(
+            summary, product_status_summary(build_product_report_from_store_cut(self.cut())),
+        )
+        self.assertEqual(
+            store.calls, [("root-task", "owner/repository", "fixture-target", ("child-task",))],
+        )
 
     def test_requires_the_read_scope_of_the_product_repository(self):
         from getzilla_factory.service import AuthorizationError
