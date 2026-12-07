@@ -25,7 +25,7 @@ from .writer_confine import WriterConfine, WriterSpec
 MODEL_PROXY_SOCKET_PLACEHOLDER = "{model_proxy_socket}"
 _IDENTITY_LIMITS = {"client_id": 128, "client_version": 64, "model_id": 128}
 _PROFILE_FIELDS = frozenset({"client_id", "client_version", "model_id", "client_command", "proxy_socket",
-                             "price_table"})
+                             "price_table", "sandbox_ro_paths"})
 
 
 class ModelWriterError(ValueError):
@@ -103,6 +103,9 @@ class ModelWriterProfile:
     client_command: tuple[str, ...]
     proxy_socket: Path
     price_table: PriceTableV1
+    # The tooling of the client (a virtual environment, a redirector) that the boundary mounts
+    # read-only: the operator keeps it in custody, the client runs it, nothing can change it.
+    sandbox_ro_paths: tuple[Path, ...] = ()
 
     @classmethod
     def from_dict(cls, data) -> "ModelWriterProfile":
@@ -118,6 +121,17 @@ class ModelWriterProfile:
         socket = data["proxy_socket"]
         if not isinstance(socket, str) or not socket or not Path(socket).is_absolute() or ".." in Path(socket).parts:
             raise ValueError("the model proxy socket must be an absolute normalized path")
+        ro_paths = data["sandbox_ro_paths"]
+        if (not isinstance(ro_paths, list)
+                or any(not isinstance(item, str) or not item or "\0" in item for item in ro_paths)):
+            raise ValueError("the read-only tooling paths must be a list of absolute paths")
+        mounts: list[Path] = []
+        for item in ro_paths:
+            path = Path(item)
+            if not path.is_absolute() or ".." in path.parts:
+                raise ValueError("each read-only tooling path must be an absolute normalized path")
+            if path not in mounts:
+                mounts.append(path)
         try:
             price_table = PriceTableV1.from_dict(data["price_table"])
         except PricingContractError as exc:
@@ -125,6 +139,7 @@ class ModelWriterProfile:
         return cls(
             _text(data["client_id"], "client_id"), _text(data["client_version"], "client_version"),
             _text(data["model_id"], "model_id"), command, Path(socket), price_table,
+            tuple(sorted(mounts, key=str)),
         )
 
     def to_dict(self) -> dict:
@@ -132,29 +147,35 @@ class ModelWriterProfile:
             "client_id": self.client_id, "client_version": self.client_version, "model_id": self.model_id,
             "client_command": list(self.client_command), "proxy_socket": str(self.proxy_socket),
             "price_table": self.price_table.to_dict(),
+            "sandbox_ro_paths": [str(path) for path in self.sandbox_ro_paths],
         }
 
 
 class _ProxySocketConfine:
-    """The boundary of a model writer: the base boundary plus the bind of the proxy socket file."""
+    """The boundary of a model writer: the base boundary plus the socket and the tooling mounts."""
 
-    def __init__(self, base: WriterConfine, socket_path: Path):
+    def __init__(self, base: WriterConfine, socket_path: Path, ro_paths: tuple[Path, ...] = ()):
         self._base = base
         self._socket_path = socket_path
-        # Two runs of one model differ when their proxy differs: the identity of the boundary
-        # carries the socket, and the digest of the run changes with it.
-        marker = hashlib.sha256(str(socket_path).encode()).hexdigest()[:32]
-        self.identity = f"{base.identity}:model-proxy:{marker}"
+        self._ro_paths = ro_paths
+        # Two runs of one model differ when their proxy or their tooling differs: the identity of
+        # the boundary carries both, and the digest of the run changes with them.
+        marker = hashlib.sha256(str(socket_path).encode())
+        for path in ro_paths:
+            marker.update(b"\0" + str(path).encode())
+        self.identity = f"{base.identity}:model-proxy:{marker.hexdigest()[:32]}"
 
     def command(self, spec: WriterSpec) -> tuple[str, ...]:
-        return self._base.command(replace(spec, bind_paths=spec.bind_paths + (self._socket_path,)))
+        return self._base.command(replace(spec, bind_paths=spec.bind_paths + (self._socket_path,),
+                                          ro_paths=self._ro_paths))
 
 
 class LocalModelWriter:
     """The execution of WriterPort that runs a model client inside the boundary of the writer."""
 
     def __init__(self, *, repository: Path, runtime: Path, model: ModelPort, proxy_socket: Path,
-                 checks: tuple[tuple[str, ...], ...], confine: WriterConfine):
+                 checks: tuple[tuple[str, ...], ...], confine: WriterConfine,
+                 sandbox_ro_paths: tuple[Path, ...] = ()):
         if confine is None:
             # The boundary of the writer is the acceptance condition of T06: a provider with a model
             # never runs without it, and isolation stays off by default.
@@ -163,6 +184,22 @@ class LocalModelWriter:
             socket_path = trusted_proxy_socket(proxy_socket)
         except ModelProxyError as exc:
             raise ModelWriterError(str(exc)) from exc
+        # The tooling of the client must exist before any task is claimed: a path that is absent
+        # on this worker is a stable refusal of the composition, not a failure of a run.
+        mounts: list[Path] = []
+        for item in sandbox_ro_paths:
+            path = Path(item)
+            if not path.is_absolute() or ".." in path.parts:
+                raise ModelWriterError("model_writer_ro_path_unavailable")
+            try:
+                canonical = path.resolve(strict=True)
+            except OSError as exc:
+                raise ModelWriterError("model_writer_ro_path_unavailable") from exc
+            if not canonical.is_dir() and not canonical.is_file():
+                raise ModelWriterError("model_writer_ro_path_unavailable")
+            if canonical not in mounts:
+                mounts.append(canonical)
+        ro_paths = tuple(sorted(mounts, key=str))
         # One worker per proxy: the lock file is created by the proxy at start, and the worker
         # opens it read-only (its unit runs under ProtectSystem=strict: /run is read-only) and
         # holds the flock for the whole lifetime of the process, so the usage facts of two runs
@@ -184,7 +221,7 @@ class LocalModelWriter:
         self.proxy_socket = socket_path
         self._writer = LocalWriter(
             repository, runtime, command, checks,
-            confine=_ProxySocketConfine(confine, socket_path),
+            confine=_ProxySocketConfine(confine, socket_path, ro_paths),
             # The proof of the run keeps the client, the model, the tooling and the operating
             # system: the client command and the checks are hashed beside them, and the OS is
             # added here.
@@ -211,5 +248,5 @@ def local_model_writer(*, repository: Path, runtime: Path, checks: tuple[tuple[s
     )
     return LocalModelWriter(
         repository=repository, runtime=runtime, model=client, proxy_socket=model.proxy_socket,
-        checks=checks, confine=confine,
+        checks=checks, confine=confine, sandbox_ro_paths=model.sandbox_ro_paths,
     )

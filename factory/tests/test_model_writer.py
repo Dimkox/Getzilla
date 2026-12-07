@@ -20,6 +20,7 @@ from getzilla_factory.model_writer import (
     ModelClientIdentity,
     ModelWriterError,
     ModelWriterProfile,
+    _ProxySocketConfine,
     local_model_writer,
 )
 from getzilla_factory.writer_confine import BubblewrapConfine
@@ -74,6 +75,95 @@ SANDBOX_CLIENT = (
     'assert completion["choices"][0]["message"]["content"] == "42"\n'
     'Path("answer.py").write_text("def answer():\\n    return 42\\n")\n'
 )
+# The tooling of the operator that the boundary mounts read-only: the redirector of the loopback
+# (a socat in the custody of the operator) and the wrapper of the headless client. The wrapper
+# raises the redirector, drives the client against http://127.0.0.1/<port> so the request leaves
+# through the mounted socket of the proxy, holds no key, and cannot write into the tooling.
+TOOLING_REDIRECTOR = """import socket
+import socketserver
+import sys
+import threading
+
+socket_path, port = sys.argv[1], int(sys.argv[2])
+
+
+class Relay(socketserver.BaseRequestHandler):
+    def handle(self):
+        remote = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        remote.connect(socket_path)
+        finished = []
+
+        def pump(source, target):
+            try:
+                while True:
+                    block = source.recv(65536)
+                    if not block:
+                        break
+                    target.sendall(block)
+            except OSError:
+                pass
+            finally:
+                finished.append(source)
+
+        to_remote = threading.Thread(target=pump, args=(self.request, remote), daemon=True)
+        to_client = threading.Thread(target=pump, args=(remote, self.request), daemon=True)
+        to_remote.start()
+        to_client.start()
+        to_remote.join()
+        to_client.join()
+        remote.close()
+
+
+class Listener(socketserver.ThreadingTCPServer):
+    allow_reuse_address = True
+    daemon_threads = True
+
+
+listener = Listener(("127.0.0.1", port), Relay)
+print("ready", flush=True)
+listener.serve_forever()
+"""
+TOOLING_WRAPPER = """import errno
+import http.client
+import json
+import os
+import socket
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+redirector, socket_path, authority, port = sys.argv[1:5]
+port = int(port)
+venv = Path(__file__).resolve().parent.parent
+assert not [name for name in os.environ if "KEY" in name.upper()]
+prompt = json.loads(sys.stdin.read())["prompt"]
+assert prompt == "Return 42"
+try:
+    (venv / "bin" / "tamper").write_text("the tooling mount is not read-only")
+    raise SystemExit("the tooling mount accepted a write")
+except OSError as error:
+    if error.errno not in (errno.EACCES, errno.EPERM, errno.EROFS):
+        raise
+listener = subprocess.Popen([sys.executable, redirector, socket_path, str(port)],
+                           stdout=subprocess.PIPE, text=True)
+try:
+    if listener.stdout.readline().strip() != "ready":
+        raise SystemExit("the redirector died before it was listening")
+    connection = http.client.HTTPConnection("127.0.0.1", port, timeout=10)
+    body = json.dumps({"model": "probe-model", "messages": [{"role": "user", "content": prompt}]})
+    connection.request("POST", "/chat/completions", body=body,
+                       headers={"Host": authority, "Authorization": "Bearer sandbox-key-must-not-travel",
+                                "Content-Type": "application/json"})
+    response = connection.getresponse()
+    completion = json.loads(response.read())
+    content = completion["choices"][0]["message"]["content"]
+    assert content == "42", content
+    Path("answer.py").write_text("def answer():\\n    return 42\\n")
+finally:
+    listener.terminate()
+    listener.wait(timeout=5)
+"""
 
 
 class FakeConfine:
@@ -96,6 +186,7 @@ def model_profile_data(root, **changes):
         "model_id": "probe-model",
         "client_command": ["/usr/bin/probe-cli", "--socket", MODEL_PROXY_SOCKET_PLACEHOLDER],
         "proxy_socket": str(root / "model-proxy" / "model.sock"),
+        "sandbox_ro_paths": [],
         "price_table": {
             "schema_version": 1,
             "input_usd_micros_per_million": 4_000_000,
@@ -169,7 +260,9 @@ class CompositionTests(unittest.TestCase):
     def test_the_model_profile_is_a_closed_shape(self):
         for change in ({"unknown": 1}, {"client_id": ""}, {"client_command": "not-a-list"},
                        {"proxy_socket": "relative/model.sock"}, {"client_command": []},
-                       {"price_table": {"schema_version": 1}}):
+                       {"price_table": {"schema_version": 1}},
+                       {"sandbox_ro_paths": "not-a-list"}, {"sandbox_ro_paths": ["relative/tooling"]},
+                       {"sandbox_ro_paths": [str(self.root / ".." / "tooling")]}):
             with self.subTest(change=change), self.assertRaises(ValueError):
                 ModelWriterProfile.from_dict(model_profile_data(self.root, **change))
 
@@ -215,6 +308,39 @@ class CompositionTests(unittest.TestCase):
         command = HeadlessModelClient(identity(), profile.client_command).command(socket_path)
         self.assertEqual(command, ("/usr/bin/probe-cli", "--socket", str(socket_path)))
         self.assertNotIn(MODEL_PROXY_SOCKET_PLACEHOLDER, command)
+
+    def test_the_client_tooling_paths_round_trip_sorted_and_deduplicated(self):
+        tooling = self.root / "tooling"
+        (tooling / "bin").mkdir(parents=True)
+        second = self.root / "second-tooling"
+        second.mkdir()
+        profile = ModelWriterProfile.from_dict(model_profile_data(
+            self.root, sandbox_ro_paths=[str(second), str(tooling), str(tooling)]))
+        self.assertEqual(profile.sandbox_ro_paths, (second, tooling))
+        self.assertEqual(ModelWriterProfile.from_dict(profile.to_dict()), profile)
+
+    def test_the_client_tooling_paths_must_be_absolute_and_normalized(self):
+        for change in ("relative/tooling", str(self.root / ".." / "tooling"), ""):
+            with self.subTest(change=change), self.assertRaises(ValueError):
+                ModelWriterProfile.from_dict(model_profile_data(self.root, sandbox_ro_paths=[change]))
+
+    def test_a_missing_client_tooling_path_refuses_the_composition(self):
+        profile = ModelWriterProfile.from_dict(model_profile_data(
+            self.root, proxy_socket=str(self.real_socket(self.root / "model-proxy")),
+            sandbox_ro_paths=[str(self.root / "absent-tooling")]))
+        with self.assertRaisesRegex(ModelWriterError, "^model_writer_ro_path_unavailable$"):
+            local_model_writer(repository=self.root, runtime=self.root / "runs",
+                               checks=(("true",),), model=profile, confine=FakeConfine())
+
+    def test_the_boundary_identity_changes_with_the_client_tooling(self):
+        tooling = self.root / "tooling"
+        tooling.mkdir()
+        socket_path = self.real_socket(self.root / "model-proxy")
+        base = FakeConfine()
+        plain = _ProxySocketConfine(base, socket_path)
+        mounted = _ProxySocketConfine(base, socket_path, (tooling,))
+        self.assertEqual(plain.identity, _ProxySocketConfine(base, socket_path).identity)
+        self.assertNotEqual(plain.identity, mounted.identity)
 
     def test_the_identity_of_the_run_keeps_the_client_the_model_and_the_os(self):
         import platform
@@ -427,6 +553,69 @@ class ConfinedModelWriterTests(ProofOfRunTests):
         (call,) = upstream.calls
         self.assertEqual(call["headers"]["authorization"], "Bearer test-key-123")
         self.assertNotIn("sandbox-key-must-not-travel", call["headers"]["authorization"])
+
+    def test_the_confined_client_reaches_the_proxy_through_read_only_tooling(self):
+        if not self.confined:
+            # Without the trusted binary only the refusal above is provable; the confinement itself
+            # is proven on a host that keeps the binary (claw, the Linux CI runner).
+            self.skipTest("the trusted bubblewrap binary is unavailable on this host")
+        tooling = self.root / "client-tooling"
+        (tooling / "bin").mkdir(parents=True)
+        redirector = tooling / "bin" / "socat-fixture"
+        redirector.write_text(TOOLING_REDIRECTOR)
+        redirector.chmod(0o755)
+        wrapper = tooling / "bin" / "client-wrapper"
+        wrapper.write_text(TOOLING_WRAPPER)
+        wrapper.chmod(0o755)
+        upstream = FakeUpstream()
+        upstream.start()
+        self.addCleanup(upstream.stop)
+        key = self.root / "model.key"
+        key.write_bytes(b"test-key-123\n")
+        key.chmod(0o600)
+        stop = threading.Event()
+        proxy = ModelProxy(socket_path=self.proxy_socket, key_file=key,
+                           upstream_url=f"http://{upstream.authority}",
+                           allowed=("POST /chat/completions",))
+        proxy_thread = threading.Thread(target=proxy.serve, args=(stop,), daemon=True)
+        proxy_thread.start()
+        self.addCleanup(stop.set)
+        self.addCleanup(proxy_thread.join, 5)
+        deadline = time.monotonic() + 5
+        while time.monotonic() < deadline:
+            probe = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            try:
+                probe.connect(str(self.proxy_socket))
+                probe.close()
+                break
+            except OSError:
+                time.sleep(0.02)
+        else:
+            self.fail("the model proxy did not start serving its socket")
+        command = ["/usr/bin/python3", str(wrapper), str(redirector),
+                   MODEL_PROXY_SOCKET_PLACEHOLDER, upstream.authority, "18443"]
+        profile = ModelWriterProfile.from_dict(model_profile_data(
+            self.root, proxy_socket=str(self.proxy_socket), client_command=command,
+            sandbox_ro_paths=[str(tooling)]))
+        check_code = ("import os\nfrom pathlib import Path\nfrom answer import answer\n"
+                      "assert answer() == 42\n"
+                      "assert not [name for name in os.environ if \"KEY\" in name.upper()]\n")
+        port = local_model_writer(
+            repository=self.repo, runtime=self.root / "runs",
+            checks=(("/usr/bin/python3", "-B", "-c", check_code),),
+            model=profile, confine=BubblewrapConfine(),
+        )
+        result = port.run(self.packet, "Return 42")
+        if result.status != "checks_passed":
+            self.fail({log.name: log.read_text() for log in result.report.parent.glob("*.log")})
+        self.assertIn(b"+    return 42", result.patch.read_bytes())
+        (call,) = upstream.calls
+        # The key that travels to the upstream is the key of the proxy: the client held none, and
+        # the junk key of the client never left the sandbox.
+        self.assertEqual(call["headers"]["authorization"], "Bearer test-key-123")
+        self.assertNotIn("sandbox-key-must-not-travel", call["headers"]["authorization"])
+        # The read-only custody of the tooling held: the tamper marker never appeared.
+        self.assertFalse((tooling / "bin" / "tamper").exists())
 
 
 if __name__ == "__main__":
