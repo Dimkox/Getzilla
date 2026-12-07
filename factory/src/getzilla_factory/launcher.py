@@ -826,8 +826,9 @@ def worker_from_environment() -> WorkerProcess:
         profile.checks, profile.prompt, profile.policy_version, model=profile.model,
     )
     # The composition of the writer happens before the store and before any cycle: a provider with
-    # a model refuses here, so the unit never comes up and never claims a task it would drop.
-    writer_port = default_writer_port(profile, confine)
+    # a model refuses here, so the unit never comes up and never claims a task it would drop. The
+    # dispatch holds the factory itself: every run builds its own writer when it claims.
+    default_writer_port(profile, confine)
     try:
         store = PostgresFactoryStore(
             settings.database_url, workflow_root=Path(workflow_root), workflow_repository=settings.worker_repository,
@@ -858,7 +859,7 @@ def worker_from_environment() -> WorkerProcess:
     dispatch = LocalWriterDispatch(
         service, actor=worker, profile=profile, runtime=runtime, admit=ResultPoster(client, token),
         pulse_seconds=max(1.0, settings.worker_lease_seconds / 3), janitor=janitor, confine=confine,
-        writer_port=writer_port,
+        writer_port=default_writer_port,
     )
     return compose_worker_from_environment(
         settings, service, actors=actors, dispatch=dispatch, workspace_releaser=janitor,
