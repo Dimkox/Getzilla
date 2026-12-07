@@ -363,6 +363,12 @@ class ConfinedModelWriterTests(ProofOfRunTests):
         self.assertEqual(probe.returncode, 0, probe.stderr)
         self.confined = True
 
+    def test_the_identity_of_the_client_and_the_model_enters_the_proof(self):
+        super().test_the_identity_of_the_client_and_the_model_enters_the_proof()
+
+    def test_the_environment_of_the_model_writer_holds_no_key(self):
+        super().test_the_environment_of_the_model_writer_holds_no_key()
+
     def test_the_confined_writer_reaches_the_model_only_through_the_proxy_socket(self):
         if not self.confined:
             # Without the trusted binary only the refusal above is provable; the confinement itself

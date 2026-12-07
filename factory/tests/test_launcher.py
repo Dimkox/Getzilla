@@ -1024,6 +1024,33 @@ class WriterPortTests(TemporaryRoot):
 class DispatchPortTests(DispatchTests):
     """The dispatch calls the port, and a model provider never reaches a zero usage record."""
 
+    def test_a_passed_run_is_admitted_completed_finalized_and_released(self):
+        super().test_a_passed_run_is_admitted_completed_finalized_and_released()
+
+    def test_the_result_commit_is_anchored_by_a_ref_before_the_result_is_offered(self):
+        super().test_the_result_commit_is_anchored_by_a_ref_before_the_result_is_offered()
+
+    def test_a_run_with_a_commit_that_cannot_be_anchored_keeps_its_directory(self):
+        super().test_a_run_with_a_commit_that_cannot_be_anchored_keeps_its_directory()
+
+    def test_a_failed_check_is_reported_rejected_and_ends_the_run_as_failed(self):
+        super().test_a_failed_check_is_reported_rejected_and_ends_the_run_as_failed()
+
+    def test_a_refused_admission_leaves_the_run_for_recovery_and_removes_the_workspace(self):
+        super().test_a_refused_admission_leaves_the_run_for_recovery_and_removes_the_workspace()
+
+    def test_a_failed_finalization_still_removes_the_workspace(self):
+        super().test_a_failed_finalization_still_removes_the_workspace()
+
+    def test_a_worker_without_the_budget_scope_is_refused_before_a_cycle(self):
+        super().test_a_worker_without_the_budget_scope_is_refused_before_a_cycle()
+
+    def test_a_renewal_that_does_not_stop_ends_the_dispatch_before_the_result_is_offered(self):
+        super().test_a_renewal_that_does_not_stop_ends_the_dispatch_before_the_result_is_offered()
+
+    def test_the_lease_is_renewed_while_the_writer_runs(self):
+        super().test_the_lease_is_renewed_while_the_writer_runs()
+
     def test_the_dispatch_runs_the_writer_behind_the_port(self):
         fake = FakeWriter(self.profile.repository_root, self.profile.runtime_root, (), ())
         fake.run = Mock(side_effect=fake.run)
