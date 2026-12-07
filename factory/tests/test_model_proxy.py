@@ -1,0 +1,402 @@
+"""The local egress proxy of the model: one allowed host, the key stays with the proxy."""
+import contextlib
+import io
+import json
+from http.server import BaseHTTPRequestHandler, HTTPServer
+from pathlib import Path
+import socket
+import tempfile
+import threading
+import time
+import unittest
+from unittest.mock import patch as mock_patch
+
+from getzilla_factory.model_proxy import ModelProxy, ModelProxyError, trusted_proxy_socket
+
+
+def unix_request(socket_path, target, body=b"", headers=None, authority=None, method="POST"):
+    """One HTTP/1.1 request over a unix socket, with only the standard library."""
+    connection = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    connection.settimeout(10)
+    try:
+        connection.connect(str(socket_path))
+        head = [f"{method} {target} HTTP/1.1", f"Host: {authority}"]
+        for name, value in (headers or {}).items():
+            head.append(f"{name}: {value}")
+        head.append(f"Content-Length: {len(body)}")
+        head.append("Connection: close")
+        connection.sendall(("\r\n".join(head) + "\r\n\r\n").encode() + body)
+        chunks = bytearray()
+        while True:
+            block = connection.recv(65536)
+            if not block:
+                break
+            chunks += block
+        return bytes(chunks)
+    finally:
+        connection.close()
+
+
+def split_response(raw):
+    head, _, payload = raw.partition(b"\r\n\r\n")
+    lines = head.decode("latin-1").split("\r\n")
+    status = int(lines[0].split()[1])
+    headers = {}
+    for line in lines[1:]:
+        name, _, value = line.partition(":")
+        headers[name.strip().lower()] = value.strip()
+    return status, headers, payload
+
+
+class FakeUpstream:
+    """A plain HTTP server that records what the proxy sent and answers one completion."""
+
+    def __init__(self, payload=None):
+        self.payload = payload
+        self.calls = []
+        outer = self
+
+        class Handler(BaseHTTPRequestHandler):
+            def do_POST(self):
+                length = int(self.headers.get("Content-Length", "0"))
+                body = self.rfile.read(length)
+                headers = {name.lower(): value for name, value in self.headers.items()}
+                outer.calls.append({"path": self.path, "headers": headers, "body": body})
+                answer = outer.payload
+                if answer is None:
+                    answer = json.dumps({"choices": [{"message": {"content": "42"}}]}).encode()
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(answer)))
+                self.end_headers()
+                self.wfile.write(answer)
+
+            def do_GET(self):
+                headers = {name.lower(): value for name, value in self.headers.items()}
+                outer.calls.append({"path": self.path, "headers": headers, "body": b""})
+                answer = outer.payload
+                if answer is None:
+                    answer = json.dumps({"models": []}).encode()
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(answer)))
+                self.end_headers()
+                self.wfile.write(answer)
+
+            def log_message(self, *arguments):
+                pass
+
+        self.server = HTTPServer(("127.0.0.1", 0), Handler)
+        self.port = self.server.server_address[1]
+        self.authority = f"127.0.0.1:{self.port}"
+        self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
+
+    def start(self):
+        self.thread.start()
+
+    def stop(self):
+        self.server.shutdown()
+        self.server.server_close()
+        self.thread.join(5)
+
+
+class TemporaryRoot(unittest.TestCase):
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.root = Path(temporary.name)
+
+    def private_directory(self, name="proxy", mode=0o700):
+        directory = self.root / name
+        directory.mkdir(mode=mode)
+        return directory
+
+    def socket_file(self, directory, name="model.sock"):
+        listener = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        listener.bind(str(directory / name))
+        listener.close()
+        return directory / name
+
+    def key_file(self, name="model.key", content=b"test-key-123\n", mode=0o600):
+        path = self.root / name
+        path.write_bytes(content)
+        path.chmod(mode)
+        return path
+
+    def proxy(self, *, socket_path, key=None, upstream, client=None,
+              allowed=("POST /v1/chat/completions",), **changes):
+        parts = {"socket_path": socket_path, "key_file": key or self.key_file(), "upstream_url": upstream,
+                 "allowed": allowed}
+        parts.update(changes)
+        return ModelProxy(**parts)
+
+
+class TrustedSocketTests(TemporaryRoot):
+    def test_accepts_a_socket_in_a_private_directory_of_this_user(self):
+        resolved = trusted_proxy_socket(self.socket_file(self.private_directory()))
+        self.assertEqual(resolved.name, "model.sock")
+        self.assertTrue(resolved.is_absolute())
+
+    def test_refuses_a_socket_that_another_user_can_reach(self):
+        directory = self.private_directory(mode=0o755)
+        with self.assertRaisesRegex(ModelProxyError, "^model_proxy_socket_untrusted$"):
+            trusted_proxy_socket(self.socket_file(directory))
+
+    def test_refuses_a_missing_or_non_socket_entry(self):
+        with self.assertRaisesRegex(ModelProxyError, "^model_proxy_socket_untrusted$"):
+            trusted_proxy_socket(self.root / "absent" / "model.sock")
+        plain = self.private_directory() / "plain.txt"
+        plain.write_text("not a socket")
+        with self.assertRaisesRegex(ModelProxyError, "^model_proxy_socket_untrusted$"):
+            trusted_proxy_socket(plain)
+
+    def test_refuses_a_path_that_is_not_absolute_and_normalized(self):
+        with self.assertRaisesRegex(ModelProxyError, "^model_proxy_socket_untrusted$"):
+            trusted_proxy_socket(Path("relative") / "model.sock")
+        directory = self.private_directory()
+        with self.assertRaisesRegex(ModelProxyError, "^model_proxy_socket_untrusted$"):
+            trusted_proxy_socket(directory / ".." / "model.sock")
+
+
+class ProxyStartTests(TemporaryRoot):
+    def test_refuses_a_key_outside_private_custody(self):
+        arguments = {"socket_path": self.private_directory() / "model.sock", "upstream": "https://h.example"}
+        with self.assertRaisesRegex(ModelProxyError, "^model_proxy_key_unavailable$"):
+            self.proxy(key=self.key_file(mode=0o644), **arguments)
+        with self.assertRaisesRegex(ModelProxyError, "^model_proxy_key_unavailable$"):
+            self.proxy(key=self.root / "absent.key", **arguments)
+        with self.assertRaisesRegex(ModelProxyError, "^model_proxy_key_unavailable$"):
+            self.proxy(key=self.key_file(content=b"   \n"), **arguments)
+
+    def test_refuses_an_upstream_it_cannot_describe(self):
+        socket_path = self.private_directory() / "model.sock"
+        for upstream in ("ftp://h.example/x", "https://", "https://u:p@h.example", "https://h.example/?a=1"):
+            with self.subTest(upstream=upstream), self.assertRaisesRegex(
+                    ModelProxyError, "^model_proxy_upstream_invalid$"):
+                self.proxy(socket_path=socket_path, upstream=upstream)
+
+    def test_the_proxy_refuses_to_start_without_a_repeatable_allow_list(self):
+        socket_path = self.private_directory() / "model.sock"
+        upstream = "https://h.example"
+        for allowed in (None, (), [], [""], ["   "], ["POST"], ["POST noslash"], ["post /v1/x"],
+                        ["POST /a/../b"], ["POST //v1/x"], ["POST /v1/x?y=1"], ["POST /v1/%2e%2e/x"],
+                        ["POST /v1/x ", "GET"]):
+            with self.subTest(allowed=allowed), self.assertRaisesRegex(
+                    ModelProxyError, "^model_proxy_allow_empty$|^model_proxy_allow_invalid$"):
+                self.proxy(socket_path=socket_path, upstream=upstream, allowed=allowed)
+
+
+class ProxyServeTests(TemporaryRoot):
+    def setUp(self):
+        super().setUp()
+        self.upstream = FakeUpstream()
+        self.upstream.start()
+        self.addCleanup(self.upstream.stop)
+        self.directory = self.private_directory()
+        self.socket_path = self.directory / "model.sock"
+
+    def start_proxy(self, proxy):
+        stop = threading.Event()
+        thread = threading.Thread(target=proxy.serve, args=(stop,), daemon=True)
+        thread.start()
+        deadline = time.monotonic() + 5
+        while not self.socket_path.exists() and time.monotonic() < deadline:
+            time.sleep(0.01)
+        self.assertTrue(self.socket_path.exists(), "the proxy did not bind its socket")
+        self.addCleanup(stop.set)
+        self.addCleanup(thread.join, 5)
+        return stop
+
+    def test_one_request_reaches_only_the_allowed_host_and_the_key_stays_with_the_proxy(self):
+        self.start_proxy(self.proxy(socket_path=self.socket_path, upstream=f"http://{self.upstream.authority}"))
+        raw = unix_request(
+            self.socket_path, "/v1/chat/completions", body=b'{"q":1}',
+            headers={"Authorization": "Bearer writer-key-must-not-travel", "Content-Type": "application/json"},
+            authority=self.upstream.authority,
+        )
+        status, headers, payload = split_response(raw)
+        self.assertEqual(status, 200)
+        self.assertEqual(json.loads(payload)["choices"][0]["message"]["content"], "42")
+        (call,) = self.upstream.calls
+        self.assertEqual(call["path"], "/v1/chat/completions")
+        self.assertEqual(call["headers"]["host"], self.upstream.authority)
+        # The proxy injected the key of its custody and dropped the key that the writer sent.
+        self.assertEqual(call["headers"]["authorization"], "Bearer test-key-123")
+        self.assertNotIn("writer-key-must-not-travel", call["headers"]["authorization"])
+        self.assertEqual(call["body"], b'{"q":1}')
+
+    def test_a_foreign_host_is_refused_without_an_upstream_call(self):
+        self.start_proxy(self.proxy(socket_path=self.socket_path, upstream=f"http://{self.upstream.authority}"))
+        raw = unix_request(self.socket_path, "/v1/chat/completions", authority="other.example:1")
+        status, _, payload = split_response(raw)
+        self.assertEqual(status, 403)
+        self.assertEqual(json.loads(payload)["error"]["code"], "model_proxy_host_forbidden")
+        raw = unix_request(self.socket_path, "http://other.example/x", authority=self.upstream.authority)
+        status, _, payload = split_response(raw)
+        self.assertEqual(status, 403)
+        self.assertEqual(json.loads(payload)["error"]["code"], "model_proxy_host_forbidden")
+        self.assertEqual(self.upstream.calls, [])
+
+    def test_requests_outside_the_allow_list_are_refused_without_an_upstream_call(self):
+        self.start_proxy(self.proxy(socket_path=self.socket_path, upstream=f"http://{self.upstream.authority}",
+                                   allowed=("POST /v1/chat/completions",)))
+        refusals = [
+            ("/v1/embeddings", "POST", "model_proxy_not_allowed"),              # another path
+            ("/v1/chat/completions", "GET", "model_proxy_not_allowed"),         # another method
+            ("/v1/../v1/chat/completions", "POST", "model_proxy_not_allowed"),  # a traversal
+            ("/v1/%2e%2e/chat/completions", "POST", "model_proxy_not_allowed"),  # an encoded traversal
+            ("/v1%2fchat%2fcompletions", "POST", "model_proxy_not_allowed"),    # encoded slashes
+            ("/v1/chat/completions?run=1", "POST", "model_proxy_not_allowed"),  # a query is a different target
+        ]
+        for target, method, code in refusals:
+            raw = unix_request(self.socket_path, target, authority=self.upstream.authority, method=method)
+            with self.subTest(target=target, method=method):
+                status, _, payload = split_response(raw)
+                self.assertEqual(status, 403)
+                self.assertEqual(json.loads(payload)["error"]["code"], code)
+        # A doubled slash and a leading encoded dot-dot are not origin form at all: the host rule
+        # refuses them, still before any upstream byte.
+        for target, method in (("//v1/chat/completions", "POST"), ("..%2fchat%2fcompletions", "POST")):
+            raw = unix_request(self.socket_path, target, authority=self.upstream.authority, method=method)
+            with self.subTest(target=target, method=method):
+                status, _, payload = split_response(raw)
+                self.assertEqual(status, 403)
+                self.assertEqual(json.loads(payload)["error"]["code"], "model_proxy_host_forbidden")
+        # An absolute request URI is not origin form either.
+        raw = unix_request(self.socket_path, "http://127.0.0.1/v1/chat/completions",
+                           authority=self.upstream.authority)
+        status, _, payload = split_response(raw)
+        self.assertEqual(status, 403)
+        self.assertEqual(json.loads(payload)["error"]["code"], "model_proxy_host_forbidden")
+        self.assertEqual(self.upstream.calls, [])
+
+    def test_only_the_exact_method_and_path_of_the_allow_list_reach_the_upstream(self):
+        self.start_proxy(self.proxy(socket_path=self.socket_path, upstream=f"http://{self.upstream.authority}",
+                                   allowed=("POST /v1/chat/completions", "GET /v1/models")))
+        for method, target in (("POST", "/v1/chat/completions"), ("GET", "/v1/models")):
+            raw = unix_request(self.socket_path, target, authority=self.upstream.authority, method=method)
+            status, _, _ = split_response(raw)
+            self.assertEqual(status, 200, (method, target))
+        self.assertEqual([call["path"] for call in self.upstream.calls],
+                         ["/v1/chat/completions", "/v1/models"])
+        self.assertEqual(len(self.upstream.calls), 2)
+
+    def test_the_proxy_keeps_serving_after_a_per_request_failure(self):
+        self.start_proxy(self.proxy(socket_path=self.socket_path, upstream=f"http://{self.upstream.authority}",
+                                    allowed=("POST /v1/chat/completions",)))
+        # Any per-request escape (a bug or a hostile shape beyond the closed handling) must not
+        # kill the listener: the writer of a running model has no other egress.
+        journal = io.StringIO()
+        with mock_patch.object(ModelProxy, "_serve_connection", side_effect=ValueError("boom")):
+            with contextlib.redirect_stderr(journal):
+                raw = unix_request(self.socket_path, "/v1/chat/completions", authority=self.upstream.authority)
+        # The failure of the proxy is not shown as a fault of the writer, and it is not silent.
+        self.assertEqual(split_response(raw)[0], 500)
+        self.assertEqual(json.loads(split_response(raw)[2]), {"error": {"code": "model_proxy_internal_error"}})
+        self.assertEqual(journal.getvalue().splitlines(), ["model_proxy_internal_error: ValueError"])
+        raw = unix_request(self.socket_path, "/v1/chat/completions", authority=self.upstream.authority)
+        self.assertEqual(split_response(raw)[0], 200)
+        self.assertEqual(len(self.upstream.calls), 1)
+
+    def test_a_failed_accept_is_in_the_journal_and_the_proxy_keeps_serving(self):
+        import errno
+
+        self.start_proxy(self.proxy(socket_path=self.socket_path, upstream=f"http://{self.upstream.authority}",
+                                    allowed=("POST /v1/chat/completions",)))
+        accept = socket.socket.accept
+        failures = [OSError(errno.EMFILE, "Too many open files")]
+
+        def accept_with_one_failure(listener, *arguments):
+            if failures:
+                raise failures.pop()
+            return accept(listener, *arguments)
+
+        journal = io.StringIO()
+        with contextlib.redirect_stderr(journal):
+            with mock_patch.object(socket.socket, "accept", accept_with_one_failure):
+                raw = unix_request(self.socket_path, "/v1/chat/completions", authority=self.upstream.authority)
+        # The cause of the missed connection is in the journal of the unit, and the listener lives.
+        self.assertEqual(journal.getvalue().splitlines(), ["model_proxy_accept_failed: errno=%d" % errno.EMFILE])
+        self.assertEqual(split_response(raw)[0], 200)
+        self.assertEqual(len(self.upstream.calls), 1)
+
+    def test_the_proxy_keeps_serving_after_hostile_and_malformed_connections(self):
+        self.start_proxy(self.proxy(socket_path=self.socket_path, upstream=f"http://{self.upstream.authority}",
+                                    allowed=("POST /v1/chat/completions",)))
+
+        def hostile_connection(shape, timeout=10):
+            connection = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            connection.settimeout(timeout)
+            try:
+                connection.connect(str(self.socket_path))
+                if shape is None:
+                    return
+                connection.sendall(shape)
+                chunks = bytearray()
+                while True:
+                    block = connection.recv(65536)
+                    if not block:
+                        return
+                    chunks += block
+            finally:
+                connection.close()
+
+        # Every hostile shape is refused or dropped: the proxy never treats unknown bytes as a
+        # request, never forwards without an allow rule, and keeps the listener alive.
+        with self.suppress_hostile():
+            hostile_connection(None)                                       # connect and close: no data
+            hostile_connection(b"garbage without any http structure" + b"\n")
+            hostile_connection(b"GET /v1/chat/completions" + b"\r\n")            # no Host, no Content-Length
+            hostile_connection(b"POST /v1/chat/completions HTTP/1.1" + b"\r\nHost: 127.0.0.1:not-a-port"
+                               + b"\r\nContent-Length: 0" + b"\r\n\r\n")
+            hostile_connection(b"POST /v1/chat/completions HTTP/1.1" + b"\r\nHost: 127.0.0.1"
+                               + b"\r\nContent-Length: 0" + b"\r\n"
+                               + b"POST /v1/embeddings HTTP/1.1" + b"\r\nHost: 127.0.0.1"
+                               + b"\r\nContent-Length: 0" + b"\r\n\r\n")
+            head = "POST /v1/chat/completions HTTP/1.1" + b"\r\n" + b"".join(
+                ("X-Pad-%d: %0128d" % (index, index)).encode() + b"\r\n" for index in range(128)) \
+                + b"Content-Length: 0" + b"\r\n\r\n"
+            hostile_connection(head)                              # oversized request head (>32 KiB)
+        # After every hostile shape the proxy still serves the allowed request, and the upstream
+        # saw exactly the requests of the allow list.
+        raw = unix_request(self.socket_path, "/v1/chat/completions", authority=self.upstream.authority)
+        self.assertEqual(split_response(raw)[0], 200)
+        self.assertEqual([call["path"] for call in self.upstream.calls], ["/v1/chat/completions"])
+
+    @contextlib.contextmanager
+    def suppress_hostile(self):
+        """A hostile connection is dropped, refused, or the proxy waits for a complete request:
+        any client-side outcome is acceptable, so long as the listener keeps serving."""
+        try:
+            yield
+        except (OSError, TimeoutError):
+            pass
+
+    def test_an_oversized_response_is_refused(self):
+        big = FakeUpstream(payload=b"x" * 4096)
+        big.start()
+        self.addCleanup(big.stop)
+        self.start_proxy(self.proxy(
+            socket_path=self.socket_path, upstream=f"http://{big.authority}", max_response_bytes=64))
+        raw = unix_request(self.socket_path, "/v1/chat/completions", authority=big.authority)
+        status, _, payload = split_response(raw)
+        self.assertEqual(status, 502)
+        self.assertEqual(json.loads(payload)["error"]["code"], "model_proxy_response_too_large")
+
+    def test_the_proxy_stops_and_removes_its_socket(self):
+        stop = self.start_proxy(self.proxy(socket_path=self.socket_path, upstream=f"http://{self.upstream.authority}"))
+        stop.set()
+        deadline = time.monotonic() + 5
+        while self.socket_path.exists() and time.monotonic() < deadline:
+            time.sleep(0.01)
+        self.assertFalse(self.socket_path.exists(), "the proxy left its socket behind")
+
+    def test_a_socket_path_taken_by_a_regular_file_is_refused(self):
+        plain = self.directory / "model.sock"
+        plain.write_text("occupied")
+        with self.assertRaisesRegex(ModelProxyError, "^model_proxy_socket_path_taken$"):
+            self.proxy(socket_path=plain, upstream=f"http://{self.upstream.authority}").serve()
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -75,7 +75,7 @@ class WriterStop:
 class LocalWriter:
     def __init__(self, repository: Path, runtime: Path, command: tuple[str, ...],
                  checks: tuple[tuple[str, ...], ...], *, tcp_connect_ports: tuple[int, ...] | None = None,
-                 confine: WriterConfine | None = None):
+                 confine: WriterConfine | None = None, identity_extra: dict | None = None):
         if not command or not checks or any(not check for check in checks):
             raise ValueError('writer and verification commands are required')
         self.repository = Path(repository).resolve(strict=True)
@@ -87,6 +87,14 @@ class LocalWriter:
             validate_tcp_ports(tcp_connect_ports)
         self.tcp_connect_ports = tcp_connect_ports
         self.confine = confine
+        if identity_extra is not None:
+            try:
+                # The extra identity is hashed into the digest of the run: canonical JSON keeps it
+                # reproducible and refuses anything that JSON cannot hold.
+                identity_extra = json.loads(json.dumps(identity_extra, sort_keys=True))
+            except (TypeError, ValueError) as exc:
+                raise ValueError('writer identity extra must be canonical JSON') from exc
+        self.identity_extra = identity_extra
 
     @staticmethod
     def _git(root: Path, *args: str) -> bytes:
@@ -198,6 +206,9 @@ class LocalWriter:
             command_identity.append({'tcp_connect_ports': self.tcp_connect_ports})
         if self.confine is not None:
             command_identity.append({'writer_confine': self.confine.identity})
+        if self.identity_extra is not None:
+            # The proof of a run of a model writer keeps the identity of its client and model.
+            command_identity.append(self.identity_extra)
         command_digest = hashlib.sha256(json.dumps(command_identity).encode()).hexdigest()
         self.runtime.mkdir(mode=0o700, parents=True, exist_ok=True)
         run = self.runtime / identity

@@ -101,6 +101,7 @@ def profile_data(root: Path, **changes):
         "checks": [[sys.executable, "-c", "pass"]],
         "prompt_file": str(prompt),
         "policy_version": "factory-worker-test/v1",
+        "model": None,
     }
     data.update(changes)
     return data
@@ -159,11 +160,13 @@ class ProfileTests(TemporaryRoot):
         refuse({"policy_version": "a" * 129}, "worker_policy_version_invalid")
         refuse({"policy_version": "line\nbreak"}, "worker_policy_version_invalid")
         refuse({"selection": {"provider": {}}}, "worker_selection_invalid")
-        # Zero cost and zero tokens hold only for the local writer that calls no model.
+        # The no-model writer keeps its exact adapter. A provider with a model is composable since
+        # T06-3: without its model section the profile is a refusal, not a provider rejection.
         base = profile_data(self.root)["selection"]
-        for field, value in (("provider_id", "codex"), ("adapter_id", "adaptive-factory.codex")):
-            model = {**base, "provider": {**base["provider"], field: value}}
-            refuse({"selection": model}, "provider_not_local_writer")
+        model = {**base, "provider": {**base["provider"], "provider_id": "codex"}}
+        refuse({"selection": model}, "model_profile_required")
+        model = {**base, "provider": {**base["provider"], "adapter_id": "adaptive-factory.codex"}}
+        refuse({"selection": model}, "provider_not_local_writer")
         other = self.root / "another-prompt.txt"
         other.write_text("another text", encoding="utf-8")
         other.chmod(0o600)
@@ -545,7 +548,7 @@ class IdleNoticeTests(unittest.TestCase):
         self.assertIn("factory worker: no work: no-ready-task", self.process(None))
 
 
-class DispatchTests(TemporaryRoot):
+class DispatchFixture(TemporaryRoot):
     def setUp(self):
         super().setUp()
         init_repository(self.root / "repo")
@@ -568,6 +571,269 @@ class DispatchTests(TemporaryRoot):
         options.update(changes)
         return LocalWriterDispatch(**options)
 
+class WriterStopTests(TemporaryRoot):
+    """A run that an outside stop ended keeps its worktree: the janitor moves it to quarantine."""
+
+    def setUp(self):
+        super().setUp()
+        self.head = init_repository(self.root / "repo")
+        writer_script = (
+            "import os, time\nfrom pathlib import Path\n"
+            f"Path({str(self.root / 'leader.pid')!r}).write_text(str(os.getpid()))\n"
+            "time.sleep(5)\n"
+        )
+        profile = profile_data(self.root, writer=[sys.executable, "-c", writer_script],
+                               checks=[[sys.executable, "-c", "pass"]])
+        self.profile = load_worker_profile(write_profile(self.root, profile))
+        self.runtime = compose_trusted_runtime()
+        self.janitor = WorkspaceJanitor(self.profile.runtime_root, self.runtime.workspace,
+                                        repository=self.profile.repository_root)
+        self.service = Mock()
+        self.admit = Mock()
+        authority = {**valid_packet()["authority"], "exact_head_sha": self.head}
+        self.packet = TaskPacketV1.from_dict({**valid_packet(), "task_id": TASK, "run_id": RUN,
+                                              "authority": authority})
+        self.addCleanup(self._kill_leftovers)
+
+    def _kill_leftovers(self):
+        import signal
+        pid_file = self.root / "leader.pid"
+        if not pid_file.is_file():
+            return
+        try:
+            os.killpg(int(pid_file.read_text()), signal.SIGKILL)
+        except (ProcessLookupError, PermissionError, ValueError):
+            pass
+
+    def dispatch(self, **changes):
+        options = dict(service=self.service, actor=ACTOR, profile=self.profile, runtime=self.runtime,
+                       admit=self.admit, pulse_seconds=60, janitor=self.janitor)
+        options.update(changes)
+        return LocalWriterDispatch(**options)
+
+    def assert_quarantined(self, reason):
+        destination = self.profile.runtime_root / "quarantine" / self.janitor.run_directory(HANDLE).name
+        info = destination.lstat()
+        self.assertTrue(stat.S_ISDIR(info.st_mode))
+        self.assertEqual(stat.S_IMODE(info.st_mode), 0o700)
+        self.assertFalse(self.janitor.run_directory(HANDLE).exists())
+        report = json.loads((destination / "result.json").read_text())
+        self.assertEqual(report["status"], "stopped")
+        self.assertEqual(report["stop_reason"], reason)
+        record = json.loads((destination / "quarantine.json").read_text())
+        self.assertEqual((record["reason"], record["task_id"], record["run_id"]), (reason, TASK, RUN))
+        # The worktree of the stopped run is inside the quarantine, not pruned from the repository.
+        self.assertTrue((destination / "workspace").is_dir())
+        self.admit.assert_not_called()
+        self.assertEqual(git(self.root / "repo", "rev-parse", "-q", "--verify", REF), "")
+
+    def test_a_lost_lease_stops_the_writer_and_quarantines_the_worktree(self):
+        renew = Mock(side_effect=[LEASE, ConnectionError("lease lost")])
+        # The first pulse renewal fires after the writer process is up: the stop reaches a live group.
+        dispatch = self.dispatch(pulse_seconds=2.0)
+        dispatch(EXECUTION, self.packet, renew)
+        self.assertTrue(dispatch.last_error.startswith("ConnectionError"), dispatch.last_error)
+        self.assert_quarantined("lease_lost")
+        # The stopped writer leader is reaped: it did not survive the failed renewal.
+        leader = int((self.root / "leader.pid").read_text())
+        deadline = time.monotonic() + 5
+        while time.monotonic() < deadline and Path(f"/proc/{leader}").exists():
+            time.sleep(0.02)
+        self.assertFalse(Path(f"/proc/{leader}").exists())
+
+    def test_a_worker_stop_event_cancels_the_run_and_quarantines_the_worktree(self):
+        import threading
+        stop_event = threading.Event()
+        # The worker is asked to stop while the writer process is up, not before its launch.
+        timer = threading.Timer(1.0, stop_event.set)
+        timer.start()
+        dispatch = self.dispatch()
+        dispatch(EXECUTION, self.packet, Mock(return_value=LEASE), stop_event)
+        self.assertEqual(dispatch.last_error, "LauncherError: writer_stopped_cancelled")
+        self.assert_quarantined("cancelled")
+        timer.join()
+
+
+REPORT = (
+    "import json, os\n"
+    "fds = {}\n"
+    "for name in sorted(os.listdir('/proc/self/fd')):\n"
+    "    try:\n"
+    "        fds[name] = os.readlink('/proc/self/fd/' + name)\n"
+    "    except OSError:\n"
+    "        pass\n"
+    "json.dump({'environment': dict(os.environ), 'cwd': os.getcwd(), 'fds': fds,\n"
+    "           'cmdline': open('/proc/self/cmdline', 'rb').read().decode().replace('\\0', ' ')},\n"
+    "          open('factory/src/report.json', 'w'))\n"
+)
+TOKEN_VALUE = "worker-token-value-0123456789"
+
+
+class WriterIsolationTests(TemporaryRoot):
+    """The writer process gets a clean environment, three descriptors and no path to the control socket."""
+
+    def setUp(self):
+        super().setUp()
+        self.head = init_repository(self.root / "repo")
+        (self.root / "control").mkdir(mode=0o700)
+        self.socket_path = self.root / "control" / "control.sock"
+        listener = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        listener.bind(str(self.socket_path))
+        self.addCleanup(listener.close)
+        self.token = self.root / "secrets" / "worker.token"
+        self.token.parent.mkdir(mode=0o700)
+        self.token.write_text(TOKEN_VALUE + "\n", encoding="utf-8")
+        self.token.chmod(0o600)
+
+    def test_the_writer_process_holds_no_token_no_socket_path_and_no_inherited_descriptor(self):
+        packet = TaskPacketV1.from_dict({**valid_packet(), "task_id": TASK, "run_id": RUN, "authority": {
+            **valid_packet()["authority"], "exact_head_sha": self.head}})
+        private = {"FACTORY_WORKER_TOKEN_FILE": str(self.token), "FACTORY_SOCKET_PATH": str(self.socket_path),
+                   "FACTORY_WORKER_TOKEN": TOKEN_VALUE, "FACTORY_DATABASE_URL": "postgresql://secret@db/factory",
+                   "LC_ALL": "C.UTF-8", "TZ": "UTC"}
+        with patch.dict(os.environ, private):
+            result = LocalWriter(self.root / "repo", self.root / "runs", (sys.executable, "-c", REPORT),
+                                 ((sys.executable, "-c", "pass"),)).run(packet, PROMPT)
+        self.assertEqual(result.status, "checks_passed")
+        report = json.loads((result.workspace / "factory" / "src" / "report.json").read_text(encoding="utf-8"))
+        environment = report["environment"]
+        # The worker process held every private entry; the writer holds none of them.
+        self.assertLessEqual({"PATH", "HOME", "PYTHONDONTWRITEBYTECODE", "GIT_TERMINAL_PROMPT"}, set(environment))
+        self.assertLessEqual(set(environment), {"PATH", "LANG", "LC_ALL", "TZ", "HOME", "PYTHONDONTWRITEBYTECODE",
+                                                "GIT_TERMINAL_PROMPT"})
+        self.assertFalse(any(name.startswith("FACTORY") or "TOKEN" in name.upper() for name in environment))
+        self.assertNotIn(TOKEN_VALUE, environment.values())
+        self.assertEqual(set(report["fds"]), {"0", "1", "2"})
+        self.assertFalse(any(target.startswith("socket:") for target in report["fds"].values()))
+        text = json.dumps(report)
+        for private_path in (self.socket_path, self.socket_path.parent, self.token, self.token.parent):
+            self.assertNotIn(str(private_path), text)
+        self.assertEqual(Path(environment["HOME"]), result.workspace.parent / "home")
+        # The directories that the writer is given hold neither the socket nor the token.
+        for given in (Path(report["cwd"]), Path(environment["HOME"])):
+            for private_path in (self.socket_path, self.token):
+                self.assertNotIn(given, private_path.parents)
+                self.assertNotIn(private_path, given.parents)
+
+
+class UnitTemplateTests(unittest.TestCase):
+    """The server listens on the control socket, the worker only connects to it."""
+
+    def test_only_the_server_unit_owns_the_socket_directory(self):
+        runtime = Path(launcher.__file__).resolve().parents[2] / "runtime"
+        server = (runtime / "getzilla-factory.service.in").read_text(encoding="utf-8")
+        worker = (runtime / "getzilla-factory-worker.service.in").read_text(encoding="utf-8")
+        self.assertIn("RuntimeDirectory=getzilla-factory\n", server)
+        self.assertNotIn("RuntimeDirectory=", worker)
+        self.assertIn("getzilla_factory.server", server)
+        self.assertIn("run-worker", worker)
+        # Without the package of the release tree the worker can not read the graph and stays idle.
+        self.assertIn("Environment=PYTHONPATH=/opt/getzilla-factory/current/repository/.getzilla\n", worker)
+        self.assertIn("After=network.target getzilla-factory.service\n", worker)
+        self.assertIn("Wants=getzilla-factory.service\n", worker)
+        for unit in (server, worker):
+            self.assertIn("ProtectHome=true", unit)
+            self.assertIn("IPAddressDeny=any", unit)
+            self.assertNotIn("/home/", unit.replace("outside /home", ""))
+
+    def test_the_model_proxy_unit_owns_its_socket_directory(self):
+        runtime = Path(launcher.__file__).resolve().parents[2] / "runtime"
+        proxy = (runtime / "getzilla-factory-model-proxy.service.in").read_text(encoding="utf-8")
+        worker = (runtime / "getzilla-factory-worker.service.in").read_text(encoding="utf-8")
+        self.assertIn("RuntimeDirectory=getzilla-factory-model-proxy\n", proxy)
+        self.assertIn("RuntimeDirectoryMode=0700", proxy)
+        self.assertIn("getzilla_factory.model_proxy", proxy)
+        self.assertIn("ProtectHome=true", proxy)
+        # The isolated worker runs bwrap, and bwrap needs NETLINK_ROUTE to set up its sandbox:
+        # without AF_NETLINK the worker unit cannot start any confined writer.
+        self.assertIn("AF_NETLINK", worker)
+        self.assertNotIn("RuntimeDirectory=", worker)
+
+
+class FakeConfine:
+    """A test boundary without a prefix, like the NoConfine of the T06 contract."""
+
+    identity = "fake-confine/v1"
+
+    def command(self, spec):
+        return ()
+
+
+def model_worker_profile_data(root, **changes):
+    """The profile of a model provider: the fixture provider is not the local writer."""
+    data = profile_data(root)
+    data["selection"]["provider"] = selection()["provider"]
+    data["writer"] = None
+    data["model"] = {
+        "client_id": "probe-cli",
+        "client_version": "1.2.3",
+        "model_id": "probe-model",
+        "client_command": ["/usr/bin/probe-cli", "--socket", "{model_proxy_socket}"],
+        "proxy_socket": str(root / "model-proxy" / "model.sock"),
+    }
+    data.update(changes)
+    return data
+
+
+class ModelProfileTests(TemporaryRoot):
+    def test_the_profile_of_a_model_provider_is_loaded_with_its_identity(self):
+        profile = load_worker_profile(write_profile(self.root, model_worker_profile_data(self.root)))
+        self.assertEqual((profile.model.client_id, profile.model.client_version, profile.model.model_id),
+                         ("probe-cli", "1.2.3", "probe-model"))
+        self.assertEqual(profile.model.proxy_socket, self.root / "model-proxy" / "model.sock")
+        self.assertEqual(profile.writer, ())
+
+    def test_a_model_provider_requires_its_model_section(self):
+        with self.assertRaisesRegex(LauncherError, "^model_profile_required$"):
+            load_worker_profile(write_profile(self.root, model_worker_profile_data(self.root, model=None)))
+
+    def test_a_model_section_contradicts_the_no_model_writer(self):
+        data = profile_data(self.root)
+        data["model"] = model_worker_profile_data(self.root)["model"]
+        with self.assertRaisesRegex(LauncherError, "^model_profile_unexpected$"):
+            load_worker_profile(write_profile(self.root, data))
+
+    def test_a_model_provider_names_no_writer_command(self):
+        data = model_worker_profile_data(self.root, writer=[sys.executable, "-c", "pass"])
+        with self.assertRaisesRegex(LauncherError, "^writer_command_forbidden$"):
+            load_worker_profile(write_profile(self.root, data))
+
+    def test_a_broken_model_section_is_refused(self):
+        for change in ({"unknown": 1}, {"client_id": ""}, {"client_command": "not-a-list"},
+                       {"proxy_socket": "relative/model.sock"}):
+            data = model_worker_profile_data(self.root)
+            data["model"].update(change)
+            with self.subTest(change=change), self.assertRaisesRegex(
+                    LauncherError, "^worker_model_profile_invalid$"):
+                load_worker_profile(write_profile(self.root, data))
+
+
+class WriterPortTests(TemporaryRoot):
+    def setUp(self):
+        super().setUp()
+        # The local writer resolves its repository: the composition proves that it exists.
+        (self.root / "repo").mkdir()
+
+    def test_the_default_port_is_the_local_writer_without_a_model(self):
+        profile = load_worker_profile(write_profile(self.root, profile_data(self.root)))
+        self.assertIsInstance(launcher.default_writer_port(profile, None), LocalWriter)
+
+    def test_the_default_port_refuses_a_model_provider_without_a_boundary(self):
+        profile = load_worker_profile(write_profile(self.root, model_worker_profile_data(self.root)))
+        with self.assertRaisesRegex(LauncherError, "^model_writer_requires_boundary$"):
+            launcher.default_writer_port(profile, None)
+
+    def test_the_default_port_refuses_a_model_provider_until_its_usage_has_a_source(self):
+        profile = load_worker_profile(write_profile(self.root, model_worker_profile_data(self.root)))
+        # The usage fact of a model run has no source yet (the next PR of T06-3 records it from the
+        # answer of the model): the composition refuses, so the unit of the worker never comes up
+        # and no task is claimed for such a provider.
+        with self.assertRaisesRegex(LauncherError, "^model_writer_usage_unavailable$"):
+            launcher.default_writer_port(profile, FakeConfine())
+
+
+class DispatchPortTests(DispatchFixture, unittest.TestCase):
+    """The dispatch calls the port, and a model provider never reaches a zero usage record."""
     def test_a_passed_run_is_admitted_completed_finalized_and_released(self):
         dispatch = self.dispatch()
         dispatch(EXECUTION, PACKET, self.renew)
@@ -736,170 +1002,74 @@ class DispatchTests(TemporaryRoot):
         self.assertGreaterEqual(renew.call_count, 3)
 
 
-class WriterStopTests(TemporaryRoot):
-    """A run that an outside stop ended keeps its worktree: the janitor moves it to quarantine."""
+    """The dispatch calls the port, and a model provider never reaches a zero usage record."""
+
+    def test_the_dispatch_runs_the_writer_behind_the_port(self):
+        fake = FakeWriter(self.profile.repository_root, self.profile.runtime_root, (), ())
+        fake.run = Mock(side_effect=fake.run)
+        factory = Mock(return_value=fake)
+        with patch("getzilla_factory.launcher.LocalWriter",
+                   side_effect=AssertionError("the dispatch must call the port")):
+            dispatch = self.dispatch(writer_port=factory)
+            dispatch(EXECUTION, PACKET, self.renew)
+        self.assertIsNone(dispatch.last_error)
+        factory.assert_called_once_with(self.profile, None)
+        fake.run.assert_called_once()
+        ((lease, envelope), _) = self.admit.call_args
+        self.assertEqual(envelope.outcome, "allow")
+
+
+class WorkerEnvironmentTests(TemporaryRoot):
+    """A model provider refuses at the composition of the worker: no unit, no store, no claim."""
 
     def setUp(self):
         super().setUp()
-        self.head = init_repository(self.root / "repo")
-        writer_script = (
-            "import os, time\nfrom pathlib import Path\n"
-            f"Path({str(self.root / 'leader.pid')!r}).write_text(str(os.getpid()))\n"
-            "time.sleep(5)\n"
-        )
-        profile = profile_data(self.root, writer=[sys.executable, "-c", writer_script],
-                               checks=[[sys.executable, "-c", "pass"]])
-        self.profile = load_worker_profile(write_profile(self.root, profile))
-        self.runtime = compose_trusted_runtime()
-        self.janitor = WorkspaceJanitor(self.profile.runtime_root, self.runtime.workspace,
-                                        repository=self.profile.repository_root)
-        self.service = Mock()
-        self.admit = Mock()
-        authority = {**valid_packet()["authority"], "exact_head_sha": self.head}
-        self.packet = TaskPacketV1.from_dict({**valid_packet(), "task_id": TASK, "run_id": RUN,
-                                              "authority": authority})
-        self.addCleanup(self._kill_leftovers)
-
-    def _kill_leftovers(self):
-        import signal
-        pid_file = self.root / "leader.pid"
-        if not pid_file.is_file():
-            return
-        try:
-            os.killpg(int(pid_file.read_text()), signal.SIGKILL)
-        except (ProcessLookupError, PermissionError, ValueError):
-            pass
-
-    def dispatch(self, **changes):
-        options = dict(service=self.service, actor=ACTOR, profile=self.profile, runtime=self.runtime,
-                       admit=self.admit, pulse_seconds=60, janitor=self.janitor)
-        options.update(changes)
-        return LocalWriterDispatch(**options)
-
-    def assert_quarantined(self, reason):
-        destination = self.profile.runtime_root / "quarantine" / self.janitor.run_directory(HANDLE).name
-        info = destination.lstat()
-        self.assertTrue(stat.S_ISDIR(info.st_mode))
-        self.assertEqual(stat.S_IMODE(info.st_mode), 0o700)
-        self.assertFalse(self.janitor.run_directory(HANDLE).exists())
-        report = json.loads((destination / "result.json").read_text())
-        self.assertEqual(report["status"], "stopped")
-        self.assertEqual(report["stop_reason"], reason)
-        record = json.loads((destination / "quarantine.json").read_text())
-        self.assertEqual((record["reason"], record["task_id"], record["run_id"]), (reason, TASK, RUN))
-        # The worktree of the stopped run is inside the quarantine, not pruned from the repository.
-        self.assertTrue((destination / "workspace").is_dir())
-        self.admit.assert_not_called()
-        self.assertEqual(git(self.root / "repo", "rev-parse", "-q", "--verify", REF), "")
-
-    def test_a_lost_lease_stops_the_writer_and_quarantines_the_worktree(self):
-        renew = Mock(side_effect=[LEASE, ConnectionError("lease lost")])
-        # The first pulse renewal fires after the writer process is up: the stop reaches a live group.
-        dispatch = self.dispatch(pulse_seconds=2.0)
-        dispatch(EXECUTION, self.packet, renew)
-        self.assertTrue(dispatch.last_error.startswith("ConnectionError"), dispatch.last_error)
-        self.assert_quarantined("lease_lost")
-        # The stopped writer leader is reaped: it did not survive the failed renewal.
-        leader = int((self.root / "leader.pid").read_text())
-        deadline = time.monotonic() + 5
-        while time.monotonic() < deadline and Path(f"/proc/{leader}").exists():
-            time.sleep(0.02)
-        self.assertFalse(Path(f"/proc/{leader}").exists())
-
-    def test_a_worker_stop_event_cancels_the_run_and_quarantines_the_worktree(self):
-        import threading
-        stop_event = threading.Event()
-        # The worker is asked to stop while the writer process is up, not before its launch.
-        timer = threading.Timer(1.0, stop_event.set)
-        timer.start()
-        dispatch = self.dispatch()
-        dispatch(EXECUTION, self.packet, Mock(return_value=LEASE), stop_event)
-        self.assertEqual(dispatch.last_error, "LauncherError: writer_stopped_cancelled")
-        self.assert_quarantined("cancelled")
-        timer.join()
-
-
-REPORT = (
-    "import json, os\n"
-    "fds = {}\n"
-    "for name in sorted(os.listdir('/proc/self/fd')):\n"
-    "    try:\n"
-    "        fds[name] = os.readlink('/proc/self/fd/' + name)\n"
-    "    except OSError:\n"
-    "        pass\n"
-    "json.dump({'environment': dict(os.environ), 'cwd': os.getcwd(), 'fds': fds,\n"
-    "           'cmdline': open('/proc/self/cmdline', 'rb').read().decode().replace('\\0', ' ')},\n"
-    "          open('factory/src/report.json', 'w'))\n"
-)
-TOKEN_VALUE = "worker-token-value-0123456789"
-
-
-class WriterIsolationTests(TemporaryRoot):
-    """The writer process gets a clean environment, three descriptors and no path to the control socket."""
-
-    def setUp(self):
-        super().setUp()
-        self.head = init_repository(self.root / "repo")
+        (self.root / "repo").mkdir()
+        (self.root / "runs").mkdir(mode=0o700)
         (self.root / "control").mkdir(mode=0o700)
-        self.socket_path = self.root / "control" / "control.sock"
-        listener = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-        listener.bind(str(self.socket_path))
-        self.addCleanup(listener.close)
-        self.token = self.root / "secrets" / "worker.token"
-        self.token.parent.mkdir(mode=0o700)
+        (self.root / "graph").mkdir()
+        secrets = self.root / "secrets"
+        secrets.mkdir(mode=0o700)
+        self.token = secrets / "worker.token"
         self.token.write_text(TOKEN_VALUE + "\n", encoding="utf-8")
         self.token.chmod(0o600)
+        recovery = secrets / "reconcile.token"
+        recovery.write_text("reconcile-token-value-0123456789\n", encoding="utf-8")
+        recovery.chmod(0o600)
+        self.actors = secrets / "actors.json"
+        self.actors.write_text(json.dumps({"actors": [
+            {"actor_id": "writer-01", "kind": "worker",
+             "scopes": ["task:claim", "task:execute", "task:heartbeat", "task:release", "task:budget"],
+             "repositories": ["owner/repository"], "token_file": str(self.token)},
+            {"actor_id": "reconcile-01", "kind": "operator", "scopes": ["factory:reconcile"],
+             "repositories": ["*"], "token_file": str(recovery)},
+        ]}), encoding="utf-8")
+        self.actors.chmod(0o600)
 
-    def test_the_writer_process_holds_no_token_no_socket_path_and_no_inherited_descriptor(self):
-        packet = TaskPacketV1.from_dict({**valid_packet(), "task_id": TASK, "run_id": RUN, "authority": {
-            **valid_packet()["authority"], "exact_head_sha": self.head}})
-        private = {"FACTORY_WORKER_TOKEN_FILE": str(self.token), "FACTORY_SOCKET_PATH": str(self.socket_path),
-                   "FACTORY_WORKER_TOKEN": TOKEN_VALUE, "FACTORY_DATABASE_URL": "postgresql://secret@db/factory",
-                   "LC_ALL": "C.UTF-8", "TZ": "UTC"}
-        with patch.dict(os.environ, private):
-            result = LocalWriter(self.root / "repo", self.root / "runs", (sys.executable, "-c", REPORT),
-                                 ((sys.executable, "-c", "pass"),)).run(packet, PROMPT)
-        self.assertEqual(result.status, "checks_passed")
-        report = json.loads((result.workspace / "factory" / "src" / "report.json").read_text(encoding="utf-8"))
-        environment = report["environment"]
-        # The worker process held every private entry; the writer holds none of them.
-        self.assertLessEqual({"PATH", "HOME", "PYTHONDONTWRITEBYTECODE", "GIT_TERMINAL_PROMPT"}, set(environment))
-        self.assertLessEqual(set(environment), {"PATH", "LANG", "LC_ALL", "TZ", "HOME", "PYTHONDONTWRITEBYTECODE",
-                                                "GIT_TERMINAL_PROMPT"})
-        self.assertFalse(any(name.startswith("FACTORY") or "TOKEN" in name.upper() for name in environment))
-        self.assertNotIn(TOKEN_VALUE, environment.values())
-        self.assertEqual(set(report["fds"]), {"0", "1", "2"})
-        self.assertFalse(any(target.startswith("socket:") for target in report["fds"].values()))
-        text = json.dumps(report)
-        for private_path in (self.socket_path, self.socket_path.parent, self.token, self.token.parent):
-            self.assertNotIn(str(private_path), text)
-        self.assertEqual(Path(environment["HOME"]), result.workspace.parent / "home")
-        # The directories that the writer is given hold neither the socket nor the token.
-        for given in (Path(report["cwd"]), Path(environment["HOME"])):
-            for private_path in (self.socket_path, self.token):
-                self.assertNotIn(given, private_path.parents)
-                self.assertNotIn(private_path, given.parents)
+    def test_a_model_profile_refuses_the_unit_before_the_store_and_the_first_claim(self):
+        from unittest.mock import patch
 
+        from getzilla_factory.launcher import worker_from_environment
 
-class UnitTemplateTests(unittest.TestCase):
-    """The server listens on the control socket, the worker only connects to it."""
-
-    def test_only_the_server_unit_owns_the_socket_directory(self):
-        runtime = Path(launcher.__file__).resolve().parents[2] / "runtime"
-        server = (runtime / "getzilla-factory.service.in").read_text(encoding="utf-8")
-        worker = (runtime / "getzilla-factory-worker.service.in").read_text(encoding="utf-8")
-        self.assertIn("RuntimeDirectory=getzilla-factory\n", server)
-        self.assertNotIn("RuntimeDirectory=", worker)
-        self.assertIn("getzilla_factory.server", server)
-        self.assertIn("run-worker", worker)
-        # Without the package of the release tree the worker can not read the graph and stays idle.
-        self.assertIn("Environment=PYTHONPATH=/opt/getzilla-factory/current/repository/.getzilla\n", worker)
-        self.assertIn("After=network.target getzilla-factory.service\n", worker)
-        self.assertIn("Wants=getzilla-factory.service\n", worker)
-        for unit in (server, worker):
-            self.assertIn("ProtectHome=true", unit)
-            self.assertIn("IPAddressDeny=any", unit)
-            self.assertNotIn("/home/", unit.replace("outside /home", ""))
+        environment = {
+            "FACTORY_DATABASE_URL": "postgresql://factory_runtime@localhost/factory",
+            "FACTORY_ACTORS_FILE": str(self.actors),
+            "FACTORY_WORKER_ID": "writer-01",
+            "FACTORY_WORKER_REPOSITORY": "owner/repository",
+            "FACTORY_WORKER_RECOVERY_ACTOR": "reconcile-01",
+            "FACTORY_WORKER_PROFILE_FILE": str(write_profile(self.root, model_worker_profile_data(self.root))),
+            "FACTORY_WORKER_TOKEN_FILE": str(self.token),
+            "FACTORY_WORKER_WORKFLOW_ROOT": str(self.root / "graph"),
+            "FACTORY_SOCKET_PATH": str(self.root / "control" / "control.sock"),
+        }
+        confine = Mock()
+        confine.identity = "fake-confine/v1"
+        with patch.dict(os.environ, environment), \
+                patch("getzilla_factory.launcher.configured_writer_confine", return_value=confine), \
+                patch("getzilla_factory.store.PostgresFactoryStore",
+                      side_effect=AssertionError("the store must not be composed")):
+            with self.assertRaisesRegex(LauncherError, "^model_writer_usage_unavailable$"):
+                worker_from_environment()
 
 
 if __name__ == "__main__":

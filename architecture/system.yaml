@@ -3578,7 +3578,10 @@
         "factory/src/getzilla_factory/worker.py",
         "factory/src/getzilla_factory/launcher.py",
         "factory/src/getzilla_factory/acceptance.py",
-        "factory/src/getzilla_factory/writer_confine.py"
+        "factory/src/getzilla_factory/writer_confine.py",
+        "factory/src/getzilla_factory/writer_port.py",
+        "factory/src/getzilla_factory/model_writer.py",
+        "factory/src/getzilla_factory/model_proxy.py"
       ],
       "runtime": {
         "evidence": "source_described",

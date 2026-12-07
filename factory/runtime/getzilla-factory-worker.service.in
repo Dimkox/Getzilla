@@ -37,8 +37,10 @@ NoNewPrivileges=true
 PrivateTmp=true
 ProtectSystem=strict
 ProtectHome=true
-# PostgreSQL through a unix socket, or through TCP to localhost only.
-RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+# PostgreSQL through a unix socket, or through TCP to localhost only. AF_NETLINK is required by the
+# isolated writer: bwrap asks NETLINK_ROUTE while it sets up its sandbox, and without this family
+# the unit fails every confined writer with "Failed to create NETLINK_ROUTE socket".
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK
 IPAddressAllow=localhost
 IPAddressDeny=any
 LimitNOFILE=4096
