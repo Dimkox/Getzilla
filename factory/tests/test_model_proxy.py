@@ -490,7 +490,7 @@ class ProxyServeTests(TemporaryRoot):
         self.start_proxy(self.proxy(socket_path=self.socket_path, upstream=f"http://{upstream.authority}"))
         raw = unix_request(self.socket_path, "/v1/chat/completions", authority=upstream.authority,
                            headers={"Authorization": "Bearer writer-key-must-not-travel",
-                                    "SOME_TOKEN": "sekret-value", "api_key": "another-value"})
+                                    "SOME_TOKEN": "sekret-x1", "api_key": "another-x1"})
         self.assertEqual(split_response(raw)[0], 200)
         journal = usage_journal_path(self.socket_path)
         records, size = read_usage_records(self.socket_path, 0)
@@ -503,7 +503,7 @@ class ProxyServeTests(TemporaryRoot):
                                            "cached_input_tokens": 5, "cache_write_tokens": 0})
         # The journal carries no header of the writer and no key: only the fact of the usage.
         text = journal.read_text(encoding="utf-8")
-        for secret in ("Bearer", "writer-key-must-not-travel", "sekret-value", "another-value",
+        for secret in ("Bearer", "writer-key-must-not-travel", "sekret-x1", "another-x1",
                        "TOKEN=", "api_key", "Authorization"):
             self.assertNotIn(secret, text)
         # A repeated read from the same offset returns the same records.
