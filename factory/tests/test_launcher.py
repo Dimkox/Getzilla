@@ -1264,6 +1264,15 @@ class ModelUsageTests(TemporaryRoot):
         self.assertEqual(self.usage_commits(), [])
         self.assertEqual(self.admit.call_args_list, [])
 
+    def test_a_complete_answer_and_an_answer_without_usage_refuse_the_run(self):
+        complete = self.record(input_tokens=11, output_tokens=7)
+        unknown = {**complete, "usage": None, "complete": False}
+        dispatch = self.dispatch(journal_records=[complete, unknown])
+        dispatch(EXECUTION, PACKET, self.renew)
+        self.assertEqual(dispatch.last_error, "LauncherError: model_writer_usage_unavailable")
+        self.admit.assert_not_called()
+        self.assertFalse(any(call[0] == "commit_execution_proposal" for call in self.service.method_calls))
+
     def test_the_journal_of_the_proxy_holds_no_key_of_the_writer(self):
         dispatch = self.dispatch(journal_records=[self.record(input_tokens=2, output_tokens=1)])
         dispatch(EXECUTION, PACKET, self.renew)

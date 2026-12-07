@@ -310,9 +310,9 @@ class ProxyServeTests(TemporaryRoot):
         stop.set()
         thread.join(10)
         self.assertFalse(thread.is_alive(), "the proxy did not stop")
-        # Keep the lock inode across restarts. Remove both socket names on shutdown.
-        self.assertEqual([entry.name for entry in self.directory.iterdir()],
-                         [self.socket_path.name + ".lock"])
+        # Keep the lock and usage journal. Remove both socket names on shutdown.
+        self.assertCountEqual([entry.name for entry in self.directory.iterdir()],
+                              [self.socket_path.name + ".lock", usage_journal_path(self.socket_path).name])
 
     def test_the_named_client_host_is_accepted_and_the_upstream_host_is_forwarded(self):
         client_host = "127.0.0.1:8123"
@@ -590,12 +590,15 @@ class ProxyServeTests(TemporaryRoot):
         self.assertEqual(status, 502)
         self.assertEqual(json.loads(payload)["error"]["code"], "model_proxy_usage_unrecorded")
 
-    def test_an_answer_without_usage_leaves_no_record(self):
+    def test_an_answer_without_usage_leaves_an_incomplete_record(self):
         self.start_proxy(self.proxy(socket_path=self.socket_path, upstream=f"http://{self.upstream.authority}"))
         raw = unix_request(self.socket_path, "/v1/chat/completions", authority=self.upstream.authority)
         self.assertEqual(split_response(raw)[0], 200)
-        self.assertFalse(usage_journal_path(self.socket_path).exists())
-        self.assertEqual(read_usage_records(self.socket_path, 0), ((), 0))
+        records, offset = read_usage_records(self.socket_path, 0)
+        self.assertEqual(len(records), 1)
+        self.assertIsNone(records[0]["usage"])
+        self.assertIs(records[0]["complete"], False)
+        self.assertGreater(offset, 0)
 
 
 if __name__ == "__main__":

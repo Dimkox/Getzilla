@@ -202,7 +202,10 @@ def read_usage_records(socket_path: Path, offset: int = 0) -> tuple[tuple[dict, 
             record = json.loads(line)
         except ValueError:
             continue
-        if isinstance(record, dict) and isinstance(record.get("usage"), dict):
+        if not isinstance(record, dict):
+            continue
+        usage = record.get("usage")
+        if isinstance(usage, dict) or ("usage" in record and usage is None and record.get("complete") is False):
             records.append(record)
     return tuple(records), after
 
@@ -410,9 +413,9 @@ class ModelProxy:
         a lost record is never replaced by a fabricated zero at the dispatch.
         """
         extracted = self._usage_fact(payload)
-        if extracted is None:
+        if extracted is None and not 200 <= status < 300:
             return True
-        fact, complete = extracted
+        fact, complete = extracted if extracted is not None else (None, False)
         record = {"received_at": datetime.now(timezone.utc).isoformat(), "method": method,
                   "path": target, "status": status, "usage": fact, "complete": complete}
         try:
