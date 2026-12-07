@@ -310,6 +310,41 @@ class ProofOfRunTests(ProofOfRunFixture, unittest.TestCase):
     def setUp(self):
         self.prepare_fixtures()
 
+    def test_the_parent_results_reach_the_inner_writer_unchanged(self):
+        writer = self.writer()
+        parent_results = ({
+            "task_id": self.packet.task_id,
+            "run_id": self.packet.run_id,
+            "fence": "0" * 16,
+            "result_digest": "a" * 64,
+        },)
+
+        class RecordingInner:
+            """A stand-in for the inner writer: it only records the arguments of its run."""
+
+            def __init__(self):
+                self.packet = None
+                self.prompt = None
+                self.stop = None
+                self.parent_results = None
+                self.mark = object()
+
+            def run(self, packet, prompt, stop=None, parent_results=()):
+                self.packet, self.prompt = packet, prompt
+                self.stop, self.parent_results = stop, parent_results
+                return self.mark
+
+        inner = RecordingInner()
+        writer._writer = inner
+        result = writer.run(self.packet, "Return 42", parent_results=parent_results)
+        # The exact tuple of the caller reaches the inner writer: the same object, unchanged.
+        self.assertIs(inner.parent_results, parent_results)
+        self.assertEqual(inner.parent_results, parent_results)
+        self.assertIs(inner.packet, self.packet)
+        self.assertEqual(inner.prompt, "Return 42")
+        self.assertIsNone(inner.stop)
+        self.assertIs(result, inner.mark)
+
     def test_the_identity_of_the_client_and_the_model_enters_the_proof(self):
         result = self.writer().run(self.packet, "Return 42")
         self.assertEqual(result.status, "checks_passed", self.log(result))
