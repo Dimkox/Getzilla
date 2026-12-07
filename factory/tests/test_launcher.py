@@ -1,3 +1,4 @@
+from contextlib import contextmanager
 from dataclasses import replace
 import hashlib
 import json
@@ -1345,6 +1346,68 @@ class WorkerEnvironmentTests(TemporaryRoot):
             with self.assertRaisesRegex(LauncherError, "^model_proxy_lock_unavailable$"):
                 worker_from_environment()
 
+
+    @contextmanager
+    def composed_model_worker(self):
+        model_profile = load_worker_profile(write_profile(self.root, model_worker_profile_data(self.root)))
+        socket_path = model_profile.model.proxy_socket
+        socket_path.parent.mkdir(mode=0o700)
+        with socket.socket(socket.AF_UNIX) as listener:
+            listener.bind(str(socket_path))
+        lock_path = socket_path.with_name(socket_path.name + ".lock")
+        lock_path.touch(mode=0o600)
+        environment = {
+            "FACTORY_DATABASE_URL": "postgresql://factory_runtime@localhost/factory",
+            "FACTORY_ARTIFACT_ATTESTOR_DATABASE_URL": "postgresql://factory_attestor@localhost/factory_attestor",
+            "FACTORY_ACTORS_FILE": str(self.actors),
+            "FACTORY_WORKER_ID": "writer-01",
+            "FACTORY_WORKER_REPOSITORY": "owner/repository",
+            "FACTORY_WORKER_RECOVERY_ACTOR": "reconcile-01",
+            "FACTORY_WORKER_PROFILE_FILE": str(write_profile(self.root, model_worker_profile_data(self.root))),
+            "FACTORY_WORKER_TOKEN_FILE": str(self.token),
+            "FACTORY_WORKER_WORKFLOW_ROOT": str(self.root / "graph"),
+            "FACTORY_SOCKET_PATH": str(self.root / "control" / "control.sock"),
+            "FACTORY_EXECUTION_ENABLED": "true",
+        }
+        attestor = Mock()
+        attestor.readiness.return_value = {
+            "database_role": "factory_artifact_attestor", "session_user": "attestor-session",
+        }
+        with patch.dict(os.environ, environment), \
+                patch.object(launcher, "configured_writer_confine", return_value=FakeConfine()), \
+                patch.object(launcher, "compose_worker_from_environment", side_effect=lambda *a, **kw: kw["dispatch"]), \
+                patch("getzilla_factory.store.PostgresFactoryStore"), \
+                patch("getzilla_factory.store.PostgresArtifactAttestationStore", return_value=attestor), \
+                patch("getzilla_factory.server._runtime_readiness", return_value={"session_user": "runtime-session"}):
+            yield launcher.worker_from_environment(), socket_path, lock_path
+
+    def test_the_composed_model_worker_keeps_the_lock_before_reading_the_journal(self):
+        import fcntl
+
+        with self.composed_model_worker() as (dispatch, socket_path, lock_path):
+            with self.assertRaisesRegex(LauncherError, "^model_proxy_in_use$"):
+                launcher.worker_from_environment()
+        dispatch.service = Mock()
+        dispatch.service.execution_parent_results.return_value = ()
+        observed = []
+
+        def read_locked(path, offset):
+            # A different open-file description must fail while the worker holds its lock.
+            with lock_path.open("rb") as contender, self.assertRaises(BlockingIOError):
+                fcntl.flock(contender, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            observed.append((path, offset))
+            return (), offset
+
+        with patch.object(launcher, "read_usage_records", side_effect=read_locked):
+            # Build a fresh writer twice. Neither construction may contend for the worker's lock.
+            first = dispatch.writer_port(dispatch.profile, dispatch.confine)
+            second = dispatch.writer_port(dispatch.profile, dispatch.confine)
+            self.assertIsNot(first, second)
+            sentinel = RuntimeError("journal probe stops before running the writer")
+            dispatch.service.advance_execution.side_effect = sentinel
+            with self.assertRaisesRegex(RuntimeError, str(sentinel)):
+                dispatch._dispatch(EXECUTION, PACKET, Mock(return_value=LEASE))
+        self.assertEqual(observed, [(socket_path, 0)])
 
     def test_the_composed_unit_runs_one_node_to_the_end_through_the_writer_factory(self):
         """The worker from the environment holds the port factory of the dispatch: one run builds

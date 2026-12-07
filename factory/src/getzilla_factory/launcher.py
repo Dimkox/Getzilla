@@ -9,6 +9,7 @@ from __future__ import annotations
 
 from collections.abc import Callable
 from dataclasses import dataclass
+from functools import partial
 import hashlib
 import json
 import os
@@ -30,7 +31,7 @@ from .adapters import AdapterConformance, AdapterRegistry, TrustedExecutionProfi
 from .contracts import canonical_digest
 from .execution_contracts import ExecutionSelectionV1, TaskPacketV1
 from .local_writer import LocalWriter, WriterStop, local_result_envelope
-from .model_writer import ModelWriterError, ModelWriterProfile, local_model_writer
+from .model_writer import ModelProxyLock, ModelWriterError, ModelWriterProfile, local_model_writer
 from .model_proxy import read_usage_records
 from .models import Actor, ExecutionGrant, ExecutionStage, FailureClass, LeaseGrant
 from .pricing import PriceTableV1, price_table_digest
@@ -486,7 +487,8 @@ class DispatchOutcome:
     anchored_ref: str | None
 
 
-def default_writer_port(profile: WorkerProfile, confine: WriterConfine | None) -> WriterPort:
+def default_writer_port(profile: WorkerProfile, confine: WriterConfine | None, *,
+                        proxy_lock: ModelProxyLock | None = None) -> WriterPort:
     """The writer of one composed profile: the no-model local writer, or the model writer behind its
     replaceable adapter. The dispatch calls the port and knows no implementation.
 
@@ -501,7 +503,7 @@ def default_writer_port(profile: WorkerProfile, confine: WriterConfine | None) -
         try:
             return local_model_writer(
                 repository=profile.repository_root, runtime=profile.runtime_root, checks=profile.checks,
-                model=profile.model, confine=confine,
+                model=profile.model, confine=confine, proxy_lock=proxy_lock,
             )
         except ModelWriterError as exc:
             raise LauncherError(str(exc)) from exc
@@ -528,6 +530,7 @@ class LocalWriterDispatch:
         janitor: WorkspaceJanitor,
         confine: WriterConfine | None = None,
         writer_port: Callable[[WorkerProfile, WriterConfine | None], WriterPort] | None = None,
+        proxy_lock: ModelProxyLock | None = None,
     ):
         self.service = service
         self.actor = actor
@@ -537,7 +540,14 @@ class LocalWriterDispatch:
         self.pulse_seconds = pulse_seconds
         self.janitor = janitor
         self.confine = confine
-        self.writer_port = writer_port if writer_port is not None else default_writer_port
+        if profile.model is not None and proxy_lock is None:
+            try:
+                proxy_lock = ModelProxyLock(profile.model.proxy_socket)
+            except ModelWriterError as exc:
+                raise LauncherError(str(exc)) from exc
+        self.proxy_lock = proxy_lock
+        self.writer_port = (writer_port if writer_port is not None
+                            else partial(default_writer_port, proxy_lock=proxy_lock))
         if "task:budget" not in actor.scopes:
             # The usage fact of a run is recorded under this scope; the store completes no run without it.
             raise LauncherError("worker_budget_scope_required")
@@ -881,7 +891,13 @@ def worker_from_environment() -> WorkerProcess:
     # The composition of the writer happens before the store and before any cycle: a provider with
     # a model refuses here, so the unit never comes up and never claims a task it would drop. The
     # dispatch holds the factory itself: every run builds its own writer when it claims.
-    default_writer_port(profile, confine)
+    proxy_lock = None
+    if profile.model is not None and confine is not None:
+        try:
+            proxy_lock = ModelProxyLock(profile.model.proxy_socket)
+        except ModelWriterError as exc:
+            raise LauncherError(str(exc)) from exc
+    default_writer_port(profile, confine, proxy_lock=proxy_lock)
     try:
         store = PostgresFactoryStore(
             settings.database_url, workflow_root=Path(workflow_root), workflow_repository=settings.worker_repository,
@@ -912,7 +928,7 @@ def worker_from_environment() -> WorkerProcess:
     dispatch = LocalWriterDispatch(
         service, actor=worker, profile=profile, runtime=runtime, admit=ResultPoster(client, token),
         pulse_seconds=max(1.0, settings.worker_lease_seconds / 3), janitor=janitor, confine=confine,
-        writer_port=default_writer_port,
+        proxy_lock=proxy_lock,
     )
     return compose_worker_from_environment(
         settings, service, actors=actors, dispatch=dispatch, workspace_releaser=janitor,
