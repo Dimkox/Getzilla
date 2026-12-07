@@ -199,12 +199,20 @@ class ModelProxy:
         with contextlib.suppress(OSError):
             self.socket_path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
         listener = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        # The working path is published only by the rename below, when the socket listens. A bind on the
+        # working path would create the file before listen, and a writer that connects in that window
+        # is refused (owner's decision 2026-12-07, issue #799). The temporary name stays in the same
+        # private directory, so the directory is trusted for the whole sequence.
+        pending = self.socket_path.with_name(f".{self.socket_path.name}.{os.getpid()}.pending")
+        with contextlib.suppress(OSError):
+            pending.unlink()
         try:
-            listener.bind(str(self.socket_path))
-            os.chmod(self.socket_path, 0o600)
+            listener.bind(str(pending))
+            os.chmod(pending, 0o600)
             listener.listen(LISTEN_BACKLOG)
             # The writer refuses an untrusted socket; the proxy proves its own socket before serving.
-            trusted_proxy_socket(self.socket_path)
+            trusted_proxy_socket(pending)
+            os.rename(pending, self.socket_path)
             listener.settimeout(ACCEPT_SECONDS)
             client = self._client
             owned = client is None
@@ -251,8 +259,9 @@ class ModelProxy:
                     client.close()
         finally:
             listener.close()
-            with contextlib.suppress(FileNotFoundError):
-                self.socket_path.unlink()
+            for path in (self.socket_path, pending):
+                with contextlib.suppress(FileNotFoundError):
+                    path.unlink()
 
     def _remove_stale_socket(self) -> None:
         try:
