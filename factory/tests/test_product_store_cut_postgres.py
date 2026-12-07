@@ -3,10 +3,12 @@
 GZDEV-274 review 10997: the store read SELECTs the product's attempt history and its
 factory.usage_observations rows in one REPEATABLE READ READ ONLY snapshot, so the
 attempts and the observations of the cut are consistent with each other. priced comes
-from the recorded pricing of the cut - a recorded closed price table per observed
-digest, or the recorded zero-rate table of the no-model writer profile - never from a
-caller's word. The status surface serves the readable summary under the same
-task:read authorization as the neighbor report."""
+from recorded pricing, never from a caller's word: the recorded zero-rate digest of the
+no-model writer profile prices the recorded zero, while a fact whose digest has no
+runtime-readable recorded price table (a subscription, or a priced proposal body the
+runtime capability cannot read) keeps the cut unpriced and reports the actual tokens.
+The status surface serves the readable summary under the same task:read authorization
+as the neighbor report."""
 import os
 import unittest
 import uuid
@@ -61,21 +63,26 @@ class ProductStoreCutPostgresTests(unittest.TestCase):
         )
 
     def summary(self):
-        return self.fixture.service.product_status(self.task.task_id, actor=READER)
+        from getzilla_factory.service import FactoryService
 
-    def seed_priced_fact(self, run_id, call, table, *, input_tokens, output_tokens):
-        """Record a priced usage fact the way the v2 protocol does: the store holds the
-        price table in the usage proposal and the observation carries its digest."""
-        import psycopg
-        from getzilla_factory.pricing import (
-            UsageTokens, calculate_cost_usd_micros, price_table_digest,
+        service = FactoryService(
+            self.fixture_type.runtime_store(),
+            product_scope=(self.task.repository_id, self.task.task_id, "fixture-target", ()),
         )
+        return service.product_status(self.task.task_id, actor=READER)
+
+    def seed_priced_proposal(self, run_id, call, table):
+        """Record a v2 priced usage proposal the way the store persists one: the price
+        table lives in the proposal body, and the observation carries only its digest."""
+        import psycopg
+        from getzilla_factory.pricing import price_table_digest
+
+        import json
 
         digest = price_table_digest(table)
-        cost = calculate_cost_usd_micros(
-            UsageTokens(input_tokens, output_tokens, 0, 0, 0), table, digest,
-        )
         packet = uuid.uuid4().hex + uuid.uuid4().hex
+        body = json.dumps({"provider_call_id": call, "price_table": table.to_dict(),
+                           "price_table_digest": digest})
         with psycopg.connect(DATABASE_URL) as conn, conn.cursor() as cur:
             cur.execute(
                 """INSERT INTO factory.execution_packets
@@ -87,11 +94,9 @@ class ProductStoreCutPostgresTests(unittest.TestCase):
                 """INSERT INTO factory.execution_proposals
                 (proposal_id,task_id,run_id,packet_digest,producer_sequence,idempotency_key,proposal_kind,body)
                 VALUES (gen_random_uuid(),%s,%s,%s,1,%s,'usage',%s::jsonb)""",
-                (self.task.task_id, run_id, packet, uuid.uuid4().hex + uuid.uuid4().hex,
-                 {"provider_call_id": call, "price_table": table.to_dict(),
-                  "price_table_digest": digest}),
+                (self.task.task_id, run_id, packet, uuid.uuid4().hex + uuid.uuid4().hex, body),
             )
-        return digest, cost
+        return digest
 
     def status_client(self, *, root=None):
         from fastapi.testclient import TestClient
@@ -109,29 +114,46 @@ class ProductStoreCutPostgresTests(unittest.TestCase):
             "fixture-foreign": Actor("foreign", "operator", scopes, frozenset({FOREIGN_REPOSITORY})),
         })), headers={"Authorization": "Bearer fixture-reader"})
 
-    def test_cut_sums_recorded_priced_observations_into_a_known_whole_cost(self):
-        from getzilla_factory.pricing import PriceTableV1
-
-        table = PriceTableV1(1, 1_000_000, 2_000_000, 0, 0, 0)
-        digest, cost = self.seed_priced_fact(
-            self.root_lease.run_id, "priced-call", table,
-            input_tokens=1_000_000, output_tokens=500_000,
+    def test_cut_reads_history_observations_and_the_recorded_profile_pricing(self):
+        from getzilla_factory.pricing import (
+            WRITER_WITHOUT_MODEL_PRICE_TABLE, price_table_digest,
         )
-        self.assertTrue(self.observe_usage(
-            self.root_lease, "priced-call", cost, tokens=1_500_000, digest=digest,
-        ).created)
+
+        zero = price_table_digest(WRITER_WITHOUT_MODEL_PRICE_TABLE)
+        self.assertTrue(self.observe_usage(self.root_lease, "writer-call", 0, digest=zero).created)
         cut = self.cut()
+        self.assertEqual(len(cut["attempts"]), 1)
         self.assertTrue(cut["attempts_complete"])
         self.assertTrue(cut["priced"])
-        self.assertEqual(len(cut["attempts"]), 1)
         self.assertEqual(cut["usage_observations"], [
-            {"run_id": self.root_lease.run_id, "cost_usd_micros": cost,
-             "token_units": 1_500_000},
+            {"run_id": self.root_lease.run_id, "cost_usd_micros": 0, "token_units": 0},
         ])
         summary = self.summary()
         self.assertTrue(summary["cost"]["known"])
         self.assertTrue(summary["cost"]["priced"])
-        self.assertEqual(summary["cost"]["whole_product_cost_micros"], cost)
+        # The recorded zero is a recorded amount, never an unknown posing as zero.
+        self.assertEqual(summary["cost"]["whole_product_cost_micros"], 0)
+        self.assertIsNone(summary["cost"]["cost_per_completed_product_micros"])
+        self.assertIsNone(summary["cost_per_working_product_micros"])
+
+    def test_v2_fact_without_a_runtime_readable_recorded_table_stays_unpriced(self):
+        from getzilla_factory.pricing import PriceTableV1
+
+        digest = self.seed_priced_proposal(
+            self.root_lease.run_id, "v2-call", PriceTableV1(1, 1_000_000, 2_000_000, 0, 0, 0),
+        )
+        self.assertTrue(self.observe_usage(
+            self.root_lease, "v2-call", 2_000_000, tokens=1_500_000, digest=digest,
+        ).created)
+        cut = self.cut()
+        # The price table is recorded, but the runtime capability has no read path to
+        # the proposal bodies: the cut cannot vouch for the price, so it stays unknown
+        # with the actual tokens - never a guessed or borrowed cost.
+        self.assertFalse(cut["priced"])
+        summary = self.summary()
+        self.assertFalse(summary["cost"]["known"])
+        self.assertFalse(summary["cost"]["priced"])
+        self.assertIsNone(summary["cost"]["whole_product_cost_micros"])
         self.assertEqual(summary["cost"]["token_units"], 1_500_000)
 
     def test_subscription_style_fact_without_recorded_pricing_stays_unknown_and_reports_tokens(self):
@@ -145,45 +167,27 @@ class ProductStoreCutPostgresTests(unittest.TestCase):
         self.assertIsNone(summary["cost"]["known_subtotal_micros"])
         self.assertEqual(summary["cost"]["token_units"], 5100)
 
-    def test_recorded_no_model_writer_profile_prices_the_recorded_zero(self):
+    def test_partial_observed_history_reports_the_subtotal_never_the_whole(self):
+        from getzilla_factory.models import FailureClass
         from getzilla_factory.pricing import (
             WRITER_WITHOUT_MODEL_PRICE_TABLE, price_table_digest,
         )
 
-        zero = price_table_digest(WRITER_WITHOUT_MODEL_PRICE_TABLE)
-        self.assertTrue(self.observe_usage(self.root_lease, "writer-call", 0, digest=zero).created)
-        cut = self.cut()
-        self.assertTrue(cut["priced"])
-        summary = self.summary()
-        self.assertTrue(summary["cost"]["known"])
-        self.assertEqual(summary["cost"]["whole_product_cost_micros"], 0)
-        self.assertIsNone(summary["cost"]["cost_per_completed_product_micros"])
-        self.assertIsNone(summary["cost_per_working_product_micros"])
-
-    def test_partial_observed_history_reports_the_subtotal_never_the_whole(self):
-        from getzilla_factory.models import FailureClass
-        from getzilla_factory.pricing import PriceTableV1
-
-        failed = self.claim("writer")
-        self.assertEqual(failed.task_id, self.task.task_id)
+        # One product, two attempts: the failed first run records no usage, the retry
+        # records the zero-priced profile usage and completes.
         self.fixture.service.release(
-            failed, outcome=FailureClass.WORKER_LOST, actor=self.actor, now=self.now,
+            self.root_lease, outcome=FailureClass.WORKER_LOST, actor=self.actor, now=self.now,
         )
         retry = self.claim("writer")
         self.assertEqual(retry.task_id, self.task.task_id)
-        table = PriceTableV1(1, 1_000_000, 2_000_000, 0, 0, 0)
-        digest, cost = self.seed_priced_fact(
-            retry.run_id, "retry-call", table, input_tokens=1_000_000, output_tokens=0,
-        )
-        self.assertTrue(self.observe_usage(
-            retry, "retry-call", cost, tokens=1_000_000, digest=digest,
-        ).created)
+        zero = price_table_digest(WRITER_WITHOUT_MODEL_PRICE_TABLE)
+        self.assertTrue(self.observe_usage(retry, "retry-call", 0, digest=zero).created)
         self.fixture.service.release(retry, outcome="completed", actor=self.actor, now=self.now)
         summary = self.summary()
         self.assertFalse(summary["cost"]["known"])
         self.assertTrue(summary["cost"]["priced"])
         self.assertIsNone(summary["cost"]["whole_product_cost_micros"])
-        self.assertEqual(summary["cost"]["known_subtotal_micros"], cost)
+        self.assertEqual(summary["cost"]["known_subtotal_micros"], 0)
         self.assertEqual(summary["attempts"], {"complete": True, "total": 2, "completed": 1})
 
     def test_incomplete_attempt_history_keeps_the_cost_unknown(self):
@@ -237,11 +241,14 @@ class ProductStoreCutPostgresTests(unittest.TestCase):
             """, (self.root_lease.run_id,))
             added = sorted(cur.fetchall(), key=lambda row: row[1])
             self.assertEqual(len(added), 3)
-            for added_run, _number in added:
+            # Two extra attempts fill the task's per-task attempt budget; the third
+            # added run stays without an attempt row, which the validated history
+            # refuses, so the read stays unavailable instead of guessing.
+            for attempt_no, (added_run, _fence) in enumerate(added[:2], start=2):
                 cur.execute(
                     """INSERT INTO factory.attempts(attempt_id,task_id,run_id,attempt_no)
                     VALUES (%s,%s,%s,%s)""",
-                    (uuid.uuid4(), self.task.task_id, added_run, 1),
+                    (uuid.uuid4(), self.task.task_id, added_run, attempt_no),
                 )
         with self.assertRaises(StoreUnavailable):
             self.cut()

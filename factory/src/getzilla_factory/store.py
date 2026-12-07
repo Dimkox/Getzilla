@@ -4452,6 +4452,75 @@ class PostgresFactoryStore:
                     report["provider_usage"] = project_provider_usage(len(pairs), observed, subtotal, complete=complete)
             return report
 
+    def product_store_cut(self, root: str, repository: str, target: str) -> dict:
+        """Read one authorized product's store cut for the closed report (GZDEV-274).
+
+        One REPEATABLE READ READ ONLY snapshot holds the lifecycle journal, the root's
+        validated attempt history and the root's ``factory.usage_observations`` rows
+        together, so the attempts and the observations of the cut are consistent with
+        each other. The read is a SELECT only: no writes, no DDL, no migrations.
+        ``priced`` is derived from recorded pricing, never from a caller's word: the
+        recorded zero-rate digest of the no-model writer profile prices the recorded
+        zero, and a fact without a runtime-readable recorded price table - a
+        subscription, or a proposal body the runtime capability cannot read - keeps
+        the cut unpriced.
+        """
+        from .product_lifecycle import read_product_lifecycle
+        from .product_reporting import store_cut_priced, valid_mission_histories
+
+        with self._transaction(consistent_read=True) as cursor:
+            cursor.execute("""
+                SELECT t.intent_id,t.cost_limit_micros,statement_timestamp()
+                FROM factory.tasks t
+                JOIN factory.accepted_intents i
+                  ON i.intent_id=t.intent_id AND i.repository_id=t.repository_id
+                WHERE t.task_id=%s AND t.repository_id=%s
+            """, (root, repository))
+            identity = cursor.fetchone()
+            if identity is None:
+                raise KeyError(root)
+            intent, budget, as_of = identity
+            try:
+                lifecycle = read_product_lifecycle(
+                    cursor, root, str(intent), target, budget, max_events=1000,
+                )
+                # The Factory attempt contract allows at most three numbered attempts
+                # per task; read one extra to detect drift, as the neighbor report does.
+                attempts = self._load_task_run_attempts(cursor, root, 0, 4)
+                if len(attempts) > 3:
+                    raise ValueError("root attempt history exceeds Factory limit")
+            except ValueError as exc:
+                raise StoreUnavailable("product store cut is unavailable") from exc
+            # A history the store cannot vouch for stays declared incomplete; the cut
+            # says so instead of assuming it.
+            attempts_complete = bool(valid_mission_histories([attempts]))
+            cursor.execute("""
+                SELECT run_id,cost_usd_micros,token_units,price_table_digest
+                FROM factory.usage_observations
+                WHERE task_id=%s AND observed_at<=%s
+                ORDER BY observed_at,observation_id
+            """, (root, as_of))
+            rows = cursor.fetchall()
+            # The recorded price tables of the cut's runs live in the usage proposal
+            # bodies, which the store's runtime capability cannot read. Until a granted
+            # read path exists, the recorded pricing resolves through the recorded
+            # zero-rate digest of the no-model writer profile, and every other recorded
+            # digest - a subscription fact, or a priced proposal body this capability
+            # cannot see - keeps the cut unpriced instead of a guessed price.
+            priced = store_cut_priced(
+                [str(digest).strip() for _, _, _, digest in rows], {},
+            )
+        return {
+            "lifecycle": lifecycle,
+            "attempts": attempts,
+            "attempts_complete": attempts_complete,
+            "priced": priced,
+            "usage_observations": [
+                {"run_id": str(run_id), "cost_usd_micros": int(cost), "token_units": int(tokens)}
+                for run_id, cost, tokens, _ in rows
+            ],
+        }
+
     def record_product_transition(
         self, lease: LeaseGrant, actor: Actor, *, expected_revision: int, kind: str,
         evidence_ref: str, idempotency_key: str, grant_check, resolve_evidence, product_scope,
