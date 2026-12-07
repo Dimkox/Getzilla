@@ -13,8 +13,8 @@ The unit may also name the exact ``Host`` of the client itself (``--client-host 
 a client that reaches the proxy through its own redirector: only the ``Host`` of the upstream and
 that one value stay acceptable, and a repeated option refuses to start.
 
-The proxy qualifies no client and no model, and it records nothing: the usage of a run stays with
-the dispatch of the launcher.
+The proxy records the usage of upstream answers. The launcher assigns the recorded usage to each
+run.
 """
 from __future__ import annotations
 
@@ -46,6 +46,8 @@ UPSTREAM_TIMEOUT = httpx.Timeout(connect=15.0, read=600.0, write=120.0, pool=600
 DRAIN_SECONDS = 1.0
 LISTEN_BACKLOG = 4
 ACCEPT_SECONDS = 0.5
+JOURNAL_CHECK_SECONDS = 2.0
+_PROXY_START_RECORD = {"kind": "proxy_start"}
 # One request of the writer becomes one request of the proxy: the proxy rewrites the identity of
 # the caller, so its headers are never forwarded as they are.
 _FORBIDDEN_REQUEST_HEADERS = frozenset({
@@ -54,7 +56,7 @@ _FORBIDDEN_REQUEST_HEADERS = frozenset({
 })
 _FORBIDDEN_RESPONSE_HEADERS = frozenset({"connection", "content-length", "keep-alive", "transfer-encoding"})
 _REASONS = {500: "Internal Server Error", 400: "Bad Request", 403: "Forbidden", 408: "Request Timeout", 413: "Content Too Large",
-            502: "Bad Gateway"}
+            502: "Bad Gateway", 503: "Service Unavailable"}
 
 
 class ModelProxyError(ValueError):
@@ -205,9 +207,28 @@ def read_usage_records(socket_path: Path, offset: int = 0) -> tuple[tuple[dict, 
         if not isinstance(record, dict):
             continue
         usage = record.get("usage")
-        if isinstance(usage, dict) or ("usage" in record and usage is None and record.get("complete") is False):
+        if (record == _PROXY_START_RECORD or isinstance(usage, dict)
+                or ("usage" in record and usage is None and record.get("complete") is False)):
             records.append(record)
     return tuple(records), after
+
+
+def require_healthy_usage_journal(socket_path: Path) -> None:
+    """Check the live append latch over the trusted local socket without forwarding a request."""
+    # '/' cannot match the configured allow list. A healthy proxy gives its existing local 403.
+    # A poisoned proxy answers 503 before checking the request, even if the journal still reads.
+    try:
+        transport = httpx.HTTPTransport(uds=str(socket_path))
+        with httpx.Client(transport=transport, timeout=JOURNAL_CHECK_SECONDS) as client:
+            response = client.options("http://localhost/")
+            if response.status_code == 403 and response.json() in (
+                {"error": {"code": "model_proxy_host_forbidden"}},
+                {"error": {"code": "model_proxy_not_allowed"}},
+            ):
+                return
+    except (httpx.HTTPError, ValueError):
+        pass
+    raise ModelProxyError("model_proxy_usage_journal_failed")
 
 
 class ModelProxy:
@@ -242,6 +263,7 @@ class ModelProxy:
         self._allowed_host = parts.hostname
         self._allowed_port = parts.port or (443 if parts.scheme == "https" else 80)
         self._usage_path = usage_journal_path(self.socket_path)
+        self._usage_journal_failed = False
         # The unit may name the one Host of the client itself (the loopback redirector of the
         # sandbox); the match against it is exact, and without it the behavior is unchanged.
         self._client_host = None if client_host is None else parse_client_host(client_host)
@@ -275,6 +297,9 @@ class ModelProxy:
             listener.listen(LISTEN_BACKLOG)
             # The writer refuses an untrusted socket; the proxy proves its own socket before serving.
             trusted_proxy_socket(pending)
+            if not self._append_usage_record(_PROXY_START_RECORD):
+                raise ModelProxyError("model_proxy_usage_journal_failed")
+            self._usage_journal_failed = False
             os.rename(pending, self.socket_path)
             listener.settimeout(ACCEPT_SECONDS)
             client = self._client
@@ -308,15 +333,7 @@ class ModelProxy:
                             # and no headers), and the proxy keeps serving the next connection.
                             print(f"model_proxy_internal_error: {type(exc).__name__}", file=sys.stderr)
                             with contextlib.suppress(OSError):
-                                self._reply_error(connection, 500, "model_proxy_internal_error")
-                                # The request was not read. Unread bytes make the close a reset,
-                                # and the writer would lose the reply: end the writing side and
-                                # drain what the peer sent, for a bounded time.
-                                with contextlib.suppress(OSError, TimeoutError):
-                                    connection.settimeout(DRAIN_SECONDS)
-                                    connection.shutdown(socket.SHUT_WR)
-                                    while connection.recv(65536):
-                                        pass
+                                self._reject_unread_request(connection, 500, "model_proxy_internal_error")
             finally:
                 if owned:
                     client.close()
@@ -337,6 +354,9 @@ class ModelProxy:
             self.socket_path.unlink()
 
     def _serve_connection(self, connection: socket.socket, client: httpx.Client) -> None:
+        if self._usage_journal_failed:
+            self._reject_unread_request(connection, 503, "model_proxy_usage_journal_failed")
+            return
         try:
             method, target, headers, body = self._read_request(connection)
         except _BadRequest as exc:
@@ -364,6 +384,7 @@ class ModelProxy:
         if not self._record_usage(payload, method, target, status):
             # The fact of the spend is recorded before the answer is delivered: a lost record is a
             # 502, never a delivered answer whose usage the dispatcher would fabricate as zero.
+            self._usage_journal_failed = True
             self._reply_error(connection, 502, "model_proxy_usage_unrecorded")
             return
         self._reply(connection, status, reason, headers, payload)
@@ -418,6 +439,9 @@ class ModelProxy:
         fact, complete = extracted if extracted is not None else (None, False)
         record = {"received_at": datetime.now(timezone.utc).isoformat(), "method": method,
                   "path": target, "status": status, "usage": fact, "complete": complete}
+        return self._append_usage_record(record)
+
+    def _append_usage_record(self, record: dict) -> bool:
         try:
             descriptor = os.open(self._usage_path, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
             with os.fdopen(descriptor, "a", encoding="utf-8") as stream:
@@ -425,6 +449,18 @@ class ModelProxy:
         except OSError:
             return False
         return True
+
+    def _reject_unread_request(self, connection: socket.socket, status: int, code: str) -> None:
+        self._reply_error(connection, status, code)
+        # A close with unread bytes can reset the connection and discard the reply.
+        deadline = time.monotonic() + DRAIN_SECONDS
+        with contextlib.suppress(OSError):
+            connection.shutdown(socket.SHUT_WR)
+            while (remaining := deadline - time.monotonic()) > 0:
+                connection.settimeout(remaining)
+                if not connection.recv(65536):
+                    break
+
     def _read_request(self, connection: socket.socket):
         buffer = bytearray()
         while b"\r\n\r\n" not in buffer:

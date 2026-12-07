@@ -32,7 +32,7 @@ from .contracts import canonical_digest
 from .execution_contracts import ExecutionSelectionV1, TaskPacketV1
 from .local_writer import LocalWriter, WriterStop, local_result_envelope
 from .model_writer import ModelProxyLock, ModelWriterError, ModelWriterProfile, local_model_writer
-from .model_proxy import read_usage_records
+from .model_proxy import ModelProxyError, read_usage_records, require_healthy_usage_journal
 from .models import Actor, ExecutionGrant, ExecutionStage, FailureClass, LeaseGrant
 from .pricing import PriceTableV1, price_table_digest
 from .protocol import PROTOCOL_VERSION_V2
@@ -671,6 +671,10 @@ class LocalWriterDispatch:
         if model is not None:
             # The usage of a model run is the fact of the proxy: the buckets that the upstream
             # answers carried while the writer of this run was the only caller of the proxy.
+            try:
+                require_healthy_usage_journal(proxy_socket)
+            except ModelProxyError as exc:
+                raise LauncherError(str(exc)) from exc
             records, _ = read_usage_records(proxy_socket, usage_offset)
             model_usage = [0, 0, 0, 0, 0]
             for record in records:

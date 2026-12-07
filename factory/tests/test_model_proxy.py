@@ -3,6 +3,7 @@ import contextlib
 import io
 import json
 from http.server import BaseHTTPRequestHandler, HTTPServer
+import os
 from pathlib import Path
 import socket
 import tempfile
@@ -15,6 +16,7 @@ from getzilla_factory.model_proxy import (
     ModelProxy,
     ModelProxyError,
     read_usage_records,
+    require_healthy_usage_journal,
     trusted_proxy_socket,
     usage_journal_path,
 )
@@ -537,12 +539,13 @@ class ProxyServeTests(TemporaryRoot):
         upstream.start()
         self.addCleanup(upstream.stop)
         self.start_proxy(self.proxy(socket_path=self.socket_path, upstream=f"http://{upstream.authority}"))
+        _, initial_size = read_usage_records(self.socket_path, 0)
         raw = unix_request(self.socket_path, "/v1/chat/completions", authority=upstream.authority,
                            headers={"Authorization": "Bearer writer-key-must-not-travel",
                                     "SOME_TOKEN": "sekret-x1", "api_key": "another-x1"})
         self.assertEqual(split_response(raw)[0], 200)
         journal = usage_journal_path(self.socket_path)
-        records, size = read_usage_records(self.socket_path, 0)
+        records, size = read_usage_records(self.socket_path, initial_size)
         self.assertEqual(len(records), 1)
         record = records[0]
         self.assertEqual((record["method"], record["path"], record["status"]),
@@ -556,7 +559,7 @@ class ProxyServeTests(TemporaryRoot):
                        "TOKEN=", "api_key", "Authorization"):
             self.assertNotIn(secret, text)
         # A repeated read from the same offset returns the same records.
-        again, after = read_usage_records(self.socket_path, 0)
+        again, after = read_usage_records(self.socket_path, initial_size)
         self.assertEqual(again, records)
         self.assertEqual(after, size)
         self.assertGreater(after, 0)
@@ -570,9 +573,10 @@ class ProxyServeTests(TemporaryRoot):
         upstream.start()
         self.addCleanup(upstream.stop)
         self.start_proxy(self.proxy(socket_path=self.socket_path, upstream=f"http://{upstream.authority}"))
+        _, initial_size = read_usage_records(self.socket_path, 0)
         raw = unix_request(self.socket_path, "/v1/chat/completions", authority=upstream.authority)
         self.assertEqual(split_response(raw)[0], 200)
-        records, _ = read_usage_records(self.socket_path, 0)
+        records, _ = read_usage_records(self.socket_path, initial_size)
         self.assertEqual(len(records), 1)
         # The answer named no input tokens: the record is kept, but marked incomplete - the
         # dispatcher refuses such a window instead of recording a fabricated zero.
@@ -581,28 +585,67 @@ class ProxyServeTests(TemporaryRoot):
         self.assertEqual(records[0]["usage"]["input_tokens"], 0)
 
     def test_a_lost_usage_record_is_a_502_and_the_answer_is_not_delivered(self):
-        # The journal path is a directory: the write of the fact fails, and the answer that named
-        # its usage is refused instead of being delivered with a lost fact.
+        # Fail the request append after successful startup without damaging prior journal bytes.
         answer = json.dumps({
             "choices": [{"message": {"content": "42"}}],
             "usage": {"prompt_tokens": 3, "completion_tokens": 2, "total_tokens": 5},
         }).encode()
-        usage_journal_path(self.socket_path).parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-        usage_journal_path(self.socket_path).mkdir()
         upstream = FakeUpstream(payload=answer)
         upstream.start()
         self.addCleanup(upstream.stop)
         self.start_proxy(self.proxy(socket_path=self.socket_path, upstream=f"http://{upstream.authority}"))
-        raw = unix_request(self.socket_path, "/v1/chat/completions", authority=upstream.authority)
+        real_open = os.open
+
+        def fail_append(path, flags, *args, **kwargs):
+            if path == usage_journal_path(self.socket_path) and flags & os.O_APPEND:
+                raise OSError("fixture journal write failed")
+            return real_open(path, flags, *args, **kwargs)
+
+        with mock_patch.object(os, "open", side_effect=fail_append):
+            raw = unix_request(self.socket_path, "/v1/chat/completions", authority=upstream.authority)
         status, _, payload = split_response(raw)
         self.assertEqual(status, 502)
         self.assertEqual(json.loads(payload)["error"]["code"], "model_proxy_usage_unrecorded")
 
+    def test_the_proxy_refuses_startup_when_it_cannot_append_its_marker(self):
+        usage_journal_path(self.socket_path).mkdir()
+        proxy = self.proxy(socket_path=self.socket_path, upstream=f"http://{self.upstream.authority}")
+        stop = threading.Event()
+        stop.set()
+        with self.assertRaisesRegex(ModelProxyError, "^model_proxy_usage_journal_failed$"):
+            proxy.serve(stop)
+        self.assertFalse(self.socket_path.exists())
+        self.assertEqual(self.upstream.calls, [])
+
+    def test_journal_health_check_does_not_send_an_upstream_request(self):
+        self.start_proxy(self.proxy(socket_path=self.socket_path, upstream=f"http://{self.upstream.authority}"))
+        require_healthy_usage_journal(self.socket_path)
+        self.assertEqual(self.upstream.calls, [])
+
+    def test_journal_health_check_refuses_an_unavailable_proxy(self):
+        with self.assertRaisesRegex(ModelProxyError, "^model_proxy_usage_journal_failed$"):
+            require_healthy_usage_journal(self.socket_path)
+
+    def test_a_restart_appends_another_marker_before_serving(self):
+        stop = self.start_proxy(self.proxy(socket_path=self.socket_path, upstream=f"http://{self.upstream.authority}"))
+        records, first_size = read_usage_records(self.socket_path, 0)
+        self.assertEqual(records, ({"kind": "proxy_start"},))
+        stop.set()
+        deadline = time.monotonic() + 5
+        while self.socket_path.exists() and time.monotonic() < deadline:
+            time.sleep(0.01)
+        self.assertFalse(self.socket_path.exists())
+        self.start_proxy(self.proxy(socket_path=self.socket_path, upstream=f"http://{self.upstream.authority}"))
+        records, second_size = read_usage_records(self.socket_path, first_size)
+        self.assertEqual(records, ({"kind": "proxy_start"},))
+        self.assertGreater(second_size, first_size)
+
     def test_an_answer_without_usage_leaves_an_incomplete_record(self):
         self.start_proxy(self.proxy(socket_path=self.socket_path, upstream=f"http://{self.upstream.authority}"))
+        _, initial_size = read_usage_records(self.socket_path, 0)
         raw = unix_request(self.socket_path, "/v1/chat/completions", authority=self.upstream.authority)
         self.assertEqual(split_response(raw)[0], 200)
-        records, offset = read_usage_records(self.socket_path, 0)
+        records, offset = read_usage_records(self.socket_path, initial_size)
         self.assertEqual(len(records), 1)
         self.assertIsNone(records[0]["usage"])
         self.assertIs(records[0]["complete"], False)

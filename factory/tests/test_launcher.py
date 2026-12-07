@@ -10,11 +10,14 @@ import stat
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import unittest
 from unittest import mock
 from unittest.mock import Mock, call, patch
 from uuid import uuid4
+
+import httpx
 
 from getzilla_factory.contracts import canonical_digest
 from getzilla_factory.execution_contracts import ExecutionSelectionV1, TaskPacketV1
@@ -34,7 +37,7 @@ from getzilla_factory.launcher import (
     validate_writer_boundary,
 )
 from getzilla_factory.local_writer import LocalWriter, LocalWriterResult
-from getzilla_factory.model_proxy import usage_journal_path
+from getzilla_factory.model_proxy import ModelProxy, usage_journal_path
 from getzilla_factory.models import Actor, ExecutionGrant, ExecutionStage
 from getzilla_factory.pricing import PriceTableV1, price_table_digest
 from getzilla_factory.store import StoreError
@@ -43,6 +46,7 @@ from getzilla_factory.workspace import WorkspaceError, WorkspaceHandle, Workspac
 
 from factory.tests.test_execution_contracts import valid_packet
 from factory.tests.test_execution_service import GRANT, selection
+from factory.tests.test_model_proxy import split_response, unix_request
 
 PROMPT = "Add one file below factory/src.\n"
 TASK, RUN = str(uuid4()), str(uuid4())
@@ -1173,13 +1177,15 @@ class ModelUsageTests(TemporaryRoot):
         self.renew = Mock(return_value=LEASE)
         self.journal = usage_journal_path(self.profile.model.proxy_socket)
 
-    def dispatch(self, *, journal_records=(), **changes):
+    def dispatch(self, *, journal_records=(), during_run=None, verify_live_proxy=False, **changes):
         # The proxy of the real run appends its usage facts while the writer of this run is its
         # only caller: the stub of the port records them at the same moment.
         journal = self.journal
         fake = FakeWriter(self.profile.repository_root, self.profile.runtime_root, (), ())
 
         def run(packet, prompt, stop=None, parent_results=()):
+            if during_run is not None:
+                during_run()
             if journal_records:
                 journal.parent.mkdir(mode=0o700, exist_ok=True)
                 with journal.open("a", encoding="utf-8") as stream:
@@ -1192,6 +1198,10 @@ class ModelUsageTests(TemporaryRoot):
         writer = patch("getzilla_factory.launcher.LocalWriter", FakeWriter)
         writer.start()
         self.addCleanup(writer.stop)
+        if not verify_live_proxy:
+            live_check = patch.object(launcher, "require_healthy_usage_journal")
+            live_check.start()
+            self.addCleanup(live_check.stop)
         options = dict(service=self.service, actor=ACTOR, profile=self.profile, runtime=self.runtime,
                        admit=self.admit, pulse_seconds=60, janitor=self.janitor, confine=FakeConfine(),
                        writer_port=port)
@@ -1288,6 +1298,68 @@ class ModelUsageTests(TemporaryRoot):
         self.admit.assert_called_once()
         self.assertEqual(len(self.usage_commits()), 1)
         self.assertFalse(usage_journal_path(alias).exists())
+
+    def test_a_lost_append_after_valid_usage_never_reaches_a_proposal(self):
+        socket_path = self.profile.model.proxy_socket
+        socket_path.unlink()
+        key_file = self.root / "proxy-fixture.key"
+        key_file.write_text("model-proxy-fixture\n", encoding="utf-8")
+        key_file.chmod(0o600)
+        calls = []
+
+        def upstream(request):
+            calls.append(request.url.path)
+            return httpx.Response(200, json={"usage": {"prompt_tokens": 11, "completion_tokens": 7}})
+
+        client = httpx.Client(base_url="http://upstream.invalid", transport=httpx.MockTransport(upstream))
+        self.addCleanup(client.close)
+        proxy = ModelProxy(socket_path=socket_path, key_file=key_file, upstream_url="http://upstream.invalid",
+                           allowed=("POST /v1/chat/completions",), client=client)
+        stop = threading.Event()
+        thread = threading.Thread(target=proxy.serve, args=(stop,), daemon=True)
+        thread.start()
+        self.addCleanup(lambda: (stop.set(), thread.join(5)))
+        deadline = time.monotonic() + 5
+        while not socket_path.exists() and time.monotonic() < deadline:
+            time.sleep(0.01)
+        self.assertTrue(socket_path.exists(), "proxy did not start")
+
+        real_open = os.open
+
+        def fail_append(path, flags, *args, **kwargs):
+            if path == self.journal and flags & os.O_APPEND:
+                raise OSError("fixture journal write failed")
+            return real_open(path, flags, *args, **kwargs)
+
+        replies = []
+
+        def request():
+            raw = unix_request(socket_path, "/v1/chat/completions", authority="upstream.invalid")
+            status, _, payload = split_response(raw)
+            replies.append((status, json.loads(payload).get("error", {}).get("code")))
+
+        def writer_ignores_failed_requests():
+            request()
+            with patch.object(os, "open", side_effect=fail_append):
+                request()
+            request()
+
+        dispatch = self.dispatch(during_run=writer_ignores_failed_requests, verify_live_proxy=True)
+        dispatch(EXECUTION, PACKET, self.renew)
+        self.assertEqual(dispatch.last_error, "LauncherError: model_proxy_usage_journal_failed")
+        self.admit.assert_not_called()
+        self.assertFalse(any(call[0] == "commit_execution_proposal" for call in self.service.method_calls))
+        self.assertEqual(replies, [(200, None), (502, "model_proxy_usage_unrecorded"),
+                                   (503, "model_proxy_usage_journal_failed")])
+        self.assertEqual(calls, ["/v1/chat/completions"] * 2)
+
+    def test_a_proxy_restart_marker_in_the_run_window_refuses_the_run(self):
+        complete = self.record(input_tokens=11, output_tokens=7)
+        dispatch = self.dispatch(journal_records=[complete, {"kind": "proxy_start"}])
+        dispatch(EXECUTION, PACKET, self.renew)
+        self.assertEqual(dispatch.last_error, "LauncherError: model_writer_usage_unavailable")
+        self.admit.assert_not_called()
+        self.assertFalse(any(call[0] == "commit_execution_proposal" for call in self.service.method_calls))
 
     def test_the_journal_of_the_proxy_holds_no_key_of_the_writer(self):
         dispatch = self.dispatch(journal_records=[self.record(input_tokens=2, output_tokens=1)])
