@@ -38,6 +38,7 @@ DEFAULT_MAX_REQUEST_BODY_BYTES = 32 * 1024 * 1024
 DEFAULT_MAX_RESPONSE_BYTES = 64 * 1024 * 1024
 CONNECTION_SECONDS = 300.0
 UPSTREAM_TIMEOUT = httpx.Timeout(connect=15.0, read=600.0, write=120.0, pool=600.0)
+DRAIN_SECONDS = 1.0
 LISTEN_BACKLOG = 4
 ACCEPT_SECONDS = 0.5
 # One request of the writer becomes one request of the proxy: the proxy rewrites the identity of
@@ -47,7 +48,7 @@ _FORBIDDEN_REQUEST_HEADERS = frozenset({
     "proxy-authorization", "proxy-connection", "te", "trailer", "transfer-encoding", "upgrade",
 })
 _FORBIDDEN_RESPONSE_HEADERS = frozenset({"connection", "content-length", "keep-alive", "transfer-encoding"})
-_REASONS = {400: "Bad Request", 403: "Forbidden", 408: "Request Timeout", 413: "Content Too Large",
+_REASONS = {500: "Internal Server Error", 400: "Bad Request", 403: "Forbidden", 408: "Request Timeout", 413: "Content Too Large",
             502: "Bad Gateway"}
 
 
@@ -181,9 +182,11 @@ class ModelProxy:
                         connection, _ = listener.accept()
                     except (TimeoutError, socket.timeout):
                         continue
-                    except OSError:
+                    except OSError as exc:
                         # Transient accept failures (fd pressure, aborted peers) must not kill the
-                        # only egress of a running model writer: back off and keep serving.
+                        # only egress of a running model writer: back off and keep serving. The
+                        # failure is not silent: one line with the errno, no address of the peer.
+                        print(f"model_proxy_accept_failed: errno={exc.errno}", file=sys.stderr)
                         if stop is not None and stop.is_set():
                             break
                         time.sleep(ACCEPT_SECONDS)
@@ -192,12 +195,22 @@ class ModelProxy:
                         connection.settimeout(CONNECTION_SECONDS)
                         try:
                             self._serve_connection(connection, client)
-                        except Exception:
-                            # One malformed or hostile request gets a bounded refusal, and the
-                            # proxy keeps serving the next connection: the egress of a running
-                            # model writer never dies on a single request.
+                        except Exception as exc:
+                            # A failure the request handling does not sort out itself is a defect
+                            # of the proxy, not a fault of the writer: the cause goes to the
+                            # journal of the unit as one line (the class only, no request content
+                            # and no headers), and the proxy keeps serving the next connection.
+                            print(f"model_proxy_internal_error: {type(exc).__name__}", file=sys.stderr)
                             with contextlib.suppress(OSError):
-                                self._reply_error(connection, 400, "model_proxy_request_invalid")
+                                self._reply_error(connection, 500, "model_proxy_internal_error")
+                                # The request was not read. Unread bytes make the close a reset,
+                                # and the writer would lose the reply: end the writing side and
+                                # drain what the peer sent, for a bounded time.
+                                with contextlib.suppress(OSError, TimeoutError):
+                                    connection.settimeout(DRAIN_SECONDS)
+                                    connection.shutdown(socket.SHUT_WR)
+                                    while connection.recv(65536):
+                                        pass
             finally:
                 if owned:
                     client.close()

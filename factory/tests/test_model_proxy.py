@@ -1,5 +1,6 @@
 """The local egress proxy of the model: one allowed host, the key stays with the proxy."""
 import contextlib
+import io
 import json
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
@@ -8,6 +9,7 @@ import tempfile
 import threading
 import time
 import unittest
+from unittest.mock import patch as mock_patch
 
 from getzilla_factory.model_proxy import ModelProxy, ModelProxyError, trusted_proxy_socket
 
@@ -280,16 +282,41 @@ class ProxyServeTests(TemporaryRoot):
         self.assertEqual(len(self.upstream.calls), 2)
 
     def test_the_proxy_keeps_serving_after_a_per_request_failure(self):
-        from unittest.mock import patch as mock_patch
-
         self.start_proxy(self.proxy(socket_path=self.socket_path, upstream=f"http://{self.upstream.authority}",
                                     allowed=("POST /v1/chat/completions",)))
         # Any per-request escape (a bug or a hostile shape beyond the closed handling) must not
         # kill the listener: the writer of a running model has no other egress.
+        journal = io.StringIO()
         with mock_patch.object(ModelProxy, "_serve_connection", side_effect=ValueError("boom")):
-            with self.assertRaises(OSError):
-                unix_request(self.socket_path, "/v1/chat/completions", authority=self.upstream.authority)
+            with contextlib.redirect_stderr(journal):
+                raw = unix_request(self.socket_path, "/v1/chat/completions", authority=self.upstream.authority)
+        # The failure of the proxy is not shown as a fault of the writer, and it is not silent.
+        self.assertEqual(split_response(raw)[0], 500)
+        self.assertEqual(json.loads(split_response(raw)[2]), {"error": {"code": "model_proxy_internal_error"}})
+        self.assertEqual(journal.getvalue().splitlines(), ["model_proxy_internal_error: ValueError"])
         raw = unix_request(self.socket_path, "/v1/chat/completions", authority=self.upstream.authority)
+        self.assertEqual(split_response(raw)[0], 200)
+        self.assertEqual(len(self.upstream.calls), 1)
+
+    def test_a_failed_accept_is_in_the_journal_and_the_proxy_keeps_serving(self):
+        import errno
+
+        self.start_proxy(self.proxy(socket_path=self.socket_path, upstream=f"http://{self.upstream.authority}",
+                                    allowed=("POST /v1/chat/completions",)))
+        accept = socket.socket.accept
+        failures = [OSError(errno.EMFILE, "Too many open files")]
+
+        def accept_with_one_failure(listener, *arguments):
+            if failures:
+                raise failures.pop()
+            return accept(listener, *arguments)
+
+        journal = io.StringIO()
+        with contextlib.redirect_stderr(journal):
+            with mock_patch.object(socket.socket, "accept", accept_with_one_failure):
+                raw = unix_request(self.socket_path, "/v1/chat/completions", authority=self.upstream.authority)
+        # The cause of the missed connection is in the journal of the unit, and the listener lives.
+        self.assertEqual(journal.getvalue().splitlines(), ["model_proxy_accept_failed: errno=%d" % errno.EMFILE])
         self.assertEqual(split_response(raw)[0], 200)
         self.assertEqual(len(self.upstream.calls), 1)
 
