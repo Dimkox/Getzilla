@@ -8,7 +8,9 @@ independence. The verifier session actor arrives from composition with its own
 authorities; the runner never mints it. Evidence is bound to the exact
 published subject digest, so the verifier session cannot mutate the candidate,
 and session keys carry the verifier identity digest, so a second verifier on
-the same result neither collides with nor replays the first session.
+the same result neither collides with nor replays the first session. Staleness
+is decided before publication: the candidate material is read without writing,
+and the refusal names the exact revisions it decided on.
 """
 
 from __future__ import annotations
@@ -35,7 +37,28 @@ VALIDATOR_SCOPE = "semantic:validate"
 
 
 class VerificationStaleError(ContractError):
-    """The requested revision does not match the exact published candidate."""
+    """The requested revision does not match the exact published candidate.
+
+    The refusal carries the exact revisions it decided on: the head the caller
+    presented, the candidate head, and the candidate's bound base and input
+    (graph) heads.
+    """
+
+    def __init__(
+        self,
+        code: str,
+        detail: str = "",
+        *,
+        presented_head_sha: str | None = None,
+        candidate_head_sha: str | None = None,
+        candidate_base_sha: str | None = None,
+        candidate_input_head_sha: str | None = None,
+    ) -> None:
+        super().__init__(code, detail)
+        self.presented_head_sha = presented_head_sha
+        self.candidate_head_sha = candidate_head_sha
+        self.candidate_base_sha = candidate_base_sha
+        self.candidate_input_head_sha = candidate_input_head_sha
 
 
 @dataclass(frozen=True)
@@ -118,7 +141,10 @@ class VerificationRunner:
             raise ContractError("verification_adjudicator_actor_invalid")
         if validator_actor.actor_id != verifier_value.validator_id:
             raise ContractError("verification_validator_actor_identity")
-        if VALIDATOR_SCOPE not in validator_actor.scopes:
+        # The verifier session actor holds exactly the validation capability
+        # (review 10948): the runner refuses an actor that carries anything
+        # beyond it, so the composed session stays least-privilege.
+        if validator_actor.scopes != frozenset({VALIDATOR_SCOPE}):
             raise ContractError("verification_validator_actor_capability")
         if validator_actor.actor_id == adjudicator_actor.actor_id:
             raise ContractError("verification_validator_actor_conflict")
@@ -141,6 +167,26 @@ class VerificationRunner:
         if inputs.workspace_result_digest != execution_result.workspace_result_digest:
             raise ContractError("verification_result_digest_mismatch")
         task_id = execution_result.task_id
+        # Staleness is decided before anything is written: the coordinator
+        # capability exposes the finalized execution material as a pure read,
+        # so a result claimed from another revision is refused without
+        # publishing a subject, and the refusal names the exact revisions.
+        candidate = self._candidate_material(execution_result)
+        candidate_head = candidate["result"].exact_head_sha
+        if candidate_head != execution_result.exact_head_sha:
+            raise VerificationStaleError(
+                "verification_head_sha_stale",
+                (
+                    f"presented head {execution_result.exact_head_sha}, "
+                    f"candidate head {candidate_head}, "
+                    f"candidate base {candidate['packet'].authority.exact_base_sha}, "
+                    f"candidate input head {candidate['snapshot'].input_head_sha}"
+                ),
+                presented_head_sha=execution_result.exact_head_sha,
+                candidate_head_sha=candidate_head,
+                candidate_base_sha=candidate["packet"].authority.exact_base_sha,
+                candidate_input_head_sha=candidate["snapshot"].input_head_sha,
+            )
         record = self.service.publish_semantic_subject(
             task_id,
             execution_result.workspace_result_digest,
@@ -151,10 +197,18 @@ class VerificationRunner:
             ),
         )
         subject = record.subject
-        # A result claimed from another revision is stale: the runner refuses
-        # it before any evidence or verdict exists.
+        # Defense in depth against a publication between the read and the
+        # write: the published subject must carry the presented head.
         if subject.exact_head_sha != execution_result.exact_head_sha:
-            raise VerificationStaleError("verification_head_sha_stale")
+            raise VerificationStaleError(
+                "verification_head_sha_stale",
+                (
+                    f"presented head {execution_result.exact_head_sha}, "
+                    f"published head {subject.exact_head_sha}"
+                ),
+                presented_head_sha=execution_result.exact_head_sha,
+                candidate_head_sha=subject.exact_head_sha,
+            )
         assignment = self.service.create_semantic_assignment(
             task_id,
             subject.digest,
@@ -198,6 +252,23 @@ class VerificationRunner:
         verdict = SemanticVerdictV1.from_dict(verdict_record["verdict"])
         verdict.validate_for(subject)
         return verdict
+
+    def _candidate_material(self, execution_result: WorkspaceResultV1) -> dict:
+        # The coordinator store exposes the finalized execution material as a
+        # pure read, so the head is decidable without publishing anything.
+        store = getattr(self.service, "semantic_store", None)
+        if store is None or not hasattr(store, "execution_material"):
+            raise ContractError("verification_candidate_unreadable")
+        material = store.execution_material(
+            execution_result.task_id, execution_result.workspace_result_digest
+        )
+        if not isinstance(material, dict) or not isinstance(
+            material.get("result"), WorkspaceResultV1
+        ):
+            raise ContractError("verification_candidate_unreadable")
+        if material.get("packet") is None or material.get("snapshot") is None:
+            raise ContractError("verification_candidate_unreadable")
+        return material
 
     def _session_checks(self, subject: SemanticSubjectV1) -> tuple[VerificationCheckV1, ...]:
         # The verifier session receives the original criteria and the exact
