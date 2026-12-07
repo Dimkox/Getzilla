@@ -257,8 +257,8 @@ class ModelProxy:
         with contextlib.suppress(OSError):
             self.socket_path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
         # The lock file is created by the proxy, never by the worker: the worker unit runs under
-        # ProtectSystem=strict and cannot write to this directory. The worker opens the existing
-        # file read-only and takes the flock.
+        # ProtectSystem=strict and cannot write to this directory. Reopen an existing file without
+        # truncating or replacing its inode, so a worker can keep its flock across proxy restarts.
         lock_descriptor = os.open(proxy_lock_path(self.socket_path), os.O_WRONLY | os.O_CREAT, 0o600)
         os.close(lock_descriptor)
         listener = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)

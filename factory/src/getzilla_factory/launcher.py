@@ -621,6 +621,12 @@ class LocalWriterDispatch:
         model = self.profile.model
         usage_offset = 0
         if model is not None:
+            if self.proxy_lock is None:
+                raise LauncherError("model_proxy_lock_unavailable")
+            try:
+                self.proxy_lock.verify_current()
+            except ModelWriterError as exc:
+                raise LauncherError(str(exc)) from exc
             # The usage facts of this run are the records that the proxy appends while the writer
             # of this run is its only caller.
             _, usage_offset = read_usage_records(model.proxy_socket, 0)

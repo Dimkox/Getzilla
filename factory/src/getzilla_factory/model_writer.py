@@ -200,6 +200,16 @@ class ModelProxyLock:
             raise ModelWriterError("model_proxy_in_use") from exc
         self._stream = os.fdopen(descriptor, "r")
 
+    def verify_current(self) -> None:
+        """Refuse to use a journal whose lock path no longer names our open file."""
+        try:
+            held = os.fstat(self._stream.fileno())
+            current = os.stat(proxy_lock_path(self.socket_path), follow_symlinks=False)
+        except OSError as exc:
+            raise ModelWriterError("model_proxy_lock_replaced") from exc
+        if (held.st_dev, held.st_ino) != (current.st_dev, current.st_ino):
+            raise ModelWriterError("model_proxy_lock_replaced")
+
 
 class LocalModelWriter:
     """The execution of WriterPort that runs a model client inside the boundary of the writer."""

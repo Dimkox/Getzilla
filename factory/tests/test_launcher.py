@@ -751,6 +751,7 @@ class UnitTemplateTests(unittest.TestCase):
         proxy = (runtime / "getzilla-factory-model-proxy.service.in").read_text(encoding="utf-8")
         worker = (runtime / "getzilla-factory-worker.service.in").read_text(encoding="utf-8")
         self.assertIn("RuntimeDirectory=getzilla-factory-model-proxy\n", proxy)
+        self.assertIn("RuntimeDirectoryPreserve=yes\n", proxy)
         self.assertIn("RuntimeDirectoryMode=0700", proxy)
         self.assertIn("getzilla_factory.model_proxy", proxy)
         self.assertIn("ProtectHome=true", proxy)
@@ -1408,6 +1409,26 @@ class WorkerEnvironmentTests(TemporaryRoot):
             with self.assertRaisesRegex(RuntimeError, str(sentinel)):
                 dispatch._dispatch(EXECUTION, PACKET, Mock(return_value=LEASE))
         self.assertEqual(observed, [(socket_path, 0)])
+
+    def test_the_worker_refuses_a_mismatched_proxy_lock_before_the_writer(self):
+        with self.composed_model_worker() as (dispatch, _, lock_path):
+            dispatch.service = Mock()
+            dispatch.service.execution_parent_results.return_value = ()
+            real_stat = os.stat
+
+            def stat_with_new_inode(path, *args, **kwargs):
+                result = real_stat(path, *args, **kwargs)
+                if path == lock_path:
+                    result = os.stat_result((result.st_mode, result.st_ino + 1, *result[2:]))
+                return result
+
+            with patch.object(os, "stat", side_effect=stat_with_new_inode), \
+                    patch.object(launcher, "read_usage_records", return_value=((), 0)) as read_usage, \
+                    patch.object(dispatch, "writer_port") as writer_port:
+                dispatch(EXECUTION, PACKET, Mock(return_value=LEASE))
+            read_usage.assert_not_called()
+            writer_port.assert_not_called()
+            self.assertEqual(dispatch.last_error, "LauncherError: model_proxy_lock_replaced")
 
     def test_the_composed_unit_runs_one_node_to_the_end_through_the_writer_factory(self):
         """The worker from the environment holds the port factory of the dispatch: one run builds
