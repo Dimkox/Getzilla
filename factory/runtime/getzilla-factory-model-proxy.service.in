@@ -30,6 +30,11 @@ RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
 # The proxy must reach the one upstream host of the profile. Pin its addresses here, for example
 # IPAddressAllow=1.2.3.4; the worker unit keeps localhost, and the writer has no network at all.
 IPAddressDeny=any
+# The client inside the sandbox reaches this socket through its loopback redirector, so the
+# requests of the client carry the Host of that redirector instead of the Host of the upstream.
+# Name that exact value once with --client-host <host:port> (a repeated option is a refusal to
+# start); the Host of the upstream stays acceptable, and every other Host is refused before any
+# upstream byte. For example: --client-host 127.0.0.1:8123
 LimitNOFILE=4096
 TasksMax=64
 MemoryMax=512M

@@ -185,6 +185,28 @@ class ProxyStartTests(TemporaryRoot):
                     ModelProxyError, "^model_proxy_allow_empty$|^model_proxy_allow_invalid$"):
                 self.proxy(socket_path=socket_path, upstream=upstream, allowed=allowed)
 
+    def test_a_client_host_must_be_one_well_formed_host_with_a_port(self):
+        socket_path = self.private_directory() / "model.sock"
+        upstream = "https://h.example"
+        for client_host in ("", "h.example", ":8123", "[::1]", "h:port", "h.example:0", "h.example:70000",
+                            "h example:8123", "192.0.2.1:8123/x", "h.example:-8", "::1:8123"):
+            with self.subTest(client_host=client_host), self.assertRaisesRegex(
+                    ModelProxyError, "^model_proxy_client_host_invalid$"):
+                self.proxy(socket_path=socket_path, upstream=upstream, client_host=client_host)
+
+    def test_a_repeated_client_host_option_refuses_to_start(self):
+        from getzilla_factory.model_proxy import main
+
+        journal = io.StringIO()
+        arguments = ["--socket-path", str(self.private_directory() / "model.sock"),
+                     "--key-file", str(self.key_file()),
+                     "--upstream-url", "https://h.example",
+                     "--allow", "POST /v1/chat/completions",
+                     "--client-host", "127.0.0.1:8123", "--client-host", "127.0.0.1:8124"]
+        with contextlib.redirect_stderr(journal):
+            self.assertEqual(main(arguments), 2)
+        self.assertIn("model_proxy_client_host_repeated", journal.getvalue())
+
 
 class ProxyServeTests(TemporaryRoot):
     def setUp(self):
@@ -235,6 +257,50 @@ class ProxyServeTests(TemporaryRoot):
         status, _, payload = split_response(raw)
         self.assertEqual(status, 403)
         self.assertEqual(json.loads(payload)["error"]["code"], "model_proxy_host_forbidden")
+        self.assertEqual(self.upstream.calls, [])
+
+    def test_without_a_client_host_the_redirector_host_stays_refused(self):
+        self.start_proxy(self.proxy(socket_path=self.socket_path, upstream=f"http://{self.upstream.authority}"))
+        raw = unix_request(self.socket_path, "/v1/chat/completions", authority="127.0.0.1:8123")
+        status, _, payload = split_response(raw)
+        self.assertEqual(status, 403)
+        self.assertEqual(json.loads(payload)["error"]["code"], "model_proxy_host_forbidden")
+        self.assertEqual(self.upstream.calls, [])
+
+    def test_the_named_client_host_is_accepted_and_the_upstream_host_is_forwarded(self):
+        client_host = "127.0.0.1:8123"
+        self.assertNotEqual(client_host, self.upstream.authority)
+        self.start_proxy(self.proxy(socket_path=self.socket_path, upstream=f"http://{self.upstream.authority}",
+                                    client_host=client_host))
+        raw = unix_request(self.socket_path, "/v1/chat/completions", authority=client_host)
+        status, _, payload = split_response(raw)
+        self.assertEqual(status, 200)
+        self.assertEqual(json.loads(payload)["choices"][0]["message"]["content"], "42")
+        (call,) = self.upstream.calls
+        # The Host that leaves the proxy is the Host of the upstream, never the Host of the client.
+        self.assertEqual(call["headers"]["host"], self.upstream.authority)
+
+    def test_another_host_than_the_upstream_and_the_client_is_refused(self):
+        self.start_proxy(self.proxy(socket_path=self.socket_path, upstream=f"http://{self.upstream.authority}",
+                                    client_host="127.0.0.1:8123"))
+        for authority in ("127.0.0.1:8124", "localhost:8123", "example.invalid:8123"):
+            raw = unix_request(self.socket_path, "/v1/chat/completions", authority=authority)
+            with self.subTest(authority=authority):
+                status, _, payload = split_response(raw)
+                self.assertEqual(status, 403)
+                self.assertEqual(json.loads(payload)["error"]["code"], "model_proxy_host_forbidden")
+        self.assertEqual(self.upstream.calls, [])
+
+    def test_the_client_host_adds_nothing_to_the_allow_list(self):
+        self.start_proxy(self.proxy(socket_path=self.socket_path, upstream=f"http://{self.upstream.authority}",
+                                    client_host="127.0.0.1:8123", allowed=("POST /v1/chat/completions",)))
+        for method, target in (("GET", "/v1/models"), ("POST", "/v1/embeddings"),
+                               ("POST", "/v1/chat/completions/extra")):
+            raw = unix_request(self.socket_path, target, authority="127.0.0.1:8123", method=method)
+            with self.subTest(method=method, target=target):
+                status, _, payload = split_response(raw)
+                self.assertEqual(status, 403)
+                self.assertEqual(json.loads(payload)["error"]["code"], "model_proxy_not_allowed")
         self.assertEqual(self.upstream.calls, [])
 
     def test_requests_outside_the_allow_list_are_refused_without_an_upstream_call(self):
