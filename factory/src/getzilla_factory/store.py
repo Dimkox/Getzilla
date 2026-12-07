@@ -4452,18 +4452,23 @@ class PostgresFactoryStore:
                     report["provider_usage"] = project_provider_usage(len(pairs), observed, subtotal, complete=complete)
             return report
 
-    def product_store_cut(self, root: str, repository: str, target: str) -> dict:
+    def product_store_cut(self, root: str, repository: str, target: str, *,
+                          mission_children: tuple[str, ...] | None = None) -> dict:
         """Read one authorized product's store cut for the closed report (GZDEV-274).
 
-        One REPEATABLE READ READ ONLY snapshot holds the lifecycle journal, the root's
-        validated attempt history and the root's ``factory.usage_observations`` rows
-        together, so the attempts and the observations of the cut are consistent with
-        each other. The read is a SELECT only: no writes, no DDL, no migrations.
-        ``priced`` is derived from recorded pricing, never from a caller's word: the
-        recorded zero-rate digest of the no-model writer profile prices the recorded
-        zero, and a fact without a runtime-readable recorded price table - a
-        subscription, or a proposal body the runtime capability cannot read - keeps
-        the cut unpriced.
+        One REPEATABLE READ READ ONLY snapshot holds the lifecycle journal, the
+        composition's validated attempt histories and the composition's
+        ``factory.usage_observations`` rows together, so the attempts and the
+        observations of the cut are consistent with each other. The composition is the
+        one the neighbor report reads: under a configured workflow boundary the
+        published graph receipt (the root plus up to 500 nodes under their consistency
+        checks; a missing or inconsistent receipt is unavailable), otherwise the
+        configured mission children; a single-node product covers the root alone. The
+        read is a SELECT only: no writes, no DDL, no migrations. ``priced`` is derived
+        from recorded pricing, never from a caller's word: the recorded zero-rate
+        digest of the no-model writer profile prices the recorded zero, and a fact
+        without a runtime-readable recorded price table - a subscription, or a proposal
+        body the runtime capability cannot read - keeps the cut unpriced.
         """
         from .product_lifecycle import read_product_lifecycle
         from .product_reporting import store_cut_priced, valid_mission_histories
@@ -4486,20 +4491,50 @@ class PostgresFactoryStore:
                 )
                 # The Factory attempt contract allows at most three numbered attempts
                 # per task; read one extra to detect drift, as the neighbor report does.
-                attempts = self._load_task_run_attempts(cursor, root, 0, 4)
-                if len(attempts) > 3:
+                root_attempts = self._load_task_run_attempts(cursor, root, 0, 4)
+                if len(root_attempts) > 3:
                     raise ValueError("root attempt history exceeds Factory limit")
             except ValueError as exc:
                 raise StoreUnavailable("product store cut is unavailable") from exc
-            # A history the store cannot vouch for stays declared incomplete; the cut
-            # says so instead of assuming it.
-            attempts_complete = bool(valid_mission_histories([attempts]))
+            children = mission_children
+            if getattr(self.workflow_boundary, "product_root", None) == root:
+                from .workflow import root_workflow_publication_key
+
+                cursor.execute("""SELECT result FROM factory.command_results
+                    WHERE idempotency_key=%s AND action='workflow.publish/v1' """,
+                    (root_workflow_publication_key(root),))
+                publication = cursor.fetchone()
+                try:
+                    receipt = publication[0]
+                    roster = tuple(receipt['nodes'].values())
+                    if (receipt['root_task_id'] != root or root in roster
+                            or not 1 <= len(roster) <= 500 or len(set(roster)) != len(roster)
+                            or any(str(uuid.UUID(task_id)) != task_id for task_id in roster)
+                            or (mission_children and set(mission_children) != set(roster))):
+                        raise ValueError('inconsistent roster')
+                except (AttributeError, KeyError, TypeError, ValueError) as exc:
+                    raise StoreUnavailable('product workflow roster unavailable') from exc
+                children = roster
+            # The product is its whole composition: the root and the graph nodes. A
+            # history the store cannot vouch for is not covered; the cut declares
+            # completeness only when every task of the composition is covered.
+            histories = [root_attempts]
+            if children:
+                histories.extend(self._load_mission_child_attempts(cursor, repository, children))
+            covered = valid_mission_histories(histories)
+            attempts_complete = len(covered) == 1 + len(children or ())
+            pairs = sorted({(row.run.task_id, row.run.run_id) for history in covered
+                            for row in history})
+            if len(pairs) > 1503:
+                raise StoreUnavailable("product store cut is unavailable")
             cursor.execute("""
-                SELECT run_id,cost_usd_micros,token_units,price_table_digest
-                FROM factory.usage_observations
-                WHERE task_id=%s AND observed_at<=%s
-                ORDER BY observed_at,observation_id
-            """, (root, as_of))
+                SELECT u.run_id,u.cost_usd_micros,u.token_units,u.price_table_digest
+                FROM factory.usage_observations u
+                JOIN unnest(%s::uuid[],%s::uuid[]) AS eligible(task_id,run_id)
+                  ON u.task_id=eligible.task_id AND u.run_id=eligible.run_id
+                WHERE u.observed_at<=%s
+                ORDER BY u.observed_at,u.observation_id
+            """, ([task for task, _ in pairs], [run for _, run in pairs], as_of))
             rows = cursor.fetchall()
             # The recorded price tables of the cut's runs live in the usage proposal
             # bodies, which the store's runtime capability cannot read. Until a granted
@@ -4512,7 +4547,7 @@ class PostgresFactoryStore:
             )
         return {
             "lifecycle": lifecycle,
-            "attempts": attempts,
+            "attempts": [row for history in covered for row in history],
             "attempts_complete": attempts_complete,
             "priced": priced,
             "usage_observations": [

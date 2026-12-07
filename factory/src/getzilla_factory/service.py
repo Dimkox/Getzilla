@@ -1054,12 +1054,12 @@ class FactoryService:
         self._require(actor, "task:read")
         if self.product_scope is None:
             raise KeyError(task_id)
-        repository, root, target, _ = self.product_scope
+        repository, root, target, children = self.product_scope
         self._require(actor, "task:read", repository)
         if task_id != root:
             raise KeyError(task_id)
         report = build_product_report_from_store_cut(
-            self.store.product_store_cut(root, repository, target)
+            self.store.product_store_cut(root, repository, target, mission_children=children)
         )
         return product_status_summary(report)
 
