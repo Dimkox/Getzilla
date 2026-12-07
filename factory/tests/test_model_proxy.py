@@ -267,6 +267,46 @@ class ProxyServeTests(TemporaryRoot):
         self.assertEqual(json.loads(payload)["error"]["code"], "model_proxy_host_forbidden")
         self.assertEqual(self.upstream.calls, [])
 
+    def test_the_working_socket_path_appears_only_when_the_proxy_listens(self):
+        listening = threading.Event()
+        release = threading.Event()
+        real_listen = socket.socket.listen
+        holder = []
+
+        def slow_listen(sock, *args, **kwargs):
+            # Hold the proxy between bind and listen: in that window a connect is refused.
+            if threading.current_thread() is holder[0]:
+                listening.set()
+                release.wait(10)
+            return real_listen(sock, *args, **kwargs)
+
+        proxy = self.proxy(socket_path=self.socket_path, upstream=f"http://{self.upstream.authority}")
+        stop = threading.Event()
+        thread = threading.Thread(target=proxy.serve, args=(stop,), daemon=True)
+        holder.append(thread)
+        with mock_patch.object(socket.socket, "listen", slow_listen):
+            thread.start()
+            self.assertTrue(listening.wait(10), "the proxy did not reach listen")
+            self.assertFalse(self.socket_path.exists(),
+                             "the working socket path exists before the proxy listens")
+            release.set()
+            deadline = time.monotonic() + 10
+            while not self.socket_path.exists() and time.monotonic() < deadline:
+                time.sleep(0.01)
+        # With the rename, the existence of the working path means that the socket listens.
+        self.assertTrue(self.socket_path.exists(), "the proxy did not publish its socket")
+        raw = unix_request(self.socket_path, "/v1/chat/completions", body=b'{"q":1}',
+                           headers={"Authorization": "Bearer writer-key", "Content-Type": "application/json"},
+                           authority=self.upstream.authority)
+        status, _, payload = split_response(raw)
+        self.assertEqual(status, 200)
+        self.assertEqual(json.loads(payload)["choices"][0]["message"]["content"], "42")
+        stop.set()
+        thread.join(10)
+        self.assertFalse(thread.is_alive(), "the proxy did not stop")
+        self.assertEqual([entry.name for entry in self.directory.iterdir()], [],
+                         "a socket name stayed in the directory of the proxy")
+
     def test_the_named_client_host_is_accepted_and_the_upstream_host_is_forwarded(self):
         client_host = "127.0.0.1:8123"
         self.assertNotEqual(client_host, self.upstream.authority)
