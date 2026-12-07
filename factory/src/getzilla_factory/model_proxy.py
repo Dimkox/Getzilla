@@ -9,6 +9,10 @@ match of the method and of the path after the base URL of the upstream, and a 40
 upstream byte for everything else, so no other endpoint of the account behind the key is reachable
 from the writer. A proxy without a list refuses to start.
 
+The unit may also name the exact ``Host`` of the client itself (``--client-host <host:port>``) for
+a client that reaches the proxy through its own redirector: only the ``Host`` of the upstream and
+that one value stay acceptable, and a repeated option refuses to start.
+
 The proxy qualifies no client and no model, and it records nothing: the usage of a run stays with
 the dispatch of the launcher.
 """
@@ -90,6 +94,33 @@ def parse_allowed_requests(values) -> tuple[tuple[str, str], ...]:
     return tuple(sorted(allowed))
 
 
+def parse_client_host(value) -> str:
+    """Validate the ``--client-host`` value of the unit: the exact ``Host`` of the client.
+
+    The value is one ``host:port`` shape (a bracketed IPv6 address keeps its brackets). The value
+    is matched character for character against the ``Host`` header of the request, so nothing is
+    normalized or resolved here, and any other shape is a refusal at start, never a rule.
+    """
+    if not isinstance(value, str) or not value:
+        raise ModelProxyError("model_proxy_client_host_invalid")
+    host, separator, port_text = value.rpartition(":")
+    if not separator or not (port_text.isascii() and port_text.isdigit()):
+        raise ModelProxyError("model_proxy_client_host_invalid")
+    opening, closing = host.startswith("["), host.endswith("]")
+    if opening != closing:
+        raise ModelProxyError("model_proxy_client_host_invalid")
+    bare = host.strip("[]")
+    # A colon address is an IPv6 literal only inside brackets; bare, the value has no shape of a
+    # Host header, and a deployment with it is a mistake to end at start.
+    if (not bare or (":" in bare and not opening)
+            or any(character in bare for character in "/ \t@")):
+        raise ModelProxyError("model_proxy_client_host_invalid")
+    port = int(port_text)
+    if not 1 <= port <= 65535:
+        raise ModelProxyError("model_proxy_client_host_invalid")
+    return value
+
+
 class _BadRequest(Exception):
     """A request that the proxy refuses without an upstream call."""
 
@@ -128,7 +159,8 @@ class ModelProxy:
     def __init__(self, *, socket_path: Path, key_file: Path, upstream_url: str, allowed,
                  client: httpx.Client | None = None,
                  max_request_body_bytes: int = DEFAULT_MAX_REQUEST_BODY_BYTES,
-                 max_response_bytes: int = DEFAULT_MAX_RESPONSE_BYTES):
+                 max_response_bytes: int = DEFAULT_MAX_RESPONSE_BYTES,
+                 client_host: str | None = None):
         self.socket_path = Path(socket_path)
         if max_request_body_bytes < 1 or max_response_bytes < 1:
             raise ModelProxyError("model_proxy_limit_invalid")
@@ -152,6 +184,9 @@ class ModelProxy:
         self._upstream_url = upstream_url
         self._allowed_host = parts.hostname
         self._allowed_port = parts.port or (443 if parts.scheme == "https" else 80)
+        # The unit may name the one Host of the client itself (the loopback redirector of the
+        # sandbox); the match against it is exact, and without it the behavior is unchanged.
+        self._client_host = None if client_host is None else parse_client_host(client_host)
         self._client = client
 
     def serve(self, stop: threading.Event | None = None) -> None:
@@ -317,6 +352,10 @@ class ModelProxy:
         if parts.scheme or parts.netloc or not parts.path.startswith("/"):
             return False
         host = headers.get("host", "")
+        # The Host of the client (the redirector of the sandbox) is accepted only when the unit
+        # named it, only as this exact value, and it adds nothing to the allow list below.
+        if self._client_host is not None and host == self._client_host:
+            return True
         hostname, _, port_text = host.rpartition(":")
         if not hostname:
             hostname, port_text = host, ""
@@ -363,6 +402,10 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--upstream-url", required=True)
     parser.add_argument("--allow", action="append", required=True, metavar="'METHOD /PATH'",
                         help="Repeatable exact request rule, for example 'POST /v1/chat/completions'.")
+    parser.add_argument("--client-host", action="append", metavar="<host:port>",
+                        help="The exact Host of the client, for example '127.0.0.1:8123', when the "
+                             "client reaches the proxy through its own redirector. Give it at most "
+                             "once; the Host of the upstream stays acceptable beside it.")
     arguments = parser.parse_args(argv)
     stop = threading.Event()
 
@@ -372,8 +415,16 @@ def main(argv: list[str] | None = None) -> int:
     signal.signal(signal.SIGTERM, request_stop)
     signal.signal(signal.SIGINT, request_stop)
     try:
+        client_host = None
+        if arguments.client_host is not None:
+            # The option is a property of the unit, not a list: a second value is a mistake of the
+            # deployment, and the unit must end with a stable code instead of a silent last-wins.
+            if len(arguments.client_host) != 1:
+                raise ModelProxyError("model_proxy_client_host_repeated")
+            client_host = arguments.client_host[0]
         ModelProxy(socket_path=arguments.socket_path, key_file=arguments.key_file,
-                   upstream_url=arguments.upstream_url, allowed=arguments.allow).serve(stop)
+                   upstream_url=arguments.upstream_url, allowed=arguments.allow,
+                   client_host=client_host).serve(stop)
     except ModelProxyError as exc:
         print(f"model proxy: {exc}", file=sys.stderr)
         return 2
