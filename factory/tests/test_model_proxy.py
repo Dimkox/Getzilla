@@ -19,7 +19,19 @@ def unix_request(socket_path, target, body=b"", headers=None, authority=None, me
     connection = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
     connection.settimeout(10)
     try:
-        connection.connect(str(socket_path))
+        # The socket file appears at bind and listen follows; a connect in between is refused.
+        deadline = time.monotonic() + 5
+        while True:
+            try:
+                connection.connect(str(socket_path))
+                break
+            except ConnectionRefusedError:
+                connection.close()
+                if time.monotonic() >= deadline:
+                    raise
+                time.sleep(0.01)
+                connection = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+                connection.settimeout(10)
         head = [f"{method} {target} HTTP/1.1", f"Host: {authority}"]
         for name, value in (headers or {}).items():
             head.append(f"{name}: {value}")

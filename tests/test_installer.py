@@ -225,7 +225,10 @@ print(json.dumps({'status': result.status, 'summary': result.summary,
                 self.assertEqual((target / relative).read_bytes(), (source / relative).read_bytes(), relative)
             environment = dict(os.environ, TMPDIR=child_temp, TEMP=child_temp, TMP=child_temp)
             result = subprocess.run([sys.executable, '-I', '-c', code], cwd=target,
-                                    env=environment, text=True, capture_output=True, timeout=180)
+                                    env=environment, text=True, capture_output=True,
+                                    # The child runs the complete installed Factory inventory (150-172 s on the runner on
+                                    # 2026-12-07, and it grows with every pull request); 180 s was too close to that.
+                                    timeout=600)
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
             evidence = json.loads(result.stdout)
             from getzilla.verification_failure_excerpt import factory_assertion_message
