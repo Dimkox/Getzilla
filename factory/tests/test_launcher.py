@@ -1012,6 +1012,10 @@ class WriterPortTests(TemporaryRoot):
         listener = socket.socket(socket.AF_UNIX)
         listener.bind(str(profile.model.proxy_socket))
         listener.close()
+        # A started proxy also creates its lock file (0600) beside the socket.
+        lock = profile.model.proxy_socket.parent / (profile.model.proxy_socket.name + ".lock")
+        lock.write_bytes(b"")
+        lock.chmod(0o600)
         held = launcher.default_writer_port(profile, FakeConfine())
         self.assertIsNotNone(held)
         with self.assertRaisesRegex(LauncherError, "^model_proxy_in_use$"):
@@ -1047,6 +1051,10 @@ class ModelUsageTests(TemporaryRoot):
         listener = socket.socket(socket.AF_UNIX)
         listener.bind(str(self.profile.model.proxy_socket))
         listener.close()
+        # A started proxy also creates its lock file (0600) beside the socket.
+        lock = self.profile.model.proxy_socket.parent / (self.profile.model.proxy_socket.name + ".lock")
+        lock.write_bytes(b"")
+        lock.chmod(0o600)
         self.runtime = compose_trusted_runtime()
         self.janitor = WorkspaceJanitor(self.profile.runtime_root, self.runtime.workspace,
                                         repository=self.profile.repository_root)

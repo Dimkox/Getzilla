@@ -12,12 +12,13 @@ from __future__ import annotations
 from dataclasses import dataclass, replace
 import fcntl
 import hashlib
+import os
 import platform
 from pathlib import Path
 from typing import Protocol
 
 from .local_writer import LocalWriter, LocalWriterResult, WriterStop
-from .model_proxy import ModelProxyError, trusted_proxy_socket
+from .model_proxy import ModelProxyError, proxy_lock_path, trusted_proxy_socket
 from .pricing import PriceTableV1, PricingContractError
 from .writer_confine import WriterConfine, WriterSpec
 
@@ -162,15 +163,22 @@ class LocalModelWriter:
             socket_path = trusted_proxy_socket(proxy_socket)
         except ModelProxyError as exc:
             raise ModelWriterError(str(exc)) from exc
-        # One worker per proxy: the lock is held for the whole lifetime of the process, so the
-        # usage facts of two runs can never mix in one journal window. A second worker on the same
-        # socket refuses here, before any task is claimed.
-        self._proxy_lock = open(socket_path.parent / (socket_path.name + ".lock"), "a+")
+        # One worker per proxy: the lock file is created by the proxy at start, and the worker
+        # opens it read-only (its unit runs under ProtectSystem=strict: /run is read-only) and
+        # holds the flock for the whole lifetime of the process, so the usage facts of two runs
+        # can never mix in one journal window. A second worker on the same socket refuses here,
+        # before any task is claimed; a missing or unreadable lock file is a stable refusal.
+        lock_path = proxy_lock_path(socket_path)
         try:
-            fcntl.flock(self._proxy_lock.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+            descriptor = os.open(lock_path, os.O_RDONLY)
         except OSError as exc:
-            self._proxy_lock.close()
+            raise ModelWriterError("model_proxy_lock_unavailable") from exc
+        try:
+            fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError as exc:
+            os.close(descriptor)
             raise ModelWriterError("model_proxy_in_use") from exc
+        self._proxy_lock = os.fdopen(descriptor, "r")
         command = model.command(socket_path)
         self.model = model
         self.proxy_socket = socket_path

@@ -121,6 +121,10 @@ class CompositionTests(unittest.TestCase):
         listener = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
         listener.bind(str(directory / name))
         listener.close()
+        # A started proxy also creates its lock file (0600) beside the socket.
+        lock = directory / (name + ".lock")
+        lock.write_bytes(b"")
+        lock.chmod(0o600)
         return directory / name
 
     def writer(self, client=ANSWER_CLIENT, model=None, proxy_socket=None, confine=FakeConfine(), **changes):
@@ -168,6 +172,39 @@ class CompositionTests(unittest.TestCase):
                        {"price_table": {"schema_version": 1}}):
             with self.subTest(change=change), self.assertRaises(ValueError):
                 ModelWriterProfile.from_dict(model_profile_data(self.root, **change))
+
+    def test_the_worker_takes_the_lock_on_the_existing_file_in_a_read_only_directory(self):
+        # The proxy unit creates the lock in its own RuntimeDirectory; the worker unit runs under
+        # ProtectSystem=strict, so /run is read-only for it: the worker opens the existing file
+        # read-only and takes the flock, without writing anything.
+        socket_path = self.real_socket(self.root / "model-proxy")
+        lock_path = socket_path.parent / (socket_path.name + ".lock")
+        lock_path.write_bytes(b"")
+        lock_path.chmod(0o600)
+        socket_path.parent.chmod(0o500)
+        profile = ModelWriterProfile.from_dict(
+            model_profile_data(self.root, proxy_socket=str(socket_path)))
+        port = local_model_writer(repository=self.root, runtime=self.root / "runs",
+                                  checks=(("true",),), model=profile, confine=FakeConfine())
+        self.assertIsNotNone(port)
+        # Nothing was written: the lock file is untouched and the directory stayed read-only.
+        self.assertEqual(lock_path.read_bytes(), b"")
+        self.assertEqual(socket_path.parent.stat().st_mode & 0o777, 0o500)
+        socket_path.parent.chmod(0o700)
+
+    def test_a_missing_proxy_lock_file_is_a_stable_refusal(self):
+        # No proxy is running (no lock file beside the socket): the composition refuses with a
+        # stable code instead of creating the file itself or failing with a raw OSError.
+        directory = self.root / "model-proxy-no-lock"
+        directory.mkdir(mode=0o700)
+        listener = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        listener.bind(str(directory / "model.sock"))
+        listener.close()
+        profile = ModelWriterProfile.from_dict(
+            model_profile_data(self.root, proxy_socket=str(directory / "model.sock")))
+        with self.assertRaisesRegex(ModelWriterError, "^model_proxy_lock_unavailable$"):
+            local_model_writer(repository=self.root, runtime=self.root / "runs",
+                               checks=(("true",),), model=profile, confine=FakeConfine())
 
     def test_the_model_profile_round_trips_and_the_adapter_substitutes_the_socket(self):
         profile = ModelWriterProfile.from_dict(model_profile_data(self.root))
@@ -249,6 +286,10 @@ class ProofOfRunTests(unittest.TestCase):
         listener = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
         listener.bind(str(self.proxy_directory / "model.sock"))
         listener.close()
+        # A started proxy also creates its lock file (0600) beside the socket.
+        self.lock_path = self.proxy_directory / ("model.sock.lock")
+        self.lock_path.write_bytes(b"")
+        self.lock_path.chmod(0o600)
         self.proxy_socket = self.proxy_directory / "model.sock"
 
     def git(self, *args):

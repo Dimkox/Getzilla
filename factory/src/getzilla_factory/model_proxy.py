@@ -121,6 +121,16 @@ def trusted_proxy_socket(path: Path) -> Path:
     return resolved
 
 
+def proxy_lock_path(socket_path: Path) -> Path:
+    """The lock file of the proxy: beside the socket, in the same private directory.
+
+    The proxy creates it at start (0600); the worker opens it read-only and takes the flock, so
+    the worker unit needs no write access to the directory of the proxy.
+    """
+    socket_path = Path(socket_path)
+    return socket_path.parent / (socket_path.name + ".lock")
+
+
 def usage_journal_path(socket_path: Path) -> Path:
     """The journal of the usage facts: beside the socket, in the same private directory.
 
@@ -206,6 +216,11 @@ class ModelProxy:
         self._remove_stale_socket()
         with contextlib.suppress(OSError):
             self.socket_path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        # The lock file is created by the proxy, never by the worker: the worker unit runs under
+        # ProtectSystem=strict and cannot write to this directory. The worker opens the existing
+        # file read-only and takes the flock.
+        lock_descriptor = os.open(proxy_lock_path(self.socket_path), os.O_WRONLY | os.O_CREAT, 0o600)
+        os.close(lock_descriptor)
         listener = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
         try:
             listener.bind(str(self.socket_path))

@@ -295,6 +295,14 @@ class ProxyServeTests(TemporaryRoot):
         self.assertEqual(status, 502)
         self.assertEqual(json.loads(payload)["error"]["code"], "model_proxy_response_too_large")
 
+    def test_the_proxy_creates_the_lock_file_at_start(self):
+        lock = self.socket_path.parent / (self.socket_path.name + ".lock")
+        self.start_proxy(self.proxy(socket_path=self.socket_path, upstream=f"http://{self.upstream.authority}"))
+        info = lock.lstat()
+        import stat as stat_module
+        self.assertTrue(stat_module.S_ISREG(info.st_mode))
+        self.assertEqual(stat_module.S_IMODE(info.st_mode), 0o600)
+
     def test_the_proxy_stops_and_removes_its_socket(self):
         stop = self.start_proxy(self.proxy(socket_path=self.socket_path, upstream=f"http://{self.upstream.authority}"))
         stop.set()
