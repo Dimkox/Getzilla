@@ -393,15 +393,21 @@ class ModelProxy:
         try:
             status, reason, headers, payload = self._forward(client, method, target, headers, body)
         except _BadRequest as exc:
+            self._record_usage_fact(method, target, exc.status, None, False)
             self._reply_error(connection, exc.status, exc.code)
             return
+        except (httpx.ConnectError, httpx.ConnectTimeout, httpx.PoolTimeout):
+            # There was no connection carrying this request to the upstream.
+            self._reply_error(connection, 502, "model_proxy_upstream_unavailable")
+            return
         except (httpx.HTTPError, OSError):
+            # Once the request may have reached the upstream, a failed exchange has unknown spend.
+            self._record_usage_fact(method, target, 502, None, False)
             self._reply_error(connection, 502, "model_proxy_upstream_unavailable")
             return
         if not self._record_usage(payload, method, target, status):
             # The fact of the spend is recorded before the answer is delivered: a lost record is a
             # 502, never a delivered answer whose usage the dispatcher would fabricate as zero.
-            self._usage_journal_failed = True
             self._reply_error(connection, 502, "model_proxy_usage_unrecorded")
             return
         self._reply(connection, status, reason, headers, payload)
@@ -454,9 +460,15 @@ class ModelProxy:
         if extracted is None and not 200 <= status < 300:
             return True
         fact, complete = extracted if extracted is not None else (None, False)
+        return self._record_usage_fact(method, target, status, fact, complete)
+
+    def _record_usage_fact(self, method: str, target: str, status: int, fact: dict | None, complete: bool) -> bool:
         record = {"received_at": datetime.now(timezone.utc).isoformat(), "method": method,
                   "path": target, "status": status, "usage": fact, "complete": complete}
-        return self._append_usage_record(record)
+        if self._append_usage_record(record):
+            return True
+        self._usage_journal_failed = True
+        return False
 
     def _append_usage_record(self, record: dict) -> bool:
         try:

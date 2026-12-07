@@ -1300,30 +1300,35 @@ class ModelUsageTests(TemporaryRoot):
         self.assertEqual(len(self.usage_commits()), 1)
         self.assertFalse(usage_journal_path(alias).exists())
 
-    def test_a_lost_append_after_valid_usage_never_reaches_a_proposal(self):
+    def start_model_proxy(self, upstream, **changes):
         socket_path = self.profile.model.proxy_socket
         socket_path.unlink()
         key_file = self.root / "proxy-fixture.key"
         key_file.write_text("model-proxy-fixture\n", encoding="utf-8")
         key_file.chmod(0o600)
+        client = httpx.Client(base_url="http://upstream.invalid", transport=httpx.MockTransport(upstream))
+        self.addCleanup(client.close)
+        proxy = ModelProxy(socket_path=socket_path, key_file=key_file, upstream_url="http://upstream.invalid",
+                           allowed=("POST /v1/chat/completions",), client=client, **changes)
+        stop = threading.Event()
+        thread = threading.Thread(target=proxy.serve, args=(stop,), daemon=True)
+        thread.start()
+        self.addCleanup(thread.join, 5)
+        self.addCleanup(stop.set)
+        deadline = time.monotonic() + 5
+        while not socket_path.exists() and time.monotonic() < deadline:
+            time.sleep(0.01)
+        self.assertTrue(socket_path.exists(), "proxy did not start")
+        return socket_path
+
+    def test_a_lost_append_after_valid_usage_never_reaches_a_proposal(self):
         calls = []
 
         def upstream(request):
             calls.append(request.url.path)
             return httpx.Response(200, json={"usage": {"prompt_tokens": 11, "completion_tokens": 7}})
 
-        client = httpx.Client(base_url="http://upstream.invalid", transport=httpx.MockTransport(upstream))
-        self.addCleanup(client.close)
-        proxy = ModelProxy(socket_path=socket_path, key_file=key_file, upstream_url="http://upstream.invalid",
-                           allowed=("POST /v1/chat/completions",), client=client)
-        stop = threading.Event()
-        thread = threading.Thread(target=proxy.serve, args=(stop,), daemon=True)
-        thread.start()
-        self.addCleanup(lambda: (stop.set(), thread.join(5)))
-        deadline = time.monotonic() + 5
-        while not socket_path.exists() and time.monotonic() < deadline:
-            time.sleep(0.01)
-        self.assertTrue(socket_path.exists(), "proxy did not start")
+        socket_path = self.start_model_proxy(upstream)
 
         real_open = os.open
 
@@ -1353,6 +1358,40 @@ class ModelUsageTests(TemporaryRoot):
         self.assertEqual(replies, [(200, None), (502, "model_proxy_usage_unrecorded"),
                                    (503, "model_proxy_usage_journal_failed")])
         self.assertEqual(calls, ["/v1/chat/completions"] * 2)
+
+    def assert_ambiguous_upstream_refuses_the_run(self, failed_response, error_code):
+        responses = iter((httpx.Response(200, json={"usage": {"prompt_tokens": 11, "completion_tokens": 7}}),
+                          failed_response))
+        socket_path = self.start_model_proxy(lambda request: next(responses), max_response_bytes=256)
+        replies = []
+
+        def writer_ignores_failed_response():
+            for _ in range(2):
+                raw = unix_request(socket_path, "/v1/chat/completions", authority="upstream.invalid")
+                status, _, payload = split_response(raw)
+                replies.append((status, json.loads(payload).get("error", {}).get("code")))
+
+        dispatch = self.dispatch(during_run=writer_ignores_failed_response, verify_live_proxy=True)
+        dispatch(EXECUTION, PACKET, self.renew)
+        self.assertEqual(replies, [(200, None), (502, error_code)])
+        self.assertEqual(dispatch.last_error, "LauncherError: model_writer_usage_unavailable")
+        self.admit.assert_not_called()
+        self.assertFalse(any(call[0] == "commit_execution_proposal" for call in self.service.method_calls))
+
+    def test_an_interrupted_upstream_answer_after_valid_usage_refuses_the_run(self):
+        class InterruptedBody(httpx.SyncByteStream):
+            def __iter__(self):
+                yield b'{"usage":'
+                raise httpx.ReadError("fixture interrupted after response start")
+
+        self.assert_ambiguous_upstream_refuses_the_run(
+            httpx.Response(200, stream=InterruptedBody()), "model_proxy_upstream_unavailable",
+        )
+
+    def test_an_oversized_upstream_answer_after_valid_usage_refuses_the_run(self):
+        self.assert_ambiguous_upstream_refuses_the_run(
+            httpx.Response(200, content=b"x" * 1024), "model_proxy_response_too_large",
+        )
 
     def test_a_proxy_restart_marker_in_the_run_window_refuses_the_run(self):
         complete = self.record(input_tokens=11, output_tokens=7)
