@@ -262,6 +262,27 @@ class FactoryService:
             material, record, idempotency_key=idempotency_key
         )
 
+    def semantic_candidate(
+        self, task_id: str, workspace_result_digest: str, *, actor: Actor
+    ):
+        """Read the finalized execution material with coordinator authority.
+
+        The stale-revision decision of the verification runner precedes
+        publication, so the read carries the same authorization as the
+        publication it precedes: the semantic:publish scope, a coordinator
+        operator actor and the task repository binding. Nothing is written.
+        """
+        self._require(actor, "semantic:publish")
+        if actor.kind != "operator":
+            raise AuthorizationError("semantic publication requires coordinator actor")
+        task = self.store.get_task(task_id)
+        self._require(actor, "semantic:publish", task.repository_id)
+        if self.semantic_store is None:
+            raise AuthorizationError("semantic coordinator capability unavailable")
+        return self.semantic_store.execution_material(
+            task_id, workspace_result_digest
+        )
+
     def get_semantic_subject(
         self, task_id: str, subject_digest: str, *, actor: Actor
     ):

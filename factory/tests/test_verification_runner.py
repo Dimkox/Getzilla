@@ -371,6 +371,36 @@ class VerificationRunnerTests(unittest.TestCase):
         self.assertIn("f" * 40, str(stale.exception))
         self.assertIn(fixture.result.exact_head_sha, str(stale.exception))
 
+    def test_unauthorized_actor_is_refused_before_stale_revisions(self):
+        fixture = runner_fixture()
+        runner = VerificationRunner(
+            fixture.service,
+            verifier=fixture.verifier,
+            validator_actor=fixture.validator_actor,
+            check_provider=lambda subject: verifier_checks(fixture.verifier, subject),
+            adjudicator_actor=fixture.adjudicator_actor,
+        )
+        # A coordinator actor without the publication authority: the
+        # authorization refusal must precede the stale-revision decision,
+        # so no candidate revision is named and no material is read
+        # (review 10996: least privilege orders the checks).
+        unauthorized = Actor(
+            "verification-coordinator",
+            "operator",
+            frozenset({"semantic:read"}),
+            frozenset({REPOSITORY_ID}),
+        )
+        old_result = replace(fixture.result, exact_head_sha="f" * 40)
+
+        with self.assertRaises(AuthorizationError) as denied:
+            runner.verify(old_result, fixture.specification, actor=unauthorized)
+
+        self.assertNotIn("f" * 40, str(denied.exception))
+        self.assertNotIn(fixture.result.exact_head_sha, str(denied.exception))
+        # The refusal precedes the read: the coordinator store was never asked.
+        self.assertIsNone(getattr(fixture.coordinator, "material_read", None))
+        self.assertIsNone(fixture.coordinator.published)
+
     def test_reviewer_cannot_mutate_candidate(self):
         fixture = runner_fixture()
 

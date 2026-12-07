@@ -167,11 +167,12 @@ class VerificationRunner:
         if inputs.workspace_result_digest != execution_result.workspace_result_digest:
             raise ContractError("verification_result_digest_mismatch")
         task_id = execution_result.task_id
-        # Staleness is decided before anything is written: the coordinator
-        # capability exposes the finalized execution material as a pure read,
-        # so a result claimed from another revision is refused without
-        # publishing a subject, and the refusal names the exact revisions.
-        candidate = self._candidate_material(execution_result)
+        # Staleness is decided before anything is written: the service reads
+        # the finalized execution material under the coordinator authority of
+        # the publication this decision precedes, so an unauthorized actor is
+        # refused first and a result claimed from another revision is refused
+        # without publishing a subject, naming the exact revisions.
+        candidate = self._candidate_material(execution_result, actor=actor)
         candidate_head = candidate["result"].exact_head_sha
         if candidate_head != execution_result.exact_head_sha:
             raise VerificationStaleError(
@@ -253,14 +254,14 @@ class VerificationRunner:
         verdict.validate_for(subject)
         return verdict
 
-    def _candidate_material(self, execution_result: WorkspaceResultV1) -> dict:
-        # The coordinator store exposes the finalized execution material as a
-        # pure read, so the head is decidable without publishing anything.
-        store = getattr(self.service, "semantic_store", None)
-        if store is None or not hasattr(store, "execution_material"):
-            raise ContractError("verification_candidate_unreadable")
-        material = store.execution_material(
-            execution_result.task_id, execution_result.workspace_result_digest
+    def _candidate_material(self, execution_result: WorkspaceResultV1, *, actor: Actor) -> dict:
+        # The service reads the candidate with the coordinator authority of
+        # the publication this decision precedes; the runner never reaches
+        # into the store behind the service's authorization.
+        material = self.service.semantic_candidate(
+            execution_result.task_id,
+            execution_result.workspace_result_digest,
+            actor=actor,
         )
         if not isinstance(material, dict) or not isinstance(
             material.get("result"), WorkspaceResultV1
