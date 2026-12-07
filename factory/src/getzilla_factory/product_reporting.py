@@ -316,6 +316,71 @@ def build_product_report(
     return report
 
 
+_STORE_CUT_FIELDS = frozenset({
+    "lifecycle", "attempts", "attempts_complete", "priced", "usage_observations",
+})
+_STORE_OBSERVATION_FIELDS = frozenset({"run_id", "cost_usd_micros", "token_units"})
+
+
+def build_product_report_from_store_cut(cut: Mapping[str, object]) -> dict:
+    """Compose the closed ProductReportV1 from a read-only store cut (GZDEV-274, 10933).
+
+    The cut is what the store read for one authorized product: the T02 lifecycle
+    projection, the declared attempt history, and the product's
+    ``factory.usage_observations`` rows. The wiring only reads: it sums the recorded
+    costs and token units, derives how many attempts have observations, and refuses an
+    inconsistent cut - observations outside the attempt history, or any observation
+    while no attempt is known - instead of reporting a known cost. The pricing policy
+    stays declared, never assumed: a subscription caller (no per-request price) passes
+    ``priced=False`` and the cost stays unknown while the report carries the actual
+    token units. Interventions and phase timing stay explicit unknowns until their
+    producers (T08-T14) exist.
+    """
+    if not isinstance(cut, Mapping) or set(cut) != _STORE_CUT_FIELDS:
+        raise ValueError("invalid store cut shape")
+    attempts = cut["attempts"]
+    if not isinstance(attempts, Sequence) or isinstance(attempts, (str, bytes)):
+        raise ValueError("invalid store cut shape")
+    for attempt in attempts:
+        if not isinstance(attempt, FactoryRunAttemptV1):
+            raise ValueError("invalid store cut attempts")
+    attempts_complete, priced = cut["attempts_complete"], cut["priced"]
+    if type(attempts_complete) is not bool or type(priced) is not bool:
+        raise ValueError("invalid store cut flags")
+    rows = cut["usage_observations"]
+    if not isinstance(rows, Sequence) or isinstance(rows, (str, bytes)):
+        raise ValueError("invalid store cut usage observations")
+    if rows and not attempts:
+        raise ValueError("inconsistent store cut: observations without attempts")
+
+    known_runs = {row.run.run_id for row in attempts}
+    observed_runs, subtotal, tokens = set(), 0, 0
+    for row in rows:
+        if not isinstance(row, Mapping) or set(row) != _STORE_OBSERVATION_FIELDS:
+            raise ValueError("invalid usage observation record")
+        run_id = row["run_id"]
+        cost, units = row["cost_usd_micros"], row["token_units"]
+        if not isinstance(run_id, str) or not run_id:
+            raise ValueError("invalid usage observation record")
+        if type(cost) is not int or cost < 0 or type(units) is not int or units < 0:
+            raise ValueError("invalid usage observation record")
+        if run_id not in known_runs:
+            raise ValueError("inconsistent store cut: observation outside the attempt history")
+        observed_runs.add(run_id)
+        subtotal += cost
+        tokens += units
+
+    report = build_product_report(
+        cut["lifecycle"], attempts,
+        attempts_complete=attempts_complete, priced=priced,
+        usage_observations=len(rows), observed_attempts=len(observed_runs),
+        usage_subtotal_micros=subtotal if rows else None,
+        usage_token_units=tokens if rows else None,
+    )
+    validate_product_report_v1(report)
+    return report
+
+
 def product_status_summary(report: Mapping[str, object]) -> dict:
     """Readable external status from the same record, without internal identifiers.
 
