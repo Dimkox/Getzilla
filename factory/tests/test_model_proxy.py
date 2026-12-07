@@ -216,6 +216,56 @@ class ProxyStartTests(TemporaryRoot):
         self.assertIn("model_proxy_client_host_repeated", journal.getvalue())
 
 
+class UsageJournalReadTests(TemporaryRoot):
+    def setUp(self):
+        super().setUp()
+        self.socket_path = self.private_directory() / "model.sock"
+        self.journal = usage_journal_path(self.socket_path)
+        self.marker = b'{"kind":"proxy_start"}\n'
+
+    def assert_unreadable(self, offset=0):
+        with self.assertRaisesRegex(ModelProxyError, "^model_usage_journal_unreadable$"):
+            read_usage_records(self.socket_path, offset)
+
+    def test_refuses_a_missing_journal_at_both_offsets(self):
+        self.assert_unreadable(0)
+        self.assert_unreadable(len(self.marker))
+
+    def test_refuses_an_os_error_opening_the_journal(self):
+        self.journal.write_bytes(self.marker)
+        with mock_patch.object(os, "open", side_effect=PermissionError("journal unavailable")):
+            self.assert_unreadable()
+
+    def test_refuses_a_journal_owned_by_another_user(self):
+        self.journal.write_bytes(self.marker)
+        real_fstat = os.fstat
+
+        def incorrect_owner(fd):
+            result = real_fstat(fd)
+            return os.stat_result((*result[:4], os.geteuid() + 1, *result[5:]))
+
+        with mock_patch.object(os, "fstat", side_effect=incorrect_owner):
+            self.assert_unreadable()
+
+    def test_refuses_a_nonregular_journal(self):
+        self.journal.mkdir()
+        self.assert_unreadable()
+
+    def test_refuses_a_journal_shorter_than_the_starting_offset(self):
+        self.journal.write_bytes(self.marker)
+        self.assert_unreadable(len(self.marker) + 1)
+
+    def test_refuses_an_offset_that_splits_a_record(self):
+        self.journal.write_bytes(self.marker)
+        self.assert_unreadable(1)
+
+    def test_refuses_malformed_and_partial_lines_after_valid_data(self):
+        for invalid in (b'{"kind":\n', b'{"kind":"proxy_start"}', b'\xff\n', b'{"usage":{},"complete":true}\n'):
+            with self.subTest(invalid=invalid):
+                self.journal.write_bytes(self.marker + invalid)
+                self.assert_unreadable(len(self.marker))
+
+
 class ProxyServeTests(TemporaryRoot):
     def setUp(self):
         super().setUp()

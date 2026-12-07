@@ -623,14 +623,13 @@ class LocalWriterDispatch:
         if model is not None:
             if self.proxy_lock is None:
                 raise LauncherError("model_proxy_lock_unavailable")
+            proxy_socket = self.proxy_lock.socket_path
             try:
                 self.proxy_lock.verify_current()
-            except ModelWriterError as exc:
+                # The initial offset separates old journal records from this writer's usage.
+                _, usage_offset = read_usage_records(proxy_socket, 0)
+            except (ModelWriterError, ModelProxyError) as exc:
                 raise LauncherError(str(exc)) from exc
-            # The usage facts of this run are the records that the proxy appends while the writer
-            # of this run is its only caller.
-            proxy_socket = self.proxy_lock.socket_path
-            _, usage_offset = read_usage_records(proxy_socket, 0)
         # The stages of the run follow the plan: the store completes a run only from the collecting stage.
         self.service.advance_execution(
             lease, packet_digest=packet.packet_digest, stage=ExecutionStage.RUNNING, actor=self.actor,
@@ -673,9 +672,9 @@ class LocalWriterDispatch:
             # answers carried while the writer of this run was the only caller of the proxy.
             try:
                 require_healthy_usage_journal(proxy_socket)
+                records, _ = read_usage_records(proxy_socket, usage_offset)
             except ModelProxyError as exc:
                 raise LauncherError(str(exc)) from exc
-            records, _ = read_usage_records(proxy_socket, usage_offset)
             model_usage = [0, 0, 0, 0, 0]
             for record in records:
                 fact = record.get("usage") or {}

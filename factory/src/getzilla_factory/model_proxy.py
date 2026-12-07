@@ -48,6 +48,8 @@ LISTEN_BACKLOG = 4
 ACCEPT_SECONDS = 0.5
 JOURNAL_CHECK_SECONDS = 2.0
 _PROXY_START_RECORD = {"kind": "proxy_start"}
+_USAGE_RECORD_FIELDS = {"received_at", "method", "path", "status", "usage", "complete"}
+_USAGE_TOKEN_FIELDS = {"input_tokens", "output_tokens", "reasoning_tokens", "cached_input_tokens", "cache_write_tokens"}
 # One request of the writer becomes one request of the proxy: the proxy rewrites the identity of
 # the caller, so its headers are never forwarded as they are.
 _FORBIDDEN_REQUEST_HEADERS = frozenset({
@@ -184,33 +186,48 @@ def read_usage_records(socket_path: Path, offset: int = 0) -> tuple[tuple[dict, 
     to the run that called between the two reads. A record carries the five token buckets of the
     answer and nothing else: no header, no body, no key of the API.
     """
-    path = usage_journal_path(socket_path)
+    # A running proxy always writes its initial marker. Open once and validate the same file
+    # descriptor used for the byte snapshot, even if the directory entry changes meanwhile.
+    def open_journal(path, flags):
+        return os.open(path, flags | os.O_NOFOLLOW | os.O_NONBLOCK)
+
     try:
-        info = path.lstat()
-        if not stat.S_ISREG(info.st_mode) or info.st_uid != os.geteuid() or info.st_size < offset:
-            return (), offset
-        descriptor = os.open(path, os.O_RDONLY)
-        with os.fdopen(descriptor, "r", encoding="utf-8") as stream:
-            stream.seek(offset)
-            data = stream.read()
-        after = info.st_size
-    except OSError:
-        return (), offset
-    records = []
-    for line in data.splitlines():
-        if not line.strip():
-            continue
-        try:
-            record = json.loads(line)
-        except ValueError:
-            continue
-        if not isinstance(record, dict):
-            continue
-        usage = record.get("usage")
-        if (record == _PROXY_START_RECORD or isinstance(usage, dict)
-                or ("usage" in record and usage is None and record.get("complete") is False)):
-            records.append(record)
-    return tuple(records), after
+        with open(usage_journal_path(socket_path), "rb", opener=open_journal) as stream:
+            info = os.fstat(stream.fileno())
+            if not stat.S_ISREG(info.st_mode) or info.st_uid != os.geteuid() or not 0 <= offset <= info.st_size:
+                raise ValueError("invalid journal file or offset")
+            if offset:
+                stream.seek(offset - 1)
+                if stream.read(1) != b"\n":
+                    raise ValueError("journal offset splits a record")
+            records = []
+            remaining = info.st_size - offset
+            while remaining:
+                line = stream.readline(remaining)
+                if not line.endswith(b"\n"):
+                    raise ValueError("partial journal record")
+                records.append(_decode_usage_record(line))
+                remaining -= len(line)
+            return tuple(records), info.st_size
+    except (OSError, ValueError) as exc:
+        raise ModelProxyError("model_usage_journal_unreadable") from exc
+
+
+def _decode_usage_record(line: bytes) -> dict:
+    record = json.loads(line.decode("utf-8"))
+    if record == _PROXY_START_RECORD:
+        return record
+    if (not isinstance(record, dict) or set(record) != _USAGE_RECORD_FIELDS
+            or type(record["complete"]) is not bool or type(record["status"]) is not int
+            or any(not isinstance(record[field], str) for field in ("received_at", "method", "path"))):
+        raise ValueError("invalid usage record")
+    usage = record["usage"]
+    if usage is None and record["complete"] is False:
+        return record
+    if (not isinstance(usage, dict) or set(usage) != _USAGE_TOKEN_FIELDS
+            or any(type(tokens) is not int or tokens < 0 for tokens in usage.values())):
+        raise ValueError("invalid usage counts")
+    return record
 
 
 def require_healthy_usage_journal(socket_path: Path) -> None:

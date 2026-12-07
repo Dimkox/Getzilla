@@ -1176,6 +1176,7 @@ class ModelUsageTests(TemporaryRoot):
         self.admit = Mock()
         self.renew = Mock(return_value=LEASE)
         self.journal = usage_journal_path(self.profile.model.proxy_socket)
+        self.journal.write_text('{"kind":"proxy_start"}\n', encoding="utf-8")
 
     def dispatch(self, *, journal_records=(), during_run=None, verify_live_proxy=False, **changes):
         # The proxy of the real run appends its usage facts while the writer of this run is its
@@ -1358,6 +1359,27 @@ class ModelUsageTests(TemporaryRoot):
         dispatch = self.dispatch(journal_records=[complete, {"kind": "proxy_start"}])
         dispatch(EXECUTION, PACKET, self.renew)
         self.assertEqual(dispatch.last_error, "LauncherError: model_writer_usage_unavailable")
+        self.admit.assert_not_called()
+        self.assertFalse(any(call[0] == "commit_execution_proposal" for call in self.service.method_calls))
+
+    def test_an_unreadable_initial_journal_refuses_before_building_the_writer(self):
+        self.journal.unlink()
+        dispatch = self.dispatch()
+        dispatch(EXECUTION, PACKET, self.renew)
+        self.assertEqual(dispatch.last_error, "LauncherError: model_usage_journal_unreadable")
+        dispatch.writer_port.assert_not_called()
+        self.admit.assert_not_called()
+
+    def test_an_unreadable_final_journal_refuses_even_with_valid_usage(self):
+        complete = self.record(input_tokens=11, output_tokens=7)
+
+        def corrupt_window():
+            with self.journal.open("ab") as stream:
+                stream.write(b'{"kind":\n')
+
+        dispatch = self.dispatch(journal_records=[complete], during_run=corrupt_window)
+        dispatch(EXECUTION, PACKET, self.renew)
+        self.assertEqual(dispatch.last_error, "LauncherError: model_usage_journal_unreadable")
         self.admit.assert_not_called()
         self.assertFalse(any(call[0] == "commit_execution_proposal" for call in self.service.method_calls))
 
