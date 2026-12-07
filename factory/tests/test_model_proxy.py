@@ -216,6 +216,20 @@ class ProxyStartTests(TemporaryRoot):
         self.assertIn("model_proxy_client_host_repeated", journal.getvalue())
 
 
+class UsageDecodeTests(unittest.TestCase):
+    def test_upstream_decoder_recursion_makes_usage_unparseable(self):
+        with mock_patch.object(json, "loads", side_effect=RecursionError("decoder nesting")):
+            self.assertIsNone(ModelProxy._usage_fact(b"{}"))
+
+    def test_health_response_decoder_recursion_has_a_stable_refusal(self):
+        with mock_patch("getzilla_factory.model_proxy.httpx.Client") as client:
+            response = client.return_value.__enter__.return_value.options.return_value
+            response.status_code = 403
+            response.json.side_effect = RecursionError("decoder nesting")
+            with self.assertRaisesRegex(ModelProxyError, "^model_proxy_usage_journal_failed$"):
+                require_healthy_usage_journal(Path("fixture.sock"))
+
+
 class UsageJournalReadTests(TemporaryRoot):
     def setUp(self):
         super().setUp()
@@ -264,6 +278,11 @@ class UsageJournalReadTests(TemporaryRoot):
             with self.subTest(invalid=invalid):
                 self.journal.write_bytes(self.marker + invalid)
                 self.assert_unreadable(len(self.marker))
+
+    def test_refuses_journal_decoder_recursion_with_a_stable_error(self):
+        self.journal.write_bytes(self.marker)
+        with mock_patch.object(json, "loads", side_effect=RecursionError("decoder nesting")):
+            self.assert_unreadable()
 
 
 class ProxyServeTests(TemporaryRoot):

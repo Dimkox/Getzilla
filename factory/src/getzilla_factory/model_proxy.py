@@ -209,7 +209,7 @@ def read_usage_records(socket_path: Path, offset: int = 0) -> tuple[tuple[dict, 
                 records.append(_decode_usage_record(line))
                 remaining -= len(line)
             return tuple(records), info.st_size
-    except (OSError, ValueError) as exc:
+    except (OSError, ValueError, RecursionError) as exc:
         raise ModelProxyError("model_usage_journal_unreadable") from exc
 
 
@@ -243,7 +243,7 @@ def require_healthy_usage_journal(socket_path: Path) -> None:
                 {"error": {"code": "model_proxy_not_allowed"}},
             ):
                 return
-    except (httpx.HTTPError, ValueError):
+    except (httpx.HTTPError, ValueError, RecursionError):
         pass
     raise ModelProxyError("model_proxy_usage_journal_failed")
 
@@ -422,7 +422,7 @@ class ModelProxy:
         """
         try:
             answer = json.loads(payload)
-        except ValueError:
+        except (ValueError, RecursionError):
             return None
         usage = answer.get("usage") if isinstance(answer, dict) else None
         if not isinstance(usage, dict):
