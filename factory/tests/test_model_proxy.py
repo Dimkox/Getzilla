@@ -1,4 +1,5 @@
 """The local egress proxy of the model: one allowed host, the key stays with the proxy."""
+import contextlib
 import json
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
@@ -277,6 +278,72 @@ class ProxyServeTests(TemporaryRoot):
         self.assertEqual([call["path"] for call in self.upstream.calls],
                          ["/v1/chat/completions", "/v1/models"])
         self.assertEqual(len(self.upstream.calls), 2)
+
+    def test_the_proxy_keeps_serving_after_a_per_request_failure(self):
+        from unittest.mock import patch as mock_patch
+
+        self.start_proxy(self.proxy(socket_path=self.socket_path, upstream=f"http://{self.upstream.authority}",
+                                    allowed=("POST /v1/chat/completions",)))
+        # Any per-request escape (a bug or a hostile shape beyond the closed handling) must not
+        # kill the listener: the writer of a running model has no other egress.
+        with mock_patch.object(ModelProxy, "_serve_connection", side_effect=ValueError("boom")):
+            with self.assertRaises(OSError):
+                unix_request(self.socket_path, "/v1/chat/completions", authority=self.upstream.authority)
+        raw = unix_request(self.socket_path, "/v1/chat/completions", authority=self.upstream.authority)
+        self.assertEqual(split_response(raw)[0], 200)
+        self.assertEqual(len(self.upstream.calls), 1)
+
+    def test_the_proxy_keeps_serving_after_hostile_and_malformed_connections(self):
+        self.start_proxy(self.proxy(socket_path=self.socket_path, upstream=f"http://{self.upstream.authority}",
+                                    allowed=("POST /v1/chat/completions",)))
+
+        def hostile_connection(shape, timeout=10):
+            connection = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            connection.settimeout(timeout)
+            try:
+                connection.connect(str(self.socket_path))
+                if shape is None:
+                    return
+                connection.sendall(shape)
+                chunks = bytearray()
+                while True:
+                    block = connection.recv(65536)
+                    if not block:
+                        return
+                    chunks += block
+            finally:
+                connection.close()
+
+        # Every hostile shape is refused or dropped: the proxy never treats unknown bytes as a
+        # request, never forwards without an allow rule, and keeps the listener alive.
+        with self.suppress_hostile():
+            hostile_connection(None)                                       # connect and close: no data
+            hostile_connection(b"garbage without any http structure" + b"\n")
+            hostile_connection(b"GET /v1/chat/completions" + b"\r\n")            # no Host, no Content-Length
+            hostile_connection(b"POST /v1/chat/completions HTTP/1.1" + b"\r\nHost: 127.0.0.1:not-a-port"
+                               + b"\r\nContent-Length: 0" + b"\r\n\r\n")
+            hostile_connection(b"POST /v1/chat/completions HTTP/1.1" + b"\r\nHost: 127.0.0.1"
+                               + b"\r\nContent-Length: 0" + b"\r\n"
+                               + b"POST /v1/embeddings HTTP/1.1" + b"\r\nHost: 127.0.0.1"
+                               + b"\r\nContent-Length: 0" + b"\r\n\r\n")
+            head = "POST /v1/chat/completions HTTP/1.1" + b"\r\n" + b"".join(
+                ("X-Pad-%d: %0128d" % (index, index)).encode() + b"\r\n" for index in range(128)) \
+                + b"Content-Length: 0" + b"\r\n\r\n"
+            hostile_connection(head)                              # oversized request head (>32 KiB)
+        # After every hostile shape the proxy still serves the allowed request, and the upstream
+        # saw exactly the requests of the allow list.
+        raw = unix_request(self.socket_path, "/v1/chat/completions", authority=self.upstream.authority)
+        self.assertEqual(split_response(raw)[0], 200)
+        self.assertEqual([call["path"] for call in self.upstream.calls], ["/v1/chat/completions"])
+
+    @contextlib.contextmanager
+    def suppress_hostile(self):
+        """A hostile connection is dropped, refused, or the proxy waits for a complete request:
+        any client-side outcome is acceptable, so long as the listener keeps serving."""
+        try:
+            yield
+        except (OSError, TimeoutError):
+            pass
 
     def test_an_oversized_response_is_refused(self):
         big = FakeUpstream(payload=b"x" * 4096)

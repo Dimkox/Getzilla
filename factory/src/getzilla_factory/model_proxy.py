@@ -25,6 +25,7 @@ import socket
 import stat
 import sys
 import threading
+import time
 from urllib.parse import urlsplit
 
 import httpx
@@ -180,10 +181,23 @@ class ModelProxy:
                         connection, _ = listener.accept()
                     except (TimeoutError, socket.timeout):
                         continue
+                    except OSError:
+                        # Transient accept failures (fd pressure, aborted peers) must not kill the
+                        # only egress of a running model writer: back off and keep serving.
+                        if stop is not None and stop.is_set():
+                            break
+                        time.sleep(ACCEPT_SECONDS)
+                        continue
                     with connection:
                         connection.settimeout(CONNECTION_SECONDS)
-                        with contextlib.suppress(OSError):
+                        try:
                             self._serve_connection(connection, client)
+                        except Exception:
+                            # One malformed or hostile request gets a bounded refusal, and the
+                            # proxy keeps serving the next connection: the egress of a running
+                            # model writer never dies on a single request.
+                            with contextlib.suppress(OSError):
+                                self._reply_error(connection, 400, "model_proxy_request_invalid")
             finally:
                 if owned:
                     client.close()
