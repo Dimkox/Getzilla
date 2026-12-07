@@ -19,6 +19,7 @@ import threading
 import time
 from typing import TYPE_CHECKING
 
+from ._payload_engine import PayloadError, redact
 from .contracts import canonical_digest
 from .execution_contracts import TaskPacketV1
 from .workspace import WorkspaceSnapshotV1
@@ -38,6 +39,53 @@ class LocalWriterResult:
     report: Path
     workspace: Path
     run_identity: tuple[int, int]
+    # The exact failure of the check that failed the run: which command, its return code and a
+    # masked tail of its output. None for a run whose checks did not fail.
+    failure_detail: str | None = None
+
+
+# A failed check keeps a bounded, masked tail of its log: the exact error reaches the journal of the
+# worker and the report of the run, and the full output stays in the log of the phase until the
+# release of the run directory.
+MAX_CHECK_TAIL_BYTES = 8192
+MAX_FAILURE_DETAIL_CHARS = 2000
+_POSTGRES_URI = re.compile(r"(?i)\bpostgres(?:ql)?://[^\s'\"<>]+")
+_PATH_CANDIDATE = re.compile(r"/[^\s'\"<>]{1,1024}")
+_SENSITIVE_PATH = re.compile(
+    r"(?i).*?(?:token|secret|credential|password|passwd|id_rsa|\.ssh|\.netrc|\.aws|\.gnupg|\.kube).*")
+
+
+def _mask_secrets(value: str) -> str:
+    """Mask the database URIs and the secret-bearing paths of a check output.
+
+    The tail of a failed check leaves the run directory for the journal and the run report, so a
+    database URI and a path that names a token, a key or a credential leave as ``[REDACTED]``.
+    """
+    def replace_path(match: re.Match) -> str:
+        path = match.group(0)
+        if any(_SENSITIVE_PATH.fullmatch(segment) for segment in path.split("/") if segment):
+            return "[REDACTED]"
+        return path
+
+    return _PATH_CANDIDATE.sub(replace_path, _POSTGRES_URI.sub("[REDACTED]", value))
+
+
+def _mask_text(value: str) -> str:
+    """Apply the mask of the paths and the established payload redaction, or give nothing up."""
+    try:
+        return redact(_mask_secrets(value), MAX_CHECK_TAIL_BYTES)
+    except PayloadError:
+        return "[REDACTED]"
+
+
+def _failure_detail(index: int, failure: dict) -> str:
+    """One bounded line for the journal and the report: which command failed and what it printed."""
+    detail = f"check {index} ({' '.join(failure['command'])}) returned {failure['returncode']}"
+    tail = failure.get('tail') or ''
+    remaining = MAX_FAILURE_DETAIL_CHARS - len(detail) - len('; output:\n')
+    if tail and remaining > 0:
+        detail += '; output:\n' + tail[-remaining:]
+    return detail[:MAX_FAILURE_DETAIL_CHARS]
 
 
 class WriterStop:
@@ -192,11 +240,45 @@ class LocalWriter:
             result['stop_reason'] = stop_reason
         return result
 
-    def run(self, packet: TaskPacketV1, prompt: str, stop: WriterStop | None = None) -> LocalWriterResult:
+    @staticmethod
+    def _check_failure(run: Path, index: int, command: tuple, invocation: dict) -> dict:
+        """The exact failure of one check: the command, its return code and a masked tail of its log.
+
+        The report keeps a bounded tail; the full output stays in the log of the phase until the run
+        directory is released. A database URI and a secret-bearing path are masked before anything
+        leaves the run directory.
+        """
+        record = {'command': [_mask_text(part) for part in command],
+                  'returncode': invocation['returncode']}
+        if invocation['status'] != 'completed':
+            record['status'] = invocation['status']
+            return record
+        try:
+            raw = (run / invocation['log']).read_bytes()
+        except (OSError, KeyError):
+            record['tail'] = ''
+            return record
+        tail = raw[-MAX_CHECK_TAIL_BYTES:].decode('utf-8', 'replace')
+        record['tail'] = _mask_text(tail)
+        return record
+
+    def run(self, packet: TaskPacketV1, prompt: str, stop: WriterStop | None = None,
+            parent_results: tuple[dict, ...] = ()) -> LocalWriterResult:
+        """Run the writer for one packet.
+
+        ``parent_results`` carries the exact task and run of the accepted results behind the node,
+        as the acceptance proof of the store names them. The writer command reads them from the task
+        file of the run: the result ref of that run and no other satisfies the node, never a fresher
+        run of the same parent task and never the ref of a preflight.
+        """
         if os.name != 'posix' or packet.role != 'writer':
             raise ValueError('a Linux/POSIX writer packet is required')
         if not prompt or len(prompt.encode()) > 262144:
             raise ValueError('task prompt must contain at most 256 KiB')
+        if not isinstance(parent_results, tuple) or any(
+                not isinstance(item, dict) or set(item) != {'task_id', 'run_id', 'fence', 'result_digest'}
+                for item in parent_results):
+            raise ValueError('parent results must name the task, the run, the fence and the result digest')
         expected = packet.authority.exact_head_sha
         if self._git(self.repository, 'rev-parse', expected + '^{commit}').decode().strip() != expected:
             raise ValueError('packet source commit unavailable')
@@ -228,18 +310,21 @@ class LocalWriter:
                         or saved['command_digest'] != command_digest):
                     raise ValueError('run identity already belongs to another task input')
                 return LocalWriterResult(saved['status'], packet.packet_digest, expected,
-                                         saved['result_head_sha'], patch, report, workspace, run_identity)
+                                         saved['result_head_sha'], patch, report, workspace, run_identity,
+                                         saved.get('failure_detail'))
             if workspace.exists():
                 raise ValueError('interrupted run requires recovery; not executing twice')
             deadline = time.monotonic() + packet.limits.wall_seconds
             self._git(self.repository, 'worktree', 'add', '--detach', str(workspace), expected)
             (run / 'home').mkdir(mode=0o700)
             task = run / 'task.json'
-            self._save(task, {'packet': packet.to_dict(), 'prompt': prompt})
+            self._save(task, {'packet': packet.to_dict(), 'prompt': prompt,
+                              'parent_results': list(parent_results)})
             with task.open('rb') as source:
                 invocation = self._process(self.command, workspace, run, 'writer', packet, deadline, stop, source)
             checks = []
             status = 'writer_failed'
+            failure_detail = None
             if invocation['status'] == 'stopped':
                 status = 'stopped'
             elif invocation['returncode'] == 0 and invocation['status'] == 'completed':
@@ -252,6 +337,9 @@ class LocalWriter:
                         break
                     if result['returncode'] != 0 or result['status'] != 'completed':
                         status = 'checks_failed'
+                        failure = self._check_failure(run, index, command, result)
+                        result['failure'] = failure
+                        failure_detail = _failure_detail(index, failure)
                         break
             stop_reason = invocation.get('stop_reason')
             if stop_reason is None:
@@ -301,9 +389,12 @@ class LocalWriter:
                      'workspace_snapshot': snapshot.to_dict()}
             if stop_reason is not None:
                 saved['stop_reason'] = stop_reason
+            if failure_detail is not None:
+                saved['failure_detail'] = failure_detail
             self._save(report, saved)
             return LocalWriterResult(
-                status, packet.packet_digest, expected, result_head, patch, report, workspace, run_identity
+                status, packet.packet_digest, expected, result_head, patch, report, workspace, run_identity,
+                failure_detail,
             )
         finally:
             os.close(lock)

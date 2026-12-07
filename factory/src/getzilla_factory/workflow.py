@@ -26,6 +26,44 @@ def root_workflow_publication_key(task_id):
     return canonical_digest({'action': 'workflow.publish/v1', 'root_task_id': task_id})
 
 
+_PROOF_FIELDS = ('run_id', 'fence', 'result_digest')
+
+
+def parent_results(context, node_key):
+    """The exact task and run of the accepted results that one node depends on.
+
+    The acceptance of a workflow prerequisite carries the proof of the store: the exact run that was
+    accepted, with its fence and result digest. The parent results of a node packet are derived from
+    that proof alone. A search over the result refs of the repository by freshness would bind the run
+    to any newer result of the same parent task, including the refs of a preflight. A context that
+    carries no native graph structures yields no parents; a ready node whose dependency lost its
+    proof is an integrity failure, not a fallback.
+    """
+    graph = context.get('graph') if isinstance(context, Mapping) else None
+    bindings = context.get('factory_bindings') if isinstance(context, Mapping) else None
+    evidence = context.get('dependency_evidence') if isinstance(context, Mapping) else None
+    tasks = graph.get('tasks') if isinstance(graph, Mapping) else None
+    if not (isinstance(tasks, list) and isinstance(bindings, Mapping) and isinstance(evidence, Mapping)):
+        return ()
+    node = next((task for task in tasks if isinstance(task, Mapping) and task.get('key') == node_key), None)
+    if node is None:
+        return ()
+    keys = {task['task_id']: task['key'] for task in tasks if isinstance(task, Mapping)}
+    parents = []
+    for dependency in node.get('depends_on', []):
+        accepted = evidence.get(keys.get(dependency))
+        if not isinstance(accepted, Mapping):
+            raise WorkflowRejected('parent-result-unavailable')
+        proof = accepted.get('evidence')
+        if (not isinstance(proof, Mapping) or any(name not in proof for name in _PROOF_FIELDS)
+                or not isinstance(accepted.get('factory_task_id'), str)
+                or not accepted.get('factory_task_id')):
+            raise WorkflowRejected('parent-result-unavailable')
+        parents.append(dict(task_id=accepted['factory_task_id'], run_id=str(proof['run_id']),
+                            fence=proof['fence'], result_digest=str(proof['result_digest'])))
+    return tuple(sorted(parents, key=lambda item: (item['task_id'], item['run_id'])))
+
+
 OBSERVED_AUTHORITY = frozenset({'observed_at', 'check_name', 'exact_head_sha'})
 EXCEPTION_AUTHORITY = frozenset({'bootstrap_exception', 'issuer', 'scope', 'expires_at'})
 
@@ -175,6 +213,30 @@ class WorkflowBoundary:
     def ready(self, cursor):
         state, nodes = self._snapshot(cursor)
         return self._ready(state, nodes)
+
+    def parent_results(self, cursor, task_id, owner):
+        """The exact accepted results behind the node that one factory task is bound to.
+
+        The acceptance proof of the store names the run that was accepted for every dependency of
+        the node, so the launcher verifies the result ref of that run and no other: a fresher run of
+        the same parent task and the ref of a preflight never satisfy it. A task outside the graph
+        has no parent results; a node that is not ready under the current proof fails closed. A
+        bound node with dependencies must name one parent per dependency: a context that lost the
+        graph structures must never shrink the parents to zero silently.
+        """
+        state, nodes = self._snapshot(cursor)
+        if state['owner'] != owner:
+            raise WorkflowRejected('owner')
+        key = next((name for name, value in state['bindings'].items() if value == str(task_id)), None)
+        if key is None:
+            return ()
+        readiness = self._ready(state, nodes)
+        if key not in readiness['ready']:
+            raise WorkflowRejected(','.join(readiness['blocked'].get(key, ['node-unavailable'])))
+        parents = parent_results(state['context'], key)
+        if len(parents) < len(nodes[key].get('depends_on', [])):
+            raise WorkflowRejected('parent-result-unavailable')
+        return parents
 
     def candidate(self, cursor, key):
         state, nodes = self._snapshot(cursor)

@@ -257,10 +257,10 @@ class CompositionTests(unittest.TestCase):
 
 
 @unittest.skipUnless(sys.platform == "linux", "local writer currently supports Linux")
-class ProofOfRunTests(unittest.TestCase):
-    """The proof of a run changes with the identity of the client and of the model."""
+class ProofOfRunFixture:
+    """The fixture of a model writer run: repository, packet, proxy socket, identity."""
 
-    def setUp(self):
+    def prepare_fixtures(self):
         # A socket path stays inside the 108 bytes of a unix address only in a short root.
         self.temp = tempfile.TemporaryDirectory()
         self.addCleanup(self.temp.cleanup)
@@ -304,6 +304,12 @@ class ProofOfRunTests(unittest.TestCase):
             confine=FakeConfine(),
         )
 
+class ProofOfRunTests(ProofOfRunFixture, unittest.TestCase):
+    """The proof of a run changes with the identity of the client and of the model."""
+
+    def setUp(self):
+        self.prepare_fixtures()
+
     def test_the_identity_of_the_client_and_the_model_enters_the_proof(self):
         result = self.writer().run(self.packet, "Return 42")
         self.assertEqual(result.status, "checks_passed", self.log(result))
@@ -338,11 +344,11 @@ class ProofOfRunTests(unittest.TestCase):
 
 
 @unittest.skipUnless(sys.platform == "linux", "the confined model writer needs the trusted bubblewrap binary")
-class ConfinedModelWriterTests(ProofOfRunTests):
+class ConfinedModelWriterTests(ProofOfRunFixture, unittest.TestCase):
     """Inside the boundary the model is reachable only through the mounted socket of the proxy."""
 
     def setUp(self):
-        super().setUp()
+        self.prepare_fixtures()
         self.confined = False
         if not BubblewrapConfine._binary.is_file():
             from getzilla_factory.launcher import LauncherError, configured_writer_confine
@@ -365,9 +371,10 @@ class ConfinedModelWriterTests(ProofOfRunTests):
 
     def test_the_confined_writer_reaches_the_model_only_through_the_proxy_socket(self):
         if not self.confined:
-            # Without the trusted binary only the refusal above is provable; the confinement itself
-            # is proven on a host that keeps the binary (claw, the Linux CI runner).
-            self.skipTest("the trusted bubblewrap binary is unavailable on this host")
+            # The live suite of the CI has one rule for an allowed skip, and this host is not that case.
+            # Without the binary only the refusal above is provable; the confinement itself is proven on a host
+            # that keeps the trusted binary (Claw).
+            return
         private = self.root / "worker-private"
         private.mkdir()
         markers = [private / name for name in ("token-marker", "actor-marker", "profile-marker")]

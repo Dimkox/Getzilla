@@ -32,10 +32,11 @@ from .execution_contracts import ExecutionSelectionV1, TaskPacketV1
 from .local_writer import LocalWriter, WriterStop, local_result_envelope
 from .model_writer import ModelWriterError, ModelWriterProfile, local_model_writer
 from .model_proxy import read_usage_records
-from .models import Actor, ExecutionGrant, ExecutionStage, LeaseGrant
+from .models import Actor, ExecutionGrant, ExecutionStage, FailureClass, LeaseGrant
 from .pricing import PriceTableV1, price_table_digest
 from .protocol import PROTOCOL_VERSION_V2
 from .settings import FactorySettings, SettingsError, read_private_file, read_token_file
+from .store import StoreError
 from .workspace import (
     TrustedGitBroker,
     TrustedWorkspaceBroker,
@@ -560,11 +561,53 @@ class LocalWriterDispatch:
                 stop.request("cancelled")
                 return
 
+    def _require_parent_results(self, grant: LeaseGrant, parents) -> None:
+        """A node runs only when the exact result ref of every accepted parent result exists.
+
+        The parent results come from the acceptance proof of the locked graph boundary: the task and
+        the run that were accepted. The ref of that run alone is verified in the repository; an older
+        or a newer result of the same parent task and the ref of a preflight never satisfy the run.
+        A missing ref terminates the claimed run at once as an infrastructure failure whose
+        diagnostic names the task and the run of the missing parent (variant B of the review): the
+        writer never starts on an unverified parent, the lease is not burned waiting for recovery,
+        and the reason reaches the run report, not only the journal. The refusal happens before any
+        stage advances.
+        """
+        missing = []
+        for parent in parents:
+            ref = result_ref(parent["task_id"], parent["run_id"])
+            try:
+                _git(self.profile.repository_root, "rev-parse", "--verify", "-q", ref)
+            except (OSError, subprocess.SubprocessError):
+                missing.append(parent)
+        if not missing:
+            return
+        diagnostic = "parent_result_unavailable: " + "; ".join(
+            f"task {parent['task_id']} run {parent['run_id']}" for parent in missing)
+        self._release_run_failed(grant.lease, FailureClass.PROVIDER_TRANSPORT_UNAVAILABLE, diagnostic[:500])
+        raise LauncherError("parent_result_unavailable")
+
+    def _release_run_failed(self, lease: LeaseGrant, failure: FailureClass, diagnostic: str) -> None:
+        """Terminate the claimed run as an infrastructure failure with its exact reason."""
+        self.service.release(
+            lease, outcome=failure, actor=self.actor, now=datetime.now(timezone.utc), diagnostic=diagnostic,
+        )
+
     def _dispatch(self, grant: ExecutionGrant, packet: TaskPacketV1, renew: Callable[[], LeaseGrant],
                   stop_event: threading.Event | None = None):
         lease = grant.lease
         command = str(uuid4())
         handle = WorkspaceHandle(packet.task_id, packet.run_id, packet.workspace_handle)
+        try:
+            parents = self.service.execution_parent_results(grant, actor=self.actor) or ()
+        except StoreError as exc:
+            # The derivation refused: the graph does not hold the node ready under its proof. The
+            # store owns the refusal, so the failure class is the store's, and the run terminates
+            # at once instead of waiting for recovery on a lease that nothing uses.
+            diagnostic = str(exc)[:500]
+            self._release_run_failed(grant.lease, FailureClass.DATABASE_UNAVAILABLE, diagnostic)
+            raise LauncherError(diagnostic) from exc
+        self._require_parent_results(grant, parents)
         model = self.profile.model
         usage_offset = 0
         if model is not None:
@@ -587,7 +630,7 @@ class LocalWriterDispatch:
         try:
             with _Pulse(renew, renewal_seconds(lease, self.pulse_seconds), stop=stop) as pulse:
                 writer = self.writer_port(self.profile, self.confine)
-                result = writer.run(packet, self.profile.prompt, stop=stop)
+                result = writer.run(packet, self.profile.prompt, stop=stop, parent_results=parents)
         except Exception:
             if stop.triggered:
                 # A stopped writer keeps its worktree: the janitor moves the run to quarantine, and
@@ -602,6 +645,11 @@ class LocalWriterDispatch:
             # The run ended because of an outside stop: the result is never offered to Factory.
             self.janitor.release(handle, timeout_seconds=RELEASE_TIMEOUT_SECONDS)
             raise LauncherError("writer_stopped_" + (stop.reason or "cancelled"))
+        if result.status == "checks_failed" and result.failure_detail:
+            # The exact error of the failed check reaches the journal here and the report of the run
+            # below: the log of the phase does not survive the release of the run directory.
+            print(f"factory worker: run {packet.run_id} failed checks: {result.failure_detail}",
+                  file=sys.stderr)
         model_usage = None
         if model is not None:
             # The usage of a model run is the fact of the proxy: the buckets that the upstream
@@ -710,13 +758,16 @@ class LocalWriterDispatch:
             )
             lease = renew()
             passed = envelope.outcome == "allow"
+            diagnostic = f"local writer result {envelope.reason_code}"
+            if result.failure_detail:
+                diagnostic += f": {result.failure_detail}"
             self.service.commit_execution_proposal(
                 lease,
                 packet_digest=packet.packet_digest,
                 sequence=2,
                 event_type="run.completed" if passed else "run.failed",
                 payload=({"summary": "local writer checks passed"} if passed else
-                         {"failure_class": "validation", "diagnostic": f"local writer result {envelope.reason_code}"}),
+                         {"failure_class": "validation", "diagnostic": diagnostic}),
                 actor=self.actor,
                 idempotency_key=canonical_digest({"command": command, "phase": "proposal"}),
                 correlation_id=command,
@@ -828,8 +879,9 @@ def worker_from_environment() -> WorkerProcess:
         profile.checks, profile.prompt, profile.policy_version, model=profile.model,
     )
     # The composition of the writer happens before the store and before any cycle: a provider with
-    # a model refuses here, so the unit never comes up and never claims a task it would drop.
-    writer_port = default_writer_port(profile, confine)
+    # a model refuses here, so the unit never comes up and never claims a task it would drop. The
+    # dispatch holds the factory itself: every run builds its own writer when it claims.
+    default_writer_port(profile, confine)
     try:
         store = PostgresFactoryStore(
             settings.database_url, workflow_root=Path(workflow_root), workflow_repository=settings.worker_repository,
@@ -860,7 +912,7 @@ def worker_from_environment() -> WorkerProcess:
     dispatch = LocalWriterDispatch(
         service, actor=worker, profile=profile, runtime=runtime, admit=ResultPoster(client, token),
         pulse_seconds=max(1.0, settings.worker_lease_seconds / 3), janitor=janitor, confine=confine,
-        writer_port=writer_port,
+        writer_port=default_writer_port,
     )
     return compose_worker_from_environment(
         settings, service, actors=actors, dispatch=dispatch, workspace_releaser=janitor,

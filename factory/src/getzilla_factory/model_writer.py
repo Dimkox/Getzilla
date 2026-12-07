@@ -197,8 +197,10 @@ class LocalModelWriter:
         """The extra identity of the run: the client, the model and the operating system."""
         return self._writer.identity_extra
 
-    def run(self, packet, prompt: str, stop: WriterStop | None = None) -> LocalWriterResult:
-        return self._writer.run(packet, prompt, stop=stop)
+    def run(self, packet, prompt: str, stop: WriterStop | None = None,
+            parent_results: tuple[dict, ...] = ()) -> LocalWriterResult:
+        # The model writer starts on the same verified parents as the writer without a model.
+        return self._writer.run(packet, prompt, stop=stop, parent_results=parent_results)
 
 
 def local_model_writer(*, repository: Path, runtime: Path, checks: tuple[tuple[str, ...], ...],

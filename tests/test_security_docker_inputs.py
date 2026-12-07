@@ -70,7 +70,9 @@ class DockerInputControls(unittest.TestCase):
 
     def test_original_oci_and_docker_manifest_and_complete_list(self):
         for kind in ('oci', 'manifest', 'list'):
-            with self.subTest(kind=kind), tempfile.TemporaryDirectory(dir=ROOT / '.getzilla/runtime') as directory:
+            # Outside the checkout so the repository inventory never walks this fixture
+            # (same mechanism as test_architecture_comparison_selection.py).
+            with self.subTest(kind=kind), tempfile.TemporaryDirectory() as directory:
                 root = Path(directory)
                 catalog, inventory, profile, config, _ = owned_layout(root / 'layout', kind)
                 with oci.import_layouts(catalog, inventory, profile, root) as images:
@@ -81,7 +83,7 @@ class DockerInputControls(unittest.TestCase):
 
     def test_foreign_url_and_corrupt_layer_remain_refusals(self):
         for failure in ('foreign-url', 'corrupt', 'unknown-media', 'schema1'):
-            with self.subTest(failure=failure), tempfile.TemporaryDirectory(dir=ROOT / '.getzilla/runtime') as directory:
+            with self.subTest(failure=failure), tempfile.TemporaryDirectory() as directory:
                 root = Path(directory)
                 catalog, inventory, profile, _, layer = owned_layout(root / 'layout', 'manifest',
                     foreign=failure == 'foreign-url', layer_media='application/vnd.docker.image.rootfs.foreign.diff.tar.gzip'

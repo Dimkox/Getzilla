@@ -738,6 +738,232 @@ class ExecutionPersistencePostgresTests(unittest.TestCase):
         with self.assertRaisesRegex(WorkflowRejected, 'owner'):
             claim(winner_key)
 
+    def test_execution_parent_results_select_the_exact_accepted_run(self):
+        """The derivation of node b names exactly the accepted run R1 of node a. A preflight ref and
+        a fresher unaccepted run never satisfy the node: without R1's ref the leased run of b
+        terminates at once with the infrastructure refusal of the review."""
+        from copy import deepcopy
+        from pathlib import Path
+        import psycopg
+        import subprocess
+        import tempfile
+        from psycopg import sql
+        from psycopg.conninfo import make_conninfo
+
+        from factory.tests.test_launcher import profile_data, write_profile
+        from factory.tests.test_workflow_claim import NativeBoundaryTests
+        from getzilla_factory.admin import (
+            provision_semantic_adjudicator_login,
+            provision_semantic_coordinator_login,
+            provision_semantic_validator_login,
+        )
+        from getzilla_factory.launcher import (
+            LocalWriterDispatch,
+            ResultPoster,
+            WorkspaceJanitor,
+            compose_trusted_runtime,
+            load_worker_profile,
+        )
+        from getzilla_factory.semantic_adjudication import adjudicate
+        from getzilla_factory.semantic_contracts import SemanticCoverageV1, ValidatorIdentityV1
+        from getzilla_factory.store import (
+            PostgresSemanticAdjudicatorStore,
+            PostgresSemanticCoordinatorStore,
+            PostgresSemanticValidatorStore,
+        )
+        from getzilla_factory.worker import WORKER_SCOPES
+        from getzilla_factory.workflow import NativeWorkflowBoundary, WorkflowRejected
+
+        def git(repository, *arguments):
+            done = subprocess.run(["git", "-C", str(repository), *arguments], capture_output=True)
+            if done.returncode != 0:
+                raise AssertionError(done.stderr.decode())
+            return done.stdout.decode().strip()
+
+        fixture = NativeBoundaryTests()
+        fixture.setUp()
+        self.addCleanup(fixture.doCleanups)
+        fixture.route['session_id'] = WORKER.actor_id
+        (fixture.root / '.getzilla/runtime/active-route.json').write_text(json.dumps(fixture.route))
+        boundary = NativeWorkflowBoundary(fixture.root, 'owner/repository',
+            verify_authority=self.store._verify_m0_authority)
+        self.store.workflow_boundary = boundary
+        descriptors = {node['source_id']: node for node in boundary.describe()['nodes']}
+        tasks = {}
+        bodies = {}
+        for index, row in enumerate(fixture.rows):
+            body = deepcopy(row[3])
+            body.pop('intent_digest')
+            body.pop('idempotency_key')
+            body['request_id'] = f'parent-e2e-{index}'
+            body['source_digest'] = descriptors[body['source_id']]['source_digest']
+            body['m0_authority'] = valid_intake()['m0_authority']
+            body['m0_authority']['observed_at'] = NOW.isoformat()
+            task = self.service.intake(body, actor=OPERATOR, now=NOW).task
+            tasks[descriptors[body['source_id']]['node_key']] = task
+            bodies[descriptors[body['source_id']]['node_key']] = body
+        task_a, task_b = tasks['a'], tasks['b']
+        selection = self.selection(capabilities=['notes', 'structured_output', 'usage'])
+        service = FactoryService(self.store, execution_registry=trusted_registry(selection))
+
+        def claim(key, command_key):
+            with boundary.locked(), self.store._transaction() as cursor:
+                candidate = boundary.candidate(cursor, key)
+            return service.claim_execution(owner=WORKER.actor_id, role=RunRole.WRITER,
+                repositories=('owner/repository',), lease_seconds=60, selection=selection,
+                actor=WORKER, now=NOW, idempotency_key=command_key, workflow_candidate=candidate)
+
+        # The run R1 of node a executes and finishes with its usage on record.
+        execution_a = claim('a', 'parent-e2e-claim-a')
+        self.service.commit_execution_proposal(
+            execution_a.lease, packet_digest=execution_a.packet_digest, sequence=1,
+            event_type='usage.reported',
+            payload={'provider_call_id': 'parent-e2e-call', 'price_table_digest': 'd' * 64,
+                     'input_tokens': 10, 'output_tokens': 5, 'reasoning_tokens': 0,
+                     'cost_usd_micros': 25, 'output_bytes': 20},
+            actor=WORKER, idempotency_key=canonical_digest({'parent-e2e': 'usage'}))
+        self.service.observe_usage(
+            execution_a.lease, provider_call_id='parent-e2e-call', price_table_digest='d' * 64,
+            cost_usd_micros=25, token_units=15, output_bytes=20, actor=WORKER,
+            idempotency_key=canonical_digest({'parent-e2e': 'fact'}))
+        self.service.commit_execution_proposal(
+            execution_a.lease, packet_digest=execution_a.packet_digest, sequence=2,
+            event_type='run.completed', payload={'summary': 'parent e2e complete'},
+            actor=WORKER, idempotency_key=canonical_digest({'parent-e2e': 'terminal'}))
+        for stage in (ExecutionStage.RUNNING, ExecutionStage.COLLECTING):
+            self.service.advance_execution(
+                execution_a.lease, packet_digest=execution_a.packet_digest, stage=stage, actor=WORKER,
+                idempotency_key=canonical_digest({'parent-e2e': f'stage-{stage.value}'}))
+        result = FactoryService(self.store, snapshot_broker=TrustedSnapshotBroker()).finalize_execution(
+            execution_a.lease, packet_digest=execution_a.packet_digest, actor=WORKER,
+            idempotency_key=canonical_digest({'parent-e2e': 'finalize'}))
+
+        # The semantic acceptance of the result of a: subject, assignment, full coverage without
+        # findings, and the pass verdict of the deterministic adjudicator.
+        def drop_login(login):
+            with psycopg.connect(DATABASE_URL) as connection:
+                connection.execute(sql.SQL("DROP ROLE {}").format(sql.Identifier(login)))
+
+        for capability, provision in (
+            ('coordinator', provision_semantic_coordinator_login),
+            ('validator', provision_semantic_validator_login),
+            ('adjudicator', provision_semantic_adjudicator_login),
+        ):
+            nonce = uuid.uuid4().hex[:12]
+            login = f'factory_parent_{capability}_{nonce}'
+            password = f'local-parent-test-{nonce}'
+            provision(DATABASE_URL, login, password)
+            self.addCleanup(drop_login, login)
+            setattr(self, f'parent_{capability}_url',
+                    make_conninfo(DATABASE_URL, user=login, password=password))
+        coordinator_store = PostgresSemanticCoordinatorStore(self.parent_coordinator_url)
+        coordinator = Actor('semantic-coordinator', 'operator',
+            frozenset({'semantic:publish', 'semantic:read'}), frozenset({'owner/repository'}))
+        published = FactoryService(self.store, semantic_store=coordinator_store).publish_semantic_subject(
+            task_a.task_id, result.workspace_result_digest,
+            {'schema_version': 1, 'workspace_result_digest': result.workspace_result_digest,
+             'requirements': [{'kind': 'acceptance_criterion', 'requirement_id': 'AC-001'}],
+             'holdout_evidence_digest': canonical_digest({'parent-e2e': 'holdout'}),
+             'review_evidence_digest': canonical_digest({'parent-e2e': 'review'}),
+             'original_writer_context_digest': 'd' * 64, 'risk_level': 'high', 'diff_limit': 100},
+            actor=coordinator, idempotency_key=canonical_digest({'parent-e2e': 'subject'}))
+        validator = ValidatorIdentityV1.from_dict(
+            {'validator_id': 'validator-parent-e2e', 'role': 'semantic_validator',
+             'capabilities': ['repository_read', 'semantic_validate'],
+             'definition_digest': canonical_digest({'parent-e2e': 'validator'}),
+             'model_digest': canonical_digest({'parent-e2e': 'model'}),
+             'context_digest': canonical_digest({'parent-e2e': 'context'})})
+        assignment = coordinator_store.create_assignment(
+            published.subject, validator, idempotency_key=canonical_digest({'parent-e2e': 'assignment'}))
+        coverage = SemanticCoverageV1.from_dict(
+            {'schema_version': 1, 'subject_digest': published.subject.digest,
+             'validator': validator.to_dict(),
+             'entries': [{'requirement': requirement.to_dict(), 'status': 'proven',
+                          'evidence_refs': [f'check:{requirement.requirement_id}']}
+                         for requirement in published.subject.requirements],
+             'coverage_millionths': 1_000_000})
+        PostgresSemanticValidatorStore(self.parent_validator_url).append_evidence(
+            published.subject.digest, assignment['assignment_digest'], (), coverage,
+            idempotency_key=canonical_digest({'parent-e2e': 'evidence'}))
+        adjudicator_store = PostgresSemanticAdjudicatorStore(self.parent_adjudicator_url)
+        material = adjudicator_store.adjudication_material(task_a.task_id, published.subject.digest)
+        verdict = adjudicate(material['subject'], material['findings'], material['coverages'])
+        self.assertEqual((verdict.decision, verdict.decision_source), ('pass', 'deterministic_adjudicator'))
+        adjudicator_store.append_verdict(material, verdict, idempotency_key=canonical_digest({'parent-e2e': 'verdict'}))
+
+        # The repository of the worker holds a preflight ref and the exact ref of R1.
+        repository = Path(tempfile.mkdtemp(prefix='gz-parent-e2e-')) / 'repo'
+        (repository / 'factory' / 'src').mkdir(parents=True)
+        (repository / 'factory' / 'src' / 'main.py').write_text("print('base')\n")
+        git(repository, 'init', '-q')
+        git(repository, '-c', 'user.name=test', '-c', 'user.email=test@example.invalid', 'add', '-A')
+        git(repository, '-c', 'user.name=test', '-c', 'user.email=test@example.invalid', 'commit', '-q', '-m', 'base')
+        base = git(repository, 'rev-parse', 'HEAD')
+        r1_ref = f'refs/getzilla-factory/results/{task_a.task_id}/{execution_a.lease.run_id}'
+        git(repository, 'update-ref', 'refs/getzilla-factory/results/preflight-1/now', base)
+        git(repository, 'update-ref', r1_ref, base)
+
+        # The accepted node a unlocks node b, and the derivation names exactly the accepted run.
+        execution_b = claim('b', 'parent-e2e-claim-b')
+        self.assertEqual(execution_b.lease.task_id, task_b.task_id)
+        parents = self.store.execution_parent_results(execution_b.lease)
+        self.assertEqual([(item['task_id'], item['run_id'], item['fence']) for item in parents],
+                         [(str(task_a.task_id), str(execution_a.lease.run_id), 1)])
+
+        # Without the ref of R1 the leased run of b terminates at once with the infrastructure
+        # refusal: the writer never starts, the attempt keeps the class, and the released event of
+        # the task carries the task and the run of the missing parent.
+        git(repository, 'update-ref', '-d', r1_ref)
+        root = Path(tempfile.mkdtemp(prefix='gz-parent-e2e-run-'))
+        profile = load_worker_profile(write_profile(root, profile_data(root)))
+        runtime = compose_trusted_runtime(attestor=self.attestor_store())
+        worker = replace(WORKER, scopes=WORKER.scopes | WORKER_SCOPES,
+                         repositories=frozenset({'owner/repository'}))
+        factory_service = FactoryService(self.store, execution_registry=profile.registry,
+            artifact_broker=runtime.workspace, artifact_attestation_store=self.attestor_store(),
+            snapshot_broker=runtime.git)
+        bearer = 'parent-e2e-worker-' + uuid.uuid4().hex
+        with TestClient(create_app(factory_service, Authenticator({bearer: worker}), execution_enabled=True)) as client:
+            dispatch = LocalWriterDispatch(
+                factory_service, actor=worker, profile=profile, runtime=runtime,
+                admit=ResultPoster(client, bearer), pulse_seconds=1.0,
+                janitor=WorkspaceJanitor(profile.runtime_root, runtime.workspace,
+                                         repository=profile.repository_root))
+            packet = factory_service.execution_packet(execution_b, actor=worker)
+
+            def refuses_to_start(inner, packet, prompt, stop=None, parent_results=()):
+                raise AssertionError('the writer must not start on an unverified parent')
+
+            dispatch.writer_port = mock.Mock(return_value=mock.Mock(run=refuses_to_start))
+            dispatch(execution_b, packet, mock.Mock(return_value=execution_b.lease))
+        self.assertEqual(dispatch.last_error, 'LauncherError: parent_result_unavailable')
+        with psycopg.connect(DATABASE_URL) as connection:
+            state = connection.execute('SELECT state FROM factory.tasks WHERE task_id=%s',
+                                       (task_b.task_id,)).fetchone()[0]
+            failure = connection.execute('SELECT failure_class FROM factory.attempts WHERE run_id=%s',
+                                         (execution_b.lease.run_id,)).fetchone()[0]
+            reason = connection.execute(
+                "SELECT metadata->>'reason' FROM factory.task_events "
+                'WHERE task_id=%s AND action=%s ORDER BY event_sequence DESC LIMIT 1',
+                (task_b.task_id, 'released')).fetchone()[0]
+        self.assertEqual(state, 'retry')
+        self.assertEqual(failure, 'provider_transport_unavailable')
+        self.assertIn(f"task {task_a.task_id} run {execution_a.lease.run_id}", reason)
+
+        # A fresher unaccepted run of a makes a stale by migration 033: the claim of b refuses, so
+        # the freshness substitution is impossible in the first place.
+        with psycopg.connect(DATABASE_URL) as connection:
+            packet_digest = connection.execute('SELECT packet_digest FROM factory.tasks WHERE task_id=%s',
+                                               (task_a.task_id,)).fetchone()[0]
+            connection.execute(
+                """INSERT INTO factory.runs(run_id,task_id,owner_id,role,packet_digest,fence,state,
+                lease_expires_at,deadline_at) VALUES (%s,%s,%s,'writer',%s,2,'leased',
+                clock_timestamp()+interval '10 minutes',clock_timestamp()+interval '2 hours')""",
+                (uuid.uuid4(), task_a.task_id, WORKER.actor_id, packet_digest))
+        with self.assertRaisesRegex(WorkflowRejected, 'stale-result:a'):
+            with boundary.locked(), self.store._transaction() as cursor:
+                boundary.candidate(cursor, 'b')
+
     def test_worker_process_restart_recovers_expired_native_graph_claim(self):
         from copy import deepcopy
         from dataclasses import replace

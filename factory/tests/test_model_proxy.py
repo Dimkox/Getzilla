@@ -1,4 +1,6 @@
 """The local egress proxy of the model: one allowed host, the key stays with the proxy."""
+import contextlib
+import io
 import json
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
@@ -7,6 +9,7 @@ import tempfile
 import threading
 import time
 import unittest
+from unittest.mock import patch as mock_patch
 
 from getzilla_factory.model_proxy import (
     ModelProxy,
@@ -188,6 +191,28 @@ class ProxyStartTests(TemporaryRoot):
                     ModelProxyError, "^model_proxy_allow_empty$|^model_proxy_allow_invalid$"):
                 self.proxy(socket_path=socket_path, upstream=upstream, allowed=allowed)
 
+    def test_a_client_host_must_be_one_well_formed_host_with_a_port(self):
+        socket_path = self.private_directory() / "model.sock"
+        upstream = "https://h.example"
+        for client_host in ("", "h.example", ":8123", "[::1]", "h:port", "h.example:0", "h.example:70000",
+                            "h example:8123", "192.0.2.1:8123/x", "h.example:-8", "::1:8123"):
+            with self.subTest(client_host=client_host), self.assertRaisesRegex(
+                    ModelProxyError, "^model_proxy_client_host_invalid$"):
+                self.proxy(socket_path=socket_path, upstream=upstream, client_host=client_host)
+
+    def test_a_repeated_client_host_option_refuses_to_start(self):
+        from getzilla_factory.model_proxy import main
+
+        journal = io.StringIO()
+        arguments = ["--socket-path", str(self.private_directory() / "model.sock"),
+                     "--key-file", str(self.key_file()),
+                     "--upstream-url", "https://h.example",
+                     "--allow", "POST /v1/chat/completions",
+                     "--client-host", "127.0.0.1:8123", "--client-host", "127.0.0.1:8124"]
+        with contextlib.redirect_stderr(journal):
+            self.assertEqual(main(arguments), 2)
+        self.assertIn("model_proxy_client_host_repeated", journal.getvalue())
+
 
 class ProxyServeTests(TemporaryRoot):
     def setUp(self):
@@ -240,6 +265,50 @@ class ProxyServeTests(TemporaryRoot):
         self.assertEqual(json.loads(payload)["error"]["code"], "model_proxy_host_forbidden")
         self.assertEqual(self.upstream.calls, [])
 
+    def test_without_a_client_host_the_redirector_host_stays_refused(self):
+        self.start_proxy(self.proxy(socket_path=self.socket_path, upstream=f"http://{self.upstream.authority}"))
+        raw = unix_request(self.socket_path, "/v1/chat/completions", authority="127.0.0.1:8123")
+        status, _, payload = split_response(raw)
+        self.assertEqual(status, 403)
+        self.assertEqual(json.loads(payload)["error"]["code"], "model_proxy_host_forbidden")
+        self.assertEqual(self.upstream.calls, [])
+
+    def test_the_named_client_host_is_accepted_and_the_upstream_host_is_forwarded(self):
+        client_host = "127.0.0.1:8123"
+        self.assertNotEqual(client_host, self.upstream.authority)
+        self.start_proxy(self.proxy(socket_path=self.socket_path, upstream=f"http://{self.upstream.authority}",
+                                    client_host=client_host))
+        raw = unix_request(self.socket_path, "/v1/chat/completions", authority=client_host)
+        status, _, payload = split_response(raw)
+        self.assertEqual(status, 200)
+        self.assertEqual(json.loads(payload)["choices"][0]["message"]["content"], "42")
+        (call,) = self.upstream.calls
+        # The Host that leaves the proxy is the Host of the upstream, never the Host of the client.
+        self.assertEqual(call["headers"]["host"], self.upstream.authority)
+
+    def test_another_host_than_the_upstream_and_the_client_is_refused(self):
+        self.start_proxy(self.proxy(socket_path=self.socket_path, upstream=f"http://{self.upstream.authority}",
+                                    client_host="127.0.0.1:8123"))
+        for authority in ("127.0.0.1:8124", "localhost:8123", "example.invalid:8123"):
+            raw = unix_request(self.socket_path, "/v1/chat/completions", authority=authority)
+            with self.subTest(authority=authority):
+                status, _, payload = split_response(raw)
+                self.assertEqual(status, 403)
+                self.assertEqual(json.loads(payload)["error"]["code"], "model_proxy_host_forbidden")
+        self.assertEqual(self.upstream.calls, [])
+
+    def test_the_client_host_adds_nothing_to_the_allow_list(self):
+        self.start_proxy(self.proxy(socket_path=self.socket_path, upstream=f"http://{self.upstream.authority}",
+                                    client_host="127.0.0.1:8123", allowed=("POST /v1/chat/completions",)))
+        for method, target in (("GET", "/v1/models"), ("POST", "/v1/embeddings"),
+                               ("POST", "/v1/chat/completions/extra")):
+            raw = unix_request(self.socket_path, target, authority="127.0.0.1:8123", method=method)
+            with self.subTest(method=method, target=target):
+                status, _, payload = split_response(raw)
+                self.assertEqual(status, 403)
+                self.assertEqual(json.loads(payload)["error"]["code"], "model_proxy_not_allowed")
+        self.assertEqual(self.upstream.calls, [])
+
     def test_requests_outside_the_allow_list_are_refused_without_an_upstream_call(self):
         self.start_proxy(self.proxy(socket_path=self.socket_path, upstream=f"http://{self.upstream.authority}",
                                    allowed=("POST /v1/chat/completions",)))
@@ -283,6 +352,97 @@ class ProxyServeTests(TemporaryRoot):
         self.assertEqual([call["path"] for call in self.upstream.calls],
                          ["/v1/chat/completions", "/v1/models"])
         self.assertEqual(len(self.upstream.calls), 2)
+
+    def test_the_proxy_keeps_serving_after_a_per_request_failure(self):
+        self.start_proxy(self.proxy(socket_path=self.socket_path, upstream=f"http://{self.upstream.authority}",
+                                    allowed=("POST /v1/chat/completions",)))
+        # Any per-request escape (a bug or a hostile shape beyond the closed handling) must not
+        # kill the listener: the writer of a running model has no other egress.
+        journal = io.StringIO()
+        with mock_patch.object(ModelProxy, "_serve_connection", side_effect=ValueError("boom")):
+            with contextlib.redirect_stderr(journal):
+                raw = unix_request(self.socket_path, "/v1/chat/completions", authority=self.upstream.authority)
+        # The failure of the proxy is not shown as a fault of the writer, and it is not silent.
+        self.assertEqual(split_response(raw)[0], 500)
+        self.assertEqual(json.loads(split_response(raw)[2]), {"error": {"code": "model_proxy_internal_error"}})
+        self.assertEqual(journal.getvalue().splitlines(), ["model_proxy_internal_error: ValueError"])
+        raw = unix_request(self.socket_path, "/v1/chat/completions", authority=self.upstream.authority)
+        self.assertEqual(split_response(raw)[0], 200)
+        self.assertEqual(len(self.upstream.calls), 1)
+
+    def test_a_failed_accept_is_in_the_journal_and_the_proxy_keeps_serving(self):
+        import errno
+
+        self.start_proxy(self.proxy(socket_path=self.socket_path, upstream=f"http://{self.upstream.authority}",
+                                    allowed=("POST /v1/chat/completions",)))
+        accept = socket.socket.accept
+        failures = [OSError(errno.EMFILE, "Too many open files")]
+
+        def accept_with_one_failure(listener, *arguments):
+            if failures:
+                raise failures.pop()
+            return accept(listener, *arguments)
+
+        journal = io.StringIO()
+        with contextlib.redirect_stderr(journal):
+            with mock_patch.object(socket.socket, "accept", accept_with_one_failure):
+                raw = unix_request(self.socket_path, "/v1/chat/completions", authority=self.upstream.authority)
+        # The cause of the missed connection is in the journal of the unit, and the listener lives.
+        self.assertEqual(journal.getvalue().splitlines(), ["model_proxy_accept_failed: errno=%d" % errno.EMFILE])
+        self.assertEqual(split_response(raw)[0], 200)
+        self.assertEqual(len(self.upstream.calls), 1)
+
+    def test_the_proxy_keeps_serving_after_hostile_and_malformed_connections(self):
+        self.start_proxy(self.proxy(socket_path=self.socket_path, upstream=f"http://{self.upstream.authority}",
+                                    allowed=("POST /v1/chat/completions",)))
+
+        def hostile_connection(shape, timeout=10):
+            connection = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            connection.settimeout(timeout)
+            try:
+                connection.connect(str(self.socket_path))
+                if shape is None:
+                    return
+                connection.sendall(shape)
+                chunks = bytearray()
+                while True:
+                    block = connection.recv(65536)
+                    if not block:
+                        return
+                    chunks += block
+            finally:
+                connection.close()
+
+        # Every hostile shape is refused or dropped: the proxy never treats unknown bytes as a
+        # request, never forwards without an allow rule, and keeps the listener alive.
+        with self.suppress_hostile():
+            hostile_connection(None)                                       # connect and close: no data
+            hostile_connection(b"garbage without any http structure" + b"\n")
+            hostile_connection(b"GET /v1/chat/completions" + b"\r\n")            # no Host, no Content-Length
+            hostile_connection(b"POST /v1/chat/completions HTTP/1.1" + b"\r\nHost: 127.0.0.1:not-a-port"
+                               + b"\r\nContent-Length: 0" + b"\r\n\r\n")
+            hostile_connection(b"POST /v1/chat/completions HTTP/1.1" + b"\r\nHost: 127.0.0.1"
+                               + b"\r\nContent-Length: 0" + b"\r\n"
+                               + b"POST /v1/embeddings HTTP/1.1" + b"\r\nHost: 127.0.0.1"
+                               + b"\r\nContent-Length: 0" + b"\r\n\r\n")
+            head = "POST /v1/chat/completions HTTP/1.1" + b"\r\n" + b"".join(
+                ("X-Pad-%d: %0128d" % (index, index)).encode() + b"\r\n" for index in range(128)) \
+                + b"Content-Length: 0" + b"\r\n\r\n"
+            hostile_connection(head)                              # oversized request head (>32 KiB)
+        # After every hostile shape the proxy still serves the allowed request, and the upstream
+        # saw exactly the requests of the allow list.
+        raw = unix_request(self.socket_path, "/v1/chat/completions", authority=self.upstream.authority)
+        self.assertEqual(split_response(raw)[0], 200)
+        self.assertEqual([call["path"] for call in self.upstream.calls], ["/v1/chat/completions"])
+
+    @contextlib.contextmanager
+    def suppress_hostile(self):
+        """A hostile connection is dropped, refused, or the proxy waits for a complete request:
+        any client-side outcome is acceptable, so long as the listener keeps serving."""
+        try:
+            yield
+        except (OSError, TimeoutError):
+            pass
 
     def test_an_oversized_response_is_refused(self):
         big = FakeUpstream(payload=b"x" * 4096)
