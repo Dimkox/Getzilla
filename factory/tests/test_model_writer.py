@@ -138,12 +138,12 @@ port = int(port)
 assert not [name for name in os.environ if "KEY" in name.upper()]
 prompt = json.loads(sys.stdin.read())["prompt"]
 assert prompt == "Return 42"
-# The mount of the profile brings /opt in (nothing else of the host is bound there) and holds it
-# read-only; /etc with the key of the proxy stays outside.
-assert Path("/opt").is_dir(), "the tooling mount of the profile must bring /opt into the sandbox"
+# The mount of the profile brings /usr/local in (the boundary binds nothing else of that path)
+# and holds it read-only; /etc with the key of the proxy stays outside.
+assert Path("/usr/local").is_dir(), "the tooling mount of the profile must bring /usr/local in"
 assert not Path("/etc").exists(), "the sandbox must not see /etc"
 try:
-    Path("/opt/gz-tamper-probe").write_text("the tooling mount is not read-only")
+    Path("/usr/local/gz-tamper-probe").write_text("the tooling mount is not read-only")
     raise SystemExit("the tooling mount accepted a write")
 except OSError as error:
     if error.errno not in (errno.EACCES, errno.EPERM, errno.EROFS):
@@ -333,7 +333,7 @@ class CompositionTests(unittest.TestCase):
         # the tooling, and the check runs on the canonical path, so a symlink into /etc is the
         # same refusal.
         socket_path = self.real_socket(self.root / "model-proxy")
-        for change in ("/etc/getzilla-factory", "/etc", "/", "/run"):
+        for change in ("/etc/getzilla-factory", "/etc", "/", "/run", "/opt", "/usr"):
             profile = ModelWriterProfile.from_dict(model_profile_data(
                 self.root, proxy_socket=str(socket_path), sandbox_ro_paths=[change]))
             with self.subTest(change=change), self.assertRaisesRegex(
@@ -369,9 +369,14 @@ class CompositionTests(unittest.TestCase):
                                checks=(("true",),), model=profile, confine=FakeConfine())
 
     def test_the_client_tooling_under_the_tooling_prefixes_composes(self):
-        # The custody prefixes of the tooling are /opt and /usr: both compose, and the lock of
-        # the proxy is taken for the lifetime of each composition.
-        for name, change in (("model-proxy", "/opt"), ("model-proxy-two", "/usr/share")):
+        # The prefixes themselves stay closed: only a path strictly inside each of them
+        # composes, and the lock of the proxy is taken for the lifetime of each composition. No
+        # host of the tests can create a directory under /opt, so an existing one is picked.
+        candidates = ("/opt/hostedtoolcache", "/opt/google", "/opt/microsoft")
+        opt_subdirectory = next((path for path in candidates if Path(path).is_dir()), None)
+        if opt_subdirectory is None:
+            self.skipTest("this host keeps no known directory under /opt")
+        for name, change in (("model-proxy", opt_subdirectory), ("model-proxy-two", "/usr/share")):
             profile = ModelWriterProfile.from_dict(model_profile_data(
                 self.root, proxy_socket=str(self.real_socket(self.root / name)),
                 sandbox_ro_paths=[change]))
@@ -607,13 +612,13 @@ class ConfinedModelWriterTests(ProofOfRunTests):
             # Without the trusted binary only the refusal above is provable; the confinement itself
             # is proven on a host that keeps the binary (claw, the Linux CI runner).
             self.skipTest("the trusted bubblewrap binary is unavailable on this host")
-        # The tooling of the client must sit where the policy admits it: under a custody prefix.
-        # The fixture cannot create a directory in /opt (the host keeps it root-owned), so the
-        # scripts live in the git directory of the fixture repository: the boundary binds it
-        # read-only at the same path, git status stays clean, and the transport chain is proven
-        # as before. The read-only mount of the profile itself is proven with the existing /opt:
-        # nothing else of the host is bound there, /etc stays outside, and a write into /opt
-        # fails inside the sandbox.
+        # The tooling of the client must sit where the policy admits it: strictly inside a
+        # custody prefix. The fixture cannot create a directory under /opt or /usr (the host
+        # keeps them root-owned), so the scripts live in the git directory of the fixture
+        # repository: the boundary binds it read-only at the same path, git status stays clean,
+        # and the transport chain is proven as before. The read-only mount of the profile itself
+        # is proven with the existing /usr/local: the boundary binds nothing else of that path,
+        # /etc stays outside, and a write into it fails inside the sandbox.
         tooling = self.repo / ".git" / "tooling" / "bin"
         tooling.mkdir(parents=True)
         redirector = tooling / "socat-fixture"
@@ -651,7 +656,7 @@ class ConfinedModelWriterTests(ProofOfRunTests):
                    MODEL_PROXY_SOCKET_PLACEHOLDER, upstream.authority, "18443"]
         profile = ModelWriterProfile.from_dict(model_profile_data(
             self.root, proxy_socket=str(self.proxy_socket), client_command=command,
-            sandbox_ro_paths=["/opt"]))
+            sandbox_ro_paths=["/usr/local"]))
         check_code = ("import os\nfrom pathlib import Path\nfrom answer import answer\n"
                       "assert answer() == 42\n"
                       "assert not [name for name in os.environ if \"KEY\" in name.upper()]\n")
@@ -670,7 +675,7 @@ class ConfinedModelWriterTests(ProofOfRunTests):
         self.assertEqual(call["headers"]["authorization"], "Bearer test-key-123")
         self.assertNotIn("sandbox-key-must-not-travel", call["headers"]["authorization"])
         # The read-only mount of the profile held: the tamper probe never reached the host.
-        self.assertFalse(Path("/opt/gz-tamper-probe").exists())
+        self.assertFalse(Path("/usr/local/gz-tamper-probe").exists())
 
 
 if __name__ == "__main__":
