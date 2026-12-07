@@ -1021,6 +1021,26 @@ class DispatchPortTests(DispatchFixture, unittest.TestCase):
         self.assertEqual(git(repo, "rev-parse", "-q", "--verify",
                              f"refs/getzilla-factory/results/{TASK}/{RUN}"), "")
 
+    def test_a_model_writer_without_usage_facts_terminates_the_run_as_an_infrastructure_failure(self):
+        from getzilla_factory.models import FailureClass
+
+        port = Mock(side_effect=LauncherError("model_writer_usage_unavailable"))
+        self.service.execution_parent_results = Mock(return_value=())
+        dispatch = self.dispatch(writer_port=port)
+        dispatch(EXECUTION, PACKET, self.renew)
+        self.assertEqual(dispatch.last_error, "LauncherError: model_writer_usage_unavailable")
+        # Variant B for the usage fact of a model provider (GZDEV-264 review, comment 10985): the
+        # claimed run terminates at once as an infrastructure failure whose diagnostic names the
+        # missing completed model call, and no result is proposed.
+        arguments, keywords = self.service.release.call_args
+        self.assertEqual((arguments[0], keywords["outcome"]), (LEASE, FailureClass.PROVIDER_TRANSPORT_UNAVAILABLE))
+        self.assertEqual(keywords["diagnostic"], "model_writer_usage_unavailable: no completed model call")
+        self.assertEqual([item[0] for item in self.service.method_calls],
+                         ["execution_parent_results", "advance_execution", "release"])
+        self.assertEqual(self.admit.call_args_list, [])
+        # The writer is not restarted: the port composed once, no second claim followed.
+        self.assertEqual(port.call_count, 1)
+
     def test_a_store_refusal_of_the_parent_results_terminates_the_run(self):
         from getzilla_factory.models import FailureClass
 

@@ -622,11 +622,19 @@ class LocalWriterDispatch:
             with _Pulse(renew, renewal_seconds(lease, self.pulse_seconds), stop=stop) as pulse:
                 writer = self.writer_port(self.profile, self.confine)
                 result = writer.run(packet, self.profile.prompt, stop=stop, parent_results=parents)
-        except Exception:
+        except Exception as exc:
             if stop.triggered:
                 # A stopped writer keeps its worktree: the janitor moves the run to quarantine, and
                 # only a decision of an operator removes it.
                 self.janitor.release(handle, timeout_seconds=RELEASE_TIMEOUT_SECONDS)
+            elif isinstance(exc, LauncherError) and str(exc) == "model_writer_usage_unavailable":
+                # Variant B for the usage fact of a model provider, as for a missing parent result
+                # above: the run had no completed model call, so the claimed run terminates at once
+                # as an infrastructure failure whose diagnostic names the exact reason, the lease is
+                # not burned waiting for recovery, and the reason reaches the run report, not only
+                # the journal.
+                self._release_run_failed(grant.lease, FailureClass.PROVIDER_TRANSPORT_UNAVAILABLE,
+                                         "model_writer_usage_unavailable: no completed model call")
             raise
         finally:
             finished.set()
