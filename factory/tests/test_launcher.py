@@ -1158,6 +1158,58 @@ class ModelUsageTests(TemporaryRoot):
         self.assertEqual(self.usage_commits(), [])
         self.assertEqual(self.admit.call_args_list, [])
 
+    def test_an_incomplete_usage_record_terminates_the_run_at_once_as_an_infrastructure_failure(self):
+        from getzilla_factory.models import FailureClass
+
+        complete = self.record(input_tokens=11, output_tokens=7)
+        incomplete = self.record(output_tokens=5)
+        incomplete["complete"] = False
+        dispatch = self.dispatch(journal_records=[complete, incomplete])
+        dispatch(EXECUTION, PACKET, self.renew)
+        self.assertEqual(dispatch.last_error, "LauncherError: model_writer_usage_unavailable")
+        # Variant B for the usage fact of a model provider, as for a missing parent result: the
+        # claimed run terminates at once as an infrastructure failure whose diagnostic names the
+        # missing completed model call, and the lease is not burned waiting for recovery.
+        self.assertEqual(self.service.release.call_count, 1)
+        arguments, keywords = self.service.release.call_args
+        self.assertEqual((arguments[0], keywords["outcome"]),
+                         (LEASE, FailureClass.PROVIDER_TRANSPORT_UNAVAILABLE))
+        self.assertEqual(keywords["diagnostic"],
+                         "model_writer_usage_unavailable: no completed model call")
+        self.assertEqual([item[0] for item in self.service.method_calls],
+                         ["advance_execution", "release"])
+        # The result of the run is not offered: nothing is admitted, and the result ref of this
+        # run does not exist yet.
+        self.assertEqual(self.admit.call_args_list, [])
+        self.assertEqual(git(self.root / "repo", "rev-parse", "-q", "--verify", REF), "")
+        # The worktree of the run does not stay behind: the janitor removed the run directory.
+        self.assertFalse(self.janitor.run_directory(HANDLE).exists())
+
+    def test_a_run_without_usage_records_terminates_the_run_at_once_as_an_infrastructure_failure(self):
+        from getzilla_factory.models import FailureClass
+
+        dispatch = self.dispatch()
+        dispatch(EXECUTION, PACKET, self.renew)
+        self.assertEqual(dispatch.last_error, "LauncherError: model_writer_usage_unavailable")
+        # Variant B for the usage fact of a model provider: a provider that called a model never
+        # records zero tokens, so the claimed run terminates at once as an infrastructure failure
+        # whose diagnostic names the missing completed model call, and the lease is not burned
+        # waiting for recovery.
+        self.assertEqual(self.service.release.call_count, 1)
+        arguments, keywords = self.service.release.call_args
+        self.assertEqual((arguments[0], keywords["outcome"]),
+                         (LEASE, FailureClass.PROVIDER_TRANSPORT_UNAVAILABLE))
+        self.assertEqual(keywords["diagnostic"],
+                         "model_writer_usage_unavailable: no completed model call")
+        self.assertEqual([item[0] for item in self.service.method_calls],
+                         ["advance_execution", "release"])
+        # The result of the run is not offered: nothing is admitted, and the result ref of this
+        # run does not exist yet.
+        self.assertEqual(self.admit.call_args_list, [])
+        self.assertEqual(git(self.root / "repo", "rev-parse", "-q", "--verify", REF), "")
+        # The worktree of the run does not stay behind: the janitor removed the run directory.
+        self.assertFalse(self.janitor.run_directory(HANDLE).exists())
+
     def test_the_journal_of_the_proxy_holds_no_key_of_the_writer(self):
         dispatch = self.dispatch(journal_records=[self.record(input_tokens=2, output_tokens=1)])
         dispatch(EXECUTION, PACKET, self.renew)

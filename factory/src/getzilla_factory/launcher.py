@@ -32,7 +32,7 @@ from .execution_contracts import ExecutionSelectionV1, TaskPacketV1
 from .local_writer import LocalWriter, WriterStop, local_result_envelope
 from .model_writer import ModelWriterError, ModelWriterProfile, local_model_writer
 from .model_proxy import read_usage_records
-from .models import Actor, ExecutionGrant, ExecutionStage, LeaseGrant
+from .models import Actor, ExecutionGrant, ExecutionStage, FailureClass, LeaseGrant
 from .pricing import PriceTableV1, price_table_digest
 from .protocol import PROTOCOL_VERSION_V2
 from .settings import FactorySettings, SettingsError, read_private_file, read_token_file
@@ -560,6 +560,12 @@ class LocalWriterDispatch:
                 stop.request("cancelled")
                 return
 
+    def _release_run_failed(self, lease: LeaseGrant, failure: FailureClass, diagnostic: str) -> None:
+        """Terminate the claimed run as an infrastructure failure with its exact reason."""
+        self.service.release(
+            lease, outcome=failure, actor=self.actor, now=datetime.now(timezone.utc), diagnostic=diagnostic,
+        )
+
     def _dispatch(self, grant: ExecutionGrant, packet: TaskPacketV1, renew: Callable[[], LeaseGrant],
                   stop_event: threading.Event | None = None):
         lease = grant.lease
@@ -613,6 +619,14 @@ class LocalWriterDispatch:
                 if record.get("complete") is not True:
                     # An answer whose usage named no input or output tokens is an unknown spend:
                     # the window refuses as a whole instead of a fabricated zero beside the known.
+                    # Variant B for the usage fact of a model provider: the claimed run terminates
+                    # at once as an infrastructure failure whose diagnostic names the missing
+                    # completed model call, the lease is not burned waiting for recovery, and the
+                    # reason reaches the run report, not only the journal.
+                    self._release_run_failed(pulse.lease or lease,
+                                             FailureClass.PROVIDER_TRANSPORT_UNAVAILABLE,
+                                             "model_writer_usage_unavailable: no completed model call")
+                    self.janitor.release(handle, timeout_seconds=RELEASE_TIMEOUT_SECONDS)
                     raise LauncherError("model_writer_usage_unavailable")
                 for index, name in enumerate(("input_tokens", "output_tokens", "reasoning_tokens",
                                               "cached_input_tokens", "cache_write_tokens")):
@@ -621,6 +635,14 @@ class LocalWriterDispatch:
             if not any(model_usage):
                 # The model answered, but no usage fact arrived from the proxy: the result of the
                 # run is not offered, and a provider that called a model never records zero tokens.
+                # Variant B for the usage fact of a model provider: the claimed run terminates at
+                # once as an infrastructure failure whose diagnostic names the missing completed
+                # model call, the lease is not burned waiting for recovery, and the reason reaches
+                # the run report, not only the journal.
+                self._release_run_failed(pulse.lease or lease,
+                                         FailureClass.PROVIDER_TRANSPORT_UNAVAILABLE,
+                                         "model_writer_usage_unavailable: no completed model call")
+                self.janitor.release(handle, timeout_seconds=RELEASE_TIMEOUT_SECONDS)
                 raise LauncherError("model_writer_usage_unavailable")
         # The result commit gets its ref before anything else can fail or end this process.
         anchored = None
