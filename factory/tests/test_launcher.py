@@ -35,6 +35,7 @@ from getzilla_factory.launcher import (
 from getzilla_factory.local_writer import LocalWriter, LocalWriterResult
 from getzilla_factory.models import Actor, ExecutionGrant, ExecutionStage
 from getzilla_factory.pricing import PriceTableV1, price_table_digest
+from getzilla_factory.store import StoreError
 from getzilla_factory.worker import WORKER_SCOPES
 from getzilla_factory.workspace import WorkspaceError, WorkspaceHandle, WorkspaceReleaseOutcome
 
@@ -397,13 +398,14 @@ class FakeWriter:
 
     status = "checks_passed"
     commit = None
+    failure_detail = None
 
     def __init__(self, repository, runtime, command, checks, confine=None):
         # The launcher passes the confinement of the real writer; this fake starts no process.
         self.confine = confine
         self.runtime = Path(runtime)
 
-    def run(self, packet, prompt, stop=None):
+    def run(self, packet, prompt, stop=None, parent_results=()):
         # The fake starts no process, so an outside stop request cannot reach it.
         source = packet.authority.exact_head_sha
         head = self.commit if self.status == "checks_passed" and self.commit else source
@@ -415,8 +417,11 @@ class FakeWriter:
             "status": self.status, "input_head_sha": source, "result_head_sha": head,
         }))
         info = run.lstat()
-        return LocalWriterResult(self.status, packet.packet_digest, source, head, run / "change.patch",
-                                 run / "result.json", run / "workspace", (info.st_dev, info.st_ino))
+        arguments = (self.status, packet.packet_digest, source, head, run / "change.patch",
+                     run / "result.json", run / "workspace", (info.st_dev, info.st_ino))
+        if self.failure_detail is not None:
+            return LocalWriterResult(*arguments, failure_detail=self.failure_detail)
+        return LocalWriterResult(*arguments)
 
 
 class WorkerActorTests(TemporaryRoot):
@@ -559,6 +564,8 @@ class DispatchFixture(TemporaryRoot):
                                         repository=self.profile.repository_root)
         self.service = Mock()
         self.service.execution_attempt = Mock(return_value=ATTEMPT)
+        # A task without a bound node holds no parent results; the real derivation is a store read.
+        self.service.execution_parent_results = lambda *arguments, **keywords: ()
         self.admit = Mock()
         self.renew = Mock(return_value=LEASE)
         writer = patch("getzilla_factory.launcher.LocalWriter", FakeWriter)
@@ -589,6 +596,7 @@ class WriterStopTests(TemporaryRoot):
         self.janitor = WorkspaceJanitor(self.profile.runtime_root, self.runtime.workspace,
                                         repository=self.profile.repository_root)
         self.service = Mock()
+        self.service.execution_parent_results = lambda *arguments, **keywords: ()
         self.admit = Mock()
         authority = {**valid_packet()["authority"], "exact_head_sha": self.head}
         self.packet = TaskPacketV1.from_dict({**valid_packet(), "task_id": TASK, "run_id": RUN,
@@ -932,6 +940,102 @@ class DispatchPortTests(DispatchFixture, unittest.TestCase):
         self.assertEqual(git(self.root / "repo", "rev-parse", "-q", "--verify", REF), "")
         self.assertFalse(self.janitor.run_directory(HANDLE).exists())
 
+    def test_a_failed_check_writes_the_exact_error_to_the_journal_and_to_the_run_report(self):
+        detail = "check 0 (check.py) returned 3; output:\ncheck failed: answer != 42"
+        from contextlib import redirect_stderr
+        from io import StringIO
+
+        with patch.object(FakeWriter, "status", "checks_failed"), \
+                patch.object(FakeWriter, "failure_detail", detail):
+            dispatch = self.dispatch()
+            journal = StringIO()
+            with redirect_stderr(journal):
+                dispatch(EXECUTION, PACKET, self.renew)
+        self.assertIsNone(dispatch.last_error)
+        envelope = self.admit.call_args[0][1]
+        self.assertEqual((envelope.outcome, envelope.reason_code), ("rejected", "checks_failed"))
+        # The exact command, the return code and the output of the check reach the journal and the
+        # diagnostic of the run report, bounded once by the writer.
+        self.assertIn(f"failed checks: {detail}", journal.getvalue())
+        payload = self.service.method_calls[5][2]["payload"]
+        self.assertEqual(payload["failure_class"], "validation")
+        self.assertEqual(payload["diagnostic"], f"local writer result checks_failed: {detail}")
+        self.assertLessEqual(len(payload["diagnostic"]), 2100)
+        self.assertEqual((dispatch.outcome.status, dispatch.outcome.anchored_ref), ("rejected", None))
+
+    def test_the_dispatch_verifies_the_exact_parent_result_of_the_accepted_run(self):
+        parent_task, parent_run, other_run = str(uuid4()), str(uuid4()), str(uuid4())
+        parents = (dict(task_id=parent_task, run_id=parent_run, fence=3, result_digest="a" * 64),)
+        self.service.execution_parent_results = Mock(return_value=parents)
+        repo = self.profile.repository_root
+        base = git_strict(repo, "rev-parse", "HEAD")
+        # The repository holds an older result of the same parent task and a preflight ref: neither
+        # is the accepted run. Only the exact ref of the accepted run satisfies the dispatch.
+        git_strict(repo, "update-ref", f"refs/getzilla-factory/results/{parent_task}/{other_run}", base)
+        git_strict(repo, "update-ref", "refs/getzilla-factory/results/preflight-1/now", base)
+        git_strict(repo, "update-ref", f"refs/getzilla-factory/results/{parent_task}/{parent_run}", self.orphan)
+        seen = {}
+        written = FakeWriter.run
+
+        def recording(inner, packet, prompt, stop=None, parent_results=()):
+            seen["parents"] = parent_results
+            return written(inner, packet, prompt, stop, parent_results)
+
+        with patch.object(FakeWriter, "run", recording):
+            dispatch = self.dispatch()
+            dispatch(EXECUTION, PACKET, self.renew)
+        self.assertIsNone(dispatch.last_error)
+        # The writer holds the exact parent results of the accepted runs, nothing else.
+        self.assertEqual(seen["parents"], parents)
+        self.assertEqual([item[0] for item in self.service.method_calls][:2],
+                         ["execution_parent_results", "advance_execution"])
+
+    def test_a_missing_parent_result_terminates_the_run_as_an_infrastructure_failure(self):
+        from getzilla_factory.models import FailureClass
+
+        parent_task, parent_run = str(uuid4()), str(uuid4())
+        parents = (dict(task_id=parent_task, run_id=parent_run, fence=1, result_digest="b" * 64),)
+        self.service.execution_parent_results = Mock(return_value=parents)
+        repo = self.profile.repository_root
+        base = git_strict(repo, "rev-parse", "HEAD")
+        # The parent task has results, but from other runs only: an older run and a preflight ref.
+        git_strict(repo, "update-ref", f"refs/getzilla-factory/results/{parent_task}/other", base)
+        git_strict(repo, "update-ref", f"refs/getzilla-factory/results/preflight-1/{parent_run}", base)
+
+        def refuses_to_start(inner, packet, prompt, stop=None, parent_results=()):
+            raise AssertionError("the writer must not start on an unverified parent")
+
+        with patch.object(FakeWriter, "run", refuses_to_start):
+            dispatch = self.dispatch()
+            dispatch(EXECUTION, PACKET, self.renew)
+        self.assertEqual(dispatch.last_error, "LauncherError: parent_result_unavailable")
+        # Variant B: the claimed run terminates at once as an infrastructure failure whose
+        # diagnostic names the task and the run of the missing parent, and no stage advances.
+        arguments, keywords = self.service.release.call_args
+        self.assertEqual((arguments[0], keywords["outcome"]), (LEASE, FailureClass.PROVIDER_TRANSPORT_UNAVAILABLE))
+        self.assertIn(f"task {parent_task} run {parent_run}", keywords["diagnostic"])
+        self.assertLessEqual(len(keywords["diagnostic"]), 500)
+        self.assertEqual([item[0] for item in self.service.method_calls],
+                         ["execution_parent_results", "release"])
+        self.assertEqual(self.admit.call_args_list, [])
+        self.assertEqual(git(repo, "rev-parse", "-q", "--verify",
+                             f"refs/getzilla-factory/results/{TASK}/{RUN}"), "")
+
+    def test_a_store_refusal_of_the_parent_results_terminates_the_run(self):
+        from getzilla_factory.models import FailureClass
+
+        self.service.execution_parent_results = Mock(
+            side_effect=StoreError("workflow_parent_results_unavailable"))
+        dispatch = self.dispatch()
+        dispatch(EXECUTION, PACKET, self.renew)
+        self.assertEqual(dispatch.last_error, "LauncherError: workflow_parent_results_unavailable")
+        arguments, keywords = self.service.release.call_args
+        self.assertEqual(keywords["outcome"], FailureClass.DATABASE_UNAVAILABLE)
+        self.assertIn("workflow_parent_results_unavailable", keywords["diagnostic"])
+        self.assertEqual([item[0] for item in self.service.method_calls],
+                         ["execution_parent_results", "release"])
+        self.assertEqual(self.admit.call_args_list, [])
+
     def test_a_refused_admission_leaves_the_run_for_recovery_and_removes_the_workspace(self):
         self.admit.side_effect = ValueError("result admission refused: 403")
         dispatch = self.dispatch()
@@ -973,9 +1077,9 @@ class DispatchPortTests(DispatchFixture, unittest.TestCase):
 
         written = FakeWriter.run
 
-        def slow(inner, packet, prompt, stop=None):
+        def slow(inner, packet, prompt, stop=None, parent_results=()):
             time.sleep(0.3)
-            return written(inner, packet, prompt)
+            return written(inner, packet, prompt, stop, parent_results)
 
         with patch.object(FakeWriter, "commit", self.orphan), patch.object(FakeWriter, "run", slow):
             dispatch = self.dispatch(pulse_seconds=0.05)
@@ -991,9 +1095,9 @@ class DispatchPortTests(DispatchFixture, unittest.TestCase):
         renew = Mock(return_value=LEASE)
         written = FakeWriter.run
 
-        def slow(inner, packet, prompt, stop=None):
+        def slow(inner, packet, prompt, stop=None, parent_results=()):
             time.sleep(0.4)
-            return written(inner, packet, prompt)
+            return written(inner, packet, prompt, stop, parent_results)
 
         dispatch = self.dispatch(pulse_seconds=0.05)
         with patch.object(FakeWriter, "run", slow):
@@ -1070,6 +1174,32 @@ class WorkerEnvironmentTests(TemporaryRoot):
                       side_effect=AssertionError("the store must not be composed")):
             with self.assertRaisesRegex(LauncherError, "^model_writer_usage_unavailable$"):
                 worker_from_environment()
+
+
+class DeployToolkitTests(unittest.TestCase):
+    """The release toolkit of the runtime restarts the worker beside the server."""
+
+    def test_the_toolkit_restarts_the_worker_and_never_touches_the_t03_units(self):
+        import subprocess as subprocess_module
+
+        toolkit = Path(launcher.__file__).resolve().parents[2] / "runtime" / "gf_deploy.sh"
+        script = toolkit.read_text(encoding="utf-8")
+        # The toolkit is a plain bash script of the release tree: the interpreter accepts it.
+        done = subprocess_module.run(["bash", "-n", str(toolkit)], capture_output=True)
+        self.assertEqual(done.returncode, 0, done.stderr)
+        stage = script.split("start|stop|status|restart)", 1)[1]
+        # A release must not leave the worker on the previous code: the restart of the worker is
+        # not gated on the stage, so `restart` covers the worker beside the server.
+        self.assertIn('systemctl "$1" getzilla-factory.service', stage)
+        self.assertIn('systemctl "$1" getzilla-factory-worker.service', stage)
+        self.assertNotIn('if [ "$1" != restart ]', script)
+        # The units of the T03 graph belong to the operator: no command of the toolkit stops,
+        # starts or installs one. Only comments and the name of the T03 database mention it.
+        for line in script.splitlines():
+            if "getzilla-factory-t03" in line:
+                self.assertTrue(line.lstrip().startswith("#"), line)
+        # The host identity stays outside the file: no home path of the previous custody remains.
+        self.assertNotIn("/home/pall", script)
 
 
 if __name__ == "__main__":

@@ -31,9 +31,10 @@ from .contracts import canonical_digest
 from .execution_contracts import ExecutionSelectionV1, TaskPacketV1
 from .local_writer import LocalWriter, WriterStop, local_result_envelope
 from .model_writer import ModelWriterProfile
-from .models import Actor, ExecutionGrant, ExecutionStage, LeaseGrant
+from .models import Actor, ExecutionGrant, ExecutionStage, FailureClass, LeaseGrant
 from .pricing import PriceTableV1, price_table_digest
 from .settings import FactorySettings, SettingsError, read_private_file, read_token_file
+from .store import StoreError
 from .workspace import (
     TrustedGitBroker,
     TrustedWorkspaceBroker,
@@ -557,11 +558,53 @@ class LocalWriterDispatch:
                 stop.request("cancelled")
                 return
 
+    def _require_parent_results(self, grant: LeaseGrant, parents) -> None:
+        """A node runs only when the exact result ref of every accepted parent result exists.
+
+        The parent results come from the acceptance proof of the locked graph boundary: the task and
+        the run that were accepted. The ref of that run alone is verified in the repository; an older
+        or a newer result of the same parent task and the ref of a preflight never satisfy the run.
+        A missing ref terminates the claimed run at once as an infrastructure failure whose
+        diagnostic names the task and the run of the missing parent (variant B of the review): the
+        writer never starts on an unverified parent, the lease is not burned waiting for recovery,
+        and the reason reaches the run report, not only the journal. The refusal happens before any
+        stage advances.
+        """
+        missing = []
+        for parent in parents:
+            ref = result_ref(parent["task_id"], parent["run_id"])
+            try:
+                _git(self.profile.repository_root, "rev-parse", "--verify", "-q", ref)
+            except (OSError, subprocess.SubprocessError):
+                missing.append(parent)
+        if not missing:
+            return
+        diagnostic = "parent_result_unavailable: " + "; ".join(
+            f"task {parent['task_id']} run {parent['run_id']}" for parent in missing)
+        self._release_run_failed(grant.lease, FailureClass.PROVIDER_TRANSPORT_UNAVAILABLE, diagnostic[:500])
+        raise LauncherError("parent_result_unavailable")
+
+    def _release_run_failed(self, lease: LeaseGrant, failure: FailureClass, diagnostic: str) -> None:
+        """Terminate the claimed run as an infrastructure failure with its exact reason."""
+        self.service.release(
+            lease, outcome=failure, actor=self.actor, now=datetime.now(timezone.utc), diagnostic=diagnostic,
+        )
+
     def _dispatch(self, grant: ExecutionGrant, packet: TaskPacketV1, renew: Callable[[], LeaseGrant],
                   stop_event: threading.Event | None = None):
         lease = grant.lease
         command = str(uuid4())
         handle = WorkspaceHandle(packet.task_id, packet.run_id, packet.workspace_handle)
+        try:
+            parents = self.service.execution_parent_results(grant, actor=self.actor) or ()
+        except StoreError as exc:
+            # The derivation refused: the graph does not hold the node ready under its proof. The
+            # store owns the refusal, so the failure class is the store's, and the run terminates
+            # at once instead of waiting for recovery on a lease that nothing uses.
+            diagnostic = str(exc)[:500]
+            self._release_run_failed(grant.lease, FailureClass.DATABASE_UNAVAILABLE, diagnostic)
+            raise LauncherError(diagnostic) from exc
+        self._require_parent_results(grant, parents)
         # The stages of the run follow the plan: the store completes a run only from the collecting stage.
         self.service.advance_execution(
             lease, packet_digest=packet.packet_digest, stage=ExecutionStage.RUNNING, actor=self.actor,
@@ -578,7 +621,7 @@ class LocalWriterDispatch:
         try:
             with _Pulse(renew, renewal_seconds(lease, self.pulse_seconds), stop=stop) as pulse:
                 writer = self.writer_port(self.profile, self.confine)
-                result = writer.run(packet, self.profile.prompt, stop=stop)
+                result = writer.run(packet, self.profile.prompt, stop=stop, parent_results=parents)
         except Exception:
             if stop.triggered:
                 # A stopped writer keeps its worktree: the janitor moves the run to quarantine, and
@@ -593,6 +636,11 @@ class LocalWriterDispatch:
             # The run ended because of an outside stop: the result is never offered to Factory.
             self.janitor.release(handle, timeout_seconds=RELEASE_TIMEOUT_SECONDS)
             raise LauncherError("writer_stopped_" + (stop.reason or "cancelled"))
+        if result.status == "checks_failed" and result.failure_detail:
+            # The exact error of the failed check reaches the journal here and the report of the run
+            # below: the log of the phase does not survive the release of the run directory.
+            print(f"factory worker: run {packet.run_id} failed checks: {result.failure_detail}",
+                  file=sys.stderr)
         # The result commit gets its ref before anything else can fail or end this process.
         anchored = None
         if result.status == "checks_passed" and result.result_head_sha != result.input_head_sha:
@@ -657,13 +705,16 @@ class LocalWriterDispatch:
             )
             lease = renew()
             passed = envelope.outcome == "allow"
+            diagnostic = f"local writer result {envelope.reason_code}"
+            if result.failure_detail:
+                diagnostic += f": {result.failure_detail}"
             self.service.commit_execution_proposal(
                 lease,
                 packet_digest=packet.packet_digest,
                 sequence=2,
                 event_type="run.completed" if passed else "run.failed",
                 payload=({"summary": "local writer checks passed"} if passed else
-                         {"failure_class": "validation", "diagnostic": f"local writer result {envelope.reason_code}"}),
+                         {"failure_class": "validation", "diagnostic": diagnostic}),
                 actor=self.actor,
                 idempotency_key=canonical_digest({"command": command, "phase": "proposal"}),
                 correlation_id=command,
