@@ -166,3 +166,183 @@ def project_product_report(
         "whole_product_cost_micros": whole_product_cost_micros,
         "cost_per_working_product_micros": whole_product_cost_micros if currently_working else None,
     }
+
+
+PRODUCT_REPORT_V1_FIELDS = frozenset({
+    "schema_version", "phase", "health", "accepted_before", "currently_working",
+    "attempts", "interventions", "cost", "cost_per_completed_product_micros",
+    "cost_per_working_product_micros", "recovery",
+})
+_INTERVENTION_KINDS = ("operator_intervention", "voluntary_new_goal")
+_INTERVENTION_REPORT_FIELDS = frozenset(
+    {"complete", "required_questions", "voluntary_new_goals", "events"}
+)
+_RECOVERY_FIELDS = ("phase_duration_micros", "completed_recovery_micros", "recovery_open")
+
+
+def validate_product_report_v1(report) -> None:
+    """Keep ProductReportV1 closed: additions and removals are explicit contract changes."""
+    if not isinstance(report, Mapping):
+        raise ValueError("invalid product report")
+    unknown = set(report) - PRODUCT_REPORT_V1_FIELDS
+    missing = PRODUCT_REPORT_V1_FIELDS - set(report)
+    if unknown:
+        raise ValueError(f"unknown product report fields: {','.join(sorted(unknown))}")
+    if missing:
+        raise ValueError(f"missing product report fields: {','.join(sorted(missing))}")
+
+
+def project_interventions(records, *, complete: bool = True) -> dict:
+    """Classify recorded human actions for the report.
+
+    A required question to a human is an operator intervention; a voluntary new goal is its
+    own event kind and never raises the intervention count. Counts without a complete source
+    stay unknown (None), so an unconsulted source cannot read as an empty mission.
+    """
+    events = []
+    for record in records:
+        kind = record.get("kind") if isinstance(record, Mapping) else None
+        if kind not in _INTERVENTION_KINDS:
+            raise ValueError("unknown intervention record kind")
+        reference = record.get("reference")
+        if reference is not None and (
+            not isinstance(reference, str) or not reference or reference != reference.strip()
+        ):
+            raise ValueError("invalid intervention reference")
+        events.append({"kind": kind, "reference": reference})
+    required = sum(1 for event in events if event["kind"] == "operator_intervention")
+    voluntary = sum(1 for event in events if event["kind"] == "voluntary_new_goal")
+    return {
+        "complete": complete,
+        "required_questions": required if complete else None,
+        "voluntary_new_goals": voluntary if complete else None,
+        "events": events,
+    }
+
+
+def build_product_report(
+    lifecycle: Mapping[str, object],
+    attempts: Sequence[FactoryRunAttemptV1],
+    *,
+    attempts_complete: bool,
+    priced: bool,
+    usage_observations: int = 0,
+    observed_attempts: int = 0,
+    usage_subtotal_micros: int | None = None,
+    usage_token_units: int | None = None,
+    interventions: Mapping[str, object] | None = None,
+    phase_timing: Mapping[str, object] | None = None,
+) -> dict:
+    """Compose the closed ProductReportV1 over the existing projections.
+
+    The caller owns complete, authorized reads of the source cut and states what the cut
+    covers: ``attempts_complete`` and ``priced`` are mandatory because a report may never
+    assume a coverage or a pricing the caller did not declare. Counters come only from
+    that cut:
+
+    - failed attempts stay in the completion denominator;
+    - the whole product cost is known only when the attempt history is complete and every
+      attempt has usage observations; otherwise the observed sum goes to
+      ``known_subtotal_micros`` and never poses as the whole cost;
+    - an unpriced subscription (no per-request price) keeps the cost unknown and reports
+      the actual ``token_units``, never a zero cost;
+    - one root is one product: the completed product cost is the whole known cost when the
+      product was accepted, and undefined otherwise; the working product cost is the whole
+      known cost while the product currently works.
+
+    A zero total is legitimate only when accounting recorded observations, as for a writer
+    without a model.
+    """
+    if type(attempts_complete) is not bool:
+        raise ValueError("invalid attempts completeness flag")
+    if type(priced) is not bool:
+        raise ValueError("invalid priced flag")
+    if type(usage_observations) is not int or usage_observations < 0:
+        raise ValueError("invalid usage observation count")
+    if type(observed_attempts) is not int or observed_attempts < 0:
+        raise ValueError("invalid observed attempt count")
+    if observed_attempts > len(attempts):
+        raise ValueError("more attempts with observations than attempts")
+    if usage_observations == 0 and usage_subtotal_micros is not None:
+        raise ValueError("subtotal without recorded observations")
+    if usage_token_units is not None and (
+        type(usage_token_units) is not int or usage_token_units < 0
+    ):
+        raise ValueError("invalid usage token units")
+
+    whole = partial = None
+    known = False
+    if usage_observations > 0:
+        if type(usage_subtotal_micros) is not int or usage_subtotal_micros < 0:
+            raise ValueError("invalid product cost subtotal")
+        if priced and attempts_complete and observed_attempts == len(attempts):
+            known, whole = True, usage_subtotal_micros
+        elif priced:
+            partial = usage_subtotal_micros
+
+    report = project_product_report(lifecycle, [row.run.state for row in attempts],
+                                    attempts_complete=attempts_complete)
+    # The closed schema carries these totals only inside their structured sections,
+    # so one value has exactly one place in the report.
+    for flat in ("required_questions", "voluntary_new_goals", "whole_product_cost_micros"):
+        del report[flat]
+    report["attempts"]["details"] = project_root_attempt_details(attempts)
+    report["cost"] = {
+        "known": known,
+        "priced": priced,
+        "whole_product_cost_micros": whole,
+        "known_subtotal_micros": partial,
+        "token_units": usage_token_units,
+    }
+    report["cost_per_completed_product_micros"] = (
+        whole if whole is not None and report["accepted_before"] else None
+    )
+    report["cost_per_working_product_micros"] = (
+        whole if whole is not None and report["currently_working"] else None
+    )
+    if interventions is None:
+        report["interventions"] = {
+            "complete": None, "required_questions": None,
+            "voluntary_new_goals": None, "events": None,
+        }
+    else:
+        if not isinstance(interventions, Mapping) or set(interventions) != _INTERVENTION_REPORT_FIELDS:
+            raise ValueError("interventions must come from project_interventions")
+        report["interventions"] = dict(interventions)
+    if phase_timing is None:
+        report["recovery"] = dict.fromkeys(_RECOVERY_FIELDS)
+    else:
+        report["recovery"] = {name: phase_timing[name] for name in _RECOVERY_FIELDS}
+    return report
+
+
+def product_status_summary(report: Mapping[str, object]) -> dict:
+    """Readable external status from the same record, without internal identifiers.
+
+    Internal task, run, attempt and release references are dropped here; the primary user
+    flow needs no service metadata to read the state, and unknowns stay explicit.
+    """
+    validate_product_report_v1(report)
+    return {
+        "phase": report["phase"],
+        "health": report["health"],
+        "accepted_before": report["accepted_before"],
+        "currently_working": report["currently_working"],
+        "attempts": {
+            "complete": report["attempts"]["complete"],
+            "total": report["attempts"]["total"],
+            "completed": report["attempts"]["completed"],
+        },
+        "required_questions": report["interventions"]["required_questions"],
+        "voluntary_new_goals": report["interventions"]["voluntary_new_goals"],
+        "cost": {
+            "known": report["cost"]["known"],
+            "priced": report["cost"]["priced"],
+            "whole_product_cost_micros": report["cost"]["whole_product_cost_micros"],
+            "known_subtotal_micros": report["cost"]["known_subtotal_micros"],
+            "token_units": report["cost"]["token_units"],
+            "cost_per_completed_product_micros": report["cost_per_completed_product_micros"],
+        },
+        "cost_per_working_product_micros": report["cost_per_working_product_micros"],
+        "recovery_open": report["recovery"]["recovery_open"],
+    }

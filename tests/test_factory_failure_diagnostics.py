@@ -97,7 +97,9 @@ class FactoryFailureDiagnosticTests(unittest.TestCase):
 
     def progress_fixture(self):
         from getzilla import pytest_progress as progress
-        temporary = tempfile.TemporaryDirectory(prefix='new-factory-diagnostic-', dir=ROOT / '.getzilla/runtime')
+        # Outside the checkout so the repository inventory never walks this fixture
+        # (same mechanism as test_architecture_comparison_selection.py).
+        temporary = tempfile.TemporaryDirectory(prefix='new-factory-diagnostic-')
         self.addCleanup(temporary.cleanup)
         directory = Path(temporary.name)
         writer = progress._WorkerProgress(directory, '9' * 32, 0)

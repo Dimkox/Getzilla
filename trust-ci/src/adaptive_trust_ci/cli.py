@@ -5,6 +5,7 @@ import json
 import os
 import sys
 import urllib.error
+import urllib.parse
 import urllib.request
 from contextlib import closing, nullcontext
 from pathlib import Path
@@ -38,6 +39,18 @@ def build_parser() -> argparse.ArgumentParser:
     sub.add_parser('migration-status', help='Report applied and pending migrations')
     sub.add_parser('policy-digest', help='Print the authoritative policy digest')
     sub.add_parser('doctor', help='Validate policy, database and role-specific files')
+
+    observation = sub.add_parser(
+        'record-observation',
+        help='Verify the App-owned check run via the GitHub API and record one M0 observation',
+    )
+    observation.add_argument('--repository', required=True)
+    observation.add_argument('--head-sha', required=True)
+    observation.add_argument(
+        '--issuer', required=True, help='Identity recording the observation, for example the operator account'
+    )
+    observation.add_argument('--policy', type=Path, help='Deployed policy file; defaults to TRUST_CI_POLICY_PATH')
+    observation.add_argument('--observed-at', help='ISO-8601 observation time with timezone; defaults to now')
 
     holdout = sub.add_parser('holdout-digest', help='Print deterministic digest of a trusted holdout directory')
     holdout.add_argument('--path', required=True, type=Path)
@@ -201,6 +214,78 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.command == 'doctor':
         return _doctor()
+
+    if args.command == 'record-observation':
+        from .m0_observation import (
+            ObservationError,
+            build_observation_row,
+            insert_observation,
+            verified_check_run,
+        )
+        from .models import parse_datetime, require_sha
+        from .policy import PolicyCatalog, PolicyError
+
+        database_url = os.environ.get('TRUST_CI_M0_DATABASE_URL', '').strip()
+        if not database_url:
+            raise SystemExit('TRUST_CI_M0_DATABASE_URL is required only for this administration command')
+        token = os.environ.get('TRUST_CI_GITHUB_TOKEN', '').strip()
+        if not token:
+            raise SystemExit('TRUST_CI_GITHUB_TOKEN is required only for this administration command')
+        app_id = _required_int_env('TRUST_CI_GITHUB_APP_ID')
+        policy_path = args.policy or _required_path_env('TRUST_CI_POLICY_PATH')
+        try:
+            observed_at = None if args.observed_at is None else parse_datetime(args.observed_at)
+        except ValueError as exc:
+            raise SystemExit(str(exc)) from exc
+        try:
+            profile = PolicyCatalog.load(policy_path).resolve_repository(args.repository)
+        except PolicyError as exc:
+            raise SystemExit(f'deployed policy does not cover {args.repository}: {exc}') from exc
+        try:
+            exact_head_sha = require_sha(args.head_sha, 'head-sha')
+            response_body = _fetch_check_run_response(
+                repository=args.repository,
+                head_sha=exact_head_sha,
+                check_name=profile.check_name,
+                token=token,
+            )
+            response = json.loads(response_body)
+            run = verified_check_run(response, check_name=profile.check_name, head_sha=exact_head_sha, app_id=app_id)
+            row, policy_digest = build_observation_row(
+                repository=args.repository,
+                head_sha=exact_head_sha,
+                issuer=args.issuer,
+                policy=profile,
+                evidence_bytes=response_body,
+                observed_at=observed_at,
+            )
+        except ObservationError as exc:
+            raise SystemExit(str(exc)) from exc
+        except json.JSONDecodeError as exc:
+            raise SystemExit(f'check-run response is not JSON: {exc}') from exc
+        recorded = insert_observation(database_url, row)
+        app = run.get('app') if isinstance(run.get('app'), dict) else {}
+        print(json.dumps(
+            {
+                'recorded': recorded,
+                'repository': args.repository,
+                'policy_digest': policy_digest,
+                'check_name': row['check_name'],
+                'exact_head_sha': row['exact_head_sha'],
+                'evidence_digest': row['evidence_digest'],
+                'observed_at': row['observed_at'].isoformat(),
+                'check_run': {
+                    'id': run.get('id'),
+                    'app_id': app.get('id'),
+                    'app_slug': app.get('slug'),
+                    'conclusion': run.get('conclusion'),
+                    'html_url': run.get('html_url'),
+                },
+            },
+            ensure_ascii=False,
+            indent=2,
+        ))
+        return 0
 
     if args.command == 'keygen':
         from .signing import Signer
@@ -475,6 +560,34 @@ def _doctor() -> int:
         checks.append({'name': 'sandbox-runtime', 'status': 'pass' if found else 'fail', 'detail': runtime})
     print(json.dumps({'checks': checks}, ensure_ascii=False, indent=2))
     return 1 if any(item['status'] == 'fail' for item in checks) else 0
+
+
+def _fetch_check_run_response(*, repository: str, head_sha: str, check_name: str, token: str) -> bytes:
+    """GET the check runs for the exact commit; the raw body is the stored evidence."""
+    from .http_response import request_bytes
+
+    encoded_name = urllib.parse.quote(check_name, safe='')
+    url = (
+        f'https://api.github.com/repos/{repository}/commits/{head_sha}/check-runs'
+        f'?check_name={encoded_name}&filter=latest&per_page=100'
+    )
+    request = urllib.request.Request(
+        url,
+        method='GET',
+        headers={
+            'Accept': 'application/vnd.github+json',
+            'Authorization': f'Bearer {token}',
+            'User-Agent': 'adaptive-trust-ci/2.1.0',
+            'X-GitHub-Api-Version': '2026-03-10',
+        },
+    )
+    try:
+        status, body = request_bytes(request)
+    except OSError as exc:
+        raise SystemExit(f'check-run request failed: {exc}') from exc
+    if status != 200:
+        raise SystemExit(f'check-run request returned {status}')
+    return body
 
 
 def _required_int_env(name: str) -> int:

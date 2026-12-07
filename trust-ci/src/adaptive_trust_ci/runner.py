@@ -5,6 +5,7 @@ import json
 import os
 import re
 import stat
+import sys
 from dataclasses import dataclass, replace
 from datetime import datetime
 from pathlib import Path
@@ -278,6 +279,9 @@ class JobRunner:
     workspace_factory: Callable[..., Workspace] = GitWorkspace
     executor_factory: Callable[..., ContainerExecutor] = ContainerExecutor
     operator_catalog: Callable[[], PolicyCatalog] | None = None
+    # Optional: appends the M0 authority observation after a published success;
+    # None disables recording entirely.
+    m0_recorder: Callable[..., Any] | None = None
 
     def _check_standing(self, job: Job, scopes: set[str], *, issued_at: datetime | None = None) -> None:
         if not scopes:
@@ -667,7 +671,7 @@ class JobRunner:
 
     def _complete_check(self, job: Job, check_run_id: int, status: str, *, summary: str) -> None:
         passed = status == 'passed'
-        self.github.complete_check_run(
+        response = self.github.complete_check_run(
             job.repository,
             check_run_id,
             conclusion='success' if passed else 'failure',
@@ -675,6 +679,14 @@ class JobRunner:
             summary=summary or ('Signed attestation recorded.' if passed else 'One or more mandatory checks failed.'),
             completed_at=self.now_fn(),
         )
+        if passed and self.m0_recorder is not None:
+            try:
+                self.m0_recorder(job=job, policy=self.policy, response=response)
+            except Exception as exc:
+                # The App-owned check run is already published; a recording
+                # failure is bookkeeping the operator can repair with
+                # `record-observation`, not a reason to fail the verified job.
+                print(f'M0 observation not recorded: {exc}', file=sys.stderr)
 
     def _validate_existing_attestation(self, job: Job, payload: AttestationPayload) -> None:
         if (
