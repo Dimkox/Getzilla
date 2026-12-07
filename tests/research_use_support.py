@@ -19,7 +19,9 @@ def research_use_fixture(*, software=True, enabled=True):
     from getzilla.optional_modules import manage_modules
     from tests.execution_contract_support import owned_route
     from tests.test_optional_modules import OptionalModuleTests
-    with tempfile.TemporaryDirectory(prefix='research-use-fixture-', dir=ROOT / '.getzilla/runtime') as temporary:
+    # Outside the checkout so the repository inventory never walks this fixture
+    # (same mechanism as test_architecture_comparison_selection.py).
+    with tempfile.TemporaryDirectory(prefix='research-use-fixture-') as temporary:
         root = Path(temporary)
         root.chmod(0o700)
         fixture = OptionalModuleTests()

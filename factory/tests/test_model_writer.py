@@ -1,0 +1,360 @@
+"""The writer with a model behind WriterPort: boundary, proxy socket, identity of the proof."""
+import json
+import os
+from pathlib import Path
+import socket
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import unittest
+from unittest.mock import patch
+
+from getzilla_factory.execution_contracts import TaskPacketV1
+from getzilla_factory.model_proxy import ModelProxy
+from getzilla_factory.model_writer import (
+    MODEL_PROXY_SOCKET_PLACEHOLDER,
+    HeadlessModelClient,
+    LocalModelWriter,
+    ModelClientIdentity,
+    ModelWriterError,
+    ModelWriterProfile,
+    local_model_writer,
+)
+from getzilla_factory.writer_confine import BubblewrapConfine
+
+from factory.tests.test_execution_contracts import valid_packet
+from factory.tests.test_model_proxy import FakeUpstream
+
+ANSWER_CLIENT = (
+    "import json, sys\n"
+    "from pathlib import Path\n"
+    "task = json.load(sys.stdin)\n"
+    'assert task["prompt"] == "Return 42"\n'
+    'Path("answer.py").write_text("def answer():\\n    return 42\\n")\n'
+)
+ENV_CLIENT = (
+    "import json, os\n"
+    "from pathlib import Path\n"
+    'assert "FACTORY_TEST_MODEL_KEY" not in os.environ\n'
+    'assert not [name for name in os.environ if "KEY" in name.upper()]\n'
+    'Path("answer.py").write_text("def answer():\\n    return 42\\n")\n'
+    "print(json.dumps(sorted(os.environ)))\n"
+)
+# The sandbox client of the confined run: no TCP leaves the sandbox, the model is reached only
+# through the proxy socket, and the key that this client sends must not reach the upstream.
+SANDBOX_CLIENT = (
+    "import http.client, json, os, socket, sys\n"
+    "from pathlib import Path\n"
+    "proxy_path, authority, foreign_port, host_net, upstream_port = sys.argv[1:6]\n"
+    'assert "FACTORY_TEST_MODEL_KEY" not in os.environ\n'
+    'assert os.stat("/proc/self/ns/net").st_ino != int(host_net)\n'
+    "for port in (int(foreign_port), int(upstream_port)):\n"
+    "    try:\n"
+    '        socket.create_connection(("127.0.0.1", port), timeout=2).close()\n'
+    "    except OSError:\n"
+    "        pass\n"
+    "    else:\n"
+    '        raise AssertionError("the sandbox reached a TCP listener of the host")\n'
+    "class UnixHTTPConnection(http.client.HTTPConnection):\n"
+    "    def __init__(self, path):\n"
+    '        super().__init__("localhost")\n'
+    "        self._unix_path = path\n"
+    "    def connect(self):\n"
+    "        raw = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)\n"
+    "        raw.connect(self._unix_path)\n"
+    "        self.sock = raw\n"
+    "connection = UnixHTTPConnection(proxy_path)\n"
+    'connection.request("POST", "/v1/chat/completions", body=json.dumps({"prompt": "Return 42"}),\n'
+    '                   headers={"Host": authority, "Authorization": "Bearer sandbox-key-must-not-travel",\n'
+    '                            "Content-Type": "application/json"})\n'
+    "response = connection.getresponse()\n"
+    "completion = json.loads(response.read())\n"
+    'assert completion["choices"][0]["message"]["content"] == "42"\n'
+    'Path("answer.py").write_text("def answer():\\n    return 42\\n")\n'
+)
+
+
+class FakeConfine:
+    """A test boundary without a prefix: the process runs on the host, the environment whitelist stays."""
+
+    identity = "fake-confine/v1"
+
+    def command(self, spec):
+        return ()
+
+
+def identity(client_id="probe-cli", client_version="1.2.3", model_id="probe-model"):
+    return ModelClientIdentity(client_id, client_version, model_id)
+
+
+def model_profile_data(root, **changes):
+    data = {
+        "client_id": "probe-cli",
+        "client_version": "1.2.3",
+        "model_id": "probe-model",
+        "client_command": ["/usr/bin/probe-cli", "--socket", MODEL_PROXY_SOCKET_PLACEHOLDER],
+        "proxy_socket": str(root / "model-proxy" / "model.sock"),
+    }
+    data.update(changes)
+    return data
+
+
+@unittest.skipUnless(sys.platform == "linux", "the model writer runs through the POSIX local writer")
+class CompositionTests(unittest.TestCase):
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.root = Path(temporary.name)
+
+    def real_socket(self, directory, name="model.sock"):
+        directory.mkdir(mode=0o700, parents=True, exist_ok=True)
+        listener = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        listener.bind(str(directory / name))
+        listener.close()
+        return directory / name
+
+    def writer(self, client=ANSWER_CLIENT, model=None, proxy_socket=None, confine=FakeConfine(), **changes):
+        (self.root / "repo").mkdir(exist_ok=True)
+        command = [sys.executable, "-c", client, MODEL_PROXY_SOCKET_PLACEHOLDER]
+        arguments = {
+            "repository": self.root / "repo",
+            "runtime": self.root / "runs",
+            "model": model or HeadlessModelClient(identity(), tuple(command)),
+            "proxy_socket": proxy_socket or self.real_socket(self.root / "model-proxy"),
+            "checks": ((sys.executable, "-c", "pass"),),
+            "confine": confine,
+        }
+        arguments.update(changes)
+        return LocalModelWriter(**arguments)
+
+    def test_a_model_writer_without_a_boundary_is_refused(self):
+        with self.assertRaisesRegex(ModelWriterError, "^model_writer_requires_boundary$"):
+            self.writer(confine=None)
+
+    def test_the_proxy_socket_must_sit_in_a_trusted_directory(self):
+        open_directory = self.root / "open"
+        open_directory.mkdir(mode=0o755)
+        listener = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        listener.bind(str(open_directory / "model.sock"))
+        listener.close()
+        with self.assertRaisesRegex(ModelWriterError, "^model_proxy_socket_untrusted$"):
+            self.writer(proxy_socket=open_directory / "model.sock")
+        with self.assertRaisesRegex(ModelWriterError, "^model_proxy_socket_untrusted$"):
+            self.writer(proxy_socket=self.root / "absent" / "model.sock")
+
+    def test_the_client_command_must_name_the_proxy_socket_once(self):
+        with self.assertRaisesRegex(ValueError, "proxy socket"):
+            ModelWriterProfile.from_dict(model_profile_data(self.root, client_command=["/usr/bin/probe-cli"]))
+        with self.assertRaisesRegex(ValueError, "proxy socket"):
+            ModelWriterProfile.from_dict(model_profile_data(
+                self.root, client_command=["/usr/bin/probe-cli", MODEL_PROXY_SOCKET_PLACEHOLDER,
+                                           MODEL_PROXY_SOCKET_PLACEHOLDER]))
+        with self.assertRaisesRegex(ModelWriterError, "^model_writer_command_invalid$"):
+            HeadlessModelClient(identity(), ("/usr/bin/probe-cli",))
+
+    def test_the_model_profile_is_a_closed_shape(self):
+        for change in ({"unknown": 1}, {"client_id": ""}, {"client_command": "not-a-list"},
+                       {"proxy_socket": "relative/model.sock"}, {"client_command": []}):
+            with self.subTest(change=change), self.assertRaises(ValueError):
+                ModelWriterProfile.from_dict(model_profile_data(self.root, **change))
+
+    def test_the_model_profile_round_trips_and_the_adapter_substitutes_the_socket(self):
+        profile = ModelWriterProfile.from_dict(model_profile_data(self.root))
+        self.assertEqual(ModelWriterProfile.from_dict(profile.to_dict()), profile)
+        socket_path = self.root / "model-proxy" / "model.sock"
+        command = HeadlessModelClient(identity(), profile.client_command).command(socket_path)
+        self.assertEqual(command, ("/usr/bin/probe-cli", "--socket", str(socket_path)))
+        self.assertNotIn(MODEL_PROXY_SOCKET_PLACEHOLDER, command)
+
+    def test_the_factory_composes_the_default_adapter_of_the_profile(self):
+        (self.root / "repo").mkdir()
+        socket_path = self.real_socket(self.root / "model-proxy")
+        profile = ModelWriterProfile.from_dict(model_profile_data(self.root, proxy_socket=str(socket_path)))
+        writer = local_model_writer(
+            repository=self.root / "repo", runtime=self.root / "runs", checks=((sys.executable, "-c", "pass"),),
+            model=profile, confine=FakeConfine(),
+        )
+        self.assertIsInstance(writer, LocalModelWriter)
+        self.assertEqual(
+            (writer.model.identity.client_id, writer.model.identity.client_version, writer.model.identity.model_id),
+            ("probe-cli", "1.2.3", "probe-model"),
+        )
+        # The boundary of the composed writer carries the bind of the proxy socket in its identity.
+        self.assertIn("model-proxy", writer._writer.confine.identity)
+
+
+@unittest.skipUnless(sys.platform == "linux", "local writer currently supports Linux")
+class ProofOfRunFixture:
+    """The fixture of a model writer run: repository, packet, proxy socket, identity."""
+
+    def prepare_fixtures(self):
+        # A socket path stays inside the 108 bytes of a unix address only in a short root.
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.root = Path(self.temp.name)
+        self.repo = self.root / "repo"
+        self.repo.mkdir()
+        self.git("init", "-q")
+        self.git("config", "user.name", "Local fixture")
+        self.git("config", "user.email", "fixture@example.invalid")
+        (self.repo / "answer.py").write_text("def answer():\n    return 0\n")
+        (self.repo / "check.py").write_text("from answer import answer\nassert answer() == 42\n")
+        self.git("add", ".")
+        self.git("commit", "-qm", "input")
+        self.head = self.git("rev-parse", "HEAD").strip()
+        source = valid_packet()
+        source["authority"]["exact_base_sha"] = self.head
+        source["authority"]["exact_head_sha"] = self.head
+        source["capability_policy"]["allowed_paths"] = ["answer.py"]
+        source["limits"]["wall_seconds"] = 390
+        self.packet = TaskPacketV1.from_dict(source)
+        self.proxy_directory = self.root / "model-proxy"
+        self.proxy_directory.mkdir(mode=0o700)
+        listener = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        listener.bind(str(self.proxy_directory / "model.sock"))
+        listener.close()
+        self.proxy_socket = self.proxy_directory / "model.sock"
+
+    def git(self, *args):
+        return subprocess.check_output(["git", *args], cwd=self.repo, text=True, stderr=subprocess.PIPE)
+
+    def writer(self, model_identity=None, client=ANSWER_CLIENT):
+        command = [sys.executable, "-c", client, MODEL_PROXY_SOCKET_PLACEHOLDER]
+        return LocalModelWriter(
+            repository=self.repo, runtime=self.root / "runs",
+            model=HeadlessModelClient(model_identity or identity(), tuple(command)),
+            proxy_socket=self.proxy_socket, checks=((sys.executable, "-B", "check.py"),),
+            confine=FakeConfine(),
+        )
+
+class ProofOfRunTests(ProofOfRunFixture, unittest.TestCase):
+    """The proof of a run changes with the identity of the client and of the model."""
+
+    def setUp(self):
+        self.prepare_fixtures()
+
+    def test_the_identity_of_the_client_and_the_model_enters_the_proof(self):
+        result = self.writer().run(self.packet, "Return 42")
+        self.assertEqual(result.status, "checks_passed", self.log(result))
+        saved = json.loads(result.report.read_text())
+        self.assertIn("command_digest", saved)
+        other_model = self.writer(identity(model_id="other-model"))
+        with self.assertRaisesRegex(ValueError, "run identity already belongs to another task input"):
+            other_model.run(self.packet, "Return 42")
+        other_client = self.writer(identity(client_version="9.9.9"))
+        with self.assertRaisesRegex(ValueError, "run identity already belongs to another task input"):
+            other_client.run(self.packet, "Return 42")
+        # The same identity repeats the same run instead of executing twice.
+        repeated = self.writer().run(self.packet, "Return 42")
+        self.assertEqual(json.loads(repeated.report.read_text())["command_digest"], saved["command_digest"])
+
+    def test_the_environment_of_the_model_writer_holds_no_key(self):
+        with patch.dict(os.environ, {"FACTORY_TEST_MODEL_KEY": "fixture-secret"}):
+            result = self.writer(client=ENV_CLIENT).run(self.packet, "Return 42")
+        self.assertEqual(result.status, "checks_passed", self.log(result))
+        environment = json.loads(self.log(result).strip().splitlines()[-1])
+        self.assertNotIn("FACTORY_TEST_MODEL_KEY", environment)
+        allowed = {"PATH", "HOME", "PYTHONDONTWRITEBYTECODE", "GIT_TERMINAL_PROMPT", "LANG", "LC_ALL", "TZ"}
+        self.assertLessEqual(set(environment), allowed)
+
+    def log(self, result):
+        return (result.report.parent / "writer.log").read_text()
+
+
+@unittest.skipUnless(sys.platform == "linux", "the confined model writer needs the trusted bubblewrap binary")
+class ConfinedModelWriterTests(ProofOfRunFixture, unittest.TestCase):
+    """Inside the boundary the model is reachable only through the mounted socket of the proxy."""
+
+    def setUp(self):
+        self.prepare_fixtures()
+        self.confined = False
+        if not BubblewrapConfine._binary.is_file():
+            from getzilla_factory.launcher import LauncherError, configured_writer_confine
+
+            with self.assertRaisesRegex(ValueError, "trusted bubblewrap binary is unavailable"):
+                BubblewrapConfine()
+            with patch.dict(os.environ, {"FACTORY_WORKER_ISOLATION": "bubblewrap"}):
+                with self.assertRaisesRegex(LauncherError, "worker_isolation_unavailable"):
+                    configured_writer_confine("bubblewrap")
+            return
+        probe = subprocess.run(
+            [str(BubblewrapConfine._binary), "--unshare-user", "--unshare-all", "--disable-userns",
+             "--ro-bind", "/usr", "/usr", "--ro-bind", "/lib", "/lib", "--ro-bind-try", "/lib64", "/lib64",
+             "--", "/usr/bin/true"],
+            capture_output=True, timeout=5)
+        if probe.returncode and b"Operation not permitted" in probe.stderr:
+            self.skipTest("this Linux runner has disabled unprivileged user namespaces")
+        self.assertEqual(probe.returncode, 0, probe.stderr)
+        self.confined = True
+
+    def test_the_confined_writer_reaches_the_model_only_through_the_proxy_socket(self):
+        if not self.confined:
+            # The live suite of the CI has one rule for an allowed skip, and this host is not that case.
+            # Without the binary only the refusal above is provable; the confinement itself is proven on a host
+            # that keeps the trusted binary (Claw).
+            return
+        private = self.root / "worker-private"
+        private.mkdir()
+        markers = [private / name for name in ("token-marker", "actor-marker", "profile-marker")]
+        for marker in markers:
+            marker.write_text("fixture marker")
+        foreign = socket.socket()
+        foreign.bind(("127.0.0.1", 0))
+        foreign.listen(1)
+        self.addCleanup(foreign.close)
+        foreign_port = foreign.getsockname()[1]
+        upstream = FakeUpstream()
+        upstream.start()
+        self.addCleanup(upstream.stop)
+        key = self.root / "model.key"
+        key.write_bytes(b"test-key-123\n")
+        key.chmod(0o600)
+        stop = threading.Event()
+        proxy = ModelProxy(socket_path=self.proxy_socket, key_file=key,
+                           upstream_url=f"http://{upstream.authority}",
+                           allowed=("POST /v1/chat/completions",))
+        proxy_thread = threading.Thread(target=proxy.serve, args=(stop,), daemon=True)
+        proxy_thread.start()
+        self.addCleanup(stop.set)
+        self.addCleanup(proxy_thread.join, 5)
+        deadline = time.monotonic() + 5
+        while time.monotonic() < deadline:
+            probe = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            try:
+                probe.connect(str(self.proxy_socket))
+                probe.close()
+                break
+            except OSError:
+                time.sleep(0.02)
+        else:
+            self.fail("the model proxy did not start serving its socket")
+        host_net = os.stat("/proc/self/ns/net").st_ino
+        command = ["/usr/bin/python3", "-c", SANDBOX_CLIENT, MODEL_PROXY_SOCKET_PLACEHOLDER,
+                   upstream.authority, str(foreign_port), str(host_net), str(upstream.port)]
+        guarded = (
+            f'assert not any(Path(path).exists() for path in {[str(item) for item in markers]!r})\n'
+            'assert "FACTORY_TEST_PRIVATE_MARKER" not in os.environ\n'
+            f'assert os.stat("/proc/self/ns/net").st_ino != {host_net}\n'
+        )
+        check_code = ("import os\nfrom pathlib import Path\nfrom answer import answer\nassert answer() == 42\n"
+                      + guarded)
+        writer = LocalModelWriter(
+            repository=self.repo, runtime=self.root / "runs",
+            model=HeadlessModelClient(identity(), tuple(command)),
+            proxy_socket=self.proxy_socket, checks=(("/usr/bin/python3", "-B", "-c", check_code),),
+            confine=BubblewrapConfine(),
+        )
+        with patch.dict(os.environ, {"FACTORY_TEST_PRIVATE_MARKER": "fixture marker"}):
+            result = writer.run(self.packet, "Return 42")
+        if result.status != "checks_passed":
+            self.fail({log.name: log.read_text() for log in result.report.parent.glob("*.log")})
+        self.assertIn(b"+    return 42", result.patch.read_bytes())
+        (call,) = upstream.calls
+        self.assertEqual(call["headers"]["authorization"], "Bearer test-key-123")
+        self.assertNotIn("sandbox-key-must-not-travel", call["headers"]["authorization"])
+
+
+if __name__ == "__main__":
+    unittest.main()

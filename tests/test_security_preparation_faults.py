@@ -23,7 +23,9 @@ class PreparationFaultControls(unittest.TestCase):
         self.addCleanup(effects.close)
         for port in ('socket.socket', 'socket.getaddrinfo', 'subprocess.Popen', 'subprocess.run'):
             effects.enter_context(mock.patch(port, side_effect=AssertionError('outside effects denied')))
-        temporary = tempfile.TemporaryDirectory(dir=ROOT / '.getzilla/runtime')
+        # Outside the checkout so the repository inventory never walks this fixture
+        # (same mechanism as test_architecture_comparison_selection.py).
+        temporary = tempfile.TemporaryDirectory()
         self.addCleanup(temporary.cleanup)
         self.root = Path(temporary.name)
 
@@ -66,7 +68,7 @@ class PreparationFaultControls(unittest.TestCase):
         with mock.patch.object(producer.os, 'write') as write:
             producer._fault(native_forged)
         self.assertNotIn('preparation', json.loads(write.call_args.args[1])['fault'])
-        for changes in (dict(secret='PRIVATE_MARKER'), dict(stage='PRIVATE_MARKER'),
+        for changes in (dict(unexpected='PRIVATE_MARKER'), dict(stage='PRIVATE_MARKER'),
                         dict(error_kind='PRIVATE_MARKER'), dict(error_code='PRIVATE_MARKER'),
                         dict(errno=True), dict(errno=2**100)):
             detail = dict(cli._preparation_fault(self.marked()), **changes)
@@ -113,7 +115,7 @@ class PreparationFaultControls(unittest.TestCase):
         self.assertEqual(emitted['preparation'], fault['preparation'])
         self.assertEqual(emitted['attempted'], 2)
         with self.assertRaises(ValueError):
-            cli._input_fault_detail(dict(fault, secret='PRIVATE_MARKER'))
+            cli._input_fault_detail(dict(fault, unexpected='PRIVATE_MARKER'))
         with cli._preparation_step('feeds'):
             pass
         self.assertEqual(cli._preparation_fault(RuntimeError('PRIVATE_MARKER')), {})

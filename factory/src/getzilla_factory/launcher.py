@@ -30,6 +30,7 @@ from .adapters import AdapterConformance, AdapterRegistry, TrustedExecutionProfi
 from .contracts import canonical_digest
 from .execution_contracts import ExecutionSelectionV1, TaskPacketV1
 from .local_writer import LocalWriter, WriterStop, local_result_envelope
+from .model_writer import ModelWriterProfile
 from .models import Actor, ExecutionGrant, ExecutionStage, FailureClass, LeaseGrant
 from .pricing import PriceTableV1, price_table_digest
 from .settings import FactorySettings, SettingsError, read_private_file, read_token_file
@@ -44,10 +45,11 @@ from .workspace import (
 )
 from .worker import WorkerProcess, compose_worker_from_environment
 from .writer_confine import BubblewrapConfine, WriterConfine
+from .writer_port import WriterPort
 
 PROFILE_KEYS = frozenset({
     "schema_version", "selection", "allowed_roles", "execution_eligible", "repository_root",
-    "runtime_root", "writer", "checks", "prompt_file", "policy_version",
+    "runtime_root", "writer", "checks", "prompt_file", "policy_version", "model",
 })
 MAX_PROFILE_BYTES = 65_536
 MAX_PROMPT_BYTES = 262_144
@@ -108,6 +110,7 @@ class WorkerProfile:
     checks: tuple[tuple[str, ...], ...]
     prompt: str
     policy_version: str
+    model: ModelWriterProfile | None = None
 
 
 def load_worker_profile(path: Path) -> WorkerProfile:
@@ -134,10 +137,23 @@ def load_worker_profile(path: Path) -> WorkerProfile:
     except (ValueError, TypeError, KeyError) as exc:
         raise LauncherError("worker_selection_invalid") from exc
     provider = selection.provider
-    # The dispatch records zero cost and zero tokens. That is true only for the local writer that calls
-    # no model, so no other provider can be composed through this launcher.
-    if provider.provider_id != LOCAL_WRITER_PROVIDER_ID or provider.adapter_id != LOCAL_WRITER_ADAPTER_ID:
+    # The no-model writer keeps its exact adapter. A provider with a model is composable since T06-3,
+    # and it must declare its client, its model and the socket of the model proxy in the profile.
+    local_writer_provider = provider.provider_id == LOCAL_WRITER_PROVIDER_ID
+    if local_writer_provider and provider.adapter_id != LOCAL_WRITER_ADAPTER_ID:
         raise LauncherError("provider_not_local_writer")
+    model: ModelWriterProfile | None = None
+    if local_writer_provider:
+        if data["model"] is not None:
+            # The no-model writer names no client: a model section would promise a call it cannot make.
+            raise LauncherError("model_profile_unexpected")
+    else:
+        if data["model"] is None:
+            raise LauncherError("model_profile_required")
+        try:
+            model = ModelWriterProfile.from_dict(data["model"])
+        except (ValueError, TypeError, KeyError) as exc:
+            raise LauncherError("worker_model_profile_invalid") from exc
     # The conformance states exactly the profile that the operator holds; nothing is observed at run time.
     conformance = AdapterConformance(
         provider_id=provider.provider_id,
@@ -163,7 +179,14 @@ def load_worker_profile(path: Path) -> WorkerProfile:
     if "writer" in roles:
         if not checks:
             raise LauncherError("worker_checks_required")
-        writer = _argv(data["writer"], "writer_command_invalid")
+        if model is not None:
+            # The client command of the model replaces the writer command: a profile that holds both
+            # contradicts itself.
+            if data["writer"] is not None:
+                raise LauncherError("writer_command_forbidden")
+            writer = ()
+        else:
+            writer = _argv(data["writer"], "writer_command_invalid")
     else:
         # A reader holds no command that can change the worktree.
         if data["writer"] is not None or checks:
@@ -186,6 +209,7 @@ def load_worker_profile(path: Path) -> WorkerProfile:
     return WorkerProfile(
         selection, registry, _absolute(data["repository_root"], "worker_repository_root_invalid"),
         _absolute(data["runtime_root"], "worker_runtime_root_invalid"), writer, checks, prompt, policy_version,
+        model=model,
     )
 
 
@@ -460,6 +484,32 @@ class DispatchOutcome:
     anchored_ref: str | None
 
 
+def default_writer_port(profile: WorkerProfile, confine: WriterConfine | None) -> WriterPort:
+    """The writer of one composed profile: the no-model local writer, or the model writer behind its
+    replaceable adapter. The dispatch calls the port and knows no implementation.
+
+    The composition refuses a provider with a model that has no boundary: the boundary of the writer
+    is the acceptance condition of T06, and the isolation of the worker stays off by default. The
+    composition also refuses a provider with a model while the usage fact of a model run has no
+    source: the refusal here, at the composition of the worker, keeps the unit from coming up at
+    all, so such a provider never claims a task and never drops it after the claim.
+    """
+    if profile.selection.provider.provider_id != LOCAL_WRITER_PROVIDER_ID:
+        if confine is None:
+            raise LauncherError("model_writer_requires_boundary")
+        if profile.model is None:
+            raise LauncherError("worker_model_profile_invalid")
+        # The next PR of T06-3 records the usage from the answer of the model; until then no run of
+        # a model provider may exist, because it would put zero tokens on record.
+        raise LauncherError("model_writer_usage_unavailable")
+    try:
+        return LocalWriter(
+            profile.repository_root, profile.runtime_root, profile.writer, profile.checks, confine=confine,
+        )
+    except (OSError, ValueError) as exc:
+        raise LauncherError("writer_unavailable") from exc
+
+
 class LocalWriterDispatch:
     """Run one granted packet with the local writer and hand its result to Factory."""
 
@@ -474,6 +524,7 @@ class LocalWriterDispatch:
         pulse_seconds: float,
         janitor: WorkspaceJanitor,
         confine: WriterConfine | None = None,
+        writer_port: Callable[[WorkerProfile, WriterConfine | None], WriterPort] | None = None,
     ):
         self.service = service
         self.actor = actor
@@ -483,6 +534,7 @@ class LocalWriterDispatch:
         self.pulse_seconds = pulse_seconds
         self.janitor = janitor
         self.confine = confine
+        self.writer_port = writer_port if writer_port is not None else default_writer_port
         if "task:budget" not in actor.scopes:
             # The usage fact of a run is recorded under this scope; the store completes no run without it.
             raise LauncherError("worker_budget_scope_required")
@@ -568,10 +620,7 @@ class LocalWriterDispatch:
             watcher.start()
         try:
             with _Pulse(renew, renewal_seconds(lease, self.pulse_seconds), stop=stop) as pulse:
-                writer = LocalWriter(
-                    self.profile.repository_root, self.profile.runtime_root,
-                    self.profile.writer, self.profile.checks, confine=self.confine,
-                )
+                writer = self.writer_port(self.profile, self.confine)
                 result = writer.run(packet, self.profile.prompt, stop=stop, parent_results=parents)
         except Exception:
             if stop.triggered:
@@ -774,8 +823,11 @@ def worker_from_environment() -> WorkerProcess:
     )
     profile = WorkerProfile(
         profile.selection, profile.registry, profile.repository_root, runtime_root, profile.writer,
-        profile.checks, profile.prompt, profile.policy_version,
+        profile.checks, profile.prompt, profile.policy_version, model=profile.model,
     )
+    # The composition of the writer happens before the store and before any cycle: a provider with
+    # a model refuses here, so the unit never comes up and never claims a task it would drop.
+    writer_port = default_writer_port(profile, confine)
     try:
         store = PostgresFactoryStore(
             settings.database_url, workflow_root=Path(workflow_root), workflow_repository=settings.worker_repository,
@@ -806,6 +858,7 @@ def worker_from_environment() -> WorkerProcess:
     dispatch = LocalWriterDispatch(
         service, actor=worker, profile=profile, runtime=runtime, admit=ResultPoster(client, token),
         pulse_seconds=max(1.0, settings.worker_lease_seconds / 3), janitor=janitor, confine=confine,
+        writer_port=writer_port,
     )
     return compose_worker_from_environment(
         settings, service, actors=actors, dispatch=dispatch, workspace_releaser=janitor,
@@ -832,7 +885,8 @@ def trusted_dependencies_from_environment():
 
 __all__ = [
     "DispatchOutcome", "LauncherError", "LocalWriterDispatch", "ResultPoster", "TrustedRuntime",
-    "WorkerProfile", "WorkspaceJanitor", "anchor_result", "compose_trusted_runtime", "load_worker_profile",
+    "WorkerProfile", "WorkspaceJanitor", "anchor_result", "compose_trusted_runtime", "default_writer_port",
+    "load_worker_profile",
     "private_runtime_root", "result_ref", "trusted_dependencies_from_environment", "validate_writer_boundary",
     "worker_from_environment",
 ]
