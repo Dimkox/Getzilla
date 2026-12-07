@@ -471,5 +471,120 @@ class ConfinedModelWriterTests(ProofOfRunFixture, unittest.TestCase):
         self.assertNotIn("sandbox-key-must-not-travel", call["headers"]["authorization"])
 
 
+# The files of the closed area travel through one placeholder of the command of the client: the
+# adapter refuses a misplaced placeholder, and the writer of the run substitutes the allowed
+# paths of the packet on every run, one argument per path, never through a shell.
+FILES_PLACEHOLDER = "{files}"
+FILES_CLIENT = (
+    "import sys\n"
+    "from pathlib import Path\n"
+    "Path('received-files.txt').write_text('\\n'.join(sys.argv[2:]) + '\\n')\n"
+    "if 'answer.py' in sys.argv[2:]:\n"
+    "    Path('answer.py').write_text('def answer():\\n    return 42\\n')\n"
+)
+
+
+@unittest.skipUnless(sys.platform == "linux", "local writer currently supports Linux")
+class ClosedAreaFilesTests(ProofOfRunFixture, unittest.TestCase):
+    """The files of the closed area reach the client on every run; the packet is their only source."""
+
+    def setUp(self):
+        self.prepare_fixtures()
+
+    def log(self, result):
+        return (result.report.parent / "writer.log").read_text()
+
+    def packet_with_paths(self, paths, task_id="task-001", run_id="run-001"):
+        source = valid_packet()
+        source["task_id"] = task_id
+        source["run_id"] = run_id
+        source["authority"]["exact_base_sha"] = self.head
+        source["authority"]["exact_head_sha"] = self.head
+        source["capability_policy"]["allowed_paths"] = list(paths)
+        source["limits"]["wall_seconds"] = 390
+        return TaskPacketV1.from_dict(source)
+
+    def files_writer(self):
+        command = [sys.executable, "-c", FILES_CLIENT, MODEL_PROXY_SOCKET_PLACEHOLDER, FILES_PLACEHOLDER]
+        return LocalModelWriter(
+            repository=self.repo, runtime=self.root / "runs",
+            model=HeadlessModelClient(identity(), tuple(command)),
+            proxy_socket=self.proxy_socket, checks=((sys.executable, "-B", "check.py"),),
+            confine=FakeConfine(),
+        )
+
+    def test_the_files_of_the_packet_reach_the_command_on_every_run(self):
+        writer = self.files_writer()
+        self.packet = self.packet_with_paths(["answer.py", "notes/plan.md", "received-files.txt"])
+        result = writer.run(self.packet, "Return 42")
+        self.assertEqual(result.status, "checks_passed", self.log(result))
+        # One argument per path, without a shell: the client receives the exact list of the packet.
+        received = (result.workspace / "received-files.txt").read_text().splitlines()
+        self.assertEqual(received, ["answer.py", "notes/plan.md", "received-files.txt"])
+        digest = json.loads(result.report.read_text())["command_digest"]
+        # The next run of the same writer carries the files of its own packet: the substitution
+        # happens per run, and the proof of the run changes with the list of the files.
+        other = self.packet_with_paths(["received-files.txt"], task_id="task-002", run_id="run-002")
+        other_result = writer.run(other, "Return 42")
+        self.assertEqual(other_result.status, "checks_failed", self.log(other_result))
+        received = (other_result.workspace / "received-files.txt").read_text().splitlines()
+        self.assertEqual(received, ["received-files.txt"])
+        self.assertNotEqual(json.loads(other_result.report.read_text())["command_digest"], digest)
+
+    def test_an_empty_files_list_refuses_the_run(self):
+        packet = self.packet_with_paths([], task_id="task-003", run_id="run-003")
+        plain_command = (sys.executable, "-c", ANSWER_CLIENT, MODEL_PROXY_SOCKET_PLACEHOLDER)
+        # Each writer holds its proxy lock for the life of the process.
+        plain_socket = self.proxy_directory / "plain.sock"
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as listener:
+            listener.bind(str(plain_socket))
+        (self.proxy_directory / "plain.sock.lock").touch(mode=0o600)
+        for name, writer in (
+            ("files-placeholder", self.files_writer()),
+            ("plain-command", LocalModelWriter(
+                repository=self.repo, runtime=self.root / "runs",
+                model=HeadlessModelClient(identity(), plain_command),
+                proxy_socket=plain_socket, checks=((sys.executable, "-B", "check.py"),),
+                confine=FakeConfine(),
+            )),
+        ):
+            with self.subTest(command=name):
+                with self.assertRaisesRegex(ModelWriterError, "^model_writer_files_empty$"):
+                    writer.run(packet, "Return 42")
+        # The refusal happens before any process of the run: no run directory exists for it.
+        self.assertFalse((self.root / "runs").exists())
+
+    def test_the_files_marker_must_be_the_one_last_argument_of_the_command(self):
+        for command in (
+            (sys.executable, "-c", "pass", FILES_PLACEHOLDER, MODEL_PROXY_SOCKET_PLACEHOLDER),
+            (sys.executable, "-c", "pass", "--socket", MODEL_PROXY_SOCKET_PLACEHOLDER,
+             FILES_PLACEHOLDER, "answer.py"),
+            (sys.executable, "-c", "pass", MODEL_PROXY_SOCKET_PLACEHOLDER, "--files=" + FILES_PLACEHOLDER),
+        ):
+            with self.subTest(command=command), self.assertRaisesRegex(
+                    ModelWriterError, "^model_writer_files_marker_invalid$"):
+                HeadlessModelClient(identity(), command)
+
+    def test_the_profile_of_the_client_carries_the_files_placeholder(self):
+        profile = ModelWriterProfile.from_dict(model_profile_data(self.root, client_command=[
+            "/usr/bin/probe-cli", "--socket", MODEL_PROXY_SOCKET_PLACEHOLDER, FILES_PLACEHOLDER]))
+        self.assertEqual(ModelWriterProfile.from_dict(profile.to_dict()), profile)
+        # The adapter substitutes the socket; the files stay with the writer of the run.
+        command = HeadlessModelClient(identity(), profile.client_command).command(
+            self.root / "model-proxy" / "model.sock")
+        self.assertEqual(command, ("/usr/bin/probe-cli", "--socket",
+                                   str(self.root / "model-proxy" / "model.sock"), FILES_PLACEHOLDER))
+        for change in (
+            {"client_command": ["/usr/bin/probe-cli", FILES_PLACEHOLDER,
+                                "--socket", MODEL_PROXY_SOCKET_PLACEHOLDER]},
+            {"client_command": ["/usr/bin/probe-cli", "--socket", MODEL_PROXY_SOCKET_PLACEHOLDER,
+                                FILES_PLACEHOLDER, FILES_PLACEHOLDER]},
+            {"client_command": ["/usr/bin/probe-cli", "--socket", MODEL_PROXY_SOCKET_PLACEHOLDER,
+                                "--files=" + FILES_PLACEHOLDER]},
+        ):
+            with self.subTest(change=change), self.assertRaises(ValueError):
+                ModelWriterProfile.from_dict(model_profile_data(self.root, **change))
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -23,6 +23,7 @@ from .pricing import PriceTableV1, PricingContractError
 from .writer_confine import WriterConfine, WriterSpec
 
 MODEL_PROXY_SOCKET_PLACEHOLDER = "{model_proxy_socket}"
+FILES_PLACEHOLDER = "{files}"
 _IDENTITY_LIMITS = {"client_id": 128, "client_version": 64, "model_id": 128}
 _PROFILE_FIELDS = frozenset({"client_id", "client_version", "model_id", "client_command", "proxy_socket",
                              "price_table"})
@@ -38,6 +39,21 @@ def _text(value, name: str) -> str:
             or any(ord(character) < 32 or ord(character) == 127 for character in value)):
         raise ValueError(f"the model identity field {name} must be short printable text")
     return value
+
+
+def _files_marker(command: tuple[str, ...]) -> int | None:
+    """The position of the ``{files}`` argument of the command, or None when it names none.
+
+    The files of the closed area are separate arguments at the tail of the command: the
+    placeholder names their one position, so it must hold exactly one argument, and that
+    argument must be the last one. Anything else refuses the command with a stable code.
+    """
+    positions = [index for index, argument in enumerate(command) if FILES_PLACEHOLDER in argument]
+    if (len(positions) > 1
+            or any(command[index] != FILES_PLACEHOLDER for index in positions)
+            or (positions and positions[0] != len(command) - 1)):
+        raise ModelWriterError("model_writer_files_marker_invalid")
+    return positions[0] if positions else None
 
 
 @dataclass(frozen=True)
@@ -74,7 +90,9 @@ class HeadlessModelClient:
     """The default adapter: a headless CLI with an OpenAI-compatible address behind the proxy.
 
     The command template names the proxy socket exactly once through
-    ``{model_proxy_socket}``; the adapter substitutes the path of the real socket.
+    ``{model_proxy_socket}``; the adapter substitutes the path of the real socket. The
+    template may also name the files of the closed area once through ``{files}`` as its
+    last argument; the writer of the run substitutes the allowed paths of the packet.
     """
 
     identity: ModelClientIdentity
@@ -83,6 +101,7 @@ class HeadlessModelClient:
     def __post_init__(self):
         if sum(argument.count(MODEL_PROXY_SOCKET_PLACEHOLDER) for argument in self.command_template) != 1:
             raise ModelWriterError("model_writer_command_invalid")
+        _files_marker(self.command_template)
 
     def command(self, proxy_socket: Path) -> tuple[str, ...]:
         endpoint = str(proxy_socket)
@@ -115,6 +134,12 @@ class ModelWriterProfile:
         command = tuple(command)
         if sum(argument.count(MODEL_PROXY_SOCKET_PLACEHOLDER) for argument in command) != 1:
             raise ValueError("the model client command must name the model proxy socket once")
+        try:
+            _files_marker(command)
+        except ModelWriterError:
+            raise ValueError(
+                "the model client command must name the files placeholder as the one last argument"
+            ) from None
         socket = data["proxy_socket"]
         if not isinstance(socket, str) or not socket or not Path(socket).is_absolute() or ".." in Path(socket).parts:
             raise ValueError("the model proxy socket must be an absolute normalized path")
@@ -180,6 +205,10 @@ class LocalModelWriter:
             raise ModelWriterError("model_proxy_in_use") from exc
         self._proxy_lock = os.fdopen(descriptor, "r")
         command = model.command(socket_path)
+        # A custom adapter may carry the files placeholder too: the composition refuses a
+        # misplaced one before any run can start.
+        self._files_index = _files_marker(command)
+        self._command = command
         self.model = model
         self.proxy_socket = socket_path
         self._writer = LocalWriter(
@@ -199,8 +228,21 @@ class LocalModelWriter:
 
     def run(self, packet, prompt: str, stop: WriterStop | None = None,
             parent_results: tuple[dict, ...] = ()) -> LocalWriterResult:
+        # The files of the closed area are the allowed paths of the packet, read per run: an
+        # empty list has no writable file, so the run is refused before any process starts.
+        files = tuple(packet.capability_policy.allowed_paths)
+        if not files:
+            raise ModelWriterError("model_writer_files_empty")
+        writer = self._writer
+        if self._files_index is not None:
+            # One argument per path, without a shell; the files sit at the tail of the command.
+            command = self._command[:self._files_index] + files + self._command[self._files_index + 1:]
+            writer = LocalWriter(
+                writer.repository, writer.runtime, command, writer.checks,
+                confine=writer.confine, identity_extra=writer.identity_extra,
+            )
         # The model writer starts on the same verified parents as the writer without a model.
-        return self._writer.run(packet, prompt, stop=stop, parent_results=parent_results)
+        return writer.run(packet, prompt, stop=stop, parent_results=parent_results)
 
 
 def local_model_writer(*, repository: Path, runtime: Path, checks: tuple[tuple[str, ...], ...],
