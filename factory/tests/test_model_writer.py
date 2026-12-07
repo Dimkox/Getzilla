@@ -135,12 +135,15 @@ from pathlib import Path
 
 redirector, socket_path, authority, port = sys.argv[1:5]
 port = int(port)
-venv = Path(__file__).resolve().parent.parent
 assert not [name for name in os.environ if "KEY" in name.upper()]
 prompt = json.loads(sys.stdin.read())["prompt"]
 assert prompt == "Return 42"
+# The mount of the profile brings /opt in (nothing else of the host is bound there) and holds it
+# read-only; /etc with the key of the proxy stays outside.
+assert Path("/opt").is_dir(), "the tooling mount of the profile must bring /opt into the sandbox"
+assert not Path("/etc").exists(), "the sandbox must not see /etc"
 try:
-    (venv / "bin" / "tamper").write_text("the tooling mount is not read-only")
+    Path("/opt/gz-tamper-probe").write_text("the tooling mount is not read-only")
     raise SystemExit("the tooling mount accepted a write")
 except OSError as error:
     if error.errno not in (errno.EACCES, errno.EPERM, errno.EROFS):
@@ -324,13 +327,58 @@ class CompositionTests(unittest.TestCase):
             with self.subTest(change=change), self.assertRaises(ValueError):
                 ModelWriterProfile.from_dict(model_profile_data(self.root, sandbox_ro_paths=[change]))
 
-    def test_a_missing_client_tooling_path_refuses_the_composition(self):
+    def test_the_client_tooling_is_refused_outside_the_tooling_prefixes(self):
+        # The tooling opens a whole tree to the model: /etc keeps the key of the proxy, / holds
+        # everything, /run keeps the journal of the spend. Only /opt and /usr are the custody of
+        # the tooling, and the check runs on the canonical path, so a symlink into /etc is the
+        # same refusal.
+        socket_path = self.real_socket(self.root / "model-proxy")
+        for change in ("/etc/getzilla-factory", "/etc", "/", "/run"):
+            profile = ModelWriterProfile.from_dict(model_profile_data(
+                self.root, proxy_socket=str(socket_path), sandbox_ro_paths=[change]))
+            with self.subTest(change=change), self.assertRaisesRegex(
+                    ModelWriterError, "^model_writer_ro_path_forbidden$"):
+                local_model_writer(repository=self.root, runtime=self.root / "runs",
+                                   checks=(("true",),), model=profile, confine=FakeConfine())
+
+    def test_the_client_tooling_cannot_reach_the_directory_of_the_proxy_socket(self):
+        # The directory of the socket keeps the lock and the journal of the spend: the tooling
+        # must not be it, must not hold it, and must not sit inside it.
+        socket_path = self.real_socket(self.root / "model-proxy")
+        socket_directory = socket_path.parent
+        inside = socket_directory / "inside-tooling"
+        inside.mkdir()
+        link = self.root / "tooling-link"
+        os.symlink("/etc", str(link))
+        for change in (socket_directory, socket_directory.parent, inside, link):
+            profile = ModelWriterProfile.from_dict(model_profile_data(
+                self.root, proxy_socket=str(socket_path), sandbox_ro_paths=[str(change)]))
+            with self.subTest(change=str(change)), self.assertRaisesRegex(
+                    ModelWriterError, "^model_writer_ro_path_forbidden$"):
+                local_model_writer(repository=self.root, runtime=self.root / "runs",
+                                   checks=(("true",),), model=profile, confine=FakeConfine())
+
+    def test_a_tooling_path_under_the_prefixes_but_absent_is_unavailable(self):
+        # A path under the custody prefixes passes the policy: an absent one is a stable refusal
+        # of the availability, not of the policy.
         profile = ModelWriterProfile.from_dict(model_profile_data(
             self.root, proxy_socket=str(self.real_socket(self.root / "model-proxy")),
-            sandbox_ro_paths=[str(self.root / "absent-tooling")]))
+            sandbox_ro_paths=["/opt/gz-absent-venv"]))
         with self.assertRaisesRegex(ModelWriterError, "^model_writer_ro_path_unavailable$"):
             local_model_writer(repository=self.root, runtime=self.root / "runs",
                                checks=(("true",),), model=profile, confine=FakeConfine())
+
+    def test_the_client_tooling_under_the_tooling_prefixes_composes(self):
+        # The custody prefixes of the tooling are /opt and /usr: both compose, and the lock of
+        # the proxy is taken for the lifetime of each composition.
+        for name, change in (("model-proxy", "/opt"), ("model-proxy-two", "/usr/share")):
+            profile = ModelWriterProfile.from_dict(model_profile_data(
+                self.root, proxy_socket=str(self.real_socket(self.root / name)),
+                sandbox_ro_paths=[change]))
+            port = local_model_writer(repository=self.root, runtime=self.root / "runs",
+                                      checks=(("true",),), model=profile, confine=FakeConfine())
+            self.assertIsNotNone(port)
+            del port
 
     def test_the_boundary_identity_changes_with_the_client_tooling(self):
         tooling = self.root / "tooling"
@@ -559,12 +607,19 @@ class ConfinedModelWriterTests(ProofOfRunTests):
             # Without the trusted binary only the refusal above is provable; the confinement itself
             # is proven on a host that keeps the binary (claw, the Linux CI runner).
             self.skipTest("the trusted bubblewrap binary is unavailable on this host")
-        tooling = self.root / "client-tooling"
-        (tooling / "bin").mkdir(parents=True)
-        redirector = tooling / "bin" / "socat-fixture"
+        # The tooling of the client must sit where the policy admits it: under a custody prefix.
+        # The fixture cannot create a directory in /opt (the host keeps it root-owned), so the
+        # scripts live in the git directory of the fixture repository: the boundary binds it
+        # read-only at the same path, git status stays clean, and the transport chain is proven
+        # as before. The read-only mount of the profile itself is proven with the existing /opt:
+        # nothing else of the host is bound there, /etc stays outside, and a write into /opt
+        # fails inside the sandbox.
+        tooling = self.repo / ".git" / "tooling" / "bin"
+        tooling.mkdir(parents=True)
+        redirector = tooling / "socat-fixture"
         redirector.write_text(TOOLING_REDIRECTOR)
         redirector.chmod(0o755)
-        wrapper = tooling / "bin" / "client-wrapper"
+        wrapper = tooling / "client-wrapper"
         wrapper.write_text(TOOLING_WRAPPER)
         wrapper.chmod(0o755)
         upstream = FakeUpstream()
@@ -596,7 +651,7 @@ class ConfinedModelWriterTests(ProofOfRunTests):
                    MODEL_PROXY_SOCKET_PLACEHOLDER, upstream.authority, "18443"]
         profile = ModelWriterProfile.from_dict(model_profile_data(
             self.root, proxy_socket=str(self.proxy_socket), client_command=command,
-            sandbox_ro_paths=[str(tooling)]))
+            sandbox_ro_paths=["/opt"]))
         check_code = ("import os\nfrom pathlib import Path\nfrom answer import answer\n"
                       "assert answer() == 42\n"
                       "assert not [name for name in os.environ if \"KEY\" in name.upper()]\n")
@@ -614,8 +669,8 @@ class ConfinedModelWriterTests(ProofOfRunTests):
         # the junk key of the client never left the sandbox.
         self.assertEqual(call["headers"]["authorization"], "Bearer test-key-123")
         self.assertNotIn("sandbox-key-must-not-travel", call["headers"]["authorization"])
-        # The read-only custody of the tooling held: the tamper marker never appeared.
-        self.assertFalse((tooling / "bin" / "tamper").exists())
+        # The read-only mount of the profile held: the tamper probe never reached the host.
+        self.assertFalse(Path("/opt/gz-tamper-probe").exists())
 
 
 if __name__ == "__main__":

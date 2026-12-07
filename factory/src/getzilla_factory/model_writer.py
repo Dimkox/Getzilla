@@ -23,6 +23,10 @@ from .pricing import PriceTableV1, PricingContractError
 from .writer_confine import WriterConfine, WriterSpec
 
 MODEL_PROXY_SOCKET_PLACEHOLDER = "{model_proxy_socket}"
+# The custody prefixes of the client tooling: the tooling opens a whole directory tree to the
+# model, so the profile of a provider can never name /etc (the key of the proxy), /run (the
+# journal of the spend), /home, the workspace, or anything else outside these prefixes.
+_TOOLING_PREFIXES = (Path("/opt"), Path("/usr"))
 _IDENTITY_LIMITS = {"client_id": 128, "client_version": 64, "model_id": 128}
 _PROFILE_FIELDS = frozenset({"client_id", "client_version", "model_id", "client_command", "proxy_socket",
                              "price_table", "sandbox_ro_paths"})
@@ -184,15 +188,30 @@ class LocalModelWriter:
             socket_path = trusted_proxy_socket(proxy_socket)
         except ModelProxyError as exc:
             raise ModelWriterError(str(exc)) from exc
-        # The tooling of the client must exist before any task is claimed: a path that is absent
-        # on this worker is a stable refusal of the composition, not a failure of a run.
+        # The policy of the tooling runs on the canonical path (symlinks resolved), so a link
+        # into /etc is the same refusal as /etc itself, and it runs before the check of the
+        # existence, so /etc/getzilla-factory is forbidden whether or not it exists on this
+        # worker. Outside the custody prefixes, and anywhere near the directory of the proxy
+        # socket with its lock and its journal of spend, the composition refuses with a stable
+        # code before any task is claimed; inside them, a path must still exist.
+        socket_directory = socket_path.parent
         mounts: list[Path] = []
         for item in sandbox_ro_paths:
             path = Path(item)
             if not path.is_absolute() or ".." in path.parts:
                 raise ModelWriterError("model_writer_ro_path_unavailable")
             try:
-                canonical = path.resolve(strict=True)
+                canonical = path.resolve()
+            except OSError as exc:
+                raise ModelWriterError("model_writer_ro_path_unavailable") from exc
+            forbidden = not any(canonical.is_relative_to(prefix) for prefix in _TOOLING_PREFIXES)
+            forbidden = forbidden or canonical == socket_directory
+            forbidden = forbidden or canonical.is_relative_to(socket_directory)
+            forbidden = forbidden or socket_directory.is_relative_to(canonical)
+            if forbidden:
+                raise ModelWriterError("model_writer_ro_path_forbidden")
+            try:
+                canonical = canonical.resolve(strict=True)
             except OSError as exc:
                 raise ModelWriterError("model_writer_ro_path_unavailable") from exc
             if not canonical.is_dir() and not canonical.is_file():
