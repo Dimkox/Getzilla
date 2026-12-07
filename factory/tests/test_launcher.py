@@ -1275,6 +1275,20 @@ class ModelUsageTests(TemporaryRoot):
         self.admit.assert_not_called()
         self.assertFalse(any(call[0] == "commit_execution_proposal" for call in self.service.method_calls))
 
+    def test_a_socket_alias_shares_the_writers_trusted_journal(self):
+        socket_path = self.profile.model.proxy_socket
+        alias = socket_path.with_name("alias.sock")
+        alias.symlink_to(socket_path.name)
+        self.profile = replace(self.profile, model=replace(self.profile.model, proxy_socket=alias))
+        dispatch = self.dispatch(journal_records=[self.record(input_tokens=11, output_tokens=7)])
+        writer = launcher.default_writer_port(self.profile, dispatch.confine, proxy_lock=dispatch.proxy_lock)
+        self.assertEqual(writer.proxy_socket, socket_path)
+        dispatch(EXECUTION, PACKET, self.renew)
+        self.assertIsNone(dispatch.last_error)
+        self.admit.assert_called_once()
+        self.assertEqual(len(self.usage_commits()), 1)
+        self.assertFalse(usage_journal_path(alias).exists())
+
     def test_the_journal_of_the_proxy_holds_no_key_of_the_writer(self):
         dispatch = self.dispatch(journal_records=[self.record(input_tokens=2, output_tokens=1)])
         dispatch(EXECUTION, PACKET, self.renew)

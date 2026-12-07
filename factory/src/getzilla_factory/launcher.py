@@ -629,7 +629,8 @@ class LocalWriterDispatch:
                 raise LauncherError(str(exc)) from exc
             # The usage facts of this run are the records that the proxy appends while the writer
             # of this run is its only caller.
-            _, usage_offset = read_usage_records(model.proxy_socket, 0)
+            proxy_socket = self.proxy_lock.socket_path
+            _, usage_offset = read_usage_records(proxy_socket, 0)
         # The stages of the run follow the plan: the store completes a run only from the collecting stage.
         self.service.advance_execution(
             lease, packet_digest=packet.packet_digest, stage=ExecutionStage.RUNNING, actor=self.actor,
@@ -670,7 +671,7 @@ class LocalWriterDispatch:
         if model is not None:
             # The usage of a model run is the fact of the proxy: the buckets that the upstream
             # answers carried while the writer of this run was the only caller of the proxy.
-            records, _ = read_usage_records(model.proxy_socket, usage_offset)
+            records, _ = read_usage_records(proxy_socket, usage_offset)
             model_usage = [0, 0, 0, 0, 0]
             for record in records:
                 fact = record.get("usage") or {}
