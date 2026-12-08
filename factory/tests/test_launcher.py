@@ -1659,7 +1659,7 @@ class WorkerEnvironmentTests(TemporaryRoot):
         dispatch.service.execution_parent_results.return_value = ()
         observed = []
 
-        def read_locked(path, offset):
+        def read_locked(path, offset, *, journal_identity):
             # A different open-file description must fail while the worker holds its lock.
             with lock_path.open("rb") as contender, self.assertRaises(BlockingIOError):
                 fcntl.flock(contender, fcntl.LOCK_EX | fcntl.LOCK_NB)
