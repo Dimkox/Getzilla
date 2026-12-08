@@ -10,18 +10,23 @@ not the port, and no signature here holds a type of any model vendor.
 from __future__ import annotations
 
 from dataclasses import dataclass, replace
+import fcntl
 import hashlib
+import os
+import platform
 from pathlib import Path
 from typing import Protocol
 
 from .local_writer import LocalWriter, LocalWriterResult, WriterStop
-from .model_proxy import ModelProxyError, trusted_proxy_socket
+from .model_proxy import ModelProxyError, proxy_lock_path, trusted_proxy_socket
+from .pricing import PriceTableV1, PricingContractError
 from .writer_confine import WriterConfine, WriterSpec
 
 MODEL_PROXY_SOCKET_PLACEHOLDER = "{model_proxy_socket}"
 FILES_PLACEHOLDER = "{files}"
 _IDENTITY_LIMITS = {"client_id": 128, "client_version": 64, "model_id": 128}
-_PROFILE_FIELDS = frozenset({"client_id", "client_version", "model_id", "client_command", "proxy_socket"})
+_PROFILE_FIELDS = frozenset({"client_id", "client_version", "model_id", "client_command", "proxy_socket",
+                             "price_table"})
 
 
 class ModelWriterError(ValueError):
@@ -116,6 +121,7 @@ class ModelWriterProfile:
     model_id: str
     client_command: tuple[str, ...]
     proxy_socket: Path
+    price_table: PriceTableV1
 
     @classmethod
     def from_dict(cls, data) -> "ModelWriterProfile":
@@ -137,15 +143,20 @@ class ModelWriterProfile:
         socket = data["proxy_socket"]
         if not isinstance(socket, str) or not socket or not Path(socket).is_absolute() or ".." in Path(socket).parts:
             raise ValueError("the model proxy socket must be an absolute normalized path")
+        try:
+            price_table = PriceTableV1.from_dict(data["price_table"])
+        except PricingContractError as exc:
+            raise ValueError(f"the price table of the model is invalid: {exc}") from exc
         return cls(
             _text(data["client_id"], "client_id"), _text(data["client_version"], "client_version"),
-            _text(data["model_id"], "model_id"), command, Path(socket),
+            _text(data["model_id"], "model_id"), command, Path(socket), price_table,
         )
 
     def to_dict(self) -> dict:
         return {
             "client_id": self.client_id, "client_version": self.client_version, "model_id": self.model_id,
             "client_command": list(self.client_command), "proxy_socket": str(self.proxy_socket),
+            "price_table": self.price_table.to_dict(),
         }
 
 
@@ -164,19 +175,56 @@ class _ProxySocketConfine:
         return self._base.command(replace(spec, bind_paths=spec.bind_paths + (self._socket_path,)))
 
 
-class LocalModelWriter:
-    """The execution of WriterPort that runs a model client inside the boundary of the writer."""
+class ModelProxyLock:
+    """Hold the model proxy flock for one worker composition."""
 
-    def __init__(self, *, repository: Path, runtime: Path, model: ModelPort, proxy_socket: Path,
-                 checks: tuple[tuple[str, ...], ...], confine: WriterConfine):
-        if confine is None:
-            # The boundary of the writer is the acceptance condition of T06: a provider with a model
-            # never runs without it, and isolation stays off by default.
-            raise ModelWriterError("model_writer_requires_boundary")
+    def __init__(self, proxy_socket: Path):
         try:
             socket_path = trusted_proxy_socket(proxy_socket)
         except ModelProxyError as exc:
             raise ModelWriterError(str(exc)) from exc
+        # One worker per proxy: the lock file is created by the proxy at start, and the worker
+        # opens it read-only (its unit runs under ProtectSystem=strict: /run is read-only) and
+        # holds the flock for the whole lifetime of the process, so the usage facts of two runs
+        # can never mix in one journal window. A second worker on the same socket refuses here,
+        # before any task is claimed; a missing or unreadable lock file is a stable refusal.
+        self.socket_path = socket_path
+        try:
+            descriptor = os.open(proxy_lock_path(socket_path), os.O_RDONLY)
+        except OSError as exc:
+            raise ModelWriterError("model_proxy_lock_unavailable") from exc
+        try:
+            fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError as exc:
+            os.close(descriptor)
+            raise ModelWriterError("model_proxy_in_use") from exc
+        self._stream = os.fdopen(descriptor, "r")
+
+    def verify_current(self) -> None:
+        """Refuse to use a journal whose lock path no longer names our open file."""
+        try:
+            held = os.fstat(self._stream.fileno())
+            current = os.stat(proxy_lock_path(self.socket_path), follow_symlinks=False)
+        except OSError as exc:
+            raise ModelWriterError("model_proxy_lock_replaced") from exc
+        if (held.st_dev, held.st_ino) != (current.st_dev, current.st_ino):
+            raise ModelWriterError("model_proxy_lock_replaced")
+
+
+class LocalModelWriter:
+    """The execution of WriterPort that runs a model client inside the boundary of the writer."""
+
+    def __init__(self, *, repository: Path, runtime: Path, model: ModelPort, proxy_socket: Path,
+                 checks: tuple[tuple[str, ...], ...], confine: WriterConfine,
+                 proxy_lock: ModelProxyLock | None = None):
+        if confine is None:
+            # The boundary of the writer is the acceptance condition of T06: a provider with a model
+            # never runs without it, and isolation stays off by default.
+            raise ModelWriterError("model_writer_requires_boundary")
+        self._proxy_lock = proxy_lock if proxy_lock is not None else ModelProxyLock(proxy_socket)
+        socket_path = self._proxy_lock.socket_path
+        if socket_path != proxy_socket.resolve():
+            raise ModelWriterError("model_proxy_socket_untrusted")
         command = model.command(socket_path)
         # A custom adapter may carry the files placeholder too: the composition refuses a
         # misplaced one before any run can start.
@@ -187,8 +235,17 @@ class LocalModelWriter:
         self._writer = LocalWriter(
             repository, runtime, command, checks,
             confine=_ProxySocketConfine(confine, socket_path),
-            identity_extra={"model_client": model.identity.to_dict()},
+            # The proof of the run keeps the client, the model, the tooling and the operating
+            # system: the client command and the checks are hashed beside them, and the OS is
+            # added here.
+            identity_extra={"model_client": model.identity.to_dict(),
+                            "runtime_os": f"{platform.system()}/{platform.release()}/{platform.machine()}"},
         )
+
+    @property
+    def identity_extra(self) -> dict:
+        """The extra identity of the run: the client, the model and the operating system."""
+        return self._writer.identity_extra
 
     def run(self, packet, prompt: str, stop: WriterStop | None = None,
             parent_results: tuple[dict, ...] = ()) -> LocalWriterResult:
@@ -210,7 +267,8 @@ class LocalModelWriter:
 
 
 def local_model_writer(*, repository: Path, runtime: Path, checks: tuple[tuple[str, ...], ...],
-                       model: ModelWriterProfile, confine: WriterConfine) -> LocalModelWriter:
+                       model: ModelWriterProfile, confine: WriterConfine,
+                       proxy_lock: ModelProxyLock | None = None) -> LocalModelWriter:
     """Compose the model writer of one operator profile behind the default adapter."""
     if not isinstance(model, ModelWriterProfile):
         raise ModelWriterError("model_writer_profile_invalid")
@@ -219,5 +277,5 @@ def local_model_writer(*, repository: Path, runtime: Path, checks: tuple[tuple[s
     )
     return LocalModelWriter(
         repository=repository, runtime=runtime, model=client, proxy_socket=model.proxy_socket,
-        checks=checks, confine=confine,
+        checks=checks, confine=confine, proxy_lock=proxy_lock,
     )

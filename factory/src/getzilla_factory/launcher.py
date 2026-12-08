@@ -9,6 +9,7 @@ from __future__ import annotations
 
 from collections.abc import Callable
 from dataclasses import dataclass
+from functools import partial
 import hashlib
 import json
 import os
@@ -30,9 +31,11 @@ from .adapters import AdapterConformance, AdapterRegistry, TrustedExecutionProfi
 from .contracts import canonical_digest
 from .execution_contracts import ExecutionSelectionV1, TaskPacketV1
 from .local_writer import LocalWriter, WriterStop, local_result_envelope
-from .model_writer import ModelWriterProfile
+from .model_writer import ModelProxyLock, ModelWriterError, ModelWriterProfile, local_model_writer
+from .model_proxy import ModelProxyError, read_usage_records, require_healthy_usage_journal
 from .models import Actor, ExecutionGrant, ExecutionStage, FailureClass, LeaseGrant
 from .pricing import PriceTableV1, price_table_digest
+from .protocol import PROTOCOL_VERSION_V2
 from .settings import FactorySettings, SettingsError, read_private_file, read_token_file
 from .store import StoreError
 from .workspace import (
@@ -484,24 +487,26 @@ class DispatchOutcome:
     anchored_ref: str | None
 
 
-def default_writer_port(profile: WorkerProfile, confine: WriterConfine | None) -> WriterPort:
+def default_writer_port(profile: WorkerProfile, confine: WriterConfine | None, *,
+                        proxy_lock: ModelProxyLock | None = None) -> WriterPort:
     """The writer of one composed profile: the no-model local writer, or the model writer behind its
     replaceable adapter. The dispatch calls the port and knows no implementation.
 
     The composition refuses a provider with a model that has no boundary: the boundary of the writer
-    is the acceptance condition of T06, and the isolation of the worker stays off by default. The
-    composition also refuses a provider with a model while the usage fact of a model run has no
-    source: the refusal here, at the composition of the worker, keeps the unit from coming up at
-    all, so such a provider never claims a task and never drops it after the claim.
+    is the acceptance condition of T06, and the isolation of the worker stays off by default.
     """
     if profile.selection.provider.provider_id != LOCAL_WRITER_PROVIDER_ID:
         if confine is None:
             raise LauncherError("model_writer_requires_boundary")
         if profile.model is None:
             raise LauncherError("worker_model_profile_invalid")
-        # The next PR of T06-3 records the usage from the answer of the model; until then no run of
-        # a model provider may exist, because it would put zero tokens on record.
-        raise LauncherError("model_writer_usage_unavailable")
+        try:
+            return local_model_writer(
+                repository=profile.repository_root, runtime=profile.runtime_root, checks=profile.checks,
+                model=profile.model, confine=confine, proxy_lock=proxy_lock,
+            )
+        except ModelWriterError as exc:
+            raise LauncherError(str(exc)) from exc
     try:
         return LocalWriter(
             profile.repository_root, profile.runtime_root, profile.writer, profile.checks, confine=confine,
@@ -525,6 +530,7 @@ class LocalWriterDispatch:
         janitor: WorkspaceJanitor,
         confine: WriterConfine | None = None,
         writer_port: Callable[[WorkerProfile, WriterConfine | None], WriterPort] | None = None,
+        proxy_lock: ModelProxyLock | None = None,
     ):
         self.service = service
         self.actor = actor
@@ -534,7 +540,14 @@ class LocalWriterDispatch:
         self.pulse_seconds = pulse_seconds
         self.janitor = janitor
         self.confine = confine
-        self.writer_port = writer_port if writer_port is not None else default_writer_port
+        if profile.model is not None and proxy_lock is None:
+            try:
+                proxy_lock = ModelProxyLock(profile.model.proxy_socket)
+            except ModelWriterError as exc:
+                raise LauncherError(str(exc)) from exc
+        self.proxy_lock = proxy_lock
+        self.writer_port = (writer_port if writer_port is not None
+                            else partial(default_writer_port, proxy_lock=proxy_lock))
         if "task:budget" not in actor.scopes:
             # The usage fact of a run is recorded under this scope; the store completes no run without it.
             raise LauncherError("worker_budget_scope_required")
@@ -605,6 +618,18 @@ class LocalWriterDispatch:
             self._release_run_failed(grant.lease, FailureClass.DATABASE_UNAVAILABLE, diagnostic)
             raise LauncherError(diagnostic) from exc
         self._require_parent_results(grant, parents)
+        model = self.profile.model
+        usage_offset = 0
+        if model is not None:
+            if self.proxy_lock is None:
+                raise LauncherError("model_proxy_lock_unavailable")
+            proxy_socket = self.proxy_lock.socket_path
+            try:
+                self.proxy_lock.verify_current()
+                # The initial offset separates old journal records from this writer's usage.
+                _, usage_offset = read_usage_records(proxy_socket, 0)
+            except (ModelWriterError, ModelProxyError) as exc:
+                raise LauncherError(str(exc)) from exc
         # The stages of the run follow the plan: the store completes a run only from the collecting stage.
         self.service.advance_execution(
             lease, packet_digest=packet.packet_digest, stage=ExecutionStage.RUNNING, actor=self.actor,
@@ -641,6 +666,30 @@ class LocalWriterDispatch:
             # below: the log of the phase does not survive the release of the run directory.
             print(f"factory worker: run {packet.run_id} failed checks: {result.failure_detail}",
                   file=sys.stderr)
+        model_usage = None
+        if model is not None:
+            # The usage of a model run is the fact of the proxy: the buckets that the upstream
+            # answers carried while the writer of this run was the only caller of the proxy.
+            try:
+                require_healthy_usage_journal(proxy_socket)
+                records, _ = read_usage_records(proxy_socket, usage_offset)
+            except ModelProxyError as exc:
+                raise LauncherError(str(exc)) from exc
+            model_usage = [0, 0, 0, 0, 0]
+            for record in records:
+                fact = record.get("usage") or {}
+                if record.get("complete") is not True:
+                    # An answer whose usage named no input or output tokens is an unknown spend:
+                    # the window refuses as a whole instead of a fabricated zero beside the known.
+                    raise LauncherError("model_writer_usage_unavailable")
+                for index, name in enumerate(("input_tokens", "output_tokens", "reasoning_tokens",
+                                              "cached_input_tokens", "cache_write_tokens")):
+                    value = fact.get(name)
+                    model_usage[index] += value if type(value) is int and value >= 0 else 0
+            if not any(model_usage):
+                # The model answered, but no usage fact arrived from the proxy: the result of the
+                # run is not offered, and a provider that called a model never records zero tokens.
+                raise LauncherError("model_writer_usage_unavailable")
         # The result commit gets its ref before anything else can fail or end this process.
         anchored = None
         if result.status == "checks_passed" and result.result_head_sha != result.input_head_sha:
@@ -668,35 +717,59 @@ class LocalWriterDispatch:
             )
             self.admit(lease, envelope)
             lease = renew()
-            # The local writer calls no model: zero rates, zero cost, zero tokens. The store completes a
-            # run only when the usage of the run is on record.
             output_bytes = result.patch.stat().st_size
-            self.service.commit_execution_proposal(
-                lease,
-                packet_digest=packet.packet_digest,
-                sequence=1,
-                event_type="usage.reported",
-                payload={
-                    "provider_call_id": f"local-writer:{attempt}", "price_table_digest": LOCAL_WRITER_PRICE_DIGEST,
-                    "input_tokens": 0, "output_tokens": 0, "reasoning_tokens": 0, "cost_usd_micros": 0,
-                    "output_bytes": output_bytes,
-                },
-                actor=self.actor,
-                idempotency_key=canonical_digest({"command": command, "phase": "usage"}),
-                correlation_id=command,
-            )
-            # The store holds two records of one usage: the proposal and the fact. They must agree.
-            self.service.observe_usage(
-                lease,
-                provider_call_id=f"local-writer:{attempt}",
-                price_table_digest=LOCAL_WRITER_PRICE_DIGEST,
-                cost_usd_micros=0,
-                token_units=0,
-                output_bytes=output_bytes,
-                actor=self.actor,
-                idempotency_key=canonical_digest({"command": command, "phase": "usage_fact"}),
-                correlation_id=command,
-            )
+            if model is None:
+                # The local writer calls no model: zero rates, zero cost, zero tokens. The store completes a
+                # run only when the usage of the run is on record.
+                self.service.commit_execution_proposal(
+                    lease,
+                    packet_digest=packet.packet_digest,
+                    sequence=1,
+                    event_type="usage.reported",
+                    payload={
+                        "provider_call_id": f"local-writer:{attempt}", "price_table_digest": LOCAL_WRITER_PRICE_DIGEST,
+                        "input_tokens": 0, "output_tokens": 0, "reasoning_tokens": 0, "cost_usd_micros": 0,
+                        "output_bytes": output_bytes,
+                    },
+                    actor=self.actor,
+                    idempotency_key=canonical_digest({"command": command, "phase": "usage"}),
+                    correlation_id=command,
+                )
+                # The store holds two records of one usage: the proposal and the fact. They must agree.
+                self.service.observe_usage(
+                    lease,
+                    provider_call_id=f"local-writer:{attempt}",
+                    price_table_digest=LOCAL_WRITER_PRICE_DIGEST,
+                    cost_usd_micros=0,
+                    token_units=0,
+                    output_bytes=output_bytes,
+                    actor=self.actor,
+                    idempotency_key=canonical_digest({"command": command, "phase": "usage_fact"}),
+                    correlation_id=command,
+                )
+            else:
+                # The proposal and its observation commit in one store transaction (the v2 protocol):
+                # the cost is derived by the store from the price table of the operator profile.
+                provider_call_id = f"model:{attempt}"
+                self.service.commit_execution_proposal(
+                    lease,
+                    packet_digest=packet.packet_digest,
+                    sequence=1,
+                    event_type="usage.reported",
+                    payload={
+                        "provider_call_id": provider_call_id,
+                        "price_table": model.price_table.to_dict(),
+                        "price_table_digest": price_table_digest(model.price_table),
+                        "input_tokens": model_usage[0], "output_tokens": model_usage[1],
+                        "reasoning_tokens": model_usage[2], "cached_input_tokens": model_usage[3],
+                        "cache_write_tokens": model_usage[4],
+                        "output_bytes": output_bytes,
+                    },
+                    actor=self.actor,
+                    idempotency_key=canonical_digest({"provider_call_id": provider_call_id, "phase": "usage"}),
+                    correlation_id=command,
+                    protocol_version=PROTOCOL_VERSION_V2,
+                )
             lease = renew()
             self.service.advance_execution(
                 lease, packet_digest=packet.packet_digest, stage=ExecutionStage.COLLECTING, actor=self.actor,
@@ -828,7 +901,13 @@ def worker_from_environment() -> WorkerProcess:
     # The composition of the writer happens before the store and before any cycle: a provider with
     # a model refuses here, so the unit never comes up and never claims a task it would drop. The
     # dispatch holds the factory itself: every run builds its own writer when it claims.
-    default_writer_port(profile, confine)
+    proxy_lock = None
+    if profile.model is not None and confine is not None:
+        try:
+            proxy_lock = ModelProxyLock(profile.model.proxy_socket)
+        except ModelWriterError as exc:
+            raise LauncherError(str(exc)) from exc
+    default_writer_port(profile, confine, proxy_lock=proxy_lock)
     try:
         store = PostgresFactoryStore(
             settings.database_url, workflow_root=Path(workflow_root), workflow_repository=settings.worker_repository,
@@ -859,7 +938,7 @@ def worker_from_environment() -> WorkerProcess:
     dispatch = LocalWriterDispatch(
         service, actor=worker, profile=profile, runtime=runtime, admit=ResultPoster(client, token),
         pulse_seconds=max(1.0, settings.worker_lease_seconds / 3), janitor=janitor, confine=confine,
-        writer_port=default_writer_port,
+        proxy_lock=proxy_lock,
     )
     return compose_worker_from_environment(
         settings, service, actors=actors, dispatch=dispatch, workspace_releaser=janitor,

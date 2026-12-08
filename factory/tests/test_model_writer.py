@@ -96,6 +96,14 @@ def model_profile_data(root, **changes):
         "model_id": "probe-model",
         "client_command": ["/usr/bin/probe-cli", "--socket", MODEL_PROXY_SOCKET_PLACEHOLDER],
         "proxy_socket": str(root / "model-proxy" / "model.sock"),
+        "price_table": {
+            "schema_version": 1,
+            "input_usd_micros_per_million": 4_000_000,
+            "output_usd_micros_per_million": 16_000_000,
+            "reasoning_usd_micros_per_million": 8_000_000,
+            "cached_input_usd_micros_per_million": 400_000,
+            "cache_write_usd_micros_per_million": 1_000_000,
+        },
     }
     data.update(changes)
     return data
@@ -113,6 +121,10 @@ class CompositionTests(unittest.TestCase):
         listener = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
         listener.bind(str(directory / name))
         listener.close()
+        # A started proxy also creates its lock file (0600) beside the socket.
+        lock = directory / (name + ".lock")
+        lock.write_bytes(b"")
+        lock.chmod(0o600)
         return directory / name
 
     def writer(self, client=ANSWER_CLIENT, model=None, proxy_socket=None, confine=FakeConfine(), **changes):
@@ -156,17 +168,76 @@ class CompositionTests(unittest.TestCase):
 
     def test_the_model_profile_is_a_closed_shape(self):
         for change in ({"unknown": 1}, {"client_id": ""}, {"client_command": "not-a-list"},
-                       {"proxy_socket": "relative/model.sock"}, {"client_command": []}):
+                       {"proxy_socket": "relative/model.sock"}, {"client_command": []},
+                       {"price_table": {"schema_version": 1}}):
             with self.subTest(change=change), self.assertRaises(ValueError):
                 ModelWriterProfile.from_dict(model_profile_data(self.root, **change))
+
+    def test_the_worker_takes_the_lock_on_the_existing_file_in_a_read_only_directory(self):
+        # The proxy unit creates the lock in its own RuntimeDirectory; the worker unit runs under
+        # ProtectSystem=strict, so /run is read-only for it: the worker opens the existing file
+        # read-only and takes the flock, without writing anything.
+        socket_path = self.real_socket(self.root / "model-proxy")
+        lock_path = socket_path.parent / (socket_path.name + ".lock")
+        lock_path.write_bytes(b"")
+        lock_path.chmod(0o600)
+        socket_path.parent.chmod(0o500)
+        profile = ModelWriterProfile.from_dict(
+            model_profile_data(self.root, proxy_socket=str(socket_path)))
+        port = local_model_writer(repository=self.root, runtime=self.root / "runs",
+                                  checks=(("true",),), model=profile, confine=FakeConfine())
+        self.assertIsNotNone(port)
+        # Nothing was written: the lock file is untouched and the directory stayed read-only.
+        self.assertEqual(lock_path.read_bytes(), b"")
+        self.assertEqual(socket_path.parent.stat().st_mode & 0o777, 0o500)
+        socket_path.parent.chmod(0o700)
+
+    def test_a_missing_proxy_lock_file_is_a_stable_refusal(self):
+        # No proxy is running (no lock file beside the socket): the composition refuses with a
+        # stable code instead of creating the file itself or failing with a raw OSError.
+        directory = self.root / "model-proxy-no-lock"
+        directory.mkdir(mode=0o700)
+        listener = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        listener.bind(str(directory / "model.sock"))
+        listener.close()
+        profile = ModelWriterProfile.from_dict(
+            model_profile_data(self.root, proxy_socket=str(directory / "model.sock")))
+        with self.assertRaisesRegex(ModelWriterError, "^model_proxy_lock_unavailable$"):
+            local_model_writer(repository=self.root, runtime=self.root / "runs",
+                               checks=(("true",),), model=profile, confine=FakeConfine())
 
     def test_the_model_profile_round_trips_and_the_adapter_substitutes_the_socket(self):
         profile = ModelWriterProfile.from_dict(model_profile_data(self.root))
         self.assertEqual(ModelWriterProfile.from_dict(profile.to_dict()), profile)
+        # The usage of the run is priced by the table of the operator profile.
+        self.assertEqual(profile.price_table.input_usd_micros_per_million, 4_000_000)
         socket_path = self.root / "model-proxy" / "model.sock"
         command = HeadlessModelClient(identity(), profile.client_command).command(socket_path)
         self.assertEqual(command, ("/usr/bin/probe-cli", "--socket", str(socket_path)))
         self.assertNotIn(MODEL_PROXY_SOCKET_PLACEHOLDER, command)
+
+    def test_the_identity_of_the_run_keeps_the_client_the_model_and_the_os(self):
+        import platform
+        profile = ModelWriterProfile.from_dict(
+            model_profile_data(self.root, proxy_socket=str(self.real_socket(self.root / "model-proxy"))))
+        port = local_model_writer(repository=self.root, runtime=self.root / "runs",
+                                  checks=(("true",),), model=profile, confine=FakeConfine())
+        self.assertEqual(port.identity_extra["model_client"],
+                         {"client_id": "probe-cli", "client_version": "1.2.3", "model_id": "probe-model"})
+        # The operating system of the run enters the proof beside the client and the tooling.
+        self.assertIn(platform.system(), port.identity_extra["runtime_os"])
+
+    def test_a_second_composition_on_the_same_proxy_refuses(self):
+        # The lock of the proxy is held for the lifetime of the composition: two workers on one
+        # proxy would mix the usage facts of their runs.
+        profile = ModelWriterProfile.from_dict(
+            model_profile_data(self.root, proxy_socket=str(self.real_socket(self.root / "model-proxy"))))
+        held = local_model_writer(repository=self.root, runtime=self.root / "runs",
+                                  checks=(("true",),), model=profile, confine=FakeConfine())
+        self.assertIsNotNone(held)
+        with self.assertRaisesRegex(ModelWriterError, "^model_proxy_in_use$"):
+            local_model_writer(repository=self.root, runtime=self.root / "runs-two",
+                               checks=(("true",),), model=profile, confine=FakeConfine())
 
     def test_the_factory_composes_the_default_adapter_of_the_profile(self):
         (self.root / "repo").mkdir()
@@ -215,6 +286,10 @@ class ProofOfRunFixture:
         listener = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
         listener.bind(str(self.proxy_directory / "model.sock"))
         listener.close()
+        # A started proxy also creates its lock file (0600) beside the socket.
+        self.lock_path = self.proxy_directory / ("model.sock.lock")
+        self.lock_path.write_bytes(b"")
+        self.lock_path.chmod(0o600)
         self.proxy_socket = self.proxy_directory / "model.sock"
 
     def git(self, *args):
@@ -235,6 +310,41 @@ class ProofOfRunTests(ProofOfRunFixture, unittest.TestCase):
     def setUp(self):
         self.prepare_fixtures()
 
+    def test_the_parent_results_reach_the_inner_writer_unchanged(self):
+        writer = self.writer()
+        parent_results = ({
+            "task_id": self.packet.task_id,
+            "run_id": self.packet.run_id,
+            "fence": "0" * 16,
+            "result_digest": "a" * 64,
+        },)
+
+        class RecordingInner:
+            """A stand-in for the inner writer: it only records the arguments of its run."""
+
+            def __init__(self):
+                self.packet = None
+                self.prompt = None
+                self.stop = None
+                self.parent_results = None
+                self.mark = object()
+
+            def run(self, packet, prompt, stop=None, parent_results=()):
+                self.packet, self.prompt = packet, prompt
+                self.stop, self.parent_results = stop, parent_results
+                return self.mark
+
+        inner = RecordingInner()
+        writer._writer = inner
+        result = writer.run(self.packet, "Return 42", parent_results=parent_results)
+        # The exact tuple of the caller reaches the inner writer: the same object, unchanged.
+        self.assertIs(inner.parent_results, parent_results)
+        self.assertEqual(inner.parent_results, parent_results)
+        self.assertIs(inner.packet, self.packet)
+        self.assertEqual(inner.prompt, "Return 42")
+        self.assertIsNone(inner.stop)
+        self.assertIs(result, inner.mark)
+
     def test_the_identity_of_the_client_and_the_model_enters_the_proof(self):
         result = self.writer().run(self.packet, "Return 42")
         self.assertEqual(result.status, "checks_passed", self.log(result))
@@ -243,9 +353,14 @@ class ProofOfRunTests(ProofOfRunFixture, unittest.TestCase):
         other_model = self.writer(identity(model_id="other-model"))
         with self.assertRaisesRegex(ValueError, "run identity already belongs to another task input"):
             other_model.run(self.packet, "Return 42")
+        # The lock of the proxy is held while the composition lives: the next identity composes
+        # after the previous one is released.
+        del other_model
         other_client = self.writer(identity(client_version="9.9.9"))
         with self.assertRaisesRegex(ValueError, "run identity already belongs to another task input"):
             other_client.run(self.packet, "Return 42")
+        # The lock of the proxy is released with the composition: the repeat composes fresh.
+        del other_client
         # The same identity repeats the same run instead of executing twice.
         repeated = self.writer().run(self.packet, "Return 42")
         self.assertEqual(json.loads(repeated.report.read_text())["command_digest"], saved["command_digest"])
@@ -419,12 +534,17 @@ class ClosedAreaFilesTests(ProofOfRunFixture, unittest.TestCase):
     def test_an_empty_files_list_refuses_the_run(self):
         packet = self.packet_with_paths([], task_id="task-003", run_id="run-003")
         plain_command = (sys.executable, "-c", ANSWER_CLIENT, MODEL_PROXY_SOCKET_PLACEHOLDER)
+        # Each writer holds its proxy lock for the life of the process.
+        plain_socket = self.proxy_directory / "plain.sock"
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as listener:
+            listener.bind(str(plain_socket))
+        (self.proxy_directory / "plain.sock.lock").touch(mode=0o600)
         for name, writer in (
             ("files-placeholder", self.files_writer()),
             ("plain-command", LocalModelWriter(
                 repository=self.repo, runtime=self.root / "runs",
                 model=HeadlessModelClient(identity(), plain_command),
-                proxy_socket=self.proxy_socket, checks=((sys.executable, "-B", "check.py"),),
+                proxy_socket=plain_socket, checks=((sys.executable, "-B", "check.py"),),
                 confine=FakeConfine(),
             )),
         ):
