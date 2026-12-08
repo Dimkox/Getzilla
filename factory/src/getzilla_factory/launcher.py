@@ -752,7 +752,7 @@ class LocalWriterDispatch:
                     # reason reaches the run report, not only the journal.
                     self.janitor.quarantine_usage_refusal(handle, timeout_seconds=RELEASE_TIMEOUT_SECONDS)
                     self._release_run_failed(pulse.lease or lease,
-                                             FailureClass.PROTOCOL,
+                                             FailureClass.PROVIDER_TRANSPORT_UNAVAILABLE,
                                              "model_writer_usage_unavailable: no completed model call")
                     raise LauncherError("model_writer_usage_unavailable")
                 for index, name in enumerate(("input_tokens", "output_tokens", "reasoning_tokens",
@@ -768,7 +768,7 @@ class LocalWriterDispatch:
                 # the run report, not only the journal.
                 self.janitor.quarantine_usage_refusal(handle, timeout_seconds=RELEASE_TIMEOUT_SECONDS)
                 self._release_run_failed(pulse.lease or lease,
-                                         FailureClass.PROTOCOL,
+                                         FailureClass.PROVIDER_TRANSPORT_UNAVAILABLE,
                                          "model_writer_usage_unavailable: no completed model call")
                 raise LauncherError("model_writer_usage_unavailable")
         # The result commit gets its ref before anything else can fail or end this process.
@@ -1051,3 +1051,4 @@ __all__ = [
     "private_runtime_root", "result_ref", "trusted_dependencies_from_environment", "validate_writer_boundary",
     "worker_from_environment",
 ]
+# T06 spike: model writer completed one scoped edit.
