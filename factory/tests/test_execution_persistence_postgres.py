@@ -13,7 +13,7 @@ import uuid
 from fastapi.testclient import TestClient
 
 from getzilla_factory.api import Authenticator, create_app
-from getzilla_factory.contracts import canonical_digest
+from getzilla_factory.contracts import canonical_digest, canonical_json
 from getzilla_factory.execution_contracts import WorkspaceResultV1, workspace_evidence_digest
 from getzilla_factory.brokers import BrokerError, ProposalBroker, proposal_idempotency_key
 from getzilla_factory.migrations import (
@@ -3769,6 +3769,92 @@ class ExecutionPersistencePostgresTests(unittest.TestCase):
             )
             return cursor.fetchone()[0]
 
+    def test_sql_canonical_json_matches_python_for_nested_priced_usage_keys(self):
+        import psycopg
+
+        payload = {
+            "usage": [{
+                "cached_input_usd_micros_per_million": 250_000,
+                "cache_write_usd_micros_per_million": 500_000,
+                "cached_input_tokens": 3,
+                "cache_write_tokens": 5,
+                "é": "café",
+                "z": {},
+                "A": [],
+            }],
+        }
+        with psycopg.connect(DATABASE_URL) as connection:
+            row = connection.execute(
+                "SELECT factory.execution_canonical_json(%s::jsonb)",
+                (json.dumps(payload),),
+            ).fetchone()
+        self.assertEqual(row[0].encode("utf-8"), canonical_json(payload))
+
+    def test_completed_finalize_accepts_v2_usage_with_both_cache_components(self):
+        import psycopg
+
+        _task, execution = self.claim_execution(
+            "finalize-priced-usage", capabilities=["structured_output", "usage"]
+        )
+        table = PriceTableV1(1, 1_000_000, 2_000_000, 3_000_000, 250_000, 500_000)
+        usage = self.service.commit_execution_proposal(
+            execution.lease,
+            packet_digest=execution.packet_digest,
+            sequence=1,
+            event_type="usage.reported",
+            payload={
+                "provider_call_id": "finalize-v2-call",
+                "price_table": table.to_dict(),
+                "price_table_digest": price_table_digest(table),
+                "input_tokens": 10,
+                "output_tokens": 4,
+                "reasoning_tokens": 2,
+                "cached_input_tokens": 3,
+                "cache_write_tokens": 5,
+                "output_bytes": 20,
+            },
+            actor=WORKER,
+            protocol_version=PROTOCOL_VERSION_V2,
+        )
+        self.assertEqual((usage.total_tokens, usage.cost_usd_micros), (24, 26))
+        self.service.commit_execution_proposal(
+            execution.lease,
+            packet_digest=execution.packet_digest,
+            sequence=2,
+            event_type="run.completed",
+            payload={"summary": "complete"},
+            actor=WORKER,
+        )
+        for stage in (ExecutionStage.RUNNING, ExecutionStage.COLLECTING):
+            self.service.advance_execution(
+                execution.lease, packet_digest=execution.packet_digest, stage=stage, actor=WORKER,
+            )
+        finalizer = FactoryService(self.store, snapshot_broker=TrustedSnapshotBroker())
+        with psycopg.connect(DATABASE_URL) as connection:
+            connection.execute(
+                "UPDATE factory.usage_observations SET cached_input_tokens=5, cache_write_tokens=3 "
+                "WHERE run_id=%s",
+                (execution.lease.run_id,),
+            )
+        with self.assertRaises(StoreError):
+            finalizer.finalize_execution(
+                execution.lease, packet_digest=execution.packet_digest, actor=WORKER,
+            )
+        with psycopg.connect(DATABASE_URL) as connection:
+            connection.execute(
+                "UPDATE factory.usage_observations SET cached_input_tokens=3, cache_write_tokens=5 "
+                "WHERE run_id=%s",
+                (execution.lease.run_id,),
+            )
+        result = finalizer.finalize_execution(
+            execution.lease, packet_digest=execution.packet_digest, actor=WORKER,
+        )
+        self.assertEqual(result.m4_status, "ready_for_human")
+        self.assertEqual(
+            result.usage_evidence_digest,
+            workspace_evidence_digest("usage", [usage.idempotency_key]),
+        )
+
     def test_completed_finalize_requires_exact_authoritative_usage_pair(self):
         import psycopg
 
@@ -6768,10 +6854,10 @@ class FreshClusterArtifactAttestorMigrationTests(unittest.TestCase):
             )
 
         migrations = discover_migrations()
-        if (len(migrations) != 33 or
-                [item.version for item in migrations] != list(range(1, 34)) or
+        if (len(migrations) != 34 or
+                [item.version for item in migrations] != list(range(1, 35)) or
                 migrations[14].name != "015_execution_canonical_persistence.sql"):
-            raise AssertionError("fresh-cluster test requires the complete current migration history 001..033")
+            raise AssertionError("fresh-cluster test requires the complete current migration history 001..034")
         with psycopg.connect(FRESH_CLUSTER_DATABASE_URL) as connection:
             with connection.cursor() as cursor:
                 cursor.execute("SELECT to_regnamespace('factory'),to_regrole('factory_artifact_attestor')")
