@@ -1487,6 +1487,60 @@ class ModelUsageTests(TemporaryRoot):
         self.assertEqual((quarantine["reason"], quarantine["task_id"], quarantine["run_id"]),
                          ("model_writer_usage_unavailable", TASK, RUN))
 
+    def test_usage_refusal_quarantine_survives_a_db_release_error(self):
+        writer_head = orphan_commit(self.root / "repo")
+        dispatch = self.dispatch()
+        self.service.release.side_effect = StoreError("fixture refusal database unavailable")
+        with patch.object(FakeWriter, "commit", writer_head):
+            dispatch(EXECUTION, PACKET, self.renew)
+        self.assertEqual(dispatch.last_error, "StoreError: fixture refusal database unavailable")
+        self.assert_usage_refusal_quarantined(writer_head)
+        recovery = WorkspaceJanitor(self.profile.runtime_root, self.runtime.workspace,
+                                    repository=self.profile.repository_root)
+        self.assertEqual(recovery.release(HANDLE, 5), WorkspaceReleaseOutcome("already_absent"))
+        self.assert_usage_refusal_quarantined(writer_head)
+        self.admit.assert_not_called()
+
+    def test_usage_refusal_marker_fences_recovery_after_quarantine_rename_fails(self):
+        writer_head = orphan_commit(self.root / "repo")
+        dispatch = self.dispatch()
+        run = self.janitor.run_directory(HANDLE)
+        real_rename = os.rename
+
+        def fail_quarantine(source, destination, *args, **kwargs):
+            if source == run:
+                raise OSError("fixture quarantine rename failed")
+            return real_rename(source, destination, *args, **kwargs)
+
+        with patch.object(os, "rename", side_effect=fail_quarantine), patch.object(FakeWriter, "commit", writer_head):
+            dispatch(EXECUTION, PACKET, self.renew)
+        self.assertEqual(dispatch.last_error, "WorkspaceError: workspace_quarantine_failed")
+        marker = run / "usage_refused.json"
+        self.assertTrue(marker.is_file())
+        self.assertEqual(stat.S_IMODE(marker.stat().st_mode), 0o600)
+        self.assertEqual(json.loads(marker.read_text()),
+                         {"reason": "model_writer_usage_unavailable", "task_id": TASK, "run_id": RUN})
+        self.service.release.assert_not_called()
+        self.admit.assert_not_called()
+        recovery = WorkspaceJanitor(self.profile.runtime_root, self.runtime.workspace,
+                                    repository=self.profile.repository_root)
+        self.assertEqual(recovery.release(HANDLE, 5), WorkspaceReleaseOutcome("quarantined"))
+        self.assert_usage_refusal_quarantined(writer_head)
+
+    def test_partial_usage_refusal_marker_still_fences_recovery(self):
+        run = self.janitor.run_directory(HANDLE)
+        run.mkdir(mode=0o700, parents=True)
+        marker = run / "usage_refused.json"
+        marker.touch(mode=0o600)
+        marker.write_text('{"reason":', encoding="utf-8")
+        with patch.object(self.janitor, "_anchor") as anchor:
+            self.assertEqual(self.janitor.release(HANDLE, 5), WorkspaceReleaseOutcome("quarantined"))
+        anchor.assert_not_called()
+        destination = run.parent / "quarantine" / run.name
+        self.assertEqual((destination / marker.name).read_text(), '{"reason":')
+        quarantine = json.loads((destination / "quarantine.json").read_text())
+        self.assertEqual(quarantine["reason"], "workspace_usage_refusal_marker_unreadable")
+
     def test_the_journal_of_the_proxy_holds_no_key_of_the_writer(self):
         dispatch = self.dispatch(journal_records=[self.record(input_tokens=2, output_tokens=1)])
         dispatch(EXECUTION, PACKET, self.renew)

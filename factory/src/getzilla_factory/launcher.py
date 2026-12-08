@@ -334,18 +334,11 @@ class WorkspaceJanitor:
         return self.runtime_root / identity
 
     def release(self, handle: WorkspaceHandle, timeout_seconds: float) -> WorkspaceReleaseOutcome:
-        return self._release(handle, timeout_seconds)
-
-    def quarantine_usage_refusal(self, handle: WorkspaceHandle, timeout_seconds: float) -> WorkspaceReleaseOutcome:
-        return self._release(handle, timeout_seconds, quarantine_reason="model_writer_usage_unavailable")
-
-    def _release(self, handle: WorkspaceHandle, timeout_seconds: float, *,
-                 quarantine_reason: str | None = None) -> WorkspaceReleaseOutcome:
         if (isinstance(timeout_seconds, bool) or not isinstance(timeout_seconds, (int, float))
                 or not 0 < timeout_seconds < 30):
             raise WorkspaceError("workspace_release_timeout")
         deadline = time.monotonic() + timeout_seconds
-        removed = self._remove(self.run_directory(handle), handle, deadline, quarantine_reason=quarantine_reason)
+        removed = self._remove(self.run_directory(handle), handle, deadline)
         remaining = deadline - time.monotonic()
         if remaining <= 0:
             raise TimeoutError("workspace release margin exhausted")
@@ -357,6 +350,55 @@ class WorkspaceJanitor:
         else:
             status = "already_absent"
         return WorkspaceReleaseOutcome(status)
+
+    @staticmethod
+    def _usage_refusal_record(handle: WorkspaceHandle) -> dict:
+        return {"reason": "model_writer_usage_unavailable", "task_id": handle.task_id, "run_id": handle.run_id}
+
+    def quarantine_usage_refusal(self, handle: WorkspaceHandle, timeout_seconds: float) -> WorkspaceReleaseOutcome:
+        run = self.run_directory(handle)
+        if not self._run_exists(run):
+            raise WorkspaceError("workspace_usage_refusal_marker_failed")
+        try:
+            directory = os.open(run, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+            try:
+                descriptor = os.open("usage_refused.json", os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600,
+                                     dir_fd=directory)
+                with os.fdopen(descriptor, "w", encoding="utf-8") as stream:
+                    json.dump(self._usage_refusal_record(handle), stream, sort_keys=True)
+                    stream.flush()
+                    os.fsync(stream.fileno())
+                os.fsync(directory)
+            finally:
+                os.close(directory)
+        except OSError as exc:
+            raise WorkspaceError("workspace_usage_refusal_marker_failed") from exc
+        return self.release(handle, timeout_seconds)
+
+    def _usage_refusal_reason(self, run: Path, handle: WorkspaceHandle) -> str | None:
+        marker = run / "usage_refused.json"
+        fallback = "workspace_usage_refusal_marker_unreadable"
+        try:
+            info = marker.lstat()
+        except FileNotFoundError:
+            return None
+        except OSError:
+            return fallback
+        if not stat.S_ISREG(info.st_mode) or info.st_uid != os.geteuid():
+            return fallback
+
+        def open_marker(path, flags):
+            return os.open(path, flags | os.O_NOFOLLOW | os.O_NONBLOCK)
+
+        try:
+            with open(marker, "rb", opener=open_marker) as stream:
+                current = os.fstat(stream.fileno())
+                if (current.st_dev, current.st_ino) != (info.st_dev, info.st_ino) or not 0 < current.st_size <= 4096:
+                    return fallback
+                record = json.loads(stream.read(4096))
+        except (OSError, ValueError, RecursionError):
+            return fallback
+        return record["reason"] if record == self._usage_refusal_record(handle) else fallback
 
     @staticmethod
     def _report(run: Path) -> dict | None:
@@ -409,16 +451,22 @@ class WorkspaceJanitor:
                 raise TimeoutError("workspace release margin exhausted")
             anchor_result(self.repository, handle.task_id, handle.run_id, head)
 
-    def _remove(self, run: Path, handle: WorkspaceHandle, deadline: float, *,
-                quarantine_reason: str | None = None) -> str:
+    @staticmethod
+    def _run_exists(run: Path) -> bool:
         try:
             info = run.lstat()
         except FileNotFoundError:
-            return "absent"
+            return False
         except OSError as exc:
             raise WorkspaceError("workspace_root_unavailable") from exc
         if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.geteuid():
             raise WorkspaceError("workspace_root_changed")
+        return True
+
+    def _remove(self, run: Path, handle: WorkspaceHandle, deadline: float) -> str:
+        if not self._run_exists(run):
+            return "absent"
+        quarantine_reason = self._usage_refusal_reason(run, handle)
         if quarantine_reason is not None:
             self._quarantine(run, handle, quarantine_reason)
             return "quarantined"
@@ -697,10 +745,10 @@ class LocalWriterDispatch:
                     # at once as an infrastructure failure whose diagnostic names the missing
                     # completed model call, the lease is not burned waiting for recovery, and the
                     # reason reaches the run report, not only the journal.
+                    self.janitor.quarantine_usage_refusal(handle, timeout_seconds=RELEASE_TIMEOUT_SECONDS)
                     self._release_run_failed(pulse.lease or lease,
                                              FailureClass.PROVIDER_TRANSPORT_UNAVAILABLE,
                                              "model_writer_usage_unavailable: no completed model call")
-                    self.janitor.quarantine_usage_refusal(handle, timeout_seconds=RELEASE_TIMEOUT_SECONDS)
                     raise LauncherError("model_writer_usage_unavailable")
                 for index, name in enumerate(("input_tokens", "output_tokens", "reasoning_tokens",
                                               "cached_input_tokens", "cache_write_tokens")):
@@ -713,10 +761,10 @@ class LocalWriterDispatch:
                 # once as an infrastructure failure whose diagnostic names the missing completed
                 # model call, the lease is not burned waiting for recovery, and the reason reaches
                 # the run report, not only the journal.
+                self.janitor.quarantine_usage_refusal(handle, timeout_seconds=RELEASE_TIMEOUT_SECONDS)
                 self._release_run_failed(pulse.lease or lease,
                                          FailureClass.PROVIDER_TRANSPORT_UNAVAILABLE,
                                          "model_writer_usage_unavailable: no completed model call")
-                self.janitor.quarantine_usage_refusal(handle, timeout_seconds=RELEASE_TIMEOUT_SECONDS)
                 raise LauncherError("model_writer_usage_unavailable")
         # The result commit gets its ref before anything else can fail or end this process.
         anchored = None
