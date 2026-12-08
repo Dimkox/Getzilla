@@ -1,6 +1,6 @@
 """PostgreSQL bootstrap cases driven by the integration test fixture."""
 
-from getzilla_factory.migrations import PostgresMigrator
+from getzilla_factory.migrations import PostgresMigrator, discover_migrations
 
 
 def shipped_local_bootstrap_provisions_effective_runtime_login(case, database_url):
@@ -14,7 +14,7 @@ def shipped_local_bootstrap_provisions_effective_runtime_login(case, database_ur
         case.runtime_url,
     )
     case.assertEqual(result["database_role"], "factory_runtime")
-    case.assertEqual(result["schema_version"], 33)
+    case.assertEqual(result["schema_version"], discover_migrations()[-1].version)
     case.assertEqual(
         PostgresMigrator(database_url).apply(
             expected_runtime_login=case.runtime_login
