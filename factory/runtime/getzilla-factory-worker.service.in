@@ -20,6 +20,7 @@ WorkingDirectory=/var/lib/getzilla-factory
 ExecStart=/opt/getzilla-factory/current/venv/bin/getzilla-factory run-worker
 Environment=PYTHONDONTWRITEBYTECODE=1
 Environment=PYTHONUNBUFFERED=1
+Environment=FACTORY_WORKER_ISOLATION=bubblewrap
 # The native workflow boundary of the worker imports the getzilla package. The package is part of the
 # release tree, not of the virtual environment.
 Environment=PYTHONPATH=/opt/getzilla-factory/current/repository/.getzilla
