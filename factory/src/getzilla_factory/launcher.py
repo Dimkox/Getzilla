@@ -680,6 +680,7 @@ class LocalWriterDispatch:
         self._require_parent_results(grant, parents)
         model = self.profile.model
         usage_offset = 0
+        journal_identity: list[tuple[int, int]] = []
         if model is not None:
             if self.proxy_lock is None:
                 raise LauncherError("model_proxy_lock_unavailable")
@@ -687,7 +688,7 @@ class LocalWriterDispatch:
             try:
                 self.proxy_lock.verify_current()
                 # The initial offset separates old journal records from this writer's usage.
-                _, usage_offset = read_usage_records(proxy_socket, 0)
+                _, usage_offset = read_usage_records(proxy_socket, 0, journal_identity=journal_identity)
             except (ModelWriterError, ModelProxyError) as exc:
                 raise LauncherError(str(exc)) from exc
         # The stages of the run follow the plan: the store completes a run only from the collecting stage.
@@ -731,9 +732,13 @@ class LocalWriterDispatch:
             # The usage of a model run is the fact of the proxy: the buckets that the upstream
             # answers carried while the writer of this run was the only caller of the proxy.
             try:
+                self.proxy_lock.verify_current()
                 require_healthy_usage_journal(proxy_socket)
-                records, _ = read_usage_records(proxy_socket, usage_offset)
-            except ModelProxyError as exc:
+                records, _ = read_usage_records(proxy_socket, usage_offset, journal_identity=journal_identity)
+                self.proxy_lock.verify_current()
+            except (ModelProxyError, ModelWriterError) as exc:
+                self.janitor.quarantine_usage_refusal(handle, timeout_seconds=RELEASE_TIMEOUT_SECONDS)
+                self._release_run_failed(pulse.lease or lease, FailureClass.PROTOCOL, str(exc))
                 raise LauncherError(str(exc)) from exc
             model_usage = [0, 0, 0, 0, 0]
             for record in records:
@@ -747,7 +752,7 @@ class LocalWriterDispatch:
                     # reason reaches the run report, not only the journal.
                     self.janitor.quarantine_usage_refusal(handle, timeout_seconds=RELEASE_TIMEOUT_SECONDS)
                     self._release_run_failed(pulse.lease or lease,
-                                             FailureClass.PROVIDER_TRANSPORT_UNAVAILABLE,
+                                             FailureClass.PROTOCOL,
                                              "model_writer_usage_unavailable: no completed model call")
                     raise LauncherError("model_writer_usage_unavailable")
                 for index, name in enumerate(("input_tokens", "output_tokens", "reasoning_tokens",
@@ -763,7 +768,7 @@ class LocalWriterDispatch:
                 # the run report, not only the journal.
                 self.janitor.quarantine_usage_refusal(handle, timeout_seconds=RELEASE_TIMEOUT_SECONDS)
                 self._release_run_failed(pulse.lease or lease,
-                                         FailureClass.PROVIDER_TRANSPORT_UNAVAILABLE,
+                                         FailureClass.PROTOCOL,
                                          "model_writer_usage_unavailable: no completed model call")
                 raise LauncherError("model_writer_usage_unavailable")
         # The result commit gets its ref before anything else can fail or end this process.

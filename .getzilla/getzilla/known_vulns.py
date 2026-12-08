@@ -528,6 +528,14 @@ def _inventory_files(root: Path, patterns: tuple[str, ...]) -> list[str]:
                     if entry.name == '.git' or _excluded(name, patterns):
                         continue
                     if entry.is_symlink():
+                        if not relative and (entry.name == '.venv' or entry.name.startswith('.venv.previous-')):
+                            environments = root.resolve() / '.getzilla/runtime/environments'
+                            try:
+                                target = Path(entry.path).resolve(strict=True)
+                            except (OSError, RuntimeError):
+                                target = None
+                            if target is not None and environments in target.parents and target.is_dir():
+                                continue
                         label = 'Cargo' if entry.name.startswith('Cargo.') else 'dependency'
                         raise VulnerabilityError(f'incomplete {label} inventory: linked source input')
                     if entry.is_dir(follow_symlinks=False):

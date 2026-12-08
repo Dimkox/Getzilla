@@ -179,7 +179,8 @@ def usage_journal_path(socket_path: Path) -> Path:
     return socket_path.parent / (socket_path.name + ".usage.jsonl")
 
 
-def read_usage_records(socket_path: Path, offset: int = 0) -> tuple[tuple[dict, ...], int]:
+def read_usage_records(socket_path: Path, offset: int = 0, *,
+                       journal_identity: list[tuple[int, int]] | None = None) -> tuple[tuple[dict, ...], int]:
     """Read the usage records that the proxy appended since the byte offset.
 
     The proxy serves one request at a time and one worker, so the records after the offset belong
@@ -196,6 +197,12 @@ def read_usage_records(socket_path: Path, offset: int = 0) -> tuple[tuple[dict, 
             info = os.fstat(stream.fileno())
             if not stat.S_ISREG(info.st_mode) or info.st_uid != os.geteuid() or not 0 <= offset <= info.st_size:
                 raise ValueError("invalid journal file or offset")
+            identity = (info.st_dev, info.st_ino)
+            if journal_identity is not None:
+                if journal_identity and journal_identity[0] != identity:
+                    raise ModelProxyError("model_usage_journal_replaced")
+                if not journal_identity:
+                    journal_identity.append(identity)
             if offset:
                 stream.seek(offset - 1)
                 if stream.read(1) != b"\n":
