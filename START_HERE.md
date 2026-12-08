@@ -63,3 +63,5 @@ but cannot be declared dead by timeout. A live or unknown owner keeps the lease.
 Active or interrupted workers and unconfirmed execution cleanup block transfer.
 Stop ends a turn and does not release ownership. See
 [workspace lease and session takeover](engineering/runbooks/agent-procedures.md#workspace-lease-and-session-takeover).
+
+Factory spike delivery uses the spike/self-host branch.
