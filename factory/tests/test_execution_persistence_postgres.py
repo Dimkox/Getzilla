@@ -6926,7 +6926,7 @@ class FreshClusterArtifactAttestorMigrationTests(unittest.TestCase):
             [(item.version, item.name) for item in migrations[14:-1]],
         )
         prefix = migrator.status()
-        self.assertEqual(prefix[-1].version, 32)
+        self.assertEqual(prefix[-1].version, migrations[-2].version)
         self.assertEqual(migrator.apply(), (migrations[-1],))
         self.assertEqual(migrator.status()[:-1], prefix)
         self.assertEqual(migrator.apply(), ())
