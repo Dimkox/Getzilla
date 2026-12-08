@@ -788,6 +788,7 @@ def model_worker_profile_data(root, **changes):
         "model_id": "probe-model",
         "client_command": ["/usr/bin/probe-cli", "--socket", "{model_proxy_socket}"],
         "proxy_socket": str(root / "model-proxy" / "model.sock"),
+        "sandbox_ro_paths": [],
         "price_table": {
             "schema_version": 1,
             "input_usd_micros_per_million": 4_000_000,
