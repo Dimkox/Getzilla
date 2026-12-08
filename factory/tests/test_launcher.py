@@ -1422,6 +1422,125 @@ class ModelUsageTests(TemporaryRoot):
         self.admit.assert_not_called()
         self.assertFalse(any(call[0] == "commit_execution_proposal" for call in self.service.method_calls))
 
+    def test_an_incomplete_usage_record_terminates_the_run_at_once_as_an_infrastructure_failure(self):
+        from getzilla_factory.models import FailureClass
+
+        complete = self.record(input_tokens=11, output_tokens=7)
+        incomplete = self.record(output_tokens=5)
+        incomplete["complete"] = False
+        writer_head = orphan_commit(self.root / "repo")
+        dispatch = self.dispatch(journal_records=[complete, incomplete])
+        with patch.object(FakeWriter, "commit", writer_head):
+            dispatch(EXECUTION, PACKET, self.renew)
+        self.assertEqual(dispatch.last_error, "LauncherError: model_writer_usage_unavailable")
+        # Variant B for the usage fact of a model provider, as for a missing parent result: the
+        # claimed run terminates at once as an infrastructure failure whose diagnostic names the
+        # missing completed model call, and the lease is not burned waiting for recovery.
+        self.assertEqual(self.service.release.call_count, 1)
+        arguments, keywords = self.service.release.call_args
+        self.assertEqual((arguments[0], keywords["outcome"]),
+                         (LEASE, FailureClass.PROVIDER_TRANSPORT_UNAVAILABLE))
+        self.assertEqual(keywords["diagnostic"],
+                         "model_writer_usage_unavailable: no completed model call")
+        self.assertEqual([item[0] for item in self.service.method_calls],
+                         ["advance_execution", "release"])
+        # The result of the run is not offered: nothing is admitted, and the result ref of this
+        # run does not exist yet.
+        self.assertEqual(self.admit.call_args_list, [])
+        self.assert_usage_refusal_quarantined(writer_head)
+
+    def test_a_run_without_usage_records_terminates_the_run_at_once_as_an_infrastructure_failure(self):
+        from getzilla_factory.models import FailureClass
+
+        writer_head = orphan_commit(self.root / "repo")
+        dispatch = self.dispatch()
+        with patch.object(FakeWriter, "commit", writer_head):
+            dispatch(EXECUTION, PACKET, self.renew)
+        self.assertEqual(dispatch.last_error, "LauncherError: model_writer_usage_unavailable")
+        # Variant B for the usage fact of a model provider: a provider that called a model never
+        # records zero tokens, so the claimed run terminates at once as an infrastructure failure
+        # whose diagnostic names the missing completed model call, and the lease is not burned
+        # waiting for recovery.
+        self.assertEqual(self.service.release.call_count, 1)
+        arguments, keywords = self.service.release.call_args
+        self.assertEqual((arguments[0], keywords["outcome"]),
+                         (LEASE, FailureClass.PROVIDER_TRANSPORT_UNAVAILABLE))
+        self.assertEqual(keywords["diagnostic"],
+                         "model_writer_usage_unavailable: no completed model call")
+        self.assertEqual([item[0] for item in self.service.method_calls],
+                         ["advance_execution", "release"])
+        # The result of the run is not offered: nothing is admitted, and the result ref of this
+        # run does not exist yet.
+        self.assertEqual(self.admit.call_args_list, [])
+        self.assert_usage_refusal_quarantined(writer_head)
+
+    def assert_usage_refusal_quarantined(self, writer_head):
+        self.assertNotEqual(writer_head, PACKET.authority.exact_head_sha)
+        self.assertEqual(git(self.root / "repo", "rev-parse", "-q", "--verify", REF), "")
+        run = self.janitor.run_directory(HANDLE)
+        self.assertFalse(run.exists())
+        destination = run.parent / "quarantine" / run.name
+        self.assertTrue((destination / "workspace").is_dir())
+        report = json.loads((destination / "result.json").read_text())
+        self.assertEqual(report["result_head_sha"], writer_head)
+        quarantine = json.loads((destination / "quarantine.json").read_text())
+        self.assertEqual((quarantine["reason"], quarantine["task_id"], quarantine["run_id"]),
+                         ("model_writer_usage_unavailable", TASK, RUN))
+
+    def test_usage_refusal_quarantine_survives_a_db_release_error(self):
+        writer_head = orphan_commit(self.root / "repo")
+        dispatch = self.dispatch()
+        self.service.release.side_effect = StoreError("fixture refusal database unavailable")
+        with patch.object(FakeWriter, "commit", writer_head):
+            dispatch(EXECUTION, PACKET, self.renew)
+        self.assertEqual(dispatch.last_error, "StoreError: fixture refusal database unavailable")
+        self.assert_usage_refusal_quarantined(writer_head)
+        recovery = WorkspaceJanitor(self.profile.runtime_root, self.runtime.workspace,
+                                    repository=self.profile.repository_root)
+        self.assertEqual(recovery.release(HANDLE, 5), WorkspaceReleaseOutcome("already_absent"))
+        self.assert_usage_refusal_quarantined(writer_head)
+        self.admit.assert_not_called()
+
+    def test_usage_refusal_marker_fences_recovery_after_quarantine_rename_fails(self):
+        writer_head = orphan_commit(self.root / "repo")
+        dispatch = self.dispatch()
+        run = self.janitor.run_directory(HANDLE)
+        real_rename = os.rename
+
+        def fail_quarantine(source, destination, *args, **kwargs):
+            if source == run:
+                raise OSError("fixture quarantine rename failed")
+            return real_rename(source, destination, *args, **kwargs)
+
+        with patch.object(os, "rename", side_effect=fail_quarantine), patch.object(FakeWriter, "commit", writer_head):
+            dispatch(EXECUTION, PACKET, self.renew)
+        self.assertEqual(dispatch.last_error, "WorkspaceError: workspace_quarantine_failed")
+        marker = run / "usage_refused.json"
+        self.assertTrue(marker.is_file())
+        self.assertEqual(stat.S_IMODE(marker.stat().st_mode), 0o600)
+        self.assertEqual(json.loads(marker.read_text()),
+                         {"reason": "model_writer_usage_unavailable", "task_id": TASK, "run_id": RUN})
+        self.service.release.assert_not_called()
+        self.admit.assert_not_called()
+        recovery = WorkspaceJanitor(self.profile.runtime_root, self.runtime.workspace,
+                                    repository=self.profile.repository_root)
+        self.assertEqual(recovery.release(HANDLE, 5), WorkspaceReleaseOutcome("quarantined"))
+        self.assert_usage_refusal_quarantined(writer_head)
+
+    def test_partial_usage_refusal_marker_still_fences_recovery(self):
+        run = self.janitor.run_directory(HANDLE)
+        run.mkdir(mode=0o700, parents=True)
+        marker = run / "usage_refused.json"
+        marker.touch(mode=0o600)
+        marker.write_text('{"reason":', encoding="utf-8")
+        with patch.object(self.janitor, "_anchor") as anchor:
+            self.assertEqual(self.janitor.release(HANDLE, 5), WorkspaceReleaseOutcome("quarantined"))
+        anchor.assert_not_called()
+        destination = run.parent / "quarantine" / run.name
+        self.assertEqual((destination / marker.name).read_text(), '{"reason":')
+        quarantine = json.loads((destination / "quarantine.json").read_text())
+        self.assertEqual(quarantine["reason"], "workspace_usage_refusal_marker_unreadable")
+
     def test_the_journal_of_the_proxy_holds_no_key_of_the_writer(self):
         dispatch = self.dispatch(journal_records=[self.record(input_tokens=2, output_tokens=1)])
         dispatch(EXECUTION, PACKET, self.renew)
