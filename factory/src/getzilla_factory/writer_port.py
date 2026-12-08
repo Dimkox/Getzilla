@@ -17,4 +17,5 @@ if TYPE_CHECKING:
 class WriterPort(Protocol):
     """Run one granted packet of a writer."""
 
-    def run(self, packet: TaskPacketV1, prompt: str, stop: WriterStop | None = None) -> LocalWriterResult: ...
+    def run(self, packet: TaskPacketV1, prompt: str, stop: WriterStop | None = None,
+            parent_results: tuple[dict, ...] = ()) -> LocalWriterResult: ...

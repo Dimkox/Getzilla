@@ -133,12 +133,55 @@ class LocalWriterTests(unittest.TestCase):
         self.assertNotEqual(json.loads(result.report.read_text())['checks'][0]['returncode'], 0)
         self.assertEqual(self.git('rev-parse', 'HEAD').strip(), self.head)
 
+    def test_a_failing_check_records_the_exact_error_without_secrets(self):
+        self.writer.write_text(self.writer.read_text().replace('return 42', 'return 41'))
+        check = (sys.executable, '-B', '-c',
+                 "import sys\n"
+                 "print('postgresql://factory:pw@db:5432/factory')\n"
+                 "print('Authorization: Bearer sk-live-abc123def456')\n"
+                 "print('SOME_TOKEN=sekret-value-1234567890')\n"
+                 "print('/home/pall/.zcode/worker.token: no such file')\n"
+                 "print('check failed: answer != 42', file=sys.stderr)\n"
+                 "raise SystemExit(3)\n")
+        from getzilla_factory.local_writer import LocalWriter
+        runner = LocalWriter(self.repo, self.root / 'runs', (sys.executable, str(self.writer)), (check,))
+        result = runner.run(self.packet, 'Return 42')
+        self.assertEqual(result.status, 'checks_failed')
+        saved = json.loads(result.report.read_text())
+        failure = saved['checks'][0]['failure']
+        self.assertEqual(failure['returncode'], 3)
+        # The exact error stays readable; a database URI, a bearer header, a token assignment and a
+        # path that names a token do not. The tail reaches the journal and the run report.
+        self.assertIn('check failed: answer != 42', failure['tail'])
+        self.assertNotIn('postgresql://', failure['tail'])
+        self.assertNotIn('sk-live-abc123def456', failure['tail'])
+        self.assertNotIn('sekret-value-1234567890', failure['tail'])
+        self.assertNotIn('.zcode/worker.token', failure['tail'])
+        self.assertIn('[REDACTED]', failure['tail'])
+        self.assertTrue(all('postgresql://' not in part for part in failure['command']))
+        detail = result.failure_detail
+        self.assertIn('returned 3', detail)
+        self.assertIn('check failed: answer != 42', detail)
+        self.assertNotIn('postgresql://', detail)
+        self.assertNotIn('sk-live-abc123def456', detail)
+        self.assertNotIn('sekret-value-1234567890', detail)
+
     def test_same_task_run_is_not_executed_twice(self):
         runner = self.runner()
         first = runner.run(self.packet, 'Return 42')
         second = runner.run(self.packet, 'Return 42')
         self.assertEqual(first.result_head_sha, second.result_head_sha)
         self.assertEqual(first.report, second.report)
+
+    def test_the_run_task_file_names_the_exact_parent_results(self):
+        parents = (dict(task_id='00000000-0000-0000-0000-000000000009', run_id='run-parent',
+                        fence=2, result_digest='a' * 64),)
+        result = self.runner().run(self.packet, 'Return 42', parent_results=parents)
+        self.assertEqual(result.status, 'checks_passed')
+        task = json.loads((result.report.parent / 'task.json').read_text())
+        # The writer command reads the exact accepted runs from the task file of the run.
+        self.assertEqual(task['parent_results'], list(parents))
+        self.assertEqual(task['packet']['task_id'], self.packet.task_id)
 
     def test_changed_verification_command_cannot_reuse_previous_success(self):
         first = self.runner()

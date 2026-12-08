@@ -1,3 +1,4 @@
+from contextlib import contextmanager
 from dataclasses import replace
 import hashlib
 import json
@@ -9,11 +10,14 @@ import stat
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import unittest
 from unittest import mock
 from unittest.mock import Mock, call, patch
 from uuid import uuid4
+
+import httpx
 
 from getzilla_factory.contracts import canonical_digest
 from getzilla_factory.execution_contracts import ExecutionSelectionV1, TaskPacketV1
@@ -33,14 +37,16 @@ from getzilla_factory.launcher import (
     validate_writer_boundary,
 )
 from getzilla_factory.local_writer import LocalWriter, LocalWriterResult
-from getzilla_factory.model_proxy import usage_journal_path
+from getzilla_factory.model_proxy import ModelProxy, usage_journal_path
 from getzilla_factory.models import Actor, ExecutionGrant, ExecutionStage
 from getzilla_factory.pricing import PriceTableV1, price_table_digest
+from getzilla_factory.store import StoreError
 from getzilla_factory.worker import WORKER_SCOPES
 from getzilla_factory.workspace import WorkspaceError, WorkspaceHandle, WorkspaceReleaseOutcome
 
 from factory.tests.test_execution_contracts import valid_packet
 from factory.tests.test_execution_service import GRANT, selection
+from factory.tests.test_model_proxy import split_response, unix_request
 
 PROMPT = "Add one file below factory/src.\n"
 TASK, RUN = str(uuid4()), str(uuid4())
@@ -398,13 +404,14 @@ class FakeWriter:
 
     status = "checks_passed"
     commit = None
+    failure_detail = None
 
     def __init__(self, repository, runtime, command, checks, confine=None):
         # The launcher passes the confinement of the real writer; this fake starts no process.
         self.confine = confine
         self.runtime = Path(runtime)
 
-    def run(self, packet, prompt, stop=None):
+    def run(self, packet, prompt, stop=None, parent_results=()):
         # The fake starts no process, so an outside stop request cannot reach it.
         source = packet.authority.exact_head_sha
         head = self.commit if self.status == "checks_passed" and self.commit else source
@@ -416,8 +423,11 @@ class FakeWriter:
             "status": self.status, "input_head_sha": source, "result_head_sha": head,
         }))
         info = run.lstat()
-        return LocalWriterResult(self.status, packet.packet_digest, source, head, run / "change.patch",
-                                 run / "result.json", run / "workspace", (info.st_dev, info.st_ino))
+        arguments = (self.status, packet.packet_digest, source, head, run / "change.patch",
+                     run / "result.json", run / "workspace", (info.st_dev, info.st_ino))
+        if self.failure_detail is not None:
+            return LocalWriterResult(*arguments, failure_detail=self.failure_detail)
+        return LocalWriterResult(*arguments)
 
 
 class WorkerActorTests(TemporaryRoot):
@@ -549,7 +559,7 @@ class IdleNoticeTests(unittest.TestCase):
         self.assertIn("factory worker: no work: no-ready-task", self.process(None))
 
 
-class DispatchTests(TemporaryRoot):
+class DispatchFixture(TemporaryRoot):
     def setUp(self):
         super().setUp()
         init_repository(self.root / "repo")
@@ -560,6 +570,8 @@ class DispatchTests(TemporaryRoot):
                                         repository=self.profile.repository_root)
         self.service = Mock()
         self.service.execution_attempt = Mock(return_value=ATTEMPT)
+        # A task without a bound node holds no parent results; the real derivation is a store read.
+        self.service.execution_parent_results = lambda *arguments, **keywords: ()
         self.admit = Mock()
         self.renew = Mock(return_value=LEASE)
         writer = patch("getzilla_factory.launcher.LocalWriter", FakeWriter)
@@ -571,174 +583,6 @@ class DispatchTests(TemporaryRoot):
                        admit=self.admit, pulse_seconds=60, janitor=self.janitor)
         options.update(changes)
         return LocalWriterDispatch(**options)
-
-    def test_a_passed_run_is_admitted_completed_finalized_and_released(self):
-        dispatch = self.dispatch()
-        dispatch(EXECUTION, PACKET, self.renew)
-        self.assertIsNone(dispatch.last_error)
-        ((lease, envelope), _), = self.admit.call_args_list
-        # The store binds the envelope to the lease: its packet digest and its open attempt.
-        self.assertEqual((lease, envelope.packet_digest, envelope.attempt_id),
-                         (LEASE, LEASE.packet_digest, ATTEMPT))
-        self.assertEqual(json.loads(envelope.sanitized_payload)["packet_digest"], PACKET.packet_digest)
-        self.service.execution_attempt.assert_called_once_with(EXECUTION, actor=ACTOR)
-        self.assertEqual((lease, envelope.outcome, envelope.reason_code, envelope.policy_version,
-                          envelope.repository_id, envelope.task_id, envelope.run_id, envelope.fence,
-                          envelope.packet_digest),
-                         (LEASE, "allow", "checks_passed", "factory-worker-test/v1", "owner/repository",
-                          TASK, RUN, LEASE.fence, LEASE.packet_digest))
-        self.assertEqual(len(envelope.attempt_id), 36)
-        running, attempt, usage, fact, collecting, proposal, finalization = self.service.method_calls
-        correlation = proposal[2]["correlation_id"]
-        self.assertEqual([item[0] for item in self.service.method_calls], [
-            "advance_execution", "execution_attempt", "commit_execution_proposal", "observe_usage",
-            "advance_execution", "commit_execution_proposal", "finalize_execution"])
-        for position, stage in ((running, ExecutionStage.RUNNING), (collecting, ExecutionStage.COLLECTING)):
-            self.assertEqual((position[1][0], position[2]["stage"], position[2]["actor"],
-                             position[2]["correlation_id"]),
-                             (LEASE, stage, ACTOR, correlation))
-            self.assertEqual(position[2]["packet_digest"], PACKET.packet_digest)
-        self.assertEqual(attempt, call.execution_attempt(EXECUTION, actor=ACTOR))
-        # The local writer calls no model: zero rates, zero cost, zero tokens; the output is the patch.
-        self.assertEqual(usage, call.commit_execution_proposal(
-            LEASE, packet_digest=PACKET.packet_digest, sequence=1, event_type="usage.reported",
-            payload={"provider_call_id": "local-writer:" + envelope.attempt_id,
-                     "price_table_digest": price_table_digest(PriceTableV1(1, 0, 0, 0, 0, 0)),
-                     "input_tokens": 0, "output_tokens": 0, "reasoning_tokens": 0, "cost_usd_micros": 0,
-                     "output_bytes": 19},
-            actor=ACTOR, idempotency_key=canonical_digest({"command": correlation, "phase": "usage"}),
-            correlation_id=correlation))
-        self.assertEqual(fact, call.observe_usage(
-            LEASE, provider_call_id="local-writer:" + envelope.attempt_id,
-            price_table_digest=price_table_digest(PriceTableV1(1, 0, 0, 0, 0, 0)),
-            cost_usd_micros=0, token_units=0, output_bytes=19, actor=ACTOR,
-            idempotency_key=canonical_digest({"command": correlation, "phase": "usage_fact"}),
-            correlation_id=correlation))
-        self.assertEqual(proposal[0], "commit_execution_proposal")
-        self.assertEqual(proposal[2], dict(
-            packet_digest=PACKET.packet_digest, sequence=2, event_type="run.completed",
-            payload={"summary": "local writer checks passed"}, actor=ACTOR,
-            idempotency_key=canonical_digest({"command": correlation, "phase": "proposal"}),
-            correlation_id=correlation))
-        self.assertEqual(finalization[0], "finalize_execution")
-        self.assertEqual(finalization[2], dict(
-            packet_digest=PACKET.packet_digest, actor=ACTOR,
-            idempotency_key=canonical_digest({"command": correlation, "phase": "finalize"}),
-            correlation_id=correlation))
-        self.assertEqual(self.renew.call_count, 4)
-        self.assertEqual((dispatch.outcome.status, dispatch.outcome.result_head_sha, dispatch.outcome.anchored_ref),
-                         ("completed", PACKET.authority.exact_head_sha, None))
-        self.assertFalse(self.janitor.run_directory(HANDLE).exists())
-
-    def test_the_result_commit_is_anchored_by_a_ref_before_the_result_is_offered(self):
-        with patch.object(FakeWriter, "commit", self.orphan):
-            dispatch = self.dispatch()
-
-            def admit(lease, envelope):
-                # The admission is the first step that can fail after the run: the ref exists before it.
-                self.assertEqual(git(self.root / "repo", "rev-parse", "--verify", REF), self.orphan)
-
-            dispatch.admit = admit
-            dispatch(EXECUTION, PACKET, self.renew)
-        self.assertIsNone(dispatch.last_error)
-        self.assertEqual((dispatch.outcome.anchored_ref, dispatch.outcome.result_head_sha), (REF, self.orphan))
-        self.assertFalse(self.janitor.run_directory(HANDLE).exists())
-        # The directory is gone and Git has pruned: the result commit still exists.
-        git_strict(self.root / "repo", "gc", "-q", "--prune=now")
-        self.assertEqual(git(self.root / "repo", "cat-file", "-t", self.orphan), "commit")
-
-    def test_a_run_with_a_commit_that_cannot_be_anchored_keeps_its_directory(self):
-        with patch.object(FakeWriter, "commit", "f" * 40):
-            dispatch = self.dispatch()
-            dispatch(EXECUTION, PACKET, self.renew)
-        self.assertEqual(dispatch.last_error, "WorkspaceError: workspace_result_unanchored")
-        self.assertEqual(self.admit.call_args_list, [])
-        self.assertTrue(self.janitor.run_directory(HANDLE).exists())
-
-    def test_a_failed_check_is_reported_rejected_and_ends_the_run_as_failed(self):
-        with patch.object(FakeWriter, "status", "checks_failed"), patch.object(FakeWriter, "commit", self.orphan):
-            dispatch = self.dispatch()
-            dispatch(EXECUTION, PACKET, self.renew)
-        self.assertIsNone(dispatch.last_error)
-        envelope = self.admit.call_args[0][1]
-        self.assertEqual((envelope.outcome, envelope.reason_code, envelope.completeness),
-                         ("rejected", "checks_failed", "missing"))
-        self.assertEqual(self.service.method_calls[5][2]["event_type"], "run.failed")
-        self.assertEqual(self.service.method_calls[5][2]["payload"],
-                         {"failure_class": "validation", "diagnostic": "local writer result checks_failed"})
-        self.assertEqual((dispatch.outcome.status, dispatch.outcome.anchored_ref), ("rejected", None))
-        self.assertEqual(git(self.root / "repo", "rev-parse", "-q", "--verify", REF), "")
-        self.assertFalse(self.janitor.run_directory(HANDLE).exists())
-
-    def test_a_refused_admission_leaves_the_run_for_recovery_and_removes_the_workspace(self):
-        self.admit.side_effect = ValueError("result admission refused: 403")
-        dispatch = self.dispatch()
-        dispatch(EXECUTION, PACKET, self.renew)
-        self.assertEqual(dispatch.last_error, "ValueError: result admission refused: 403")
-        self.assertEqual([item[0] for item in self.service.method_calls],
-                         ["advance_execution", "execution_attempt"])
-        self.assertEqual(self.service.method_calls[1], call.execution_attempt(EXECUTION, actor=ACTOR))
-        self.assertFalse(self.janitor.run_directory(HANDLE).exists())
-        self.assertEqual(self.runtime.workspace.release(HANDLE, timeout_seconds=5.0),
-                         WorkspaceReleaseOutcome("already_absent"))
-
-    def test_a_failed_finalization_still_removes_the_workspace(self):
-        self.service.finalize_execution.side_effect = RuntimeError("database unavailable")
-        dispatch = self.dispatch()
-        dispatch(EXECUTION, PACKET, self.renew)
-        self.assertEqual(dispatch.last_error, "RuntimeError: database unavailable")
-        self.assertFalse(self.janitor.run_directory(HANDLE).exists())
-        self.assertFalse(hasattr(dispatch, "outcome"))
-
-    def test_a_worker_without_the_budget_scope_is_refused_before_a_cycle(self):
-        narrow = replace(ACTOR, scopes=frozenset(ACTOR.scopes - {"task:budget"}))
-        with self.assertRaisesRegex(LauncherError, "^worker_budget_scope_required$"):
-            self.dispatch(actor=narrow)
-
-    def test_a_renewal_that_does_not_stop_ends_the_dispatch_before_the_result_is_offered(self):
-        import threading
-
-        entered, gate = threading.Event(), threading.Event()
-        self.addCleanup(gate.set)
-
-        def renew():
-            # The main thread renews directly; only the renewal of the pulse thread blocks.
-            if threading.current_thread() is threading.main_thread():
-                return LEASE
-            entered.set()
-            gate.wait(30)
-            return LEASE
-
-        written = FakeWriter.run
-
-        def slow(inner, packet, prompt, stop=None):
-            time.sleep(0.3)
-            return written(inner, packet, prompt)
-
-        with patch.object(FakeWriter, "commit", self.orphan), patch.object(FakeWriter, "run", slow):
-            dispatch = self.dispatch(pulse_seconds=0.05)
-            with patch.object(launcher, "RENEWAL_STOP_SECONDS", 0.2):
-                dispatch(EXECUTION, PACKET, renew)
-        self.assertTrue(entered.wait(5))
-        # A renewal never runs next to the steps of the main thread: the dispatch ends first.
-        self.assertEqual(dispatch.last_error, "TimeoutError: lease renewal did not stop")
-        self.assertEqual(self.admit.call_args_list, [])
-        self.assertEqual(git(self.root / "repo", "rev-parse", "-q", "--verify", REF), "")
-
-    def test_the_lease_is_renewed_while_the_writer_runs(self):
-        renew = Mock(return_value=LEASE)
-        written = FakeWriter.run
-
-        def slow(inner, packet, prompt, stop=None):
-            time.sleep(0.4)
-            return written(inner, packet, prompt)
-
-        dispatch = self.dispatch(pulse_seconds=0.05)
-        with patch.object(FakeWriter, "run", slow):
-            dispatch(EXECUTION, PACKET, renew)
-        self.assertIsNone(dispatch.last_error)
-        self.assertGreaterEqual(renew.call_count, 3)
-
 
 class WriterStopTests(TemporaryRoot):
     """A run that an outside stop ended keeps its worktree: the janitor moves it to quarantine."""
@@ -758,6 +602,7 @@ class WriterStopTests(TemporaryRoot):
         self.janitor = WorkspaceJanitor(self.profile.runtime_root, self.runtime.workspace,
                                         repository=self.profile.repository_root)
         self.service = Mock()
+        self.service.execution_parent_results = lambda *arguments, **keywords: ()
         self.admit = Mock()
         authority = {**valid_packet()["authority"], "exact_head_sha": self.head}
         self.packet = TaskPacketV1.from_dict({**valid_packet(), "task_id": TASK, "run_id": RUN,
@@ -910,6 +755,7 @@ class UnitTemplateTests(unittest.TestCase):
         proxy = (runtime / "getzilla-factory-model-proxy.service.in").read_text(encoding="utf-8")
         worker = (runtime / "getzilla-factory-worker.service.in").read_text(encoding="utf-8")
         self.assertIn("RuntimeDirectory=getzilla-factory-model-proxy\n", proxy)
+        self.assertIn("RuntimeDirectoryPreserve=yes\n", proxy)
         self.assertIn("RuntimeDirectoryMode=0700", proxy)
         self.assertIn("getzilla_factory.model_proxy", proxy)
         self.assertIn("ProtectHome=true", proxy)
@@ -1021,35 +867,274 @@ class WriterPortTests(TemporaryRoot):
         with self.assertRaisesRegex(LauncherError, "^model_proxy_in_use$"):
             launcher.default_writer_port(profile, FakeConfine())
 
-class DispatchPortTests(DispatchTests):
-    """The dispatch calls the port, and a model provider never reaches a zero usage record."""
 
+class DispatchPortTests(DispatchFixture, unittest.TestCase):
+    """The dispatch calls the port, and a model provider never reaches a zero usage record."""
     def test_a_passed_run_is_admitted_completed_finalized_and_released(self):
-        super().test_a_passed_run_is_admitted_completed_finalized_and_released()
+        dispatch = self.dispatch()
+        dispatch(EXECUTION, PACKET, self.renew)
+        self.assertIsNone(dispatch.last_error)
+        ((lease, envelope), _), = self.admit.call_args_list
+        # The store binds the envelope to the lease: its packet digest and its open attempt.
+        self.assertEqual((lease, envelope.packet_digest, envelope.attempt_id),
+                         (LEASE, LEASE.packet_digest, ATTEMPT))
+        self.assertEqual(json.loads(envelope.sanitized_payload)["packet_digest"], PACKET.packet_digest)
+        self.service.execution_attempt.assert_called_once_with(EXECUTION, actor=ACTOR)
+        self.assertEqual((lease, envelope.outcome, envelope.reason_code, envelope.policy_version,
+                          envelope.repository_id, envelope.task_id, envelope.run_id, envelope.fence,
+                          envelope.packet_digest),
+                         (LEASE, "allow", "checks_passed", "factory-worker-test/v1", "owner/repository",
+                          TASK, RUN, LEASE.fence, LEASE.packet_digest))
+        self.assertEqual(len(envelope.attempt_id), 36)
+        running, attempt, usage, fact, collecting, proposal, finalization = self.service.method_calls
+        correlation = proposal[2]["correlation_id"]
+        self.assertEqual([item[0] for item in self.service.method_calls], [
+            "advance_execution", "execution_attempt", "commit_execution_proposal", "observe_usage",
+            "advance_execution", "commit_execution_proposal", "finalize_execution"])
+        for position, stage in ((running, ExecutionStage.RUNNING), (collecting, ExecutionStage.COLLECTING)):
+            self.assertEqual((position[1][0], position[2]["stage"], position[2]["actor"],
+                             position[2]["correlation_id"]),
+                             (LEASE, stage, ACTOR, correlation))
+            self.assertEqual(position[2]["packet_digest"], PACKET.packet_digest)
+        self.assertEqual(attempt, call.execution_attempt(EXECUTION, actor=ACTOR))
+        # The local writer calls no model: zero rates, zero cost, zero tokens; the output is the patch.
+        self.assertEqual(usage, call.commit_execution_proposal(
+            LEASE, packet_digest=PACKET.packet_digest, sequence=1, event_type="usage.reported",
+            payload={"provider_call_id": "local-writer:" + envelope.attempt_id,
+                     "price_table_digest": price_table_digest(PriceTableV1(1, 0, 0, 0, 0, 0)),
+                     "input_tokens": 0, "output_tokens": 0, "reasoning_tokens": 0, "cost_usd_micros": 0,
+                     "output_bytes": 19},
+            actor=ACTOR, idempotency_key=canonical_digest({"command": correlation, "phase": "usage"}),
+            correlation_id=correlation))
+        self.assertEqual(fact, call.observe_usage(
+            LEASE, provider_call_id="local-writer:" + envelope.attempt_id,
+            price_table_digest=price_table_digest(PriceTableV1(1, 0, 0, 0, 0, 0)),
+            cost_usd_micros=0, token_units=0, output_bytes=19, actor=ACTOR,
+            idempotency_key=canonical_digest({"command": correlation, "phase": "usage_fact"}),
+            correlation_id=correlation))
+        self.assertEqual(proposal[0], "commit_execution_proposal")
+        self.assertEqual(proposal[2], dict(
+            packet_digest=PACKET.packet_digest, sequence=2, event_type="run.completed",
+            payload={"summary": "local writer checks passed"}, actor=ACTOR,
+            idempotency_key=canonical_digest({"command": correlation, "phase": "proposal"}),
+            correlation_id=correlation))
+        self.assertEqual(finalization[0], "finalize_execution")
+        self.assertEqual(finalization[2], dict(
+            packet_digest=PACKET.packet_digest, actor=ACTOR,
+            idempotency_key=canonical_digest({"command": correlation, "phase": "finalize"}),
+            correlation_id=correlation))
+        self.assertEqual(self.renew.call_count, 4)
+        self.assertEqual((dispatch.outcome.status, dispatch.outcome.result_head_sha, dispatch.outcome.anchored_ref),
+                         ("completed", PACKET.authority.exact_head_sha, None))
+        self.assertFalse(self.janitor.run_directory(HANDLE).exists())
 
     def test_the_result_commit_is_anchored_by_a_ref_before_the_result_is_offered(self):
-        super().test_the_result_commit_is_anchored_by_a_ref_before_the_result_is_offered()
+        with patch.object(FakeWriter, "commit", self.orphan):
+            dispatch = self.dispatch()
+
+            def admit(lease, envelope):
+                # The admission is the first step that can fail after the run: the ref exists before it.
+                self.assertEqual(git(self.root / "repo", "rev-parse", "--verify", REF), self.orphan)
+
+            dispatch.admit = admit
+            dispatch(EXECUTION, PACKET, self.renew)
+        self.assertIsNone(dispatch.last_error)
+        self.assertEqual((dispatch.outcome.anchored_ref, dispatch.outcome.result_head_sha), (REF, self.orphan))
+        self.assertFalse(self.janitor.run_directory(HANDLE).exists())
+        # The directory is gone and Git has pruned: the result commit still exists.
+        git_strict(self.root / "repo", "gc", "-q", "--prune=now")
+        self.assertEqual(git(self.root / "repo", "cat-file", "-t", self.orphan), "commit")
 
     def test_a_run_with_a_commit_that_cannot_be_anchored_keeps_its_directory(self):
-        super().test_a_run_with_a_commit_that_cannot_be_anchored_keeps_its_directory()
+        with patch.object(FakeWriter, "commit", "f" * 40):
+            dispatch = self.dispatch()
+            dispatch(EXECUTION, PACKET, self.renew)
+        self.assertEqual(dispatch.last_error, "WorkspaceError: workspace_result_unanchored")
+        self.assertEqual(self.admit.call_args_list, [])
+        self.assertTrue(self.janitor.run_directory(HANDLE).exists())
 
     def test_a_failed_check_is_reported_rejected_and_ends_the_run_as_failed(self):
-        super().test_a_failed_check_is_reported_rejected_and_ends_the_run_as_failed()
+        with patch.object(FakeWriter, "status", "checks_failed"), patch.object(FakeWriter, "commit", self.orphan):
+            dispatch = self.dispatch()
+            dispatch(EXECUTION, PACKET, self.renew)
+        self.assertIsNone(dispatch.last_error)
+        envelope = self.admit.call_args[0][1]
+        self.assertEqual((envelope.outcome, envelope.reason_code, envelope.completeness),
+                         ("rejected", "checks_failed", "missing"))
+        self.assertEqual(self.service.method_calls[5][2]["event_type"], "run.failed")
+        self.assertEqual(self.service.method_calls[5][2]["payload"],
+                         {"failure_class": "validation", "diagnostic": "local writer result checks_failed"})
+        self.assertEqual((dispatch.outcome.status, dispatch.outcome.anchored_ref), ("rejected", None))
+        self.assertEqual(git(self.root / "repo", "rev-parse", "-q", "--verify", REF), "")
+        self.assertFalse(self.janitor.run_directory(HANDLE).exists())
+
+    def test_a_failed_check_writes_the_exact_error_to_the_journal_and_to_the_run_report(self):
+        detail = "check 0 (check.py) returned 3; output:\ncheck failed: answer != 42"
+        from contextlib import redirect_stderr
+        from io import StringIO
+
+        with patch.object(FakeWriter, "status", "checks_failed"), \
+                patch.object(FakeWriter, "failure_detail", detail):
+            dispatch = self.dispatch()
+            journal = StringIO()
+            with redirect_stderr(journal):
+                dispatch(EXECUTION, PACKET, self.renew)
+        self.assertIsNone(dispatch.last_error)
+        envelope = self.admit.call_args[0][1]
+        self.assertEqual((envelope.outcome, envelope.reason_code), ("rejected", "checks_failed"))
+        # The exact command, the return code and the output of the check reach the journal and the
+        # diagnostic of the run report, bounded once by the writer.
+        self.assertIn(f"failed checks: {detail}", journal.getvalue())
+        payload = self.service.method_calls[5][2]["payload"]
+        self.assertEqual(payload["failure_class"], "validation")
+        self.assertEqual(payload["diagnostic"], f"local writer result checks_failed: {detail}")
+        self.assertLessEqual(len(payload["diagnostic"]), 2100)
+        self.assertEqual((dispatch.outcome.status, dispatch.outcome.anchored_ref), ("rejected", None))
+
+    def test_the_dispatch_verifies_the_exact_parent_result_of_the_accepted_run(self):
+        parent_task, parent_run, other_run = str(uuid4()), str(uuid4()), str(uuid4())
+        parents = (dict(task_id=parent_task, run_id=parent_run, fence=3, result_digest="a" * 64),)
+        self.service.execution_parent_results = Mock(return_value=parents)
+        repo = self.profile.repository_root
+        base = git_strict(repo, "rev-parse", "HEAD")
+        # The repository holds an older result of the same parent task and a preflight ref: neither
+        # is the accepted run. Only the exact ref of the accepted run satisfies the dispatch.
+        git_strict(repo, "update-ref", f"refs/getzilla-factory/results/{parent_task}/{other_run}", base)
+        git_strict(repo, "update-ref", "refs/getzilla-factory/results/preflight-1/now", base)
+        git_strict(repo, "update-ref", f"refs/getzilla-factory/results/{parent_task}/{parent_run}", self.orphan)
+        seen = {}
+        written = FakeWriter.run
+
+        def recording(inner, packet, prompt, stop=None, parent_results=()):
+            seen["parents"] = parent_results
+            return written(inner, packet, prompt, stop, parent_results)
+
+        with patch.object(FakeWriter, "run", recording):
+            dispatch = self.dispatch()
+            dispatch(EXECUTION, PACKET, self.renew)
+        self.assertIsNone(dispatch.last_error)
+        # The writer holds the exact parent results of the accepted runs, nothing else.
+        self.assertEqual(seen["parents"], parents)
+        self.assertEqual([item[0] for item in self.service.method_calls][:2],
+                         ["execution_parent_results", "advance_execution"])
+
+    def test_a_missing_parent_result_terminates_the_run_as_an_infrastructure_failure(self):
+        from getzilla_factory.models import FailureClass
+
+        parent_task, parent_run = str(uuid4()), str(uuid4())
+        parents = (dict(task_id=parent_task, run_id=parent_run, fence=1, result_digest="b" * 64),)
+        self.service.execution_parent_results = Mock(return_value=parents)
+        repo = self.profile.repository_root
+        base = git_strict(repo, "rev-parse", "HEAD")
+        # The parent task has results, but from other runs only: an older run and a preflight ref.
+        git_strict(repo, "update-ref", f"refs/getzilla-factory/results/{parent_task}/other", base)
+        git_strict(repo, "update-ref", f"refs/getzilla-factory/results/preflight-1/{parent_run}", base)
+
+        def refuses_to_start(inner, packet, prompt, stop=None, parent_results=()):
+            raise AssertionError("the writer must not start on an unverified parent")
+
+        with patch.object(FakeWriter, "run", refuses_to_start):
+            dispatch = self.dispatch()
+            dispatch(EXECUTION, PACKET, self.renew)
+        self.assertEqual(dispatch.last_error, "LauncherError: parent_result_unavailable")
+        # Variant B: the claimed run terminates at once as an infrastructure failure whose
+        # diagnostic names the task and the run of the missing parent, and no stage advances.
+        arguments, keywords = self.service.release.call_args
+        self.assertEqual((arguments[0], keywords["outcome"]), (LEASE, FailureClass.PROVIDER_TRANSPORT_UNAVAILABLE))
+        self.assertIn(f"task {parent_task} run {parent_run}", keywords["diagnostic"])
+        self.assertLessEqual(len(keywords["diagnostic"]), 500)
+        self.assertEqual([item[0] for item in self.service.method_calls],
+                         ["execution_parent_results", "release"])
+        self.assertEqual(self.admit.call_args_list, [])
+        self.assertEqual(git(repo, "rev-parse", "-q", "--verify",
+                             f"refs/getzilla-factory/results/{TASK}/{RUN}"), "")
+
+    def test_a_store_refusal_of_the_parent_results_terminates_the_run(self):
+        from getzilla_factory.models import FailureClass
+
+        self.service.execution_parent_results = Mock(
+            side_effect=StoreError("workflow_parent_results_unavailable"))
+        dispatch = self.dispatch()
+        dispatch(EXECUTION, PACKET, self.renew)
+        self.assertEqual(dispatch.last_error, "LauncherError: workflow_parent_results_unavailable")
+        arguments, keywords = self.service.release.call_args
+        self.assertEqual(keywords["outcome"], FailureClass.DATABASE_UNAVAILABLE)
+        self.assertIn("workflow_parent_results_unavailable", keywords["diagnostic"])
+        self.assertEqual([item[0] for item in self.service.method_calls],
+                         ["execution_parent_results", "release"])
+        self.assertEqual(self.admit.call_args_list, [])
 
     def test_a_refused_admission_leaves_the_run_for_recovery_and_removes_the_workspace(self):
-        super().test_a_refused_admission_leaves_the_run_for_recovery_and_removes_the_workspace()
+        self.admit.side_effect = ValueError("result admission refused: 403")
+        dispatch = self.dispatch()
+        dispatch(EXECUTION, PACKET, self.renew)
+        self.assertEqual(dispatch.last_error, "ValueError: result admission refused: 403")
+        self.assertEqual([item[0] for item in self.service.method_calls],
+                         ["advance_execution", "execution_attempt"])
+        self.assertEqual(self.service.method_calls[1], call.execution_attempt(EXECUTION, actor=ACTOR))
+        self.assertFalse(self.janitor.run_directory(HANDLE).exists())
+        self.assertEqual(self.runtime.workspace.release(HANDLE, timeout_seconds=5.0),
+                         WorkspaceReleaseOutcome("already_absent"))
 
     def test_a_failed_finalization_still_removes_the_workspace(self):
-        super().test_a_failed_finalization_still_removes_the_workspace()
+        self.service.finalize_execution.side_effect = RuntimeError("database unavailable")
+        dispatch = self.dispatch()
+        dispatch(EXECUTION, PACKET, self.renew)
+        self.assertEqual(dispatch.last_error, "RuntimeError: database unavailable")
+        self.assertFalse(self.janitor.run_directory(HANDLE).exists())
+        self.assertFalse(hasattr(dispatch, "outcome"))
 
     def test_a_worker_without_the_budget_scope_is_refused_before_a_cycle(self):
-        super().test_a_worker_without_the_budget_scope_is_refused_before_a_cycle()
+        narrow = replace(ACTOR, scopes=frozenset(ACTOR.scopes - {"task:budget"}))
+        with self.assertRaisesRegex(LauncherError, "^worker_budget_scope_required$"):
+            self.dispatch(actor=narrow)
 
     def test_a_renewal_that_does_not_stop_ends_the_dispatch_before_the_result_is_offered(self):
-        super().test_a_renewal_that_does_not_stop_ends_the_dispatch_before_the_result_is_offered()
+        import threading
+
+        entered, gate = threading.Event(), threading.Event()
+        self.addCleanup(gate.set)
+
+        def renew():
+            # The main thread renews directly; only the renewal of the pulse thread blocks.
+            if threading.current_thread() is threading.main_thread():
+                return LEASE
+            entered.set()
+            gate.wait(30)
+            return LEASE
+
+        written = FakeWriter.run
+
+        def slow(inner, packet, prompt, stop=None, parent_results=()):
+            time.sleep(0.3)
+            return written(inner, packet, prompt, stop, parent_results)
+
+        with patch.object(FakeWriter, "commit", self.orphan), patch.object(FakeWriter, "run", slow):
+            dispatch = self.dispatch(pulse_seconds=0.05)
+            with patch.object(launcher, "RENEWAL_STOP_SECONDS", 0.2):
+                dispatch(EXECUTION, PACKET, renew)
+        self.assertTrue(entered.wait(5))
+        # A renewal never runs next to the steps of the main thread: the dispatch ends first.
+        self.assertEqual(dispatch.last_error, "TimeoutError: lease renewal did not stop")
+        self.assertEqual(self.admit.call_args_list, [])
+        self.assertEqual(git(self.root / "repo", "rev-parse", "-q", "--verify", REF), "")
 
     def test_the_lease_is_renewed_while_the_writer_runs(self):
-        super().test_the_lease_is_renewed_while_the_writer_runs()
+        renew = Mock(return_value=LEASE)
+        written = FakeWriter.run
+
+        def slow(inner, packet, prompt, stop=None, parent_results=()):
+            time.sleep(0.4)
+            return written(inner, packet, prompt, stop, parent_results)
+
+        dispatch = self.dispatch(pulse_seconds=0.05)
+        with patch.object(FakeWriter, "run", slow):
+            dispatch(EXECUTION, PACKET, renew)
+        self.assertIsNone(dispatch.last_error)
+        self.assertGreaterEqual(renew.call_count, 3)
+
+
+    """The dispatch calls the port, and a model provider never reaches a zero usage record."""
 
     def test_the_dispatch_runs_the_writer_behind_the_port(self):
         fake = FakeWriter(self.profile.repository_root, self.profile.runtime_root, (), ())
@@ -1091,26 +1176,33 @@ class ModelUsageTests(TemporaryRoot):
         self.admit = Mock()
         self.renew = Mock(return_value=LEASE)
         self.journal = usage_journal_path(self.profile.model.proxy_socket)
+        self.journal.write_text('{"kind":"proxy_start"}\n', encoding="utf-8")
 
-    def dispatch(self, *, journal_records=(), **changes):
+    def dispatch(self, *, journal_records=(), during_run=None, verify_live_proxy=False, **changes):
         # The proxy of the real run appends its usage facts while the writer of this run is its
         # only caller: the stub of the port records them at the same moment.
         journal = self.journal
         fake = FakeWriter(self.profile.repository_root, self.profile.runtime_root, (), ())
 
-        def run(packet, prompt, stop=None):
+        def run(packet, prompt, stop=None, parent_results=()):
+            if during_run is not None:
+                during_run()
             if journal_records:
                 journal.parent.mkdir(mode=0o700, exist_ok=True)
                 with journal.open("a", encoding="utf-8") as stream:
                     for record in journal_records:
                         stream.write(json.dumps(record, sort_keys=True) + "\n")
-            return FakeWriter.run(fake, packet, prompt, stop)
+            return FakeWriter.run(fake, packet, prompt, stop, parent_results=parent_results)
 
         fake.run = run
         port = Mock(return_value=fake)
         writer = patch("getzilla_factory.launcher.LocalWriter", FakeWriter)
         writer.start()
         self.addCleanup(writer.stop)
+        if not verify_live_proxy:
+            live_check = patch.object(launcher, "require_healthy_usage_journal")
+            live_check.start()
+            self.addCleanup(live_check.stop)
         options = dict(service=self.service, actor=ACTOR, profile=self.profile, runtime=self.runtime,
                        admit=self.admit, pulse_seconds=60, janitor=self.janitor, confine=FakeConfine(),
                        writer_port=port)
@@ -1185,6 +1277,151 @@ class ModelUsageTests(TemporaryRoot):
         self.assertEqual(self.usage_commits(), [])
         self.assertEqual(self.admit.call_args_list, [])
 
+    def test_a_complete_answer_and_an_answer_without_usage_refuse_the_run(self):
+        complete = self.record(input_tokens=11, output_tokens=7)
+        unknown = {**complete, "usage": None, "complete": False}
+        dispatch = self.dispatch(journal_records=[complete, unknown])
+        dispatch(EXECUTION, PACKET, self.renew)
+        self.assertEqual(dispatch.last_error, "LauncherError: model_writer_usage_unavailable")
+        self.admit.assert_not_called()
+        self.assertFalse(any(call[0] == "commit_execution_proposal" for call in self.service.method_calls))
+
+    def test_a_socket_alias_shares_the_writers_trusted_journal(self):
+        socket_path = self.profile.model.proxy_socket
+        alias = socket_path.with_name("alias.sock")
+        alias.symlink_to(socket_path.name)
+        self.profile = replace(self.profile, model=replace(self.profile.model, proxy_socket=alias))
+        dispatch = self.dispatch(journal_records=[self.record(input_tokens=11, output_tokens=7)])
+        writer = launcher.default_writer_port(self.profile, dispatch.confine, proxy_lock=dispatch.proxy_lock)
+        self.assertEqual(writer.proxy_socket, socket_path)
+        dispatch(EXECUTION, PACKET, self.renew)
+        self.assertIsNone(dispatch.last_error)
+        self.admit.assert_called_once()
+        self.assertEqual(len(self.usage_commits()), 1)
+        self.assertFalse(usage_journal_path(alias).exists())
+
+    def start_model_proxy(self, upstream, **changes):
+        socket_path = self.profile.model.proxy_socket
+        socket_path.unlink()
+        key_file = self.root / "proxy-fixture.key"
+        key_file.write_text("model-proxy-fixture\n", encoding="utf-8")
+        key_file.chmod(0o600)
+        client = httpx.Client(base_url="http://upstream.invalid", transport=httpx.MockTransport(upstream))
+        self.addCleanup(client.close)
+        proxy = ModelProxy(socket_path=socket_path, key_file=key_file, upstream_url="http://upstream.invalid",
+                           allowed=("POST /v1/chat/completions",), client=client, **changes)
+        stop = threading.Event()
+        thread = threading.Thread(target=proxy.serve, args=(stop,), daemon=True)
+        thread.start()
+        self.addCleanup(thread.join, 5)
+        self.addCleanup(stop.set)
+        deadline = time.monotonic() + 5
+        while not socket_path.exists() and time.monotonic() < deadline:
+            time.sleep(0.01)
+        self.assertTrue(socket_path.exists(), "proxy did not start")
+        return socket_path
+
+    def test_a_lost_append_after_valid_usage_never_reaches_a_proposal(self):
+        calls = []
+
+        def upstream(request):
+            calls.append(request.url.path)
+            return httpx.Response(200, json={"usage": {"prompt_tokens": 11, "completion_tokens": 7}})
+
+        socket_path = self.start_model_proxy(upstream)
+
+        real_open = os.open
+
+        def fail_append(path, flags, *args, **kwargs):
+            if path == self.journal and flags & os.O_APPEND:
+                raise OSError("fixture journal write failed")
+            return real_open(path, flags, *args, **kwargs)
+
+        replies = []
+
+        def request():
+            raw = unix_request(socket_path, "/v1/chat/completions", authority="upstream.invalid")
+            status, _, payload = split_response(raw)
+            replies.append((status, json.loads(payload).get("error", {}).get("code")))
+
+        def writer_ignores_failed_requests():
+            request()
+            with patch.object(os, "open", side_effect=fail_append):
+                request()
+            request()
+
+        dispatch = self.dispatch(during_run=writer_ignores_failed_requests, verify_live_proxy=True)
+        dispatch(EXECUTION, PACKET, self.renew)
+        self.assertEqual(dispatch.last_error, "LauncherError: model_proxy_usage_journal_failed")
+        self.admit.assert_not_called()
+        self.assertFalse(any(call[0] == "commit_execution_proposal" for call in self.service.method_calls))
+        self.assertEqual(replies, [(200, None), (502, "model_proxy_usage_unrecorded"),
+                                   (503, "model_proxy_usage_journal_failed")])
+        self.assertEqual(calls, ["/v1/chat/completions"] * 2)
+
+    def assert_ambiguous_upstream_refuses_the_run(self, failed_response, error_code):
+        responses = iter((httpx.Response(200, json={"usage": {"prompt_tokens": 11, "completion_tokens": 7}}),
+                          failed_response))
+        socket_path = self.start_model_proxy(lambda request: next(responses), max_response_bytes=256)
+        replies = []
+
+        def writer_ignores_failed_response():
+            for _ in range(2):
+                raw = unix_request(socket_path, "/v1/chat/completions", authority="upstream.invalid")
+                status, _, payload = split_response(raw)
+                replies.append((status, json.loads(payload).get("error", {}).get("code")))
+
+        dispatch = self.dispatch(during_run=writer_ignores_failed_response, verify_live_proxy=True)
+        dispatch(EXECUTION, PACKET, self.renew)
+        self.assertEqual(replies, [(200, None), (502, error_code)])
+        self.assertEqual(dispatch.last_error, "LauncherError: model_writer_usage_unavailable")
+        self.admit.assert_not_called()
+        self.assertFalse(any(call[0] == "commit_execution_proposal" for call in self.service.method_calls))
+
+    def test_an_interrupted_upstream_answer_after_valid_usage_refuses_the_run(self):
+        class InterruptedBody(httpx.SyncByteStream):
+            def __iter__(self):
+                yield b'{"usage":'
+                raise httpx.ReadError("fixture interrupted after response start")
+
+        self.assert_ambiguous_upstream_refuses_the_run(
+            httpx.Response(200, stream=InterruptedBody()), "model_proxy_upstream_unavailable",
+        )
+
+    def test_an_oversized_upstream_answer_after_valid_usage_refuses_the_run(self):
+        self.assert_ambiguous_upstream_refuses_the_run(
+            httpx.Response(200, content=b"x" * 1024), "model_proxy_response_too_large",
+        )
+
+    def test_a_proxy_restart_marker_in_the_run_window_refuses_the_run(self):
+        complete = self.record(input_tokens=11, output_tokens=7)
+        dispatch = self.dispatch(journal_records=[complete, {"kind": "proxy_start"}])
+        dispatch(EXECUTION, PACKET, self.renew)
+        self.assertEqual(dispatch.last_error, "LauncherError: model_writer_usage_unavailable")
+        self.admit.assert_not_called()
+        self.assertFalse(any(call[0] == "commit_execution_proposal" for call in self.service.method_calls))
+
+    def test_an_unreadable_initial_journal_refuses_before_building_the_writer(self):
+        self.journal.unlink()
+        dispatch = self.dispatch()
+        dispatch(EXECUTION, PACKET, self.renew)
+        self.assertEqual(dispatch.last_error, "LauncherError: model_usage_journal_unreadable")
+        dispatch.writer_port.assert_not_called()
+        self.admit.assert_not_called()
+
+    def test_an_unreadable_final_journal_refuses_even_with_valid_usage(self):
+        complete = self.record(input_tokens=11, output_tokens=7)
+
+        def corrupt_window():
+            with self.journal.open("ab") as stream:
+                stream.write(b'{"kind":\n')
+
+        dispatch = self.dispatch(journal_records=[complete], during_run=corrupt_window)
+        dispatch(EXECUTION, PACKET, self.renew)
+        self.assertEqual(dispatch.last_error, "LauncherError: model_usage_journal_unreadable")
+        self.admit.assert_not_called()
+        self.assertFalse(any(call[0] == "commit_execution_proposal" for call in self.service.method_calls))
+
     def test_an_incomplete_usage_record_terminates_the_run_at_once_as_an_infrastructure_failure(self):
         from getzilla_factory.models import FailureClass
 
@@ -1245,6 +1482,256 @@ class ModelUsageTests(TemporaryRoot):
         text = self.journal.read_text(encoding="utf-8")
         for secret in ("Bearer", "TOKEN=", "api_key", "Authorization"):
             self.assertNotIn(secret, text)
+
+
+class WorkerEnvironmentTests(TemporaryRoot):
+    """A model provider refuses at the composition of the worker: no unit, no store, no claim."""
+
+    def setUp(self):
+        super().setUp()
+        (self.root / "repo").mkdir()
+        (self.root / "runs").mkdir(mode=0o700)
+        (self.root / "control").mkdir(mode=0o700)
+        (self.root / "graph").mkdir()
+        secrets = self.root / "secrets"
+        secrets.mkdir(mode=0o700)
+        self.token = secrets / "worker.token"
+        self.token.write_text(TOKEN_VALUE + "\n", encoding="utf-8")
+        self.token.chmod(0o600)
+        recovery = secrets / "reconcile.token"
+        recovery.write_text("reconcile-token-value-0123456789\n", encoding="utf-8")
+        recovery.chmod(0o600)
+        self.actors = secrets / "actors.json"
+        self.actors.write_text(json.dumps({"actors": [
+            {"actor_id": "writer-01", "kind": "worker",
+             "scopes": ["task:claim", "task:execute", "task:heartbeat", "task:release", "task:budget"],
+             "repositories": ["owner/repository"], "token_file": str(self.token)},
+            {"actor_id": "reconcile-01", "kind": "operator", "scopes": ["factory:reconcile"],
+             "repositories": ["*"], "token_file": str(recovery)},
+        ]}), encoding="utf-8")
+        self.actors.chmod(0o600)
+
+    def test_a_model_profile_refuses_the_unit_before_the_store_and_the_first_claim(self):
+        from unittest.mock import patch
+
+        from getzilla_factory.launcher import worker_from_environment
+
+        # The proxy of the profile is bound but does not serve: its lock file is missing, so the
+        # composition of the model writer refuses the unit before the store and before any claim.
+        # (Main refused here with model_writer_usage_unavailable; the composition of the model
+        # writer on this branch replaces that refusal, and the usage check runs per run instead.)
+        proxy_directory = self.root / "model-proxy"
+        proxy_directory.mkdir(mode=0o700)
+        listener = socket.socket(socket.AF_UNIX)
+        listener.bind(str(proxy_directory / "model.sock"))
+        listener.close()
+
+        environment = {
+            "FACTORY_DATABASE_URL": "postgresql://factory_runtime@localhost/factory",
+            "FACTORY_ACTORS_FILE": str(self.actors),
+            "FACTORY_WORKER_ID": "writer-01",
+            "FACTORY_WORKER_REPOSITORY": "owner/repository",
+            "FACTORY_WORKER_RECOVERY_ACTOR": "reconcile-01",
+            "FACTORY_WORKER_PROFILE_FILE": str(write_profile(self.root, model_worker_profile_data(self.root))),
+            "FACTORY_WORKER_TOKEN_FILE": str(self.token),
+            "FACTORY_WORKER_WORKFLOW_ROOT": str(self.root / "graph"),
+            "FACTORY_SOCKET_PATH": str(self.root / "control" / "control.sock"),
+        }
+        confine = Mock()
+        confine.identity = "fake-confine/v1"
+        with patch.dict(os.environ, environment), \
+                patch("getzilla_factory.launcher.configured_writer_confine", return_value=confine), \
+                patch("getzilla_factory.store.PostgresFactoryStore",
+                      side_effect=AssertionError("the store must not be composed")):
+            with self.assertRaisesRegex(LauncherError, "^model_proxy_lock_unavailable$"):
+                worker_from_environment()
+
+
+    @contextmanager
+    def composed_model_worker(self):
+        model_profile = load_worker_profile(write_profile(self.root, model_worker_profile_data(self.root)))
+        socket_path = model_profile.model.proxy_socket
+        socket_path.parent.mkdir(mode=0o700)
+        with socket.socket(socket.AF_UNIX) as listener:
+            listener.bind(str(socket_path))
+        lock_path = socket_path.with_name(socket_path.name + ".lock")
+        lock_path.touch(mode=0o600)
+        environment = {
+            "FACTORY_DATABASE_URL": "postgresql://factory_runtime@localhost/factory",
+            "FACTORY_ARTIFACT_ATTESTOR_DATABASE_URL": "postgresql://factory_attestor@localhost/factory_attestor",
+            "FACTORY_ACTORS_FILE": str(self.actors),
+            "FACTORY_WORKER_ID": "writer-01",
+            "FACTORY_WORKER_REPOSITORY": "owner/repository",
+            "FACTORY_WORKER_RECOVERY_ACTOR": "reconcile-01",
+            "FACTORY_WORKER_PROFILE_FILE": str(write_profile(self.root, model_worker_profile_data(self.root))),
+            "FACTORY_WORKER_TOKEN_FILE": str(self.token),
+            "FACTORY_WORKER_WORKFLOW_ROOT": str(self.root / "graph"),
+            "FACTORY_SOCKET_PATH": str(self.root / "control" / "control.sock"),
+            "FACTORY_EXECUTION_ENABLED": "true",
+        }
+        attestor = Mock()
+        attestor.readiness.return_value = {
+            "database_role": "factory_artifact_attestor", "session_user": "attestor-session",
+        }
+        with patch.dict(os.environ, environment), \
+                patch.object(launcher, "configured_writer_confine", return_value=FakeConfine()), \
+                patch.object(launcher, "compose_worker_from_environment", side_effect=lambda *a, **kw: kw["dispatch"]), \
+                patch("getzilla_factory.store.PostgresFactoryStore"), \
+                patch("getzilla_factory.store.PostgresArtifactAttestationStore", return_value=attestor), \
+                patch("getzilla_factory.server._runtime_readiness", return_value={"session_user": "runtime-session"}):
+            yield launcher.worker_from_environment(), socket_path, lock_path
+
+    def test_the_composed_model_worker_keeps_the_lock_before_reading_the_journal(self):
+        import fcntl
+
+        with self.composed_model_worker() as (dispatch, socket_path, lock_path):
+            with self.assertRaisesRegex(LauncherError, "^model_proxy_in_use$"):
+                launcher.worker_from_environment()
+        dispatch.service = Mock()
+        dispatch.service.execution_parent_results.return_value = ()
+        observed = []
+
+        def read_locked(path, offset):
+            # A different open-file description must fail while the worker holds its lock.
+            with lock_path.open("rb") as contender, self.assertRaises(BlockingIOError):
+                fcntl.flock(contender, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            observed.append((path, offset))
+            return (), offset
+
+        with patch.object(launcher, "read_usage_records", side_effect=read_locked):
+            # Build a fresh writer twice. Neither construction may contend for the worker's lock.
+            first = dispatch.writer_port(dispatch.profile, dispatch.confine)
+            second = dispatch.writer_port(dispatch.profile, dispatch.confine)
+            self.assertIsNot(first, second)
+            sentinel = RuntimeError("journal probe stops before running the writer")
+            dispatch.service.advance_execution.side_effect = sentinel
+            with self.assertRaisesRegex(RuntimeError, str(sentinel)):
+                dispatch._dispatch(EXECUTION, PACKET, Mock(return_value=LEASE))
+        self.assertEqual(observed, [(socket_path, 0)])
+
+    def test_the_worker_refuses_a_mismatched_proxy_lock_before_the_writer(self):
+        with self.composed_model_worker() as (dispatch, _, lock_path):
+            dispatch.service = Mock()
+            dispatch.service.execution_parent_results.return_value = ()
+            real_stat = os.stat
+
+            def stat_with_new_inode(path, *args, **kwargs):
+                result = real_stat(path, *args, **kwargs)
+                if path == lock_path:
+                    result = os.stat_result((result.st_mode, result.st_ino + 1, *result[2:]))
+                return result
+
+            with patch.object(os, "stat", side_effect=stat_with_new_inode), \
+                    patch.object(launcher, "read_usage_records", return_value=((), 0)) as read_usage, \
+                    patch.object(dispatch, "writer_port") as writer_port:
+                dispatch(EXECUTION, PACKET, Mock(return_value=LEASE))
+            read_usage.assert_not_called()
+            writer_port.assert_not_called()
+            self.assertEqual(dispatch.last_error, "LauncherError: model_proxy_lock_replaced")
+
+    def test_the_composed_unit_runs_one_node_to_the_end_through_the_writer_factory(self):
+        """The worker from the environment holds the port factory of the dispatch: one run builds
+        its own writer at claim time and reaches admissions and every completing call."""
+        from getzilla_factory.launcher import worker_from_environment
+
+        environment = {
+            "FACTORY_DATABASE_URL": "postgresql://factory_runtime@localhost/factory",
+            "FACTORY_ARTIFACT_ATTESTOR_DATABASE_URL": "postgresql://factory_attestor@localhost/factory_attestor",
+            "FACTORY_ACTORS_FILE": str(self.actors),
+            "FACTORY_WORKER_ID": "writer-01",
+            "FACTORY_WORKER_REPOSITORY": "owner/repository",
+            "FACTORY_WORKER_RECOVERY_ACTOR": "reconcile-01",
+            "FACTORY_WORKER_PROFILE_FILE": str(write_profile(self.root, profile_data(self.root))),
+            "FACTORY_WORKER_TOKEN_FILE": str(self.token),
+            "FACTORY_WORKER_WORKFLOW_ROOT": str(self.root / "graph"),
+            "FACTORY_SOCKET_PATH": str(self.root / "control" / "control.sock"),
+            "FACTORY_EXECUTION_ENABLED": "true",
+        }
+        made = []
+
+        class RecordingWriter(FakeWriter):
+            def __init__(self, *arguments, **keywords):
+                super().__init__(*arguments, **keywords)
+                made.append(self)
+
+        assembled = []
+
+        class SpyDispatch(launcher.LocalWriterDispatch):
+            def __init__(self, *arguments, **keywords):
+                super().__init__(*arguments, **keywords)
+                assembled.append(self)
+
+        attestor = Mock()
+        attestor.readiness.return_value = {
+            "database_role": "factory_artifact_attestor", "session_user": "attestor-session",
+        }
+        # The port factory resolves the writer class when the run claims: the fake stays in place
+        # for the whole test, so the run builds its own writer instead of a real one.
+        writer = patch("getzilla_factory.launcher.LocalWriter", RecordingWriter)
+        writer.start()
+        self.addCleanup(writer.stop)
+        with patch.dict(os.environ, environment), \
+                patch("getzilla_factory.launcher.LocalWriterDispatch", SpyDispatch), \
+                patch("getzilla_factory.launcher.ResultPoster", Mock()), \
+                patch("getzilla_factory.store.PostgresFactoryStore", Mock()), \
+                patch("getzilla_factory.store.PostgresArtifactAttestationStore", return_value=attestor), \
+                patch("getzilla_factory.server._runtime_readiness",
+                      return_value={"session_user": "runtime-session"}):
+            worker_from_environment()
+        # The composition holds exactly one writer instance of the early refusal check; the run of
+        # the packet below builds its own writer through the port factory instead of calling it.
+        self.assertEqual(len(made), 1)
+        dispatch = assembled[-1]
+        # The store-backed service of the unit is a stand-in, as in the dispatch tests above: the
+        # packet runs through the assembled dispatch itself, with its runtime, janitor and port.
+        dispatch.service = Mock()
+        dispatch.service.execution_parent_results = lambda *arguments, **keywords: ()
+        dispatch.service.execution_attempt = Mock(return_value=ATTEMPT)
+        renew = Mock(return_value=LEASE)
+        dispatch(EXECUTION, PACKET, renew)
+        self.assertIsNone(dispatch.last_error)
+        self.assertEqual(len(made), 2)
+        self.assertIsNot(made[0], made[1])
+        # The run reached admissions and the completing calls of the store, in the order of the
+        # dispatch: running, attempt, usage, usage fact, collecting, proposal, finalization.
+        dispatch.admit.assert_called_once()
+        ((lease, envelope), _) = dispatch.admit.call_args
+        self.assertEqual((lease, envelope.outcome, envelope.attempt_id), (LEASE, "allow", ATTEMPT))
+        running, attempt, usage, fact, collecting, proposal, finalization = dispatch.service.method_calls
+        self.assertEqual([item[0] for item in dispatch.service.method_calls], [
+            "advance_execution", "execution_attempt", "commit_execution_proposal", "observe_usage",
+            "advance_execution", "commit_execution_proposal", "finalize_execution"])
+        self.assertEqual((running[2]["stage"], collecting[2]["stage"]),
+                         (ExecutionStage.RUNNING, ExecutionStage.COLLECTING))
+        self.assertEqual((usage[2]["event_type"], proposal[2]["event_type"]),
+                         ("usage.reported", "run.completed"))
+        self.assertEqual(dispatch.outcome.status, "completed")
+
+
+class DeployToolkitTests(unittest.TestCase):
+    """The release toolkit of the runtime restarts the worker beside the server."""
+
+    def test_the_toolkit_restarts_the_worker_and_never_touches_the_t03_units(self):
+        import subprocess as subprocess_module
+
+        toolkit = Path(launcher.__file__).resolve().parents[2] / "runtime" / "gf_deploy.sh"
+        script = toolkit.read_text(encoding="utf-8")
+        # The toolkit is a plain bash script of the release tree: the interpreter accepts it.
+        done = subprocess_module.run(["bash", "-n", str(toolkit)], capture_output=True)
+        self.assertEqual(done.returncode, 0, done.stderr)
+        stage = script.split("start|stop|status|restart)", 1)[1]
+        # A release must not leave the worker on the previous code: the restart of the worker is
+        # not gated on the stage, so `restart` covers the worker beside the server.
+        self.assertIn('systemctl "$1" getzilla-factory.service', stage)
+        self.assertIn('systemctl "$1" getzilla-factory-worker.service', stage)
+        self.assertNotIn('if [ "$1" != restart ]', script)
+        # The units of the T03 graph belong to the operator: no command of the toolkit stops,
+        # starts or installs one. Only comments and the name of the T03 database mention it.
+        for line in script.splitlines():
+            if "getzilla-factory-t03" in line:
+                self.assertTrue(line.lstrip().startswith("#"), line)
+        # The host identity stays outside the file: no home path of the previous custody remains.
+        self.assertNotIn("/home/pall", script)
 
 
 if __name__ == "__main__":
