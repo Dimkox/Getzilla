@@ -214,3 +214,119 @@ class ProductCostCoverageTests(TestCase):
         self.assertFalse(report["cost"]["known"])
         with self.assertRaises(TypeError):
             build_product_report(lifecycle(), history(RunStatus.EXPIRED), priced=True)
+
+
+def observation(run_id, cost=0, tokens=0):
+    """A usage_observations row as the store records it, keyed by run identity."""
+    return {"run_id": run_id, "cost_usd_micros": cost, "token_units": tokens}
+
+
+class StoreCutWiringTests(TestCase):
+    """GZDEV-274 review 10933: the read-only wiring of a store cut into the closed report.
+
+    The wiring composes ProductReportV1 from what the store read for one authorized
+    product (the lifecycle projection, the declared attempt history, the product's
+    usage_observations rows), derives per-attempt coverage from the rows, reports the
+    subscription as unpriced (priced=False: unknown cost, actual tokens), and refuses
+    an inconsistent cut instead of a known cost.
+    """
+
+    def cut(self, attempts=None, **overrides):
+        if attempts is None:
+            attempts = history(RunStatus.FAILED, RunStatus.COMPLETED)
+        base = {
+            "lifecycle": lifecycle("observing", "degraded", "release-1"),
+            "attempts": attempts,
+            "attempts_complete": True,
+            "priced": False,
+            "usage_observations": [],
+        }
+        base.update(overrides)
+        return base
+
+    def test_store_cut_sums_observations_into_whole_cost_when_declared_priced(self):
+        from getzilla_factory.product_reporting import build_product_report_from_store_cut
+
+        attempts = history(RunStatus.FAILED, RunStatus.COMPLETED)
+        cut = self.cut(attempts, priced=True, usage_observations=[
+            observation(attempts[0].run.run_id, cost=400, tokens=1500),
+            observation(attempts[1].run.run_id, cost=500, tokens=3600),
+        ])
+        report = build_product_report_from_store_cut(cut)
+        self.assertTrue(report["cost"]["known"])
+        self.assertEqual(report["cost"]["whole_product_cost_micros"], 900)
+        self.assertEqual(report["cost"]["token_units"], 5100)
+        self.assertEqual(report["attempts"]["states"], ["failed", "completed"])
+
+    def test_unpriced_subscription_store_cost_is_never_a_known_zero(self):
+        from getzilla_factory.product_reporting import build_product_report_from_store_cut
+
+        attempts = history(RunStatus.FAILED, RunStatus.COMPLETED)
+        cut = self.cut(attempts, usage_observations=[
+            observation(attempts[0].run.run_id, cost=0, tokens=1500),
+            observation(attempts[1].run.run_id, cost=0, tokens=3600),
+        ])
+        report = build_product_report_from_store_cut(cut)
+        self.assertFalse(report["cost"]["known"])
+        self.assertFalse(report["cost"]["priced"])
+        self.assertIsNone(report["cost"]["whole_product_cost_micros"])
+        self.assertIsNone(report["cost"]["known_subtotal_micros"])
+        self.assertEqual(report["cost"]["token_units"], 5100)
+
+    def test_store_observations_without_attempts_are_an_inconsistent_cut(self):
+        from getzilla_factory.product_reporting import build_product_report_from_store_cut
+
+        cut = self.cut(history(), usage_observations=[observation("run-elsewhere", tokens=1)])
+        with self.assertRaisesRegex(ValueError, "inconsistent store cut"):
+            build_product_report_from_store_cut(cut)
+
+    def test_store_observation_outside_the_attempt_cut_is_rejected(self):
+        from getzilla_factory.product_reporting import build_product_report_from_store_cut
+
+        cut = self.cut(usage_observations=[observation("run-elsewhere", tokens=1)])
+        with self.assertRaisesRegex(ValueError, "inconsistent store cut"):
+            build_product_report_from_store_cut(cut)
+
+    def test_store_cut_coverage_is_derived_from_rows_not_assumed(self):
+        from getzilla_factory.product_reporting import build_product_report_from_store_cut
+
+        attempts = history(RunStatus.FAILED, RunStatus.COMPLETED)
+        # Two rows cover one attempt: the observation count is over rows, coverage over attempts.
+        cut = self.cut(attempts, priced=True, usage_observations=[
+            observation(attempts[0].run.run_id, cost=250, tokens=800),
+            observation(attempts[0].run.run_id, cost=150, tokens=700),
+        ])
+        report = build_product_report_from_store_cut(cut)
+        self.assertFalse(report["cost"]["known"])
+        self.assertIsNone(report["cost"]["whole_product_cost_micros"])
+        self.assertEqual(report["cost"]["known_subtotal_micros"], 400)
+
+    def test_empty_store_cut_keeps_cost_unknown_without_zero(self):
+        from getzilla_factory.product_reporting import build_product_report_from_store_cut
+
+        report = build_product_report_from_store_cut(self.cut(history()))
+        self.assertFalse(report["cost"]["known"])
+        self.assertIsNone(report["cost"]["whole_product_cost_micros"])
+        self.assertIsNone(report["cost"]["token_units"])
+
+    def test_store_cut_schema_is_closed(self):
+        from getzilla_factory.product_reporting import build_product_report_from_store_cut
+
+        with self.assertRaisesRegex(ValueError, "invalid store cut shape"):
+            build_product_report_from_store_cut(dict(self.cut(), extra=1))
+        incomplete = self.cut()
+        del incomplete["priced"]
+        with self.assertRaisesRegex(ValueError, "invalid store cut shape"):
+            build_product_report_from_store_cut(incomplete)
+        with self.assertRaisesRegex(ValueError, "invalid store cut flags"):
+            build_product_report_from_store_cut(self.cut(priced="no"))
+        with self.assertRaisesRegex(ValueError, "invalid usage observation record"):
+            build_product_report_from_store_cut(
+                self.cut(usage_observations=[{"run_id": "r", "cost_usd_micros": 0}]),
+            )
+        attempts = history(RunStatus.COMPLETED)
+        with self.assertRaisesRegex(ValueError, "invalid usage observation record"):
+            build_product_report_from_store_cut(self.cut(
+                attempts,
+                usage_observations=[observation(attempts[0].run.run_id, cost=-1)],
+            ))

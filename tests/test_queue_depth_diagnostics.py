@@ -19,7 +19,9 @@ from getzilla import architecture, architecture_fitness as fit
 
 class QueueDepthDiagnosticTests(unittest.TestCase):
     def setUp(self):
-        directory = tempfile.TemporaryDirectory(prefix='owned-queue-context-', dir=ROOT / '.getzilla/runtime')
+        # Outside the checkout so the repository inventory never walks this fixture
+        # (same mechanism as test_architecture_comparison_selection.py).
+        directory = tempfile.TemporaryDirectory(prefix='owned-queue-context-')
         self.addCleanup(directory.cleanup)
         self.root = Path(directory.name)
         child = patch('subprocess.Popen', side_effect=AssertionError('unowned child forbidden'))

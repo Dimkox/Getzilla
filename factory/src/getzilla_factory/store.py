@@ -3212,6 +3212,24 @@ class PostgresFactoryStore:
             except (KeyError, TypeError) as exc:
                 raise StoreError("accepted intent cannot build an execution packet") from exc
 
+    def execution_parent_results(self, grant: LeaseGrant) -> tuple[dict[str, object], ...]:
+        """The exact task and run of the accepted results that the leased node depends on.
+
+        The derivation is one locked read of the graph boundary: the acceptance proof names the run
+        that was accepted for every dependency of the node, so the launcher can verify the exact
+        result ref of each parent instead of a fresher run of the same parent task. A task that is
+        not bound to a node of the graph has no parent results.
+        """
+        from .workflow import WorkflowRejected
+        if self.workflow_boundary is None:
+            return ()
+        with self._transaction() as cursor:
+            self._lock_grant(cursor, grant)
+            try:
+                return self.workflow_boundary.parent_results(cursor, grant.task_id, grant.owner)
+            except WorkflowRejected as exc:
+                raise StoreError("workflow_parent_results_unavailable") from exc
+
     def start_execution(
         self,
         grant: LeaseGrant,
@@ -4713,7 +4731,7 @@ class PostgresFactoryStore:
 
     def _release_locked(
         self, cursor, grant: LeaseGrant, outcome: str | FailureClass, actor: Actor, *, allow_expired: bool = False,
-        deadline_expired: bool = False, correlation_id: str | None = None
+        deadline_expired: bool = False, correlation_id: str | None = None, diagnostic: str | None = None
     ) -> TaskStatus:
         cursor.execute("SELECT repository_id FROM factory.tasks WHERE task_id=%s", (grant.task_id,))
         repository = cursor.fetchone()
@@ -4749,12 +4767,18 @@ class PostgresFactoryStore:
                 failure_code = outcome.value
             if accounting_quarantined:
                 target = TaskStatus.NEEDS_HUMAN
+            failure_reason = diagnostic if diagnostic and not deadline_expired else None
+            failure_evidence = {"failure": failure_code}
+            if failure_reason:
+                # The reason of the release is bound to the attempt: the digest covers the code and
+                # the exact diagnostic, so a report can trust the pair it reads.
+                failure_evidence["reason"] = failure_reason
             cursor.execute(
                 "UPDATE factory.attempts SET failure_class=%s,failure_code=%s,failure_digest=%s,finished_at=clock_timestamp() WHERE run_id=%s",
                 (
                     outcome.value,
                     failure_code,
-                    canonical_digest({"failure": failure_code}),
+                    canonical_digest(failure_evidence),
                     grant.run_id,
                 ),
             )
@@ -4829,6 +4853,10 @@ class PostgresFactoryStore:
                 }
             )
             audit_reason = "deadline_expired"
+        elif diagnostic:
+            # The reason of an infrastructure release reaches the event stream of the task: the run
+            # report of T15 reads it, so the refusal is visible outside the worker journal.
+            event_metadata["reason"] = diagnostic
         self._event(
             cursor, str(task_id), actor, "released", key, event_metadata, mandatory_cleanup=True
         )
@@ -4872,14 +4900,15 @@ class PostgresFactoryStore:
             (f"{milliseconds}ms",),
         )
 
-    def release(self, grant: LeaseGrant, outcome: str | FailureClass, actor: Actor, now: datetime, *, idempotency_key: str | None = None, correlation_id: str | None = None) -> TaskStatus:
+    def release(self, grant: LeaseGrant, outcome: str | FailureClass, actor: Actor, now: datetime, *, idempotency_key: str | None = None, correlation_id: str | None = None, diagnostic: str | None = None) -> TaskStatus:
         with self._transaction() as cursor:
             outcome_value = outcome.value if isinstance(outcome, FailureClass) else outcome
             command = {"task_id": grant.task_id, "run_id": grant.run_id, "fence": grant.fence, "outcome": outcome_value}
             replay, prior, request_digest = self._command_replay(cursor, idempotency_key, actor, "release", command)
             if replay:
                 return TaskStatus(prior["status"])
-            result = self._release_locked(cursor, grant, outcome, actor, correlation_id=correlation_id)
+            result = self._release_locked(cursor, grant, outcome, actor, correlation_id=correlation_id,
+                                          diagnostic=diagnostic)
             self._record_command(cursor, idempotency_key, actor, "release", request_digest, correlation_id, {"status": result.value})
             return result
 

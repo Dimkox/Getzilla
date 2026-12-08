@@ -262,6 +262,27 @@ class FactoryService:
             material, record, idempotency_key=idempotency_key
         )
 
+    def semantic_candidate(
+        self, task_id: str, workspace_result_digest: str, *, actor: Actor
+    ):
+        """Read the finalized execution material with coordinator authority.
+
+        The stale-revision decision of the verification runner precedes
+        publication, so the read carries the same authorization as the
+        publication it precedes: the semantic:publish scope, a coordinator
+        operator actor and the task repository binding. Nothing is written.
+        """
+        self._require(actor, "semantic:publish")
+        if actor.kind != "operator":
+            raise AuthorizationError("semantic publication requires coordinator actor")
+        task = self.store.get_task(task_id)
+        self._require(actor, "semantic:publish", task.repository_id)
+        if self.semantic_store is None:
+            raise AuthorizationError("semantic coordinator capability unavailable")
+        return self.semantic_store.execution_material(
+            task_id, workspace_result_digest
+        )
+
     def get_semantic_subject(
         self, task_id: str, subject_digest: str, *, actor: Actor
     ):
@@ -676,6 +697,16 @@ class FactoryService:
         self._require_grant_actor(grant.lease, actor, "task:execute")
         return self._fenced(lambda: self.store.open_attempt_id(grant.lease))
 
+    def execution_parent_results(self, grant: ExecutionGrant, *, actor: Actor) -> tuple[dict[str, object], ...]:
+        """The exact parent results of the leased node, from the acceptance proof of the graph.
+
+        The launcher verifies the result ref of every parent before the writer of the node starts.
+        The derivation is one locked read of the boundary, never a search over the refs of the
+        repository, so a fresher run of the same parent task never satisfies the run.
+        """
+        self._require_grant_actor(grant.lease, actor, "task:execute")
+        return self._fenced(lambda: self.store.execution_parent_results(grant.lease))
+
     def advance_execution(
         self,
         grant: LeaseGrant,
@@ -1041,13 +1072,14 @@ class FactoryService:
             product_scope=self.product_scope,
         ))
 
-    def release(self, grant: LeaseGrant, *, outcome: str | FailureClass, actor: Actor, now: datetime, idempotency_key: str | None = None, correlation_id: str | None = None):
+    def release(self, grant: LeaseGrant, *, outcome: str | FailureClass, actor: Actor, now: datetime, idempotency_key: str | None = None, correlation_id: str | None = None, diagnostic: str | None = None):
         self._require_grant_actor(grant, actor, "task:release")
         if isinstance(outcome, str) and outcome != "completed":
             outcome = FailureClass(outcome)
         return self._fenced(
             lambda: self.store.release(
-                grant, outcome, actor, now, idempotency_key=idempotency_key, correlation_id=correlation_id
+                grant, outcome, actor, now, idempotency_key=idempotency_key, correlation_id=correlation_id,
+                diagnostic=diagnostic,
             )
         )
 

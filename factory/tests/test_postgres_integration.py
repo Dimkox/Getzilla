@@ -50,6 +50,7 @@ from getzilla_factory.store import (
     StoreUnavailable,
 )
 from getzilla_factory.workspace import WorkspaceSnapshotV1
+from factory.tests import postgres_bootstrap_cases
 from factory.tests.test_contracts import valid_intake
 from factory.tests.test_execution_contracts import valid_packet
 from factory.tests.test_execution_service import trusted_registry
@@ -57,7 +58,25 @@ from factory.tests.test_execution_service import trusted_registry
 
 DATABASE_URL = os.environ.get("FACTORY_TEST_DATABASE_URL")
 POSTGRES_CONTAINER = os.environ.get("FACTORY_TEST_POSTGRES_CONTAINER")
-NOW = datetime.now(timezone.utc).replace(microsecond=0)
+
+
+def fresh_now() -> datetime:
+    """A wall-clock stamp at second precision, taken when the caller needs it.
+
+    HTTP paths validate observed M0 authorities against their own request-time clock and
+    refuse stamps older than 300 seconds (stale_m0), and a stamp captured when this module
+    is imported during suite discovery is minutes old by the time a late test runs. Each
+    test refreshes the shared NOW below in setUp instead, so every use inside one test
+    reads the same single value."""
+    return datetime.now(timezone.utc).replace(microsecond=0)
+
+
+NOW = fresh_now()
+
+
+def refresh_now() -> None:
+    global NOW
+    NOW = fresh_now()
 # A child task's deadline_at is assigned by PostgreSQL as now() + wall_seconds at its own
 # INSERT, so the inherited child budget must end strictly inside the parent horizon.  The
 # margin has to exceed the worst-case latency of the remaining fixture round trips, each
@@ -263,6 +282,7 @@ class PostgresFactoryTests(unittest.TestCase):
     def setUp(self):
         import psycopg
 
+        refresh_now()
         with psycopg.connect(DATABASE_URL) as connection, connection.cursor() as cursor:
             cursor.execute(
                 "TRUNCATE factory.next_model_request_outbox_v1, factory.result_admission_commands_v1, factory.result_sources_v1, factory.decision_records_v1, factory.semantic_recovery_records, factory.semantic_escalations, factory.semantic_child_task_bindings, factory.semantic_child_proposals, factory.semantic_directives, factory.semantic_verdicts, factory.semantic_coverage, factory.semantic_findings, factory.semantic_assignments, factory.semantic_metric_events, factory.semantic_command_results, factory.semantic_subjects, factory.execution_recovery_outcomes, factory.execution_recovery_claims, factory.execution_recovery_jobs, factory.workspace_results, factory.execution_artifact_attestations, factory.execution_proposals, factory.execution_stage_events, factory.execution_manifests, factory.execution_packets, factory.audit_log, factory.audit_heads, factory.task_events, factory.command_results, factory.metric_counters, factory.budget_reservations, factory.usage_observations, factory.capacity_allocations, factory.attempts, factory.runs, factory.lease_sequences, factory.kill_switches, factory.reconciliation_runs, factory.tasks, factory.accepted_intents, factory.intake_identities, factory.m0_authority_observations, factory.m0_bootstrap_exceptions RESTART IDENTITY"
@@ -6246,128 +6266,13 @@ class PostgresFactoryTests(unittest.TestCase):
                 self.assertTrue(indexes & expected[name], (name, indexes, plan))
 
     def test_shipped_local_bootstrap_provisions_effective_runtime_login(self):
-        import psycopg
-        from getzilla_factory.admin import bootstrap_local
-
-        result = bootstrap_local(
-            DATABASE_URL,
-            self.runtime_login,
-            self.runtime_password,
-            self.runtime_url,
-        )
-        self.assertEqual(result["database_role"], "factory_runtime")
-        self.assertEqual(result["schema_version"], 33)
-        self.assertEqual(
-            PostgresMigrator(DATABASE_URL).apply(
-                expected_runtime_login=self.runtime_login
-            ),
-            (),
-        )
-        with psycopg.connect(self.runtime_url) as connection, connection.cursor() as cursor:
-            cursor.execute("SET ROLE factory_runtime")
-            cursor.execute("SELECT session_user,current_user")
-            self.assertEqual(
-                cursor.fetchone(), (self.runtime_login, "factory_runtime")
-            )
+        postgres_bootstrap_cases.shipped_local_bootstrap_provisions_effective_runtime_login(self, DATABASE_URL)
 
     def test_bootstrap_rejects_unsafe_factory_role_attributes_and_memberships(self):
-        import psycopg
-        from getzilla_factory.admin import BootstrapError, bootstrap_local
-        from psycopg import sql
-
-        def assert_rejected() -> None:
-            with self.assertRaises(BootstrapError):
-                bootstrap_local(
-                    DATABASE_URL,
-                    self.runtime_login,
-                    self.runtime_password,
-                    self.runtime_url,
-                )
-
-        with self.subTest(boundary="unsafe capability attribute"):
-            try:
-                with psycopg.connect(DATABASE_URL) as connection:
-                    connection.execute("ALTER ROLE factory_runtime CREATEDB")
-                assert_rejected()
-            finally:
-                with psycopg.connect(DATABASE_URL) as connection, connection.cursor() as cursor:
-                    cursor.execute("ALTER ROLE factory_runtime NOCREATEDB")
-
-        with self.subTest(boundary="factory role is member of another role"):
-            parent = "factory_unexpected_parent_test"
-            try:
-                with psycopg.connect(DATABASE_URL) as connection, connection.cursor() as cursor:
-                    cursor.execute(sql.SQL("CREATE ROLE {} NOLOGIN NOINHERIT").format(sql.Identifier(parent)))
-                    cursor.execute(
-                        sql.SQL("GRANT {} TO factory_runtime").format(sql.Identifier(parent))
-                    )
-                assert_rejected()
-            finally:
-                with psycopg.connect(DATABASE_URL) as connection, connection.cursor() as cursor:
-                    cursor.execute(
-                        sql.SQL("REVOKE {} FROM factory_runtime").format(sql.Identifier(parent))
-                    )
-                    cursor.execute(sql.SQL("DROP ROLE IF EXISTS {}").format(sql.Identifier(parent)))
-
-        with self.subTest(boundary="factory role has an unexpected member"):
-            member = "factory_unexpected_member_test"
-            try:
-                with psycopg.connect(DATABASE_URL) as connection, connection.cursor() as cursor:
-                    cursor.execute(sql.SQL("CREATE ROLE {} NOLOGIN NOINHERIT").format(sql.Identifier(member)))
-                    cursor.execute(
-                        sql.SQL("GRANT factory_runtime TO {}").format(sql.Identifier(member))
-                    )
-                assert_rejected()
-            finally:
-                with psycopg.connect(DATABASE_URL) as connection, connection.cursor() as cursor:
-                    cursor.execute(
-                        sql.SQL("REVOKE factory_runtime FROM {}").format(sql.Identifier(member))
-                    )
-                    cursor.execute(sql.SQL("DROP ROLE IF EXISTS {}").format(sql.Identifier(member)))
+        postgres_bootstrap_cases.bootstrap_rejects_unsafe_factory_role_attributes_and_memberships(self, DATABASE_URL)
 
     def test_bootstrap_rejects_service_login_with_unexpected_membership(self):
-        import psycopg
-        from getzilla_factory.admin import BootstrapError, bootstrap_local
-        from psycopg import sql
-
-        login = self.runtime_login
-        password = self.runtime_password
-        unexpected_role = "factory_unexpected_service_role"
-        runtime_url = self.runtime_url
-        try:
-            with psycopg.connect(DATABASE_URL) as connection, connection.cursor() as cursor:
-                cursor.execute(
-                    sql.SQL("CREATE ROLE {} NOLOGIN NOINHERIT").format(sql.Identifier(unexpected_role))
-                )
-                cursor.execute(
-                    sql.SQL("GRANT {} TO {}").format(
-                        sql.Identifier(unexpected_role), sql.Identifier(login)
-                    )
-                )
-            with self.assertRaises(BootstrapError):
-                bootstrap_local(DATABASE_URL, login, password, runtime_url)
-            with psycopg.connect(DATABASE_URL) as connection, connection.cursor() as cursor:
-                cursor.execute(
-                    """SELECT parent.rolname
-                    FROM pg_auth_members membership
-                    JOIN pg_roles parent ON parent.oid=membership.roleid
-                    JOIN pg_roles member ON member.oid=membership.member
-                    WHERE member.rolname=%s ORDER BY parent.rolname""",
-                    (login,),
-                )
-                self.assertEqual(
-                    cursor.fetchall(), [("factory_runtime",), (unexpected_role,)]
-                )
-        finally:
-            with psycopg.connect(DATABASE_URL) as connection, connection.cursor() as cursor:
-                cursor.execute(
-                    sql.SQL("REVOKE {} FROM {}").format(
-                        sql.Identifier(unexpected_role), sql.Identifier(login)
-                    )
-                )
-                cursor.execute(
-                    sql.SQL("DROP ROLE IF EXISTS {}").format(sql.Identifier(unexpected_role))
-                )
+        postgres_bootstrap_cases.bootstrap_rejects_service_login_with_unexpected_membership(self, DATABASE_URL)
 
     def test_roles_are_isolated_and_audit_is_append_only_and_verifiable(self):
         task = self.submit(source="audit-role-check").task
