@@ -399,3 +399,5 @@ sudo install -m 0755 /tmp/cosign /usr/local/bin/cosign
 New workflow state is ignored runtime data and may move to `ready` without changing reviewed source. Fresh final receipts, zero status gaps and exact-head external PR results record completion. No report-only or freeze commit is needed. The old prepare-only command printer's ready prerequisite grants no authority and does not restrict separately authorized exact L5 operations.
 
 Legacy tracked report-only deltas use exactly `code-review.md`, `test-review.md`, `bitrix-review.md`, `security-review.md`, `data-review.md` or `release-review.md` directly under the active change evidence directory. Analysis, README/index, checkpoint and arbitrary custom Markdown files are source changes, not saved review reports.
+
+Factory checks the exact writer result before delivery.
