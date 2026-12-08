@@ -1428,8 +1428,10 @@ class ModelUsageTests(TemporaryRoot):
         complete = self.record(input_tokens=11, output_tokens=7)
         incomplete = self.record(output_tokens=5)
         incomplete["complete"] = False
+        writer_head = orphan_commit(self.root / "repo")
         dispatch = self.dispatch(journal_records=[complete, incomplete])
-        dispatch(EXECUTION, PACKET, self.renew)
+        with patch.object(FakeWriter, "commit", writer_head):
+            dispatch(EXECUTION, PACKET, self.renew)
         self.assertEqual(dispatch.last_error, "LauncherError: model_writer_usage_unavailable")
         # Variant B for the usage fact of a model provider, as for a missing parent result: the
         # claimed run terminates at once as an infrastructure failure whose diagnostic names the
@@ -1445,15 +1447,15 @@ class ModelUsageTests(TemporaryRoot):
         # The result of the run is not offered: nothing is admitted, and the result ref of this
         # run does not exist yet.
         self.assertEqual(self.admit.call_args_list, [])
-        self.assertEqual(git(self.root / "repo", "rev-parse", "-q", "--verify", REF), "")
-        # The worktree of the run does not stay behind: the janitor removed the run directory.
-        self.assertFalse(self.janitor.run_directory(HANDLE).exists())
+        self.assert_usage_refusal_quarantined(writer_head)
 
     def test_a_run_without_usage_records_terminates_the_run_at_once_as_an_infrastructure_failure(self):
         from getzilla_factory.models import FailureClass
 
+        writer_head = orphan_commit(self.root / "repo")
         dispatch = self.dispatch()
-        dispatch(EXECUTION, PACKET, self.renew)
+        with patch.object(FakeWriter, "commit", writer_head):
+            dispatch(EXECUTION, PACKET, self.renew)
         self.assertEqual(dispatch.last_error, "LauncherError: model_writer_usage_unavailable")
         # Variant B for the usage fact of a model provider: a provider that called a model never
         # records zero tokens, so the claimed run terminates at once as an infrastructure failure
@@ -1470,9 +1472,20 @@ class ModelUsageTests(TemporaryRoot):
         # The result of the run is not offered: nothing is admitted, and the result ref of this
         # run does not exist yet.
         self.assertEqual(self.admit.call_args_list, [])
+        self.assert_usage_refusal_quarantined(writer_head)
+
+    def assert_usage_refusal_quarantined(self, writer_head):
+        self.assertNotEqual(writer_head, PACKET.authority.exact_head_sha)
         self.assertEqual(git(self.root / "repo", "rev-parse", "-q", "--verify", REF), "")
-        # The worktree of the run does not stay behind: the janitor removed the run directory.
-        self.assertFalse(self.janitor.run_directory(HANDLE).exists())
+        run = self.janitor.run_directory(HANDLE)
+        self.assertFalse(run.exists())
+        destination = run.parent / "quarantine" / run.name
+        self.assertTrue((destination / "workspace").is_dir())
+        report = json.loads((destination / "result.json").read_text())
+        self.assertEqual(report["result_head_sha"], writer_head)
+        quarantine = json.loads((destination / "quarantine.json").read_text())
+        self.assertEqual((quarantine["reason"], quarantine["task_id"], quarantine["run_id"]),
+                         ("model_writer_usage_unavailable", TASK, RUN))
 
     def test_the_journal_of_the_proxy_holds_no_key_of_the_writer(self):
         dispatch = self.dispatch(journal_records=[self.record(input_tokens=2, output_tokens=1)])

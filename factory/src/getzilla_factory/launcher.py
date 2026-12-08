@@ -321,6 +321,7 @@ class WorkspaceJanitor:
     passed result. A commit that cannot be anchored keeps its directory: the result is never dropped.
     A run that an outside stop ended (``lease_lost``, ``cancelled``) is never removed: it moves to
     ``<runtime root>/quarantine/<run identity>`` and stays there until an operator decides.
+    A run refused for unavailable model usage moves there without publishing a result ref.
     """
 
     def __init__(self, runtime_root: Path, broker: TrustedWorkspaceBroker, *, repository: Path | None = None):
@@ -333,11 +334,18 @@ class WorkspaceJanitor:
         return self.runtime_root / identity
 
     def release(self, handle: WorkspaceHandle, timeout_seconds: float) -> WorkspaceReleaseOutcome:
+        return self._release(handle, timeout_seconds)
+
+    def quarantine_usage_refusal(self, handle: WorkspaceHandle, timeout_seconds: float) -> WorkspaceReleaseOutcome:
+        return self._release(handle, timeout_seconds, quarantine_reason="model_writer_usage_unavailable")
+
+    def _release(self, handle: WorkspaceHandle, timeout_seconds: float, *,
+                 quarantine_reason: str | None = None) -> WorkspaceReleaseOutcome:
         if (isinstance(timeout_seconds, bool) or not isinstance(timeout_seconds, (int, float))
                 or not 0 < timeout_seconds < 30):
             raise WorkspaceError("workspace_release_timeout")
         deadline = time.monotonic() + timeout_seconds
-        removed = self._remove(self.run_directory(handle), handle, deadline)
+        removed = self._remove(self.run_directory(handle), handle, deadline, quarantine_reason=quarantine_reason)
         remaining = deadline - time.monotonic()
         if remaining <= 0:
             raise TimeoutError("workspace release margin exhausted")
@@ -361,8 +369,8 @@ class WorkspaceJanitor:
             raise WorkspaceError("workspace_result_unreadable") from exc
         return report if isinstance(report, dict) else None
 
-    def _quarantine(self, run: Path, handle: WorkspaceHandle, report: dict) -> None:
-        """Move a run that an outside stop ended to quarantine: the worktree is kept for the operator."""
+    def _quarantine(self, run: Path, handle: WorkspaceHandle, reason: str | None) -> None:
+        """Move the run and record why the worktree is kept for the operator."""
         target = self.runtime_root / "quarantine"
         destination = target / run.name
         if destination.exists():
@@ -374,7 +382,7 @@ class WorkspaceJanitor:
         except OSError as exc:
             raise WorkspaceError("workspace_quarantine_failed") from exc
         os.chmod(destination, 0o700)
-        record = {"reason": report.get("stop_reason"), "task_id": handle.task_id, "run_id": handle.run_id,
+        record = {"reason": reason, "task_id": handle.task_id, "run_id": handle.run_id,
                   "quarantined_at": datetime.now(timezone.utc).isoformat()}
         try:
             descriptor = os.open(destination / "quarantine.json", os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
@@ -401,7 +409,8 @@ class WorkspaceJanitor:
                 raise TimeoutError("workspace release margin exhausted")
             anchor_result(self.repository, handle.task_id, handle.run_id, head)
 
-    def _remove(self, run: Path, handle: WorkspaceHandle, deadline: float) -> str:
+    def _remove(self, run: Path, handle: WorkspaceHandle, deadline: float, *,
+                quarantine_reason: str | None = None) -> str:
         try:
             info = run.lstat()
         except FileNotFoundError:
@@ -410,9 +419,12 @@ class WorkspaceJanitor:
             raise WorkspaceError("workspace_root_unavailable") from exc
         if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.geteuid():
             raise WorkspaceError("workspace_root_changed")
+        if quarantine_reason is not None:
+            self._quarantine(run, handle, quarantine_reason)
+            return "quarantined"
         report = self._report(run)
         if isinstance(report, dict) and report.get("status") == "stopped":
-            self._quarantine(run, handle, report)
+            self._quarantine(run, handle, report.get("stop_reason"))
             return "quarantined"
         self._anchor(report, handle, deadline)
         # A Git worktree is removed through Git first, so that the repository keeps no stale record.
@@ -688,7 +700,7 @@ class LocalWriterDispatch:
                     self._release_run_failed(pulse.lease or lease,
                                              FailureClass.PROVIDER_TRANSPORT_UNAVAILABLE,
                                              "model_writer_usage_unavailable: no completed model call")
-                    self.janitor.release(handle, timeout_seconds=RELEASE_TIMEOUT_SECONDS)
+                    self.janitor.quarantine_usage_refusal(handle, timeout_seconds=RELEASE_TIMEOUT_SECONDS)
                     raise LauncherError("model_writer_usage_unavailable")
                 for index, name in enumerate(("input_tokens", "output_tokens", "reasoning_tokens",
                                               "cached_input_tokens", "cache_write_tokens")):
@@ -704,7 +716,7 @@ class LocalWriterDispatch:
                 self._release_run_failed(pulse.lease or lease,
                                          FailureClass.PROVIDER_TRANSPORT_UNAVAILABLE,
                                          "model_writer_usage_unavailable: no completed model call")
-                self.janitor.release(handle, timeout_seconds=RELEASE_TIMEOUT_SECONDS)
+                self.janitor.quarantine_usage_refusal(handle, timeout_seconds=RELEASE_TIMEOUT_SECONDS)
                 raise LauncherError("model_writer_usage_unavailable")
         # The result commit gets its ref before anything else can fail or end this process.
         anchored = None
