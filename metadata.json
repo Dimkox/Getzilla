@@ -1,0 +1,45 @@
+{
+  "cli_version": "0.13.5",
+  "checkpoint_id": "01M9A9VF75GKRZHKAJ8ERQGXN1",
+  "strategy": "manual-commit",
+  "checkpoints_count": 18,
+  "files_touched": null,
+  "sessions": [
+    {
+      "metadata": "/0/metadata.json",
+      "transcript": "/0/full.jsonl",
+      "compact_transcript": "/0/transcript.jsonl",
+      "content_hash": "/0/content_hash.txt",
+      "prompt": "/0/prompt.txt"
+    }
+  ],
+  "token_usage": {
+    "input_tokens": 783264,
+    "cache_creation_tokens": 0,
+    "cache_read_tokens": 103254528,
+    "output_tokens": 80005,
+    "api_call_count": 354,
+    "subagent_tokens": {
+      "input_tokens": 430832,
+      "cache_creation_tokens": 0,
+      "cache_read_tokens": 8543872,
+      "output_tokens": 10582,
+      "api_call_count": 52
+    },
+    "subagent_tokens_complete": true
+  },
+  "redaction": {
+    "replacements": 70,
+    "layers": {
+      "betterleaks": 0,
+      "connection_string": 0,
+      "credential_key": 0,
+      "credential_value": 11,
+      "credentialed_uri": 10,
+      "entropy": 54,
+      "key_context": 0,
+      "provider_token": 0,
+      "shell_stdin": 0
+    }
+  }
+}

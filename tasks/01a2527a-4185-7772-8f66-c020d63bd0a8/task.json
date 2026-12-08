@@ -1,0 +1,12 @@
+{
+  "tool_use_id": "01a2527a-4185-7772-8f66-c020d63bd0a8",
+  "agent_id": "01a2527a-4185-7772-8f66-c020d63bd0a8",
+  "token_usage": {
+    "input_tokens": 120687,
+    "cache_creation_tokens": 0,
+    "cache_read_tokens": 2897280,
+    "output_tokens": 4498,
+    "api_call_count": 34
+  },
+  "completed_at": "2026-12-08T07:45:53.860365081Z"
+}
