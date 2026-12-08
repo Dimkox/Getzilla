@@ -572,6 +572,14 @@ class ModelProxy:
         return hostname.strip("[]").lower() == self._allowed_host.strip("[]").lower() and port == self._allowed_port
 
     def _forward(self, client: httpx.Client, method: str, target: str, headers: dict[str, str], body: bytes):
+        # The spike uses one pinned free model and refuses model routing overrides.
+        try:
+            request = json.loads(body)
+        except (ValueError, RecursionError) as exc:
+            raise _BadRequest(400, "spike_free_model_required") from exc
+        if (not isinstance(request, dict) or request.get("model") != "recursive/flint-v1.1:free"
+                or request.keys() & {"models", "route", "provider"}):
+            raise _BadRequest(400, "spike_free_model_required")
         forwarded = {name: value for name, value in headers.items() if name not in _FORBIDDEN_REQUEST_HEADERS}
         # The key of the model enters the request here and nowhere else: the writer holds none.
         forwarded["authorization"] = self._authorization
