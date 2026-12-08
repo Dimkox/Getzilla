@@ -1051,3 +1051,4 @@ __all__ = [
     "private_runtime_root", "result_ref", "trusted_dependencies_from_environment", "validate_writer_boundary",
     "worker_from_environment",
 ]
+# T06 spike: model writer completed one scoped edit.
