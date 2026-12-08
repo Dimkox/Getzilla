@@ -620,6 +620,24 @@ jobs:
         with:
           version: "0.13.4"
           enable-cache: false
+      - name: Admit Bubblewrap for required Linux sandbox tests
+        if: matrix.cell == 'factory'
+        shell: bash
+        run: |
+          for f in /etc/apt/sources.list.d/*; do if grep -q 'packages.microsoft.com' "$f"; then sudo rm -f "$f"; fi; done
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends bubblewrap
+          # Admit namespaces only for the distro-owned sandbox executable.
+          sudo tee /etc/apparmor.d/bwrap >/dev/null <<'PROFILE'
+          abi <abi/4.0>,
+          include <tunables/global>
+          profile bwrap /usr/bin/bwrap flags=(unconfined) {
+            userns,
+          }
+          PROFILE
+          sudo apparmor_parser -r /etc/apparmor.d/bwrap
+          /usr/bin/bwrap --version
+          /usr/bin/bwrap --unshare-all --die-with-parent --ro-bind / / -- /usr/bin/true
       - name: Prepare hash-locked offline Trust inputs for the pinned cp313 Linux image
         if: matrix.cell == 'trust-ci'
         shell: bash
