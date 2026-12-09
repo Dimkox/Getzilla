@@ -1,5 +1,4 @@
 import json
-from pathlib import Path
 import subprocess
 import unittest
 from unittest.mock import patch
@@ -51,19 +50,6 @@ class ActionsEvidenceTests(unittest.TestCase):
             self.assertEqual(values.call_args.args[1][15], "1404516308")
             self.assertEqual(values.call_args.args[1][13], SHA)
             return result
-
-    def test_workflow_signing_job_is_isolated_from_pr_code_and_repository_writes(self):
-        root = Path(__file__).resolve().parents[2]
-        workflow = (root / ".github/workflows/getzilla.yml").read_text(encoding="utf-8")
-        job = workflow.split("\n  factory-m0-observation:\n", 1)[1]
-        for requirement in (
-            "needs: [linux, windows]", "github.event_name == 'push'", "github.ref == 'refs/heads/main'",
-            "github.repository_id == '1404516308'", "needs.linux.result == 'success'",
-            "needs.windows.result == 'success'", "id-token: write",
-        ):
-            self.assertIn(requirement, job)
-        for forbidden in ("pull_request", "actions/checkout", "contents: write", "attestations: write", "secrets."):
-            self.assertNotIn(forbidden, job)
 
     def test_exact_source(self):
         evidence = self.verify()

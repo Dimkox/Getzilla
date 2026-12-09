@@ -1053,6 +1053,7 @@ class StructureTests(unittest.TestCase):
 
     def test_github_actions_workflows_are_pinned_and_read_only(self) -> None:
         import re
+        import yaml
 
         sources = {
             ".github/workflows/getzilla.yml": (ROOT / ".github/workflows/getzilla.yml").read_text(encoding="utf-8"),
@@ -1073,6 +1074,23 @@ class StructureTests(unittest.TestCase):
             with self.subTest(workflow=rel):
                 self.assertIn("permissions:\n  contents: read\n", source)
                 self.assertIn("persist-credentials: false", source)
+                if rel == ".github/workflows/getzilla.yml":
+                    jobs = yaml.safe_load(source)["jobs"]
+                    signer = jobs["factory-m0-observation"]
+                    self.assertEqual(signer["permissions"], {"id-token": "write"})
+                    self.assertEqual(signer["needs"], ["linux", "windows"])
+                    self.assertEqual(
+                        signer["if"],
+                        "github.event_name == 'push' && github.ref == 'refs/heads/main' && "
+                        "github.repository_id == '1404516308' && needs.linux.result == 'success' && "
+                        "needs.windows.result == 'success'",
+                    )
+                    self.assertEqual(
+                        [step["uses"].split("@")[0] for step in signer["steps"] if "uses" in step],
+                        ["sigstore/cosign-installer", "actions/upload-artifact"],
+                    )
+                    self.assertEqual(source.count("\n      id-token: write\n"), 1)
+                    source = source.replace("\n      id-token: write\n", "\n")
                 for forbidden in ("pull_request_target", "workflow_dispatch", "secrets.", ": write"):
                     self.assertNotIn(forbidden, source)
                 references = re.findall(r"uses:\s*(\S+)", source)
