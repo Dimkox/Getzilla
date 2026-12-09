@@ -17,6 +17,10 @@ class WriterSpec:
     # Extra files that the boundary mounts beside the roots above: today, the file socket of the
     # model proxy (T06-3). The bind of one socket file needs no mount of its directory.
     bind_paths: tuple[Path, ...] = ()
+    # Extra directories and files that the boundary mounts read-only: the tooling of the operator
+    # that the client of the model needs inside (a virtual environment, a redirector). The client
+    # can read and run them, and no process of the run can change them.
+    ro_paths: tuple[Path, ...] = ()
 
 
 class WriterConfine(Protocol):
@@ -57,6 +61,14 @@ class BubblewrapConfine:
             if any(path.is_relative_to(root) or root.is_relative_to(path)
                    for root in (repository, workspace, home)):
                 raise ValueError('writer confinement mount roots overlap')
+        ro_mounts = tuple(self._ro_path(path) for path in spec.ro_paths)
+        for path in ro_mounts:
+            if any(path.is_relative_to(root) or root.is_relative_to(path)
+                   for root in (repository, workspace, home)):
+                raise ValueError('writer confinement mount roots overlap')
+        for left, right in combinations(ro_mounts, 2):
+            if left.is_relative_to(right) or right.is_relative_to(left):
+                raise ValueError('writer confinement mount roots overlap')
         worktree_link = workspace / '.git'
         if not stat.S_ISREG(worktree_link.lstat().st_mode):
             raise ValueError('writer confinement requires a regular worktree link')
@@ -71,6 +83,9 @@ class BubblewrapConfine:
                 '--setenv', 'PYTHONDONTWRITEBYTECODE', '1', '--setenv', 'GIT_TERMINAL_PROMPT', '0']
         for path in self._system_paths:
             args.extend(('--ro-bind-try', path, path))
+        # The tooling mounts go first: they hold no mount root and never shadow the workspace.
+        for path in ro_mounts:
+            args.extend(('--ro-bind', str(path), str(path)))
         args.extend(('--ro-bind', str(git_state), str(git_state),
                      '--bind', str(workspace), str(workspace),
                      '--ro-bind', str(worktree_link), str(worktree_link), '--bind', str(home), '/home/writer'))
@@ -78,6 +93,15 @@ class BubblewrapConfine:
             args.extend(('--bind', str(path), str(path)))
         args.extend(('--chdir', str(workspace), '--'))
         return tuple(args)
+
+    @staticmethod
+    def _ro_path(path: Path) -> Path:
+        """One canonical directory or file of the tooling that the boundary mounts read-only."""
+        if not path.is_absolute() or path != path.resolve(strict=True):
+            raise ValueError('writer confinement mounts canonical read-only paths')
+        if not path.is_dir() and not path.is_file():
+            raise ValueError('writer confinement mounts canonical read-only paths')
+        return path
 
     @staticmethod
     def _file(path: Path) -> Path:
