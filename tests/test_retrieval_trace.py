@@ -323,7 +323,15 @@ with (patch.object(sprint_lifecycle, 'time', clock),
 
     def test_changed_managed_inputs_and_missing_or_unsafe_policy_hide_whole_operation(self):
         self.enroll()
-        result, _ = self.query()
+        # A query can persist real retrieval observations without delivering them.
+        with patch.object(sprint_lifecycle, 'ack_delivery', return_value=False) as acknowledge:
+            result, _ = self.query()
+        acknowledge.assert_called_once()
+        self.assertFalse(result['trace_observation_delivered'])
+        operation = result['trace_operation_id']
+        self.assertIsInstance(operation, str)
+        self.assertTrue(sprint_lifecycle.deliver(self.root, self.route['route_id']))
+        self.assertTrue(any(row.get('operation_id') == operation for row in load_local(self.root)['events']))
         policy = self.root / '.getzilla/config/policy.json'
         manifest = self.root / '.getzilla/managed-components.json'
         policy_raw, manifest_raw = policy.read_bytes(), manifest.read_bytes()
