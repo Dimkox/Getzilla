@@ -49,7 +49,7 @@ def build_dag(issue: dict) -> list[PlanNode]:
 
     files = []
     for line in sections.get("files", "").splitlines():
-        path = line.strip().removeprefix("- ").strip().strip("`").strip()
+        path = line.strip().removeprefix("- ").strip().strip("`").strip().removeprefix("./")
         if path:
             files.append(path)
     if not files:
@@ -62,14 +62,14 @@ def build_dag(issue: dict) -> list[PlanNode]:
 
     forbid = sections.get("forbid", "")
     forbidden_files = tuple(dict.fromkeys(
-        word.lstrip(_PATH_WRAPPING).rstrip(_PATH_WRAPPING + ".,;:")
+        word.lstrip(_PATH_WRAPPING).rstrip(_PATH_WRAPPING + ".,;:").removeprefix("./")
         for word in forbid.split()
         if "/" in word
     ))
-    forbidden_directories = tuple(path for path in forbidden_files if path.endswith("/"))
     overlap = {
         path for path in files
-        if path in forbidden_files or path.startswith(forbidden_directories)
+        if any(path == forbidden_path or path.startswith(forbidden_path.rstrip("/") + "/")
+               for forbidden_path in forbidden_files)
     }
     if overlap:
         raise PlannerError(f"Paths in both FILES and FORBID: {', '.join(sorted(overlap))}")
