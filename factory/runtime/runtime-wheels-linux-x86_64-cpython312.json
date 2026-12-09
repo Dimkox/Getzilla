@@ -1,5 +1,5 @@
 {
-  "lock_sha256": "95e088718f76ad545b03c3e11bf62f765beb1f75a6955a61c13d7bfe77115bab",
+  "lock_sha256": "a492f08b91635a895fa3fc06378dcb419d601589151ee37e1d2fec7ed9ca43ab",
   "profile": "ubuntu-24.04-x86_64-cpython312",
   "schema_version": "factory-runtime-wheels/v1",
   "wheels": [
