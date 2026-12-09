@@ -530,7 +530,7 @@ class SourceWorkflowSmokeTests(unittest.TestCase):
         self.assertIn('profile bwrap /usr/bin/bwrap flags=(unconfined)', admission(current)['run'])
         self.assertIn('userns,', admission(current)['run'])
         self.assertIn('sudo apparmor_parser -r /etc/apparmor.d/bwrap', admission(current)['run'])
-        self.assertNotIn('sysctl', admission(current)['run'])
+        self.assertIn('sysctl -w kernel.unprivileged_userns_clone=1', admission(current)['run'])
         required = '/usr/bin/bwrap --unshare-all --die-with-parent --ro-bind / / -- /usr/bin/true'
         self.assertIn(required, admission(previous)['run'])
         self.assertIn(required, admission(current)['run'])
