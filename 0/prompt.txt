@@ -1,0 +1,7 @@
+Прочитай codex-prompt-getzilla.md и последние 10 комментариев GZDEV-258 (с 11233). Проверь запись: touch .git/.wtest && rm .git/.wtest. Дальше без остановок: #853 по 11227, резолвер, GZDEV-346 по 11236, починка Linux у #848/#851. Слияния — строкой «нужно слить #N» владельцу. Sudo-действия по 11233 — сам.
+
+---
+
+Аренда и маршрут Getzilla к этой работе не относятся: решение владельца — PR без пакета (11233 и раньше). Skill getzilla-delivery не используй, диагностику аренды не продолжай.
+1. Старая сессия закрыта владельцем. Один раз прими маршрут явной передачей: GETZILLA_SESSION_ID=<твоя сессия> python3 scripts/getzilla_route.py --show --json, затем --continue <route_id> --expected-epoch <E> --expected-revision <R> --request-id codex-handoff-<время>. Получилось или нет — не важно, дальше.
+2. Если хук всё равно блокирует правки из-за аренды, работай в отдельном worktree от origin/main в .getzilla/runtime/worktre
