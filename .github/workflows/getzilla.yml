@@ -11,6 +11,8 @@
 # The macos job runs the real installer from this commit (non-interactive,
 # no coding agent), smokes the hooks and CLIs in the project it creates, and
 # runs the core suite on macOS.
+#
+# Updated to include spike commit b769a764 for Factory Bubblewrap admission.
 name: getzilla
 
 on:
