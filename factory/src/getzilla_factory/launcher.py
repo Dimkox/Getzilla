@@ -50,10 +50,11 @@ from .worker import WorkerProcess, compose_worker_from_environment
 from .writer_confine import BubblewrapConfine, WriterConfine
 from .writer_port import WriterPort
 
-PROFILE_KEYS = frozenset({
+LEGACY_V1_PROFILE_KEYS = frozenset({
     "schema_version", "selection", "allowed_roles", "execution_eligible", "repository_root",
-    "runtime_root", "writer", "checks", "prompt_file", "policy_version", "model",
+    "runtime_root", "writer", "checks", "prompt_file", "policy_version",
 })
+PROFILE_KEYS = LEGACY_V1_PROFILE_KEYS | {"model"}
 MAX_PROFILE_BYTES = 65_536
 MAX_PROMPT_BYTES = 262_144
 ROLES = frozenset({"reader", "writer"})
@@ -126,7 +127,8 @@ def load_worker_profile(path: Path) -> WorkerProfile:
         data = json.loads(raw)
     except (UnicodeDecodeError, json.JSONDecodeError) as exc:
         raise LauncherError("worker_profile_invalid") from exc
-    if not isinstance(data, dict) or set(data) != PROFILE_KEYS or data["schema_version"] != 1:
+    if (not isinstance(data, dict) or set(data) not in (PROFILE_KEYS, LEGACY_V1_PROFILE_KEYS)
+            or data["schema_version"] != 1):
         raise LauncherError("worker_profile_invalid")
     if data["execution_eligible"] is not True:
         raise LauncherError("provider_ineligible")
@@ -145,16 +147,17 @@ def load_worker_profile(path: Path) -> WorkerProfile:
     local_writer_provider = provider.provider_id == LOCAL_WRITER_PROVIDER_ID
     if local_writer_provider and provider.adapter_id != LOCAL_WRITER_ADAPTER_ID:
         raise LauncherError("provider_not_local_writer")
+    model_data = data.get("model")
     model: ModelWriterProfile | None = None
     if local_writer_provider:
-        if data["model"] is not None:
+        if model_data is not None:
             # The no-model writer names no client: a model section would promise a call it cannot make.
             raise LauncherError("model_profile_unexpected")
     else:
-        if data["model"] is None:
+        if model_data is None:
             raise LauncherError("model_profile_required")
         try:
-            model = ModelWriterProfile.from_dict(data["model"])
+            model = ModelWriterProfile.from_dict(model_data)
         except (ValueError, TypeError, KeyError) as exc:
             raise LauncherError("worker_model_profile_invalid") from exc
     # The conformance states exactly the profile that the operator holds; nothing is observed at run time.

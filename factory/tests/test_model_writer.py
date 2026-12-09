@@ -269,6 +269,21 @@ class CompositionTests(unittest.TestCase):
             with self.subTest(change=change), self.assertRaises(ValueError):
                 ModelWriterProfile.from_dict(model_profile_data(self.root, **change))
 
+    def test_legacy_model_profile_defaults_to_no_tooling_mounts(self):
+        data = model_profile_data(self.root)
+        expected = ModelWriterProfile.from_dict(data)
+        del data["sandbox_ro_paths"]
+
+        profile = ModelWriterProfile.from_dict(data)
+
+        self.assertEqual(profile, expected)
+        self.assertEqual(profile.sandbox_ro_paths, ())
+        with self.assertRaisesRegex(ValueError, "exactly its closed fields"):
+            ModelWriterProfile.from_dict({**data, "unknown": 1})
+        del data["client_id"]
+        with self.assertRaisesRegex(ValueError, "exactly its closed fields"):
+            ModelWriterProfile.from_dict(data)
+
     def test_the_worker_takes_the_lock_on_the_existing_file_in_a_read_only_directory(self):
         # The proxy unit creates the lock in its own RuntimeDirectory; the worker unit runs under
         # ProtectSystem=strict, so /run is read-only for it: the worker opens the existing file
