@@ -2210,6 +2210,13 @@ class PostgresFactoryStore:
         cursor.execute("UPDATE factory.audit_heads SET last_digest=%s WHERE task_id=%s", (digest, task_id))
         return received_at
 
+    def require_claw_lab_database(self) -> None:
+        """Fence the local GitHub runner to the owner's approved database."""
+        with self._transaction() as cursor:
+            cursor.execute("SELECT current_database()")
+            if cursor.fetchone() != ("factory_lab",):
+                raise AuthorityError("claw lab intake is limited to factory_lab")
+
     def intake(
         self,
         intake: TaskIntakeV1,
