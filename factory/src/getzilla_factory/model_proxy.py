@@ -49,6 +49,8 @@ ACCEPT_SECONDS = 0.5
 JOURNAL_CHECK_SECONDS = 2.0
 _PROXY_START_RECORD = {"kind": "proxy_start"}
 _USAGE_RECORD_FIELDS = {"received_at", "method", "path", "status", "usage", "complete"}
+_USAGE_RECORD_MODEL_FIELDS = _USAGE_RECORD_FIELDS | {"model"}
+_MODEL_IDENTIFIER = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:/-]{0,255}")
 _USAGE_TOKEN_FIELDS = {"input_tokens", "output_tokens", "reasoning_tokens", "cached_input_tokens", "cache_write_tokens"}
 # One request of the writer becomes one request of the proxy: the proxy rewrites the identity of
 # the caller, so its headers are never forwarded as they are.
@@ -193,6 +195,9 @@ def snapshot_usage_journal(
     The proxy serves one request at a time and one worker, so the records after the offset belong
     to the run that called between the two reads. Bind the offset to the journal descriptor's
     identity so a replacement cannot supply records for a previously opened window.
+
+    A record carries usage and, when available, the model identifier reported by the upstream.
+    The request and response bodies stay private.
     """
     # A running proxy always writes its initial marker. Open once and validate the same file
     # descriptor used for the byte snapshot, even if the directory entry changes meanwhile.
@@ -234,10 +239,12 @@ def _decode_usage_record(line: bytes) -> dict:
     record = json.loads(line.decode("utf-8"))
     if record == _PROXY_START_RECORD:
         return record
-    if (not isinstance(record, dict) or set(record) != _USAGE_RECORD_FIELDS
+    if (not isinstance(record, dict) or set(record) not in (_USAGE_RECORD_FIELDS, _USAGE_RECORD_MODEL_FIELDS)
             or type(record["complete"]) is not bool or type(record["status"]) is not int
             or any(not isinstance(record[field], str) for field in ("received_at", "method", "path"))):
         raise ValueError("invalid usage record")
+    if "model" in record and _model_identifier(record["model"]) is None:
+        raise ValueError("invalid usage model")
     usage = record["usage"]
     if usage is None and record["complete"] is False:
         return record
@@ -245,6 +252,12 @@ def _decode_usage_record(line: bytes) -> dict:
             or any(type(tokens) is not int or tokens < 0 for tokens in usage.values())):
         raise ValueError("invalid usage counts")
     return record
+
+
+def _model_identifier(value: object) -> str | None:
+    if isinstance(value, str) and _MODEL_IDENTIFIER.fullmatch(value):
+        return value
+    return None
 
 
 def require_healthy_usage_journal(socket_path: Path) -> None:
@@ -430,20 +443,22 @@ class ModelProxy:
         self._reply(connection, status, reason, headers, payload)
 
     @staticmethod
-    def _usage_fact(payload: bytes) -> tuple[dict, bool] | None:
-        """The closed usage fact of one upstream answer, or None when it names no usage.
+    def _usage_fact(payload: bytes) -> tuple[dict | None, bool, str | None]:
+        """Read usage and the reported model from one upstream answer.
 
         The fact carries the five token buckets, whether the mandatory input and output buckets
-        were named, and nothing else: no header, no body, no key of the API - the request of the
-        writer is never recorded anywhere.
+        were named, and the reported model identifier. The writer's request is never recorded.
         """
         try:
             answer = json.loads(payload)
         except (ValueError, RecursionError):
-            return None
-        usage = answer.get("usage") if isinstance(answer, dict) else None
+            return None, False, None
+        if not isinstance(answer, dict):
+            return None, False, None
+        model = _model_identifier(answer.get("model"))
+        usage = answer.get("usage")
         if not isinstance(usage, dict):
-            return None
+            return None, False, model
         prompt_details = usage.get("prompt_tokens_details")
         completion_details = usage.get("completion_tokens_details")
         prompt_details = prompt_details if isinstance(prompt_details, dict) else {}
@@ -465,7 +480,7 @@ class ModelProxy:
             "cached_input_tokens": count(prompt_details.get("cached_tokens")),
             "cache_write_tokens": count(prompt_details.get("cache_write_tokens")),
         }
-        return fact, complete
+        return fact, complete, model
 
     def _record_usage(self, payload: bytes, method: str, target: str, status: int) -> bool:
         """Append the usage fact of one answer to the journal of the proxy.
@@ -473,15 +488,17 @@ class ModelProxy:
         Returns False when the record could not be written: the caller then refuses the answer, so
         a lost record is never replaced by a fabricated zero at the dispatch.
         """
-        extracted = self._usage_fact(payload)
-        if extracted is None and not 200 <= status < 300:
+        fact, complete, model = self._usage_fact(payload)
+        if fact is None and not 200 <= status < 300:
             return True
-        fact, complete = extracted if extracted is not None else (None, False)
-        return self._record_usage_fact(method, target, status, fact, complete)
+        return self._record_usage_fact(method, target, status, fact, complete, model=model)
 
-    def _record_usage_fact(self, method: str, target: str, status: int, fact: dict | None, complete: bool) -> bool:
+    def _record_usage_fact(self, method: str, target: str, status: int, fact: dict | None, complete: bool,
+                           *, model: str | None = None) -> bool:
         record = {"received_at": datetime.now(timezone.utc).isoformat(), "method": method,
                   "path": target, "status": status, "usage": fact, "complete": complete}
+        if model is not None:
+            record["model"] = model
         if self._append_usage_record(record):
             return True
         self._usage_journal_failed = True
