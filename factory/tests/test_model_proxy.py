@@ -219,7 +219,19 @@ class ProxyStartTests(TemporaryRoot):
 class UsageDecodeTests(unittest.TestCase):
     def test_upstream_decoder_recursion_makes_usage_unparseable(self):
         with mock_patch.object(json, "loads", side_effect=RecursionError("decoder nesting")):
-            self.assertIsNone(ModelProxy._usage_fact(b"{}"))
+            self.assertEqual(ModelProxy._usage_fact(b"{}"), (None, False, None))
+
+    def test_invalid_response_model_does_not_change_usage_completeness(self):
+        usage = {"prompt_tokens": 1, "completion_tokens": 2}
+        for invalid in ("", "qwen/model\nextra", "https://name@host/model", "x" * 257, ["model"]):
+            with self.subTest(model=invalid):
+                counts, complete, model = ModelProxy._usage_fact(json.dumps({
+                    "usage": usage, "model": invalid,
+                }).encode())
+                self.assertIsNone(model)
+                self.assertTrue(complete)
+                self.assertEqual(counts["input_tokens"], 1)
+                self.assertEqual(counts["output_tokens"], 2)
 
     def test_health_response_decoder_recursion_has_a_stable_refusal(self):
         with mock_patch("getzilla_factory.model_proxy.httpx.Client") as client:
@@ -283,6 +295,16 @@ class UsageJournalReadTests(TemporaryRoot):
         self.journal.write_bytes(self.marker)
         with mock_patch.object(json, "loads", side_effect=RecursionError("decoder nesting")):
             self.assert_unreadable()
+
+    def test_reads_legacy_records_and_refuses_malformed_model_metadata(self):
+        legacy = {"received_at": "2026-01-01T00:00:00Z", "method": "POST",
+                  "path": "/v1/chat/completions", "status": 200, "usage": None, "complete": False}
+        self.journal.write_bytes(self.marker + json.dumps(legacy).encode() + b"\n")
+        records, offset = read_usage_records(self.socket_path, len(self.marker))
+        self.assertEqual(records, (legacy,))
+        with self.journal.open("ab") as stream:
+            stream.write(json.dumps({**legacy, "model": "qwen/model\nextra"}).encode() + b"\n")
+        self.assert_unreadable(offset)
 
 
 class ProxyServeTests(TemporaryRoot):
@@ -599,6 +621,7 @@ class ProxyServeTests(TemporaryRoot):
 
     def test_the_proxy_records_the_usage_of_the_answer_in_its_private_journal(self):
         answer = json.dumps({
+            "model": "qwen/qwen3-coder:free",
             "choices": [{"message": {"content": "42"}}],
             "usage": {"prompt_tokens": 11, "completion_tokens": 7, "total_tokens": 18,
                       "completion_tokens_details": {"reasoning_tokens": 3},
@@ -610,6 +633,7 @@ class ProxyServeTests(TemporaryRoot):
         self.start_proxy(self.proxy(socket_path=self.socket_path, upstream=f"http://{upstream.authority}"))
         _, initial_size = read_usage_records(self.socket_path, 0)
         raw = unix_request(self.socket_path, "/v1/chat/completions", authority=upstream.authority,
+                           body=b'{"model":"requested/model:free"}',
                            headers={"Authorization": "Bearer writer-key-must-not-travel",
                                     "SOME_TOKEN": "sekret-x1", "api_key": "another-x1"})
         self.assertEqual(split_response(raw)[0], 200)
@@ -617,6 +641,7 @@ class ProxyServeTests(TemporaryRoot):
         records, size = read_usage_records(self.socket_path, initial_size)
         self.assertEqual(len(records), 1)
         record = records[0]
+        self.assertEqual(record["model"], "qwen/qwen3-coder:free")
         self.assertEqual((record["method"], record["path"], record["status"]),
                          ("POST", "/v1/chat/completions", 200))
         self.assertTrue(record["complete"])
@@ -625,7 +650,7 @@ class ProxyServeTests(TemporaryRoot):
         # The journal carries no header of the writer and no key: only the fact of the usage.
         text = journal.read_text(encoding="utf-8")
         for secret in ("Bearer", "writer-key-must-not-travel", "sekret-x1", "another-x1",
-                       "TOKEN=", "api_key", "Authorization"):
+                       "TOKEN=", "api_key", "Authorization", "requested/model:free"):
             self.assertNotIn(secret, text)
         # A repeated read from the same offset returns the same records.
         again, after = read_usage_records(self.socket_path, initial_size)

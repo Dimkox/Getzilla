@@ -84,3 +84,20 @@ class PlannerTests(unittest.TestCase):
     def test_rejects_repeated_section_heading_ignoring_case(self):
         with self.assertRaisesRegex(PlannerError, "Repeated section"):
             build_dag(issue(BODY + "\n## forbid\nsrc/other.py\n"))
+
+    def test_rejects_descendant_of_forbid_without_trailing_slash(self):
+        body = BODY.replace(".github/workflows/ci.yml", "src/config")
+        body = body.replace("src/module.py", "src/config/child.py")
+        with self.assertRaisesRegex(PlannerError, "both FILES and FORBID"):
+            build_dag(issue(body))
+        [node] = build_dag(issue(body.replace("src/config/child.py", "src/config_extra.py")))
+        self.assertEqual(node.files, ("src/config_extra.py",))
+
+    def test_normalizes_dot_slash_in_files_and_forbid(self):
+        body = BODY.replace("src/module.py", "./src/module.py")
+        body = body.replace(".github/workflows/ci.yml", "./.github")
+        [node] = build_dag(issue(body))
+        self.assertEqual(node.files, ("src/module.py",))
+        self.assertEqual(node.forbidden_files, (".github",))
+        with self.assertRaisesRegex(PlannerError, "both FILES and FORBID"):
+            build_dag(issue(body.replace("./src/module.py", "./.github/workflows/ci.yml")))

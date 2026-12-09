@@ -3585,7 +3585,8 @@
         "factory/src/getzilla_factory/writer_port.py",
         "factory/src/getzilla_factory/model_writer.py",
         "factory/src/getzilla_factory/model_proxy.py",
-        "factory/src/getzilla_factory/planner.py"
+        "factory/src/getzilla_factory/planner.py",
+        "factory/src/getzilla_factory/github_intake.py"
       ],
       "runtime": {
         "evidence": "source_described",
