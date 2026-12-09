@@ -242,3 +242,4 @@ Shared hook code lives in `.getzilla/hooks/`. Harness sources live in `.getzilla
 Optional [universal web search](docs/search-gateway.md): `getzilla search` provides guarded CLI, loopback HTTP and MCP 2025-11-25 stdio. Core excludes provider artifacts; module admission and a separate explicit operator live policy are required. Provider fixtures and local transports are tested; real-account qualification is separate. Socket deadlines are bounded; system DNS resolution can overrun before the pre-send deadline check.
 # Trigger PR workflow
 # Trigger sync
+# Trigger after close
