@@ -27,12 +27,13 @@ FILES_PLACEHOLDER = "{files}"
 # The custody prefixes of the client tooling: the tooling opens a whole directory tree to the
 # model, so the profile of a provider can never name /etc (the key of the proxy), /run (the
 # journal of the spend), /home, the workspace, or anything else outside these prefixes. The
-# prefixes themselves stay closed: /opt holds the releases of the Factory, /usr holds the
-# system, and only a path strictly inside either of them is the custody of the tooling.
-_TOOLING_PREFIXES = (Path("/opt"), Path("/usr"))
+# prefixes themselves stay closed. Under /opt, admit only paths inside the dedicated tooling
+# directory. Factory releases and other installed applications stay outside the boundary.
+_TOOLING_PREFIXES = (Path("/opt/getzilla-model-tools"), Path("/usr"))
 _IDENTITY_LIMITS = {"client_id": 128, "client_version": 64, "model_id": 128}
-_PROFILE_FIELDS = frozenset({"client_id", "client_version", "model_id", "client_command", "proxy_socket",
-                             "price_table", "sandbox_ro_paths"})
+_LEGACY_PROFILE_FIELDS = frozenset({"client_id", "client_version", "model_id", "client_command",
+                                   "proxy_socket", "price_table"})
+_PROFILE_FIELDS = _LEGACY_PROFILE_FIELDS | {"sandbox_ro_paths"}
 
 
 class ModelWriterError(ValueError):
@@ -50,9 +51,8 @@ def _text(value, name: str) -> str:
 def _tooling_path_forbidden(canonical: Path, socket_directory: Path) -> bool:
     """One canonical tooling path against the policy of the closed prefixes.
 
-    The prefixes stay closed themselves: a profile with /opt would open every release of the
-    Factory to the model. The directory of the proxy socket is refused as the path, as a parent,
-    and as a parent of the path: it keeps the lock and the journal of the spend.
+    A profile can mount only a descendant of a tooling prefix. The directory of the proxy socket,
+    its ancestors and its descendants are refused because it holds the lock and the usage journal.
     """
     if canonical in _TOOLING_PREFIXES or not any(
             canonical.is_relative_to(prefix) for prefix in _TOOLING_PREFIXES):
@@ -148,7 +148,7 @@ class ModelWriterProfile:
 
     @classmethod
     def from_dict(cls, data) -> "ModelWriterProfile":
-        if not isinstance(data, dict) or set(data) != _PROFILE_FIELDS:
+        if not isinstance(data, dict) or set(data) not in (_PROFILE_FIELDS, _LEGACY_PROFILE_FIELDS):
             raise ValueError("the model writer profile holds exactly its closed fields")
         command = data["client_command"]
         if (not isinstance(command, list) or not command
@@ -166,7 +166,7 @@ class ModelWriterProfile:
         socket = data["proxy_socket"]
         if not isinstance(socket, str) or not socket or not Path(socket).is_absolute() or ".." in Path(socket).parts:
             raise ValueError("the model proxy socket must be an absolute normalized path")
-        ro_paths = data["sandbox_ro_paths"]
+        ro_paths = data.get("sandbox_ro_paths", [])
         if (not isinstance(ro_paths, list)
                 or any(not isinstance(item, str) or not item or "\0" in item for item in ro_paths)):
             raise ValueError("the read-only tooling paths must be a list of absolute paths")
