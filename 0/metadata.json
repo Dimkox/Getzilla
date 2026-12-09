@@ -1,0 +1,49 @@
+{
+  "cli_version": "0.13.5",
+  "checkpoint_id": "01M9DEFT4DS6ERF82MD0CH9S5Z",
+  "session_id": "01a25add-84db-7fd2-a624-26c67d780c5d",
+  "strategy": "manual-commit",
+  "created_at": "2026-12-09T13:04:40.263052978Z",
+  "branch": "fix/factory-usage-journal-admission",
+  "checkpoints_count": 2,
+  "save_step_count": 1,
+  "files_touched": [],
+  "agent": "Codex",
+  "model": "gpt-6.2-sol",
+  "turn_id": "5fde18c784a6",
+  "checkpoint_transcript_start": 721,
+  "transcript_lines_at_start": 721,
+  "compact_transcript_start": 106,
+  "session_token_usage": {
+    "input_tokens": 101588,
+    "cache_creation_tokens": 0,
+    "cache_read_tokens": 6454016,
+    "output_tokens": 12448,
+    "api_call_count": 86,
+    "subagent_tokens": {
+      "input_tokens": 131539,
+      "cache_creation_tokens": 0,
+      "cache_read_tokens": 11817728,
+      "output_tokens": 25682,
+      "api_call_count": 142
+    },
+    "subagent_tokens_complete": true
+  },
+  "redaction": {
+    "replacements": 15,
+    "layers": {
+      "betterleaks": 0,
+      "connection_string": 0,
+      "credential_key": 0,
+      "credential_value": 4,
+      "credentialed_uri": 0,
+      "entropy": 11,
+      "key_context": 0,
+      "provider_token": 0,
+      "shell_stdin": 0
+    }
+  },
+  "session_metrics": {
+    "turn_count": 2
+  }
+}
