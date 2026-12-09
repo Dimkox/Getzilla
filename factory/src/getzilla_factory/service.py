@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import datetime, timezone
 from typing import Iterable
 
 from .brokers import ProposalBroker
@@ -64,6 +64,13 @@ class ResultAdmissionNotFound(LookupError):
 
 REPAIR_CHILD_BROKER_ACTOR_KIND = "repair_broker"
 REPAIR_CHILD_BROKER_ACTOR_ID = "semantic-repair-child-broker"
+
+_CLAW_LAB_REPOSITORY = "dimkox/getzilla"
+_CLAW_LAB_EXCEPTION_EXPIRY = datetime(2026, 12, 15, 20, 54, tzinfo=timezone.utc)
+_GITHUB_ADMISSION_CONTEXT = frozenset({
+    "contract_version", "repository_id", "route_id", "change_id", "exact_base_sha",
+    "spec_digest", "architecture", "governance", "policy_digest", "limits",
+})
 
 
 @dataclass(frozen=True)
@@ -214,6 +221,44 @@ class FactoryService:
         return self.store.intake(
             intake, actor, now, correlation_id=correlation_id
         )
+
+    def run_claw_lab_github_intake(
+        self, poller, *, actor: Actor, prepare, observe, clock, stop, interval_seconds: int,
+    ) -> None:
+        """Compose owner-intake on Factory. The store still verifies the registered exception."""
+        from .github_intake import GitHubIssuePoller
+
+        if type(poller) is not GitHubIssuePoller or poller.repository != _CLAW_LAB_REPOSITORY:
+            raise AuthorizationError("claw lab intake requires the owner repository feed")
+        self._require(actor, "task:submit")
+        if not any(repository.lower() == _CLAW_LAB_REPOSITORY for repository in actor.repositories):
+            raise AuthorizationError("claw lab intake actor lacks repository access")
+        self.store.require_claw_lab_database()
+
+        def checked_clock():
+            at = clock()
+            if at.utcoffset() is None or at >= _CLAW_LAB_EXCEPTION_EXPIRY:
+                raise AuthorizationError("claw lab intake exception unavailable")
+            return at
+
+        def prepare_with_exception(projection):
+            payload = dict(prepare(projection))
+            if payload.keys() != _GITHUB_ADMISSION_CONTEXT:
+                raise ContractError("github_intake_context", "trusted context does not match the closed contract")
+            repository = payload["repository_id"]
+            if not isinstance(repository, str) or repository.lower() != _CLAW_LAB_REPOSITORY:
+                raise AuthorizationError("claw lab intake context must target the owner repository")
+            self._require(actor, "task:submit", repository)
+            payload["m0_authority"] = {
+                "bootstrap_exception": "claw-lab-dev",
+                "issuer": "Dimkox",
+                "scope": "Dimkox/Getzilla:claw-lab",
+                "expires_at": _CLAW_LAB_EXCEPTION_EXPIRY.isoformat(),
+            }
+            return payload
+
+        poller.run(self, actor=actor, prepare=prepare_with_exception, observe=observe,
+                   clock=checked_clock, stop=stop, interval_seconds=interval_seconds)
 
     def get_task(self, task_id: str, *, actor: Actor):
         self._require(actor, "task:read")

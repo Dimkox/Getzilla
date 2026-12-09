@@ -324,7 +324,14 @@ class GitReview:
         if (not _safe_diff(diff, request) or not diff.mergeable
                 or not set(diff.paths) <= _PLANNER_PATHS):
             raise OSError("review_test_plan_unavailable")
-        with tempfile.TemporaryDirectory(prefix="planner-check-", dir=self._scratch) as directory:
+        with self.review_checkouts(request, diff) as checkouts:
+            yield checkouts
+
+    @contextmanager
+    def review_checkouts(self, request: ReviewRequest, diff: DiffEvidence):
+        if not _safe_diff(diff, request) or not diff.mergeable:
+            raise OSError("review_test_plan_unavailable")
+        with tempfile.TemporaryDirectory(prefix="review-check-", dir=self._scratch) as directory:
             directory = Path(directory).resolve()
             repository = directory / "repository"
             repository.mkdir()
@@ -450,13 +457,15 @@ class ConfiguredReview:
         self.lookup = jira.lookup
         self.inspect = git.inspect
         self._git = git
-        self._runner = runner
-        self._planner = PlannerTests(git)
+        if hasattr(runner, "execution_plans"):
+            from .gz_reviewer_execute import PlannedTests
+            self._execute = PlannedTests(git, runner.execution_plans).execute
+        else:
+            self._execute = getattr(runner, "execute", PlannerTests(git).execute)
         self._journal_model = JournalReviewModel(runner.proxy_lock, runner.invoke_model)
 
     def execute(self, request: ReviewRequest, diff: DiffEvidence) -> ExecutionEvidence:
-        execute = getattr(self._runner, "execute", self._planner.execute)
-        return execute(request, diff)
+        return self._execute(request, diff)
 
     def model(self, request: ReviewRequest, diff: DiffEvidence, evidence: ExecutionEvidence) -> ModelReview:
         return self._journal_model(request, self._git.patch(request, diff), evidence)

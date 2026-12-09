@@ -57,6 +57,11 @@ class PlannerTests(unittest.TestCase):
         with self.assertRaises(PlannerError):
             build_dag(issue(BODY.replace("src/module.py", ".github/workflows/ci.yml")))
 
+    def test_rejects_empty_forbidden_path_after_normalization(self):
+        body = BODY.replace("`.github/workflows/ci.yml`", "`./`")
+        with self.assertRaisesRegex(PlannerError, "empty path"):
+            build_dag(issue(body))
+
     def test_requires_factory_label(self):
         with self.assertRaises(PlannerError):
             build_dag(issue(labels=("bug",)))
