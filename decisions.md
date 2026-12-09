@@ -1,5 +1,9 @@
 # Decisions
 
+## 2026-12-09 — D-dev-M0: claw-lab-dev M0 exception for factory intake development
+
+The owner approved a development exception `claw-lab-dev` (D-dev-M0) allowing the Factory planner (`getzilla-factory-planner`) to publish intake DAGs via the standard `claw-worker` route without a fresh M0 observation for each submission. This exception is scoped to development work: the planner polls GitHub issues labelled `factory`, builds DAG nodes with precise AC/INV/FORBID checks, and publishes via `claw-worker` intake. The exception does not bypass M0 for production routes (`claw-production`) or for T03/T08 semantic proof. It expires when superseded by a permanent M0 observation mechanism or explicit revocation. The spike prototype (GZDEV-258 comments 11089, 11090) demonstrated the need: generic M0 exceptions are not one-time or SHA-bound, so the planner uses the named `claw-lab-dev` exception with explicit expiry and audit trail in GZDEV-258. Future work must implement per-submission SHA-bound M0 issuance to retire this exception.
+
 ## 2026-11-20 — Keep larger queue analysis budgets source-bound to Getzilla
 
 The owner approved 600,000 aggregate AST nodes and import depth 16 for the Getzilla self profile so it can analyze the reviewed source graph; its existing 128-module and 4 MiB limits remain. Consumer defaults stay at 400,000 aggregate AST nodes, import depth 8, 64 modules and 2 MiB, and helper-return recursion stays at 8. Bind every resource field to the canonical source profile, keep cache footprints profile-specific, and report the selected limits in refusal diagnostics so copied declarations and arbitrary caller values cannot grant more capacity.
