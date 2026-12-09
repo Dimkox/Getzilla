@@ -344,11 +344,12 @@ class CompositionTests(unittest.TestCase):
 
     def test_the_client_tooling_is_refused_outside_the_tooling_prefixes(self):
         # The tooling opens a whole tree to the model: /etc keeps the key of the proxy, / holds
-        # everything, /run keeps the journal of the spend. Only /opt and /usr are the custody of
-        # the tooling, and the check runs on the canonical path, so a symlink into /etc is the
-        # same refusal.
+        # everything, and /run keeps the journal of the spend. Factory releases and other
+        # trees under /opt are outside the tooling directory.
         socket_path = self.real_socket(self.root / "model-proxy")
-        for change in ("/etc/getzilla-factory", "/etc", "/", "/run", "/opt", "/usr"):
+        for change in ("/etc/getzilla-factory", "/etc", "/", "/run", "/opt", "/usr",
+                       "/opt/getzilla-factory/releases", "/opt/getzilla-model-tools",
+                       "/opt/getzilla-model-tools-sibling/bin"):
             profile = ModelWriterProfile.from_dict(model_profile_data(
                 self.root, proxy_socket=str(socket_path), sandbox_ro_paths=[change]))
             with self.subTest(change=change), self.assertRaisesRegex(
@@ -378,27 +379,18 @@ class CompositionTests(unittest.TestCase):
         # of the availability, not of the policy.
         profile = ModelWriterProfile.from_dict(model_profile_data(
             self.root, proxy_socket=str(self.real_socket(self.root / "model-proxy")),
-            sandbox_ro_paths=["/opt/gz-absent-venv"]))
+            sandbox_ro_paths=["/opt/getzilla-model-tools/gz-absent-venv"]))
         with self.assertRaisesRegex(ModelWriterError, "^model_writer_ro_path_unavailable$"):
             local_model_writer(repository=self.root, runtime=self.root / "runs",
                                checks=(("true",),), model=profile, confine=FakeConfine())
 
     def test_the_client_tooling_under_the_tooling_prefixes_composes(self):
-        # The prefixes themselves stay closed: only a path strictly inside each of them
-        # composes, and the lock of the proxy is taken for the lifetime of each composition. No
-        # host of the tests can create a directory under /opt, so an existing one is picked.
-        candidates = ("/opt/hostedtoolcache", "/opt/google", "/opt/microsoft")
-        opt_subdirectory = next((path for path in candidates if Path(path).is_dir()), None)
-        if opt_subdirectory is None:
-            self.skipTest("this host keeps no known directory under /opt")
-        for name, change in (("model-proxy", opt_subdirectory), ("model-proxy-two", "/usr/share")):
-            profile = ModelWriterProfile.from_dict(model_profile_data(
-                self.root, proxy_socket=str(self.real_socket(self.root / name)),
-                sandbox_ro_paths=[change]))
-            port = local_model_writer(repository=self.root, runtime=self.root / "runs",
-                                      checks=(("true",),), model=profile, confine=FakeConfine())
-            self.assertIsNotNone(port)
-            del port
+        profile = ModelWriterProfile.from_dict(model_profile_data(
+            self.root, proxy_socket=str(self.real_socket(self.root / "model-proxy")),
+            sandbox_ro_paths=["/usr/share"]))
+        port = local_model_writer(repository=self.root, runtime=self.root / "runs",
+                                  checks=(("true",),), model=profile, confine=FakeConfine())
+        self.assertIsNotNone(port)
 
     def test_the_boundary_identity_changes_with_the_client_tooling(self):
         tooling = self.root / "tooling"
