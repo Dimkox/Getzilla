@@ -1,7 +1,7 @@
 """Native intake publication: pending latch, exact CAS/ACK and one commit cut.
 
-Only owned native package requirements are supported here. External source ACL,
-human decisions and provider operations require their real adapters (Task5).
+Supports owned native package requirements and one scoped Git source.
+External source ACL, human decisions and provider operations use separate adapters.
 """
 from __future__ import annotations
 
@@ -15,7 +15,7 @@ from .requirements_intake import (IntakeError, digest, normalized as normalized,
                                  earlier_task_epoch as earlier_task_epoch)
 from .intake_readiness import assess_readiness, question_limits
 from .workflow_inputs import canonical_json, _strict_json, _read_regular, WorkflowArtifactError
-from .workflow_storage import cas_package_write as cas_package_write, change_directory
+from .workflow_storage import cas_package_write as cas_package_write, change_directory, current_graph_task_ids
 from .util import now_utc as now_utc
 
 ZERO = '0' * 64
@@ -151,6 +151,8 @@ def _request(value, *, native_stamp=None):
 
 
 def _inputs(root, route, data, requirements):
+    from .product_sources import observe_native_sources
+
     if data['identity'] != native_identity(root,route):
         raise IntakeError('intake_task_epoch_mismatch')
     policy = native_policy(root)
@@ -160,13 +162,7 @@ def _inputs(root, route, data, requirements):
         raise IntakeError('required_decision_cannot_be_disabled')
     package = _package(root,route)
     relative = (package/'requirements.md').relative_to(root).as_posix()
-    for source in data['sources']:
-        if source['uri'] != 'native:'+relative or source['locator']['path'] != relative:
-            raise IntakeError('unsupported_source_acl')
-        if source['sha256'] != _hash(requirements) or source['locator']['end'] > len(requirements.splitlines()):
-            raise IntakeError('stale_source')
-    if any(row['operation'] != 'develop' or row['resource'] != 'repository' for row in data['permissions']):
-        raise IntakeError('unsupported_permission_contract')
+    return observe_native_sources(root, data, requirements, relative)
 
 
 def _budget(root, package, data, intent_raw, prior):
@@ -212,7 +208,7 @@ def recover_intake(root, publication_id):
     return authoring.recover_intake(root, publication_id)
 
 
-def read_intake_cut(root):
+def read_intake_cut(root, *, include_product_sources=False, _trace_requirement_id=None):
     try:
         from .continuity import context_binding, package_documents, scope_gaps
         route = state.require_route_owner(root)
@@ -234,7 +230,7 @@ def read_intake_cut(root):
         if projection['draft_digest'] != cut['D'] or stored['projection'] != projection:
             raise IntakeError('intake_draft_mismatch')
         documents = package_documents(root,route)
-        _inputs(root,route,data,documents['requirements'])
+        supplemental = _inputs(root,route,data,documents['requirements'])
         binding = context_binding(root,route)
         a = digest({'ack':route['context']['last_ack'],'mirror':documents['state'].get('scope_ack')},'native-ack-v1')
         observed = {'D':projection['draft_digest'],'S':binding['spec_digest'],'R':binding['requirements_digest'],'A':a,'C':binding['digest']}
@@ -252,12 +248,24 @@ def read_intake_cut(root):
         assessment = apply_choice(assessment,choice)
         if stored['withdrawn']:
             raise IntakeError('intake_withdrawn')
+        if include_product_sources:
+            from .product_sources import project_committed_product_sources
+            sources = project_committed_product_sources(root,package,route,stored,cut,data,documents['requirements'],
+                                                        supplemental)
+        if _trace_requirement_id is not None:
+            from .product_sources import project_native_requirement_trace
+            trace = project_native_requirement_trace(data, assessment, documents['requirements'], route['task'],
+                                                     _trace_requirement_id, cut)
         if (state.canonical_route(root,route['route_id']) != route or
                 _raw(root,package,ACTIVE) != raw or package_documents(root,route) != documents or
                 context_binding(root,route) != binding):
             raise IntakeError('intake_changed_during_read')
         return {'status':'observed','cut':copy.deepcopy(cut),'cut_digest':cut_digest(cut),'assessment':assessment,
-                'native_decision':({**copy.deepcopy(choice),'human_attestation':False} if choice is not None else None)}
+                'native_decision':({**copy.deepcopy(choice),'human_attestation':False} if choice is not None else None),
+                **({'product_sources': sources} if include_product_sources else {}),
+                **({'product_intent_digest':data['product_intent_digest']}
+                   if include_product_sources and 'product_intent_digest' in data else {}),
+                **({'requirement_trace': trace} if _trace_requirement_id is not None else {})}
     except IntakeError:
         raise
     except (ValueError,OSError,KeyError,TypeError) as error:
@@ -278,6 +286,16 @@ def require_intake_ready(root, route=None, operation_class='product-write'):
     return result
 
 
+def trace_source_requirement(root, requirement_id):
+    """Observe one substantive requirement in the current owned native cut."""
+    if type(requirement_id) is not str or not requirement_id:
+        raise IntakeError('requirement_unmapped')
+    observation = read_intake_cut(root, _trace_requirement_id=requirement_id)
+    if observation['status'] == 'not_run':
+        raise IntakeError('intake_trace_unavailable')
+    return observation['requirement_trace']
+
+
 def trace_requirement(root, criterion_id, delivery=None):
     """Owned local trace; imported PR observations never establish acceptance."""
     observation = read_intake_cut(root)
@@ -291,16 +309,8 @@ def trace_requirement(root, criterion_id, delivery=None):
     if not requirements:
         raise IntakeError('criterion_unmapped')
     refs = {row['source_id'] for row in requirements}
-    tasks, graph_status = [],'not_run'
     graph = _json(root,package,'workflow/task-graph.json',missing=True)
-    if graph is not None:
-        from .workflow_inputs import validate_task_graph,load_source_manifest,compile_task_graph
-        validate_task_graph(graph)
-        bundle = load_source_manifest(root,package/'workflow/manifest.json')
-        if graph != compile_task_graph(root,route['change_id'],bundle,route):
-            raise IntakeError('stale_task_graph')
-        tasks = [row['task_id'] for row in graph['tasks'] if criterion_id in row['covers']]
-        graph_status = 'observed'
+    tasks = current_graph_task_ids(root, package, route, graph, criterion_id) if graph is not None else []
     delivery_status = 'not_run'
     if delivery is not None:
         if (not isinstance(delivery,dict) or set(delivery) != {'number','state','head_sha','observed_head_sha'} or
@@ -309,13 +319,12 @@ def trace_requirement(root, criterion_id, delivery=None):
                 any(not isinstance(delivery[key],str) or re.fullmatch('[0-9a-f]{40}',delivery[key]) is None for key in ('head_sha','observed_head_sha'))):
             raise IntakeError('invalid_delivery_observation')
         delivery_status = 'observed_unqualified' if delivery['head_sha']==delivery['observed_head_sha'] else 'stale'
-    # Current ACL/provider/receipt qualification is deliberately not inferred here.
     if read_intake_cut(root) != observation:
         raise IntakeError('intake_changed_during_trace')
     return {'criterion_id':criterion_id,'draft_digest':observation['cut']['D'],'spec_digest':observation['cut']['S'],
             'requirement_ids':sorted(row['id'] for row in requirements),
             'source_refs':[copy.deepcopy(row) for row in data['sources'] if row['id'] in refs],
-            'task_ids':sorted(tasks),'task_graph_status':graph_status,'delivery_status':delivery_status,
+            'task_ids':sorted(tasks),'task_graph_status':'observed' if graph is not None else 'not_run','delivery_status':delivery_status,
             'receipt_status':'not_run','accepted':False,'authority':False,'receipt_eligible':False}
 
 

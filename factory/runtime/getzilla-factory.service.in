@@ -1,0 +1,45 @@
+[Unit]
+Description=Getzilla Factory server
+After=network.target
+
+[Service]
+Type=simple
+User=getzilla-factory
+Group=getzilla-factory
+UMask=0077
+# The server owns one directory outside /home. Never use the working copy of an agent.
+StateDirectory=getzilla-factory
+StateDirectoryMode=0700
+WorkingDirectory=/var/lib/getzilla-factory
+# The server listens on the control socket in this directory; the worker units only connect to it.
+# Only this unit declares the directory: a stop or a restart of a worker does not remove the socket.
+# Mode 0750: the socket is mode 0660 and the parent must be owned by the server and not writable
+# by group or other.
+RuntimeDirectory=getzilla-factory
+RuntimeDirectoryMode=0750
+ExecStart=/opt/getzilla-factory/current/venv/bin/python -m getzilla_factory.server
+Environment=PYTHONDONTWRITEBYTECODE=1
+Environment=PYTHONUNBUFFERED=1
+# The database, the actors and the socket path. The directory is owned by the service user with mode
+# 0700: the token in the actor file is mode 0600 and must be owned by the reader.
+EnvironmentFile=/etc/getzilla-factory/factory.env
+Restart=on-failure
+RestartSec=5
+TimeoutStopSec=60
+KillMode=control-group
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+# PostgreSQL through a unix socket, or through TCP to localhost only.
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+IPAddressAllow=localhost
+IPAddressDeny=any
+LimitNOFILE=4096
+TasksMax=256
+MemoryMax=2G
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=multi-user.target

@@ -104,6 +104,23 @@ class CiSchema3RepairTests(unittest.TestCase):
 
 
 class CiAdmissionTests(unittest.TestCase):
+
+    def test_installed_admission_entrypoint_includes_its_attempt_helper(self):
+        source = Path(__file__).resolve().parents[1]
+        with tempfile.TemporaryDirectory() as temporary:
+            installed = Path(temporary) / "consumer"
+            subprocess.run(
+                [sys.executable, "-B", str(source / "scripts/install_into.py"),
+                 "--materialize-new", "--full-layout", str(installed)],
+                cwd=source, check=True, capture_output=True, text=True, timeout=120,
+            )
+            result = subprocess.run(
+                [sys.executable, "-I", "-B", "scripts/getzilla_ci_admission.py", "--help"],
+                cwd=installed, capture_output=True, text=True, timeout=15,
+            )
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertIn("usage:", result.stdout)
+
     def test_required_linux_depends_on_every_new_mandatory_job(self):
         source = (Path(__file__).resolve().parents[1] / ".github/workflows/getzilla.yml").read_text()
         jobs = dict(re.findall(r"^  ([a-z-]+):\n(.*?)(?=^  [a-z-]+:|\Z)", source, re.M | re.S))
@@ -167,7 +184,7 @@ class CiAdmissionTests(unittest.TestCase):
             self.assertEqual(result["security-expanded"], "informational")
 
     def test_changed_file_secrets_gate(self):
-        module = self.module()
+        from scripts import getzilla_ci_admission as module
         fixture = Path("tests/test_execution_public_certificate.py")
         needs = dict.fromkeys(("linux-core", "linux-core-tests", "platform-install-results", "live-acceptance"), "success")
         with tempfile.TemporaryDirectory() as tmp:
@@ -187,7 +204,8 @@ class CiAdmissionTests(unittest.TestCase):
                        "GITHUB_RUN_ID": "123", "GITHUB_RUN_ATTEMPT": "2",
                        "GETZILLA_NEEDS": json.dumps({name: {"result": result} for name, result in needs.items()})}
                 output = io.StringIO()
-                with patch.dict(module.os.environ, env), patch.object(module, "load_records", return_value=records):
+                with (patch.dict(module.os.environ, env), patch.object(module, "load_records", return_value=records),
+                      patch.object(module, "select_artifact", return_value=(root, "2"))):
                     with redirect_stdout(output):
                         rc = module.main(["--root", str(root), "--artifacts", str(root)])
                 result = json.loads(output.getvalue())
@@ -307,6 +325,33 @@ class CiAdmissionTests(unittest.TestCase):
         records = self.records()
         records["security-expanded"]["report"]["valid_until_utc"] = None
         self.assertTrue(self.security_problems(records))
+
+
+    def test_selected_producer_attempts_preserve_run_identity_and_dependency_status(self):
+        admission = self.module()
+        records = self.records()
+        cases = ('linux-core', 'factory', 'trust-ci', 'lifecycle')
+        selected = dict.fromkeys(cases, '1')
+        selected['factory'] = '2'
+        for name in cases:
+            records[name]['attempt'] = selected[name]
+        needs = dict.fromkeys(('linux-core', 'linux-core-tests', 'platform-install-results', 'live-acceptance'), 'success')
+        binding = dict(head=HEAD, tree=TREE, run_id='123', attempt='2', producer_attempts=selected)
+        self.assertEqual(admission.evaluate(needs, records, **binding), [])
+        self.assertIn('required job live-acceptance did not succeed',
+                      admission.evaluate({**needs, 'live-acceptance': 'cancelled'}, records, **binding))
+        records['trust-ci']['attempt'] = '2'
+        self.assertIn('trust-ci: source/run identity or outcome mismatch',
+                      admission.evaluate(needs, records, **binding))
+
+
+    def test_aggregation_entrypoint_imports_from_an_isolated_process(self):
+        script = Path(__file__).resolve().parents[1] / 'scripts/getzilla_ci_admission.py'
+        with tempfile.TemporaryDirectory() as workdir:
+            result = subprocess.run([sys.executable, '-I', str(script), '--help'],
+                                    cwd=workdir, capture_output=True, text=True, timeout=10)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn('--artifacts', result.stdout)
 
 
 if __name__ == "__main__":

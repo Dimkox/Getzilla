@@ -1218,3 +1218,21 @@ Pin cases and grading rules in one contract digest, and declare model, prompt, t
 ### 2026-11-04 — Neutral hook root discovery
 
 Require the engine initializer when a launcher selects an installed hook root. After shared hooks move into `.getzilla`, checking only that directory also accepts a planted hook-only subtree; the regression must use the neutral path.
+
+## 2026-11-30 — Claw for L5 development and acceptance
+
+Claw is the test executor and the wave 5 target for T12, T13 and T16. The owner permits private Trust CI there in wave 6 and sets a 400-code-line limit per T-task PR. Use focused local tests and full exact-HEAD hosted CI until full local verification passes. Then run full local verification before each push. Require exact-HEAD Linux and Windows checks and route review before merge. [Owner decision](https://github.com/Dimkox/Getzilla/issues/563#issuecomment-7288685917)
+
+## 2026-11-30 — T02 lifecycle write authority
+
+Factory checks the current root lease fence and one fresh, unrevoked lifecycle grant for the exact root before recording or replaying a command. The controller admits verified evidence and records the event and result in one transaction. T01 can replace the grant verifier at the same boundary.
+
+On Claw, run the source controller from the owner-bound checkout with `PYTHONPATH="$PWD/.getzilla" uv run --locked --project factory getzilla-factory-server`. Configure `FACTORY_PRODUCT_REPOSITORY_ROOT`, `FACTORY_PRODUCT_REPOSITORY`, `FACTORY_PRODUCT_ROOT_TASK`, `FACTORY_PRODUCT_TARGET` and the comma-separated `FACTORY_PRODUCT_CHILD_TASKS` in the trusted host environment. The packaged standalone runtime does not carry the Core grant reader. A host that embeds the controller can attach a verified evidence producer through `main(product_evidence=...)`; without that source the server refuses acceptance, target observations and product failure.
+
+## 2026-12-01 — T01 uses the current host operator policy
+
+Core accepts one exact external action from the root-owned `/etc/getzilla/operational-policy.json` on POSIX. The bounded JSON snapshot contains `policy` (OperationalPolicyV2, with ISO timestamps and the host's environment ID) and an explicit Boolean `revoked`. Issue with `getzilla approve external-write --policy-id ID --action ACTION --resource TARGET --reason REASON`. The normal gate reads the environment and parent from that snapshot and checks the task, owner, tree and TTL before admission. Removing the file or replacing the snapshot with a revoked revision stops further admission. Legacy grants, production and protected-path privileges, and human gates keep their existing behavior.
+
+## 2026-12-01 — T15 provider usage read authority
+
+The owner's final 30.11 decision under §6 permits the existing ProductReportV1 `task:read` check for the configured root and exact same-repository child roster. Return aggregate recorded provider usage and keep unknown whole-product costs null. Revert the opt-in projection to roll back. [T15 acceptance](https://github.com/Dimkox/Getzilla/issues/200)

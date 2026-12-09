@@ -2,7 +2,7 @@
 
 > **Origin.** Getzilla is the renamed successor of the [predecessor project](https://github.com/Dimkox/adaptive-grok-build-pro/tree/c4e506f3d3a45e000f5b9f9121f698c1d16814e3). This repository was started on 2026-10-05 from that project's final PR #242 head (identical to its merged main commit `f97966c`) `c4e506f3d3a45e000f5b9f9121f698c1d16814e3` without its git history. Pull-request numbers, releases, tags and checks mentioned in historical sections below belong to the predecessor repository. Renamed: the core package and stack (`.getzilla/getzilla`), `scripts/getzilla_*.py`, `getzilla_factory`, `getzilla_delivery` and the `GETZILLA_*` test variables. Kept on purpose: the Grok Build CLI contract (`.grok/`), Grok provider settings, the deployed Trust CI identity (`adaptive-trust-ci/verified`, App `adaptive-trust-ci`) and L5 runtime paths (`adaptive-l5`). Installs made before the rename are upgraded through `scripts/install_into.py --plan`, which reports the pre-rename stack files for retirement.
 
-MIT-licensed tooling for task-routed AI-assisted development, external verification and human-controlled delivery with **Grok Build**.
+MIT-licensed tooling for task-routed AI-assisted development, external verification and human-controlled delivery with your coding agent: Qwen Code (default), Codex, Claude Code, Gemini CLI, GitHub Copilot CLI or Grok Build.
 
 ## What it does in five minutes
 
@@ -54,7 +54,7 @@ For an existing repository the installer only reads and reports a plan. Apply th
 python3 scripts/install_into.py --materialize-new /absolute/path/to/new/repo
 ```
 
-Then open the target in Grok, trust the project hooks, and give one concrete task. The local loop is:
+Then open the target in your selected coding agent (`qwen`, `codex`, `claude`, `gemini`, `copilot` or `grok`), trust the project folder and its hooks, and give one concrete task. The local loop is:
 
 ```bash
 cd /absolute/path/to/your/repo
@@ -104,7 +104,7 @@ Known weak seams this line is closing:
 - A timeout or interrupted verifier is incomplete, not a pass.
 - A restarted attempt cannot reuse an old model/config/profile identity without requalification.
 
-Current source admits a light lane for a complete clean low-risk diff of at most 50 added plus deleted code lines, with sensitive paths checked before ordinary tests and prose exclusions. It needs no change package and keeps one ordinary code review as the floor; configured or explicitly retained additional reviews still apply. Full CI remains required. This source feature is separate from published `v2.3.0`. Liqvera is a completed owner-accepted factory-built product; empirical autonomy qualification and production authority remain separate.
+Current source admits a light lane for a complete clean low-risk diff of at most 50 added plus deleted code lines, with sensitive paths checked before ordinary tests and prose exclusions. It needs no change package and keeps one ordinary code review as the floor; configured or explicitly retained additional reviews still apply. Full CI remains required. The light lane ships in published `v2.3.1`. Liqvera is a completed owner-accepted factory-built product; empirical autonomy qualification and production authority remain separate.
 
 ## Advanced startup baseline
 
@@ -187,9 +187,9 @@ Each modern review report contains exactly one standalone line `reviewed-context
 
 ## Current state
 
-Identity: **2.3.1 source candidate**, unpublished. Fetch current refs to establish the source head; dated observations below do not cap the current source inventory. Latest published [v2.3.0](https://github.com/Dimkox/Getzilla/releases/tag/v2.3.0) is immutable: published 2026-10-21T11:01:37Z, annotated tag `815aeabc5d215d65e72651692a6457920de9fa71`, commit `2bb417431f1e4b9494e4af71ebf27adb1d04d898`, tree `81076df2cd7db8713f7178ead66ebaa2728f861e`, with ZIP and checksum assets. This publication does not establish installation, provider activation or production acceptance.
+Identity: **2.3.1**, published as [v2.3.1](https://github.com/Dimkox/Getzilla/releases/tag/v2.3.1) on 2026-11-24T21:54:59Z from main commit `bf82ca5c7c26331baa7e86d947057d56179cc753` (tree `630c703be6d5f5251ea115da2b313adb28bc5dda`, annotated tag `a5ec4d0380ace424e02784386a11c021e475ed6a`), with ZIP and checksum assets. This publication does not establish installation, provider activation or production acceptance. `main` is ahead of the tag; the Unreleased section of [CHANGELOG.md](../CHANGELOG.md) lists those changes. Fetch current refs to establish the source head; dated observations below do not cap the current source inventory. The prior release [v2.3.0](https://github.com/Dimkox/Getzilla/releases/tag/v2.3.0) stays immutable: published 2026-10-21T11:01:37Z, annotated tag `815aeabc5d215d65e72651692a6457920de9fa71`, commit `2bb417431f1e4b9494e4af71ebf27adb1d04d898`, tree `81076df2cd7db8713f7178ead66ebaa2728f861e`.
 
-Current-session source observation on 2026-11-19: `main` was `e99548d7cefca730cfad63c2f8cea1afe67bacd8`; refresh refs before continuing. `PROJECT_STATE.json.current_continuation` now scopes all 64 originally inventoried open issues and regressions #433 and #434, outstanding commits and open PRs #425, #411, #393 and #318 on `integration/all-fixes-20261117`, for one combined PR, full verification, merge and a 2.3.1 release. Claw is the confirmed exact owner target; its installation and requested production acceptance remain unverified. Finish source/evidence joins, freeze the candidate, obtain fresh selected independent reviews and run one final PR verifier at full scope. Public Actions `linux` and `windows`, App ID `15368`, are the required checks observed in this session; this is a settings observation, not a successful exact-head verdict or completed independent security rollout. The old October 24 issue #134 handoff is preserved separately as historical provenance.
+Current observation on 2026-11-30: `main` was `196fc8cba793b629618d8de38cc6f1b7c118de9a`, 103 merged pull requests after the v2.3.1 tag; refresh refs before continuing. The live source of current work is the L5 program [#563](https://github.com/Dimkox/Getzilla/issues/563), and [START_HERE.md](../START_HERE.md) owns the handoff. Merges require exact-head Actions `linux` and `windows` checks on an up-to-date PR head and an independent review. Historical observation on 2026-11-19: `main` was `e99548d7cefca730cfad63c2f8cea1afe67bacd8`. `PROJECT_STATE.json.current_continuation` then scoped all 64 originally inventoried open issues, regressions #433 and #434 and open PRs #425, #411, #393 and #318 on `integration/all-fixes-20261117` for one combined PR and the 2.3.1 release. Release PR #425 delivered v2.3.1; the reconciliation left 51 of 68 issues open. Public Actions `linux` and `windows`, App ID `15368`, were the required checks observed then; this is a settings observation, not a successful exact-head verdict or completed independent security rollout. The old October 24 issue #134 handoff is preserved separately as historical provenance.
 
 The finished PR #79 contour (`fix/codex-cmd-hooks-20261011`, route `43786cadd549`, [source package](../engineering/changes/20261012-task-43786c/brief.md)) is kept in `historical_pr79_continuation`. Today, reports and receipts live in ignored runtime storage under `.getzilla/runtime` and in portable evidence exports, not in committed Markdown. PASS receipts require `--reviewed-commit <exact-full-sha>`; runtime consumers recheck exact reviewed HEAD/tree and the report-content hash. Historical tracked receipts retain their legacy compatibility rules. Public Actions linux/windows provide the required exact-head checks. The historical private Trust CI identity is `adaptive-trust-ci/verified@06ecf1c875bc`, App ID `<redacted-app-id>`; this record is not fresh verification. Conditional AGENTS L5 covers exact-grant merge/tag/release after checks, independent review and resolved threads; production mutation, deploy, external writes and human security approvals remain separate.
 
@@ -206,7 +206,7 @@ The source tree also carries closed default-off BB contracts, an authenticated o
 | Installed L5 (September 19) | Primary Qwen is accepted at `f12807c2` / `qwen-omni-intl`; Grok stays accepted at `26a0d3d`. Both are **active and enabled**. Separate Omni remains at `e7d0f72`. |
 | Proven runtime result (September 19) | Primary Qwen Omni produced `artifact_ready` in **4.991 s**, usage **766/195**; separate readback made zero POSTs. Grok previously completed in **26.947 s**. [Exact evidence and limits](../engineering/runbooks/l5-primary-continuation-2026-09-19.md). |
 | Completed product | M8 **DONE**: owner confirms the working Liqvera Mezo Buildathon demo was built by this factory. Released `v0.0.5` source `19284fb07fedd4909672c7e9a641cb066efbb7cc` pins factory `v2.0.19` / `cb9af4073ba6c3d515145164d771c75ebdfa3224`. Accepted-product dependencies and M8/M9 follow-up planning are unblocked; [exact provenance and boundaries](../PROJECT_STATE.json) distinguish owner acceptance from runtime telemetry. |
-| Bounded owner autonomy | One accepted Liqvera case qualifies the enabled local M8 owner policy. Accounting and human readiness are complete by explicit owner confirmation; numeric totals remain unknown. Activate per clone with the commands below. Initial L1 admits only local reads/tests; ceiling L2 confers no external authority. |
+| Bounded owner autonomy | One accepted Liqvera case qualifies the enabled local M8 owner policy. Accounting and human readiness are complete by explicit owner confirmation; numeric totals remain unknown. The policy expired on 2026-11-04, so activation now denies until a new owner policy exists; see [Bounded local M8](#bounded-local-m8). Initial L1 admits only local reads/tests; ceiling L2 confers no external authority. |
 | Remaining acceptance | Empirical M7 durable current lookup and exact-profile evidence, general M9 signed environment/recovery qualification, and factory-runtime public-site publication remain unestablished. Another first completed pilot is not required. |
 
 Historical `v2.0.19` delivery records the source line through PR #193 in release-sync PR #189. Its [release-sync change package](../engineering/changes/20260922-release-v2-0-19-from-candidate-5d93fc3-0ea342/brief.md) and [artifact-child package](../engineering/changes/20260924-build-v2-0-19-artifact-child-from-merged-release-09407b/brief.md) preserve separate source verification, artifact provenance and publication; they do not instruct another artifact build, tag or release of published `v2.1.1`.
@@ -249,15 +249,15 @@ python3 scripts/getzilla_m8.py revoke
 python3 scripts/getzilla_m8.py admit --action local_test
 ```
 
-The first status denies with L0 if activation is absent; activate and eligible admissions return L1. Revoke succeeds and subsequent admission denies with L0 and exit 2. Records live only in ignored `.getzilla/runtime/owner-autonomy/`, are immutable, expire after at most one hour, and bind this clone/worktree, current Git HEAD and complete Git-visible tracked/untracked bytes/modes, authoritative route semantics, policy and accepted case. Ignored runtime/dist files do not invalidate activation; unsafe links, credential paths and inventory/read bounds fail closed. A fresh clone with no active route denies: continue or route the task through the normal workflow, never fabricate a route for activation. Medium-risk API work with base/contracts profiles and no human gates permits only local reads/tests; high risk, security/production scope or required gates are unsupported. Phase/timestamps alone are not authority changes. Policy expiry is 2026-11-04. Changed, missing, malformed, disabled, expired or revoked inputs deny each use. To renew an expired activation, remove only that clone's ignored `activation.json` and activate against its current source; a revocation tombstone requires a new explicitly authorized owner policy. L2 is a ceiling, not automatic promotion: local edits or expanded actions require a separately reviewed policy/consumer change and owner authorization. Roll back by revoking activation and disabling the owner policy; legacy V1 consumers continue to require thirty. Merge, provider execution, deployment, publication and production retain their independent exact grants and external gates.
+The first status denies with L0 if activation is absent; activate and eligible admissions return L1. Revoke succeeds and subsequent admission denies with L0 and exit 2. Records live only in ignored `.getzilla/runtime/owner-autonomy/`, are immutable, expire after at most one hour, and bind this clone/worktree, current Git HEAD and complete Git-visible tracked/untracked bytes/modes, authoritative route semantics, policy and accepted case. Ignored runtime/dist files do not invalidate activation; unsafe links, credential paths and inventory/read bounds fail closed. A fresh clone with no active route denies: continue or route the task through the normal workflow, never fabricate a route for activation. Medium-risk API work with base/contracts profiles and no human gates permits only local reads/tests; high risk, security/production scope or required gates are unsupported. Phase/timestamps alone are not authority changes. The policy in `factory/runtime/owner-autonomy-policy.v1.json` expired at 2026-11-04T00:00:00Z. Since then every activation and admission denies (with `policy_expired` once its inputs load) until the owner approves a new policy with a later expiry. Changed, missing, malformed, disabled, expired or revoked inputs deny each use. To renew an expired activation, remove only that clone's ignored `activation.json` and activate against its current source; a revocation tombstone requires a new explicitly authorized owner policy. L2 is a ceiling, not automatic promotion: local edits or expanded actions require a separately reviewed policy/consumer change and owner authorization. Roll back by revoking activation and disabling the owner policy; legacy V1 consumers continue to require thirty. Merge, provider execution, deployment, publication and production retain their independent exact grants and external gates.
 
 M9 already evaluates one-step preview/staging/bounded-canary decisions with an in-memory adapter and stop/reduce/previous-artifact recovery. Actual M9 qualification still requires signed artifact inputs, the applicable environment/provider deployment, exercised recovery and human production authority; this M8 change does not activate M9.
 
-The current 2.3.1 source remains a release candidate until its exact merged tested source passes the required gates and GitHub Release publication occurs. ZIP/checksum assets are published through GitHub Releases; ZIPs are not source Git content. Published releases and their checksums remain immutable history.
+Version 2.3.1 was published as v2.3.1 on 2026-11-24. The next version stays a candidate until its exact merged tested source passes the required gates and GitHub Release publication occurs. ZIP/checksum assets are published through GitHub Releases; ZIPs are not source Git content. Published releases and their checksums remain immutable history.
 
-## Как пользоваться опубликованной версией 2.1.1
+## Как пользоваться опубликованной версией 2.3.1
 
-v2.1.1 опубликован 2026-10-03 из PR #238; ZIP и контрольная сумма доступны в GitHub Releases. Наличие исходников F/G не означает их принятие, развёртывание Trust CI или готовую автономную фабрику. BB, rotator, VibeVM, FPF, prediction и Linux setup остаются выключенными по умолчанию; полный внешний пилот и эксплуатационная квалификация не подтверждены. U4/macOS в этот объём не входят.
+v2.3.1 опубликован 2026-11-24 из коммита main `bf82ca5c7c26331baa7e86d947057d56179cc753` (релизный PR #425); ZIP и контрольная сумма доступны в GitHub Releases. Установщики из [README](../README.md#try-it) и [QUICKSTART](../QUICKSTART.md) ставят этот тег. Предыдущие релизы, включая v2.1.1 из PR #238, остаются неизменяемой историей. Наличие исходников F/G не означает их принятие, развёртывание Trust CI или готовую автономную фабрику. BB, rotator, VibeVM, FPF, prediction и Linux setup остаются выключенными по умолчанию; полный внешний пилот и эксплуатационная квалификация не подтверждены. U4/macOS в этот объём не входят.
 
 1. Получите исходники и зафиксируйте, что именно проверяете:
 
@@ -265,11 +265,11 @@ v2.1.1 опубликован 2026-10-03 из PR #238; ZIP и контрольн
    git clone https://github.com/Dimkox/Getzilla.git
    cd Getzilla
    git fetch --all --prune
-   git switch --detach v2.1.1
+   git switch --detach v2.3.1
    git rev-parse HEAD
    ```
 
-   Это неизменяемый опубликованный снимок `97a7581238022356b2de8d193a9bd8363fc92dc3`. Для новой задачи создайте отдельную ветку от принятого снимка; текущая очистка исходников проходит отдельный PR #241, заменяющий PR #239. Перед дальнейшей работой выполните измерение CPU/affinity/cgroup по AGENTS.md и сохраните результат локально; затем прочитайте START_HERE.md, PROJECT_STATE.json и AGENTS.md. Команды Git создают локальную копию/обновляют refs, но не меняют удалённый репозиторий.
+   Это неизменяемый опубликованный снимок `bf82ca5c7c26331baa7e86d947057d56179cc753`. `main` уже ушёл вперёд: неопубликованные изменения перечислены в разделе Unreleased файла [CHANGELOG.md](../CHANGELOG.md). Для новой задачи создайте отдельную ветку от актуального `main`. Перед дальнейшей работой выполните измерение CPU/affinity/cgroup по AGENTS.md и сохраните результат локально; затем прочитайте START_HERE.md, PROJECT_STATE.json и AGENTS.md. Команды Git создают локальную копию/обновляют refs, но не меняют удалённый репозиторий.
 
 2. Проверьте инструменты:
 
@@ -277,7 +277,7 @@ v2.1.1 опубликован 2026-10-03 из PR #238; ZIP и контрольн
    python3 scripts/getzilla_doctor.py --offer-install
    ```
 
-   Doctor выводит состояние и предложения установки; он не устанавливает зависимости за вас. Для локального стека нужны Python ≥3.10 и Git ≥2.34; для Python-пакета factory — Python ≥3.11. Grok Build CLI нужен для TUI: установите его отдельно и выполните `grok` для входа. Node/npm, PHP/Composer нужны соответствующим профилям, Docker — отдельному операторскому/проверочному окружению. Старый `scripts/bootstrap.sh` удалён; используйте явные команды doctor/install из этого README.
+   Doctor выводит состояние и предложения установки; он не устанавливает зависимости за вас. Для локального стека нужны Python ≥3.10 и Git ≥2.34; для Python-пакета factory — Python ≥3.11. Нужен один агент: Qwen Code (по умолчанию), Codex, Claude Code, Gemini CLI, GitHub Copilot CLI или Grok Build. Установщик из README ставит выбранного агента; `getzilla setup-agent --agent <name>` настраивает его модели. Node/npm, PHP/Composer нужны соответствующим профилям, Docker — отдельному операторскому/проверочному окружению. Старый `scripts/bootstrap.sh` удалён; используйте явные команды doctor/install из этого README.
 
 3. Сначала получите план для явно выбранного своего репозитория:
 
@@ -295,9 +295,9 @@ v2.1.1 опубликован 2026-10-03 из PR #238; ZIP и контрольн
    python3 scripts/install_into.py --materialize-new /absolute/path/to/new/repo
    ```
 
-   Эта команда создаёт файлы: сначала проверенный соседний staging-каталог, затем атомарно публикует новую цель. Существующая цель, symlink или отсутствие требуемых no-follow/renameat2 возможностей приводят к отказу. Установка доставляет scripts/, .grok/, .getzilla/, AGENTS.md и исходный factory payload; не запускает сервис, миграции или inference. trust-ci/ и GitHub Actions не устанавливаются. Архитектурные system.yaml/rules.yaml/adoption.json принадлежат целевому проекту и требуют отдельного ручного принятия.
+   Эта команда создаёт файлы: сначала проверенный соседний staging-каталог, затем атомарно публикует новую цель. Существующая цель, symlink или отсутствие требуемых no-follow/renameat2 возможностей приводят к отказу. Установка доставляет ядро (scripts/, .getzilla/, AGENTS.md) и адаптеры выбранных агентов; factory/ и другие компоненты добавляются по требованию (`getzilla components add factory`); не запускает сервис, миграции или inference. trust-ci/ и GitHub Actions не устанавливаются. Архитектурные system.yaml/rules.yaml/adoption.json принадлежат целевому проекту и требуют отдельного ручного принятия.
 
-4. Откройте целевой проект в Grok Build, доверьте проверенные project hooks через `/hooks-trust` и сформулируйте одну конкретную задачу. UserPromptSubmit создаёт локальный маршрут. Если интеграция не вызвала hook, создайте его явно:
+4. Откройте целевой проект в выбранном агенте (`qwen`, `codex`, `claude`, `gemini`, `copilot` или `grok`), доверьте папку проекта и проверенные project hooks (в Grok Build — один раз через `/hooks-trust`) и сформулируйте одну конкретную задачу. UserPromptSubmit создаёт локальный маршрут. Если интеграция не вызвала hook, создайте его явно:
 
    ```bash
    cd /absolute/path/to/your/repo
@@ -365,6 +365,8 @@ The profile, its reason code, the exact admitted paths and each skipped check ar
 <details>
 <summary>Published releases, source lineage and earlier evidence</summary>
 
+- `v2.3.1`: published `2026-11-24T21:54:59Z` from main commit `bf82ca5c7c26331baa7e86d947057d56179cc753` after release PR #425; annotated tag `a5ec4d0380ace424e02784386a11c021e475ed6a`, ZIP SHA-256 `24401bc11eefdb2c6e1b394f2b3bd6a610b468c420a80f5a9865a72a8d47e344`. Public Actions `linux` and `windows` are the exact-head gate. The record is in `PROJECT_STATE.json.published_release`.
+- `v2.3.0`: published `2026-10-21T11:01:37Z` from merge `2bb417431f1e4b9494e4af71ebf27adb1d04d898`; annotated tag `815aeabc5d215d65e72651692a6457920de9fa71`, ZIP SHA-256 `782219f8f74525a882f14ff2f457ee553ee725a6ba9ae434296c39be77946c11`. Getzilla v2.2.x and v2.1.1 records are in [CHANGELOG.md](../CHANGELOG.md) and `PROJECT_STATE.json`.
 - `v2.0.16`: PR #79 checked head `2b1517986b9b5b83a95b1286baac161074c58175`, App check `103797448701`, attestation `90cb34aa-6eb5-49ca-a0ec-104e11c5e722`; tag object `8486ddb648f97e79a5f3a81d9b539378d2d4b301` binds merge `969c4f65f54ef9230f3f94587e228098d1c2ecb9`. ZIP SHA-256 `71f63a1089f4009cc65ed0afb5b755418fa5a8bf1dd4ce2aebae2f1b8cc746d7`. Candidate wording inside the released archive is its historical build snapshot.
 - L5 source landing: PR #75 merged the union of slices #65-#71 on `2026-09-13T17:35:51Z` as `eb9df64bca333f30ec58f8c725a021360e22ed92`, tree `1c8d72a50c0631c0222d111de1403ace4347aab2`, identical to attested final-slice head `e6a813e4c16543f262ced2d9ea353caaad9452d1`. Union head `ac7ae2def67a267c227ab5703843337d4bb6f4be` passed App check `103760385178`, attestation `e859743f-d0ed-48f0-a389-f5637e645c30`; #65 landed separately and the remaining slices closed by content. [Exact slice ledger](../engineering/reviews/l5-delivery-stack.json) and [evidence policy](../engineering/changes/20260913-l5-split-g-final-base-offline-recovery-and-assem-2a890b/evidence/README.md) preserve each check. PR #72 landed that evidence; PR #77 delivered contract-inventory, prohibited deploy-member and PDF-worker hardening. Installation and provider activation followed this source landing separately.
 - `v2.0.15`: PR #27 checked head `9fcc9d943c74260c02a920a59490143f91cb38b2`, App check `101365945968`, merged as `fd51dcfed6b33f4a8707c0db602328146df17cc9`; published `2026-09-05T20:17:20Z`, ZIP SHA-256 `1f0f64557fd258df7e533f674bb4e7c55d4a1a51454d48bcfecfa5487d08e9d7`. GitGuardian was `SKIPPED` after the operator classified its public CSP digest finding as a false positive. The separate default-off [`pilot/`](../pilot/) targets one pinned issue/repository through one Codex turn and separately granted branch/draft-PR transports. The [pilot handoff](../engineering/runbooks/design-partner-pilot-v2.0.15.md) records the initial target drift and review repairs; it is not external maintainer acceptance.
@@ -514,7 +516,7 @@ Diagram rendering is stdout-only and repository-read-only. To update a checked-i
 
 The M4 factory is modeled as an isolated local-preflight trust domain with only Unix HTTP and its own PostgreSQL edge. Installer payloads include its source, migrations, OpenAPI contract, locked dependency solution, mandatory disposable verification harness and placeholder-only local configuration, but never credentials, sockets, databases or runtime state. Installation does not run migrations, run verification or activate a service.
 
-The queue and installer safety boundary is specified in the [approved pivot design](../docs/superpowers/specs/2026-08-27-m2a-queue-installer-pivot-design.md) and its [implementation plan](../docs/superpowers/plans/2026-08-27-m2a-queue-installer-pivot.md). Queue fitness and `new_queue` risk consume one bounded abstract-interpreter result: relevant uncertainty fails closed, while unrelated common method names remain non-queue.
+The queue and installer safety boundary is specified in the [approved pivot design](../docs/superpowers/specs/2026-08-27-m2a-queue-installer-pivot-design.md) and its [implementation plan](../docs/superpowers/plans/2026-08-27-m2a-queue-installer-pivot.md). Queue fitness and `new_queue` risk consume one bounded abstract-interpreter result: relevant uncertainty fails closed, while unrelated common method names remain non-queue. The queue AST scan starts from changed product Python files and resolves their imports against the full module inventory.
 
 ## Controlled governance
 
@@ -675,14 +677,18 @@ Every command runs as `getzilla <command>` through `bin/getzilla` (`bin\getzilla
 | `install-into` | `scripts/install_into.py` | Plan an existing repository read-only, or atomically materialize an absent new target |
 | `adopt` | `scripts/adopt_existing.py` | Adopt a folder without Git into a new local workspace (`plan`, `apply`, `status`, `resume`, `abort`) |
 | `components` | `scripts/getzilla_components.py` | Show selection, add components (`agent:<name>`, extras, compliance, factory), or declare a legacy complete choice with `adopt --agents <complete-list>` |
+| `uninstall` | `scripts/getzilla_components.py` | Same as `components uninstall`: remove all selected adapters in a clean Git consumer; `components remove agent:<name>` removes one. The shared engine stays |
+| `install-managed` | `scripts/getzilla_install_managed.py` | Resolve, install and verify current managed tools for `--agent`/`--tool`; `--environment-only` and `--verify-only` ([current managed software](current-managed-software.md)) |
+| `self-uninstall` | `scripts/getzilla_self_uninstall.py` | `--dry-run` lists machine installation paths; `--keep-checkout` and `--keep-state` narrow the preview. It changes nothing (on `main` after v2.3.1) |
 | `baseline` | `scripts/getzilla_baseline.py` | Inspect with `status --project <repo>`; connect installed workflow tools with `apply --project <repo>` |
 | `harness` | `scripts/getzilla_harness.py` | Check or regenerate selected adapters (`--write`); full-source generation requires `--repository-all` |
+| `hook` | `scripts/getzilla_hook.py` | Run one native hook from a source checkout (`--script`, `--harness`) with unchanged stdin and exit status ([hooks](hooks.md)) |
 | `update` | `scripts/getzilla_upgrade.py` | Update Getzilla, commit selected project files and their ledger on a `getzilla-update-<version>` branch, then update third-party tools; requires a committed v2 selection and preserves the project's own lint and coverage configuration |
 | — | `scripts/getzilla_update.py` | Third-party tools only (agent CLIs, Superpowers, BMAD, Spec Kit, vibevm, CVE database, OpenGrep); `--status` shows the last results |
 | `cpu` | `scripts/getzilla_startup_cpu.py` | Startup step zero: measure and record usable CPUs (`--reserve`, `--attach`) |
 | `par` | `scripts/getzilla_par.py` | Run independent commands in parallel on the measured CPUs (`-j`, `--each`) |
 | `route` | `scripts/getzilla_route.py` | Continue ordinary input; explicit `--new-task`, exact `--continue`, `--ack-scope`, show/reconcile/complete/cancel under the real session; `--reconcile --add-reviewer <role>` retains an extra reviewer |
-| `status` | `scripts/getzilla_status.py` | Local runtime status: route, change package, evidence gaps, agents |
+| `status` | `scripts/getzilla_status.py` | Local runtime status: route, change package, evidence gaps, agents; `--model-continuation` and `--onboarding` show only [model continuation](model-continuation.md) or [opt-in free/local profiles](free-onboarding.md) |
 | `change` | `scripts/getzilla_change.py` | Start, transition or show the change package |
 | `spec` | `scripts/getzilla_spec.py` | Validate and summarize typed change specifications |
 | `agent` | `scripts/getzilla_agent.py` | Agent heartbeat, checkpoints, watchdog, `progress-inspect` and one-shot `progress-recover` |
@@ -693,7 +699,8 @@ Every command runs as `getzilla <command>` through `bin/getzilla` (`bin\getzilla
 | `gate` | `scripts/getzilla_gate.py` | Inspect or record route-bound local human-gate decisions |
 | `vulns` | `scripts/getzilla_vulns.py` | Known vulnerabilities in pinned dependencies from OSV (`--online`, `--db DIR`, `--download-db DIR`) |
 | `duplicates` | `scripts/getzilla_duplicates.py` | Read-only source duplication analysis; uses jscpd when it is installed |
-| `graph` | `scripts/getzilla_graph.py` | Read-only Python code graph: `build`, `status`, `impact`, `export` |
+| `graph` | `scripts/getzilla_graph.py` | Read-only Python code graph: `build`, `status`, `impact`, `export`, `history` ([contract](code-graph.md)) |
+| `test-tools` | `scripts/getzilla_verification_tools.py` | Optional [executed test and mutation evidence](verification-tools.md): `catalog`, `plan`, `run` |
 | `architecture` | `scripts/getzilla_architecture.py` | Validate, diff and draw the architecture model |
 | `governance` | `scripts/getzilla_governance.py` | Validate/summarize target-owned governance, check read-only projections, and emit an exact clean-state handoff |
 | `artifacts` | `scripts/getzilla_artifacts.py` | Import, compile and converge Spec Kit, BMAD and Superpowers artifacts |
@@ -704,6 +711,14 @@ Every command runs as `getzilla <command>` through `bin/getzilla` (`bin\getzilla
 | `protected-write` | `scripts/getzilla_protected_write.py` | Apply an approved protected-path write from a manifest (`--dry-run` first) |
 | `ci` | `scripts/getzilla_ci.py` | Select the CI gate by visibility; `--write` renders the pinned public workflow; `--protect-plan` shows branch protection |
 | `trust-ci` | `scripts/getzilla_trust_ci.py` | Trust CI host: `init`, `status`, `github-app`, `trust-key` |
+| `git` | `scripts/getzilla_git.py` | [Git platform](git-platforms.md) `catalog` and offline `inspect --json` of a remote |
+| `entire` | `scripts/getzilla_entire.py` | Optional Entire transport and Trails (`extra:entire`); writes need explicit grants |
+| `trust` | `scripts/getzilla_trust.py` | `audit` hashes the bounded public source inventory offline; `provision`, `status`, `stop`, `recover`, `run`, `get`, `cancel` control the explicitly provisioned [execution registry](execution-registry.md) |
+| `execution` | `scripts/getzilla_execution.py` | [Owned bounded Linux execution](supervised-execution.md) of a pinned tool: `start`, `get`, `wait`, `cancel` |
+| `context` | `scripts/getzilla_context.py` | Optional [shared source context](shared-context370.md): `query`, and `deliver` of plain text to an explicit client |
+| `search` | `scripts/getzilla_search_gateway.py` | Optional [universal web search](search-gateway.md): module lifecycle, `query`, loopback `http`, `mcp-stdio` |
+| `design-reference` | `scripts/getzilla_design_reference.py` | Optional [local design-token reference](design-reference.md): module lifecycle, `capture`, `diff` |
+| `reverse` | `scripts/getzilla_reverse.py` | Optional [static ELF reconstruction](reverse-engineering.md): `providers`, `analyze` |
 | `deploy` | `scripts/getzilla_deploy.py` | Prepare-only release commands; `preflight --root PATH --manifest REL --json` performs a [local observation](deploy-preflight.md) |
 | — | `scripts/getzilla_evidence.py` | Export bounded local workflow evidence, without approvals or secrets, with `--output <file>` |
 | `cleanup` | `scripts/getzilla_cleanup.py` | `inventory` (read-only disk report with repository copies), `worktrees [--remove]` (guarded removal), `snapshot <commit>` / `snapshot --remove <path>` (review copies) |

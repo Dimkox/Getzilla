@@ -28,6 +28,7 @@ parser.add_argument('--reason', required=True)
 parser.add_argument('--ttl', type=int, default=15, help='Minutes; 1..1440')
 parser.add_argument('--extend', help='Existing protected grant ID; explicitly replace its full literal file set')
 parser.add_argument('--request-id', help='Stable 32-character lowercase hex ID for this extension request')
+parser.add_argument('--policy-id', help='Derive one exact external action from the current host operator policy')
 parser.add_argument(
     '--source',
     choices=['standing-user-consent', 'explicit-user-consent'],
@@ -50,6 +51,7 @@ parser.add_argument(
         'npm-publish',
         'github-release',
         'external-write',
+        'factory-product-transition',
         'protected-path-write',
     ],
 )
@@ -68,6 +70,8 @@ if (args.extend is None) != (args.request_id is None):
     parser.error('INVALID_EXTENSION_REQUEST')
 if args.extend is not None and (args.scope != 'protected-path' or args.profile is not None):
     parser.error('UNSUPPORTED_EXTENSION_SCOPE')
+if args.policy_id is not None and (args.scope != 'external-write' or args.extend is not None):
+    parser.error('--policy-id requires one exact external-write action')
 
 actions = list(args.action)
 if args.profile == 'release':
@@ -87,9 +91,10 @@ try:
             actions=actions, resources=args.resource, source=args.source,
         )
     else:
+        operator = {'policy_id': args.policy_id} if args.policy_id is not None else {}
         result = add_approval(
             root, args.scope, args.reason, args.ttl,
-            actions=actions, resources=args.resource, source=args.source,
+            actions=actions, resources=args.resource, source=args.source, **operator,
         )
 except ValueError as exc:
     parser.error(str(exc))

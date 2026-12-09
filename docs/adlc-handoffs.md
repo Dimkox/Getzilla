@@ -65,6 +65,8 @@ Owner names below are roles, not authenticated human decisions. The selected wri
 
 ## Minimum handoff
 
+Write this handoff only when the session ends. Apply the [rules for stopping and asking the owner](../AGENTS.md#when-to-stop).
+
 Carry the existing repository/change/route/logical-task/session identity; exact source commit/tree, specification and artifact digests; producer/consumer roles; criterion IDs; command/result evidence; unresolved decisions; stop reason; and resume preconditions. Add continuation chain/checkpoint or Factory run/fence/operation identity where relevant. Carry remaining budget without creating another budget store.
 
 Human decisions require principal evidence, exact scope, version, expiry and current revocation checks. Unknown values stay unknown. Narrative completion, imported progress and deterministic planning keys cannot become acceptance, test receipts or release/publication grants.

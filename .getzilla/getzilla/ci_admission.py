@@ -4,7 +4,6 @@ An ordinary candidate-controlled PR workflow is not independent attestation.
 This module checks completeness and bindings; it cannot create workflow trust.
 """
 from __future__ import annotations
-import argparse
 from datetime import datetime, timedelta, timezone
 import hashlib
 import json
@@ -236,8 +235,8 @@ def _changed_files_secret_scan(root: Path, head: str) -> bool:
     return native_secret_observations(root, files)["outcome"] == "pass"
 
 
-def admission_result(needs, records, *, head, tree, run_id, attempt, secret_scan_passed):
-    problems = evaluate(needs, records, head=head, tree=tree, run_id=run_id, attempt=attempt)
+def admission_result(needs, records, *, head, tree, run_id, attempt, secret_scan_passed, producer_attempts=None):
+    problems = evaluate(needs, records, head=head, tree=tree, run_id=run_id, attempt=attempt, producer_attempts=producer_attempts)
     if secret_scan_passed is not True:
         problems.append("Changed-file secret scan found an unresolved match or incomplete coverage")
     return {"status": "fail" if problems else "pass", "security-expanded": "informational",
@@ -245,7 +244,7 @@ def admission_result(needs, records, *, head, tree, run_id, attempt, secret_scan
             "problems": problems, "authority": BOUNDARY}
 
 
-def evaluate(needs, records, *, head, tree, run_id, attempt):
+def evaluate(needs, records, *, head, tree, run_id, attempt, producer_attempts=None):
     problems = []
     for name in ("linux-core", "linux-core-tests", "platform-install-results", "live-acceptance"):
         if needs.get(name) != "success":
@@ -255,8 +254,9 @@ def evaluate(needs, records, *, head, tree, run_id, attempt):
         if not isinstance(record, dict):
             problems.append(f"{name}: required artifact missing")
             continue
+        expected_attempt = attempt if producer_attempts is None else producer_attempts.get(name)
         if (record.get("source") != {"head": head, "tree": tree} or record.get("run_id") != run_id
-                or record.get("attempt") != attempt
+                or expected_attempt is None or record.get("attempt") != expected_attempt
                 or record.get("status") != "pass"):
             problems.append(f"{name}: source/run identity or outcome mismatch")
         if name in CELL_CHECKS:
@@ -307,7 +307,7 @@ def _verify_files(directory, manifest, *, maximum=600):
         names.add(name)
 
 
-def load_records(artifacts, run_id, attempt, *, root=None, include_security=True):
+def load_records(artifacts, run_id, attempt, *, root=None, include_security=True, selected=None):
     root = Path.cwd() if root is None else Path(root)
     records = {}
     names = ("linux-core", *CELL_CHECKS)
@@ -315,7 +315,8 @@ def load_records(artifacts, run_id, attempt, *, root=None, include_security=True
         names += ("security-expanded",)
     for name in names:
         label = "live-" + name if name in CELL_CHECKS else name
-        directory = artifacts / f"getzilla-{label}-evidence-{run_id}-{attempt}"
+        directory, current = (selected[name] if selected is not None else
+                              (artifacts / f"getzilla-{label}-evidence-{run_id}-{attempt}", attempt))
         if directory.is_symlink() or not directory.is_dir():
             raise ValueError(f"{name}: required artifact directory missing")
         if name == "linux-core":
@@ -332,7 +333,7 @@ def load_records(artifacts, run_id, attempt, *, root=None, include_security=True
                 from .live_acceptance import _producer_digest
                 from .live_contracts import ci_binding, read_live_record
                 expected = ci_binding(head=_git(root, 'rev-parse', 'HEAD'), tree=_git(root, 'rev-parse', 'HEAD^{tree}'),
-                    run_id=run_id, attempt=attempt, cell=name, producer_sha256=_producer_digest(root, name))
+                    run_id=run_id, attempt=current, cell=name, producer_sha256=_producer_digest(root, name))
                 applicability = None
                 if name == 'factory':
                     from .live_acceptance import retained_parser_contract
@@ -350,7 +351,7 @@ def load_records(artifacts, run_id, attempt, *, root=None, include_security=True
                   or _read(directory / "security-expanded.json") != record.get("report")):
                 raise ValueError("Bound security report missing or inconsistent")
             elif record.get('report',{}).get('status')=='pass-for-selected-run':
-                record['scope_expectation']=_reobserve_scope(root,directory,record,run_id,attempt)
+                record['scope_expectation']=_reobserve_scope(root,directory,record,run_id,current)
             records[name] = record
     return records
 
@@ -469,37 +470,6 @@ def security_envelope(root, checker, selected_ref, selection, report_path, outpu
                        for path in sorted(output.iterdir()) if path.is_file()]
     (output / "manifest.json").write_text(json.dumps(record, sort_keys=True, indent=2), encoding="utf-8", newline="\n")
     return not problems
-
-
-def main(argv=None):
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--root", type=Path, default=Path.cwd())
-    parser.add_argument("--artifacts", type=Path)
-    parser.add_argument("--security-envelope", action="store_true")
-    parser.add_argument("--checker", type=Path)
-    parser.add_argument("--checker-ref")
-    parser.add_argument("--checker-selection")
-    parser.add_argument("--report", type=Path)
-    parser.add_argument("--output", type=Path)
-    args = parser.parse_args(argv)
-    if args.security_envelope:
-        return 0 if security_envelope(args.root, args.checker, args.checker_ref, args.checker_selection, args.report, args.output) else 1
-    try:
-        raw_needs = json.loads(os.environ["GETZILLA_NEEDS"])
-        needs = {name: value.get("result") for name, value in raw_needs.items()}
-        head, tree = _git(args.root, "rev-parse", "HEAD"), _git(args.root, "rev-parse", "HEAD^{tree}")
-        if head != os.environ["GETZILLA_EXPECTED_HEAD"] or _git(args.root, "status", "--porcelain"):
-            raise ValueError("Aggregator source head is wrong or the worktree is not clean")
-        records = load_records(args.artifacts, os.environ["GITHUB_RUN_ID"], os.environ["GITHUB_RUN_ATTEMPT"],
-                               root=args.root, include_security=False)
-        result = admission_result(needs, records, head=head, tree=tree, run_id=os.environ["GITHUB_RUN_ID"],
-                                  attempt=os.environ["GITHUB_RUN_ATTEMPT"],
-                                  secret_scan_passed=_changed_files_secret_scan(args.root, head))
-    except (OSError, ValueError, TypeError, KeyError, AttributeError, subprocess.SubprocessError) as exc:
-        result = {"status": "fail", "security-expanded": "informational", "secret-scan": "unavailable", "problems": ["Required CI evidence unavailable: " + type(exc).__name__],
-                  "authority": BOUNDARY}
-    print(json.dumps(result, indent=2))
-    return int(result["status"] == "fail")
 
 
 def trust_source_inventory(root):

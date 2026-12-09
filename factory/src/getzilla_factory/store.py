@@ -1,10 +1,11 @@
 from __future__ import annotations
 
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 import asyncio
 from collections.abc import Callable, Mapping
 from dataclasses import asdict, dataclass
 from datetime import datetime
+import hashlib
 import json
 import math
 import time
@@ -1241,7 +1242,9 @@ class PostgresFactoryStore:
             raise StoreError("locked task state changed during transition")
         return current
 
-    def __init__(self, database_url: str, *, workflow_boundary=None, workflow_root=None, workflow_repository=None) -> None:
+    def __init__(self, database_url: str, *, workflow_boundary=None, workflow_root=None, workflow_repository=None,
+                 workflow_product_root=None, t03_pdf_bytes: bytes | None = None,
+                 t03_session_id: uuid.UUID | None = None) -> None:
         if not database_url:
             raise StoreError("database URL is required")
         self.database_url = database_url
@@ -1250,9 +1253,18 @@ class PostgresFactoryStore:
             if workflow_boundary is not None or not workflow_repository:
                 raise StoreError("workflow native configuration is ambiguous")
             workflow_boundary = NativeWorkflowBoundary(
-                workflow_root, workflow_repository, verify_authority=self._verify_m0_authority
+                workflow_root, workflow_repository, verify_authority=self._verify_m0_authority,
+                product_root=workflow_product_root,
             )
+        elif workflow_product_root is not None:
+            raise StoreError("workflow product root requires native configuration")
         self.workflow_boundary = workflow_boundary
+        self._t03_session_id = t03_session_id
+        self._t03_pdf_sha256 = (
+            hashlib.sha256(t03_pdf_bytes).hexdigest()
+            if t03_pdf_bytes and t03_pdf_bytes.startswith(b"%PDF-")
+            else None
+        )
 
     def _connect(
         self,
@@ -1351,6 +1363,7 @@ class PostgresFactoryStore:
         lock_timeout: str | None = None,
         statement_timeout: str | None = None,
         transaction_timeout: str | None = None,
+        consistent_read: bool = False,
     ):
         import psycopg
 
@@ -1361,7 +1374,12 @@ class PostgresFactoryStore:
                 statement_timeout=statement_timeout,
                 transaction_timeout=transaction_timeout,
             ) as connection:
+                if consistent_read:
+                    # Preserve the session role but end its setup transaction.
+                    connection.commit()
                 with connection.transaction(), connection.cursor() as cursor:
+                    if consistent_read:
+                        cursor.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
                     self._set_transaction_bounds(
                         cursor,
                         lock_timeout=lock_timeout,
@@ -1963,11 +1981,13 @@ class PostgresFactoryStore:
         ) as cursor:
             cursor.execute("SELECT factory.increment_fence_rejected()")
 
-    def _command_replay(self, cursor, key: str | None, actor: Actor, action: str, request: dict):
+    def _command_replay(self, cursor, key: str | None, actor: Actor, action: str, request: dict, *, authorize=None):
         if key is None:
             return False, None, canonical_digest(request)
         digest = canonical_digest(request)
         cursor.execute("SELECT pg_advisory_xact_lock(hashtextextended(%s,0))", (key,))
+        if authorize is not None:
+            authorize()
         cursor.execute(
             "SELECT actor_id,action,request_digest,result FROM factory.command_results WHERE idempotency_key=%s",
             (key,),
@@ -2001,6 +2021,16 @@ class PostgresFactoryStore:
                     intake.repository_id,
                     intake.policy_digest,
                 ),
+            )
+        elif authority.bootstrap_exception == "claw-t03-synthetic-pdf-bootstrap":
+            cursor.execute(
+                """SELECT EXISTS (
+                    SELECT 1 FROM factory.m0_bootstrap_exceptions
+                    WHERE exception_id=%s AND approved_intent_digest=%s AND consumed_at IS NOT NULL
+                ) AND factory.m0_exception_valid(%s,%s,%s,%s,%s,%s)""",
+                (authority.bootstrap_exception, intake.intent_digest, authority.bootstrap_exception,
+                 authority.issuer, authority.scope, authority.expires_at,
+                 intake.repository_id, intake.policy_digest),
             )
         else:
             cursor.execute(
@@ -2188,7 +2218,14 @@ class PostgresFactoryStore:
         *,
         correlation_id: str | None = None,
     ) -> IntakeResult:
-        with self._transaction() as cursor:
+        from .workflow import WorkflowRejected, is_root_workflow_source
+
+        if intake.source_type == 'api' and is_root_workflow_source(intake.source_id):
+            raise WorkflowRejected('root-workflow-publication-required')
+        return self._intake_transaction(intake, actor, correlation_id=correlation_id)
+
+    def _intake_transaction(self, intake, actor, *, correlation_id, shared_cursor=None) -> IntakeResult:
+        with self._transaction() if shared_cursor is None else nullcontext(shared_cursor) as cursor:
             audit_correlation = correlation_id or intake.request_id
             command_key = self._intake_command_key(intake.request_id)
             replay, prior, request_digest = self._command_replay(
@@ -2248,7 +2285,8 @@ class PostgresFactoryStore:
                     raise StoreError(
                         "repair child intake head does not match proposal parent head"
                     )
-            if not self._verify_m0_authority(cursor, intake):
+            one_shot = intake.m0_authority.bootstrap_exception == "claw-t03-synthetic-pdf-bootstrap"
+            if not one_shot and not self._verify_m0_authority(cursor, intake):
                 raise AuthorityError("M0 authority is not trusted for repository/policy/action")
             cursor.execute(
                 "INSERT INTO factory.intake_identities(repository_id,source_type,source_id) VALUES (%s,%s,%s) ON CONFLICT DO NOTHING",
@@ -2260,6 +2298,8 @@ class PostgresFactoryStore:
             )
             duplicate = cursor.fetchone()
             if duplicate:
+                if one_shot and not self._verify_m0_authority(cursor, intake):
+                    raise AuthorityError("T03 bootstrap authority is not trusted")
                 result = IntakeResult(self._projection(duplicate), False)
                 self._record_command(
                     cursor,
@@ -2383,8 +2423,20 @@ class PostgresFactoryStore:
                 f"task:{task_id}",
                 "accepted",
                 audit_correlation,
-                {"intent_digest": intake.intent_digest},
+                {"intent_digest": intake.intent_digest,
+                 **({"t03_pdf_sha256": self._t03_pdf_sha256,
+                     "t03_session_id": str(self._t03_session_id)} if one_shot else {})},
             )
+            if one_shot:
+                authority = intake.m0_authority
+                cursor.execute(
+                    "SELECT factory.consume_t03_pdf_bootstrap(%s,%s,%s,%s,%s,%s,%s,%s,%s)",
+                    (authority.issuer, authority.scope, authority.expires_at,
+                     intake.repository_id, intake.policy_digest,
+                     self._t03_pdf_sha256, intake.intent_digest, task_id, self._t03_session_id),
+                )
+                if not cursor.fetchone()[0]:
+                    raise AuthorityError("T03 bootstrap authority is not trusted")
             result = IntakeResult(
                 TaskProjection(
                     str(task_id),
@@ -2465,8 +2517,16 @@ class PostgresFactoryStore:
                 if cursor_row is None:
                     raise ValueError("invalid run cursor")
                 cursor_fence = cursor_row[0]
-            cursor.execute(
-                """WITH page AS MATERIALIZED (
+            all_items = self._load_task_run_attempts(cursor, task_id, cursor_fence, limit + 1)
+
+        has_more = len(all_items) > limit
+        items = all_items[:limit]
+        next_cursor = items[-1].run.run_id if has_more else None
+        return FactoryRunHistoryPageV1(items, next_cursor)
+
+    def _load_task_run_attempts(self, cursor, task_id: str, after_fence: int, limit: int):
+        cursor.execute(
+            """WITH page AS MATERIALIZED (
                   SELECT run_id,task_id,owner_id,role,packet_digest,fence,state,
                     lease_expires_at,deadline_at,created_at,released_at
                   FROM factory.runs
@@ -2480,14 +2540,13 @@ class PostgresFactoryStore:
                   a.failure_code,a.failure_digest,a.created_at,a.finished_at
                 FROM page p LEFT JOIN factory.attempts a ON a.run_id=p.run_id
                 ORDER BY p.fence,a.attempt_no,a.attempt_id""",
-                (task_id, cursor_fence, limit + 1),
-            )
-            rows = cursor.fetchall()
+            (task_id, after_fence, limit),
+        )
 
         try:
             grouped: dict[str, list] = {}
             order: list[str] = []
-            for row in rows:
+            for row in cursor.fetchall():
                 run_id = self._history_uuid(row[0])
                 if run_id not in grouped:
                     grouped[run_id] = []
@@ -2499,17 +2558,12 @@ class PostgresFactoryStore:
             ):
                 raise ValueError("one attempt per run required")
 
-            all_items = tuple(
+            return tuple(
                 self._run_attempt_snapshot(grouped[run_id][0], task_id)
                 for run_id in order
             )
         except (AttributeError, KeyError, TypeError, ValueError) as exc:
             raise StoreUnavailable("run attempt history invariant failed") from exc
-
-        has_more = len(all_items) > limit
-        items = all_items[:limit]
-        next_cursor = items[-1].run.run_id if has_more else None
-        return FactoryRunHistoryPageV1(items, next_cursor)
 
     def list_task_events(
         self,
@@ -2701,19 +2755,25 @@ class PostgresFactoryStore:
         sequence = row[2]
         if type(sequence) is not int or not 1 <= sequence <= 9_223_372_036_854_775_807:
             raise ValueError("invalid event sequence")
-        if not isinstance(row[6], Mapping):
+        action = cls._history_text(row[5])
+        metadata = row[6]
+        if not isinstance(metadata, Mapping):
             raise ValueError("event metadata must be an object")
-        cls._validate_event_metadata(row[6])
         if type(row[7]) is not bool:
             raise ValueError("invalid mandatory cleanup marker")
+        if action == "released" and row[7] and set(metadata) == {"target", "workspace_result_digest"}:
+            # The old finalize writer included the result digest in this private event row.
+            cls._history_digest(metadata["workspace_result_digest"])
+            metadata = {"target": metadata["target"]}
+        cls._validate_event_metadata(metadata)
         return FactoryEventV1(
             event_id=event_id,
             task_id=event_task_id,
             event_sequence=sequence,
             idempotency_key=cls._history_digest(row[3]),
             actor_id=cls._history_text(row[4]),
-            action=cls._history_text(row[5]),
-            metadata=row[6],
+            action=action,
+            metadata=metadata,
             mandatory_cleanup=row[7],
             created_at=cls._history_datetime(row[8]),
         )
@@ -3056,6 +3116,40 @@ class PostgresFactoryStore:
                 raise WorkflowRejected("owner")
             return result
 
+    def publish_root_workflow(self, task_id, expected_graph, expected_authority, observation, *, actor, now):
+        from .workflow import (
+            NativeWorkflowBoundary, WorkflowRejected, build_root_workflow_intakes, root_workflow_publication_key,
+        )
+
+        boundary = self.workflow_boundary
+        if not isinstance(boundary, NativeWorkflowBoundary) or task_id != boundary.product_root:
+            raise WorkflowRejected('root-unavailable')
+        with boundary.locked(), self._transaction() as cursor:
+            current = boundary._native_inputs()
+            plan = boundary.describe(current)
+            if (plan['graph_digest'], plan['authority_digest']) != (expected_graph, expected_authority):
+                raise WorkflowRejected('stale-graph-publication')
+            if current['report']['status'] != 'pass':
+                raise WorkflowRejected('requirements-conflict')
+            root = boundary.admitted_root(cursor, current, actor=actor)
+            intakes = build_root_workflow_intakes(root, task_id, plan, observation, now=now)
+            if not self._verify_m0_authority(cursor, intakes[0][1]):
+                raise AuthorityError('M0 authority is not trusted for node publication')
+            request = {'root_task_id': task_id, 'graph_digest': expected_graph,
+                       'authority_digest': expected_authority}
+            action = 'workflow.publish/v1'
+            key = root_workflow_publication_key(task_id)
+            replay, prior, request_digest = self._command_replay(cursor, key, actor, action, request)
+            if replay:
+                return prior
+            tasks = {}
+            for node_key, intake in sorted(intakes, key=lambda pair: pair[1].source_id):
+                result = self._intake_transaction(intake, actor, correlation_id=key, shared_cursor=cursor)
+                tasks[node_key] = result.task.task_id
+            response = dict(request, nodes=tasks)
+            self._record_command(cursor, key, actor, action, request_digest, key, response)
+            return response
+
     def workflow_ready(self, *, owner: str, node_key: str | None = None):
         from .workflow import WorkflowRejected
         if self.workflow_boundary is None:
@@ -3117,6 +3211,24 @@ class PostgresFactoryStore:
                 }
             except (KeyError, TypeError) as exc:
                 raise StoreError("accepted intent cannot build an execution packet") from exc
+
+    def execution_parent_results(self, grant: LeaseGrant) -> tuple[dict[str, object], ...]:
+        """The exact task and run of the accepted results that the leased node depends on.
+
+        The derivation is one locked read of the graph boundary: the acceptance proof names the run
+        that was accepted for every dependency of the node, so the launcher can verify the exact
+        result ref of each parent instead of a fresher run of the same parent task. A task that is
+        not bound to a node of the graph has no parent results.
+        """
+        from .workflow import WorkflowRejected
+        if self.workflow_boundary is None:
+            return ()
+        with self._transaction() as cursor:
+            self._lock_grant(cursor, grant)
+            try:
+                return self.workflow_boundary.parent_results(cursor, grant.task_id, grant.owner)
+            except WorkflowRejected as exc:
+                raise StoreError("workflow_parent_results_unavailable") from exc
 
     def start_execution(
         self,
@@ -3254,8 +3366,7 @@ class PostgresFactoryStore:
             )
             return stage
 
-    def _proposal_context(self, cursor, grant: LeaseGrant, packet_digest: str) -> ProposalContext:
-        locked_grant = self._lock_grant(cursor, grant)
+    def _execution_packet_body(self, cursor, grant: LeaseGrant, packet_digest: str) -> dict:
         cursor.execute(
             "SELECT factory.execution_proposal_context(%s,%s,%s,%s,%s,%s)",
             (
@@ -3266,7 +3377,49 @@ class PostgresFactoryStore:
         row = cursor.fetchone()
         if row is None or row[0] is None:
             raise FenceError("stale execution packet or terminal manifest")
-        body = json.loads(row[0]) if isinstance(row[0], str) else row[0]
+        return json.loads(row[0]) if isinstance(row[0], str) else row[0]
+
+    def open_attempt_id(self, lease: LeaseGrant) -> str:
+        """The identifier of the open attempt of the leased run; a result envelope names it."""
+        with self._transaction(lock_timeout="5s", statement_timeout="5s") as cursor:
+            self._lock_grant(cursor, lease)
+            cursor.execute(
+                "SELECT attempt_id FROM factory.attempts "
+                "WHERE task_id=%s AND run_id=%s AND finished_at IS NULL",
+                (lease.task_id, lease.run_id),
+            )
+            rows = cursor.fetchall()
+        if len(rows) != 1:
+            raise IntegrityError("execution attempt unavailable")
+        return str(rows[0][0])
+
+    def execution_packet(self, grant: ExecutionGrant) -> TaskPacketV1:
+        lease = grant.lease
+        with self._transaction(lock_timeout="5s", statement_timeout="5s") as cursor:
+            self._lock_grant(cursor, lease)
+            body = self._execution_packet_body(cursor, lease, grant.packet_digest)
+            try:
+                wire = dict(body)
+                stored_digest = wire.pop("packet_digest")
+                packet = TaskPacketV1.from_dict(wire)
+            except (KeyError, TypeError, ValueError) as exc:
+                raise IntegrityError("invalid stored execution packet") from exc
+            if (
+                stored_digest != grant.packet_digest
+                or packet.packet_digest != grant.packet_digest
+                or packet.task_id != lease.task_id
+                or packet.run_id != lease.run_id
+                or packet.owner != lease.owner
+                or packet.fence != lease.fence
+                or packet.role != lease.role.value
+                or packet.legacy_intent_digest != lease.packet_digest
+            ):
+                raise IntegrityError("stored execution packet does not match the grant")
+            return packet
+
+    def _proposal_context(self, cursor, grant: LeaseGrant, packet_digest: str) -> ProposalContext:
+        locked_grant = self._lock_grant(cursor, grant)
+        body = self._execution_packet_body(cursor, grant, packet_digest)
         limits = body["limits"]
         return ProposalContext(
             grant.task_id,
@@ -3809,10 +3962,9 @@ class PostgresFactoryStore:
                 actor,
                 "released",
                 release_key,
-                {
-                    "target": status.value,
-                    "workspace_result_digest": result.workspace_result_digest,
-                },
+                # The metadata of an event is a closed set. The result digest is in the audit row below and
+                # in workspace_results: here it made the history of every finished task unreadable.
+                {"target": status.value},
                 mandatory_cleanup=True,
             )
             self._audit(
@@ -3912,6 +4064,25 @@ class PostgresFactoryStore:
             if result.workspace_result_digest != workspace_result_digest:
                 raise StoreError("requested workspace result digest mismatch")
             return {"result": result, "snapshot": snapshot, "packet": packet, "manifest": manifest}
+
+    def task_results(self, task_id: str) -> list[dict]:
+        """The results of the finished runs of one task, for the person who accepts the node."""
+        with self._transaction() as cursor:
+            cursor.execute("SET LOCAL statement_timeout='5s'")
+            cursor.execute(
+                "SELECT run_id,fence,workspace_result_digest,terminal_stage,exact_head_sha,created_at,"
+                "acceptance_ids FROM factory.workspace_results_of_task(%s)",
+                (task_id,),
+            )
+            return [
+                {
+                    "run_id": str(run_id), "fence": fence,
+                    "workspace_result_digest": digest.strip() if digest else None,
+                    "terminal_stage": stage, "exact_head_sha": head.strip() if head else None,
+                    "created_at": created, "acceptance_ids": list(acceptance or []),
+                }
+                for run_id, fence, digest, stage, head, created, acceptance in cursor.fetchall()
+            ]
 
     @staticmethod
     def _lock_capacity_for_run(cursor, run_id: str) -> bool:
@@ -4140,6 +4311,222 @@ class PostgresFactoryStore:
             raise FenceError("stale or expired fence")
         return row
 
+    def _load_mission_child_attempts(
+        self, cursor, repository: str, children: tuple[str, ...],
+    ) -> list[tuple[FactoryRunAttemptV1, ...]]:
+        cursor.execute("""
+            SELECT t.task_id,r.run_id,r.task_id,r.owner_id,r.role,r.packet_digest,r.fence,r.state,
+                   to_jsonb(r.lease_expires_at),to_jsonb(r.deadline_at),
+                   to_jsonb(r.created_at),to_jsonb(r.released_at),
+                   a.attempt_id,a.task_id,a.run_id,a.attempt_no,a.failure_class,
+                   a.failure_code,a.failure_digest,to_jsonb(a.created_at),to_jsonb(a.finished_at)
+            FROM unnest(%s::uuid[]) AS roster(task_id)
+            JOIN factory.tasks t ON t.task_id=roster.task_id AND t.repository_id=%s
+            JOIN factory.accepted_intents i
+              ON i.intent_id=t.intent_id AND i.repository_id=t.repository_id
+            LEFT JOIN LATERAL (
+                SELECT run_id,task_id,owner_id,role,packet_digest,fence,state,
+                       lease_expires_at,deadline_at,created_at,released_at FROM factory.runs
+                WHERE task_id=t.task_id ORDER BY fence LIMIT 4
+            ) r ON true
+            LEFT JOIN LATERAL (
+                SELECT attempt_id,task_id,run_id,attempt_no,failure_class,failure_code,
+                       failure_digest,created_at,finished_at,count(*) OVER () AS cardinality
+                FROM factory.attempts WHERE task_id=r.task_id AND run_id=r.run_id
+                LIMIT 1
+            ) a ON a.cardinality=1
+            ORDER BY t.task_id,r.fence
+        """, (list(children), repository))
+        histories = {}
+        for task_id, *row in cursor.fetchall():
+            history = histories.setdefault(task_id, [])
+            if history is None or row[0] is None:
+                continue
+            try:
+                # Decode timestamps here so an invalid child cannot abort the whole fetch.
+                for field in (7, 8, 9, 10, 18, 19):
+                    if row[field] is not None:
+                        row[field] = datetime.fromisoformat(row[field])
+                attempt = self._run_attempt_snapshot(row, str(task_id))
+            except (AttributeError, KeyError, TypeError, ValueError):
+                histories[task_id] = None
+            else:
+                history.append(attempt)
+        return [tuple(history) for history in histories.values() if history is not None]
+
+    def _load_provider_usage(
+        self, cursor, pairs: list[tuple[str, str]], as_of: datetime,
+    ) -> tuple[int, int | None]:
+        if len(pairs) > 1503:
+            raise StoreUnavailable("product report is unavailable")
+        cursor.execute("""
+            SELECT count(usage.subtotal),sum(usage.subtotal)
+            FROM unnest(%s::uuid[],%s::uuid[]) AS eligible(task_id,run_id)
+            CROSS JOIN LATERAL (
+                SELECT sum(u.cost_usd_micros) AS subtotal
+                FROM factory.usage_observations u
+                WHERE u.task_id=eligible.task_id AND u.run_id=eligible.run_id AND u.observed_at<=%s
+            ) usage
+        """, ([task for task, _ in pairs], [run for _, run in pairs], as_of))
+        observed, subtotal = cursor.fetchone()
+        return observed, int(subtotal) if subtotal is not None else None
+
+    def product_report(
+        self, root: str, repository: str, target: str, *, attempt_details: bool = False,
+        phase_timing: bool = False, mission_children: tuple[str, ...] | None = None,
+        provider_usage: bool = False, show_mission_attempts: bool = True,
+    ) -> dict:
+        from .product_lifecycle import read_product_lifecycle
+        from .product_reporting import (
+            project_mission_attempts, project_product_report, project_root_attempt_details,
+            project_provider_usage, project_root_phase_timing, valid_mission_histories,
+        )
+
+        with self._transaction(consistent_read=True) as cursor:
+            cursor.execute("""
+                SELECT t.intent_id,t.cost_limit_micros,
+                       CASE WHEN %s AND isfinite(t.created_at) THEN t.created_at END,
+                       statement_timestamp()
+                FROM factory.tasks t
+                JOIN factory.accepted_intents i
+                  ON i.intent_id=t.intent_id AND i.repository_id=t.repository_id
+                WHERE t.task_id=%s AND t.repository_id=%s
+            """, (phase_timing, root, repository))
+            identity = cursor.fetchone()
+            if identity is None:
+                raise KeyError(root)
+            intent, budget, created_at, as_of = identity
+            timeline = [] if phase_timing else None
+            try:
+                lifecycle = read_product_lifecycle(
+                    cursor, root, str(intent), target, budget, max_events=1000, timeline=timeline,
+                )
+                # The existing Factory attempt contract allows at most three
+                # numbered attempts per task. Read one extra to detect drift.
+                attempts = self._load_task_run_attempts(cursor, root, 0, 4)
+                if len(attempts) > 3:
+                    raise ValueError("root attempt history exceeds Factory limit")
+                states = [row.run.state for row in attempts]
+                report = project_product_report(lifecycle, states, attempts_complete=False)
+            except ValueError as exc:
+                raise StoreUnavailable("product report is unavailable") from exc
+            report["attempts"]["scope"] = "root_task"
+            report["attempts"]["root_history_complete"] = True
+            if attempt_details:
+                report["attempts"]["details"] = project_root_attempt_details(attempts)
+            if timeline is not None:
+                report["root_timing"] = project_root_phase_timing(created_at, as_of, timeline)
+            if mission_children is not None:
+                boundary = self.workflow_boundary
+                if getattr(boundary, 'product_root', None) == root:
+                    from .workflow import root_workflow_publication_key
+
+                    cursor.execute('''SELECT result FROM factory.command_results
+                        WHERE idempotency_key=%s AND action='workflow.publish/v1' ''',
+                        (root_workflow_publication_key(root),))
+                    publication = cursor.fetchone()
+                    try:
+                        receipt = publication[0]
+                        roster = tuple(receipt['nodes'].values())
+                        if (receipt['root_task_id'] != root or root in roster or not 1 <= len(roster) <= 500
+                                or len(set(roster)) != len(roster)
+                                or any(str(uuid.UUID(task_id)) != task_id for task_id in roster)
+                                or (mission_children and set(mission_children) != set(roster))):
+                            raise ValueError('inconsistent roster')
+                    except (AttributeError, KeyError, TypeError, ValueError) as exc:
+                        raise StoreUnavailable('product workflow roster unavailable') from exc
+                    mission_children = roster
+                histories = [attempts]
+                if mission_children:
+                    histories.extend(self._load_mission_child_attempts(cursor, repository, mission_children))
+                covered = valid_mission_histories(histories)
+                expected_tasks = 1 + len(mission_children)
+                complete = len(covered) == expected_tasks
+                if show_mission_attempts:
+                    report["mission_attempts"] = project_mission_attempts(
+                        covered, expected_tasks=expected_tasks, complete=complete,
+                    )
+                if provider_usage:
+                    pairs = sorted({(row.run.task_id, row.run.run_id) for history in covered for row in history})
+                    observed, subtotal = self._load_provider_usage(cursor, pairs, as_of)
+                    report["provider_usage"] = project_provider_usage(len(pairs), observed, subtotal, complete=complete)
+            return report
+
+    def record_product_transition(
+        self, lease: LeaseGrant, actor: Actor, *, expected_revision: int, kind: str,
+        evidence_ref: str, idempotency_key: str, grant_check, resolve_evidence, product_scope,
+    ) -> dict:
+        from .product_lifecycle import (
+            PRODUCT_TRANSITION_KINDS, read_product_lifecycle, resolve_native_product_usage,
+        )
+
+        if (type(expected_revision) is not int or expected_revision < 0
+                or not isinstance(kind, str) or kind not in PRODUCT_TRANSITION_KINDS
+                or not isinstance(evidence_ref, str) or not evidence_ref.strip()
+                or len(evidence_ref) > 256 or not isinstance(idempotency_key, str) or not HEX64.fullmatch(idempotency_key)):
+            raise TransitionError("invalid lifecycle command")
+        if not product_scope or lease.task_id != product_scope[1]:
+            raise AuthorityError("lease is not for the configured product root")
+        repository, root, target, _ = product_scope
+        action = "product.transition.v1"
+        request = dict(root=root, expected_revision=expected_revision, kind=kind, evidence_ref=evidence_ref, target=target)
+        with self._transaction() as cursor:
+            identity = None
+
+            def authorize():
+                nonlocal identity
+                if self._lock_grant(cursor, lease)[2] != repository:
+                    raise AuthorityError("lease is outside the configured product repository")
+                try:
+                    allowed = grant_check is not None and grant_check(actor, root) is True
+                except Exception as exc:
+                    raise AuthorityError("lifecycle grant check unavailable") from exc
+                if not allowed:
+                    raise AuthorityError("exact lifecycle grant required")
+                if identity is None:
+                    cursor.execute("""SELECT i.intent_id,t.cost_limit_micros FROM factory.tasks t
+                        JOIN factory.accepted_intents i ON i.intent_id=t.intent_id AND i.repository_id=t.repository_id
+                        WHERE t.task_id=%s AND t.repository_id=%s""", (root, repository))
+                    identity = cursor.fetchone()
+                    if identity is None:
+                        raise AuthorityError("configured lifecycle root has no accepted Factory identity")
+
+            replay, prior, digest = self._command_replay(
+                cursor, idempotency_key, actor, action, request, authorize=authorize,
+            )
+            if replay:
+                return prior["projection"]
+            evidence_digest = canonical_digest(dict(kind=kind, evidence_ref=evidence_ref))
+            cursor.execute("""SELECT 1 FROM factory.task_events
+                WHERE task_id=%s AND action=%s AND metadata->>'evidence_digest'=%s""",
+                           (root, action, evidence_digest))
+            if cursor.fetchone() is not None:
+                raise TransitionError("lifecycle evidence already recorded")
+            intent, budget = identity
+            try:
+                if kind == "child_usage":
+                    evidence = resolve_native_product_usage(product_scope, cursor, evidence_ref)
+                else:
+                    evidence = resolve_evidence(cursor, root, kind, evidence_ref) if resolve_evidence else None
+            except Exception as exc:
+                raise AuthorityError("lifecycle evidence check unavailable") from exc
+            if (not isinstance(evidence, dict) or evidence.get("target") != target
+                    or {"root", "intent", "kind", "key", "expected_revision"} & evidence.keys()):
+                raise AuthorityError("verified lifecycle evidence required")
+            event = dict(evidence, kind=kind, key=idempotency_key, root=root,
+                         intent=str(intent), expected_revision=expected_revision)
+            try:
+                projection = read_product_lifecycle(cursor, root, str(intent), target, budget, pending=event)
+            except ValueError as exc:
+                raise TransitionError(str(exc)) from exc
+            authorize()
+            self._event(cursor, root, actor, action, idempotency_key, {"evidence_digest": evidence_digest})
+            if cursor.rowcount != 1:
+                raise TransitionError("lifecycle event key already exists")
+            self._record_command(cursor, idempotency_key, actor, action, digest, None,
+                                 dict(event=event, projection=projection))
+            return projection
+
     def heartbeat(self, grant: LeaseGrant, actor: Actor, now: datetime, *, idempotency_key: str | None = None, correlation_id: str | None = None) -> LeaseGrant:
         with self._transaction() as cursor:
             command = {"grant": {"task_id": grant.task_id, "run_id": grant.run_id, "owner": grant.owner, "role": grant.role.value, "fence": grant.fence, "packet_digest": grant.packet_digest}}
@@ -4344,7 +4731,7 @@ class PostgresFactoryStore:
 
     def _release_locked(
         self, cursor, grant: LeaseGrant, outcome: str | FailureClass, actor: Actor, *, allow_expired: bool = False,
-        deadline_expired: bool = False, correlation_id: str | None = None
+        deadline_expired: bool = False, correlation_id: str | None = None, diagnostic: str | None = None
     ) -> TaskStatus:
         cursor.execute("SELECT repository_id FROM factory.tasks WHERE task_id=%s", (grant.task_id,))
         repository = cursor.fetchone()
@@ -4380,12 +4767,18 @@ class PostgresFactoryStore:
                 failure_code = outcome.value
             if accounting_quarantined:
                 target = TaskStatus.NEEDS_HUMAN
+            failure_reason = diagnostic if diagnostic and not deadline_expired else None
+            failure_evidence = {"failure": failure_code}
+            if failure_reason:
+                # The reason of the release is bound to the attempt: the digest covers the code and
+                # the exact diagnostic, so a report can trust the pair it reads.
+                failure_evidence["reason"] = failure_reason
             cursor.execute(
                 "UPDATE factory.attempts SET failure_class=%s,failure_code=%s,failure_digest=%s,finished_at=clock_timestamp() WHERE run_id=%s",
                 (
                     outcome.value,
                     failure_code,
-                    canonical_digest({"failure": failure_code}),
+                    canonical_digest(failure_evidence),
                     grant.run_id,
                 ),
             )
@@ -4460,6 +4853,10 @@ class PostgresFactoryStore:
                 }
             )
             audit_reason = "deadline_expired"
+        elif diagnostic:
+            # The reason of an infrastructure release reaches the event stream of the task: the run
+            # report of T15 reads it, so the refusal is visible outside the worker journal.
+            event_metadata["reason"] = diagnostic
         self._event(
             cursor, str(task_id), actor, "released", key, event_metadata, mandatory_cleanup=True
         )
@@ -4503,14 +4900,15 @@ class PostgresFactoryStore:
             (f"{milliseconds}ms",),
         )
 
-    def release(self, grant: LeaseGrant, outcome: str | FailureClass, actor: Actor, now: datetime, *, idempotency_key: str | None = None, correlation_id: str | None = None) -> TaskStatus:
+    def release(self, grant: LeaseGrant, outcome: str | FailureClass, actor: Actor, now: datetime, *, idempotency_key: str | None = None, correlation_id: str | None = None, diagnostic: str | None = None) -> TaskStatus:
         with self._transaction() as cursor:
             outcome_value = outcome.value if isinstance(outcome, FailureClass) else outcome
             command = {"task_id": grant.task_id, "run_id": grant.run_id, "fence": grant.fence, "outcome": outcome_value}
             replay, prior, request_digest = self._command_replay(cursor, idempotency_key, actor, "release", command)
             if replay:
                 return TaskStatus(prior["status"])
-            result = self._release_locked(cursor, grant, outcome, actor, correlation_id=correlation_id)
+            result = self._release_locked(cursor, grant, outcome, actor, correlation_id=correlation_id,
+                                          diagnostic=diagnostic)
             self._record_command(cursor, idempotency_key, actor, "release", request_digest, correlation_id, {"status": result.value})
             return result
 

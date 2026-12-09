@@ -1,8 +1,16 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from pathlib import PurePosixPath
+import hashlib
+import os
+from pathlib import Path, PurePosixPath
 import re
+import selectors
+import shutil
+import stat
+import subprocess
+import tempfile
+import time
 from typing import Callable, Literal, Mapping, Protocol
 
 from .contracts import canonical_digest
@@ -32,12 +40,14 @@ class WorkspaceHandle:
 
 @dataclass(frozen=True)
 class WorkspaceReleaseOutcome:
-    status: Literal["released", "already_absent"]
+    # "quarantined": the run directory moved to quarantine, it is kept for an operator decision.
+    status: Literal["released", "already_absent", "quarantined"]
 
     def __post_init__(self) -> None:
         if type(self.status) is not str or self.status not in {
             "released",
             "already_absent",
+            "quarantined",
         }:
             raise WorkspaceError("workspace_release_outcome")
 
@@ -428,3 +438,430 @@ class HostIsolationReport:
         if not userns_ok:
             reasons.append(f"userns:{userns_detail}")
         return cls("ready" if not reasons else "blocked", tuple(reasons), sandbox, id_mapper, egress)
+
+
+# --- Trusted brokers -------------------------------------------------------------------------
+# ``FakeWorkspaceBroker`` and ``FakeGitBroker`` above answer every request with "no evidence".
+# The classes below read the real file system and a real Git repository. They grant nothing on
+# their own: an attestation exists only after the artifact attestor capability has recorded it,
+# and a snapshot only when the workspace is a clean Git worktree whose result contains the input.
+
+
+MAX_DIFF_BYTES = 64 * 1024 * 1024
+MAX_DIFF_LINES = 1_000_000
+_GIT_ENVIRONMENT = {
+    "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
+    "GIT_CONFIG_NOSYSTEM": "1",
+    "GIT_CONFIG_GLOBAL": os.devnull,
+    "GIT_CONFIG_COUNT": "2",
+    "GIT_CONFIG_KEY_0": "core.hooksPath",
+    "GIT_CONFIG_VALUE_0": os.devnull,
+    "GIT_CONFIG_KEY_1": "core.fsmonitor",
+    "GIT_CONFIG_VALUE_1": "false",
+    "GIT_TERMINAL_PROMPT": "0",
+    "GIT_OPTIONAL_LOCKS": "0",
+    "LC_ALL": "C",
+    "TZ": "UTC",
+}
+_DIFF_ARGUMENTS = ("diff", "--no-ext-diff", "--no-textconv", "--full-index", "--binary")
+_READ_ONLY_OPERATIONS = frozenset({"status", "diff", "show"})
+MAX_PATH_BYTES = 65536
+MAX_INDEX_BYTES = 512 * 1024 * 1024
+MAX_INDEX_FILES = 8
+_PRIVATE_GIT_DIRECTORY = "getzilla-broker-git-"
+
+
+class ArtifactAttestationRecorder(Protocol):
+    """Capability boundary that persists an attestation; ``PostgresArtifactAttestationStore``."""
+
+    def record_artifact_attestation(
+        self, attestation: ArtifactAttestationV1
+    ) -> ArtifactAttestationV1 | ArtifactAttestationUnavailable: ...
+
+
+@dataclass(frozen=True)
+class _RegisteredWorkspace:
+    root: Path
+    policy: WorkspacePolicy
+    device: int
+    inode: int
+
+
+class TrustedWorkspaceBroker:
+    """Authorize paths of registered worktrees and attest the bytes of one artifact.
+
+    The broker holds no authority. It reads a file below a registered worktree, compares the bytes
+    with the request, and hands the result to the attestor capability. The durable record is the
+    decision of that capability and of the control plane.
+    """
+
+    def __init__(self, *, attestor: ArtifactAttestationRecorder | None = None) -> None:
+        self._attestor = attestor
+        self._workspaces: dict[WorkspaceHandle, _RegisteredWorkspace] = {}
+
+    def register(self, handle: WorkspaceHandle, policy: WorkspacePolicy, root: Path) -> None:
+        if handle in self._workspaces:
+            raise WorkspaceError("duplicate_workspace")
+        if policy.network_destinations:
+            raise WorkspaceError("network_forbidden")
+        given = Path(root)
+        try:
+            info = given.lstat()
+        except OSError as exc:
+            raise WorkspaceError("workspace_root_unavailable") from exc
+        # The root must be a real directory at the given path: no symbolic link in its place.
+        if not stat.S_ISDIR(info.st_mode) or given.resolve(strict=True) != given.absolute():
+            raise WorkspaceError("workspace_root_not_directory")
+        if info.st_uid != os.getuid() or info.st_mode & 0o022:
+            raise WorkspaceError("workspace_root_not_private")
+        self._workspaces[handle] = _RegisteredWorkspace(
+            given.absolute(), policy, info.st_dev, info.st_ino
+        )
+
+    def release(
+        self, handle: WorkspaceHandle, *, timeout_seconds: float
+    ) -> WorkspaceReleaseOutcome:
+        if (
+            isinstance(timeout_seconds, bool)
+            or not isinstance(timeout_seconds, (int, float))
+            or not 0 < timeout_seconds < 30
+        ):
+            raise WorkspaceError("workspace_release_timeout")
+        if self._workspaces.pop(handle, None) is None:
+            return WorkspaceReleaseOutcome("already_absent")
+        return WorkspaceReleaseOutcome("released")
+
+    def _workspace(self, handle: WorkspaceHandle) -> _RegisteredWorkspace:
+        try:
+            workspace = self._workspaces[handle]
+        except KeyError as exc:
+            raise WorkspaceError("unknown_workspace") from exc
+        try:
+            info = workspace.root.lstat()
+        except OSError as exc:
+            raise WorkspaceError("workspace_root_unavailable") from exc
+        # A replaced root (for example a symbolic link to another tree) is not the registered one.
+        if not stat.S_ISDIR(info.st_mode) or (info.st_dev, info.st_ino) != (workspace.device, workspace.inode):
+            raise WorkspaceError("workspace_root_changed")
+        return workspace
+
+    def _path(self, workspace: _RegisteredWorkspace, path: str) -> PurePosixPath:
+        candidate = PurePosixPath(path)
+        if candidate.is_absolute() or ".." in candidate.parts or str(candidate) != path:
+            raise WorkspaceError("path_escape")
+        if ".git" in candidate.parts:
+            raise WorkspaceError("git_boundary")
+        if not any(
+            candidate == PurePosixPath(root) or PurePosixPath(root) in candidate.parents
+            for root in workspace.policy.allowed_paths
+        ):
+            raise WorkspaceError("path_forbidden")
+        return candidate
+
+    def _open(self, workspace: _RegisteredWorkspace, candidate: PurePosixPath) -> int:
+        """Open the file through its directories and refuse every symbolic link on the way."""
+        directory = os.open(
+            workspace.root, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC | os.O_NOFOLLOW
+        )
+        try:
+            info = os.fstat(directory)
+            if (info.st_dev, info.st_ino) != (workspace.device, workspace.inode):
+                raise WorkspaceError("workspace_root_changed")
+            for part in candidate.parts[:-1]:
+                child = os.open(
+                    part,
+                    os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC,
+                    dir_fd=directory,
+                )
+                os.close(directory)
+                directory = child
+            # O_NONBLOCK keeps a replaced file (a named pipe) from blocking the broker.
+            return os.open(
+                candidate.parts[-1],
+                os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC | os.O_NONBLOCK,
+                dir_fd=directory,
+            )
+        finally:
+            os.close(directory)
+
+    def _matches(self, workspace: _RegisteredWorkspace, candidate: PurePosixPath,
+                 request: ArtifactAttestationRequest) -> bool | None:
+        """True when the bytes equal the request, False when they differ, None for no regular file."""
+        descriptor = self._open(workspace, candidate)
+        try:
+            info = os.fstat(descriptor)
+            if not stat.S_ISREG(info.st_mode):
+                return None
+            if info.st_size != request.size_bytes:
+                return False
+            digest = hashlib.sha256()
+            remaining = request.size_bytes
+            while remaining:
+                block = os.read(descriptor, min(1024 * 1024, remaining))
+                if not block:
+                    return False
+                digest.update(block)
+                remaining -= len(block)
+            # A file that grew between fstat and the read is not the requested artifact.
+            return not os.read(descriptor, 1) and digest.hexdigest() == request.sha256
+        finally:
+            os.close(descriptor)
+
+    def attest_artifact(
+        self, request: ArtifactAttestationRequest
+    ) -> ArtifactAttestationV1 | ArtifactAttestationUnavailable:
+        try:
+            request = ArtifactAttestationRequest.from_facts(request.to_dict())
+            workspace = self._workspace(
+                WorkspaceHandle(request.task_id, request.run_id, request.workspace_handle)
+            )
+            # The path policy is checked before any byte of the workspace is read.
+            candidate = self._path(workspace, request.path)
+        except WorkspaceError:
+            return ArtifactAttestationUnavailable(reason="artifact_request_refused")
+        try:
+            matched = self._matches(workspace, candidate, request)
+        except (OSError, WorkspaceError):
+            return ArtifactAttestationUnavailable(reason="artifact_unreadable")
+        if matched is None:
+            return ArtifactAttestationUnavailable(reason="artifact_unreadable")
+        if not matched:
+            return ArtifactAttestationUnavailable(reason="artifact_content_mismatch")
+        if self._attestor is None:
+            return ArtifactAttestationUnavailable(reason="artifact_attestor_unavailable")
+        attestation = ArtifactAttestationV1.from_facts(
+            {"contract_version": 1, **request.to_dict(), "source": "trusted_workspace_broker"}
+        )
+        try:
+            return self._attestor.record_artifact_attestation(attestation)
+        except Exception:
+            return ArtifactAttestationUnavailable(reason="artifact_attestor_unavailable")
+
+
+class TrustedGitBroker:
+    """Read-only Git operations of registered worktrees and a snapshot of a committed result."""
+
+    def __init__(self, workspace: TrustedWorkspaceBroker) -> None:
+        self.workspace = workspace
+
+    def perform(self, handle: WorkspaceHandle, operation: str) -> WorkspaceDecision:
+        self.workspace._workspace(handle)
+        if operation in {"push", "fetch", "remote", "pr", "merge", "tag"}:
+            raise WorkspaceError("external_git_forbidden")
+        if operation not in _READ_ONLY_OPERATIONS:
+            raise WorkspaceError("git_operation_forbidden")
+        return WorkspaceDecision(True, "allowed")
+
+    def _git(
+        self,
+        root: Path,
+        arguments: tuple[str, ...],
+        deadline: float,
+        budget: int = MAX_DIFF_BYTES,
+        environment: dict[str, str] | None = None,
+    ) -> bytes | None:
+        if deadline <= time.monotonic():
+            return None
+        try:
+            with subprocess.Popen(
+                ["git", "--no-optional-locks", "-C", str(root), *arguments],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.DEVNULL,
+                env=_GIT_ENVIRONMENT if environment is None else environment,
+            ) as process:
+                try:
+                    output = bytearray()
+                    with selectors.DefaultSelector() as selector:
+                        selector.register(process.stdout, selectors.EVENT_READ)
+                        while True:
+                            remaining = deadline - time.monotonic()
+                            if remaining <= 0 or not selector.select(remaining):
+                                return None
+                            chunk = os.read(process.stdout.fileno(), min(65536, budget + 1 - len(output)))
+                            if not chunk:
+                                break
+                            output.extend(chunk)
+                            if len(output) > budget:
+                                return None
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0 or process.wait(timeout=remaining) != 0:
+                        return None
+                    return bytes(output)
+                finally:
+                    if process.poll() is None:
+                        process.kill()
+        except (OSError, subprocess.TimeoutExpired):
+            return None
+
+    @staticmethod
+    def _copy_regular(origin: Path, target: Path, deadline: float, budget: int) -> int | None:
+        """Copy one file of the worker into the private directory; the budget that is left, or None.
+
+        The worker writes the directory. A link or a named pipe in place of a file must not lead the
+        broker out of the directory and must not hold it: the file opens without a link follow and
+        without a wait, must be a regular file, and is read in parts under the deadline and the budget.
+        """
+        descriptor = None
+        try:
+            descriptor = os.open(
+                origin,
+                os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+                | getattr(os, "O_CLOEXEC", 0),
+            )
+            before = os.fstat(descriptor)
+            if not stat.S_ISREG(before.st_mode) or before.st_size > budget:
+                return None
+            with os.fdopen(descriptor, "rb") as stream, open(target, "wb") as output:
+                descriptor = None
+                total = 0
+                while True:
+                    if deadline <= time.monotonic():
+                        return None
+                    part = stream.read(min(65536, budget - total + 1))
+                    if not part:
+                        break
+                    total += len(part)
+                    if total > budget:
+                        return None
+                    output.write(part)
+                after = os.fstat(stream.fileno())
+        except OSError:
+            return None
+        finally:
+            if descriptor is not None:
+                os.close(descriptor)
+        fields = ("st_dev", "st_ino", "st_size", "st_mtime_ns")
+        if any(getattr(before, name) != getattr(after, name) for name in fields) or total != after.st_size:
+            return None
+        return budget - total
+
+    def _private_git(self, root: Path, head: str, deadline: float) -> tuple[dict[str, str], str] | None:
+        """A Git directory that the broker owns for the reads of a snapshot, or None.
+
+        The worker owns the configuration of the worktree repository and can change it between two
+        reads. A program in it (a clean filter, fsmonitor) runs in "git status" and decides what
+        "clean" means. Git reads here only the configuration that this method writes. The result
+        commit, a copy of the index and the objects come from the worktree; nothing there is changed.
+        """
+        located = self._git(
+            root, ("rev-parse", "--git-path", "index", "--git-path", "objects"), deadline, budget=MAX_PATH_BYTES
+        )
+        if located is None or deadline <= time.monotonic():
+            return None
+        paths = located.decode("utf-8", "surrogateescape").splitlines()
+        if len(paths) != 2 or not all(paths):
+            return None
+        index, objects = (Path(path) if Path(path).is_absolute() else root / path for path in paths)
+        directory = Path(tempfile.mkdtemp(prefix=_PRIVATE_GIT_DIRECTORY))
+        try:
+            (directory / "refs").mkdir(mode=0o700)
+            (directory / "objects" / "info").mkdir(mode=0o700, parents=True)
+            (directory / "HEAD").write_text(head + "\n", encoding="ascii")
+            (directory / "config").write_text("[core]\n\tbare = false\n\tfsmonitor = false\n", encoding="ascii")
+            (directory / "objects" / "info" / "alternates").write_bytes(os.fsencode(objects) + b"\n")
+            # A split index refers to its shared parts by name; a shallow clone needs its boundary.
+            # One budget holds for all files together, and a file that is not there is not an error.
+            shared = sorted(index.parent.glob("sharedindex.*"))
+            copies = [(index, "index"), *((path, path.name) for path in shared)]
+            shallow = index.parent / "shallow"
+            if shallow.exists():
+                copies.append((shallow, "shallow"))
+            budget, ready = MAX_INDEX_BYTES, len(shared) <= MAX_INDEX_FILES
+            for origin, name in copies:
+                left = None if not ready else self._copy_regular(origin, directory / name, deadline, budget)
+                if left is None:
+                    ready = False
+                else:
+                    budget = left
+            if not ready:
+                shutil.rmtree(directory, ignore_errors=True)
+                return None
+        except (OSError, ValueError):
+            shutil.rmtree(directory, ignore_errors=True)
+            return None
+        return dict(_GIT_ENVIRONMENT, GIT_DIR=directory, GIT_WORK_TREE=str(root)), directory
+
+    def _snapshot_from(
+        self,
+        request: WorkspaceSnapshotRequest,
+        workspace_root: Path,
+        head: str,
+        environment: dict[str, str],
+        deadline: float,
+    ) -> WorkspaceSnapshotV1 | WorkspaceSnapshotUnavailable:
+        status = self._git(
+            workspace_root, ("status", "--porcelain=v1", "--untracked=normal"), deadline, environment=environment
+        )
+        if status is None:
+            return WorkspaceSnapshotUnavailable(reason="snapshot_git_unavailable")
+        # A result that is not committed cannot be evidenced by a commit.
+        if status.strip():
+            return WorkspaceSnapshotUnavailable(reason="snapshot_dirty_workspace")
+        contains = self._git(
+            workspace_root,
+            ("merge-base", "--is-ancestor", request.input_head_sha, head),
+            deadline,
+            environment=environment,
+        )
+        if contains is None:
+            return WorkspaceSnapshotUnavailable(reason="snapshot_input_not_ancestor")
+        diff = self._git(workspace_root, (*_DIFF_ARGUMENTS, request.input_head_sha, head), deadline, environment=environment)
+        if diff is None or len(diff) > MAX_DIFF_BYTES:
+            return WorkspaceSnapshotUnavailable(reason="snapshot_diff_unavailable")
+        lines = diff.count(b"\n") + (1 if diff and not diff.endswith(b"\n") else 0)
+        if lines > MAX_DIFF_LINES:
+            return WorkspaceSnapshotUnavailable(reason="snapshot_diff_unavailable")
+        try:
+            return WorkspaceSnapshotV1.from_facts({
+                "contract_version": 1,
+                "repository_id": request.repository_id,
+                "workspace_handle": request.workspace_handle,
+                "input_head_sha": request.input_head_sha,
+                "result_head_sha": head,
+                "diff_digest": hashlib.sha256(diff).hexdigest(),
+                "diff_lines": lines,
+                "source": "trusted_git_broker",
+            })
+        except WorkspaceError:
+            return WorkspaceSnapshotUnavailable(reason="snapshot_request_refused")
+
+    def snapshot(
+        self,
+        request: WorkspaceSnapshotRequest | WorkspaceHandle,
+        *,
+        timeout_seconds: float,
+    ) -> WorkspaceSnapshotV1 | WorkspaceSnapshotUnavailable:
+        if (
+            isinstance(timeout_seconds, bool)
+            or not isinstance(timeout_seconds, (int, float))
+            or not 0 < timeout_seconds <= 5
+        ):
+            raise WorkspaceError("snapshot_timeout")
+        if isinstance(request, WorkspaceHandle):
+            try:
+                self.workspace._workspace(request)
+            except WorkspaceError:
+                return WorkspaceSnapshotUnavailable()
+            return WorkspaceSnapshotUnavailable()
+        try:
+            workspace = self.workspace._workspace(
+                WorkspaceHandle(request.task_id, request.run_id, request.workspace_handle)
+            )
+        except WorkspaceError:
+            return WorkspaceSnapshotUnavailable(reason="snapshot_workspace_refused")
+        deadline = time.monotonic() + timeout_seconds
+        root = workspace.root
+        result_head = self._git(root, ("rev-parse", "--verify", "HEAD^{commit}"), deadline)
+        if result_head is None or deadline <= time.monotonic():
+            return WorkspaceSnapshotUnavailable(reason="snapshot_git_unavailable")
+        head = result_head.decode("ascii", "strict").strip()
+        if not _HEX40.fullmatch(head):
+            return WorkspaceSnapshotUnavailable(reason="snapshot_git_unavailable")
+        private = self._private_git(root, head, deadline)
+        if private is None:
+            return WorkspaceSnapshotUnavailable(reason="snapshot_git_unavailable")
+        environment, directory = private
+        try:
+            return self._snapshot_from(request, root, head, environment, deadline)
+        finally:
+            shutil.rmtree(directory, ignore_errors=True)

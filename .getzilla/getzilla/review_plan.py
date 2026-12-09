@@ -139,8 +139,12 @@ def escalate_route(route: dict[str, object], risk: str, root: Path, *, force_ful
 
 RULE_PATH = '.getzilla/config/diff-risk-rules.json'
 DEFAULT_AUDITS = {
-    'security': {'minimum_risk': 'medium', 'rules': ['AUTH_PATH', 'MONEY_PATH', 'SECRET_PATH', 'CONTROL_PLANE', 'RISK_POLICY', 'ARCHITECTURE_SECRET_NODE']},
-    'data': {'minimum_risk': 'medium', 'rules': ['DATA_MIGRATION', 'DATA_SCHEMA', 'ARCHITECTURE_RESTRICTED_NODE']},
+    'security': {'minimum_risk': 'medium', 'rules': [
+        'AUTH_PATH', 'MONEY_PATH', 'SECRET_PATH', 'ARCHITECTURE_SECRET_NODE',
+        'ADMISSION', 'SPEND', 'GATE', 'CONTROL_PLANE', 'RISK_POLICY',
+        'SUPPLY_CHAIN', 'ISOLATION', 'POLICY_SOURCE',
+    ]},
+    'data': {'minimum_risk': 'medium', 'rules': ['DATA_MIGRATION', 'DATA_SCHEMA', 'ARCHITECTURE_RESTRICTED_NODE', 'DATA_STORE']},
     'release': {'minimum_risk': 'medium', 'rules': ['DEPENDENCY_OR_CI', 'RELEASE_PATH']},
 }
 _SHA = re.compile(r'[0-9a-f]{40}|[0-9a-f]{64}')

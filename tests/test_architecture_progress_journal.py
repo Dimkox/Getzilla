@@ -63,7 +63,7 @@ class ArchitectureProgressTests(unittest.TestCase):
 
     def test_actual_source_reads_parses_and_classifications_have_reconstructable_steps(self):
         root = self.fixture()
-        path, source = 'tests/owned.py', b'def owned(): return None\n'
+        path, source = '.getzilla/getzilla/owned.py', b'def owned(): return None\n'
         diff = SimpleNamespace(artifacts=[SimpleNamespace(path=path, status='added')])
         inventory = SimpleNamespace(tree=lambda _: ast.parse(source))
         empty = fitness._QueueResolutionCache((), (), {}, {})

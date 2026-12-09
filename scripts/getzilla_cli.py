@@ -59,7 +59,7 @@ COMMANDS: dict[str, tuple[str, str]] = {
     'trust': ('getzilla_trust.py', 'audit existing public source trust declarations offline'),
     'deploy': ('getzilla_deploy.py', 'prepare publish commands or observe a local package with preflight'),
     'harness': ('getzilla_harness.py', 'check or regenerate the selected agent harness files'),
-    'self-uninstall': ('getzilla_self_uninstall.py', 'preview machine installation paths with --dry-run'),
+    'self-uninstall': ('getzilla_self_uninstall.py', 'preview or remove this machine installation'),
     'setup-agent': ('getzilla_setup_agent.py', 'configure the coding agent and its models'),
     'install-into': ('install_into.py', 'install Getzilla into a project (--plan, --materialize-new)'),
     'components': ('getzilla_components.py', 'managed selection: status, add, remove agent:<name>, uninstall, adopt'),

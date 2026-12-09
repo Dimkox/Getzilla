@@ -97,13 +97,8 @@ jobs:
       - name: Exercise the real user installer and previous-stable project upgrade
         env:
           GETZILLA_GITHUB_METADATA_TOKEN: ${{ github.token }}
-        shell: python
-        run: |
-          import os, pathlib, subprocess, sys
-          cell = os.environ['GETZILLA_PLATFORM_CELL']
-          workspace = pathlib.Path(os.environ['RUNNER_TEMP']) / ('platform-' + cell)
-          sys.exit(subprocess.call([sys.executable, 'scripts/getzilla_platform_install.py',
-              '--cell', cell, '--workspace', str(workspace), '--head', os.environ['GETZILLA_EXPECTED_HEAD']]))
+        shell: bash
+        run: python -B scripts/getzilla_platform_installer_retry.py
       - name: Observe canonical public fixture startup on macOS
         if: ${{ always() && matrix.os == 'macos' }}
         shell: python
@@ -140,6 +135,17 @@ jobs:
           retention-days: 30
           if-no-files-found: error
 
+      - name: Retain first installer download timeout evidence
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: getzilla-installer-first-failure-${{ matrix.id }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: |
+            ${{ runner.temp }}/platform-${{ matrix.id }}-first-failure/result.json
+            ${{ runner.temp }}/platform-${{ matrix.id }}-first-failure/*.log
+          retention-days: 30
+          if-no-files-found: ignore
+
       - name: Retain canonical public fixture startup observations
         if: ${{ always() && matrix.os == 'macos' }}
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
@@ -166,10 +172,10 @@ jobs:
         uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
         with:
           python-version: "3.13"
-      - name: Download only this run and attempt's Linux platform observations
+      - name: Download Linux platform observations across attempts of this run
         uses: actions/download-artifact@634f93cb2916e3fdff6788551b99b062d0335ce0 # v5
         with:
-          pattern: getzilla-platform-linux-*-${{ github.run_id }}-${{ github.run_attempt }}
+          pattern: getzilla-platform-linux-*-${{ github.run_id }}-*
           path: ${{ runner.temp }}/platform-results
       - name: Require complete Linux native install and upgrade observations
         env:
@@ -181,7 +187,7 @@ jobs:
           results = pathlib.Path(os.environ['RUNNER_TEMP']) / 'platform-results'
           sys.exit(subprocess.call([sys.executable, 'scripts/getzilla_platform_install.py',
               '--aggregate', str(results), '--profile', 'linux', '--head', os.environ['GETZILLA_EXPECTED_HEAD'],
-              '--job-result', os.environ['GETZILLA_PLATFORM_JOB_RESULT']]))
+              '--all-attempts', '--job-result', os.environ['GETZILLA_PLATFORM_JOB_RESULT']]))
 
   linux-core:
     if: always()
@@ -633,8 +639,11 @@ jobs:
           for f in /etc/apt/sources.list.d/*; do if grep -q 'packages.microsoft.com' "$f"; then sudo rm -f "$f"; fi; done
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends bubblewrap
+<<<<<<< HEAD
           # Enable unprivileged user namespaces (required on ubuntu-24.04).
           sudo sysctl -w kernel.unprivileged_userns_clone=1
+=======
+>>>>>>> origin/main
           # Admit namespaces only for the distro-owned sandbox executable.
           sudo tee /etc/apparmor.d/bwrap >/dev/null <<'PROFILE'
           abi <abi/4.0>,
@@ -815,10 +824,10 @@ jobs:
         uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
         with:
           python-version: "3.13"
-      - name: Download only evidence from this run and attempt
+      - name: Download evidence across attempts of this run
         uses: actions/download-artifact@634f93cb2916e3fdff6788551b99b062d0335ce0 # v5
         with:
-          pattern: getzilla-*-evidence-${{ github.run_id }}-${{ github.run_attempt }}
+          pattern: getzilla-*-evidence-${{ github.run_id }}-*
           path: ${{ runner.temp }}/required-evidence
       - name: Require all jobs and bound evidence before the existing linux check passes
         if: always()
@@ -853,7 +862,9 @@ jobs:
       - name: Doctor
         run: python scripts/getzilla_doctor.py
       - name: Windows-ported tests
-        run: python -m unittest tests.test_fsx tests.test_install_scripts tests.test_workflow_sources tests.test_ci_gate tests.test_review_source tests.test_neutral_hooks tests.test_windows_snapshot_store tests.test_windows_hook_launchers tests.test_installer_cache_cleanup tests.test_installer_windows_current tests.test_installer_windows_nonadmin tests.test_managed_pyyaml tests.test_local_grants tests.test_workflow_baseline_fresh_install tests.test_updater_lock tests.test_native_lifecycle_ci tests.test_release_deadline tests.test_updater_progress tests.test_updater_output tests.test_github_metadata_boundary tests.test_execution_store.LateRegistryObservationTests
+        run: python -m unittest tests.test_fsx tests.test_install_scripts tests.test_workflow_sources tests.test_ci_gate tests.test_review_source tests.test_neutral_hooks tests.test_windows_machine_uninstall tests.test_machine_uninstall_preview tests.test_windows_snapshot_store tests.test_windows_hook_launchers tests.test_installer_cache_cleanup tests.test_installer_windows_current tests.test_installer_windows_nonadmin tests.test_managed_pyyaml tests.test_local_grants tests.test_workflow_baseline_fresh_install tests.test_updater_lock tests.test_native_lifecycle_ci tests.test_release_deadline tests.test_updater_progress tests.test_updater_output tests.test_github_metadata_boundary tests.test_execution_store.LateRegistryObservationTests tests.test_duplicates tests.test_installer_managed_npm.ManagedNpmTests.test_jscpd_windows_activation_publishes_probed_native_bytes tests.test_installer_software_join.SoftwareJoinTests.test_jscpd_qualified_latest_install_and_final_native_probe
+      - name: Native uninstall preservation fixtures
+        run: python -m unittest -v tests.test_machine_uninstall_e2e
       - name: Hooks and CLI smoke
         env:
           GETZILLA_SESSION_ID: ci
@@ -912,6 +923,7 @@ jobs:
           path: ${{ runner.temp }}/getzilla-evidence/
           retention-days: 30
           if-no-files-found: error
+<<<<<<< HEAD
 
   macos-install:
     runs-on: macos-latest
@@ -1111,3 +1123,5 @@ jobs:
           MACOS_RESULT: ${{ needs.macos-core.result }}
         run: test "$MACOS_INSTALL_RESULT" = success && test "$MACOS_RESULT" = success
 # Trigger workflow
+=======
+>>>>>>> origin/main

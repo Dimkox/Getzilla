@@ -48,8 +48,10 @@ _DATABASE_BINDINGS = (
 _DATABASE_CLASSES = {
     "test_decision_persistence_postgres.DecisionPersistencePostgresTests": "FACTORY_TEST_DATABASE_URL must name a disposable database",
     "test_execution_persistence_postgres.ExecutionPersistencePostgresTests": "FACTORY_TEST_DATABASE_URL must name a disposable database",
+    "test_pdf_provenance_postgres.PdfProvenancePostgresTests": "owned disposable PostgreSQL is required",
     "test_postgres_integration.PostgresFactoryTests": "FACTORY_TEST_DATABASE_URL must name a disposable database",
     "test_product_lifecycle_postgres.ProductLifecyclePostgresTests": "requires disposable Factory PostgreSQL",
+    "test_product_mission_report_postgres.ProductMissionReportPostgresTests": "requires disposable Factory PostgreSQL",
     "test_runtime_capability_postgres.RuntimeCapabilityPostgresTests": "FACTORY_TEST_DATABASE_URL must name a disposable database",
     "test_execution_persistence_postgres.FreshClusterArtifactAttestorMigrationTests": "FACTORY_FRESH_CLUSTER_DATABASE_URL must name an empty disposable PG17 cluster",
     "test_postgres_fixture_reset.FixtureResetPostgresTests": "requires exact disposable PostgreSQL",
@@ -58,6 +60,7 @@ _DATABASE_CLASSES = {
     "test_factory_stop.FactoryStopAuthorityTests": "requires bound disposable PostgreSQL",
     "test_factory_stop_migration.FactoryStopMigrationTests": "requires explicitly bound disposable PostgreSQL",
     "test_result_grade_postgres.ResultGradePostgresTests": "owned disposable PostgreSQL required",
+    "test_verification_runner_postgres.VerificationRunnerPostgresTests": "FACTORY_TEST_DATABASE_URL must name a disposable database",
 }
 _DATABASE_CASES = {
     "test_landing_failover_cli.UnixCallerTests.test_absent_primary_real_unix_secondary_lost_post_recovers_existing_winner":

@@ -155,7 +155,10 @@ def _read_response(opener, url, deadline, maximum):
 
 def _command():
     # The package initializer is physical in both file and lean ZIP installs.
-    bootstrap = ('import sys;sys.path.insert(0,sys.argv.pop(1));'
+    # macOS 26 adds __CF_USER_TEXT_ENCODING to a started process. The worker owns a closed environment,
+    # so the worker itself removes the variable before it loads any code.
+    bootstrap = ('import os;os.environ.pop("__CF_USER_TEXT_ENCODING",None);'
+                 'import sys;sys.path.insert(0,sys.argv.pop(1));'
                  'from getzilla.github_metadata import _worker_main;raise SystemExit(_worker_main())')
     return [sys.executable, '-I', '-S', '-B', '-c', bootstrap, str(Path(getzilla.__file__).resolve().parents[1])]
 

@@ -8,6 +8,7 @@ import uuid
 
 import httpx
 
+from .acceptance import DECISIONS
 from .settings import read_token_file
 
 
@@ -24,7 +25,7 @@ def _load(path: str) -> dict:
     return value
 
 
-def main(argv: list[str] | None = None) -> int:
+def main(argv: list[str] | None = None, *, worker_process=None) -> int:
     parser = argparse.ArgumentParser(prog="getzilla-factory")
     parser.add_argument("--socket", default="/run/getzilla-factory/control.sock")
     parser.add_argument("--token-file")
@@ -36,9 +37,14 @@ def main(argv: list[str] | None = None) -> int:
     local.add_argument('--runtime', required=True, type=Path)
     local.add_argument('--writer-command', required=True, help='JSON argv array for the explicitly selected client')
     local.add_argument('--check-command', action='append', required=True, help='JSON argv array; repeat for each check')
+    sub.add_parser("run-worker", help="run the trusted local Factory consumer in the foreground")
     sub.add_parser("health")
     intake = sub.add_parser("intake")
     intake.add_argument("file")
+    sub.add_parser("workflow-bindings", help="read the current workflow intake bindings as the worker")
+    publish = sub.add_parser("publish-workflow", help="publish the native workflow under an admitted product root")
+    publish.add_argument("task_id")
+    publish.add_argument("file", help="graph digest, authority digest, and the M0 authority of the nodes: an observation or an installed exception, as JSON")
     show = sub.add_parser("show")
     show.add_argument("task_id")
     listing = sub.add_parser("list")
@@ -51,6 +57,9 @@ def main(argv: list[str] | None = None) -> int:
     events.add_argument("task_id")
     events.add_argument("--limit", type=int, default=100)
     events.add_argument("--cursor", type=int)
+    report = sub.add_parser("product-report", help="read the product's task and attempt projection")
+    report.add_argument("task_id")
+    report.add_argument("--mission-attempts", action="store_true")
     cancel = sub.add_parser("cancel")
     cancel.add_argument("task_id")
     cancel.add_argument("reason")
@@ -65,6 +74,9 @@ def main(argv: list[str] | None = None) -> int:
     transition.add_argument(
         "target", choices=("analyzing", "implementing", "verifying", "reviewing")
     )
+    product = sub.add_parser("product-transition")
+    product.add_argument("file", help="Closed lifecycle command JSON for POST /v1/product-transitions")
+    product.add_argument("--idempotency-key", required=True)
     proposal = sub.add_parser("proposal")
     proposal.add_argument("grant_file")
     proposal.add_argument("outcome")
@@ -87,6 +99,14 @@ def main(argv: list[str] | None = None) -> int:
     unkill = sub.add_parser("unkill")
     unkill.add_argument("scope_key")
     unkill.add_argument("reason")
+    accept = sub.add_parser("accept-node", help="accept one workflow node through the semantic path")
+    accept.add_argument("task_id")
+    accept.add_argument("--coordinator-token-file", required=True)
+    accept.add_argument("--validator-token-file", required=True)
+    accept.add_argument("--adjudicator-token-file", required=True)
+    accept.add_argument("--validator-id", required=True, help="identifier of the validator actor")
+    accept.add_argument("--note-file", required=True, help="what the person saw in the result")
+    accept.add_argument("--decision", choices=DECISIONS, default="pass")
     reconcile = sub.add_parser("reconcile")
     reconcile.add_argument("--limit", type=int, default=100)
     args = parser.parse_args(argv)
@@ -110,6 +130,49 @@ def main(argv: list[str] | None = None) -> int:
                           'result_head_sha': result.result_head_sha, 'patch': str(result.patch),
                           'report': str(result.report), 'workspace': str(result.workspace)}, sort_keys=True))
         return 0 if result.status == 'checks_passed' else 1
+    if args.command == "run-worker":
+        from .settings import SettingsError
+        from .worker import WorkerProcess, run_worker_foreground
+        if worker_process is None:
+            # The regular worker: composed from the environment under operator custody, or refused.
+            from .launcher import LauncherError, worker_from_environment
+            try:
+                worker_process = worker_from_environment()
+            except (LauncherError, SettingsError) as exc:
+                parser.error(f"run-worker requires trusted worker composition from the environment: {exc}")
+        if not isinstance(worker_process, WorkerProcess):
+            parser.error("run-worker requires trusted worker composition")
+        return run_worker_foreground(worker_process)
+    if args.command == "accept-node":
+        from .acceptance import AcceptanceError, ROLES, accept_node, completed_result
+        tokens = {role: read_token_file(Path(getattr(args, f"{role}_token_file"))) for role in ROLES}
+        with httpx.Client(transport=httpx.HTTPTransport(uds=args.socket), base_url="http://factory.local",
+                          timeout=30.0) as client:
+            def call(role, method, path, body, step):
+                headers = {"Authorization": f"Bearer {tokens[role]}",
+                           "X-Correlation-ID": "acceptance-" + args.task_id[:8]}
+                if method == "POST":
+                    headers["Idempotency-Key"] = str(uuid.uuid5(key_namespace, step))
+                response = client.request(method, path, json=body, headers=headers)
+                if not response.is_success:
+                    raise AcceptanceError(f"{role} {path}: {response.status_code} {response.text[:300]}")
+                return response.json()
+            try:
+                results = call("coordinator", "GET", f"/v1/tasks/{args.task_id}/results", None, "results")
+                result = completed_result(results)
+                key_namespace = uuid.uuid5(
+                    uuid.NAMESPACE_URL,
+                    f"https://factory.local/acceptance/{args.task_id}/{result['workspace_result_digest']}/{args.decision}",
+                )
+                outcome = accept_node(
+                    call, task_id=args.task_id, results=[result],
+                    note=Path(args.note_file).read_text(encoding="utf-8"), validator_id=args.validator_id,
+                    decision=args.decision)
+            except AcceptanceError as exc:
+                print(f"accept-node: {exc}", file=sys.stderr)
+                return 2
+        print(json.dumps(outcome, sort_keys=True, separators=(",", ":")))
+        return 0 if outcome["decision"] == "pass" else 1
     if args.token_file is None:
         parser.error('--token-file is required for Factory service commands')
     token = read_token_file(Path(args.token_file))
@@ -124,6 +187,10 @@ def main(argv: list[str] | None = None) -> int:
             body = _load(args.file)
             headers["Idempotency-Key"] = body.get("request_id", key)
             response = client.post("/v1/tasks", headers=headers, json=body)
+        elif args.command == "workflow-bindings":
+            response = client.post("/v2/workflow/intake-bindings", headers=headers, json={})
+        elif args.command == "publish-workflow":
+            response = client.post(f"/v2/workflow/{args.task_id}/publish", headers=headers, json=_load(args.file))
         elif args.command == "show":
             response = client.get(f"/v1/tasks/{args.task_id}", headers=headers)
         elif args.command == "list":
@@ -138,6 +205,9 @@ def main(argv: list[str] | None = None) -> int:
             if args.cursor is not None:
                 params["cursor"] = args.cursor
             response = client.get(f"/v1/tasks/{args.task_id}/events", headers=headers, params=params)
+        elif args.command == "product-report":
+            response = client.get(f"/v1/tasks/{args.task_id}/product-report", headers=headers,
+                                  params={"mission_attempts": args.mission_attempts})
         elif args.command == "cancel":
             response = client.post(f"/v1/tasks/{args.task_id}/cancel", headers=headers, json={"reason": args.reason})
         elif args.command == "claim":
@@ -158,6 +228,9 @@ def main(argv: list[str] | None = None) -> int:
                 headers=headers,
                 json={"grant": _load(args.grant_file), "target": args.target},
             )
+        elif args.command == "product-transition":
+            headers["Idempotency-Key"] = args.idempotency_key
+            response = client.post("/v1/product-transitions", headers=headers, json=_load(args.file))
         elif args.command == "proposal":
             response = client.post(
                 "/v1/proposals", headers=headers, json={"grant": _load(args.grant_file), "outcome": args.outcome}

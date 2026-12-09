@@ -6,10 +6,11 @@ import json
 import math
 import re
 from dataclasses import asdict, dataclass, fields
+from datetime import datetime, timedelta
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Iterable, Mapping
 
-from .models import canonical_json, parse_datetime, require_digest, require_repository
+from .models import Job, canonical_json, parse_datetime, require_digest, require_repository
 
 if TYPE_CHECKING:
     from .operator_policy_file import OperatorPolicyFile
@@ -220,7 +221,7 @@ class _StandingDelegation:
     def parse(cls, raw: Any, repository: str) -> '_StandingDelegation':
         if not isinstance(raw, Mapping) or raw.keys() != {field.name for field in fields(cls)}:
             raise PolicyError('standing delegation requires exactly the supported fields')
-        token = r'[A-Za-z0-9._:-]{1,128}'
+        token = r'[A-Za-z0-9._:-]{1,128}'  # nosec B105  # Identifier and scope syntax pattern.
         for key, pattern in (('policy_id', token), ('scope', token), ('principal', r'[0-9a-f]{16}'),
                              ('base_sha', r'[0-9a-f]{40}'), ('head_sha', r'[0-9a-f]{40}')):
             if not isinstance(raw[key], str) or not re.fullmatch(pattern, raw[key]):
@@ -401,13 +402,34 @@ class Policy:
             return False
         return normalized == repository and repository.split('/', 1)[0] == self.owner_scope
 
-    def required_scopes(self, paths: Iterable[str]) -> set[str]:
+    def required_scopes(self, paths: Iterable[str], *, authority_source: str | None = None) -> set[str]:
         exact_paths = [_validated_repo_relative(path, label='changed path') for path in paths]
         scopes: set[str] = set()
         for rule in self.approval_rules:
-            if any(_glob_match(path, pattern) for path in exact_paths for pattern in rule.globs):
+            if (authority_source is None or rule.authority_source == authority_source) and any(
+                _glob_match(path, pattern) for path in exact_paths for pattern in rule.globs
+            ):
                 scopes.add(rule.scope)
         return scopes
+
+    def require_operator_review(self, job: Job, scopes: set[str], principal: str, now: datetime, *,
+                                issued_at: datetime | None = None) -> None:
+        issued_at = issued_at if issued_at is not None else now
+        if not scopes or self.digest != job.policy_digest:
+            raise PolicyError('job policy binding changed')
+        if not issued_at <= now < issued_at + timedelta(seconds=self.max_approval_ttl_seconds):
+            raise PolicyError('operator review grant expired')
+        expected = (job.repository, job.pr_number, job.base_sha, job.head_sha, 'review', principal)
+        matched = set()
+        for parent in self.standing_delegations:
+            actual = (parent.repository, parent.pr_number, parent.base_sha, parent.head_sha,
+                      parent.action, parent.principal)
+            if parent.scope in scopes and actual == expected and now < parse_datetime(parent.expires_at):
+                if parent.scope in matched:
+                    raise PolicyError('ambiguous exact parent')
+                matched.add(parent.scope)
+        if matched != scopes:
+            raise PolicyError('no unique active exact parent')
 
 
 @dataclass(frozen=True)

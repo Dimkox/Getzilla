@@ -135,6 +135,22 @@ class ImmutableSnapshotTests(unittest.TestCase):
                     (*base[:6], metadata, *base[7:]), task_id
                 )
 
+    def test_store_projects_the_old_mandatory_release_with_closed_metadata(self):
+        task_id = "00000000-0000-0000-0000-000000000001"
+        row = ("00000000-0000-0000-0000-000000000004", task_id, 1, "c" * 64, "worker-1")
+        metadata = {"target": "ready_for_human", "workspace_result_digest": "d" * 64}
+        event = PostgresFactoryStore._event_snapshot((*row, "released", metadata, True, NOW), task_id)
+        self.assertEqual(dict(event.metadata), {"target": "ready_for_human"})
+        self.assertEqual(metadata["workspace_result_digest"], "d" * 64)
+        for action, fields, mandatory in (
+            ("phase_transitioned", metadata, True),
+            ("released", metadata, False),
+            ("released", {**metadata, "workspace_result_digest": "invalid"}, True),
+            ("released", {**metadata, "unknown": "not reviewed"}, True),
+        ):
+            with self.subTest(action=action, fields=fields, mandatory=mandatory), self.assertRaises(ValueError):
+                PostgresFactoryStore._event_snapshot((*row, action, fields, mandatory, NOW), task_id)
+
 
 if __name__ == "__main__":
     unittest.main()

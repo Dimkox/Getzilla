@@ -1,7 +1,6 @@
 """Execute an explicitly configured, trusted local writer in its own Git worktree.
 
-This process engine does not grant Factory admission, OS confinement, model
-qualification or publication rights. Factory admission remains the caller's job.
+Factory admission, model qualification and publication remain with the caller.
 """
 from __future__ import annotations
 
@@ -11,13 +10,23 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import re
 import resource
 import signal
+import stat
 import subprocess
+import threading
 import time
+from typing import TYPE_CHECKING
 
+from ._payload_engine import PayloadError, redact
+from .contracts import canonical_digest
 from .execution_contracts import TaskPacketV1
 from .workspace import WorkspaceSnapshotV1
+
+if TYPE_CHECKING:
+    from .result_contracts import ResultEnvelopeV2
+    from .writer_confine import WriterConfine
 
 
 @dataclass(frozen=True)
@@ -29,11 +38,92 @@ class LocalWriterResult:
     patch: Path
     report: Path
     workspace: Path
+    run_identity: tuple[int, int]
+    # The exact failure of the check that failed the run: which command, its return code and a
+    # masked tail of its output. None for a run whose checks did not fail.
+    failure_detail: str | None = None
+
+
+# A failed check keeps a bounded, masked tail of its log: the exact error reaches the journal of the
+# worker and the report of the run, and the full output stays in the log of the phase until the
+# release of the run directory.
+MAX_CHECK_TAIL_BYTES = 8192
+MAX_FAILURE_DETAIL_CHARS = 2000
+_POSTGRES_URI = re.compile(r"(?i)\bpostgres(?:ql)?://[^\s'\"<>]+")
+_PATH_CANDIDATE = re.compile(r"/[^\s'\"<>]{1,1024}")
+_SENSITIVE_PATH = re.compile(
+    r"(?i).*?(?:token|secret|credential|password|passwd|id_rsa|\.ssh|\.netrc|\.aws|\.gnupg|\.kube).*")
+
+
+def _mask_secrets(value: str) -> str:
+    """Mask the database URIs and the secret-bearing paths of a check output.
+
+    The tail of a failed check leaves the run directory for the journal and the run report, so a
+    database URI and a path that names a token, a key or a credential leave as ``[REDACTED]``.
+    """
+    def replace_path(match: re.Match) -> str:
+        path = match.group(0)
+        if any(_SENSITIVE_PATH.fullmatch(segment) for segment in path.split("/") if segment):
+            return "[REDACTED]"
+        return path
+
+    return _PATH_CANDIDATE.sub(replace_path, _POSTGRES_URI.sub("[REDACTED]", value))
+
+
+def _mask_text(value: str) -> str:
+    """Apply the mask of the paths and the established payload redaction, or give nothing up."""
+    try:
+        return redact(_mask_secrets(value), MAX_CHECK_TAIL_BYTES)
+    except PayloadError:
+        return "[REDACTED]"
+
+
+def _failure_detail(index: int, failure: dict) -> str:
+    """One bounded line for the journal and the report: which command failed and what it printed."""
+    detail = f"check {index} ({' '.join(failure['command'])}) returned {failure['returncode']}"
+    tail = failure.get('tail') or ''
+    remaining = MAX_FAILURE_DETAIL_CHARS - len(detail) - len('; output:\n')
+    if tail and remaining > 0:
+        detail += '; output:\n' + tail[-remaining:]
+    return detail[:MAX_FAILURE_DETAIL_CHARS]
+
+
+class WriterStop:
+    """The stop request of one run from outside the writer: one reason, the first one wins.
+
+    The launcher requests ``lease_lost`` when the renewal of the lease fails, and the worker
+    requests ``cancelled`` when its own stop event is set. The deadline of the packet is not a
+    request from outside: it ends the run through the same group termination and is recorded
+    as the reason ``deadline``.
+    """
+
+    _REASONS = frozenset({'lease_lost', 'cancelled'})
+
+    def __init__(self):
+        self._event = threading.Event()
+        self._lock = threading.Lock()
+        self.reason: str | None = None
+
+    def request(self, reason: str) -> bool:
+        """Request the stop with one reason. A later request changes nothing."""
+        if reason not in self._REASONS:
+            raise ValueError('writer stop reason must be "lease_lost" or "cancelled"')
+        with self._lock:
+            if self._event.is_set():
+                return False
+            self.reason = reason
+            self._event.set()
+            return True
+
+    @property
+    def triggered(self) -> bool:
+        return self._event.is_set()
 
 
 class LocalWriter:
     def __init__(self, repository: Path, runtime: Path, command: tuple[str, ...],
-                 checks: tuple[tuple[str, ...], ...], *, tcp_connect_ports: tuple[int, ...] | None = None):
+                 checks: tuple[tuple[str, ...], ...], *, tcp_connect_ports: tuple[int, ...] | None = None,
+                 confine: WriterConfine | None = None, identity_extra: dict | None = None):
         if not command or not checks or any(not check for check in checks):
             raise ValueError('writer and verification commands are required')
         self.repository = Path(repository).resolve(strict=True)
@@ -44,6 +134,15 @@ class LocalWriter:
             from .local_network import validate_tcp_ports
             validate_tcp_ports(tcp_connect_ports)
         self.tcp_connect_ports = tcp_connect_ports
+        self.confine = confine
+        if identity_extra is not None:
+            try:
+                # The extra identity is hashed into the digest of the run: canonical JSON keeps it
+                # reproducible and refuses anything that JSON cannot hold.
+                identity_extra = json.loads(json.dumps(identity_extra, sort_keys=True))
+            except (TypeError, ValueError) as exc:
+                raise ValueError('writer identity extra must be canonical JSON') from exc
+        self.identity_extra = identity_extra
 
     @staticmethod
     def _git(root: Path, *args: str) -> bytes:
@@ -65,13 +164,20 @@ class LocalWriter:
             os.fsync(stream.fileno())
         os.replace(temporary, path)
 
-    def _process(self, command, workspace, run, phase, packet, deadline, input_file=None):
+    def _process(self, command, workspace, run, phase, packet, deadline, stop=None, input_file=None):
         if (not all(hasattr(os, name) for name in ('waitid', 'WNOWAIT', 'WEXITED', 'WNOHANG'))
                 or signal.getsignal(signal.SIGCHLD) != signal.SIG_DFL):
             raise ValueError('owned child wait identity is unavailable')
+        if stop is not None and stop.triggered:
+            # The run was stopped before this command could start: no process, no log.
+            return {'phase': phase, 'returncode': None, 'status': 'stopped', 'stop_reason': stop.reason}
         remaining = deadline - time.monotonic()
         if remaining <= 0:
-            return {'phase': phase, 'returncode': None, 'status': 'timeout'}
+            return {'phase': phase, 'returncode': None, 'status': 'timeout', 'stop_reason': 'deadline'}
+        if self.confine is not None:
+            from .writer_confine import WriterSpec
+
+            command = self.confine.command(WriterSpec(self.repository, workspace, run / 'home')) + command
         environment = {name: os.environ[name] for name in packet.capability_policy.environment_names
                        if name in {'PATH', 'LANG', 'LC_ALL', 'TZ'} and name in os.environ}
         environment.update(PATH=environment.get('PATH', os.defpath), HOME=str(run / 'home'),
@@ -89,12 +195,27 @@ class LocalWriter:
             child = subprocess.Popen(command, cwd=workspace, env=environment,
                                      stdin=input_file or subprocess.DEVNULL,
                                      stdout=output, stderr=subprocess.STDOUT,
-                                     start_new_session=True, close_fds=True, preexec_fn=child_limits)
+                                     start_new_session=True, close_fds=True, pass_fds=(),
+                                     preexec_fn=child_limits)
             status = 'completed'
-            try:
-                code = child.wait(timeout=remaining)
-            except subprocess.TimeoutExpired:
-                status = 'timeout'
+            stop_reason = None
+            while True:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    status = 'timeout'
+                    stop_reason = 'deadline'
+                    break
+                try:
+                    code = child.wait(timeout=min(0.05, remaining))
+                    break
+                except subprocess.TimeoutExpired:
+                    if stop is not None and stop.triggered:
+                        # An outside stop ends the wait: the same group termination as a deadline
+                        # follows, so a stopped run leaves no live descendant behind.
+                        status = 'stopped'
+                        stop_reason = stop.reason
+                        break
+            if status != 'completed':
                 # The timed-out leader remains our unreaped child. WNOWAIT
                 # retains its PID through the final group signal, including
                 # when TERM already made it a zombie. A foreign reaper fails
@@ -113,14 +234,51 @@ class LocalWriter:
                     pass
                 # Reap only after the last signal to the owned group.
                 code = child.wait()
-        return {'phase': phase, 'returncode': code, 'status': status,
-                'log': log.name, 'log_sha256': hashlib.sha256(log.read_bytes()).hexdigest()}
+        result = {'phase': phase, 'returncode': code, 'status': status,
+                  'log': log.name, 'log_sha256': hashlib.sha256(log.read_bytes()).hexdigest()}
+        if stop_reason is not None:
+            result['stop_reason'] = stop_reason
+        return result
 
-    def run(self, packet: TaskPacketV1, prompt: str) -> LocalWriterResult:
+    @staticmethod
+    def _check_failure(run: Path, index: int, command: tuple, invocation: dict) -> dict:
+        """The exact failure of one check: the command, its return code and a masked tail of its log.
+
+        The report keeps a bounded tail; the full output stays in the log of the phase until the run
+        directory is released. A database URI and a secret-bearing path are masked before anything
+        leaves the run directory.
+        """
+        record = {'command': [_mask_text(part) for part in command],
+                  'returncode': invocation['returncode']}
+        if invocation['status'] != 'completed':
+            record['status'] = invocation['status']
+            return record
+        try:
+            raw = (run / invocation['log']).read_bytes()
+        except (OSError, KeyError):
+            record['tail'] = ''
+            return record
+        tail = raw[-MAX_CHECK_TAIL_BYTES:].decode('utf-8', 'replace')
+        record['tail'] = _mask_text(tail)
+        return record
+
+    def run(self, packet: TaskPacketV1, prompt: str, stop: WriterStop | None = None,
+            parent_results: tuple[dict, ...] = ()) -> LocalWriterResult:
+        """Run the writer for one packet.
+
+        ``parent_results`` carries the exact task and run of the accepted results behind the node,
+        as the acceptance proof of the store names them. The writer command reads them from the task
+        file of the run: the result ref of that run and no other satisfies the node, never a fresher
+        run of the same parent task and never the ref of a preflight.
+        """
         if os.name != 'posix' or packet.role != 'writer':
             raise ValueError('a Linux/POSIX writer packet is required')
         if not prompt or len(prompt.encode()) > 262144:
             raise ValueError('task prompt must contain at most 256 KiB')
+        if not isinstance(parent_results, tuple) or any(
+                not isinstance(item, dict) or set(item) != {'task_id', 'run_id', 'fence', 'result_digest'}
+                for item in parent_results):
+            raise ValueError('parent results must name the task, the run, the fence and the result digest')
         expected = packet.authority.exact_head_sha
         if self._git(self.repository, 'rev-parse', expected + '^{commit}').decode().strip() != expected:
             raise ValueError('packet source commit unavailable')
@@ -128,10 +286,19 @@ class LocalWriter:
         command_identity = [self.command, self.checks]
         if self.tcp_connect_ports is not None:
             command_identity.append({'tcp_connect_ports': self.tcp_connect_ports})
+        if self.confine is not None:
+            command_identity.append({'writer_confine': self.confine.identity})
+        if self.identity_extra is not None:
+            # The proof of a run of a model writer keeps the identity of its client and model.
+            command_identity.append(self.identity_extra)
         command_digest = hashlib.sha256(json.dumps(command_identity).encode()).hexdigest()
         self.runtime.mkdir(mode=0o700, parents=True, exist_ok=True)
         run = self.runtime / identity
         run.mkdir(mode=0o700, exist_ok=True)
+        run_info = run.lstat()
+        if not stat.S_ISDIR(run_info.st_mode) or run_info.st_uid != os.geteuid() or run_info.st_mode & 0o022:
+            raise ValueError('local writer run directory is not private')
+        run_identity = (run_info.st_dev, run_info.st_ino)
         lock = os.open(run / 'lock', os.O_RDWR | os.O_CREAT, 0o600)
         try:
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -143,26 +310,51 @@ class LocalWriter:
                         or saved['command_digest'] != command_digest):
                     raise ValueError('run identity already belongs to another task input')
                 return LocalWriterResult(saved['status'], packet.packet_digest, expected,
-                                         saved['result_head_sha'], patch, report, workspace)
+                                         saved['result_head_sha'], patch, report, workspace, run_identity,
+                                         saved.get('failure_detail'))
             if workspace.exists():
                 raise ValueError('interrupted run requires recovery; not executing twice')
             deadline = time.monotonic() + packet.limits.wall_seconds
             self._git(self.repository, 'worktree', 'add', '--detach', str(workspace), expected)
             (run / 'home').mkdir(mode=0o700)
             task = run / 'task.json'
-            self._save(task, {'packet': packet.to_dict(), 'prompt': prompt})
+            self._save(task, {'packet': packet.to_dict(), 'prompt': prompt,
+                              'parent_results': list(parent_results)})
             with task.open('rb') as source:
-                invocation = self._process(self.command, workspace, run, 'writer', packet, deadline, source)
+                invocation = self._process(self.command, workspace, run, 'writer', packet, deadline, stop, source)
             checks = []
             status = 'writer_failed'
-            if invocation['returncode'] == 0 and invocation['status'] == 'completed':
+            failure_detail = None
+            if invocation['status'] == 'stopped':
+                status = 'stopped'
+            elif invocation['returncode'] == 0 and invocation['status'] == 'completed':
                 status = 'checks_passed'
                 for index, command in enumerate(self.checks):
-                    result = self._process(command, workspace, run, 'check-' + str(index), packet, deadline)
+                    result = self._process(command, workspace, run, 'check-' + str(index), packet, deadline, stop)
                     checks.append(result)
+                    if result['status'] == 'stopped':
+                        status = 'stopped'
+                        break
                     if result['returncode'] != 0 or result['status'] != 'completed':
                         status = 'checks_failed'
+                        failure = self._check_failure(run, index, command, result)
+                        result['failure'] = failure
+                        failure_detail = _failure_detail(index, failure)
                         break
+            stop_reason = invocation.get('stop_reason')
+            if stop_reason is None:
+                stop_reason = next((item['stop_reason'] for item in checks if item.get('stop_reason')), None)
+            if status == 'stopped':
+                # A stopped run holds partial work and no result: the reason is the report, and the
+                # worktree stays in place for the quarantine that the caller performs. No patch file
+                # is written: a stopped run offers no result.
+                self._save(report, {'status': status, 'stop_reason': stop_reason,
+                                    'packet_digest': packet.packet_digest, 'command_digest': command_digest,
+                                    'prompt_sha256': hashlib.sha256(prompt.encode()).hexdigest(),
+                                    'input_head_sha': expected, 'result_head_sha': expected,
+                                    'writer': invocation, 'checks': checks})
+                return LocalWriterResult(status, packet.packet_digest, expected, expected,
+                                         patch, report, workspace, run_identity)
             self._git(workspace, 'add', '-A')
             names = self._git(workspace, 'diff', '--cached', '--name-only', '-z').decode().split('\0')
             allowed = packet.capability_policy.allowed_paths
@@ -188,13 +380,137 @@ class LocalWriter:
                 'result_head_sha': result_head, 'diff_digest': hashlib.sha256(diff).hexdigest(),
                 'diff_lines': len(diff.splitlines()), 'source': 'trusted_git_broker',
             })
-            self._save(report, {'status': status, 'qualification': 'review_required',
-                                'packet_digest': packet.packet_digest,
-                                'command_digest': command_digest,
-                                'prompt_sha256': hashlib.sha256(prompt.encode()).hexdigest(),
-                                'input_head_sha': expected, 'result_head_sha': result_head,
-                                'writer': invocation, 'checks': checks,
-                                'workspace_snapshot': snapshot.to_dict()})
-            return LocalWriterResult(status, packet.packet_digest, expected, result_head, patch, report, workspace)
+            saved = {'status': status, 'qualification': 'review_required',
+                     'packet_digest': packet.packet_digest,
+                     'command_digest': command_digest,
+                     'prompt_sha256': hashlib.sha256(prompt.encode()).hexdigest(),
+                     'input_head_sha': expected, 'result_head_sha': result_head,
+                     'writer': invocation, 'checks': checks,
+                     'workspace_snapshot': snapshot.to_dict()}
+            if stop_reason is not None:
+                saved['stop_reason'] = stop_reason
+            if failure_detail is not None:
+                saved['failure_detail'] = failure_detail
+            self._save(report, saved)
+            return LocalWriterResult(
+                status, packet.packet_digest, expected, result_head, patch, report, workspace, run_identity,
+                failure_detail,
+            )
         finally:
             os.close(lock)
+
+
+# --- Result envelope of a local writer run -----------------------------------------------------
+LOCAL_WRITER_SOURCE_OPERATION = "local_writer"
+MAX_LOCAL_RESULT_FILE_BYTES = 8 * 1024 * 1024
+
+
+def _file_facts(directory: int, name: str) -> dict[str, object]:
+    """Digest and size of one result file. The content itself never enters the envelope."""
+    limit = MAX_LOCAL_RESULT_FILE_BYTES
+    digest = hashlib.sha256()
+    size = 0
+    descriptor = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=directory)
+    with os.fdopen(descriptor, "rb") as source:
+        before = os.fstat(source.fileno())
+        if not stat.S_ISREG(before.st_mode) or before.st_uid != os.geteuid() or before.st_nlink != 1:
+            raise ValueError("local writer result must be an owned regular file")
+        if before.st_size > limit:
+            raise ValueError("local writer result file is too large to envelope")
+        while True:
+            block = source.read(1024 * 1024)
+            if not block:
+                break
+            size += len(block)
+            if size > limit:
+                raise ValueError("local writer result file is too large to envelope")
+            digest.update(block)
+        after = os.fstat(source.fileno())
+        if size != before.st_size or (before.st_size, before.st_mtime_ns, before.st_ctime_ns) != (
+            after.st_size, after.st_mtime_ns, after.st_ctime_ns
+        ):
+            raise ValueError("local writer result file changed during reading")
+    return {"sha256": digest.hexdigest(), "bytes": size}
+
+
+def local_result_envelope(
+    result: LocalWriterResult,
+    *,
+    repository_id: str,
+    task_id: str,
+    run_id: str,
+    fence: int,
+    packet_digest: str,
+    attempt_id: str,
+    policy_version: str,
+    run_packet_digest: str | None = None,
+) -> ResultEnvelopeV2:
+    """Build the result envelope of one ``LocalWriter`` run for ``POST /v1/result-admissions``.
+
+    The envelope carries no path and no file content. Its payload holds the digests and sizes of the
+    patch and of the report, and the input and result commits. A run whose checks did not pass is
+    reported as ``rejected`` without a payload, as the result contract requires. The envelope is
+    only a request: admission stays the decision of the service and of the store.
+
+    A run carries two packet digests. The store binds the envelope to the packet of the lease of the
+    run (``run_packet_digest``); the payload names the execution packet that the writer ran.
+    """
+    from .result_contracts import ResultEnvelopeV2
+
+    if result.packet_digest != packet_digest:
+        raise ValueError("local writer result belongs to another packet")
+    if run_packet_digest is not None and not re.fullmatch(r"[0-9a-f]{64}", run_packet_digest):
+        raise ValueError("run packet digest must be a sha256 digest")
+    passed = result.status == "checks_passed"
+    reason = result.status if re.fullmatch(r"[a-z][a-z0-9_]{0,63}", result.status) else "local_writer_failed"
+    root = result.workspace.parent
+    if not root.is_absolute() or any(
+        path.parent != root or path.name in {"", ".", ".."} for path in (result.patch, result.report)
+    ):
+        raise ValueError("local writer results must be inside the run directory")
+    directory = os.open(root, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        info = os.fstat(directory)
+        if (info.st_dev, info.st_ino) != result.run_identity:
+            raise ValueError("local writer run directory identity changed")
+        if info.st_uid != os.geteuid() or info.st_mode & 0o022:
+            raise ValueError("local writer result directory is not private")
+        report_facts = _file_facts(directory, result.report.name)
+        patch_facts = _file_facts(directory, result.patch.name) if passed else None
+    finally:
+        os.close(directory)
+    payload = None
+    if passed:
+        payload = json.dumps(
+            {
+                "input_head_sha": result.input_head_sha,
+                "packet_digest": packet_digest,
+                "patch": patch_facts,
+                "report": report_facts,
+                "result_head_sha": result.result_head_sha,
+                "status": result.status,
+            },
+            sort_keys=True,
+            separators=(",", ":"),
+        )
+    return ResultEnvelopeV2.from_dict(
+        {
+            "schema_version": 2,
+            "channel": "external_cli",
+            "content_type": "application/json",
+            "outcome": "allow" if passed else "rejected",
+            "reason_code": reason,
+            "completeness": "complete" if passed else "missing",
+            "policy_version": policy_version,
+            "sanitized_payload": payload,
+            "sanitized_payload_digest": canonical_digest(payload),
+            "repository_id": repository_id,
+            "task_id": task_id,
+            "run_id": run_id,
+            "fence": fence,
+            "packet_digest": packet_digest if run_packet_digest is None else run_packet_digest,
+            "attempt_id": attempt_id,
+            "source_operation": LOCAL_WRITER_SOURCE_OPERATION,
+            "source_digest": report_facts["sha256"],
+        }
+    )

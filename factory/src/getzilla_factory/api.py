@@ -861,6 +861,15 @@ def create_app(
             raise HTTPException(422, "invalid cursor") from exc
         return JSONResponse(_json(result))
 
+    @app.get("/v1/tasks/{task_id}/results", tags=["tasks"], operation_id="listTaskResults")
+    def list_task_results(task_id: str, authorization: str | None = Header(None)):
+        actor = authenticator.authenticate(authorization, "task:read")
+        task_id = _uuid(task_id, "task_id")
+        try:
+            return JSONResponse(_json(service.list_task_results(task_id, actor=actor)))
+        except KeyError:
+            raise HTTPException(404, "task not found")
+
     @app.get("/v1/tasks/{task_id}/events", tags=["tasks"])
     def list_task_events(
         task_id: str,
@@ -935,6 +944,16 @@ def create_app(
         actor = authenticator.authenticate(authorization, "task:execute")
         _closed(payload, set())
         return _json(service.workflow_intake_bindings(actor=actor))
+
+    @app.post("/v2/workflow/{task_id}/publish", tags=["execution"], operation_id="publishRootWorkflow")
+    def publish_root_workflow(task_id: str, payload: dict, authorization: str | None = Header(None)):
+        actor = authenticator.authenticate(authorization, "task:submit")
+        payload = _closed(payload, {"graph_digest", "authority_digest", "m0_authority"})
+        return _json(service.publish_root_workflow(
+            _uuid(task_id, "task_id"), _digest(payload["graph_digest"], "graph_digest"),
+            _digest(payload["authority_digest"], "authority_digest"), payload["m0_authority"],
+            actor=actor, now=datetime.now(timezone.utc),
+        ))
 
     @app.post("/v2/workflow/ready", tags=["execution"], operation_id="getWorkflowReady")
     def workflow_ready(payload: dict, authorization: str | None = Header(None)):
@@ -1202,6 +1221,42 @@ def create_app(
             _json(service.heartbeat(_grant(payload), actor=actor, now=datetime.now(timezone.utc), idempotency_key=key, correlation_id=correlation)),
             headers={"X-Correlation-ID": correlation},
         )
+
+    def product_transition(
+        payload: dict, authorization: str | None = Header(None),
+        idempotency_key: str | None = Header(None), x_correlation_id: str | None = Header(None),
+    ):
+        actor = authenticator.authenticate(authorization, "task:release")
+        key = _command_key(idempotency_key)
+        correlation = _request_id(x_correlation_id, "X-Correlation-ID")
+        payload = _closed(payload, {"grant", "kind", "expected_revision", "evidence_ref"})
+        result = service.record_product_transition(
+            _grant(payload["grant"]), actor=actor, idempotency_key=key, kind=_text(payload["kind"], "kind"),
+            expected_revision=_integer(payload["expected_revision"], "expected_revision", 0, 2**63 - 1),
+            evidence_ref=_text(payload["evidence_ref"], "evidence_ref", maximum=256),
+        )
+        return JSONResponse(dict(status=result["phase"], revision=result["revision"],
+                                 remaining_budget=result["remaining_budget"]),
+                            headers={"X-Correlation-ID": correlation})
+
+    if getattr(service, "product_scope", None):
+        app.post("/v1/product-transitions", tags=["worker"], operation_id="recordProductTransition")(product_transition)
+
+        @app.get("/v1/tasks/{task_id}/product-report", tags=["tasks"], operation_id="productReport")
+        def product_report(
+            task_id: str, attempt_details: bool = False, phase_timing: bool = False,
+            mission_attempts: bool = False, provider_usage: bool = False,
+            authorization: str | None = Header(None),
+        ):
+            actor = authenticator.authenticate(authorization, "task:read")
+            try:
+                report = service.product_report(
+                    _uuid(task_id, "task_id"), actor=actor, attempt_details=attempt_details,
+                    phase_timing=phase_timing, mission_attempts=mission_attempts, provider_usage=provider_usage,
+                )
+            except KeyError:
+                raise HTTPException(404, "product not found")
+            return JSONResponse(report)
 
     @app.post("/v1/transitions", tags=["worker"])
     def transition_phase(

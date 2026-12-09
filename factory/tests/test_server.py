@@ -8,6 +8,7 @@ import threading
 import time
 import unittest
 from unittest.mock import Mock, patch
+from uuid import uuid4
 
 import httpx
 import uvicorn
@@ -315,6 +316,19 @@ class ServerTests(unittest.TestCase):
                         )
                     load.assert_not_called()
 
+    def test_t03_bootstrap_refuses_generic_runtime_login(self):
+        settings = FactorySettings(
+            "postgresql://runtime", Path("/run/factory.sock"), Path("/run/actors.json")
+        )
+        with (
+            patch("getzilla_factory.server._runtime_readiness", return_value={"session_user": "generic"}),
+            patch("getzilla_factory.server.load_actors") as load,
+            self.assertRaises(ServerError) as error,
+        ):
+            build_app(settings, t03_pdf_bytes=b"%PDF-1.7", t03_session_id=uuid4())
+        self.assertIn("dedicated Claw runtime login", str(error.exception.__cause__))
+        load.assert_not_called()
+
     def test_build_app_has_no_fallback_for_trusted_execution_dependencies(self):
         settings = FactorySettings(
             "postgresql://runtime",
@@ -394,6 +408,66 @@ class ServerTests(unittest.TestCase):
             landing_service=landing,
         )
         uvicorn_server.return_value.run.assert_called_once_with(sockets=[listener])
+
+    def test_main_serves_explicit_worker_without_opening_control_socket(self):
+        from getzilla_factory import server
+
+        settings = Mock()
+        compose_worker = Mock()
+        worker_store = Mock()
+        worker = Mock()
+        app = Mock()
+        app.state.worker_process = worker
+        app.state.owned_access_runtime = None
+        app.state.owned_landing_runtime = None
+        with (
+            patch.object(server.FactorySettings, "from_environment", return_value=settings),
+            patch.object(server, "build_app", return_value=app) as build,
+            patch.object(server, "prepare_unix_socket") as socket_open,
+            patch.object(server, "run_worker_foreground", create=True, return_value=0) as run,
+        ):
+            self.assertEqual(server.main(worker_factory=compose_worker, worker_store=worker_store), 0)
+        self.assertIs(build.call_args.kwargs["worker_factory"], compose_worker)
+        self.assertIs(build.call_args.kwargs["worker_store"], worker_store)
+        run.assert_called_once_with(worker)
+        socket_open.assert_not_called()
+
+    def test_worker_cli_refuses_missing_trusted_composition(self):
+        from contextlib import redirect_stderr
+        from io import StringIO
+        from getzilla_factory import cli
+        with redirect_stderr(StringIO()) as output, self.assertRaises(SystemExit) as failure:
+            cli.main(["run-worker"])
+        self.assertEqual(failure.exception.code, 2)
+        self.assertIn("requires trusted worker composition", output.getvalue())
+
+    def test_worker_cli_runs_only_the_explicit_process(self):
+        from getzilla_factory import cli
+        from getzilla_factory.worker import WorkerProcess
+
+        worker = Mock(spec=WorkerProcess)
+        with patch("getzilla_factory.worker.run_worker_foreground", return_value=0) as run:
+            self.assertEqual(cli.main(["run-worker"], worker_process=worker), 0)
+        run.assert_called_once_with(worker)
+
+    def test_worker_composition_refuses_disabled_execution(self):
+        settings = FactorySettings("postgresql://runtime", Path("/run/factory.sock"), Path("/run/actors.json"))
+        factory = Mock()
+        with self.assertRaisesRegex(ServerError, "worker composition requires execution support"):
+            build_app(settings, worker_factory=factory)
+        factory.assert_not_called()
+
+    def test_worker_composition_refuses_unbound_runtime_store(self):
+        from getzilla_factory.store import PostgresFactoryStore
+
+        settings = FactorySettings(
+            "postgresql://runtime", Path("/run/factory.sock"), Path("/run/actors.json"), execution_enabled=True,
+        )
+        worker_store = PostgresFactoryStore(settings.database_url)
+        factory = Mock()
+        with self.assertRaisesRegex(ServerError, "worker requires a workflow-bound runtime store"):
+            build_app(settings, worker_factory=factory, worker_store=worker_store)
+        factory.assert_not_called()
 
     def test_settings_require_separate_runtime_and_attestor_urls(self):
         base = {

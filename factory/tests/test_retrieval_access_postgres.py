@@ -5,6 +5,7 @@ import unittest
 from contextlib import contextmanager
 
 from factory.tests import test_access_release_postgres as access_fixture
+from factory.tests.gzdev290_probe import trace_retirement_case
 from factory.tests.test_postgres_integration import DATABASE_URL
 from getzilla.native_access import NativeAccessBroker, NativeAccessError, RegisteredQuery
 from getzilla_factory.access_release import AccessReleaseService, LocalSourceAdapter
@@ -46,7 +47,7 @@ class RetrievalAccessPostgresTests(unittest.TestCase):
     setUp = access_fixture.AccessReleasePostgresTests.setUp
     revoke = access_fixture.AccessReleasePostgresTests.revoke
 
-    def composition(self, client=None, *, profile='factory.local-retrieval162/v1', receiver=None):
+    def composition(self, client=None, *, profile='factory.local-retrieval162/v1', receiver=None, window=2):
         raw = b'def choose_key(value):\n    return "OWNED_AUTHORIZED_RESULT"\n'
         self.source.write_bytes(raw)
         self.source.chmod(0o600)
@@ -66,12 +67,12 @@ class RetrievalAccessPostgresTests(unittest.TestCase):
         query = RegisteredQuery('factory.retrieval162/v1', ('current-destination',),
             {'query': 'choose_key', 'destination_id': 'private-a', 'token_budget': 2048})
         import time
-        cut = broker.load_authorized_cut(handle, query, absolute_deadline=time.monotonic() + 2)
+        cut = broker.load_authorized_cut(handle, query, absolute_deadline=time.monotonic() + window)
         reference = broker.prepare_owned_response(handle, 'factory.retrieval162/v1', cut,
-            'private-a', absolute_deadline=time.monotonic() + 2)
+            'private-a', absolute_deadline=time.monotonic() + window)
         return service, broker, handle, reference
 
-    def owned_composition(self, *, profile='factory.local-retrieval162/v1'):
+    def owned_composition(self, *, profile='factory.local-retrieval162/v1', window=2):
         from getzilla_factory.retrieval_receiver import OwnedRetrievalReceiver
         from getzilla_factory.result_dispatch import UdsResultHandoffClient
         path = self.source.parent / 'retention.sock'
@@ -86,7 +87,7 @@ class RetrievalAccessPostgresTests(unittest.TestCase):
         self.addCleanup(receiver.close)
         client = UdsResultHandoffClient(path, 'synthetic-owned-retention-credential', timeout_seconds=.5)
         return receiver, client, self.composition(client, profile=profile,
-            receiver=None if profile == 'factory.local-retrieval162/v1' else receiver)
+            receiver=None if profile == 'factory.local-retrieval162/v1' else receiver, window=window)
 
     def operator(self):
         return self.auth.access_session('Bearer synthetic-owned-credential-operator', 'factory:access-admin')
@@ -156,13 +157,34 @@ class RetrievalAccessPostgresTests(unittest.TestCase):
         self.assertEqual(service.run_once(), 0)
 
     def test_owned_receiver_and_every_local_holder_drop_delivered_derivatives(self):
+        import sys
+        import time
+
         receiver, _client, (service, broker, handle, reference) = self.owned_composition()
         prepared = next(iter(service._prepared.values()))
         cut = broker._requests[handle].cut
         binding = broker._requests[handle].binding
         receiver.arm(service, prepared.identifier)
-        broker.admit_response(handle, reference)
-        self.assertEqual(service.run_once(), 1)
+        admission = broker.admit_response(handle, reference)
+        entry = service._queue._entries.get(prepared.identifier)
+        queue_deadline = entry.expires if entry is not None else None
+        capture_deadline = prepared.native_capture.deadline if prepared.native_capture is not None else None
+        started = time.monotonic()
+        dispatched = service.run_once()
+        if dispatched != 1:
+            elapsed = time.monotonic() - started
+            last_error = service.last_error
+            diagnostic = {
+                'queued': admission.status == 'queued',
+                'entry_present': entry is not None,
+                'queue_remaining_ms': round((queue_deadline - started) * 1000, 3) if queue_deadline is not None else 0,
+                'capture_remaining_ms': round((capture_deadline - started) * 1000, 3) if capture_deadline is not None else 0,
+                'elapsed_ms': round(elapsed * 1000, 3),
+                'dispatch_count': dispatched,
+                'last_error': last_error if last_error in ('AccessError', 'StoreUnavailable', None) else 'other',
+            }
+            print('GZDEV299_DISPATCH_DIAGNOSTIC', json.dumps(diagnostic), file=sys.stderr)
+        self.assertEqual(dispatched, 1)
         self.assertIn(b'OWNED_AUTHORIZED_RESULT', receiver._payload)
         self.revoke(deleted=True)
         outcome = service.retire_retrieval(self.operator(), prepared.envelope.record_digest, reason='source_deleted')
@@ -316,10 +338,17 @@ class RetrievalAccessPostgresTests(unittest.TestCase):
             self.assertEqual(outcome['recipient'], 'unknown')
             self.assertEqual(posts.call_count, 0)
 
+    @trace_retirement_case
     def test_retired_source_and_provenance_cannot_restore_payload_or_dispatch(self):
         import psycopg
+        from unittest.mock import patch
+        from getzilla import native_access
         from getzilla_factory.contracts import canonical_json
-        receiver, _client, (service, broker, handle, reference) = self.owned_composition()
+        # The subject is durable retirement immutability, not the native request window.
+        # tests/test_native_access.py owns window expiry with a controlled clock. On a loaded
+        # runner the real-time 2 s window can expire inside this setup chain (#680).
+        with patch.object(native_access, 'REQUEST_SECONDS', 30.0):
+            receiver, _client, (service, broker, handle, reference) = self.owned_composition(window=30)
         prepared = next(iter(service._prepared.values()))
         receiver.arm(service, prepared.identifier)
         broker.admit_response(handle, reference)

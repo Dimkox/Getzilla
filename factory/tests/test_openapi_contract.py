@@ -33,6 +33,10 @@ RESULT_ADMISSION_CONTRACT = (
     Path(__file__).resolve().parents[1]
     / "contracts/openapi/factory-result-admission.v1.json"
 )
+ACCEPTANCE_CONTRACT = (
+    Path(__file__).resolve().parents[1]
+    / "contracts/openapi/factory-acceptance.v1.json"
+)
 SUCCESSOR_CONTRACT = (
     Path(__file__).resolve().parents[1]
     / "contracts/openapi/factory-access-workflow.v1.json"
@@ -72,6 +76,10 @@ EXPECTED_CONTROL_OPERATIONS = {
 EXPECTED_RESULT_ADMISSION_OPERATIONS = {
     ("/v1/result-admissions", "post"): "admitResultEnvelope",
     ("/v1/tasks/{task_id}/result-admissions/{envelope_digest}", "get"): "getResultEnvelope",
+}
+EXPECTED_ACCEPTANCE_OPERATIONS = {
+    ("/v1/tasks/{task_id}/results", "get"): "listTaskResults",
+    ("/v2/workflow/{task_id}/publish", "post"): "publishRootWorkflow",
 }
 EXPECTED_SEMANTIC_OPERATIONS = {
     ("/v1/semantic/subjects", "post"): "publishSemanticSubject",
@@ -219,6 +227,9 @@ class CheckedOpenApiContractTests(unittest.TestCase):
             json.loads(path.read_text(encoding="utf-8"))
             for path in EXECUTION_CONTRACTS
         )
+        cls.acceptance_document = json.loads(
+            ACCEPTANCE_CONTRACT.read_text(encoding="utf-8")
+        )
         cls.landing_document = json.loads(
             LANDING_CONTRACT.read_text(encoding="utf-8")
         )
@@ -237,6 +248,10 @@ class CheckedOpenApiContractTests(unittest.TestCase):
         control_operations = dict(_operations(self.document))
         semantic_operations = dict(_operations(self.semantic_document))
         result_admission_operations = dict(_operations(self.result_admission_document))
+        self.assertEqual(
+            {key: value.get("operationId") for key, value in dict(_operations(self.acceptance_document)).items()},
+            EXPECTED_ACCEPTANCE_OPERATIONS,
+        )
         self.assertEqual(set(control_operations), set(EXPECTED_CONTROL_OPERATIONS))
         self.assertEqual(set(semantic_operations), set(EXPECTED_SEMANTIC_OPERATIONS))
         self.assertEqual(
@@ -281,6 +296,7 @@ class CheckedOpenApiContractTests(unittest.TestCase):
             set(EXPECTED_OPERATIONS).union(
                 set(EXPECTED_LANDING_OPERATIONS),
                 set(EXPECTED_RESULT_ADMISSION_OPERATIONS),
+                set(EXPECTED_ACCEPTANCE_OPERATIONS),
                 set(EXPECTED_SUCCESSOR_OPERATIONS),
                 *(set(items) for items in execution_operations)
             ),
@@ -294,7 +310,7 @@ class CheckedOpenApiContractTests(unittest.TestCase):
         self.assertEqual(runtime_ids, EXPECTED_SUCCESSOR_OPERATIONS)
         predecessor_ids = {value["operationId"] for document in (
             self.document, self.semantic_document, self.landing_document,
-            self.result_admission_document, *self.execution_documents
+            self.result_admission_document, self.acceptance_document, *self.execution_documents
         ) for value in dict(_operations(document)).values()}
         successor_ids = list(EXPECTED_SUCCESSOR_OPERATIONS.values())
         self.assertEqual(len(successor_ids), len(set(successor_ids)))
@@ -407,6 +423,48 @@ class CheckedOpenApiContractTests(unittest.TestCase):
         error = self.landing_document["components"]["schemas"]["Error"]
         self.assertEqual(set(error["required"]), {"error", "code", "detail"})
         self.assertFalse(error["additionalProperties"])
+
+    def test_product_report_mission_opt_in_matches_runtime_query(self):
+        from types import SimpleNamespace
+
+        contract = Path(__file__).resolve().parents[1] / "contracts/openapi/factory-product.v1.json"
+        path = "/v1/tasks/{task_id}/product-report"
+        expected = json.loads(contract.read_text())["paths"][path]["get"]
+        principal = Actor("reader", "operator", frozenset({"task:read"}), frozenset({"repo"}))
+        app = create_app(
+            SimpleNamespace(product_scope=("repo", "root", "target", ())),
+            Authenticator({"contract-reader-token": principal}),
+        )
+        observed = app.openapi()["paths"][path]["get"]
+        for operation in (expected, observed):
+            query = {item["name"]: item for item in operation["parameters"] if item["in"] == "query"}
+            self.assertEqual(set(query), {"attempt_details", "phase_timing", "mission_attempts", "provider_usage"})
+            for name in ("mission_attempts", "provider_usage"):
+                parameter = query[name]
+                self.assertFalse(parameter.get("required", False))
+                self.assertEqual(parameter["schema"]["type"], "boolean")
+                self.assertIs(parameter["schema"]["default"], False)
+        report = expected["responses"]["200"]["content"]["application/json"]["schema"]
+        self.assertNotIn("mission_attempts", report["required"])
+        mission = report["properties"]["mission_attempts"]
+        fields = {"scope", "complete", "expected_tasks", "observed_tasks", "total",
+                  "completed", "retries", "by_state", "completion_rate"}
+        self.assertFalse(mission["additionalProperties"])
+        self.assertEqual(set(mission["required"]), fields)
+        self.assertEqual(set(mission["properties"]), fields)
+        states = mission["properties"]["by_state"]
+        self.assertFalse(states["additionalProperties"])
+        self.assertEqual(set(states["required"]), {"leased", "released", "failed", "expired", "completed"})
+        self.assertEqual(set(states["properties"]), set(states["required"]))
+        self.assertNotIn("provider_usage", report["required"])
+        usage = report["properties"]["provider_usage"]
+        fields = {"attempt_history_complete", "total_attempts", "known_attempts",
+                  "attempts_with_observations", "known_subtotal_usd_micros"}
+        self.assertFalse(usage["additionalProperties"])
+        self.assertEqual(set(usage["required"]), fields)
+        self.assertEqual(set(usage["properties"]), fields)
+        for name in ("total_attempts", "known_subtotal_usd_micros"):
+            self.assertEqual(set(usage["properties"][name]["type"]), {"integer", "null"})
 
     def test_contract_uses_only_inline_closed_object_schemas(self):
         self.assertNotIn("schemas", self.document.get("components", {}))

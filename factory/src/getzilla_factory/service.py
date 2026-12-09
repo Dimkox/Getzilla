@@ -13,7 +13,7 @@ from .execution_contracts import (
     TaskPacketV1,
     WorkspaceResultV1,
 )
-from .models import Actor, ExecutionStage, FailureClass, LeaseGrant, RunRole, TaskStatus
+from .models import Actor, ExecutionGrant, ExecutionStage, FailureClass, LeaseGrant, RunRole, TaskStatus
 from .protocol import CanonicalEvent, PROTOCOL_VERSION
 from .result_contracts import ResultEnvelopeV2, ordinary_result_wire
 from .semantic_adjudication import adjudicate
@@ -93,6 +93,9 @@ class FactoryService:
         semantic_validator_store=None,
         semantic_adjudicator_store=None,
         repair_child_broker=None,
+        product_grant_check=None,
+        product_evidence=None,
+        product_scope=None,
     ) -> None:
         self.store = store
         self.snapshot_broker = snapshot_broker
@@ -103,6 +106,8 @@ class FactoryService:
         self.semantic_validator_store = semantic_validator_store
         self.semantic_adjudicator_store = semantic_adjudicator_store
         self.repair_child_broker = repair_child_broker
+        self.product_grant_check, self.product_evidence = product_grant_check, product_evidence
+        self.product_scope = product_scope
 
     def readiness(self):
         return self.store.readiness()
@@ -255,6 +260,27 @@ class FactoryService:
         record = build_semantic_subject(**material, validation_inputs=inputs)
         return self.semantic_store.publish_subject(
             material, record, idempotency_key=idempotency_key
+        )
+
+    def semantic_candidate(
+        self, task_id: str, workspace_result_digest: str, *, actor: Actor
+    ):
+        """Read the finalized execution material with coordinator authority.
+
+        The stale-revision decision of the verification runner precedes
+        publication, so the read carries the same authorization as the
+        publication it precedes: the semantic:publish scope, a coordinator
+        operator actor and the task repository binding. Nothing is written.
+        """
+        self._require(actor, "semantic:publish")
+        if actor.kind != "operator":
+            raise AuthorizationError("semantic publication requires coordinator actor")
+        task = self.store.get_task(task_id)
+        self._require(actor, "semantic:publish", task.repository_id)
+        if self.semantic_store is None:
+            raise AuthorizationError("semantic coordinator capability unavailable")
+        return self.semantic_store.execution_material(
+            task_id, workspace_result_digest
         )
 
     def get_semantic_subject(
@@ -457,6 +483,12 @@ class FactoryService:
             ),
         )
 
+    def list_task_results(self, task_id: str, *, actor: Actor):
+        self._require(actor, "task:read")
+        task = self.store.get_task(task_id)
+        self._require(actor, "task:read", task.repository_id)
+        return self.store.task_results(task_id)
+
     def list_task_events(self, task_id: str, *, limit: int, cursor: int | None, actor: Actor):
         self._require(actor, "task:read")
         return self.store.list_task_events(
@@ -500,6 +532,16 @@ class FactoryService:
         if actor.kind != "worker":
             raise AuthorizationError("workflow admission requires worker")
         return self.store.workflow_intake_bindings(owner=actor.actor_id)
+
+    def publish_root_workflow(self, task_id, graph_digest, authority_digest, observation, *, actor, now):
+        from .workflow import NativeWorkflowBoundary, WorkflowRejected
+
+        boundary = self.store.workflow_boundary
+        if not isinstance(boundary, NativeWorkflowBoundary):
+            raise WorkflowRejected('workflow-boundary-unavailable')
+        self._require(actor, 'task:submit', boundary.repository_id)
+        return self.store.publish_root_workflow(task_id, graph_digest, authority_digest, observation,
+                                                actor=actor, now=now)
 
     def workflow_ready(self, *, node_key=None, actor: Actor):
         self._require(actor, "task:execute")
@@ -644,6 +686,26 @@ class FactoryService:
             except Exception as cleanup_error:
                 raise ExecutionContractError("execution_claim_cleanup_failed") from cleanup_error
             raise
+
+    def execution_packet(self, grant: ExecutionGrant, *, actor: Actor) -> TaskPacketV1:
+        """Read the exact durable task packet for this worker's active lease."""
+        self._require_grant_actor(grant.lease, actor, "task:execute")
+        return self._fenced(lambda: self.store.execution_packet(grant))
+
+    def execution_attempt(self, grant: ExecutionGrant, *, actor: Actor) -> str:
+        """Read the attempt that a result envelope of this run must name."""
+        self._require_grant_actor(grant.lease, actor, "task:execute")
+        return self._fenced(lambda: self.store.open_attempt_id(grant.lease))
+
+    def execution_parent_results(self, grant: ExecutionGrant, *, actor: Actor) -> tuple[dict[str, object], ...]:
+        """The exact parent results of the leased node, from the acceptance proof of the graph.
+
+        The launcher verifies the result ref of every parent before the writer of the node starts.
+        The derivation is one locked read of the boundary, never a search over the refs of the
+        repository, so a fresher run of the same parent task never satisfies the run.
+        """
+        self._require_grant_actor(grant.lease, actor, "task:execute")
+        return self._fenced(lambda: self.store.execution_parent_results(grant.lease))
 
     def advance_execution(
         self,
@@ -969,6 +1031,10 @@ class FactoryService:
             return False
         return True
 
+    @staticmethod
+    def require_heartbeat_scope(actor: Actor, repository: str) -> None:
+        FactoryService._require(actor, "task:heartbeat", repository)
+
     def heartbeat(self, grant: LeaseGrant, *, actor: Actor, now: datetime, idempotency_key: str | None = None, correlation_id: str | None = None):
         self._require_grant_actor(grant, actor, "task:heartbeat")
         return self._fenced(
@@ -977,13 +1043,43 @@ class FactoryService:
             )
         )
 
-    def release(self, grant: LeaseGrant, *, outcome: str | FailureClass, actor: Actor, now: datetime, idempotency_key: str | None = None, correlation_id: str | None = None):
+    def product_report(
+        self, task_id: str, *, actor: Actor, attempt_details: bool = False, phase_timing: bool = False,
+        mission_attempts: bool = False, provider_usage: bool = False,
+    ):
+        self._require(actor, "task:read")
+        if self.product_scope is None:
+            raise KeyError(task_id)
+        repository, root, target, children = self.product_scope
+        self._require(actor, "task:read", repository)
+        if task_id != root:
+            raise KeyError(task_id)
+        usage_options = {"provider_usage": True, "show_mission_attempts": mission_attempts} if provider_usage else {}
+        return self.store.product_report(
+            root, repository, target, attempt_details=attempt_details, phase_timing=phase_timing,
+            mission_children=children if mission_attempts or provider_usage else None, **usage_options,
+        )
+
+    def record_product_transition(
+        self, lease: LeaseGrant, *, expected_revision: int, kind: str, evidence_ref: str,
+        actor: Actor, idempotency_key: str,
+    ) -> dict:
+        self._require_grant_actor(lease, actor, "task:release")
+        return self._fenced(lambda: self.store.record_product_transition(
+            lease, actor, expected_revision=expected_revision, kind=kind,
+            evidence_ref=evidence_ref, idempotency_key=idempotency_key,
+            grant_check=self.product_grant_check, resolve_evidence=self.product_evidence,
+            product_scope=self.product_scope,
+        ))
+
+    def release(self, grant: LeaseGrant, *, outcome: str | FailureClass, actor: Actor, now: datetime, idempotency_key: str | None = None, correlation_id: str | None = None, diagnostic: str | None = None):
         self._require_grant_actor(grant, actor, "task:release")
         if isinstance(outcome, str) and outcome != "completed":
             outcome = FailureClass(outcome)
         return self._fenced(
             lambda: self.store.release(
-                grant, outcome, actor, now, idempotency_key=idempotency_key, correlation_id=correlation_id
+                grant, outcome, actor, now, idempotency_key=idempotency_key, correlation_id=correlation_id,
+                diagnostic=diagnostic,
             )
         )
 

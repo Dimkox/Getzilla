@@ -1,0 +1,145 @@
+{
+  "openapi": "3.1.0", "info": {"title": "Getzilla Factory Product Lifecycle", "version": "1.0.0"},
+  "components": {"securitySchemes": {"bearerAuth": {"type": "http", "scheme": "bearer"}}},
+  "paths": {"/v1/product-transitions": {"post": {
+    "operationId": "recordProductTransition", "x-required-scope": "task:release",
+    "security": [{"bearerAuth": []}],
+    "parameters": [
+      {"$ref": "./factory-control.v1.json#/paths/~1v1~1transitions/post/parameters/0"},
+      {"$ref": "./factory-control.v1.json#/paths/~1v1~1transitions/post/parameters/1"}
+    ],
+    "requestBody": {"required": true, "content": {"application/json": {"schema": {
+      "type": "object", "additionalProperties": false, "required": ["grant", "kind", "expected_revision", "evidence_ref"],
+      "properties": {
+        "grant": {"$ref": "./factory-control.v1.json#/paths/~1v1~1transitions/post/requestBody/content/application~1json/schema/properties/grant"},
+        "kind": {"enum": ["child_usage", "acceptance", "target_observed", "product_failure"]},
+        "expected_revision": {"type": "integer", "minimum": 0, "maximum": 9223372036854775807},
+        "evidence_ref": {"type": "string", "minLength": 1, "maxLength": 256}
+      }
+    }}}},
+    "responses": {
+      "200": {"description": "Recorded lifecycle projection or exact replay.", "content": {"application/json": {"schema": {
+        "type": "object", "required": ["status", "revision", "remaining_budget"], "additionalProperties": false,
+        "properties": {"status": {"enum": ["received", "observing", "ready"]}, "revision": {"type": "integer"}, "remaining_budget": {"type": "integer"}}
+      }}}},
+      "default": {"$ref": "./factory-control.v1.json#/paths/~1v1~1transitions/post/responses/500"}
+    }
+  }},
+  "/v1/tasks/{task_id}/product-report": {"get": {
+    "operationId": "productReport", "x-required-scope": "task:read",
+    "description": "Reports the configured root in the actor's repository. Factory permits up to three attempts per task.",
+    "security": [{"bearerAuth": []}],
+    "parameters": [
+      {"name": "task_id", "in": "path", "required": true, "schema": {"type": "string", "format": "uuid"}},
+      {"name": "attempt_details", "in": "query", "schema": {"type": "boolean", "default": false}},
+      {"name": "phase_timing", "in": "query", "schema": {"type": "boolean", "default": false}},
+      {"name": "mission_attempts", "in": "query", "schema": {"type": "boolean", "default": false}},
+      {"name": "provider_usage", "in": "query", "schema": {"type": "boolean", "default": false}}
+    ],
+    "responses": {
+      "200": {"description": "Read-only product status.", "content": {"application/json": {"schema": {
+        "type": "object", "additionalProperties": false,
+        "required": ["schema_version", "phase", "health", "accepted_before", "currently_working", "attempts", "required_questions", "voluntary_new_goals", "whole_product_cost_micros", "cost_per_working_product_micros"],
+        "properties": {
+          "schema_version": {"const": 1},
+          "phase": {"enum": ["received", "observing", "ready"]},
+          "health": {"enum": ["unavailable", "healthy", "degraded"]},
+          "accepted_before": {"type": "boolean"},
+          "currently_working": {"type": "boolean"},
+          "attempts": {
+            "type": "object", "additionalProperties": false,
+            "required": ["scope", "root_history_complete", "complete", "states", "total", "completed"],
+            "properties": {
+              "scope": {"const": "root_task"},
+              "root_history_complete": {"type": "boolean"},
+              "complete": {"const": false},
+              "states": {"type": "array", "maxItems": 100, "items": {"enum": ["leased", "released", "failed", "expired", "completed"]}},
+              "details": {
+                "type": "array", "maxItems": 3,
+                "description": "Present when requested. A later successful run does not establish product or workspace recovery.",
+                "items": {
+                  "type": "object", "additionalProperties": false,
+                  "required": ["number", "state", "failure_class", "retry_outcome"],
+                  "properties": {
+                    "number": {"type": "integer", "minimum": 1, "maximum": 3},
+                    "state": {"enum": ["leased", "released", "failed", "expired", "completed"]},
+                    "failure_class": {"type": ["string", "null"]},
+                    "retry_outcome": {"enum": [null, "no_later_attempt_observed", "later_attempt_completed", "later_attempt_open", "later_attempt_not_completed"]}
+                  }
+                }
+              },
+              "total": {"type": "null"},
+              "completed": {"type": "null"}
+            }
+          },
+          "root_timing": {
+            "type": "object", "additionalProperties": false,
+            "description": "Present when requested. Measures recorded root phases from root creation through the report snapshot. It does not measure the whole mission. Timing values are null when the journal chronology is unavailable or inconsistent.",
+            "required": ["scope", "phase_duration_micros", "completed_recovery_micros", "recovery_open"],
+            "properties": {
+              "scope": {"const": "root_lifecycle"},
+              "phase_duration_micros": {
+                "type": ["object", "null"], "additionalProperties": false,
+                "required": ["received", "observing", "ready"],
+                "properties": {
+                  "received": {"type": "integer", "minimum": 0},
+                  "observing": {"type": "integer", "minimum": 0},
+                  "ready": {"type": "integer", "minimum": 0}
+                }
+              },
+              "completed_recovery_micros": {
+                "type": ["array", "null"], "maxItems": 1000,
+                "items": {"type": "integer", "minimum": 0},
+                "description": "Closed intervals from observed degradation to confirmed healthy target observation. An open interval has no completed duration."
+              },
+              "recovery_open": {"type": ["boolean", "null"]}
+            }
+          },
+          "mission_attempts": {
+            "type": "object", "additionalProperties": false,
+            "description": "Present when requested. Covers the configured root and its configured same-repository child tasks, including tasks with zero attempts. Missing or inconsistent history leaves the attempt counts and rate null.",
+            "required": ["scope", "complete", "expected_tasks", "observed_tasks", "total", "completed", "retries", "by_state", "completion_rate"],
+            "properties": {
+              "scope": {"const": "configured_mission"},
+              "complete": {"type": "boolean"},
+              "expected_tasks": {"type": "integer", "minimum": 1, "maximum": 501},
+              "observed_tasks": {"type": "integer", "minimum": 0, "maximum": 501, "description": "Tasks with complete attempt history."},
+              "total": {"type": ["integer", "null"], "minimum": 0, "maximum": 1503},
+              "completed": {"type": ["integer", "null"], "minimum": 0, "maximum": 1503},
+              "retries": {"type": ["integer", "null"], "minimum": 0, "maximum": 1002, "description": "Attempts after the first on each task."},
+              "by_state": {
+                "type": ["object", "null"], "additionalProperties": false,
+                "required": ["leased", "released", "failed", "expired", "completed"],
+                "properties": {
+                  "leased": {"type": "integer", "minimum": 0},
+                  "released": {"type": "integer", "minimum": 0},
+                  "failed": {"type": "integer", "minimum": 0},
+                  "expired": {"type": "integer", "minimum": 0},
+                  "completed": {"type": "integer", "minimum": 0}
+                }
+              },
+              "completion_rate": {"type": ["number", "null"], "minimum": 0, "maximum": 1, "description": "Completed attempts divided by total attempts. Null when the total is zero or unknown."}
+            }
+          },
+          "provider_usage": {
+            "type": "object", "additionalProperties": false,
+            "description": "Present when requested. Summarizes persisted provider observations through the report timestamp for eligible attempts on the configured root and same-repository child roster. Each covered attempt has at least one eligible observation.",
+            "required": ["attempt_history_complete", "total_attempts", "known_attempts", "attempts_with_observations", "known_subtotal_usd_micros"],
+            "properties": {
+              "attempt_history_complete": {"type": "boolean"},
+              "total_attempts": {"type": ["integer", "null"], "minimum": 0, "maximum": 1503, "description": "Null when the configured attempt history is incomplete."},
+              "known_attempts": {"type": "integer", "minimum": 0, "maximum": 1503, "description": "Validated attempts eligible for this read."},
+              "attempts_with_observations": {"type": "integer", "minimum": 0, "maximum": 1503},
+              "known_subtotal_usd_micros": {"type": ["integer", "null"], "minimum": 0, "description": "Recorded USD micros from eligible observations. Null when there are no observations. Zero is a recorded amount."}
+            }
+          },
+          "required_questions": {"type": ["integer", "null"], "minimum": 0},
+          "voluntary_new_goals": {"type": ["integer", "null"], "minimum": 0},
+          "whole_product_cost_micros": {"type": ["integer", "null"], "minimum": 0},
+          "cost_per_working_product_micros": {"type": ["integer", "null"], "minimum": 0}
+        }
+      }}}},
+      "default": {"$ref": "./factory-control.v1.json#/paths/~1v1~1transitions/post/responses/500"}
+    }
+  }}}
+}

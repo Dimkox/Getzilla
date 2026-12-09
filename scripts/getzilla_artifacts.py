@@ -14,6 +14,7 @@ from getzilla.workflow_artifacts import (  # noqa: E402
     WorkflowArtifactError,
     adapt_sources,
     canonical_json,
+    _load_stored,
     cas_write,
     compile_task_graph,
     converge,
@@ -22,6 +23,7 @@ from getzilla.workflow_artifacts import (  # noqa: E402
     load_runtime_authority,
     projection_bytes,
     validate_stored_workflow,
+    validate_task_graph,
     workflow_paths,
 )
 from getzilla.receipts import validate_evidence  # noqa: E402
@@ -50,7 +52,10 @@ def _parser() -> argparse.ArgumentParser:
     intake.add_argument('--expected-cut', help='Exact cut digest; none only for initial publication')
     intake.add_argument('--expected-state', help='Exact raw state digest; zero SHA for initial publication')
     intake.add_argument('--publication-id')
-    intake.add_argument('--criterion-id')
+    trace_selector = intake.add_mutually_exclusive_group()
+    trace_selector.add_argument('--criterion-id')
+    trace_selector.add_argument('--requirement-id', help='Trace a substantive requirement from the verified native source')
+    intake.add_argument('--product-sources', action='store_true', help='Include verified source references in inspect output')
     intake.add_argument('--decision',choices=('accept','reject'),help='Explicit delegated native owner choice; never human/security approval')
     intake.add_argument('--event-id',help='Stable exact owner action identity')
     intake.add_argument('--draft-digest',help='Exact current substantive draft digest')
@@ -73,11 +78,19 @@ def main() -> int:
     try:
         root = find_root(ROOT)
         if args.command == 'intake':
-            from getzilla.intake_publication import prepare_intake, recover_intake, read_intake_cut, trace_requirement, decide_intake, _request
+            from getzilla.intake_publication import (
+                _request, decide_intake, prepare_intake, read_intake_cut, recover_intake,
+                trace_requirement, trace_source_requirement,
+            )
             from getzilla.requirements_intake import IntakeError, project_requirements
             from getzilla.intake_readiness import assess_readiness
             from getzilla.package_status import read_package_file
+
+            if args.requirement_id is not None and args.action != 'trace':
+                raise IntakeError('trace_selector_requires_trace')
             from getzilla.workflow_artifacts import _strict_json
+            if args.product_sources and args.action != 'inspect':
+                raise IntakeError('product_sources_requires_inspect')
             if args.action == 'decide':
                 if args.request is not None or any(value is None for value in (args.decision,args.event_id,args.draft_digest,args.source_digest,args.expected_cut,args.expected_state)):
                     raise IntakeError('explicit_decision_bindings_required')
@@ -85,9 +98,12 @@ def main() -> int:
                     expected_cut_digest=args.expected_cut,expected_state_digest=args.expected_state,
                     expected_draft_digest=args.draft_digest,expected_source_digest=args.source_digest)
             elif args.action == 'inspect':
-                result = read_intake_cut(root)
+                result = read_intake_cut(root, include_product_sources=args.product_sources)
             elif args.action == 'trace':
-                result = trace_requirement(root,args.criterion_id)
+                if args.requirement_id is not None:
+                    result = trace_source_requirement(root, args.requirement_id)
+                else:
+                    result = trace_requirement(root,args.criterion_id)
             elif args.action == 'recover':
                 result = recover_intake(root,args.publication_id)
             else:
@@ -130,6 +146,10 @@ def main() -> int:
             print(json.dumps({**result, "report": report}, sort_keys=True, indent=2))
             return 0 if result["ok"] else 1
         candidates = adapt_sources(bundle)
+        if args.command in {"compile", "converge"}:
+            graph_path = workflow_paths(root, args.change_id)["graph"]
+            stored = validate_task_graph(_load_stored(root, graph_path)) if graph_path.exists() else None
+            graph = compile_task_graph(root, args.change_id, bundle, route, stored_graph=stored)
         if args.command == "import":
             payload = {
                 "schema_version": 1,
@@ -147,13 +167,13 @@ def main() -> int:
             )
             result = {"status": "imported", "written_digest": digest, **payload}
         elif args.command == "compile":
-            graph = compile_task_graph(root, args.change_id, bundle, route)
             digest = _write_requested(
                 root, args.change_id, "task-graph.json", canonical_json(graph), args.write, args.expected_digest
             )
             result = {"status": "compiled", "written_digest": digest, "graph": graph}
         elif args.command == "converge":
-            graph = compile_task_graph(root, args.change_id, bundle, route)
+            if stored is not None and stored != graph:
+                raise WorkflowArtifactError("stored task graph differs from current sources", code="stale-source")
             current_fingerprint = tree_fingerprint(root)
             receipt_errors = validate_evidence(root, route, current_fingerprint=current_fingerprint)
             report = converge(

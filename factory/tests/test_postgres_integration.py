@@ -50,6 +50,7 @@ from getzilla_factory.store import (
     StoreUnavailable,
 )
 from getzilla_factory.workspace import WorkspaceSnapshotV1
+from factory.tests import postgres_bootstrap_cases
 from factory.tests.test_contracts import valid_intake
 from factory.tests.test_execution_contracts import valid_packet
 from factory.tests.test_execution_service import trusted_registry
@@ -57,7 +58,25 @@ from factory.tests.test_execution_service import trusted_registry
 
 DATABASE_URL = os.environ.get("FACTORY_TEST_DATABASE_URL")
 POSTGRES_CONTAINER = os.environ.get("FACTORY_TEST_POSTGRES_CONTAINER")
-NOW = datetime.now(timezone.utc).replace(microsecond=0)
+
+
+def fresh_now() -> datetime:
+    """A wall-clock stamp at second precision, taken when the caller needs it.
+
+    HTTP paths validate observed M0 authorities against their own request-time clock and
+    refuse stamps older than 300 seconds (stale_m0), and a stamp captured when this module
+    is imported during suite discovery is minutes old by the time a late test runs. Each
+    test refreshes the shared NOW below in setUp instead, so every use inside one test
+    reads the same single value."""
+    return datetime.now(timezone.utc).replace(microsecond=0)
+
+
+NOW = fresh_now()
+
+
+def refresh_now() -> None:
+    global NOW
+    NOW = fresh_now()
 # A child task's deadline_at is assigned by PostgreSQL as now() + wall_seconds at its own
 # INSERT, so the inherited child budget must end strictly inside the parent horizon.  The
 # margin has to exceed the worst-case latency of the remaining fixture round trips, each
@@ -263,6 +282,7 @@ class PostgresFactoryTests(unittest.TestCase):
     def setUp(self):
         import psycopg
 
+        refresh_now()
         with psycopg.connect(DATABASE_URL) as connection, connection.cursor() as cursor:
             cursor.execute(
                 "TRUNCATE factory.next_model_request_outbox_v1, factory.result_admission_commands_v1, factory.result_sources_v1, factory.decision_records_v1, factory.semantic_recovery_records, factory.semantic_escalations, factory.semantic_child_task_bindings, factory.semantic_child_proposals, factory.semantic_directives, factory.semantic_verdicts, factory.semantic_coverage, factory.semantic_findings, factory.semantic_assignments, factory.semantic_metric_events, factory.semantic_command_results, factory.semantic_subjects, factory.execution_recovery_outcomes, factory.execution_recovery_claims, factory.execution_recovery_jobs, factory.workspace_results, factory.execution_artifact_attestations, factory.execution_proposals, factory.execution_stage_events, factory.execution_manifests, factory.execution_packets, factory.audit_log, factory.audit_heads, factory.task_events, factory.command_results, factory.metric_counters, factory.budget_reservations, factory.usage_observations, factory.capacity_allocations, factory.attempts, factory.runs, factory.lease_sequences, factory.kill_switches, factory.reconciliation_runs, factory.tasks, factory.accepted_intents, factory.intake_identities, factory.m0_authority_observations, factory.m0_bootstrap_exceptions RESTART IDENTITY"
@@ -295,6 +315,248 @@ class PostgresFactoryTests(unittest.TestCase):
             )
         self.store = self.runtime_store()
         self.service = FactoryService(self.store)
+
+    def test_t03_pdf_bootstrap_checks_bytes_and_consumes_only_committed_root(self):
+        from hashlib import sha256
+        from io import BytesIO
+        from uuid import uuid4
+
+        import psycopg
+        from pypdf import PdfWriter
+
+        stream = BytesIO()
+        pdf = PdfWriter()
+        pdf.add_blank_page(width=100, height=100)
+        pdf.write(stream)
+        data = stream.getvalue()
+        session_id = uuid4()
+        payload = self.payload(source="t03-pdf")
+        payload.update(route_id="route", change_id="change")
+        # The API validates authority windows against the wall clock, and this test can start
+        # minutes after the module was imported during suite discovery; anchor the window of
+        # the synthetic exception to the current time so its validity does not depend on the
+        # import-to-test delay.
+        expires = datetime.now(timezone.utc).replace(microsecond=0) + timedelta(minutes=10)
+        exception_id = "claw-t03-synthetic-pdf-bootstrap"
+        payload["m0_authority"] = {
+            "bootstrap_exception": exception_id,
+            "issuer": "repository-owner",
+            "scope": "claw-t03-isolated",
+            "expires_at": expires.isoformat(),
+        }
+        intent = TaskIntakeV1.from_dict(payload, now=NOW)
+        with psycopg.connect(DATABASE_URL) as connection:
+            connection.execute(
+                """INSERT INTO factory.m0_bootstrap_exceptions
+                (exception_id,issuer,scope,expires_at,approval_digest,repository_id,policy_digest,action,
+                 pdf_sha256,approved_intent_digest,approved_runtime_login,approved_actor_id,approved_session_id)
+                VALUES (%s,%s,%s,%s,%s,%s,%s,'task:intake',%s,%s,%s,%s,%s)""",
+                (exception_id, "repository-owner", "claw-t03-isolated", expires, "5" * 64,
+                 intent.repository_id, intent.policy_digest, sha256(data).hexdigest(), intent.intent_digest,
+                 self.runtime_login, OPERATOR.actor_id, session_id),
+            )
+
+        def consume_for(task_id):
+            with psycopg.connect(self.runtime_url) as connection:
+                connection.execute("SET LOCAL ROLE factory_runtime")
+                return connection.execute(
+                    "SELECT factory.consume_t03_pdf_bootstrap(%s,%s,%s,%s,%s,%s,%s,%s,%s)",
+                    ("repository-owner", "claw-t03-isolated", expires, intent.repository_id,
+                     intent.policy_digest, sha256(data).hexdigest(), intent.intent_digest, task_id, session_id),
+                ).fetchone()[0]
+
+        self.assertFalse(consume_for("00000000-0000-0000-0000-000000000001"))
+
+        class InterruptedStore(PostgresFactoryStore):
+            def _record_command(self, *args, **kwargs):
+                raise RuntimeError("test transaction rollback")
+
+        for untrusted in (None, data + b"changed"):
+            service = FactoryService(PostgresFactoryStore(self.runtime_url, t03_pdf_bytes=untrusted, t03_session_id=session_id))
+            with self.assertRaises(StoreError):
+                service.intake(payload, actor=OPERATOR, now=NOW)
+        failing = FactoryService(InterruptedStore(self.runtime_url, t03_pdf_bytes=data, t03_session_id=session_id))
+        with self.assertRaisesRegex(RuntimeError, "test transaction rollback"):
+            failing.intake(payload, actor=OPERATOR, now=NOW)
+
+        service = FactoryService(PostgresFactoryStore(self.runtime_url, t03_pdf_bytes=data, t03_session_id=session_id))
+        wrong_session = FactoryService(PostgresFactoryStore(
+            self.runtime_url, t03_pdf_bytes=data, t03_session_id=uuid4()
+        ))
+        with self.assertRaises(StoreError):
+            wrong_session.intake(payload, actor=OPERATOR, now=NOW)
+        wrong_actor = Actor("other-operator", OPERATOR.kind, OPERATOR.scopes, OPERATOR.repositories)
+        with self.assertRaises(StoreError):
+            service.intake(payload, actor=wrong_actor, now=NOW)
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            attempts = [
+                pool.submit(service.intake, payload, actor=OPERATOR, now=NOW) for _ in range(2)
+            ]
+            first, second = [attempt.result(timeout=10) for attempt in attempts]
+        self.assertEqual(first.task.task_id, second.task.task_id)
+        replay = service.intake(payload, actor=OPERATOR, now=NOW)
+        self.assertEqual(replay.task.task_id, first.task.task_id)
+        with self.assertRaises(StoreError):
+            service.intake({**payload, "request_id": "different-t03-request"}, actor=OPERATOR, now=NOW)
+        self.assertFalse(consume_for(first.task.task_id))
+        with psycopg.connect(DATABASE_URL) as connection:
+            self.assertEqual(connection.execute(
+                """SELECT receipt.task_id::text, receipt.metadata->>'t03_pdf_sha256'
+                   FROM factory.m0_bootstrap_exceptions AS exception
+                   JOIN factory.audit_log AS receipt ON receipt.audit_id=exception.consumed_audit_id
+                   WHERE exception.exception_id=%s AND exception.consumed_at IS NOT NULL""",
+                (exception_id,),
+            ).fetchone(), (first.task.task_id, sha256(data).hexdigest()))
+
+        with service.store._transaction() as cursor:
+            self.assertTrue(service.store._verify_m0_authority(cursor, intent))
+        self._verify_root_workflow_publication(first.task.task_id, intent, wrong_actor)
+        with psycopg.connect(DATABASE_URL) as connection:
+            connection.execute(
+                "UPDATE factory.m0_bootstrap_exceptions SET revoked_at=clock_timestamp() WHERE exception_id=%s",
+                (exception_id,),
+            )
+        with service.store._transaction() as cursor:
+            self.assertFalse(service.store._verify_m0_authority(cursor, intent))
+
+    def _verify_root_workflow_publication(self, root_id, root, wrong_actor):
+        from tempfile import TemporaryDirectory
+        from unittest.mock import patch
+
+        import psycopg
+        from fastapi.testclient import TestClient
+        from getzilla import workflow_artifacts as artifacts
+        from getzilla_factory.api import Authenticator, create_app
+        from factory.tests.workflow_fixture import workflow_root
+
+        tasks = [dict(key=key, title='Observable ' + key, depends_on=deps,
+                      covers=['AC-001', 'INV-001', 'FORBID-001'], files=[key + '.py'],
+                      interfaces=['api'], red=['python3', '-m', 'unittest'],
+                      green=['python3', '-m', 'unittest'], status='complete')
+                 for key, deps in [('a', []), ('b', ['a'])]]
+        with (TemporaryDirectory() as temp, patch('getzilla.state.current_session', return_value=None),
+              patch('getzilla.util.git_head', return_value=root.governance.exact_head_sha)):
+            checkout, bundle = workflow_root(artifacts, temp, [('spec-kit', 'tasks', '.specify/specs/tasks.md',
+                ''.join(f'<!-- AGB-TASK {json.dumps(task)} -->\n' for task in tasks))])
+            route = dict(route_id=root.route_id, session_id=WORKER.actor_id, write_agent='writer',
+                         review_agents=['reviewer'], required_evidence=['verification'])
+            runtime = checkout / '.getzilla/runtime'
+            (runtime / 'active-route.json').write_text(json.dumps(route))
+            (runtime / 'active-change.json').write_text(json.dumps(dict(change_id=root.change_id,
+                path='.getzilla/runtime/changes/change')))
+            graph = artifacts.compile_task_graph(checkout, root.change_id, bundle, route)
+            artifacts.workflow_paths(checkout, root.change_id)['graph'].write_bytes(artifacts.canonical_json(graph))
+
+            store = PostgresFactoryStore(self.runtime_url, workflow_root=checkout,
+                                         workflow_repository=root.repository_id, workflow_product_root=root_id)
+            service = FactoryService(store)
+            plan = store.workflow_intake_bindings(owner=WORKER.actor_id)
+            from getzilla_factory.workflow import WorkflowRejected
+
+            with self.assertRaisesRegex(WorkflowRejected, 'root-publication-unavailable'):
+                store.workflow_ready(owner=WORKER.actor_id)
+            # The stamps that travel through HTTP are parsed by the API against its request-time
+            # clock, which refuses an observed authority older than 300 seconds (stale_m0), and a
+            # stamp taken at module import can be minutes old by the time this test runs. Stamp
+            # them here, at request time, and persist the matching observation row. The direct
+            # service calls below keep the module NOW, which they pass as their own clock.
+            fresh = datetime.now(timezone.utc).replace(microsecond=0)
+            fresh_authority = self.payload(authority_at=fresh)
+            self.record_authority(fresh_authority)
+            payload = dict(graph_digest=plan['graph_digest'], authority_digest=plan['authority_digest'],
+                           m0_authority=self.payload()['m0_authority'])
+            publish_payload = dict(payload, m0_authority=fresh_authority['m0_authority'])
+            owner_token, other_token = uuid.uuid4().hex, uuid.uuid4().hex
+            auth = dict(Authorization=f'Bearer {owner_token}')
+            path = f'/v2/workflow/{root_id}/publish'
+            release = store._record_command
+
+            def rollback(cursor, key, actor, action, digest, correlation, response):
+                if action == 'workflow.publish/v1':
+                    raise RuntimeError('interrupted publication')
+                return release(cursor, key, actor, action, digest, correlation, response)
+
+            with patch.object(store, '_record_command', side_effect=rollback):
+                with self.assertRaisesRegex(RuntimeError, 'interrupted publication'):
+                    service.publish_root_workflow(root_id, plan['graph_digest'], plan['authority_digest'],
+                                                  payload['m0_authority'], actor=OPERATOR, now=NOW)
+            with psycopg.connect(DATABASE_URL) as connection:
+                tasks_count = connection.execute("SELECT count(*) FROM factory.tasks").fetchone()[0]
+            if tasks_count != 1:
+                self.fail(self._publication_diagnostics(
+                    f"factory.tasks has {tasks_count} rows after the interrupted publication, expected 1"))
+
+            with TestClient(create_app(service, Authenticator({owner_token: OPERATOR, other_token: wrong_actor}))) as client:
+                manual_node = self.payload(source=plan['nodes'][0]['source_id'], authority_at=fresh)
+                manual_node['source_type'] = 'api'
+                rejected = client.post('/v1/tasks', headers=dict(auth, **{
+                    'Idempotency-Key': manual_node['request_id'], 'X-Correlation-ID': manual_node['request_id'],
+                }), json=manual_node)
+                if rejected.status_code != 409:
+                    self.fail(self._publication_diagnostics(
+                        f"manual node intake returned {rejected.status_code} != 409, body: {rejected.text[:400]}"))
+                self.assertEqual(client.post(path, headers=dict(Authorization=f'Bearer {other_token}'),
+                                             json=publish_payload).status_code, 409)
+                self.assertEqual(client.post(path, headers=auth,
+                                             json=dict(publish_payload, graph_digest='0' * 64)).status_code, 409)
+                success = client.post(path, headers=auth, json=publish_payload)
+                self.assertEqual(success.status_code, 200, success.text)
+                self.assertEqual(client.post(path, headers=auth, json=publish_payload).json(), success.json())
+            roster = success.json()['nodes']
+            self.assertEqual(set(roster), {'a', 'b'})
+            self.assertEqual(len(set(roster.values())), 2)
+            snapshot = store.workflow_ready(owner=WORKER.actor_id)
+            self.assertEqual(snapshot['ready'], ['a'])
+            self.assertEqual(snapshot['blocked']['b'], ['dependency:a'])
+            report = store.product_report(root_id, root.repository_id, 'claw', mission_children=())
+            self.assertTrue(report['mission_attempts']['complete'])
+            self.assertEqual(report['mission_attempts']['observed_tasks'], 3)
+            # After the publication the graph does not depend on the deadline of the root.
+            with psycopg.connect(DATABASE_URL) as connection:
+                connection.execute("UPDATE factory.tasks SET deadline_at=clock_timestamp()-interval '1 hour' WHERE task_id=%s",
+                                   (root_id,))
+            self.assertEqual(store.workflow_ready(owner=WORKER.actor_id)['ready'], ['a'])
+            self.assertTrue(store.product_report(root_id, root.repository_id, 'claw',
+                                                 mission_children=())['mission_attempts']['complete'])
+            # A day passes: the window of the exception that admitted the root is over. The intake of the
+            # root is parsed at the time of its admission, so the graph stays ready.
+            class Tomorrow(datetime):
+                @classmethod
+                def now(cls, tz=None):
+                    return datetime.now(tz) + timedelta(days=1)
+
+            with patch('getzilla_factory.contracts.datetime', Tomorrow):
+                self.assertEqual(store.workflow_ready(owner=WORKER.actor_id)['ready'], ['a'])
+                self.assertTrue(store.product_report(root_id, root.repository_id, 'claw',
+                                                     mission_children=())['mission_attempts']['complete'])
+
+    def _publication_diagnostics(self, headline):
+        """Failure-only evidence: factory.tasks rows, live threads, clock lag against module NOW."""
+        import psycopg
+
+        module_now_age = (datetime.now(timezone.utc) - NOW).total_seconds()
+        try:
+            with psycopg.connect(DATABASE_URL) as connection:
+                rows = connection.execute(
+                    "SELECT task_id::text, source_type, source_id, state, created_at, "
+                    "intake_actor_kind, intake_actor_id FROM factory.tasks ORDER BY created_at"
+                ).fetchall()
+                database_clock, database_now = connection.execute(
+                    "SELECT clock_timestamp(), now()"
+                ).fetchone()
+        except Exception as error:  # diagnostics must not mask the original assertion failure
+            return f"{headline}; diagnostics unavailable: {type(error).__name__}"
+        tasks = "; ".join(
+            f"task_id={row[0]} source_type={row[1]} source_id={row[2]} state={row[3]} "
+            f"created_at={row[4]} intake_actor={row[5]}:{row[6]}"
+            for row in rows
+        ) or "none"
+        threads = ", ".join(thread.name for thread in threading.enumerate())
+        return (
+            f"{headline}; factory.tasks rows ({len(rows)}): {tasks}; "
+            f"live threads: {threads}; module NOW age: {module_now_age:.1f}s; "
+            f"database clock_timestamp: {database_clock.isoformat()}; database now: {database_now.isoformat()}"
+        )
 
     def payload(self, repository="owner/repository", source=None, authority_at=None):
         value = valid_intake()
@@ -6004,128 +6266,13 @@ class PostgresFactoryTests(unittest.TestCase):
                 self.assertTrue(indexes & expected[name], (name, indexes, plan))
 
     def test_shipped_local_bootstrap_provisions_effective_runtime_login(self):
-        import psycopg
-        from getzilla_factory.admin import bootstrap_local
-
-        result = bootstrap_local(
-            DATABASE_URL,
-            self.runtime_login,
-            self.runtime_password,
-            self.runtime_url,
-        )
-        self.assertEqual(result["database_role"], "factory_runtime")
-        self.assertEqual(result["schema_version"], 31)
-        self.assertEqual(
-            PostgresMigrator(DATABASE_URL).apply(
-                expected_runtime_login=self.runtime_login
-            ),
-            (),
-        )
-        with psycopg.connect(self.runtime_url) as connection, connection.cursor() as cursor:
-            cursor.execute("SET ROLE factory_runtime")
-            cursor.execute("SELECT session_user,current_user")
-            self.assertEqual(
-                cursor.fetchone(), (self.runtime_login, "factory_runtime")
-            )
+        postgres_bootstrap_cases.shipped_local_bootstrap_provisions_effective_runtime_login(self, DATABASE_URL)
 
     def test_bootstrap_rejects_unsafe_factory_role_attributes_and_memberships(self):
-        import psycopg
-        from getzilla_factory.admin import BootstrapError, bootstrap_local
-        from psycopg import sql
-
-        def assert_rejected() -> None:
-            with self.assertRaises(BootstrapError):
-                bootstrap_local(
-                    DATABASE_URL,
-                    self.runtime_login,
-                    self.runtime_password,
-                    self.runtime_url,
-                )
-
-        with self.subTest(boundary="unsafe capability attribute"):
-            try:
-                with psycopg.connect(DATABASE_URL) as connection:
-                    connection.execute("ALTER ROLE factory_runtime CREATEDB")
-                assert_rejected()
-            finally:
-                with psycopg.connect(DATABASE_URL) as connection, connection.cursor() as cursor:
-                    cursor.execute("ALTER ROLE factory_runtime NOCREATEDB")
-
-        with self.subTest(boundary="factory role is member of another role"):
-            parent = "factory_unexpected_parent_test"
-            try:
-                with psycopg.connect(DATABASE_URL) as connection, connection.cursor() as cursor:
-                    cursor.execute(sql.SQL("CREATE ROLE {} NOLOGIN NOINHERIT").format(sql.Identifier(parent)))
-                    cursor.execute(
-                        sql.SQL("GRANT {} TO factory_runtime").format(sql.Identifier(parent))
-                    )
-                assert_rejected()
-            finally:
-                with psycopg.connect(DATABASE_URL) as connection, connection.cursor() as cursor:
-                    cursor.execute(
-                        sql.SQL("REVOKE {} FROM factory_runtime").format(sql.Identifier(parent))
-                    )
-                    cursor.execute(sql.SQL("DROP ROLE IF EXISTS {}").format(sql.Identifier(parent)))
-
-        with self.subTest(boundary="factory role has an unexpected member"):
-            member = "factory_unexpected_member_test"
-            try:
-                with psycopg.connect(DATABASE_URL) as connection, connection.cursor() as cursor:
-                    cursor.execute(sql.SQL("CREATE ROLE {} NOLOGIN NOINHERIT").format(sql.Identifier(member)))
-                    cursor.execute(
-                        sql.SQL("GRANT factory_runtime TO {}").format(sql.Identifier(member))
-                    )
-                assert_rejected()
-            finally:
-                with psycopg.connect(DATABASE_URL) as connection, connection.cursor() as cursor:
-                    cursor.execute(
-                        sql.SQL("REVOKE factory_runtime FROM {}").format(sql.Identifier(member))
-                    )
-                    cursor.execute(sql.SQL("DROP ROLE IF EXISTS {}").format(sql.Identifier(member)))
+        postgres_bootstrap_cases.bootstrap_rejects_unsafe_factory_role_attributes_and_memberships(self, DATABASE_URL)
 
     def test_bootstrap_rejects_service_login_with_unexpected_membership(self):
-        import psycopg
-        from getzilla_factory.admin import BootstrapError, bootstrap_local
-        from psycopg import sql
-
-        login = self.runtime_login
-        password = self.runtime_password
-        unexpected_role = "factory_unexpected_service_role"
-        runtime_url = self.runtime_url
-        try:
-            with psycopg.connect(DATABASE_URL) as connection, connection.cursor() as cursor:
-                cursor.execute(
-                    sql.SQL("CREATE ROLE {} NOLOGIN NOINHERIT").format(sql.Identifier(unexpected_role))
-                )
-                cursor.execute(
-                    sql.SQL("GRANT {} TO {}").format(
-                        sql.Identifier(unexpected_role), sql.Identifier(login)
-                    )
-                )
-            with self.assertRaises(BootstrapError):
-                bootstrap_local(DATABASE_URL, login, password, runtime_url)
-            with psycopg.connect(DATABASE_URL) as connection, connection.cursor() as cursor:
-                cursor.execute(
-                    """SELECT parent.rolname
-                    FROM pg_auth_members membership
-                    JOIN pg_roles parent ON parent.oid=membership.roleid
-                    JOIN pg_roles member ON member.oid=membership.member
-                    WHERE member.rolname=%s ORDER BY parent.rolname""",
-                    (login,),
-                )
-                self.assertEqual(
-                    cursor.fetchall(), [("factory_runtime",), (unexpected_role,)]
-                )
-        finally:
-            with psycopg.connect(DATABASE_URL) as connection, connection.cursor() as cursor:
-                cursor.execute(
-                    sql.SQL("REVOKE {} FROM {}").format(
-                        sql.Identifier(unexpected_role), sql.Identifier(login)
-                    )
-                )
-                cursor.execute(
-                    sql.SQL("DROP ROLE IF EXISTS {}").format(sql.Identifier(unexpected_role))
-                )
+        postgres_bootstrap_cases.bootstrap_rejects_service_login_with_unexpected_membership(self, DATABASE_URL)
 
     def test_roles_are_isolated_and_audit_is_append_only_and_verifiable(self):
         task = self.submit(source="audit-role-check").task

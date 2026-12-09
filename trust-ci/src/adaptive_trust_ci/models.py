@@ -15,6 +15,15 @@ _DIGEST_RE = re.compile(r"^[0-9a-f]{64}$")
 _REPOSITORY_RE = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
 _AC_RE = re.compile(r"^AC-[0-9]{3,6}$")
 _COVERAGE_SPEC_RE = re.compile(r"^engineering/changes/[^/]{1,256}/change-spec\.yaml$")
+_OPERATOR_REVIEW_ID = b'GZOR'
+
+
+def new_attestation_id(*, operator_review: bool) -> str:
+    raw = bytearray(uuid.uuid4().bytes)
+    if operator_review:
+        # Reserve a UUIDv8 namespace in the existing signed UUID field.
+        raw[:4], raw[6] = _OPERATOR_REVIEW_ID, (raw[6] & 0x0F) | 0x80
+    return str(uuid.UUID(bytes=bytes(raw)))
 
 
 def empty_criterion_coverage() -> dict[str, Any]:
@@ -289,6 +298,8 @@ class AttestationPayload:
     def __post_init__(self) -> None:
         if type(self.schema_version) is not int or self.schema_version not in {1, 2}:
             raise ValueError("unsupported attestation schema_version")
+        if self.operator_review and self.schema_version != 2:
+            raise ValueError("operator review requires v2 attestation")
         if self.schema_version == 2:
             for result in self.command_results:
                 if not isinstance(result, Mapping):
@@ -328,6 +339,17 @@ class AttestationPayload:
         if not isinstance(self.criterion_coverage, Mapping):
             raise ValueError("criterion_coverage must be an object")
         object.__setattr__(self, "criterion_coverage", normalize_criterion_coverage(self.criterion_coverage))
+
+    @property
+    def operator_review(self) -> bool:
+        try:
+            identifier = uuid.UUID(self.attestation_id)
+        except ValueError:
+            return False  # Historical receipt IDs were opaque strings.
+        marked = identifier.version == 8 and identifier.bytes.startswith(_OPERATOR_REVIEW_ID)
+        if marked and str(identifier) != self.attestation_id:
+            raise ValueError("operator review ID must be canonical")
+        return marked
 
     @classmethod
     def from_dict(cls, data: Mapping[str, Any]) -> "AttestationPayload":
