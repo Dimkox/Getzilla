@@ -2,12 +2,18 @@
 
 from collections.abc import Callable
 from dataclasses import asdict, dataclass
+from pathlib import Path
 from typing import Protocol
 
+from fastapi import HTTPException
+
+from .api import Authenticator
 from .contracts import HEX40, HEX64, ArchitectureHandoffV1, GovernanceHandoffV1, TaskLimitsV1
 from .github_intake import GitHubIssueProjection, IssueRejected
 from .models import Actor
+from .server import ServerError, load_actors
 from .service import AuthorizationError
+from .settings import SettingsError, read_token_file
 
 _REPOSITORY = "Dimkox/Getzilla"
 _REPOSITORY_ID = _REPOSITORY.lower()
@@ -44,6 +50,19 @@ def _authorized_operator(resolve_actor: Callable[[], Actor]) -> Actor:
             or _SUBMIT not in actor.scopes or _REPOSITORY not in actor.repositories):
         raise AuthorizationError("installed claw-operator lacks Dimkox/Getzilla submission access")
     return Actor(actor.actor_id, actor.kind, frozenset({_SUBMIT}), frozenset({_REPOSITORY}))
+
+
+def installed_actor_resolver(actors_file: Path, credential_file: Path) -> Callable[[], Actor]:
+    """Reauthenticate the installed operator before every admission or replay."""
+    def authenticate() -> Actor:
+        try:
+            authenticator = Authenticator(load_actors(actors_file))
+            credential = read_token_file(credential_file)
+            return authenticator.authenticate(f"Bearer {credential}", _SUBMIT)
+        except (HTTPException, ServerError, SettingsError) as exc:
+            raise AuthorizationError("installed operator authentication failed") from exc
+
+    return lambda: _authorized_operator(authenticate)
 
 
 def configure(resolve_actor: Callable[[], Actor], source: IntakeContextSource):
