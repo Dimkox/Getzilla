@@ -624,7 +624,7 @@ jobs:
           version: "0.13.4"
           enable-cache: false
       - name: Admit Bubblewrap for required Linux sandbox tests
-        if: matrix.cell == 'factory'
+        if: (success() || failure()) && steps.source_checkout.outcome == 'success' && matrix.cell == 'factory'
         shell: bash
         run: |
           for f in /etc/apt/sources.list.d/*; do if grep -q 'packages.microsoft.com' "$f"; then sudo rm -f "$f"; fi; done
