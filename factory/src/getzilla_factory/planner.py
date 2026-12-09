@@ -86,16 +86,38 @@ def _build_nodes_from_issue(issue: dict[str, Any]) -> list[PlanNode]:
     if not acceptance_ids:
         raise PlannerError("at least one AC-XXX identifier required in AC/INV/FORBID sections")
 
+    # Parse files and interfaces from AC and INV sections plus explicit
+    # "Files:" / "Interfaces:" declarations anywhere in body.
+    # FORBID section lists files that must NOT be touched, so subtract those
+    # mentioned in FORBID AC-xxx lines (not the Files:/Interfaces: declarations
+    # which may trail the FORBID section without a new heading).
+    allowed_text = "\n".join(filter(None, [ac_text, inv_text]))
+    forbid_ac_lines = "\n".join(
+        line for line in forbid_text.splitlines() if re.search(r"\bAC-\d{3,6}\b", line)
+    )
+    forbidden_files = set(_parse_files(forbid_ac_lines))
+    declared_files = _parse_files(body)  # includes Files: declarations
+    # Files allowed = (from AC/INV) ∪ (declared anywhere) − (in FORBID AC lines)
+    candidate_files = set(_parse_files(allowed_text)) | set(declared_files)
+    allowed_files = tuple(sorted(candidate_files - forbidden_files))
+
+    declared_interfaces = _parse_interfaces(body)
+    allowed_interfaces = _parse_interfaces(allowed_text)
+    candidate_interfaces = set(allowed_interfaces) | set(declared_interfaces)
+    # Interfaces in FORBID AC lines are also forbidden
+    forbidden_interfaces = set(_parse_interfaces(forbid_ac_lines))
+    allowed_interfaces_tuple = tuple(sorted(candidate_interfaces - forbidden_interfaces))
+
     # For the first PR, create a single node representing the whole issue
     # Future PRs will split into multiple nodes based on AC/INV/FORBID
     node = PlanNode(
         node_key="factory-node-1",
         title=title,
         acceptance_ids=acceptance_ids,
-        files=_parse_files(all_sections),
-        interfaces=_parse_interfaces(all_sections),
-        red_check="pytest -q -k 'not implemented' --collect-only 2>/dev/null | grep -q . || echo 'no tests'",
-        green_check="pytest -q --tb=no -x 2>&1 | tail -5",
+        files=allowed_files,
+        interfaces=allowed_interfaces_tuple,
+        red_check="pytest -q -k 'not implemented' --collect-only",
+        green_check="pytest -q --tb=no -x",
         depends_on=(),
     )
     return [node]
