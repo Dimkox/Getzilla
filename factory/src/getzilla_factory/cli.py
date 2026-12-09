@@ -41,6 +41,10 @@ def main(argv: list[str] | None = None, *, worker_process=None) -> int:
     sub.add_parser("health")
     intake = sub.add_parser("intake")
     intake.add_argument("file")
+    planner = sub.add_parser("planner", help="factory planner: polls GitHub issues with 'factory' label and builds DAGs")
+    planner.add_argument("--dry-run", action="store_true", help="don't publish or modify issues")
+    planner.add_argument("--once", action="store_true", help="run one cycle and exit")
+    planner.add_argument("--interval", type=int, default=300, help="polling interval in seconds")
     sub.add_parser("workflow-bindings", help="read the current workflow intake bindings as the worker")
     publish = sub.add_parser("publish-workflow", help="publish the native workflow under an admitted product root")
     publish.add_argument("task_id")
@@ -179,6 +183,10 @@ def main(argv: list[str] | None = None, *, worker_process=None) -> int:
     correlation = str(uuid.uuid4())
     key = str(uuid.uuid4())
     headers = {"Authorization": f"Bearer {token}", "Idempotency-Key": key, "X-Correlation-ID": correlation}
+    if args.command == "planner":
+        from .planner_service import main as planner_main
+        return planner_main()
+
     transport = httpx.HTTPTransport(uds=args.socket)
     with httpx.Client(transport=transport, base_url="http://factory.local", timeout=5.0) as client:
         if args.command == "health":
