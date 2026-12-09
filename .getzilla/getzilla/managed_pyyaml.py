@@ -155,7 +155,7 @@ def prepare(stage, executable, targets, *, fetch, checked, environment, nonce):
             "from pip._vendor.packaging.specifiers import SpecifierSet;"
             "d=json.load(open(sys.argv[1]));tags=set(sys_tags());"
             "reqs=[Requirement(r) for r in d['requires_dist']];"
-            "reqs=[r for r in reqs if canonicalize_name(r.name)=='pyyaml' and (r.marker is None or r.marker.evaluate())];"
+            "reqs=[r for r in reqs if canonicalize_name(r.name)=='pyyaml' and (r.marker is None or r.marker.evaluate({'extra': ''}))];"
             "assert len(reqs)==1 and reqs[0].url is None and d['version'] in reqs[0].specifier;"
             "assert '.'.join(map(str,sys.version_info[:3])) in SpecifierSet(d['requires_python']);"
             "print(json.dumps({'compatible':any(bool(parse_wheel_filename(n)[3]&tags) for n in d['filenames'])}))")
