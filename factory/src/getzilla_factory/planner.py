@@ -66,6 +66,8 @@ def build_dag(issue: dict) -> list[PlanNode]:
         for word in forbid.split()
         if "/" in word
     ))
+    if "" in forbidden_files:
+        raise PlannerError("FORBID contains an empty path")
     overlap = {
         path for path in files
         if any(path == forbidden_path or path.startswith(forbidden_path.rstrip("/") + "/")

@@ -1,20 +1,187 @@
 import json
 import unittest
-from datetime import timedelta
+from contextlib import nullcontext
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+from tempfile import TemporaryDirectory
 from threading import Event
 from unittest.mock import Mock
 
 import httpx
 
 from factory.tests.test_contracts import NOW, valid_intake
-from factory.tests.test_planner import issue
+from factory.tests.test_planner import issue as planned_issue
 from getzilla_factory.contracts import TaskIntakeV1
-from getzilla_factory.github_intake import GitHubIssuePoller, GitHubPollError
+from getzilla_factory.github_intake import (
+    GitHubIssuePoller, GitHubPollError, IssueRejected, initialize_admission_state,
+)
 from getzilla_factory.models import Actor
 from getzilla_factory.service import AuthorizationError, FactoryService
+from getzilla_factory.store import AuthorityError, PostgresFactoryStore
+
+
+def issue(**updates):
+    return {
+        **planned_issue(), "user": {"login": "Dimkox", "id": 4_751_099}, "state": "open",
+        "updated_at": "2026-01-01T00:00:02Z", **updates,
+    }
+
+
+def event(event_id=1, *, login="Dimkox", action="labeled", at="2026-01-01T00:00:02Z"):
+    return {"id": event_id, "actor": {"login": login, "id": 4_751_099 if login == "Dimkox" else 10}, "event": action,
+            "created_at": at, "label": {"name": "factory"}}
 
 
 class GitHubIntakeTests(unittest.TestCase):
+    def setUp(self):
+        temporary = TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.admission_state = Path(temporary.name).resolve() / "admission.sqlite"
+        initialize_admission_state(self.admission_state)
+
+    def poller(self, repository, token=None, *, transport, events=None, details=None):
+        def respond(request):
+            path = request.url.path
+            if path.endswith("/events"):
+                return httpx.Response(200, json=events if events is not None else [event()])
+            if path.rsplit("/", 1)[-1].isdigit():
+                number = int(path.rsplit("/", 1)[-1])
+                return httpx.Response(200, json=details[number] if details is not None else issue(number=number))
+            return transport.handle_request(request)
+
+        return GitHubIssuePoller(repository, token, admission_state=self.admission_state,
+                                transport=httpx.MockTransport(respond))
+
+    def test_missing_ledger_does_not_get_silently_recreated(self):
+        self.admission_state.unlink()
+        transport = httpx.MockTransport(lambda _: httpx.Response(200, json=[issue()]))
+        with self.assertRaises(FileNotFoundError):
+            self.poller("owner/repository", transport=transport)
+        self.assertFalse(self.admission_state.exists())
+
+    def test_denies_foreign_issue_author_and_current_foreign_label(self):
+        author = issue(user={"login": "other"})
+        service = Mock()
+        prepare = Mock(return_value=valid_intake())
+        for record, events in ((author, [event()]), (issue(), [event(login="other")]),
+                (issue(), [event(), event(2, action="unlabeled", at="2026-01-01T00:00:03Z"),
+                           event(3, login="other", at="2026-01-01T00:00:04Z")])):
+            transport = httpx.MockTransport(lambda _: httpx.Response(200, json=[record]))
+            with self.poller("owner/repository", transport=transport,
+                             events=events, details={42: record}) as poller:
+                result = poller.poll_into(service, actor=object(), now=NOW, prepare=prepare)
+            self.assertEqual((result.submitted, result.skipped), (0, 1))
+        prepare.assert_not_called()
+        service.intake.assert_not_called()
+
+    def test_pins_digest_across_restart_and_requires_fresh_owner_relabel(self):
+        original = issue()
+        edited = issue(body=original["body"] + "\nNew note",
+                       updated_at="2026-01-01T00:00:04Z")
+        relabeled = {**edited, "updated_at": "2026-01-01T00:00:05Z"}
+        service = Mock()
+        def poll(record, events):
+            transport = httpx.MockTransport(lambda _: httpx.Response(200, json=[record]))
+            with self.poller("owner/repository", transport=transport,
+                             events=events, details={42: record}) as poller:
+                return poller.poll_into(service, actor=object(), now=NOW,
+                                        prepare=lambda _: valid_intake())
+
+        self.assertEqual(poll(original, [event()]).submitted, 1)
+        self.assertEqual(poll(original, [event()]).submitted, 1)
+        self.assertEqual(poll(edited, [event()]).skipped, 1)
+        self.assertEqual(poll(edited, [event(), event(2, at="2026-01-01T00:00:03Z")]).skipped, 1)
+        self.assertEqual(poll(relabeled, [event(), event(2, action="unlabeled", at="2026-01-01T00:00:04Z"),
+                                         event(3, at="2026-01-01T00:00:05Z")]).submitted, 1)
+        self.assertEqual(poll(original, [event()]).skipped, 1)
+        first, replay, revised = (call.args[0] for call in service.intake.call_args_list)
+        self.assertEqual(first, replay)
+        self.assertNotEqual(first.source_digest, revised.source_digest)
+
+    def test_foreign_label_identity_cannot_reuse_owner_login(self):
+        false_owner = {**event(), "actor": {"login": "Dimkox", "id": 10}}
+        transport = httpx.MockTransport(lambda _: httpx.Response(200, json=[issue()]))
+        service = Mock()
+        with self.poller("owner/repository", transport=transport, events=[false_owner]) as poller:
+            result = poller.poll_into(service, actor=object(), now=NOW, prepare=lambda _: valid_intake())
+        self.assertEqual((result.submitted, result.skipped), (0, 1))
+        service.intake.assert_not_called()
+
+    def test_factory_side_runner_uses_only_existing_claw_lab_exception(self):
+        transport = httpx.MockTransport(lambda _: httpx.Response(200, json=[issue()]))
+        store = Mock()
+        actor = Actor("poller", "client", frozenset({"task:submit"}), frozenset({"Dimkox/Getzilla"}))
+        stop = Mock(spec=Event)
+        stop.is_set.return_value = False
+        stop.wait.return_value = True
+        fixture = valid_intake()
+        fixture["repository_id"] = "Dimkox/Getzilla"
+        for field in ("m0_authority", "source_type", "source_id", "source_digest", "acceptance_ids", "request_id"):
+            fixture.pop(field)
+        with self.poller("Dimkox/Getzilla", transport=transport) as poller:
+            FactoryService(store).run_claw_lab_github_intake(
+                poller, actor=actor, prepare=lambda _: fixture, observe=Mock(), clock=lambda: NOW,
+                stop=stop, interval_seconds=60,
+            )
+        store.require_claw_lab_database.assert_called_once_with()
+        intake = store.intake.call_args.args[0]
+        self.assertEqual(intake.m0_authority.bootstrap_exception, "claw-lab-dev")
+        self.assertEqual(intake.m0_authority.issuer, "Dimkox")
+        self.assertEqual(intake.m0_authority.scope, "Dimkox/Getzilla:claw-lab")
+        self.assertEqual(intake.m0_authority.expires_at.isoformat(), "2026-12-15T20:54:00+00:00")
+        self.assertNotIn("m0_authority", fixture)
+
+    def test_factory_side_runner_rejects_expired_exception_before_polling(self):
+        respond = Mock()
+        actor = Actor("poller", "client", frozenset({"task:submit"}), frozenset({"Dimkox/Getzilla"}))
+        expired = datetime(2026, 12, 15, 20, 54, tzinfo=timezone.utc)
+        store = Mock()
+        with self.poller("Dimkox/Getzilla", transport=httpx.MockTransport(respond)) as poller:
+            with self.assertRaisesRegex(AuthorizationError, "exception unavailable"):
+                FactoryService(store).run_claw_lab_github_intake(
+                    poller, actor=actor, prepare=Mock(), observe=Mock(), clock=lambda: expired,
+                    stop=Event(), interval_seconds=60,
+                )
+        respond.assert_not_called()
+        store.intake.assert_not_called()
+
+    def test_store_checks_exact_database_name(self):
+        cursor = Mock()
+        store = Mock()
+        store._transaction.return_value = nullcontext(cursor)
+        cursor.fetchone.return_value = ("factory_lab",)
+        PostgresFactoryStore.require_claw_lab_database(store)
+        cursor.execute.assert_called_once_with("SELECT current_database()")
+        cursor.fetchone.return_value = ("factory_prod",)
+        with self.assertRaisesRegex(AuthorityError, "limited to factory_lab"):
+            PostgresFactoryStore.require_claw_lab_database(store)
+
+    def test_explicit_intake_refusal_does_not_stop_later_issue(self):
+        service = Mock()
+        service.intake.side_effect = [IssueRejected("private rejection"), None]
+        transport = httpx.MockTransport(lambda _: httpx.Response(200, json=[issue(), issue(number=43)]))
+        with self.poller("owner/repository", transport=transport) as poller:
+            result = poller.poll_into(service, actor=object(), now=NOW, prepare=lambda _: valid_intake())
+        self.assertEqual((result.submitted, result.skipped), (1, 1))
+        self.assertEqual([call.args[0].source_id for call in service.intake.call_args_list],
+                         ["owner/repository/issues/42", "owner/repository/issues/43"])
+
+    def test_explicit_issue_refusal_does_not_stop_later_issue(self):
+        service = Mock()
+        transport = httpx.MockTransport(lambda _: httpx.Response(200, json=[issue(), issue(number=43)]))
+        prepare = Mock(side_effect=[IssueRejected("private rejection"), valid_intake()])
+        observe = Mock()
+        stop = Mock(spec=Event)
+        stop.is_set.return_value = False
+        stop.wait.return_value = True
+        with self.poller("owner/repository", transport=transport) as poller:
+            poller.run(service, actor=object(), stop=stop, interval_seconds=30,
+                       prepare=prepare, observe=observe, clock=lambda: NOW)
+        self.assertEqual(observe.call_args_list[0].args, ("github_poll_issue_rejected",))
+        result = observe.call_args_list[1].args[0]
+        self.assertEqual((result.submitted, result.skipped), (1, 1))
+        self.assertEqual(service.intake.call_args.args[0].source_id, "owner/repository/issues/43")
+
     def test_polls_factory_issues_and_submits_a_closed_intake(self):
         requests = []
 
@@ -34,7 +201,7 @@ class GitHubIntakeTests(unittest.TestCase):
         store = Mock()
         service = FactoryService(store)
         actor = Actor("poller", "client", frozenset({"task:submit"}), frozenset({"owner/repository"}))
-        with GitHubIssuePoller("owner/repository", "example-token", transport=httpx.MockTransport(respond)) as poller:
+        with self.poller("owner/repository", "example-token", transport=httpx.MockTransport(respond)) as poller:
             result = poller.poll_into(service, actor=actor, now=NOW, prepare=trusted_fields)
             poller.poll_into(service, actor=actor, now=NOW, prepare=trusted_fields)
         self.assertEqual((result.submitted, result.skipped), (1, 2))
@@ -58,7 +225,7 @@ class GitHubIntakeTests(unittest.TestCase):
             requests.append(request)
             return httpx.Response(302, headers={"Location": "https://other.invalid/example-token"})
 
-        with GitHubIssuePoller("owner/repository", "example-token", transport=httpx.MockTransport(respond)) as poller:
+        with self.poller("owner/repository", "example-token", transport=httpx.MockTransport(respond)) as poller:
             with self.assertRaisesRegex(GitHubPollError, "^github_poll_status_302$"):
                 poller.poll_into(Mock(), actor=object(), now=NOW, prepare=Mock())
         self.assertEqual(len(requests), 1)
@@ -72,7 +239,7 @@ class GitHubIntakeTests(unittest.TestCase):
             })
 
         service = Mock()
-        with GitHubIssuePoller("owner/repository", transport=httpx.MockTransport(respond)) as poller:
+        with self.poller("owner/repository", transport=httpx.MockTransport(respond)) as poller:
             result = poller.poll_into(service, actor=object(), now=NOW, prepare=lambda _: valid_intake())
         self.assertEqual(result.submitted, 2)
         self.assertEqual(result.skipped, 100)
@@ -81,7 +248,7 @@ class GitHubIntakeTests(unittest.TestCase):
     def test_never_submits_without_trusted_contract(self):
         service = Mock()
         transport = httpx.MockTransport(lambda _: httpx.Response(200, json=[issue()]))
-        with GitHubIssuePoller("owner/repository", transport=transport) as poller:
+        with self.poller("owner/repository", transport=transport) as poller:
             with self.assertRaisesRegex(ValueError, "missing"):
                 poller.poll_into(service, actor=object(), now=NOW, prepare=lambda _: {})
         service.intake.assert_not_called()
@@ -91,7 +258,7 @@ class GitHubIntakeTests(unittest.TestCase):
         service = FactoryService(store)
         actor = Actor("poller", "client", frozenset({"task:submit"}), frozenset({"other/repo"}))
         transport = httpx.MockTransport(lambda _: httpx.Response(200, json=[issue()]))
-        with GitHubIssuePoller("owner/repository", transport=transport) as poller:
+        with self.poller("owner/repository", transport=transport) as poller:
             with self.assertRaises(AuthorizationError):
                 poller.poll_into(service, actor=actor, now=NOW, prepare=lambda _: valid_intake())
         store.intake.assert_not_called()
@@ -106,7 +273,7 @@ class GitHubIntakeTests(unittest.TestCase):
             return payload
 
         transport = httpx.MockTransport(lambda _: httpx.Response(200, json=[issue()]))
-        with GitHubIssuePoller("owner/repository", transport=transport) as poller:
+        with self.poller("owner/repository", transport=transport) as poller:
             poller.poll_into(service, actor=object(), now=NOW, prepare=lambda _: valid_intake())
             poller.poll_into(service, actor=object(), now=refreshed, prepare=prepare_refresh)
         first, second = (call.args[0] for call in service.intake.call_args_list)
@@ -128,7 +295,7 @@ class GitHubIntakeTests(unittest.TestCase):
 
         service = Mock()
         clock = Mock(side_effect=[NOW, NOW + timedelta(seconds=30)])
-        with GitHubIssuePoller("owner/repository", transport=httpx.MockTransport(respond)) as poller:
+        with self.poller("owner/repository", transport=httpx.MockTransport(respond)) as poller:
             poller.run(service, actor=object(), stop=stop, interval_seconds=30,
                        prepare=lambda _: valid_intake(), observe=outcome, clock=clock)
         self.assertEqual(outcome.call_args_list[0].args, ("github_poll_status_503",))
@@ -140,7 +307,7 @@ class GitHubIntakeTests(unittest.TestCase):
         observe = Mock()
         stop = Event()
         transport = httpx.MockTransport(lambda _: httpx.Response(200, json=[issue()]))
-        with GitHubIssuePoller("owner/repository", transport=transport) as poller:
+        with self.poller("owner/repository", transport=transport) as poller:
             with self.assertRaisesRegex(RuntimeError, "^broken preparer$"):
                 poller.run(Mock(), actor=object(), stop=stop, interval_seconds=30,
                            prepare=Mock(side_effect=RuntimeError("broken preparer")),
@@ -153,6 +320,6 @@ class GitHubIntakeTests(unittest.TestCase):
             return httpx.Response(200, stream=httpx.ByteStream(b"compressed"),
                                   headers={"Content-Encoding": "gzip"})
 
-        with GitHubIssuePoller("owner/repository", transport=httpx.MockTransport(respond)) as poller:
+        with self.poller("owner/repository", transport=httpx.MockTransport(respond)) as poller:
             with self.assertRaisesRegex(GitHubPollError, "^github_poll_unsupported_encoding$"):
                 poller.poll_into(Mock(), actor=object(), now=NOW, prepare=Mock())
