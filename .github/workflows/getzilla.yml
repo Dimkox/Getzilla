@@ -639,11 +639,8 @@ jobs:
           for f in /etc/apt/sources.list.d/*; do if grep -q 'packages.microsoft.com' "$f"; then sudo rm -f "$f"; fi; done
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends bubblewrap
-<<<<<<< HEAD
           # Enable unprivileged user namespaces (required on ubuntu-24.04).
           sudo sysctl -w kernel.unprivileged_userns_clone=1
-=======
->>>>>>> origin/main
           # Admit namespaces only for the distro-owned sandbox executable.
           sudo tee /etc/apparmor.d/bwrap >/dev/null <<'PROFILE'
           abi <abi/4.0>,
@@ -923,7 +920,6 @@ jobs:
           path: ${{ runner.temp }}/getzilla-evidence/
           retention-days: 30
           if-no-files-found: error
-<<<<<<< HEAD
 
   macos-install:
     runs-on: macos-latest
@@ -1122,6 +1118,3 @@ jobs:
           MACOS_INSTALL_RESULT: ${{ needs.macos-install.result }}
           MACOS_RESULT: ${{ needs.macos-core.result }}
         run: test "$MACOS_INSTALL_RESULT" = success && test "$MACOS_RESULT" = success
-# Trigger workflow
-=======
->>>>>>> origin/main
