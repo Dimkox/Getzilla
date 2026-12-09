@@ -1,4 +1,4 @@
-import pytest
+import unittest
 
 from getzilla_factory.planner import PlannerError, build_dag
 
@@ -29,60 +29,58 @@ def issue(body=BODY, labels=("factory",)):
     }
 
 
-def test_builds_one_node_with_explicit_checks():
-    [node] = build_dag(issue())
-    assert node.node_key
-    assert node.title == "Plan a change"
-    assert node.invariants == ("INV-002",)
-    assert node.forbidden == ("AC-999", "FORBID-003")
-    assert node.red_check == "pytest -q --collect-only"
-    assert node.green_check == "pytest -q"
-    assert node.depends_on == ()
+class PlannerTests(unittest.TestCase):
+    def test_builds_one_node_with_explicit_checks(self):
+        [node] = build_dag(issue())
+        self.assertTrue(node.node_key)
+        self.assertEqual(node.title, "Plan a change")
+        self.assertEqual(node.invariants, ("INV-002",))
+        self.assertEqual(node.forbidden, ("AC-999", "FORBID-003"))
+        self.assertEqual(node.red_check, "pytest -q --collect-only")
+        self.assertEqual(node.green_check, "pytest -q")
+        self.assertEqual(node.depends_on, ())
 
+    def test_separates_allowed_and_forbidden_paths(self):
+        [node] = build_dag(issue())
+        self.assertEqual(node.files, ("src/module.py",))
+        self.assertEqual(node.forbidden_files, (".github/workflows/ci.yml",))
 
-def test_separates_allowed_and_forbidden_paths():
-    [node] = build_dag(issue())
-    assert node.files == ("src/module.py",)
-    assert node.forbidden_files == (".github/workflows/ci.yml",)
+    def test_requires_green_section(self):
+        with self.assertRaises(PlannerError):
+            build_dag(issue(BODY.replace("## GREEN", "## Other")))
 
+    def test_acceptance_only_uses_ids_in_ac_section(self):
+        [node] = build_dag(issue())
+        self.assertEqual(node.acceptance, ("AC-001",))
 
-def test_requires_green_section():
-    with pytest.raises(PlannerError):
-        build_dag(issue(BODY.replace("## GREEN", "## Other")))
+    def test_rejects_path_in_both_lists(self):
+        with self.assertRaises(PlannerError):
+            build_dag(issue(BODY.replace("src/module.py", ".github/workflows/ci.yml")))
 
+    def test_requires_factory_label(self):
+        with self.assertRaises(PlannerError):
+            build_dag(issue(labels=("bug",)))
 
-def test_acceptance_only_uses_ids_in_ac_section():
-    [node] = build_dag(issue())
-    assert node.acceptance == ("AC-001",)
+    def test_preserves_forbidden_directory_and_strips_wrapping_punctuation(self):
+        body = BODY.replace(
+            "`.github/workflows/ci.yml`",
+            """(`.github/`), and ["tests/test_ci_gate.py"];""",
+        )
+        [node] = build_dag(issue(body))
+        self.assertEqual(node.forbidden_files, (".github/", "tests/test_ci_gate.py"))
 
+    def test_rejects_forbidden_file_with_trailing_punctuation(self):
+        body = BODY.replace("`.github/workflows/ci.yml`", ".github/workflows/ci.yml.")
+        body = body.replace("src/module.py", ".github/workflows/ci.yml")
+        with self.assertRaisesRegex(PlannerError, "both FILES and FORBID"):
+            build_dag(issue(body))
 
-def test_rejects_path_in_both_lists():
-    with pytest.raises(PlannerError):
-        build_dag(issue(BODY.replace("src/module.py", ".github/workflows/ci.yml")))
+    def test_rejects_file_inside_a_forbidden_directory(self):
+        body = BODY.replace("`.github/workflows/ci.yml`", ".github/")
+        body = body.replace("src/module.py", ".github/workflows/ci.yml")
+        with self.assertRaisesRegex(PlannerError, "both FILES and FORBID"):
+            build_dag(issue(body))
 
-
-def test_requires_factory_label():
-    with pytest.raises(PlannerError):
-        build_dag(issue(labels=("bug",)))
-
-
-def test_preserves_forbidden_directory_and_strips_wrapping_punctuation():
-    body = BODY.replace(
-        "`.github/workflows/ci.yml`",
-        """(`.github/`), and ["tests/test_ci_gate.py"];""",
-    )
-    [node] = build_dag(issue(body))
-    assert node.forbidden_files == (".github/", "tests/test_ci_gate.py")
-
-
-@pytest.mark.parametrize("forbidden", [".github/workflows/ci.yml.", ".github/"])
-def test_rejects_forbidden_file_with_punctuation_or_inside_directory(forbidden):
-    body = BODY.replace("`.github/workflows/ci.yml`", forbidden)
-    body = body.replace("src/module.py", ".github/workflows/ci.yml")
-    with pytest.raises(PlannerError, match="both FILES and FORBID"):
-        build_dag(issue(body))
-
-
-def test_rejects_repeated_section_heading_ignoring_case():
-    with pytest.raises(PlannerError, match="Repeated section"):
-        build_dag(issue(BODY + "\n## forbid\nsrc/other.py\n"))
+    def test_rejects_repeated_section_heading_ignoring_case(self):
+        with self.assertRaisesRegex(PlannerError, "Repeated section"):
+            build_dag(issue(BODY + "\n## forbid\nsrc/other.py\n"))
