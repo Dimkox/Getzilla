@@ -1110,3 +1110,4 @@ jobs:
           MACOS_INSTALL_RESULT: ${{ needs.macos-install.result }}
           MACOS_RESULT: ${{ needs.macos-core.result }}
         run: test "$MACOS_INSTALL_RESULT" = success && test "$MACOS_RESULT" = success
+# Trigger workflow
