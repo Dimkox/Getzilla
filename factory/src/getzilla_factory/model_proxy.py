@@ -180,20 +180,32 @@ def usage_journal_path(socket_path: Path) -> Path:
 
 
 def read_usage_records(socket_path: Path, offset: int = 0) -> tuple[tuple[dict, ...], int]:
+    """Return records from the offset and the snapshot size in bytes."""
+    records, size, _ = snapshot_usage_journal(socket_path, offset)
+    return records, size
+
+
+def snapshot_usage_journal(
+    socket_path: Path, offset: int = 0, *, expected_identity: tuple[int, int] | None = None,
+) -> tuple[tuple[dict, ...], int, tuple[int, int]]:
     """Read the usage records that the proxy appended since the byte offset.
 
     The proxy serves one request at a time and one worker, so the records after the offset belong
-    to the run that called between the two reads. A record carries the five token buckets of the
-    answer and nothing else: no header, no body, no key of the API.
+    to the run that called between the two reads. Bind the offset to the journal descriptor's
+    identity so a replacement cannot supply records for a previously opened window.
     """
     # A running proxy always writes its initial marker. Open once and validate the same file
     # descriptor used for the byte snapshot, even if the directory entry changes meanwhile.
     def open_journal(path, flags):
         return os.open(path, flags | os.O_NOFOLLOW | os.O_NONBLOCK)
 
+    path = usage_journal_path(socket_path)
     try:
-        with open(usage_journal_path(socket_path), "rb", opener=open_journal) as stream:
+        with open(path, "rb", opener=open_journal) as stream:
             info = os.fstat(stream.fileno())
+            identity = info.st_dev, info.st_ino
+            if expected_identity is not None and identity != expected_identity:
+                raise ModelProxyError("model_usage_journal_replaced")
             if not stat.S_ISREG(info.st_mode) or info.st_uid != os.geteuid() or not 0 <= offset <= info.st_size:
                 raise ValueError("invalid journal file or offset")
             if offset:
@@ -208,7 +220,12 @@ def read_usage_records(socket_path: Path, offset: int = 0) -> tuple[tuple[dict, 
                     raise ValueError("partial journal record")
                 records.append(_decode_usage_record(line))
                 remaining -= len(line)
-            return tuple(records), info.st_size
+            current = path.lstat()
+            if (current.st_dev, current.st_ino) != identity:
+                raise ModelProxyError("model_usage_journal_replaced")
+            return tuple(records), info.st_size, identity
+    except ModelProxyError:
+        raise
     except (OSError, ValueError, RecursionError) as exc:
         raise ModelProxyError("model_usage_journal_unreadable") from exc
 

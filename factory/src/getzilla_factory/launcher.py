@@ -32,7 +32,7 @@ from .contracts import canonical_digest
 from .execution_contracts import ExecutionSelectionV1, TaskPacketV1
 from .local_writer import LocalWriter, WriterStop, local_result_envelope
 from .model_writer import ModelProxyLock, ModelWriterError, ModelWriterProfile, local_model_writer
-from .model_proxy import ModelProxyError, read_usage_records, require_healthy_usage_journal
+from .model_proxy import ModelProxyError, require_healthy_usage_journal, snapshot_usage_journal
 from .models import Actor, ExecutionGrant, ExecutionStage, FailureClass, LeaseGrant
 from .pricing import PriceTableV1, price_table_digest
 from .protocol import PROTOCOL_VERSION_V2
@@ -663,6 +663,12 @@ class LocalWriterDispatch:
             lease, outcome=failure, actor=self.actor, now=datetime.now(timezone.utc), diagnostic=diagnostic,
         )
 
+    def _quarantine_unknown_usage(self, handle: WorkspaceHandle, lease: LeaseGrant, diagnostic: str) -> None:
+        # A repeat could spend more without accounting for this run. Preserve the refusal marker
+        # before releasing the lease so recovery cannot anchor the unadmitted result.
+        self.janitor.quarantine_usage_refusal(handle, timeout_seconds=RELEASE_TIMEOUT_SECONDS)
+        self._release_run_failed(lease, FailureClass.PROTOCOL, diagnostic)
+
     def _dispatch(self, grant: ExecutionGrant, packet: TaskPacketV1, renew: Callable[[], LeaseGrant],
                   stop_event: threading.Event | None = None):
         lease = grant.lease
@@ -679,7 +685,6 @@ class LocalWriterDispatch:
             raise LauncherError(diagnostic) from exc
         self._require_parent_results(grant, parents)
         model = self.profile.model
-        usage_offset = 0
         if model is not None:
             if self.proxy_lock is None:
                 raise LauncherError("model_proxy_lock_unavailable")
@@ -687,7 +692,7 @@ class LocalWriterDispatch:
             try:
                 self.proxy_lock.verify_current()
                 # The initial offset separates old journal records from this writer's usage.
-                _, usage_offset = read_usage_records(proxy_socket, 0)
+                _, usage_offset, usage_identity = snapshot_usage_journal(proxy_socket)
             except (ModelWriterError, ModelProxyError) as exc:
                 raise LauncherError(str(exc)) from exc
         # The stages of the run follow the plan: the store completes a run only from the collecting stage.
@@ -731,9 +736,12 @@ class LocalWriterDispatch:
             # The usage of a model run is the fact of the proxy: the buckets that the upstream
             # answers carried while the writer of this run was the only caller of the proxy.
             try:
+                self.proxy_lock.verify_current()
                 require_healthy_usage_journal(proxy_socket)
-                records, _ = read_usage_records(proxy_socket, usage_offset)
-            except ModelProxyError as exc:
+                records, _, _ = snapshot_usage_journal(proxy_socket, usage_offset, expected_identity=usage_identity)
+                self.proxy_lock.verify_current()
+            except (ModelProxyError, ModelWriterError) as exc:
+                self._quarantine_unknown_usage(handle, pulse.lease or lease, str(exc))
                 raise LauncherError(str(exc)) from exc
             model_usage = [0, 0, 0, 0, 0]
             for record in records:
@@ -741,14 +749,8 @@ class LocalWriterDispatch:
                 if record.get("complete") is not True:
                     # An answer whose usage named no input or output tokens is an unknown spend:
                     # the window refuses as a whole instead of a fabricated zero beside the known.
-                    # Variant B for the usage fact of a model provider: the claimed run terminates
-                    # at once as an infrastructure failure whose diagnostic names the missing
-                    # completed model call, the lease is not burned waiting for recovery, and the
-                    # reason reaches the run report, not only the journal.
-                    self.janitor.quarantine_usage_refusal(handle, timeout_seconds=RELEASE_TIMEOUT_SECONDS)
-                    self._release_run_failed(pulse.lease or lease,
-                                             FailureClass.PROVIDER_TRANSPORT_UNAVAILABLE,
-                                             "model_writer_usage_unavailable: no completed model call")
+                    self._quarantine_unknown_usage(handle, pulse.lease or lease,
+                                                   "model_writer_usage_unavailable: no completed model call")
                     raise LauncherError("model_writer_usage_unavailable")
                 for index, name in enumerate(("input_tokens", "output_tokens", "reasoning_tokens",
                                               "cached_input_tokens", "cache_write_tokens")):
@@ -757,14 +759,8 @@ class LocalWriterDispatch:
             if not any(model_usage):
                 # The model answered, but no usage fact arrived from the proxy: the result of the
                 # run is not offered, and a provider that called a model never records zero tokens.
-                # Variant B for the usage fact of a model provider: the claimed run terminates at
-                # once as an infrastructure failure whose diagnostic names the missing completed
-                # model call, the lease is not burned waiting for recovery, and the reason reaches
-                # the run report, not only the journal.
-                self.janitor.quarantine_usage_refusal(handle, timeout_seconds=RELEASE_TIMEOUT_SECONDS)
-                self._release_run_failed(pulse.lease or lease,
-                                         FailureClass.PROVIDER_TRANSPORT_UNAVAILABLE,
-                                         "model_writer_usage_unavailable: no completed model call")
+                self._quarantine_unknown_usage(handle, pulse.lease or lease,
+                                               "model_writer_usage_unavailable: no completed model call")
                 raise LauncherError("model_writer_usage_unavailable")
         # The result commit gets its ref before anything else can fail or end this process.
         anchored = None
