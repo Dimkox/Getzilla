@@ -24,7 +24,7 @@ class PlanNode:
 
 _SECTION = re.compile(r"^## (.*)$", re.MULTILINE)
 _REQUIREMENT_ID = re.compile(r"\b[A-Z]+-\d{3,6}\b")
-_PATH = re.compile(r"(?<![\w./-])[\w.-]*(?:/[\w.-]+)+")
+_PATH_WRAPPING = "`'\"()[]{}<>"
 
 
 def _requirement_ids(section: str) -> tuple[str, ...]:
@@ -37,10 +37,12 @@ def build_dag(issue: dict) -> list[PlanNode]:
         raise PlannerError("issue must have the factory label")
 
     parts = _SECTION.split(issue["body"] or "")
-    sections = {
-        heading.strip().casefold(): content.strip()
-        for heading, content in zip(parts[1::2], parts[2::2])
-    }
+    sections = {}
+    for heading, content in zip(parts[1::2], parts[2::2]):
+        section = heading.strip().casefold()
+        if section in sections:
+            raise PlannerError(f"Repeated section: {heading.strip()}")
+        sections[section] = content.strip()
     acceptance = _requirement_ids(sections.get("ac", ""))
     if not acceptance:
         raise PlannerError("AC must contain at least one requirement ID")
@@ -59,8 +61,16 @@ def build_dag(issue: dict) -> list[PlanNode]:
         raise PlannerError("RED and GREEN must both contain a check")
 
     forbid = sections.get("forbid", "")
-    forbidden_files = tuple(dict.fromkeys(_PATH.findall(forbid)))
-    overlap = set(files).intersection(forbidden_files)
+    forbidden_files = tuple(dict.fromkeys(
+        word.lstrip(_PATH_WRAPPING).rstrip(_PATH_WRAPPING + ".,;:")
+        for word in forbid.split()
+        if "/" in word
+    ))
+    forbidden_directories = tuple(path for path in forbidden_files if path.endswith("/"))
+    overlap = {
+        path for path in files
+        if path in forbidden_files or path.startswith(forbidden_directories)
+    }
     if overlap:
         raise PlannerError(f"Paths in both FILES and FORBID: {', '.join(sorted(overlap))}")
 

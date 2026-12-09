@@ -64,3 +64,25 @@ def test_rejects_path_in_both_lists():
 def test_requires_factory_label():
     with pytest.raises(PlannerError):
         build_dag(issue(labels=("bug",)))
+
+
+def test_preserves_forbidden_directory_and_strips_wrapping_punctuation():
+    body = BODY.replace(
+        "`.github/workflows/ci.yml`",
+        """(`.github/`), and ["tests/test_ci_gate.py"];""",
+    )
+    [node] = build_dag(issue(body))
+    assert node.forbidden_files == (".github/", "tests/test_ci_gate.py")
+
+
+@pytest.mark.parametrize("forbidden", [".github/workflows/ci.yml.", ".github/"])
+def test_rejects_forbidden_file_with_punctuation_or_inside_directory(forbidden):
+    body = BODY.replace("`.github/workflows/ci.yml`", forbidden)
+    body = body.replace("src/module.py", ".github/workflows/ci.yml")
+    with pytest.raises(PlannerError, match="both FILES and FORBID"):
+        build_dag(issue(body))
+
+
+def test_rejects_repeated_section_heading_ignoring_case():
+    with pytest.raises(PlannerError, match="Repeated section"):
+        build_dag(issue(BODY + "\n## forbid\nsrc/other.py\n"))
