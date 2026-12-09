@@ -37,7 +37,7 @@ from getzilla_factory.launcher import (
     validate_writer_boundary,
 )
 from getzilla_factory.local_writer import LocalWriter, LocalWriterResult
-from getzilla_factory.model_proxy import ModelProxy, usage_journal_path
+from getzilla_factory.model_proxy import ModelProxy, proxy_lock_path, usage_journal_path
 from getzilla_factory.models import Actor, ExecutionGrant, ExecutionStage
 from getzilla_factory.pricing import PriceTableV1, price_table_digest
 from getzilla_factory.store import StoreError
@@ -1355,6 +1355,7 @@ class ModelUsageTests(TemporaryRoot):
         dispatch(EXECUTION, PACKET, self.renew)
         self.assertEqual(dispatch.last_error, "LauncherError: model_proxy_usage_journal_failed")
         self.admit.assert_not_called()
+        self.assert_usage_failure_released("model_proxy_usage_journal_failed")
         self.assertFalse(any(call[0] == "commit_execution_proposal" for call in self.service.method_calls))
         self.assertEqual(replies, [(200, None), (502, "model_proxy_usage_unrecorded"),
                                    (503, "model_proxy_usage_journal_failed")])
@@ -1421,9 +1422,63 @@ class ModelUsageTests(TemporaryRoot):
         dispatch(EXECUTION, PACKET, self.renew)
         self.assertEqual(dispatch.last_error, "LauncherError: model_usage_journal_unreadable")
         self.admit.assert_not_called()
+        self.assert_usage_failure_released("model_usage_journal_unreadable")
         self.assertFalse(any(call[0] == "commit_execution_proposal" for call in self.service.method_calls))
 
-    def test_an_incomplete_usage_record_terminates_the_run_at_once_as_an_infrastructure_failure(self):
+    def test_a_replaced_journal_is_refused_even_when_its_records_are_valid(self):
+        def replace_journal():
+            old = self.journal.with_suffix(".old")
+            self.journal.rename(old)
+            self.journal.write_bytes(old.read_bytes())
+
+        writer_head = orphan_commit(self.root / "repo")
+        dispatch = self.dispatch(journal_records=[self.record(input_tokens=11, output_tokens=7)],
+                                 during_run=replace_journal)
+        with patch.object(FakeWriter, "commit", writer_head):
+            dispatch(EXECUTION, PACKET, self.renew)
+
+        self.assertEqual(dispatch.last_error, "LauncherError: model_usage_journal_replaced")
+        self.assert_usage_refusal_quarantined(writer_head)
+        self.assert_usage_failure_released("model_usage_journal_replaced")
+        self.admit.assert_not_called()
+
+    def test_a_missing_final_journal_quarantines_the_result(self):
+        writer_head = orphan_commit(self.root / "repo")
+        dispatch = self.dispatch(during_run=self.journal.unlink)
+        with patch.object(FakeWriter, "commit", writer_head):
+            dispatch(EXECUTION, PACKET, self.renew)
+
+        self.assertEqual(dispatch.last_error, "LauncherError: model_usage_journal_unreadable")
+        self.assert_usage_refusal_quarantined(writer_head)
+        self.assert_usage_failure_released("model_usage_journal_unreadable")
+        self.admit.assert_not_called()
+
+    def test_a_replaced_lock_is_refused_before_admitting_the_result(self):
+        def replace_lock():
+            lock = proxy_lock_path(self.profile.model.proxy_socket)
+            lock.rename(lock.with_suffix(".old"))
+            lock.touch(mode=0o600)
+
+        writer_head = orphan_commit(self.root / "repo")
+        dispatch = self.dispatch(journal_records=[self.record(input_tokens=11, output_tokens=7)],
+                                 during_run=replace_lock)
+        with patch.object(FakeWriter, "commit", writer_head):
+            dispatch(EXECUTION, PACKET, self.renew)
+
+        self.assertEqual(dispatch.last_error, "LauncherError: model_proxy_lock_replaced")
+        self.assert_usage_refusal_quarantined(writer_head)
+        self.assert_usage_failure_released("model_proxy_lock_replaced")
+        self.admit.assert_not_called()
+
+    def assert_usage_failure_released(self, diagnostic):
+        from getzilla_factory.models import FailureClass
+
+        self.service.release.assert_called_once()
+        arguments, keywords = self.service.release.call_args
+        self.assertEqual((arguments[0], keywords["outcome"], keywords["diagnostic"]),
+                         (LEASE, FailureClass.PROTOCOL, diagnostic))
+
+    def test_an_incomplete_usage_record_terminates_the_run_with_a_protocol_failure(self):
         from getzilla_factory.models import FailureClass
 
         complete = self.record(input_tokens=11, output_tokens=7)
@@ -1434,13 +1489,11 @@ class ModelUsageTests(TemporaryRoot):
         with patch.object(FakeWriter, "commit", writer_head):
             dispatch(EXECUTION, PACKET, self.renew)
         self.assertEqual(dispatch.last_error, "LauncherError: model_writer_usage_unavailable")
-        # Variant B for the usage fact of a model provider, as for a missing parent result: the
-        # claimed run terminates at once as an infrastructure failure whose diagnostic names the
-        # missing completed model call, and the lease is not burned waiting for recovery.
+        # Refuse the unknown spend without allowing an automatic new attempt.
         self.assertEqual(self.service.release.call_count, 1)
         arguments, keywords = self.service.release.call_args
         self.assertEqual((arguments[0], keywords["outcome"]),
-                         (LEASE, FailureClass.PROVIDER_TRANSPORT_UNAVAILABLE))
+                         (LEASE, FailureClass.PROTOCOL))
         self.assertEqual(keywords["diagnostic"],
                          "model_writer_usage_unavailable: no completed model call")
         self.assertEqual([item[0] for item in self.service.method_calls],
@@ -1450,7 +1503,7 @@ class ModelUsageTests(TemporaryRoot):
         self.assertEqual(self.admit.call_args_list, [])
         self.assert_usage_refusal_quarantined(writer_head)
 
-    def test_a_run_without_usage_records_terminates_the_run_at_once_as_an_infrastructure_failure(self):
+    def test_a_run_without_usage_records_terminates_the_run_with_a_protocol_failure(self):
         from getzilla_factory.models import FailureClass
 
         writer_head = orphan_commit(self.root / "repo")
@@ -1458,14 +1511,11 @@ class ModelUsageTests(TemporaryRoot):
         with patch.object(FakeWriter, "commit", writer_head):
             dispatch(EXECUTION, PACKET, self.renew)
         self.assertEqual(dispatch.last_error, "LauncherError: model_writer_usage_unavailable")
-        # Variant B for the usage fact of a model provider: a provider that called a model never
-        # records zero tokens, so the claimed run terminates at once as an infrastructure failure
-        # whose diagnostic names the missing completed model call, and the lease is not burned
-        # waiting for recovery.
+        # Refuse the unknown spend without allowing an automatic new attempt.
         self.assertEqual(self.service.release.call_count, 1)
         arguments, keywords = self.service.release.call_args
         self.assertEqual((arguments[0], keywords["outcome"]),
-                         (LEASE, FailureClass.PROVIDER_TRANSPORT_UNAVAILABLE))
+                         (LEASE, FailureClass.PROTOCOL))
         self.assertEqual(keywords["diagnostic"],
                          "model_writer_usage_unavailable: no completed model call")
         self.assertEqual([item[0] for item in self.service.method_calls],
@@ -1659,14 +1709,14 @@ class WorkerEnvironmentTests(TemporaryRoot):
         dispatch.service.execution_parent_results.return_value = ()
         observed = []
 
-        def read_locked(path, offset):
+        def read_locked(path, offset=0):
             # A different open-file description must fail while the worker holds its lock.
             with lock_path.open("rb") as contender, self.assertRaises(BlockingIOError):
                 fcntl.flock(contender, fcntl.LOCK_EX | fcntl.LOCK_NB)
             observed.append((path, offset))
-            return (), offset
+            return (), offset, (0, 0)
 
-        with patch.object(launcher, "read_usage_records", side_effect=read_locked):
+        with patch.object(launcher, "snapshot_usage_journal", side_effect=read_locked):
             # Build a fresh writer twice. Neither construction may contend for the worker's lock.
             first = dispatch.writer_port(dispatch.profile, dispatch.confine)
             second = dispatch.writer_port(dispatch.profile, dispatch.confine)
@@ -1690,7 +1740,7 @@ class WorkerEnvironmentTests(TemporaryRoot):
                 return result
 
             with patch.object(os, "stat", side_effect=stat_with_new_inode), \
-                    patch.object(launcher, "read_usage_records", return_value=((), 0)) as read_usage, \
+                    patch.object(launcher, "snapshot_usage_journal", return_value=((), 0, (0, 0))) as read_usage, \
                     patch.object(dispatch, "writer_port") as writer_port:
                 dispatch(EXECUTION, PACKET, Mock(return_value=LEASE))
             read_usage.assert_not_called()
