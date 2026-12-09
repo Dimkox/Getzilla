@@ -508,12 +508,47 @@ def _read_manifest_text(root: Path, relative: str) -> str:
         raise VulnerabilityError(f'incomplete {label}inventory: unsafe or unreadable source input') from None
 
 
+def _managed_environment_alias(root: Path, name: str, patterns: tuple[str, ...]) -> bool:
+    if name != '.venv' and not re.fullmatch(r'\.venv\.previous-[0-9a-f]{32}', name):
+        return False
+    target = Path(os.readlink(root / name))
+    if target.is_absolute():
+        if not target.is_relative_to(root.absolute()):
+            return False
+        target = target.relative_to(root.absolute())
+    return (
+        target.parent == Path('.getzilla/runtime/environments')
+        and re.fullmatch(r'current-[a-z0-9_]{8}', target.name) is not None
+        and _excluded(target.as_posix() + '/.inventory-child', patterns)
+    )
+
+
+def _ignored_environment_aliases(root: Path, aliases: list[str]) -> bool:
+    metadata = root / '.git'
+    if metadata.is_symlink() or not (metadata.is_dir() or metadata.is_file()):
+        return False
+    expected = sorted(name.encode('ascii') for name in aliases)
+    environment = {name: value for name, value in os.environ.items() if not name.startswith('GIT_')}
+    try:
+        # Without --no-index, Git only reports untracked matches for ignore rules.
+        result = subprocess.run(
+            ['git', '-c', 'core.fsmonitor=false', 'check-ignore', '-z', '--stdin'],
+            cwd=root, env=environment, input=b'\0'.join([*expected, b'']),
+            capture_output=True, timeout=10, check=False,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+    records = result.stdout.split(b'\0')
+    return result.returncode == 0 and records[-1] == b'' and sorted(records[:-1]) == expected
+
+
 def _inventory_files(root: Path, patterns: tuple[str, ...]) -> list[str]:
     """Count entries before materialization; never follow source directory links."""
     declarations = {'Cargo.toml', 'package.json', 'composer.json', 'Gemfile', 'Pipfile',
                     'setup.py', 'setup.cfg', 'requirements.in',
                     'pom.xml', 'build.gradle', 'build.gradle.kts'}
     pending, selected, count = [('', 0)], [], 0
+    environment_aliases = []
     try:
         while pending:
             relative, depth = pending.pop()
@@ -528,6 +563,9 @@ def _inventory_files(root: Path, patterns: tuple[str, ...]) -> list[str]:
                     if entry.name == '.git' or _excluded(name, patterns):
                         continue
                     if entry.is_symlink():
+                        if not relative and _managed_environment_alias(root, name, patterns):
+                            environment_aliases.append(name)
+                            continue
                         label = 'Cargo' if entry.name.startswith('Cargo.') else 'dependency'
                         raise VulnerabilityError(f'incomplete {label} inventory: linked source input')
                     if entry.is_dir(follow_symlinks=False):
@@ -539,6 +577,8 @@ def _inventory_files(root: Path, patterns: tuple[str, ...]) -> list[str]:
                         selected.append(name)
     except OSError:
         raise VulnerabilityError('incomplete inventory: unreadable source census') from None
+    if environment_aliases and not _ignored_environment_aliases(root, environment_aliases):
+        raise VulnerabilityError('incomplete dependency inventory: linked source input')
     return sorted(selected)
 
 
