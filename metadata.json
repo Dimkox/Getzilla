@@ -1,0 +1,46 @@
+{
+  "cli_version": "0.13.5",
+  "checkpoint_id": "01M9EA259ASX30X45RKWDV83DG",
+  "strategy": "manual-commit",
+  "branch": "feat/factory-m0-actions-attestation",
+  "checkpoints_count": 6,
+  "files_touched": null,
+  "sessions": [
+    {
+      "metadata": "/0/metadata.json",
+      "transcript": "/0/full.jsonl",
+      "compact_transcript": "/0/transcript.jsonl",
+      "content_hash": "/0/content_hash.txt",
+      "prompt": "/0/prompt.txt"
+    }
+  ],
+  "token_usage": {
+    "input_tokens": 46637,
+    "cache_creation_tokens": 0,
+    "cache_read_tokens": 24566656,
+    "output_tokens": 14835,
+    "api_call_count": 73,
+    "subagent_tokens": {
+      "input_tokens": 391421,
+      "cache_creation_tokens": 0,
+      "cache_read_tokens": 4971264,
+      "output_tokens": 2008,
+      "api_call_count": 16
+    },
+    "subagent_tokens_complete": true
+  },
+  "redaction": {
+    "replacements": 79,
+    "layers": {
+      "betterleaks": 0,
+      "connection_string": 0,
+      "credential_key": 0,
+      "credential_value": 5,
+      "credentialed_uri": 0,
+      "entropy": 74,
+      "key_context": 0,
+      "provider_token": 0,
+      "shell_stdin": 0
+    }
+  }
+}
