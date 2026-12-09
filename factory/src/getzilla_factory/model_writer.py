@@ -31,8 +31,9 @@ FILES_PLACEHOLDER = "{files}"
 # system, and only a path strictly inside either of them is the custody of the tooling.
 _TOOLING_PREFIXES = (Path("/opt"), Path("/usr"))
 _IDENTITY_LIMITS = {"client_id": 128, "client_version": 64, "model_id": 128}
-_PROFILE_FIELDS = frozenset({"client_id", "client_version", "model_id", "client_command", "proxy_socket",
-                             "price_table", "sandbox_ro_paths"})
+_LEGACY_PROFILE_FIELDS = frozenset({"client_id", "client_version", "model_id", "client_command",
+                                   "proxy_socket", "price_table"})
+_PROFILE_FIELDS = _LEGACY_PROFILE_FIELDS | {"sandbox_ro_paths"}
 
 
 class ModelWriterError(ValueError):
@@ -148,7 +149,7 @@ class ModelWriterProfile:
 
     @classmethod
     def from_dict(cls, data) -> "ModelWriterProfile":
-        if not isinstance(data, dict) or set(data) != _PROFILE_FIELDS:
+        if not isinstance(data, dict) or set(data) not in (_PROFILE_FIELDS, _LEGACY_PROFILE_FIELDS):
             raise ValueError("the model writer profile holds exactly its closed fields")
         command = data["client_command"]
         if (not isinstance(command, list) or not command
@@ -166,7 +167,7 @@ class ModelWriterProfile:
         socket = data["proxy_socket"]
         if not isinstance(socket, str) or not socket or not Path(socket).is_absolute() or ".." in Path(socket).parts:
             raise ValueError("the model proxy socket must be an absolute normalized path")
-        ro_paths = data["sandbox_ro_paths"]
+        ro_paths = data.get("sandbox_ro_paths", [])
         if (not isinstance(ro_paths, list)
                 or any(not isinstance(item, str) or not item or "\0" in item for item in ro_paths)):
             raise ValueError("the read-only tooling paths must be a list of absolute paths")

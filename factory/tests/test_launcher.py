@@ -142,6 +142,37 @@ class ProfileTests(TemporaryRoot):
         reader = profile_data(self.root, allowed_roles=["reader"], writer=None, checks=[])
         self.assertEqual(load_worker_profile(write_profile(self.root, reader)).writer, ())
 
+    def test_loads_a_legacy_v1_local_writer_profile_without_rewriting_it(self):
+        data = profile_data(self.root)
+        path = write_profile(self.root, data)
+        expected = load_worker_profile(path)
+        del data["model"]
+        path = write_profile(self.root, data)
+        original = path.read_bytes()
+
+        profile = load_worker_profile(path)
+
+        self.assertIsNone(profile.model)
+        self.assertEqual(profile.selection.to_dict(), expected.selection.to_dict())
+        self.assertEqual(profile.writer, expected.writer)
+        self.assertEqual(profile.checks, expected.checks)
+        self.assertEqual(path.read_bytes(), original)
+
+    def test_legacy_v1_profile_still_requires_exact_keys_and_the_local_writer_identity(self):
+        data = profile_data(self.root)
+        del data["model"]
+        base = data["selection"]
+        nonlocal_provider = {**base, "provider": {**base["provider"], "provider_id": "codex"}}
+        wrong_adapter = {**base, "provider": {**base["provider"], "adapter_id": "adaptive-factory.codex"}}
+        for candidate, code in (
+            ({**data, "extra": 1}, "worker_profile_invalid"),
+            ({key: value for key, value in data.items() if key != "writer"}, "worker_profile_invalid"),
+            ({**data, "selection": nonlocal_provider}, "model_profile_required"),
+            ({**data, "selection": wrong_adapter}, "provider_not_local_writer"),
+        ):
+            with self.subTest(code=code), self.assertRaisesRegex(LauncherError, f"^{code}$"):
+                load_worker_profile(write_profile(self.root, candidate))
+
     def test_refuses_a_profile_that_is_not_under_custody_or_contradicts_itself(self):
         def refuse(change, code, *, mode=0o600):
             path = write_profile(self.root, profile_data(self.root, **change))
