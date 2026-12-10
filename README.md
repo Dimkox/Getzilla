@@ -11,36 +11,43 @@
 
 # Getzilla
 
-Latest published: [v2.3.1](https://github.com/Dimkox/Getzilla/releases/tag/v2.3.1) from main commit `bf82ca5c7c26331baa7e86d947057d56179cc753`. The installation commands below use this tag. Production acceptance on Claw is pending. [Release and checksums](https://github.com/Dimkox/Getzilla/releases/tag/v2.3.1) · [Post-release handoff](START_HERE.md)
+**Quality gates for AI-written code.**
 
-Getzilla lets an AI write code for your project and checks that code before it is allowed to stay.
+Build with your coding agent. Getzilla selects checks for each change, runs verification, and records test and review evidence tied to the code that was checked.
 
-The [Git platform matrix](docs/git-platforms.md) distinguishes local-checkout compatibility,
-implemented GitHub CI and optional provider adapters. `getzilla git catalog` shows the current
-capabilities; `getzilla git inspect --json` identifies a remote offline. Entire native repositories
-and GitHub mirrors have an experimental adapter: `getzilla components add extra:entire`.
-It supports explicit transport and Trails with scoped grants. Automated merge, session capture
-and hosted end-to-end certification remain unsupported; a listed host never inherits GitHub's CI authority.
+Before a change joins your project, you can inspect what passed, what failed, and what still needs attention. Your configured CI gates and repository rules control whether it can merge.
 
-The optional [EU AI Act layer](docs/eu-ai-act.md) includes matrix freshness checks, risk records,
-Python and Node transparency adapters, and audit evidence. Run `getzilla compliance scaffold`
-to create an adapter for a registered system on platforms with descriptor-relative file creation.
-Install the layer first with `getzilla components add compliance:eu-ai-act`. Lean project installs
-omit its audit and scaffold scripts; the CLI gives the installation command before any adapter write.
-On Windows, copy the installed template manually; the scaffold command refuses before writing.
-Read-only CI checks and a trusted installed verifier
-can record signed audit execution. Normal audit bundles still need local verification receipts.
-The ISO/IEC 42001 map is informational. These are engineering evidence tools, not legal advice.
-Trust CI signed-argv emission and policy wiring ship in a separate successor; legacy attestations
-without argv cannot establish EU execution evidence.
+**For enterprise teams, Getzilla can be deployed in a closed environment with locally hosted models.** Code analysis, verification, and evidence storage run inside the customer’s infrastructure, without sending source code or prompts to external model providers. The customer controls model selection, access permissions, and the rules for accepting changes.
 
-The local command guard checks Codex `exec_command.cmd` before policy and workdir checks. It rejects malformed native input and conflicting `cmd`/`command` fields. Legacy `command` string/list inputs remain supported. Generated hooks use the nearest installed project, so nested worktrees keep their own route and denial state. Task scratch stays under the canonical project root `.getzilla/runtime`.
+### What you get
+
+- **Checks selected for the change:** verification requirements follow its scope and risk.
+- **Evidence tied to the reviewed code:** test results and review reports remain associated with the version they cover.
+- **An inspectable path to merge:** a task branch, a pull request, and explicit verification requirements.
+
+**Build → Check → Review → Merge under your repository’s rules.**
+
+### Preview the workflow
+
+From a complete Getzilla checkout, run `python3 scripts/getzilla_demo.py --open`.
+
+The local tour shows task routing, verification requirements, and evidence. It uses bundled examples and read-only previews; it does not run checks on your project or approve a merge.
+
+[Explore the five-minute tour](docs/INVESTOR_DEMO.md)
+
+### Current release
+
+**Latest published: [v2.3.1](https://github.com/Dimkox/Getzilla/releases/tag/v2.3.1).**
+
+Fresh installations have a documented BMAD baseline compatibility issue. Read the [installation status and known limitations](QUICKSTART.md) before installing. Changes on `main` are tracked separately from the published release.
+
+### What enforces the gate
+
+Merge blocking requires configured required checks and branch protection. Informational checks report findings without blocking a merge. Local reports alone do not enforce repository rules.
+
+[Quickstart](QUICKSTART.md) · [Security model](docs/SECURITY.md) · [Releases](https://github.com/Dimkox/Getzilla/releases)
 
 ## The short version
-
-Model continuation currently provides [passive startup status](docs/model-continuation.md).
-Run `getzilla status --model-continuation --harness codex` to inspect the shared policy.
-All six harness adapters remain unqualified; this slice never dispatches a fallback request.
 
 With "vibe coding", you ask an AI for something, it writes the code, and you hope it works. It is fast and fun. You usually find out later what it broke.
 
@@ -78,6 +85,8 @@ You do not give up vibe coding. The rule is **vibe first, check second**: build 
 - **Private repositories** are gated by Trust CI, which runs on dedicated hardware. It is paid, priced on request: [ask for access](https://github.com/Dimkox/Getzilla/issues/new?template=trust-ci-access.yml).
 
 ## Try it
+
+Latest published: [v2.3.1](https://github.com/Dimkox/Getzilla/releases/tag/v2.3.1) from main commit `bf82ca5c7c26331baa7e86d947057d56179cc753`. The installation commands below use this tag. Production acceptance on Claw is pending. [Release and checksums](https://github.com/Dimkox/Getzilla/releases/tag/v2.3.1) · [Post-release handoff](START_HERE.md)
 
 One command installs everything that is missing (Git, Python and a coding agent of your choice), downloads Getzilla to `~/Getzilla` and checks the machine.
 
@@ -214,6 +223,33 @@ All commands go through one launcher, `getzilla <command>`. The Linux and macOS 
 - `architecture/`: a map of the system ([system.yaml](architecture/system.yaml), [rules.yaml](architecture/rules.yaml), [diagrams](architecture/generated/))
 - `trust-ci/`: the separate external checker used for private repositories; public repositories use GitHub Actions
 - `factory/`, `delivery/`, `pilot/`: bigger automation pieces, switched off by default
+
+## Advanced capabilities
+
+The [Git platform matrix](docs/git-platforms.md) distinguishes local-checkout compatibility,
+implemented GitHub CI and optional provider adapters. `getzilla git catalog` shows the current
+capabilities; `getzilla git inspect --json` identifies a remote offline. Entire native repositories
+and GitHub mirrors have an experimental adapter: `getzilla components add extra:entire`.
+It supports explicit transport and Trails with scoped grants. Automated merge, session capture
+and hosted end-to-end certification remain unsupported; a listed host never inherits GitHub's CI authority.
+
+The optional [EU AI Act layer](docs/eu-ai-act.md) includes matrix freshness checks, risk records,
+Python and Node transparency adapters, and audit evidence. Run `getzilla compliance scaffold`
+to create an adapter for a registered system on platforms with descriptor-relative file creation.
+Install the layer first with `getzilla components add compliance:eu-ai-act`. Lean project installs
+omit its audit and scaffold scripts; the CLI gives the installation command before any adapter write.
+On Windows, copy the installed template manually; the scaffold command refuses before writing.
+Read-only CI checks and a trusted installed verifier
+can record signed audit execution. Normal audit bundles still need local verification receipts.
+The ISO/IEC 42001 map is informational. These are engineering evidence tools, not legal advice.
+Trust CI signed-argv emission and policy wiring ship in a separate successor; legacy attestations
+without argv cannot establish EU execution evidence.
+
+The local command guard checks Codex `exec_command.cmd` before policy and workdir checks. It rejects malformed native input and conflicting `cmd`/`command` fields. Legacy `command` string/list inputs remain supported. Generated hooks use the nearest installed project, so nested worktrees keep their own route and denial state. Task scratch stays under the canonical project root `.getzilla/runtime`.
+
+Model continuation currently provides [passive startup status](docs/model-continuation.md).
+Run `getzilla status --model-continuation --harness codex` to inspect the shared policy.
+All six harness adapters remain unqualified; this slice never dispatches a fallback request.
 
 ## What it is not
 
