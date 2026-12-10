@@ -4,8 +4,10 @@ import json
 import os
 import tempfile
 import unittest
+from email.message import Message
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import Mock, patch
+from urllib.error import HTTPError
 
 from scripts import gz_automerge as automerge
 
@@ -86,6 +88,42 @@ class API:
         if "/pulls?" in path:
             return [{"number": 1}, {"number": 2}]
         return {"state": "open", "draft": False, "head": {"sha": self.head}, "base": {"ref": self.base}}
+
+
+class JiraTransportTest(unittest.TestCase):
+    def test_jira_refuses_non_https_before_opening_connection(self):
+        credentials = {"JIRA_EMAIL": "test@example.com", "JIRA_API_TOKEN": "fixture"}
+        with patch.dict(os.environ, credentials), patch("urllib.request.OpenerDirector.open") as open_url:
+            for base in ("http://example.com", "file:///example"):
+                with patch.object(automerge, "JIRA_BASE", base):
+                    for call in (automerge.jira_get, automerge.jira_comment):
+                        with self.subTest(base=base, method=call.__name__):
+                            with self.assertRaisesRegex(ValueError, "HTTPS"):
+                                call("/example")
+            open_url.assert_not_called()
+
+    def test_jira_refuses_redirect_before_parsing_another_origin(self):
+        response_headers = Message()
+        response_headers["Location"] = "https://other.example.com/reviews"
+        response = io.BytesIO()
+        response.code = 302
+        response.msg = "Found"
+        response.info = Mock(return_value=response_headers)
+        redirected = io.BytesIO(b'{"comments": []}')
+        redirected.code = 200
+        redirected.msg = "OK"
+        redirected.info = Mock(return_value=Message())
+        credentials = {"JIRA_EMAIL": "test@example.com", "JIRA_API_TOKEN": "fixture"}
+        with (
+            patch.dict(os.environ, credentials),
+            patch.object(automerge, "JIRA_BASE", "https://jira.example.com"),
+            patch("urllib.request.HTTPSHandler.https_open", side_effect=[response, redirected]) as open_https,
+        ):
+            with self.assertRaises(HTTPError) as error:
+                automerge.jira_get("/reviews")
+        self.addCleanup(error.exception.close)
+        self.assertEqual(error.exception.code, 302)
+        open_https.assert_called_once()
 
 
 class AutoMergeTest(unittest.TestCase):
@@ -234,6 +272,7 @@ class AutoMergeTest(unittest.TestCase):
             ".getzilla/getzilla/cost_guard.py",
             "factory/src/getzilla_factory/pricing.py",
             "factory/src/getzilla_factory/resources/019_usage_token_components.sql",
+            "scripts/getzilla_architecture.py",
         ):
             with self.subTest(name=name):
                 self.api.paths = [{"filename": "ordinary.py", "previous_filename": name}]

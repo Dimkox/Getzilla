@@ -11,6 +11,7 @@ import re
 import sys
 import tempfile
 import urllib.error
+import urllib.parse
 import urllib.request
 from datetime import datetime
 from pathlib import Path
@@ -44,6 +45,7 @@ PROTECTED_FILES = {
     "factory/src/getzilla_factory/resources/034_canonical_priced_usage.sql",
     "factory/tests/test_m0_actions.py",
     "schemas/cost-contract-v1.schema.json",
+    "scripts/getzilla_architecture.py",
     "scripts/getzilla_trust_ci.py",
     "tests/test_architecture_fitness.py",
     "tests/test_cost_guard_diff.py",
@@ -72,35 +74,59 @@ def flat(value: object) -> str:
     return ""
 
 
+class NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
+def open_api_request(request: urllib.request.Request, *, timeout: int):
+    address = urllib.parse.urlsplit(request.full_url)
+    if address.scheme != "https" or not address.hostname:
+        raise ValueError("API URL must use HTTPS and include a host")
+    # Refuse redirects before a different endpoint can supply decision data.
+    return urllib.request.build_opener(NoRedirect()).open(request, timeout=timeout)
+
+
+def jira_url(path: str) -> str:
+    url = JIRA_BASE + path
+    address = urllib.parse.urlsplit(url)
+    if address.scheme != "https" or not address.hostname:
+        raise ValueError("Jira URL must use HTTPS and include a host")
+    return url
+
+
 def jira_get(path: str) -> dict:
+    url = jira_url(path)
     email = os.environ["JIRA_EMAIL"]
     token = os.environ["JIRA_API_TOKEN"]
-    request = urllib.request.Request(JIRA_BASE + path, headers={"Accept": "application/json"})
+    request = urllib.request.Request(url, headers={"Accept": "application/json"})
     auth = (email + ":" + token).encode()
-    request.add_header("Authorization", "Basic " + base64.b64encode(auth).decode())
-    with urllib.request.urlopen(request, timeout=20) as response:
+    request.add_unredirected_header("Authorization", "Basic " + base64.b64encode(auth).decode())
+    with open_api_request(request, timeout=20) as response:
         return json.load(response)
 
 
 def jira_comment(text: str) -> None:
+    url = jira_url("/rest/api/3/issue/" + JIRA_COMMENT_ISSUE + "/comment")
     email = os.environ["JIRA_EMAIL"]
     token = os.environ["JIRA_API_TOKEN"]
     payload = json.dumps({"body": {"type": "doc", "version": 1, "content": [{"type": "paragraph", "content": [{"type": "text", "text": text}]}]}}).encode()
     request = urllib.request.Request(
-        JIRA_BASE + "/rest/api/3/issue/" + JIRA_COMMENT_ISSUE + "/comment",
+        url,
         data=payload,
         method="POST",
         headers={"Accept": "application/json", "Content-Type": "application/json"},
     )
-    request.add_header("Authorization", "Basic " + base64.b64encode((email + ":" + token).encode()).decode())
-    with urllib.request.urlopen(request, timeout=20):
+    request.add_unredirected_header("Authorization", "Basic " + base64.b64encode((email + ":" + token).encode()).decode())
+    with open_api_request(request, timeout=20):
         return
 
 
 def github_token() -> str:
     for line in GH_TOKEN_FILE.read_text(encoding="utf-8").splitlines():
-        if line.startswith("    oauth_token:"):
-            token = line.split(":", 1)[1].strip()
+        key, _, value = line.partition(":")
+        if key == "    oauth_token":
+            token = value.strip()
             if token:
                 return token
     raise RuntimeError("GitHub credential file has no oauth token")
@@ -116,13 +142,13 @@ def gh_api(path: str, method: str = "GET", fields: dict[str, object] | None = No
         method=method,
         headers={
             "Accept": "application/vnd.github+json",
-            "Authorization": "Bearer " + github_token(),
             "Content-Type": "application/json",
             "User-Agent": "getzilla-gz-automerge/1",
         },
     )
+    request.add_unredirected_header("Authorization", "Bearer " + github_token())
     try:
-        with urllib.request.urlopen(request, timeout=30) as response:
+        with open_api_request(request, timeout=30) as response:
             raw = response.read()
     except urllib.error.HTTPError as exc:
         raise RuntimeError(f"GitHub API failed: HTTP {exc.code}") from exc

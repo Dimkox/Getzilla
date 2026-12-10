@@ -1818,6 +1818,53 @@
     },
     {
       "allowed_data": [
+        "DATA-CHECK-STATUS",
+        "DATA-PR-PROJECTION"
+      ],
+      "authentication": "external_managed",
+      "direction": "from_to",
+      "failure_behavior": {
+        "correlation_id": "not_required",
+        "idempotency": "required",
+        "max_retries": 0,
+        "mode": "fail_closed",
+        "observable_signal": "SIG-LOCAL-VALIDATION-FAILURE",
+        "terminal_action": "reject",
+        "timeout_ms": 30000
+      },
+      "from": "NODE-GZ-AUTOMERGE",
+      "id": "EDGE-GZ-AUTOMERGE-GITHUB",
+      "network_policy": "allowlisted_egress",
+      "protocol": "https",
+      "sync_or_async": "synchronous",
+      "to": "NODE-GITHUB",
+      "type": "data_flow"
+    },
+    {
+      "allowed_data": [
+        "DATA-GOVERNANCE-EVIDENCE"
+      ],
+      "authentication": "external_managed",
+      "direction": "from_to",
+      "failure_behavior": {
+        "correlation_id": "not_required",
+        "idempotency": "not_required",
+        "max_retries": 0,
+        "mode": "fail_closed",
+        "observable_signal": "SIG-LOCAL-VALIDATION-FAILURE",
+        "terminal_action": "reject",
+        "timeout_ms": 20000
+      },
+      "from": "NODE-GZ-AUTOMERGE",
+      "id": "EDGE-GZ-AUTOMERGE-JIRA",
+      "network_policy": "allowlisted_egress",
+      "protocol": "https",
+      "sync_or_async": "synchronous",
+      "to": "NODE-JIRA",
+      "type": "data_flow"
+    },
+    {
+      "allowed_data": [
         "DATA-VULNERABILITY-ADVISORY"
       ],
       "authentication": "none",
@@ -4038,6 +4085,43 @@
     },
     {
       "data_classification": "DATA-GOVERNANCE-EVIDENCE",
+      "id": "NODE-GZ-AUTOMERGE",
+      "owner": "repository engineering",
+      "public_contracts": [],
+      "repository_paths": [
+        "scripts/gz_automerge.py"
+      ],
+      "runtime": {
+        "evidence": "source_described",
+        "kind": "python_process",
+        "lifecycle": "on_demand",
+        "network": "declared_egress"
+      },
+      "secrets": [
+        "SECRET-GZ-AUTOMERGE-GITHUB",
+        "SECRET-GZ-AUTOMERGE-JIRA"
+      ],
+      "trust_domain": "TD-LOCAL-PREFLIGHT",
+      "type": "local_component"
+    },
+    {
+      "data_classification": "DATA-GOVERNANCE-EVIDENCE",
+      "id": "NODE-JIRA",
+      "owner": "Atlassian",
+      "public_contracts": [],
+      "repository_paths": [],
+      "runtime": {
+        "evidence": "source_described",
+        "kind": "external_managed",
+        "lifecycle": "long_running",
+        "network": "external_managed"
+      },
+      "secrets": [],
+      "trust_domain": "TD-EXTERNAL-PLATFORM",
+      "type": "external_system"
+    },
+    {
+      "data_classification": "DATA-GOVERNANCE-EVIDENCE",
       "id": "NODE-GOVERNANCE-REGISTRIES",
       "owner": "repository engineering",
       "public_contracts": [],
@@ -5238,6 +5322,14 @@
     {
       "classification": "trust_material",
       "id": "SECRET-GITHUB-APP"
+    },
+    {
+      "classification": "trust_material",
+      "id": "SECRET-GZ-AUTOMERGE-GITHUB"
+    },
+    {
+      "classification": "trust_material",
+      "id": "SECRET-GZ-AUTOMERGE-JIRA"
     },
     {
       "classification": "trust_material",
