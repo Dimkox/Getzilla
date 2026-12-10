@@ -64,7 +64,9 @@ def flat(value: object) -> str:
         if kind == "hardBreak":
             return "\n"
         content = flat(value.get("text", value.get("content", "")))
-        if kind in {"paragraph", "heading", "blockquote", "listItem"}:
+        if kind == "blockquote":
+            return f"> {content}\n"
+        if kind in {"paragraph", "heading", "listItem"}:
             return content + "\n"
         return content
     return ""
@@ -104,7 +106,7 @@ def github_token() -> str:
     raise RuntimeError("GitHub credential file has no oauth token")
 
 
-def gh_api(path: str, method: str = "GET", fields: dict[str, str] | None = None) -> object:
+def gh_api(path: str, method: str = "GET", fields: dict[str, object] | None = None) -> object:
     payload = None
     if fields is not None:
         payload = json.dumps(fields).encode()
@@ -235,6 +237,48 @@ def protected(names: list[str]) -> bool:
     return any(path in PROTECTED_FILES or path.startswith(PROTECTED_DIRECTORIES) for path in names)
 
 
+def review_threads_resolved(number: int, sha: str) -> bool:
+    query = """
+        query($owner: String!, $name: String!, $number: Int!, $cursor: String) {
+            repository(owner: $owner, name: $name) {
+                pullRequest(number: $number) {
+                    headRefOid
+                    reviewThreads(first: 100, after: $cursor) {
+                        nodes { isResolved }
+                        pageInfo { hasNextPage endCursor }
+                    }
+                }
+            }
+        }
+    """
+    owner, name = GITHUB.split("/", 1)
+    cursor = None
+    seen_cursors = set()
+    for _ in range(19):
+        response = gh_api("graphql", "POST", {
+            "query": query,
+            "variables": {"owner": owner, "name": name, "number": number, "cursor": cursor},
+        })
+        if response.get("errors"):
+            return False
+        pull = response["data"]["repository"]["pullRequest"]
+        if pull["headRefOid"] != sha:
+            return False
+        threads = pull["reviewThreads"]
+        if not isinstance(threads["nodes"], list) or any(
+            thread["isResolved"] is not True for thread in threads["nodes"]
+        ):
+            return False
+        page = threads["pageInfo"]
+        if page["hasNextPage"] is False:
+            return True
+        cursor = page["endCursor"]
+        if page["hasNextPage"] is not True or not isinstance(cursor, str) or not cursor or cursor in seen_cursors:
+            return False
+        seen_cursors.add(cursor)
+    return False
+
+
 def merge(number: int, sha: str) -> dict:
     return gh_api(f"repos/{GITHUB}/pulls/{number}/merge", "PUT", {"merge_method": "merge", "sha": sha})
 
@@ -264,6 +308,8 @@ def evaluate(number: int, verdict: dict, dry_run: bool) -> str:
     result = checks(sha)
     if result.get("linux") != "success" or result.get("windows") != "success":
         return f"# {number}: отказ linux={result.get('linux', 'missing')} windows={result.get('windows', 'missing')}"
+    if not review_threads_resolved(number, sha):
+        return f"# {number}: отказ проверка веток обсуждения не пройдена"
     if dry_run:
         return f"# {number}: сухой прогон слияние разрешено SHA {sha}"
     response = merge(number, sha)

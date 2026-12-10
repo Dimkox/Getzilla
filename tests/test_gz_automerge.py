@@ -39,6 +39,19 @@ def run(name, run_id, status="completed", conclusion="success"):
     }
 
 
+def quote(body):
+    return {"type": "doc", "content": [{"type": "blockquote", "content": [
+        {"type": "paragraph", "content": [{"type": "text", "text": body}]},
+    ]}]}
+
+
+def threads(head=SHA, *, resolved=(), next_cursor=None):
+    return {"data": {"repository": {"pullRequest": {"headRefOid": head, "reviewThreads": {
+        "nodes": [{"isResolved": value} for value in resolved],
+        "pageInfo": {"hasNextPage": next_cursor is not None, "endCursor": next_cursor},
+    }}}}}
+
+
 class API:
     def __init__(self):
         self.reviews = [review()]
@@ -50,6 +63,7 @@ class API:
         self.merges = []
         self.merge_errors = set()
         self.requests = []
+        self.thread_pages = {None: threads()}
 
     def jira(self, path):
         comments = self.reviews if "GZDEV-265" in path else self.confirmations
@@ -57,6 +71,8 @@ class API:
 
     def github(self, path, method="GET", fields=None):
         self.requests.append(path)
+        if path == "graphql":
+            return self.thread_pages[fields["variables"]["cursor"]]
         if method == "PUT":
             number = int(path.split("/")[-2])
             self.merges.append((number, fields))
@@ -174,6 +190,38 @@ class AutoMergeTest(unittest.TestCase):
         self.assert_refused("условие требует подтверждения владельца")
         self.api.confirmations.insert(0, comment(confirmation, OWNER, later))
         self.assertIn("слит", self.main("--pr", "1"))
+
+    def test_jira_adf_quote_cannot_replace_a_review(self):
+        self.api.reviews = [comment(quote(review()["body"])), review(decision="не одобрено")]
+        self.assert_refused("ревью не одобрено")
+
+    def test_jira_adf_quote_cannot_confirm_a_merge(self):
+        self.api.reviews = [review(decision="одобрено с условиями", tail="\nне сливать")]
+        self.api.confirmations = [comment(
+            quote(f"Подтверждаю слияние PR #1 на `{SHA}`."),
+            OWNER,
+            "2026-12-10T12:01:00.000+0000",
+        )]
+        self.assert_refused("условие требует подтверждения владельца")
+
+    def test_unresolved_review_thread_on_later_page_blocks_merge(self):
+        self.api.thread_pages = {
+            None: threads(resolved=(True,), next_cursor="next"),
+            "next": threads(resolved=(False,)),
+        }
+        self.assert_refused("проверка веток обсуждения")
+        self.assertEqual(2, self.api.requests.count("graphql"))
+
+    def test_review_thread_lookup_must_be_complete_and_match_exact_head(self):
+        for page in (
+            threads(OTHER),
+            {"errors": [{"message": "Unavailable"}], **threads()},
+            threads(resolved=(None,)),
+            threads(next_cursor="repeat"),
+        ):
+            with self.subTest(page=page):
+                self.api.thread_pages = {None: page, "repeat": page}
+                self.assert_refused("проверка веток обсуждения")
 
     def test_sensitive_paths_require_direct_approval(self):
         self.api.reviews = [review(decision="одобрено с условиями")]
