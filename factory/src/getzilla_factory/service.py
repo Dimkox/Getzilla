@@ -1109,6 +1109,30 @@ class FactoryService:
             mission_children=children if mission_attempts or provider_usage else None, **usage_options,
         )
 
+    def product_status(self, task_id: str, *, actor: Actor) -> dict:
+        """Readable external product status from one consistent store cut (GZDEV-274).
+
+        The same read authorization as the neighbor report: the task:read scope for the
+        actor and for the product repository, and only the configured root. The summary
+        carries no internal identifiers, so the primary user flow needs no service
+        metadata.
+        """
+        from .product_reporting import (
+            build_product_report_from_store_cut, product_status_summary,
+        )
+
+        self._require(actor, "task:read")
+        if self.product_scope is None:
+            raise KeyError(task_id)
+        repository, root, target, children = self.product_scope
+        self._require(actor, "task:read", repository)
+        if task_id != root:
+            raise KeyError(task_id)
+        report = build_product_report_from_store_cut(
+            self.store.product_store_cut(root, repository, target, mission_children=children)
+        )
+        return product_status_summary(report)
+
     def record_product_transition(
         self, lease: LeaseGrant, *, expected_revision: int, kind: str, evidence_ref: str,
         actor: Actor, idempotency_key: str,

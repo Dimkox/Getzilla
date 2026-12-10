@@ -25,6 +25,52 @@
       "default": {"$ref": "./factory-control.v1.json#/paths/~1v1~1transitions/post/responses/500"}
     }
   }},
+  "/v1/tasks/{task_id}/product-status": {"get": {
+    "operationId": "productStatus", "x-required-scope": "task:read",
+    "description": "Readable external product status of the configured root, composed from one consistent read-only store cut. Carries no internal identifiers. An unpriced subscription keeps the cost unknown and reports the actual token units.",
+    "security": [{"bearerAuth": []}],
+    "parameters": [
+      {"name": "task_id", "in": "path", "required": true, "schema": {"type": "string", "format": "uuid"}}
+    ],
+    "responses": {
+      "200": {"description": "Read-only external product status.", "content": {"application/json": {"schema": {
+        "type": "object", "additionalProperties": false,
+        "required": ["phase", "health", "accepted_before", "currently_working", "attempts", "required_questions", "voluntary_new_goals", "cost", "cost_per_working_product_micros", "recovery_open"],
+        "properties": {
+          "phase": {"enum": ["received", "observing", "ready"]},
+          "health": {"enum": ["unavailable", "healthy", "degraded"]},
+          "accepted_before": {"type": "boolean"},
+          "currently_working": {"type": "boolean"},
+          "attempts": {
+            "type": "object", "additionalProperties": false,
+            "required": ["complete", "total", "completed"],
+            "properties": {
+              "complete": {"type": "boolean"},
+              "total": {"type": ["integer", "null"], "minimum": 0},
+              "completed": {"type": ["integer", "null"], "minimum": 0}
+            }
+          },
+          "required_questions": {"type": ["integer", "null"], "minimum": 0},
+          "voluntary_new_goals": {"type": ["integer", "null"], "minimum": 0},
+          "cost": {
+            "type": "object", "additionalProperties": false,
+            "required": ["known", "priced", "whole_product_cost_micros", "known_subtotal_micros", "token_units", "cost_per_completed_product_micros"],
+            "properties": {
+              "known": {"type": "boolean"},
+              "priced": {"type": "boolean"},
+              "whole_product_cost_micros": {"type": ["integer", "null"], "minimum": 0},
+              "known_subtotal_micros": {"type": ["integer", "null"], "minimum": 0},
+              "token_units": {"type": ["integer", "null"], "minimum": 0},
+              "cost_per_completed_product_micros": {"type": ["integer", "null"], "minimum": 0}
+            }
+          },
+          "cost_per_working_product_micros": {"type": ["integer", "null"], "minimum": 0},
+          "recovery_open": {"type": ["boolean", "null"]}
+        }
+      }}}},
+      "default": {"$ref": "./factory-control.v1.json#/paths/~1v1~1transitions/post/responses/500"}
+    }
+  }},
   "/v1/tasks/{task_id}/product-report": {"get": {
     "operationId": "productReport", "x-required-scope": "task:read",
     "description": "Reports the configured root in the actor's repository. Factory permits up to three attempts per task.",

@@ -4,6 +4,7 @@ from collections.abc import Mapping, Sequence
 from datetime import UTC, datetime, timedelta
 
 from .models import FactoryRunAttemptV1, RunStatus
+from .pricing import PriceTableV1, WRITER_WITHOUT_MODEL_PRICE_TABLE, price_table_digest
 
 
 def _utc(value):
@@ -314,6 +315,37 @@ def build_product_report(
     else:
         report["recovery"] = {name: phase_timing[name] for name in _RECOVERY_FIELDS}
     return report
+
+
+def store_cut_priced(digests: Sequence[str], recorded_tables: Mapping[str, object]) -> bool:
+    """Derive the cut's pricing from recorded pricing, never from the caller.
+
+    The cut is priced only when every recorded observation names pricing the store can
+    reproduce from its records: the recorded zero-rate table of the no-model writer
+    profile, or a recorded closed price table whose canonical digest matches the
+    recorded digest. ``recorded_tables`` maps recorded digests to their recorded price
+    tables; it is empty today because the store's runtime capability has no read path
+    to the recorded proposal bodies, so only the recorded profile digest resolves. A
+    usage fact whose digest has no recorded pricing - a subscription without a
+    per-request price - keeps the cut unpriced, and an unobserved cut records no
+    pricing either.
+    """
+    if not digests or not isinstance(recorded_tables, Mapping):
+        return False
+    zero = price_table_digest(WRITER_WITHOUT_MODEL_PRICE_TABLE)
+    for digest in digests:
+        if digest == zero:
+            continue
+        table = recorded_tables.get(digest)
+        if not isinstance(table, Mapping):
+            return False
+        try:
+            priced = price_table_digest(PriceTableV1.from_dict(dict(table))) == digest
+        except ValueError:
+            priced = False
+        if not priced:
+            return False
+    return True
 
 
 _STORE_CUT_FIELDS = frozenset({
