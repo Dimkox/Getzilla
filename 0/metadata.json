@@ -1,0 +1,75 @@
+{
+  "cli_version": "0.13.5",
+  "checkpoint_id": "01M9GP7ZVGVC1ZH7NXDJHRCZJ4",
+  "session_id": "01a25d14-db05-7a72-b43e-03a5b7403aab",
+  "strategy": "manual-commit",
+  "created_at": "2026-12-10T19:17:53.846728938Z",
+  "branch": "fix/791-bubblewrap-sysctl",
+  "checkpoints_count": 4,
+  "save_step_count": 2,
+  "files_touched": [
+    "STOP"
+  ],
+  "agent": "Codex",
+  "model": "gpt-5.6-luna",
+  "turn_id": "e02dcbbc06e5",
+  "checkpoint_transcript_start": 2351,
+  "transcript_lines_at_start": 2351,
+  "compact_transcript_start": 325,
+  "token_usage": {
+    "input_tokens": 363226,
+    "cache_creation_tokens": 0,
+    "cache_read_tokens": 5115520,
+    "output_tokens": 3744,
+    "api_call_count": 32
+  },
+  "session_token_usage": {
+    "input_tokens": 1144671,
+    "cache_creation_tokens": 0,
+    "cache_read_tokens": 40749696,
+    "output_tokens": 67050,
+    "api_call_count": 302
+  },
+  "redaction": {
+    "replacements": 62,
+    "layers": {
+      "betterleaks": 0,
+      "connection_string": 0,
+      "credential_key": 0,
+      "credential_value": 15,
+      "credentialed_uri": 0,
+      "entropy": 47,
+      "key_context": 0,
+      "provider_token": 0,
+      "shell_stdin": 0
+    }
+  },
+  "skill_events_version": 1,
+  "skill_events": [
+    {
+      "id": "prompt-skill-codex-exit-2026-12-10T16:47:21.465863469Z",
+      "event_type": "prompt_invocation",
+      "skill": {
+        "name": "exit"
+      },
+      "source": {
+        "agent": "codex",
+        "signal": "prompt_slash_command",
+        "confidence": "explicit"
+      },
+      "turn_id": "e02dcbbc06e5",
+      "timestamp": "2026-12-10T16:47:21.465863469Z",
+      "native": {
+        "command": "/exit"
+      },
+      "collapse": {
+        "target": "user_message",
+        "label": "/exit",
+        "default_collapsed": true
+      }
+    }
+  ],
+  "session_metrics": {
+    "turn_count": 13
+  }
+}
