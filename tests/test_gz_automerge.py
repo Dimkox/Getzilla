@@ -1,0 +1,215 @@
+import contextlib
+import io
+import json
+import os
+import tempfile
+import unittest
+from pathlib import Path
+from unittest.mock import patch
+
+from scripts import gz_automerge as automerge
+
+
+SHA = "a" * 40
+OTHER = "b" * 40
+REVIEWER = "reviewer-account"
+OWNER = "owner-account"
+CONFIG = {
+    "GZ_AUTOMERGE_REVIEWER_ACCOUNT_ID": REVIEWER,
+    "GZ_AUTOMERGE_OWNER_ACCOUNT_ID": OWNER,
+}
+
+
+def comment(body, author=REVIEWER, created="2026-12-10T12:00:00.000+0000"):
+    return {"body": body, "author": {"accountId": author}, "created": created}
+
+
+def review(number=1, decision="одобрено", tail="", author=REVIEWER):
+    return comment(f"Ревью Claude, #{number} на `{SHA}` — {decision}{tail}", author)
+
+
+def run(name, run_id, status="completed", conclusion="success"):
+    return {
+        "id": run_id,
+        "name": name,
+        "head_sha": SHA,
+        "app": {"slug": "github-actions"},
+        "status": status,
+        "conclusion": conclusion,
+    }
+
+
+class API:
+    def __init__(self):
+        self.reviews = [review()]
+        self.confirmations = []
+        self.runs = [run("linux", 1), run("windows", 2)]
+        self.paths = [{"filename": "scripts/example.py"}]
+        self.base = "main"
+        self.head = SHA
+        self.merges = []
+        self.merge_errors = set()
+        self.requests = []
+
+    def jira(self, path):
+        comments = self.reviews if "GZDEV-265" in path else self.confirmations
+        return {"comments": comments, "total": len(comments)}
+
+    def github(self, path, method="GET", fields=None):
+        self.requests.append(path)
+        if method == "PUT":
+            number = int(path.split("/")[-2])
+            self.merges.append((number, fields))
+            if number in self.merge_errors:
+                raise RuntimeError("GitHub API failed: HTTP 405")
+            return {"merged": True}
+        if "/check-runs?" in path:
+            return {"check_runs": self.runs}
+        if "/files?" in path:
+            return self.paths[:100] if path.endswith("page=1") else self.paths[100:]
+        if "/pulls?" in path:
+            return [{"number": 1}, {"number": 2}]
+        return {"state": "open", "draft": False, "head": {"sha": self.head}, "base": {"ref": self.base}}
+
+
+class AutoMergeTest(unittest.TestCase):
+    def setUp(self):
+        self.api = API()
+        directory = self.enterContext(tempfile.TemporaryDirectory())
+        self.state = Path(directory) / "state.json"
+        self.enterContext(patch.dict(os.environ, CONFIG))
+        self.enterContext(patch.object(automerge, "STATE_FILE", self.state))
+        self.enterContext(patch.object(automerge, "jira_get", side_effect=self.api.jira))
+        self.enterContext(patch.object(automerge, "gh_api", side_effect=self.api.github))
+        self.notification = self.enterContext(patch.object(automerge, "jira_comment"))
+
+    def main(self, *args):
+        output = io.StringIO()
+        with patch("sys.argv", ["gz_automerge", *args]), contextlib.redirect_stdout(output):
+            self.assertEqual(0, automerge.main())
+        return output.getvalue()
+
+    def assert_refused(self, reason):
+        self.assertIn(reason, self.main("--pr", "1"))
+        self.assertEqual([], self.api.merges)
+
+    def test_latest_decision_wins_including_unknown_decision(self):
+        for decision in ("не одобрено: требует решения владельца", "вердикт отложен"):
+            with self.subTest(decision=decision):
+                self.api.reviews = [review(decision=decision), review()]
+                self.assert_refused("отказ")
+        self.api.reviews = [comment("Ревью Claude, #1 на неверный SHA"), review()]
+        self.assert_refused("последний вердикт не распознан")
+
+    def test_restrictive_conditional_does_not_fall_back_to_old_approval(self):
+        self.api.reviews = [review(decision="одобрено с условиями", tail="\nУсловия: не сливать"), review()]
+        self.assert_refused("условие требует подтверждения владельца")
+
+    def test_untrusted_account_cannot_approve(self):
+        self.api.reviews = [review(author="other-account")]
+        self.assert_refused("вердикт Claude не найден")
+
+    def test_fails_closed_if_reviewer_is_unconfigured(self):
+        with patch.dict(os.environ, {"GZ_AUTOMERGE_REVIEWER_ACCOUNT_ID": ""}):
+            self.assert_refused("вердикт Claude не найден")
+
+    def test_latest_check_blocks_if_pending_or_failed(self):
+        for status, conclusion in (("in_progress", None), ("completed", "failure")):
+            with self.subTest(status=status):
+                self.api.runs = [run("linux", 3, status, conclusion), run("linux", 1), run("windows", 2)]
+                self.assert_refused("linux=")
+        self.assertTrue(any("filter=all" in path for path in self.api.requests))
+
+    def test_checks_ignore_other_heads_and_require_completed_status(self):
+        wrong_head = {**run("linux", 3), "head_sha": OTHER}
+        self.api.runs = [wrong_head, run("windows", 2)]
+        self.assert_refused("linux=missing")
+        self.api.runs.append(run("linux", 4, status="success"))
+        self.assert_refused("linux=not-completed")
+
+    def test_conditional_approval_without_restriction_can_merge(self):
+        self.api.reviews = [review(decision="одобрено с условиями.")]
+        self.assertIn("слит", self.main("--pr", "1"))
+        self.assertEqual([(1, {"merge_method": "merge", "sha": SHA})], self.api.merges)
+
+    def test_jira_adf_preserves_review_header_and_restrictive_paragraph(self):
+        heading = f"Ревью Claude, #1 на {SHA} — одобрено с условиями"
+        self.api.reviews = [comment({
+            "type": "doc",
+            "content": [
+                {"type": "paragraph", "content": [{"type": "text", "text": heading}]},
+                {"type": "paragraph", "content": [
+                    {"type": "text", "text": "не"},
+                    {"type": "hardBreak"},
+                    {"type": "text", "text": "сливать"},
+                ]},
+            ],
+        })]
+        self.assert_refused("условие требует подтверждения владельца")
+
+    def test_owner_confirmation_is_bound_to_account_pr_sha_and_time(self):
+        self.api.reviews = [review(decision="одобрено с условиями", tail="\nпосле подтверждения владельца")]
+        confirmation = f"Подтверждаю слияние PR #1 на `{SHA}`."
+        later = "2026-12-10T12:01:00.000+0000"
+        self.api.confirmations = [
+            comment(confirmation, "other-account", later),
+            comment(confirmation.replace("#1", "#2"), OWNER, later),
+            comment(confirmation.replace(SHA, OTHER), OWNER, later),
+            comment(confirmation, OWNER, "2026-12-10T11:00:00.000+0000"),
+        ]
+        self.assert_refused("условие требует подтверждения владельца")
+        self.api.confirmations.insert(0, comment(confirmation, OWNER, later))
+        self.assertIn("слит", self.main("--pr", "1"))
+
+    def test_sensitive_paths_require_direct_approval(self):
+        self.api.reviews = [review(decision="одобрено с условиями")]
+        for name in (
+            ".github/workflows/getzilla.yml",
+            "trust-ci/README.md",
+            "factory/src/getzilla_factory/m0_actions.py",
+            ".getzilla/getzilla/architecture_fitness.py",
+            ".getzilla/getzilla/cost_guard.py",
+            "factory/src/getzilla_factory/resources/019_usage_token_components.sql",
+        ):
+            with self.subTest(name=name):
+                self.api.paths = [{"filename": "ordinary.py", "previous_filename": name}]
+                self.assert_refused("защищённая область")
+
+    def test_file_after_first_page_counts(self):
+        self.api.reviews = [review(decision="одобрено с условиями")]
+        self.api.paths = [{"filename": f"file{index}"} for index in range(100)]
+        self.api.paths.append({"filename": "trust-ci/README.md"})
+        self.assert_refused("защищённая область")
+
+    def test_base_head_and_embedded_verdict_fail_closed(self):
+        self.api.base = "release"
+        self.assert_refused("base не main")
+        self.api.base = "main"
+        self.api.head = OTHER
+        self.assert_refused("head SHA")
+        self.api.head = SHA
+        self.api.reviews[0]["body"] = "Цитата:\n" + self.api.reviews[0]["body"]
+        self.assert_refused("вердикт Claude не найден")
+
+    def test_dry_run_never_merges_or_notifies(self):
+        self.assertIn("сухой прогон слияние разрешено", self.main("--dry-run", "--pr", "1"))
+        self.assertEqual([], self.api.merges)
+        self.notification.assert_not_called()
+        self.assertFalse(self.state.exists())
+
+    def test_merge_and_notification_failures_do_not_stop_the_next_pr(self):
+        self.api.reviews.append(review(number=2))
+        self.api.merge_errors.add(1)
+
+        def notify(line):
+            current_state = json.loads(self.state.read_text())
+            self.assertIn(line, current_state.values())
+            if line.startswith("# 1:"):
+                raise OSError("Jira unavailable")
+
+        self.notification.side_effect = notify
+        output = self.main()
+        self.assertIn("# 1: отказ ошибка проверки: RuntimeError", output)
+        self.assertIn("# 2: слит", output)
+        self.assertEqual([1, 2], [number for number, _ in self.api.merges])
+        self.assertEqual({"1", "2"}, set(json.loads(self.state.read_text())))

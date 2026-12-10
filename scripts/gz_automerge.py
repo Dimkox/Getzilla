@@ -4,20 +4,48 @@
 from __future__ import annotations
 
 import argparse
+import base64
 import json
 import os
 import re
+import sys
+import tempfile
 import urllib.error
 import urllib.request
-import base64
+from datetime import datetime
 from pathlib import Path
 
 GITHUB = "Dimkox/Getzilla"
 JIRA_ISSUE = "GZDEV-265"
 JIRA_COMMENT_ISSUE = "GZDEV-258"
 JIRA_BASE = os.environ.get("JIRA_URL", "https://ii-tonya.atlassian.net").rstrip("/")
-VERDICT_RE = re.compile(r"^Ревью Claude,\s*#(\d+)\s+на\s+`?([0-9a-f]{40})`?\s+—\s+(одобрено|не одобрено)(?:\.|$)", re.IGNORECASE)
-PROTECTED = (".github/", "m0", "fit", "trust-ci/", "usage", "расход")
+REVIEW_PREFIX = re.compile(r"^Ревью Claude,\s*#(\d+)\s+на\b", re.IGNORECASE)
+REVIEW_DETAIL = re.compile(r"\s+`?([0-9a-f]{40})`?\s+—\s+(.+)", re.IGNORECASE)
+VERDICT_RE = re.compile(r"^(не одобрено|одобрено с условиями|одобрено)(?=$|\s*[:.])", re.IGNORECASE)
+CONFIRMATION_RE = re.compile(
+    r"Подтверждаю слияние PR #(\d+) на `?([0-9a-f]{40})`?\.?",
+    re.IGNORECASE,
+)
+REVIEWER_ACCOUNT_ENV = "GZ_AUTOMERGE_REVIEWER_ACCOUNT_ID"
+OWNER_ACCOUNT_ENV = "GZ_AUTOMERGE_OWNER_ACCOUNT_ID"
+PROTECTED_DIRECTORIES = (".github/", "trust-ci/")
+PROTECTED_FILES = {
+    ".getzilla/config/cost-providers.json",
+    ".getzilla/getzilla/architecture_fitness.py",
+    ".getzilla/getzilla/cost_guard.py",
+    ".getzilla/getzilla/trust_ci_setup.py",
+    "factory/src/getzilla_factory/m0_actions.py",
+    "factory/src/getzilla_factory/resources/019_usage_token_components.sql",
+    "factory/src/getzilla_factory/resources/020_execution_v2_priced_usage.sql",
+    "factory/src/getzilla_factory/resources/034_canonical_priced_usage.sql",
+    "factory/tests/test_m0_actions.py",
+    "schemas/cost-contract-v1.schema.json",
+    "scripts/getzilla_trust_ci.py",
+    "tests/test_architecture_fitness.py",
+    "tests/test_cost_guard_diff.py",
+    "tests/test_cost_guard_prompt.py",
+    "tests/test_governance_fitness.py",
+}
 GH_TOKEN_FILE = Path(os.environ.get("GH_TOKEN_FILE", "/home/pall/.config/gh/hosts.yml"))
 STATE_FILE = Path("/home/pall/projects/getzilla/.getzilla/runtime/scratch/gz-automerge-state.json")
 
@@ -28,7 +56,13 @@ def flat(value: object) -> str:
     if isinstance(value, list):
         return "".join(flat(item) for item in value)
     if isinstance(value, dict):
-        return flat(value.get("text", value.get("content", "")))
+        kind = value.get("type")
+        if kind == "hardBreak":
+            return "\n"
+        content = flat(value.get("text", value.get("content", "")))
+        if kind in {"paragraph", "heading", "blockquote", "listItem"}:
+            return content + "\n"
+        return content
     return ""
 
 
@@ -89,46 +123,91 @@ def gh_api(path: str, method: str = "GET", fields: dict[str, str] | None = None)
     return json.loads(raw) if raw else {}
 
 
-def comments() -> list[dict]:
+def comments(issue: str) -> list[dict]:
     result = []
     start = 0
     while True:
-        page = jira_get(f"/rest/api/3/issue/{JIRA_ISSUE}/comment?startAt={start}&maxResults=100&orderBy=-created")
-        result.extend(page.get("comments", []))
-        if start + len(page.get("comments", [])) >= int(page.get("total", 0)):
+        page = jira_get(f"/rest/api/3/issue/{issue}/comment?startAt={start}&maxResults=100&orderBy=-created")
+        entries = page["comments"]
+        result.extend(entries)
+        start += len(entries)
+        if start >= int(page["total"]):
             return result
-        start += len(page.get("comments", []))
+        if not entries:
+            raise RuntimeError("Jira returned an incomplete comment listing")
+
+
+def trusted_author(comment: dict, account_env: str) -> bool:
+    account = os.environ.get(account_env, "").strip()
+    return bool(account and (comment.get("author") or {}).get("accountId") == account)
+
+
+def first_line(body: str) -> str:
+    return body.split("\n", 1)[0].strip().replace("**", "")
 
 
 def verdicts() -> dict[int, dict]:
     found: dict[int, dict] = {}
-    for comment in comments():
-        body = flat(comment.get("body", ""))
-        match = VERDICT_RE.match(body.splitlines()[0].strip() if body.splitlines() else "")
-        if not match:
+    for comment in comments(JIRA_ISSUE):
+        if not trusted_author(comment, REVIEWER_ACCOUNT_ENV):
             continue
-        number, sha, decision = int(match[1]), match[2].lower(), match[3].lower()
-        if number not in found:
-            found[number] = {"sha": sha, "decision": decision, "body": body, "comment": comment.get("id", "")}
+        body = flat(comment.get("body", ""))
+        line = first_line(body)
+        header = REVIEW_PREFIX.match(line)
+        if not header:
+            continue
+        number = int(header[1])
+        if number in found:
+            continue
+        detail = REVIEW_DETAIL.fullmatch(line[header.end():])
+        decision = VERDICT_RE.match(detail[2]) if detail else None
+        found[number] = {
+            "sha": detail[1].lower() if detail else "",
+            "decision": decision[1].lower() if decision else "",
+            "body": body,
+            "created": comment.get("created", ""),
+        }
     return found
 
 
+def owner_confirmed(number: int, sha: str, review_created: str) -> bool:
+    if not os.environ.get(OWNER_ACCOUNT_ENV, "").strip():
+        return False
+    for comment in comments(JIRA_COMMENT_ISSUE):
+        if not trusted_author(comment, OWNER_ACCOUNT_ENV):
+            continue
+        body = flat(comment.get("body", "")).strip().replace("**", "")
+        match = CONFIRMATION_RE.fullmatch(body)
+        if not match or (int(match[1]), match[2].lower()) != (number, sha):
+            continue
+        try:
+            if datetime.fromisoformat(comment["created"]) > datetime.fromisoformat(review_created):
+                return True
+        except (KeyError, TypeError, ValueError):
+            continue
+    return False
+
+
 def checks(sha: str) -> dict[str, str]:
-    latest: dict[str, tuple[str, str]] = {}
+    latest: dict[str, dict] = {}
     for page in range(1, 20):
-        payload = gh_api(f"repos/{GITHUB}/commits/{sha}/check-runs?per_page=100&page={page}")
-        runs = payload.get("check_runs", [])
+        payload = gh_api(f"repos/{GITHUB}/commits/{sha}/check-runs?filter=all&per_page=100&page={page}")
+        runs = payload["check_runs"]
         for item in runs:
             app = (item.get("app") or {}).get("slug", "")
             name = str(item.get("name", "")).lower()
-            if app != "github-actions" or item.get("status") != "completed":
+            if app != "github-actions" or item.get("head_sha") != sha or name not in {"linux", "windows"}:
                 continue
-            stamp = str(item.get("completed_at") or item.get("started_at") or "")
-            if name not in latest or stamp > latest[name][0]:
-                latest[name] = (stamp, str(item.get("conclusion", "")).lower())
+            if name not in latest or int(item["id"]) > int(latest[name]["id"]):
+                latest[name] = item
         if len(runs) < 100:
-            break
-    return {name: conclusion for name, (_, conclusion) in latest.items()}
+            return {
+                name: (item.get("conclusion") or "missing")
+                if item["status"] == "completed"
+                else f"not-completed ({item['status']})"
+                for name, item in latest.items()
+            }
+    raise RuntimeError("GitHub returned an incomplete check listing")
 
 
 def files(number: int) -> list[str]:
@@ -139,11 +218,11 @@ def files(number: int) -> list[str]:
         result.extend((item.get("previous_filename", "").lower() for item in items if item.get("previous_filename")))
         if len(items) < 100:
             return result
-    return result
+    raise RuntimeError("GitHub returned an incomplete PR file listing")
 
 
-def protected(number: int, names: list[str], body: str) -> bool:
-    return any(any(path == marker.rstrip("/") or path.startswith(marker) for marker in PROTECTED) for path in names)
+def protected(names: list[str]) -> bool:
+    return any(path in PROTECTED_FILES or path.startswith(PROTECTED_DIRECTORIES) for path in names)
 
 
 def merge(number: int, sha: str) -> dict:
@@ -151,8 +230,13 @@ def merge(number: int, sha: str) -> dict:
 
 
 def evaluate(number: int, verdict: dict, dry_run: bool) -> str:
-    pull = gh_api(f"repos/{GITHUB}/pulls/{number}")
     sha = verdict["sha"]
+    decision = verdict["decision"]
+    if not decision:
+        return f"# {number}: отказ последний вердикт не распознан"
+    if decision == "не одобрено":
+        return f"# {number}: отказ ревью не одобрено"
+    pull = gh_api(f"repos/{GITHUB}/pulls/{number}")
     if pull.get("state") != "open":
         return f"# {number}: отказ state={pull.get('state')}"
     if pull.get("draft"):
@@ -161,14 +245,12 @@ def evaluate(number: int, verdict: dict, dry_run: bool) -> str:
         return f"# {number}: отказ head SHA не совпадает с ревью"
     if pull.get("base", {}).get("ref") != "main":
         return f"# {number}: отказ base не main"
-    decision = verdict["decision"]
-    if decision == "не одобрено":
-        return f"# {number}: отказ ревью не одобрено"
-    if any(word in verdict["body"].lower() for word in ("не сливать", "после подтверждения владельца")):
-        return f"# {number}: отказ условие требует подтверждения владельца"
-    names = files(number)
-    if protected(number, names, verdict["body"]) and decision != "одобрено":
+    if decision != "одобрено" and protected(files(number)):
         return f"# {number}: отказ защищённая область требует прямого одобрения"
+    body = " ".join(verdict["body"].lower().split())
+    needs_confirmation = any(word in body for word in ("не сливать", "после подтверждения владельца"))
+    if needs_confirmation and not owner_confirmed(number, sha, verdict["created"]):
+        return f"# {number}: отказ условие требует подтверждения владельца"
     result = checks(sha)
     if result.get("linux") != "success" or result.get("windows") != "success":
         return f"# {number}: отказ linux={result.get('linux', 'missing')} windows={result.get('windows', 'missing')}"
@@ -183,6 +265,19 @@ def evaluate(number: int, verdict: dict, dry_run: bool) -> str:
 def open_pull_numbers() -> set[int]:
     pulls = gh_api(f"repos/{GITHUB}/pulls?state=open&per_page=100")
     return {int(item["number"]) for item in pulls}
+
+
+def save_state(state: dict) -> None:
+    STATE_FILE.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=STATE_FILE.parent, delete=False) as output:
+        temporary_path = Path(output.name)
+        try:
+            json.dump(state, output, ensure_ascii=False, sort_keys=True)
+            output.write("\n")
+            output.close()
+            temporary_path.replace(STATE_FILE)
+        finally:
+            temporary_path.unlink(missing_ok=True)
 
 
 def main() -> int:
@@ -208,11 +303,12 @@ def main() -> int:
                 line = f"# {number}: отказ ошибка проверки: {type(exc).__name__}"
         print(line, flush=True)
         if not args.dry_run and state.get(str(number)) != line:
-            jira_comment(line)
             state[str(number)] = line
-    if not args.dry_run:
-        STATE_FILE.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-        STATE_FILE.write_text(json.dumps(state, ensure_ascii=False, sort_keys=True) + "\n", encoding="utf-8")
+            save_state(state)
+            try:
+                jira_comment(line)
+            except Exception as exc:
+                print(f"# {number}: ошибка записи в Jira: {type(exc).__name__}", file=sys.stderr, flush=True)
     return 0
 
 
