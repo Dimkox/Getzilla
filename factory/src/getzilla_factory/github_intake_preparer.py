@@ -1,0 +1,93 @@
+"""Compose trusted context for the owner-labelled Factory issue feed."""
+
+from collections.abc import Callable
+from dataclasses import asdict, dataclass
+from typing import Protocol
+
+from .contracts import HEX40, HEX64, ArchitectureHandoffV1, GovernanceHandoffV1, TaskLimitsV1
+from .github_intake import GitHubIssueProjection, IssueRejected
+from .models import Actor
+from .service import AuthorizationError
+
+_REPOSITORY = "Dimkox/Getzilla"
+_REPOSITORY_ID = _REPOSITORY.lower()
+_OPERATOR = "claw-operator"
+_SUBMIT = "task:submit"
+
+
+@dataclass(frozen=True)
+class IntakeContext:
+    """Handoffs supplied by installed trusted components, never by issue fields."""
+
+    route_id: str
+    change_id: str
+    spec_digest: str
+    architecture: ArchitectureHandoffV1
+    governance: GovernanceHandoffV1
+    policy_digest: str
+    limits: TaskLimitsV1
+
+
+class IntakeContextSource(Protocol):
+    """Read verified repository state and handoffs bound to that exact base."""
+
+    def verified_base(self, repository: str) -> str: ...
+
+    def build_context(
+        self, projection: GitHubIssueProjection, exact_base_sha: str
+    ) -> IntakeContext | None: ...
+
+
+def _authorized_operator(resolve_actor: Callable[[], Actor]) -> Actor:
+    actor = resolve_actor()
+    if (type(actor) is not Actor or actor.actor_id != _OPERATOR or actor.kind != "operator"
+            or _SUBMIT not in actor.scopes or _REPOSITORY not in actor.repositories):
+        raise AuthorizationError("installed claw-operator lacks Dimkox/Getzilla submission access")
+    return Actor(actor.actor_id, actor.kind, frozenset({_SUBMIT}), frozenset({_REPOSITORY}))
+
+
+def configure(resolve_actor: Callable[[], Actor], source: IntakeContextSource):
+    """Return a restricted actor and callback for the verified GitHub poller."""
+    if not callable(resolve_actor) or not all(
+        callable(getattr(source, method, None)) for method in ("verified_base", "build_context")
+    ):
+        raise ValueError("installed actor resolver and trusted intake context source are required")
+    actor = _authorized_operator(resolve_actor)
+
+    def prepare(projection: GitHubIssueProjection) -> dict:
+        _authorized_operator(resolve_actor)
+        if (type(projection) is not GitHubIssueProjection or projection.repository != _REPOSITORY_ID
+                or type(projection.number) is not int or projection.number <= 0
+                or type(projection.source_digest) is not str or not HEX64.fullmatch(projection.source_digest)):
+            raise IssueRejected("issue projection is outside the owner repository feed")
+        base = source.verified_base(_REPOSITORY)
+        if type(base) is not str or not HEX40.fullmatch(base):
+            raise IssueRejected("trusted GitHub base is unavailable")
+        context = source.build_context(projection, base)
+        if (type(context) is not IntakeContext
+                or type(context.architecture) is not ArchitectureHandoffV1
+                or type(context.governance) is not GovernanceHandoffV1
+                or type(context.limits) is not TaskLimitsV1
+                or context.architecture.exact_base_sha != base
+                or context.governance.exact_base_sha != base
+                or context.architecture.exact_head_sha != context.governance.exact_head_sha
+                or context.architecture.architecture_digest != context.governance.architecture_digest):
+            raise IssueRejected("trusted intake handoffs do not match the candidate")
+        return {
+            **asdict(context),
+            "contract_version": 1,
+            "repository_id": _REPOSITORY,
+            "exact_base_sha": base,
+        }
+
+    return actor, prepare
+
+
+def run(service, poller, *, resolve_actor, source, observe, clock, stop, interval_seconds: int) -> None:
+    """Run only when the operator supplies authenticated, trusted dependencies."""
+    actor, prepare = configure(resolve_actor, source)
+    service.run_claw_lab_github_intake(
+        poller, actor=actor, prepare=prepare, observe=observe, clock=clock,
+        stop=stop, interval_seconds=interval_seconds,
+        authorize=lambda: _authorized_operator(resolve_actor),
+    )
