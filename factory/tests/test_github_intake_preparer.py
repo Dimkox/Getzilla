@@ -2,6 +2,9 @@ from dataclasses import replace
 import unittest
 from unittest.mock import Mock
 from threading import Event
+from pathlib import Path
+from tempfile import TemporaryDirectory
+import json
 
 import httpx
 
@@ -9,7 +12,7 @@ from factory.tests import test_github_intake as github
 from factory.tests.test_contracts import NOW, valid_intake
 from getzilla_factory.contracts import ArchitectureHandoffV1, GovernanceHandoffV1, TaskLimitsV1
 from getzilla_factory.github_intake import GitHubIssueProjection, IssueRejected
-from getzilla_factory.github_intake_preparer import IntakeContext, configure, run
+from getzilla_factory.github_intake_preparer import IntakeContext, configure, installed_actor_resolver, run
 from getzilla_factory.models import Actor
 from getzilla_factory.service import AuthorizationError, FactoryService
 
@@ -34,6 +37,32 @@ class GitHubIntakePreparerTests(unittest.TestCase):
         self.source = Mock()
         self.source.verified_base.return_value = self.base
         self.source.build_context.return_value = self.context
+
+    def test_installed_resolver_rechecks_scope_and_credential(self):
+        with TemporaryDirectory() as temporary:
+            root = Path(temporary).resolve()
+            actors_file = root / "actors.json"
+            token_file = root / "operator.token"
+            token_file.touch(mode=0o600)
+            token_file.write_text("test-only-operator-token\n", encoding="utf-8")
+            actors_file.touch(mode=0o600)
+            record = {
+                "actor_id": "claw-operator", "kind": "operator",
+                "scopes": ["task:submit", "task:read"],
+                "repositories": ["Dimkox/Getzilla", "owner/repository"],
+                "token_file": str(token_file),
+            }
+            actors_file.write_text(json.dumps({"actors": [record]}), encoding="utf-8")
+            resolve = installed_actor_resolver(actors_file, token_file)
+            self.assertEqual(resolve(), replace(self.actor, scopes=frozenset({"task:submit"}),
+                                                repositories=frozenset({"Dimkox/Getzilla"})))
+            record["scopes"] = ["task:read"]
+            actors_file.write_text(json.dumps({"actors": [record]}), encoding="utf-8")
+            with self.assertRaises(AuthorizationError):
+                resolve()
+            token_file.unlink()
+            with self.assertRaises(AuthorizationError):
+                resolve()
 
     def test_run_reuses_context_after_base_changes_and_restart_until_relabel(self):
         fixture = github.GitHubIntakeTests()

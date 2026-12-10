@@ -909,3 +909,49 @@ jobs:
           path: ${{ runner.temp }}/getzilla-evidence/
           retention-days: 30
           if-no-files-found: error
+
+  factory-m0-observation:
+    name: Sign Factory M0 observation
+    needs: [linux, windows]
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main' && github.repository_id == '1404516308' && needs.linux.result == 'success' && needs.windows.result == 'success'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      id-token: write
+    steps:
+      - name: Install pinned Cosign
+        uses: sigstore/cosign-installer@6f9f17788090df1f26f669e9d70d6ae9567deba6 # v4.1.2
+        with:
+          cosign-release: 'v3.0.6'
+      - name: Sign the exact push observation
+        working-directory: ${{ runner.temp }}
+        shell: bash
+        run: |
+          python3 - <<'PY'
+          import json
+          import os
+          from pathlib import Path
+          observation = {
+              "schema_version": 1,
+              "repository_id": int(os.environ["GITHUB_REPOSITORY_ID"]),
+              "workflow": ".github/workflows/getzilla.yml",
+              "ref": os.environ["GITHUB_REF"],
+              "event": os.environ["GITHUB_EVENT_NAME"],
+              "run_id": int(os.environ["GITHUB_RUN_ID"]),
+              "run_attempt": int(os.environ["GITHUB_RUN_ATTEMPT"]),
+              "sha": os.environ["GITHUB_SHA"],
+              "linux": "success",
+              "windows": "success",
+          }
+          Path("factory-m0-subject.json").write_text(json.dumps(observation, sort_keys=True), encoding="utf-8")
+          PY
+          cosign sign-blob --yes --oidc-provider github-actions --bundle factory-m0-bundle.json factory-m0-subject.json
+      - name: Upload signed observation
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: factory-m0-observation-${{ github.run_id }}-${{ github.run_attempt }}
+          path: |
+            ${{ runner.temp }}/factory-m0-subject.json
+            ${{ runner.temp }}/factory-m0-bundle.json
+          retention-days: 30
+          if-no-files-found: error
