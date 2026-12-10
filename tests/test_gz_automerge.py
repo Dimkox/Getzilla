@@ -216,33 +216,56 @@ class AutoMergeTest(unittest.TestCase):
     def test_merge_and_notification_failures_do_not_stop_the_next_pr(self):
         self.api.reviews.append(review(number=2))
         self.api.merge_errors.add(1)
+        observations = []
 
         def notify(line):
-            current_state = json.loads(self.state.read_text())
-            self.assertIn(line, current_state.values())
+            state_at_notification = self.state.read_text() if self.state.is_file() else "{}"
+            observations.append((line, state_at_notification))
             if line.startswith("# 1:"):
                 raise OSError("Jira unavailable")
 
         self.notification.side_effect = notify
-        output = self.main()
-        self.assertIn("# 1: отказ ошибка проверки: RuntimeError", output)
-        self.assertIn("# 2: слит", output)
+        errors = io.StringIO()
+        with contextlib.redirect_stderr(errors):
+            output = self.main()
+        first_result = "# 1: отказ ошибка проверки: RuntimeError"
+        second_result = f"# 2: слит SHA {SHA}"
+        self.assertEqual([first_result, second_result], output.splitlines())
+        self.assertEqual("# 1: ошибка записи в Jira: OSError", errors.getvalue().strip())
+        self.assertEqual(
+            [
+                (first_result, {"1": first_result}),
+                (second_result, {"1": first_result, "2": second_result}),
+            ],
+            [(line, json.loads(state)) for line, state in observations],
+        )
         self.assertEqual([1, 2], [number for number, _ in self.api.merges])
-        self.assertEqual({"1", "2"}, set(json.loads(self.state.read_text())))
+        self.assertEqual({"1": first_result, "2": second_result}, json.loads(self.state.read_text()))
 
     def test_jira_failure_after_successful_merge_preserves_state_and_continues(self):
         self.api.reviews.append(review(number=2))
         first_result = f"# 1: слит SHA {SHA}"
         second_result = f"# 2: слит SHA {SHA}"
+        observations = []
 
         def notify(line):
+            state_at_notification = self.state.read_text() if self.state.is_file() else "{}"
+            observations.append((line, state_at_notification))
             if line == first_result:
-                self.assertEqual({"1": first_result}, json.loads(self.state.read_text()))
                 raise OSError("Jira unavailable")
 
         self.notification.side_effect = notify
-        output = self.main()
-        self.assertIn(first_result, output)
-        self.assertIn(second_result, output)
+        errors = io.StringIO()
+        with contextlib.redirect_stderr(errors):
+            output = self.main()
+        self.assertEqual([first_result, second_result], output.splitlines())
+        self.assertEqual("# 1: ошибка записи в Jira: OSError", errors.getvalue().strip())
+        self.assertEqual(
+            [
+                (first_result, {"1": first_result}),
+                (second_result, {"1": first_result, "2": second_result}),
+            ],
+            [(line, json.loads(state)) for line, state in observations],
+        )
         self.assertEqual([1, 2], [number for number, _ in self.api.merges])
         self.assertEqual({"1": first_result, "2": second_result}, json.loads(self.state.read_text()))
