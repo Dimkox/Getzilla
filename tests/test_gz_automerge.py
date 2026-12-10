@@ -171,6 +171,10 @@ class AutoMergeTest(unittest.TestCase):
                 self.api.reviews = [comment(title), review()]
                 self.assert_refused("последний вердикт не распознан")
 
+    def test_denial_title_requires_full_match(self):
+        self.api.reviews = [review(decision="не одобрено с условиями"), review()]
+        self.assert_refused("последний вердикт не распознан")
+
     def test_untrusted_account_cannot_approve(self):
         self.api.reviews = [review(author="other-account")]
         self.assert_refused("вердикт Claude не найден")
@@ -278,6 +282,28 @@ class AutoMergeTest(unittest.TestCase):
                 self.api.paths = [{"filename": "ordinary.py", "previous_filename": name}]
                 self.assert_refused("защищённая область")
 
+    def test_owner_confirmation_allows_protected_conditional_approval(self):
+        self.api.reviews = [review(decision="одобрено с условиями", tail="\nпосле подтверждения владельца")]
+        self.api.confirmations = [comment(
+            f"Подтверждаю слияние PR #1 на `{SHA}`.", OWNER, "2026-12-10T12:01:00.000+0000"
+        )]
+        self.api.paths = [{"filename": "M0/policy.py"}]
+        self.assertIn("сухой прогон слияние разрешено", self.main("--dry-run", "--pr", "1"))
+
+    def test_closed_pr_is_refused(self):
+        def closed(path, method="GET", fields=None):
+            response = API.github(self.api, path, method, fields)
+            response["state"] = "closed"
+            return response
+        self.enterContext(patch.object(automerge, "gh_api", side_effect=closed))
+        self.assert_refused("state=closed")
+
+    def test_empty_incomplete_jira_page_is_refused(self):
+        self.enterContext(patch.object(
+            automerge, "jira_get", return_value={"comments": [], "total": 1}
+        ))
+        self.assert_refused("ошибка проверки: RuntimeError")
+
     def test_file_after_first_page_counts(self):
         self.api.reviews = [review(decision="одобрено с условиями")]
         self.api.paths = [{"filename": f"file{index}"} for index in range(100)]
@@ -322,12 +348,12 @@ class AutoMergeTest(unittest.TestCase):
         self.assertEqual(
             [
                 (first_result, {"1": first_result}),
-                (second_result, {"1": first_result, "2": second_result}),
+                (second_result, {"2": second_result}),
             ],
             [(line, json.loads(state)) for line, state in observations],
         )
         self.assertEqual([1, 2], [number for number, _ in self.api.merges])
-        self.assertEqual({"1": first_result, "2": second_result}, json.loads(self.state.read_text()))
+        self.assertEqual({"2": second_result}, json.loads(self.state.read_text()))
 
     def test_jira_failure_after_successful_merge_preserves_state_and_continues(self):
         self.api.reviews.append(review(number=2))
@@ -350,9 +376,9 @@ class AutoMergeTest(unittest.TestCase):
         self.assertEqual(
             [
                 (first_result, {"1": first_result}),
-                (second_result, {"1": first_result, "2": second_result}),
+                (second_result, {"2": second_result}),
             ],
             [(line, json.loads(state)) for line, state in observations],
         )
         self.assertEqual([1, 2], [number for number, _ in self.api.merges])
-        self.assertEqual({"1": first_result, "2": second_result}, json.loads(self.state.read_text()))
+        self.assertEqual({"2": second_result}, json.loads(self.state.read_text()))

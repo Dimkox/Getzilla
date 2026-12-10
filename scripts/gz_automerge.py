@@ -24,14 +24,14 @@ REVIEW_PREFIX = re.compile(r"^Ревью Claude,\s*#(\d+)\s+на\b", re.IGNORECA
 SHA_PATTERN = r"(?P<quote>`?)(?P<sha>[0-9a-f]{40})(?P=quote)"
 REVIEW_DETAIL = re.compile(rf"\s+{SHA_PATTERN}\s+—\s+(?P<title>.+)", re.IGNORECASE)
 APPROVAL_RE = re.compile(r"(одобрено с условиями|одобрено)\.?", re.IGNORECASE)
-DENIAL_RE = re.compile(r"не одобрено\b", re.IGNORECASE)
+DENIAL_RE = re.compile(r"не одобрено\.?", re.IGNORECASE)
 CONFIRMATION_RE = re.compile(
     rf"Подтверждаю слияние PR #(?P<number>\d+) на {SHA_PATTERN}\.?",
     re.IGNORECASE,
 )
 REVIEWER_ACCOUNT_ENV = "GZ_AUTOMERGE_REVIEWER_ACCOUNT_ID"
 OWNER_ACCOUNT_ENV = "GZ_AUTOMERGE_OWNER_ACCOUNT_ID"
-PROTECTED_DIRECTORIES = (".github/", "trust-ci/")
+PROTECTED_DIRECTORIES = (".github/", "trust-ci/", "m0/", "fit/", "trust ci/")
 PROTECTED_FILES = {
     ".getzilla/config/cost-providers.json",
     ".getzilla/getzilla/architecture_fitness.py",
@@ -179,8 +179,9 @@ def first_line(body: str) -> str:
 
 
 def parse_verdict(title: str) -> str:
-    if DENIAL_RE.match(title):
-        return "не одобрено"
+    denial = DENIAL_RE.fullmatch(title)
+    if denial:
+        return denial[0].rstrip(".").lower()
     approval = APPROVAL_RE.fullmatch(title)
     return approval[1].lower() if approval else ""
 
@@ -325,12 +326,14 @@ def evaluate(number: int, verdict: dict, dry_run: bool) -> str:
         return f"# {number}: отказ head SHA не совпадает с ревью"
     if pull.get("base", {}).get("ref") != "main":
         return f"# {number}: отказ base не main"
-    if decision != "одобрено" and protected(files(number)):
-        return f"# {number}: отказ защищённая область требует прямого одобрения"
     body = " ".join(verdict["body"].lower().split())
     needs_confirmation = any(word in body for word in ("не сливать", "после подтверждения владельца"))
     if needs_confirmation and not owner_confirmed(number, sha, verdict["created"]):
         return f"# {number}: отказ условие требует подтверждения владельца"
+    if decision != "одобрено" and protected(files(number)) and not needs_confirmation:
+        return f"# {number}: отказ защищённая область требует прямого одобрения"
+    if decision != "одобрено" and protected(files(number)) and not owner_confirmed(number, sha, verdict["created"]):
+        return f"# {number}: отказ защищённая область требует прямого одобрения"
     result = checks(sha)
     if result.get("linux") != "success" or result.get("windows") != "success":
         return f"# {number}: отказ linux={result.get('linux', 'missing')} windows={result.get('windows', 'missing')}"
@@ -367,7 +370,12 @@ def main() -> int:
     parser.add_argument("--dry-run", action="store_true")
     parser.add_argument("--pr", type=int)
     args = parser.parse_args()
-    mapping = verdicts()
+    mapping_error = None
+    try:
+        mapping = verdicts()
+    except Exception as exc:
+        mapping = {}
+        mapping_error = exc
     selected = [args.pr] if args.pr else sorted(set(mapping) & open_pull_numbers())
     state = {}
     if not args.dry_run and STATE_FILE.is_file():
@@ -376,7 +384,9 @@ def main() -> int:
         except (OSError, ValueError):
             state = {}
     for number in selected:
-        if number not in mapping:
+        if mapping_error is not None:
+            line = f"# {number}: отказ ошибка проверки: {type(mapping_error).__name__}"
+        elif number not in mapping:
             line = f"# {number}: отказ вердикт Claude не найден"
         else:
             try:
@@ -390,6 +400,8 @@ def main() -> int:
             try:
                 jira_comment(line)
             except Exception as exc:
+                state.pop(str(number), None)
+                save_state(state)
                 print(f"# {number}: ошибка записи в Jira: {type(exc).__name__}", file=sys.stderr, flush=True)
     return 0
 
