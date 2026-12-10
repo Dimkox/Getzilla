@@ -105,6 +105,18 @@ class AutoMergeTest(unittest.TestCase):
         self.api.reviews = [review(decision="одобрено с условиями", tail="\nУсловия: не сливать"), review()]
         self.assert_refused("условие требует подтверждения владельца")
 
+    def test_ambiguous_positive_title_and_unpaired_backticks_are_refused(self):
+        approval = review()["body"]
+        for title in (
+            f"{approval}: требуется отдельное решение",
+            f"{approval} с условиями. Требуется отдельное решение",
+            approval.replace(f"`{SHA}`", f"`{SHA}"),
+            approval.replace(f"`{SHA}`", f"{SHA}`"),
+        ):
+            with self.subTest(title=title):
+                self.api.reviews = [comment(title), review()]
+                self.assert_refused("последний вердикт не распознан")
+
     def test_untrusted_account_cannot_approve(self):
         self.api.reviews = [review(author="other-account")]
         self.assert_refused("вердикт Claude не найден")
@@ -155,6 +167,8 @@ class AutoMergeTest(unittest.TestCase):
             comment(confirmation, "other-account", later),
             comment(confirmation.replace("#1", "#2"), OWNER, later),
             comment(confirmation.replace(SHA, OTHER), OWNER, later),
+            comment(confirmation.replace(f"`{SHA}`", f"`{SHA}"), OWNER, later),
+            comment(confirmation.replace(f"`{SHA}`", f"{SHA}`"), OWNER, later),
             comment(confirmation, OWNER, "2026-12-10T11:00:00.000+0000"),
         ]
         self.assert_refused("условие требует подтверждения владельца")
@@ -168,7 +182,9 @@ class AutoMergeTest(unittest.TestCase):
             "trust-ci/README.md",
             "factory/src/getzilla_factory/m0_actions.py",
             ".getzilla/getzilla/architecture_fitness.py",
+            "architecture/rules.yaml",
             ".getzilla/getzilla/cost_guard.py",
+            "factory/src/getzilla_factory/pricing.py",
             "factory/src/getzilla_factory/resources/019_usage_token_components.sql",
         ):
             with self.subTest(name=name):
@@ -213,3 +229,20 @@ class AutoMergeTest(unittest.TestCase):
         self.assertIn("# 2: слит", output)
         self.assertEqual([1, 2], [number for number, _ in self.api.merges])
         self.assertEqual({"1", "2"}, set(json.loads(self.state.read_text())))
+
+    def test_jira_failure_after_successful_merge_preserves_state_and_continues(self):
+        self.api.reviews.append(review(number=2))
+        first_result = f"# 1: слит SHA {SHA}"
+        second_result = f"# 2: слит SHA {SHA}"
+
+        def notify(line):
+            if line == first_result:
+                self.assertEqual({"1": first_result}, json.loads(self.state.read_text()))
+                raise OSError("Jira unavailable")
+
+        self.notification.side_effect = notify
+        output = self.main()
+        self.assertIn(first_result, output)
+        self.assertIn(second_result, output)
+        self.assertEqual([1, 2], [number for number, _ in self.api.merges])
+        self.assertEqual({"1": first_result, "2": second_result}, json.loads(self.state.read_text()))

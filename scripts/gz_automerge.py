@@ -20,10 +20,12 @@ JIRA_ISSUE = "GZDEV-265"
 JIRA_COMMENT_ISSUE = "GZDEV-258"
 JIRA_BASE = os.environ.get("JIRA_URL", "https://ii-tonya.atlassian.net").rstrip("/")
 REVIEW_PREFIX = re.compile(r"^Ревью Claude,\s*#(\d+)\s+на\b", re.IGNORECASE)
-REVIEW_DETAIL = re.compile(r"\s+`?([0-9a-f]{40})`?\s+—\s+(.+)", re.IGNORECASE)
-VERDICT_RE = re.compile(r"^(не одобрено|одобрено с условиями|одобрено)(?=$|\s*[:.])", re.IGNORECASE)
+SHA_PATTERN = r"(?P<quote>`?)(?P<sha>[0-9a-f]{40})(?P=quote)"
+REVIEW_DETAIL = re.compile(rf"\s+{SHA_PATTERN}\s+—\s+(?P<title>.+)", re.IGNORECASE)
+APPROVAL_RE = re.compile(r"(одобрено с условиями|одобрено)\.?", re.IGNORECASE)
+DENIAL_RE = re.compile(r"не одобрено\b", re.IGNORECASE)
 CONFIRMATION_RE = re.compile(
-    r"Подтверждаю слияние PR #(\d+) на `?([0-9a-f]{40})`?\.?",
+    rf"Подтверждаю слияние PR #(?P<number>\d+) на {SHA_PATTERN}\.?",
     re.IGNORECASE,
 )
 REVIEWER_ACCOUNT_ENV = "GZ_AUTOMERGE_REVIEWER_ACCOUNT_ID"
@@ -34,7 +36,9 @@ PROTECTED_FILES = {
     ".getzilla/getzilla/architecture_fitness.py",
     ".getzilla/getzilla/cost_guard.py",
     ".getzilla/getzilla/trust_ci_setup.py",
+    "architecture/rules.yaml",
     "factory/src/getzilla_factory/m0_actions.py",
+    "factory/src/getzilla_factory/pricing.py",
     "factory/src/getzilla_factory/resources/019_usage_token_components.sql",
     "factory/src/getzilla_factory/resources/020_execution_v2_priced_usage.sql",
     "factory/src/getzilla_factory/resources/034_canonical_priced_usage.sql",
@@ -146,6 +150,13 @@ def first_line(body: str) -> str:
     return body.split("\n", 1)[0].strip().replace("**", "")
 
 
+def parse_verdict(title: str) -> str:
+    if DENIAL_RE.match(title):
+        return "не одобрено"
+    approval = APPROVAL_RE.fullmatch(title)
+    return approval[1].lower() if approval else ""
+
+
 def verdicts() -> dict[int, dict]:
     found: dict[int, dict] = {}
     for comment in comments(JIRA_ISSUE):
@@ -160,10 +171,9 @@ def verdicts() -> dict[int, dict]:
         if number in found:
             continue
         detail = REVIEW_DETAIL.fullmatch(line[header.end():])
-        decision = VERDICT_RE.match(detail[2]) if detail else None
         found[number] = {
-            "sha": detail[1].lower() if detail else "",
-            "decision": decision[1].lower() if decision else "",
+            "sha": detail["sha"].lower() if detail else "",
+            "decision": parse_verdict(detail["title"]) if detail else "",
             "body": body,
             "created": comment.get("created", ""),
         }
@@ -178,7 +188,7 @@ def owner_confirmed(number: int, sha: str, review_created: str) -> bool:
             continue
         body = flat(comment.get("body", "")).strip().replace("**", "")
         match = CONFIRMATION_RE.fullmatch(body)
-        if not match or (int(match[1]), match[2].lower()) != (number, sha):
+        if not match or (int(match["number"]), match["sha"].lower()) != (number, sha):
             continue
         try:
             if datetime.fromisoformat(comment["created"]) > datetime.fromisoformat(review_created):
