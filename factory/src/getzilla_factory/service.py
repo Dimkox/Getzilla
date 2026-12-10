@@ -66,7 +66,7 @@ REPAIR_CHILD_BROKER_ACTOR_KIND = "repair_broker"
 REPAIR_CHILD_BROKER_ACTOR_ID = "semantic-repair-child-broker"
 
 _CLAW_LAB_REPOSITORY = "dimkox/getzilla"
-_CLAW_LAB_EXCEPTION_EXPIRY = datetime(2026, 12, 15, 20, 54, tzinfo=timezone.utc)
+_CLAW_LAB_EXCEPTION_EXPIRY = datetime(2026, 12, 22, 20, 54, tzinfo=timezone.utc)
 _GITHUB_ADMISSION_CONTEXT = frozenset({
     "contract_version", "repository_id", "route_id", "change_id", "exact_base_sha",
     "spec_digest", "architecture", "governance", "policy_digest", "limits",
@@ -224,6 +224,7 @@ class FactoryService:
 
     def run_claw_lab_github_intake(
         self, poller, *, actor: Actor, prepare, observe, clock, stop, interval_seconds: int,
+        authorize=None,
     ) -> None:
         """Compose owner-intake on Factory. The store still verifies the registered exception."""
         from .github_intake import GitHubIssuePoller
@@ -241,8 +242,10 @@ class FactoryService:
                 raise AuthorizationError("claw lab intake exception unavailable")
             return at
 
-        def prepare_with_exception(projection):
-            payload = dict(prepare(projection))
+        def complete_context(context):
+            if authorize is not None:
+                authorize()
+            payload = dict(context)
             if payload.keys() != _GITHUB_ADMISSION_CONTEXT:
                 raise ContractError("github_intake_context", "trusted context does not match the closed contract")
             repository = payload["repository_id"]
@@ -257,8 +260,9 @@ class FactoryService:
             }
             return payload
 
-        poller.run(self, actor=actor, prepare=prepare_with_exception, observe=observe,
-                   clock=checked_clock, stop=stop, interval_seconds=interval_seconds)
+        poller.run(self, actor=actor, prepare=prepare, observe=observe,
+                   clock=checked_clock, stop=stop, interval_seconds=interval_seconds,
+                   complete_context=complete_context)
 
     def get_task(self, task_id: str, *, actor: Actor):
         self._require(actor, "task:read")

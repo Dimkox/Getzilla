@@ -3587,7 +3587,8 @@
         "factory/src/getzilla_factory/model_proxy.py",
         "factory/src/getzilla_factory/planner.py",
         "factory/src/getzilla_factory/github_intake.py",
-        "factory/src/getzilla_factory/m0_actions.py"
+        "factory/src/getzilla_factory/m0_actions.py",
+        "factory/src/getzilla_factory/github_intake_preparer.py"
       ],
       "runtime": {
         "evidence": "source_described",

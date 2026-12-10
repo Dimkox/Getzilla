@@ -127,6 +127,7 @@ def initialize_admission_state(path: Path) -> None:
             CREATE TABLE issue_admission (
                 repository TEXT NOT NULL, number INTEGER NOT NULL,
                 event_id INTEGER NOT NULL, labeled_at TEXT NOT NULL, digest TEXT NOT NULL,
+                context TEXT,
                 PRIMARY KEY (repository, number)
             )
         """)
@@ -163,7 +164,7 @@ class GitHubIssuePoller:
                 raise ValueError("invalid GitHub token")
             headers["Authorization"] = f"Bearer {token}"
         with closing(_open_admission_state(admission_state)) as db:
-            db.execute("SELECT event_id, labeled_at, digest FROM issue_admission LIMIT 0")
+            db.execute("SELECT event_id, labeled_at, digest, context FROM issue_admission LIMIT 0")
         self._state = admission_state
         self._client = httpx.Client(
             headers=headers, trust_env=False, follow_redirects=False, timeout=10.0, transport=transport
@@ -239,30 +240,41 @@ class GitHubIssuePoller:
             raise IssueRejected("factory label not applied by owner")
         return latest
 
-    def _pin(self, projection: GitHubIssueProjection, owner_label: _LabelEvent, updated_at: str) -> None:
+    def _pin(self, projection, owner_label, updated_at, build_intake, prepare_context=None):
         key = (projection.repository, projection.number)
         with closing(_open_admission_state(self._state)) as db, db:
             db.execute("BEGIN IMMEDIATE")
             prior = db.execute(
-                "SELECT event_id, labeled_at, digest FROM issue_admission WHERE repository=? AND number=?", key
+                "SELECT event_id, labeled_at, digest, context FROM issue_admission WHERE repository=? AND number=?", key
             ).fetchone()
             if prior is not None:
-                event_id, labeled_at, digest = prior
+                event_id, labeled_at, digest, context = prior
                 if owner_label.id == event_id and owner_label.created_at == labeled_at:
                     if projection.source_digest != digest:
                         raise IssueRejected("issue changed after admission")
-                    return
+                    if (prepare_context is None) != (context is None):
+                        raise IssueRejected("admission context mode changed")
+                    return build_intake(json.loads(context) if context is not None else None)
                 if owner_label.id == event_id or owner_label.created_at <= labeled_at:
                     raise IssueRejected("factory label is older than admitted revision")
             if updated_at > owner_label.created_at:
                 raise IssueRejected("issue updated after owner label")
-            # Commit before the Factory write. An uncertain reply can only replay this digest.
+            context = None
+            if prepare_context is not None:
+                context = dict(prepare_context(projection))
+                if "m0_authority" in context:
+                    raise IssueRejected("admission context contains M0 authority")
+            intake = build_intake(context)
+            # Commit before the Factory write so retries use the same context.
             db.execute(
-                """INSERT INTO issue_admission VALUES (?, ?, ?, ?, ?)
+                """INSERT INTO issue_admission VALUES (?, ?, ?, ?, ?, ?)
                    ON CONFLICT(repository, number) DO UPDATE SET
-                   event_id=excluded.event_id, labeled_at=excluded.labeled_at, digest=excluded.digest""",
-                (*key, owner_label.id, owner_label.created_at, projection.source_digest),
+                   event_id=excluded.event_id, labeled_at=excluded.labeled_at, digest=excluded.digest,
+                   context=excluded.context""",
+                (*key, owner_label.id, owner_label.created_at, projection.source_digest,
+                 json.dumps(context, allow_nan=False) if context is not None else None),
             )
+            return intake
 
     def _deliver(
         self, service: FactoryService, intake: TaskIntakeV1, actor: Actor, now: datetime,
@@ -300,6 +312,7 @@ class GitHubIssuePoller:
         projections: dict[int, GitHubIssueProjection],
         skipped: int,
         observe: Callable[[GitHubPollResult | str], None] | None = None,
+        complete_context: Callable[[Mapping[str, Any]], Mapping[str, Any]] | None = None,
     ) -> GitHubPollResult:
         submitted = 0
         for projection in projections.values():
@@ -311,18 +324,22 @@ class GitHubIssuePoller:
                 updated_at = _github_time(current.get("updated_at"))
                 if self._label(projection) != owner_label:
                     raise IssueRejected("factory label changed during scan")
-                payload = dict(prepare(projection))
-                payload.update(
-                    source_type="github_issue_projection",
-                    source_id=f"{projection.repository}/issues/{projection.number}",
-                    source_digest=projection.source_digest,
-                    acceptance_ids=sorted(set(projection.plan.acceptance)),
+                def build_intake(context):
+                    payload = dict(complete_context(context) if complete_context else prepare(projection))
+                    payload.update(
+                        source_type="github_issue_projection",
+                        source_id=f"{projection.repository}/issues/{projection.number}",
+                        source_digest=projection.source_digest,
+                        acceptance_ids=sorted(set(projection.plan.acceptance)),
+                    )
+                    payload.pop("request_id", None)
+                    payload["request_id"] = "github-" + canonical_digest(payload)
+                    return TaskIntakeV1.from_dict(payload, now=now)
+
+                intake = self._pin(
+                    projection, owner_label, updated_at, build_intake,
+                    prepare_context=prepare if complete_context else None,
                 )
-                # The same exact intake reuses its request ID while refreshing legitimate M0 evidence.
-                payload.pop("request_id", None)
-                payload["request_id"] = "github-" + canonical_digest(payload)
-                intake = TaskIntakeV1.from_dict(payload, now=now)
-                self._pin(projection, owner_label, updated_at)
                 self._deliver(service, intake, actor, now, projection, owner_label)
             except (IssueRejected, GitHubPollError):
                 if observe is not None:
@@ -354,6 +371,7 @@ class GitHubIssuePoller:
         clock: Callable[[], datetime],
         stop: Event,
         interval_seconds: int,
+        complete_context: Callable[[Mapping[str, Any]], Mapping[str, Any]] | None = None,
     ) -> None:
         """Run until stopped. Observe read errors as safe codes and retry next interval."""
         if type(interval_seconds) is not int or not 1 <= interval_seconds <= 86400:
@@ -367,6 +385,6 @@ class GitHubIssuePoller:
             else:
                 if stop.is_set():
                     return
-                observe(self._submit(service, actor, now, prepare, projections, skipped, observe))
+                observe(self._submit(service, actor, now, prepare, projections, skipped, observe, complete_context))
             if stop.wait(interval_seconds):
                 return
