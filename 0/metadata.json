@@ -3,44 +3,44 @@
   "checkpoint_id": "01M9HZWZQ389PWKG5Q6SJNEZZC",
   "session_id": "01a26155-c66c-7cf3-b56d-d0f5bcd2929c",
   "strategy": "manual-commit",
-  "created_at": "2026-12-11T07:43:01.894118301Z",
+  "created_at": "2026-12-11T07:45:51.994980754Z",
   "branch": "feat/gz-automerge",
-  "checkpoints_count": 2,
+  "checkpoints_count": 1,
   "save_step_count": 6,
   "files_touched": [],
   "agent": "Codex",
   "model": "gpt-5.6-luna",
   "turn_id": "eeb1bce875a6",
-  "checkpoint_transcript_start": 2758,
-  "transcript_lines_at_start": 2758,
-  "compact_transcript_start": 417,
+  "checkpoint_transcript_start": 2793,
+  "transcript_lines_at_start": 2793,
+  "compact_transcript_start": 424,
   "token_usage": {
-    "input_tokens": 2554,
+    "input_tokens": 12316,
     "cache_creation_tokens": 0,
-    "cache_read_tokens": 646016,
-    "output_tokens": 629,
-    "api_call_count": 3,
+    "cache_read_tokens": 3973248,
+    "output_tokens": 3917,
+    "api_call_count": 18,
     "subagent_tokens": {
-      "input_tokens": 1796,
+      "input_tokens": 232846,
       "cache_creation_tokens": 0,
-      "cache_read_tokens": 100992,
-      "output_tokens": 706,
-      "api_call_count": 2
+      "cache_read_tokens": 2079488,
+      "output_tokens": 11029,
+      "api_call_count": 53
     },
     "subagent_tokens_complete": true
   },
   "session_token_usage": {
-    "input_tokens": 623976,
+    "input_tokens": 636292,
     "cache_creation_tokens": 0,
-    "cache_read_tokens": 45147264,
-    "output_tokens": 64266,
-    "api_call_count": 321,
+    "cache_read_tokens": 49120512,
+    "output_tokens": 68183,
+    "api_call_count": 339,
     "subagent_tokens": {
-      "input_tokens": 1444369,
+      "input_tokens": 1677215,
       "cache_creation_tokens": 0,
-      "cache_read_tokens": 17875712,
-      "output_tokens": 99040,
-      "api_call_count": 473
+      "cache_read_tokens": 19955200,
+      "output_tokens": 110069,
+      "api_call_count": 526
     },
     "subagent_tokens_complete": true
   },
@@ -59,6 +59,6 @@
     }
   },
   "session_metrics": {
-    "turn_count": 19
+    "turn_count": 20
   }
 }

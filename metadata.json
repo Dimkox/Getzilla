@@ -3,7 +3,7 @@
   "checkpoint_id": "01M9HZWZQ389PWKG5Q6SJNEZZC",
   "strategy": "manual-commit",
   "branch": "feat/gz-automerge",
-  "checkpoints_count": 2,
+  "checkpoints_count": 1,
   "files_touched": null,
   "sessions": [
     {
@@ -15,17 +15,17 @@
     }
   ],
   "token_usage": {
-    "input_tokens": 2554,
+    "input_tokens": 12316,
     "cache_creation_tokens": 0,
-    "cache_read_tokens": 646016,
-    "output_tokens": 629,
-    "api_call_count": 3,
+    "cache_read_tokens": 3973248,
+    "output_tokens": 3917,
+    "api_call_count": 18,
     "subagent_tokens": {
-      "input_tokens": 1796,
+      "input_tokens": 232846,
       "cache_creation_tokens": 0,
-      "cache_read_tokens": 100992,
-      "output_tokens": 706,
-      "api_call_count": 2
+      "cache_read_tokens": 2079488,
+      "output_tokens": 11029,
+      "api_call_count": 53
     },
     "subagent_tokens_complete": true
   },
