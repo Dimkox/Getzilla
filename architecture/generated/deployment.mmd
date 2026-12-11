@@ -23,10 +23,12 @@ flowchart LR
   node_23f89cd7152cc030["NODE-FACTORY-WORKSPACE-BROKER | local_component | local factory operators"]
   node_8b8a8cd21b180532["NODE-GITHUB | external_system | GitHub"]
   node_23677f8757246623["NODE-GOVERNANCE-VALIDATOR | local_component | repository engineering"]
+  node_dec25250781a0dbc["NODE-GZ-AUTOMERGE | local_component | repository engineering"]
   node_e4e37173e410ad23["NODE-HUMAN-APPROVAL | actor | human security approvers"]
   node_a02e5f5306abe637["NODE-ISOLATED-ACCEPTANCE | local_component | repository engineering"]
   node_29363a281e26c870["NODE-ISOLATED-DOCKER | local_component | ephemeral local or GitHub Actions runner; never production"]
   node_1c3a10ba26a8e80d["NODE-ISOLATED-RUNNER | runner | Trust CI operators"]
+  node_35089d2976855ec9["NODE-JIRA | external_system | Atlassian"]
   node_81fcab772d947882["NODE-LIVE-COMPONENT-OBSERVER | local_component | local component test operators"]
   node_15647433e781e546["NODE-LIVE-DISPOSABLE-POSTGRES | datastore | local component test operators"]
   node_052b9b5f7c4415eb["NODE-LOCAL-CI-ADMISSION | local_component | repository engineering"]
@@ -104,6 +106,8 @@ flowchart LR
   node_23f89cd7152cc030 -->|"EDGE-FACTORY-WORKSPACE-CONTROL | data_flow | filesystem"| node_a6c166e55f8e1784
   node_8b8a8cd21b180532 -->|"EDGE-GITHUB-TRUST-CI-API | data_flow | https"| node_d0e570b2fbe52f98
   node_23677f8757246623 -->|"EDGE-GOVERNANCE-VALIDATOR-LOCAL-VERIFIER | data_flow | filesystem"| node_23bed8fcbfc79861
+  node_dec25250781a0dbc -->|"EDGE-GZ-AUTOMERGE-GITHUB | data_flow | https"| node_8b8a8cd21b180532
+  node_dec25250781a0dbc -->|"EDGE-GZ-AUTOMERGE-JIRA | data_flow | https"| node_35089d2976855ec9
   node_e4e37173e410ad23 -->|"EDGE-HUMAN-TRUST-CI-API | data_flow | https"| node_d0e570b2fbe52f98
   node_c34615bfcff3f67f -->|"EDGE-IMAGE-BUILD-HTTP-INPUTS | dependency | http"| node_ff513e24cb7ef2d8
   node_c34615bfcff3f67f -->|"EDGE-IMAGE-BUILD-HTTPS-INPUTS | dependency | https"| node_ff513e24cb7ef2d8

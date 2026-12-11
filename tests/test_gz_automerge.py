@@ -336,6 +336,23 @@ class AutoMergeTest(unittest.TestCase):
         self.assertIn("слит", self.main("--execute", "--pr", "1"))
         self.assertEqual([(1, {"merge_method": "merge", "sha": SHA})], self.api.merges)
 
+    def test_repeated_execute_does_not_merge_again(self):
+        self.assertIn("слит", self.main("--execute", "--pr", "1"))
+        self.assertIn("слит", self.main("--execute", "--pr", "1"))
+        self.assertEqual([(1, {"merge_method": "merge", "sha": SHA})], self.api.merges)
+        self.assertEqual(1, self.notification.call_count)
+
+    def test_merged_pull_is_never_merged_again(self):
+        def merged(path, method="GET", fields=None):
+            response = API.github(self.api, path, method, fields)
+            if isinstance(response, dict) and "head" in response:
+                response["merged"] = True
+            return response
+
+        self.enterContext(patch.object(automerge, "gh_api", side_effect=merged))
+        self.assertIn("уже слит", self.main("--execute", "--pr", "1"))
+        self.assertEqual([], self.api.merges)
+
     def test_execute_and_dry_run_conflict(self):
         with patch("sys.argv", ["gz_automerge", "--execute", "--dry-run", "--pr", "1"]):
             with self.assertRaises(SystemExit) as error:

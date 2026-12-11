@@ -345,6 +345,8 @@ def evaluate(number: int, verdict: dict, dry_run: bool) -> str:
     if decision == "не одобрено":
         return f"# {number}: отказ ревью не одобрено"
     pull = gh_api(f"repos/{GITHUB}/pulls/{number}")
+    if pull.get("merged") is True:
+        return f"# {number}: отказ уже слит"
     if pull.get("state") != "open":
         return f"# {number}: отказ state={pull.get('state')}"
     if pull.get("draft"):
@@ -467,6 +469,10 @@ def main() -> int:
             line = f"# {number}: отказ ошибка проверки: {type(mapping_error).__name__}"
         elif number not in mapping:
             line = f"# {number}: отказ вердикт Claude не найден"
+        elif not args.dry_run and state.get(str(number)) == f"# {number}: слит SHA {mapping[number]['sha']}":
+            # A recorded successful merge of this exact SHA is final; never call the merge API again.
+            print(state[str(number)], flush=True)
+            continue
         else:
             if not args.dry_run:
                 state[attempt_key] = {"sha": mapping[number]["sha"]}
