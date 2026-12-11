@@ -2,5 +2,13 @@
   "tool_use_id": "01a2640c-25c6-7ad3-a38c-c517004350fa",
   "agent_id": "01a2640c-25c6-7ad3-a38c-c517004350fa",
   "subagent_type": "code_reviewer",
-  "started_at": "2026-12-11T07:40:48.843543371Z"
+  "token_usage": {
+    "input_tokens": 40014,
+    "cache_creation_tokens": 0,
+    "cache_read_tokens": 534272,
+    "output_tokens": 4139,
+    "api_call_count": 14
+  },
+  "started_at": "2026-12-11T07:40:48.843543371Z",
+  "completed_at": "2026-12-11T07:42:59.990896123Z"
 }
