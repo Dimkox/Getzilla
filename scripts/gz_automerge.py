@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import argparse
 import base64
+import fcntl
 import json
 import os
 import re
@@ -31,7 +32,15 @@ CONFIRMATION_RE = re.compile(
 )
 REVIEWER_ACCOUNT_ENV = "GZ_AUTOMERGE_REVIEWER_ACCOUNT_ID"
 OWNER_ACCOUNT_ENV = "GZ_AUTOMERGE_OWNER_ACCOUNT_ID"
-PROTECTED_DIRECTORIES = (".github/", "trust-ci/", "m0/", "fit/", "trust ci/")
+PROTECTED_DIRECTORIES = (
+    ".github/",
+    ".getzilla/",
+    "factory/",
+    "trust-ci/",
+    "m0/",
+    "fit/",
+    "trust ci/",
+)
 PROTECTED_FILES = {
     ".getzilla/config/cost-providers.json",
     ".getzilla/getzilla/architecture_fitness.py",
@@ -54,6 +63,10 @@ PROTECTED_FILES = {
 }
 GH_TOKEN_FILE = Path(os.environ.get("GH_TOKEN_FILE", "/home/pall/.config/gh/hosts.yml"))
 STATE_FILE = Path("/home/pall/projects/getzilla/.getzilla/runtime/scratch/gz-automerge-state.json")
+
+
+class MergeAttemptUncertain(RuntimeError):
+    """The merge request may have reached GitHub before the client failed."""
 
 
 def flat(value: object) -> str:
@@ -227,6 +240,17 @@ def owner_confirmed(number: int, sha: str, review_created: str) -> bool:
     return False
 
 
+def jira_comment_once(text: str) -> None:
+    lock_path = STATE_FILE.with_name(STATE_FILE.name + ".jira.lock")
+    lock_path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    with lock_path.open("a+", encoding="utf-8") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        for existing in comments(JIRA_COMMENT_ISSUE):
+            if flat(existing.get("body", "")).strip() == text:
+                return
+        jira_comment(text)
+
+
 def checks(sha: str) -> dict[str, str]:
     latest: dict[str, dict] = {}
     for page in range(1, 20):
@@ -307,7 +331,10 @@ def review_threads_resolved(number: int, sha: str) -> bool:
 
 
 def merge(number: int, sha: str) -> dict:
-    return gh_api(f"repos/{GITHUB}/pulls/{number}/merge", "PUT", {"merge_method": "merge", "sha": sha})
+    try:
+        return gh_api(f"repos/{GITHUB}/pulls/{number}/merge", "PUT", {"merge_method": "merge", "sha": sha})
+    except Exception as exc:
+        raise MergeAttemptUncertain from exc
 
 
 def evaluate(number: int, verdict: dict, dry_run: bool) -> str:
@@ -367,9 +394,18 @@ def save_state(state: dict) -> None:
 
 def main() -> int:
     parser = argparse.ArgumentParser()
-    parser.add_argument("--dry-run", action="store_true")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--dry-run", dest="dry_run", action="store_true")
+    mode.add_argument("--execute", dest="dry_run", action="store_false")
+    parser.set_defaults(dry_run=True)
     parser.add_argument("--pr", type=int)
     args = parser.parse_args()
+    merge_lock_file = None
+    if not args.dry_run:
+        merge_lock_path = STATE_FILE.with_name(STATE_FILE.name + ".merge.lock")
+        merge_lock_path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        merge_lock_file = merge_lock_path.open("a+", encoding="utf-8")
+        fcntl.flock(merge_lock_file, fcntl.LOCK_EX)
     mapping_error = None
     try:
         mapping = verdicts()
@@ -384,25 +420,81 @@ def main() -> int:
         except (OSError, ValueError):
             state = {}
     for number in selected:
+        pending_key = f"__jira_pending__:{number}"
+        attempt_key = f"__merge_attempt__:{number}"
+        if attempt_key in state:
+            attempt = state[attempt_key]
+            try:
+                pull = gh_api(f"repos/{GITHUB}/pulls/{number}")
+            except Exception as exc:
+                line = f"# {number}: отказ ошибка проверки: {type(exc).__name__}"
+                print(line, flush=True)
+                continue
+            if (
+                pull.get("state") != "open"
+                and pull.get("merged") is True
+                and pull.get("head", {}).get("sha") == attempt["sha"]
+            ):
+                line = f"# {number}: слит SHA {attempt['sha']}"
+                state.pop(attempt_key, None)
+                state[str(number)] = line
+                save_state(state)
+                print(line, flush=True)
+                try:
+                    jira_comment_once(line)
+                except Exception as exc:
+                    state[f"__jira_pending__:{number}"] = line
+                    save_state(state)
+                    print(f"# {number}: ошибка записи в Jira: {type(exc).__name__}", file=sys.stderr, flush=True)
+                continue
+            if pull.get("state") == "open":
+                print(f"# {number}: отказ незавершённая попытка merge требует reconciliation", flush=True)
+                continue
+            state.pop(attempt_key, None)
+            save_state(state)
+            print(f"# {number}: отказ state={pull.get('state')}", flush=True)
+            continue
+        if pending_key in state:
+            try:
+                jira_comment_once(state[pending_key])
+            except Exception as exc:
+                print(f"# {number}: ошибка записи в Jira: {type(exc).__name__}", file=sys.stderr, flush=True)
+            else:
+                state.pop(pending_key, None)
+                save_state(state)
+            continue
         if mapping_error is not None:
             line = f"# {number}: отказ ошибка проверки: {type(mapping_error).__name__}"
         elif number not in mapping:
             line = f"# {number}: отказ вердикт Claude не найден"
         else:
+            if not args.dry_run:
+                state[attempt_key] = {"sha": mapping[number]["sha"]}
+                save_state(state)
+            merge_uncertain = False
             try:
                 line = evaluate(number, mapping[number], args.dry_run)
             except Exception as exc:
-                line = f"# {number}: отказ ошибка проверки: {type(exc).__name__}"
+                merge_uncertain = isinstance(exc, MergeAttemptUncertain)
+                error_name = "RuntimeError" if merge_uncertain else type(exc).__name__
+                line = f"# {number}: отказ ошибка проверки: {error_name}"
+            if not args.dry_run and not merge_uncertain and not line.startswith(f"# {number}: слит SHA "):
+                state.pop(attempt_key, None)
+                save_state(state)
+            elif not args.dry_run:
+                state.pop(attempt_key, None)
         print(line, flush=True)
         if not args.dry_run and state.get(str(number)) != line:
             state[str(number)] = line
             save_state(state)
             try:
-                jira_comment(line)
+                jira_comment_once(line)
             except Exception as exc:
-                state.pop(str(number), None)
+                state[pending_key] = line
                 save_state(state)
                 print(f"# {number}: ошибка записи в Jira: {type(exc).__name__}", file=sys.stderr, flush=True)
+    if merge_lock_file is not None:
+        merge_lock_file.close()
     return 0
 
 

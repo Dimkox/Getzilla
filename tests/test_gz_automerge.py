@@ -199,7 +199,7 @@ class AutoMergeTest(unittest.TestCase):
 
     def test_conditional_approval_without_restriction_can_merge(self):
         self.api.reviews = [review(decision="одобрено с условиями.")]
-        self.assertIn("слит", self.main("--pr", "1"))
+        self.assertIn("слит", self.main("--execute", "--pr", "1"))
         self.assertEqual([(1, {"merge_method": "merge", "sha": SHA})], self.api.merges)
 
     def test_jira_adf_preserves_review_header_and_restrictive_paragraph(self):
@@ -231,7 +231,7 @@ class AutoMergeTest(unittest.TestCase):
         ]
         self.assert_refused("условие требует подтверждения владельца")
         self.api.confirmations.insert(0, comment(confirmation, OWNER, later))
-        self.assertIn("слит", self.main("--pr", "1"))
+        self.assertIn("слит", self.main("--execute", "--pr", "1"))
 
     def test_jira_adf_quote_cannot_replace_a_review(self):
         self.api.reviews = [comment(quote(review()["body"])), review(decision="не одобрено")]
@@ -276,6 +276,7 @@ class AutoMergeTest(unittest.TestCase):
             ".getzilla/getzilla/cost_guard.py",
             "factory/src/getzilla_factory/pricing.py",
             "factory/src/getzilla_factory/resources/019_usage_token_components.sql",
+            "factory/src/getzilla_factory/resources/005_security_accounting_commands.sql",
             "scripts/getzilla_architecture.py",
         ):
             with self.subTest(name=name):
@@ -326,6 +327,46 @@ class AutoMergeTest(unittest.TestCase):
         self.notification.assert_not_called()
         self.assertFalse(self.state.exists())
 
+    def test_default_mode_is_dry_run(self):
+        self.assertIn("сухой прогон слияние разрешено", self.main("--pr", "1"))
+        self.assertEqual([], self.api.merges)
+        self.notification.assert_not_called()
+
+    def test_execute_allows_merge(self):
+        self.assertIn("слит", self.main("--execute", "--pr", "1"))
+        self.assertEqual([(1, {"merge_method": "merge", "sha": SHA})], self.api.merges)
+
+    def test_execute_and_dry_run_conflict(self):
+        with patch("sys.argv", ["gz_automerge", "--execute", "--dry-run", "--pr", "1"]):
+            with self.assertRaises(SystemExit) as error:
+                automerge.main()
+        self.assertEqual(2, error.exception.code)
+
+    def test_existing_jira_result_is_not_written_again(self):
+        result = f"# 1: слит SHA {SHA}"
+        self.api.confirmations = [comment(result, OWNER)]
+        self.assertIn("слит", self.main("--execute", "--pr", "1"))
+        self.notification.assert_not_called()
+
+    def test_merge_attempt_marker_recovers_closed_pr_without_remerge(self):
+        self.state.write_text(json.dumps({"__merge_attempt__:1": {"sha": SHA}}))
+
+        def closed(path, method="GET", fields=None):
+            response = API.github(self.api, path, method, fields)
+            response["state"] = "closed"
+            response["merged"] = True
+            return response
+
+        self.enterContext(patch.object(automerge, "gh_api", side_effect=closed))
+        self.assertIn("слит", self.main("--execute", "--pr", "1"))
+        self.assertEqual([], self.api.merges)
+
+    def test_open_merge_attempt_stays_blocked_without_remerge(self):
+        self.state.write_text(json.dumps({"__merge_attempt__:1": {"sha": SHA}}))
+        self.assertIn("незавершённая попытка merge", self.main("--execute", "--pr", "1"))
+        self.assertEqual([], self.api.merges)
+        self.assertIn("__merge_attempt__:1", json.loads(self.state.read_text()))
+
     def test_merge_and_notification_failures_do_not_stop_the_next_pr(self):
         self.api.reviews.append(review(number=2))
         self.api.merge_errors.add(1)
@@ -340,7 +381,7 @@ class AutoMergeTest(unittest.TestCase):
         self.notification.side_effect = notify
         errors = io.StringIO()
         with contextlib.redirect_stderr(errors):
-            output = self.main()
+            output = self.main("--execute")
         first_result = "# 1: отказ ошибка проверки: RuntimeError"
         second_result = f"# 2: слит SHA {SHA}"
         self.assertEqual([first_result, second_result], output.splitlines())
@@ -348,12 +389,15 @@ class AutoMergeTest(unittest.TestCase):
         self.assertEqual(
             [
                 (first_result, {"1": first_result}),
-                (second_result, {"2": second_result}),
+                (second_result, {"1": first_result, "2": second_result, "__jira_pending__:1": first_result}),
             ],
             [(line, json.loads(state)) for line, state in observations],
         )
         self.assertEqual([1, 2], [number for number, _ in self.api.merges])
-        self.assertEqual({"2": second_result}, json.loads(self.state.read_text()))
+        self.assertEqual(
+            {"1": first_result, "2": second_result, "__jira_pending__:1": first_result},
+            json.loads(self.state.read_text()),
+        )
 
     def test_jira_failure_after_successful_merge_preserves_state_and_continues(self):
         self.api.reviews.append(review(number=2))
@@ -370,15 +414,18 @@ class AutoMergeTest(unittest.TestCase):
         self.notification.side_effect = notify
         errors = io.StringIO()
         with contextlib.redirect_stderr(errors):
-            output = self.main()
+            output = self.main("--execute")
         self.assertEqual([first_result, second_result], output.splitlines())
         self.assertEqual("# 1: ошибка записи в Jira: OSError", errors.getvalue().strip())
         self.assertEqual(
             [
                 (first_result, {"1": first_result}),
-                (second_result, {"2": second_result}),
+                (second_result, {"1": first_result, "2": second_result, "__jira_pending__:1": first_result}),
             ],
             [(line, json.loads(state)) for line, state in observations],
         )
         self.assertEqual([1, 2], [number for number, _ in self.api.merges])
-        self.assertEqual({"2": second_result}, json.loads(self.state.read_text()))
+        self.assertEqual(
+            {"1": first_result, "2": second_result, "__jira_pending__:1": first_result},
+            json.loads(self.state.read_text()),
+        )
