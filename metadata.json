@@ -15,29 +15,29 @@
     }
   ],
   "token_usage": {
-    "input_tokens": 19690,
+    "input_tokens": 13048,
     "cache_creation_tokens": 0,
-    "cache_read_tokens": 5330304,
-    "output_tokens": 5266,
-    "api_call_count": 33,
+    "cache_read_tokens": 3655680,
+    "output_tokens": 4166,
+    "api_call_count": 21,
     "subagent_tokens": {
-      "input_tokens": 276814,
+      "input_tokens": 195701,
       "cache_creation_tokens": 0,
-      "cache_read_tokens": 2569600,
-      "output_tokens": 14078,
-      "api_call_count": 66
+      "cache_read_tokens": 2402176,
+      "output_tokens": 13527,
+      "api_call_count": 64
     },
     "subagent_tokens_complete": true
   },
   "redaction": {
-    "replacements": 111,
+    "replacements": 116,
     "layers": {
       "betterleaks": 1,
       "connection_string": 0,
       "credential_key": 0,
       "credential_value": 0,
       "credentialed_uri": 0,
-      "entropy": 111,
+      "entropy": 116,
       "key_context": 0,
       "provider_token": 0,
       "shell_stdin": 0
