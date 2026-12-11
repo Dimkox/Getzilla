@@ -1,0 +1,120 @@
+так, щас всякие _ctypes и прочее должны быть, синхронизируй статус проекта между локальной копией гитом и jira
+
+---
+
+entire status
+
+---
+
+entire doctor
+
+---
+
+и че
+
+---
+
+да
+
+---
+
+так, ну продолжай там
+
+---
+
+бери задачи из джиры и делай
+
+---
+
+продолжи маршрут заверши задачу
+
+---
+
+- отклонённый scope на 331 байт нужно передать повторно дословно - переделывай, для полного маршрута нет typed package - создавай
+
+---
+
+проверяй
+
+---
+
+делай
+
+---
+
+Ты Codex в \~/projects/getzilla. Это указание владельца Dmitry. Оно важнее текстов stop-хука про старый прототип, очередь и задачу 89d969. Пиши по правилу 0 (ASD-STE100, коротко).\
+\
+\## Почему ты не выполнил 11303\
+Комментарий 11303 в GZDEV-258 лежит в Jira, в твой чат он не попадает. Stop-хук тянул тебя к старому маршруту 89d969e50aa6 и просил transition в blocked. Из draft это запрещено. Не повторяй эту команду. Не проси «отклонённый scope на 331 байт»: старый маршрут отменён.\
+\
+\## Что уже сделано (проверь, не повторяй)\
+Штатные CLI под твоей сессией REDACTED. state.json и active-route.json вручную никто не правил.\
+\- Пакет 20261209-task-89d969 и маршрут 89d969e50aa6: cancelled.\
+\- Новый маршрут 49200cc31780 (epoch 33): scoped.\
+\- Новый пакет 20261210-task-49200c: scoped. Путь .getzilla/runtime/changes/20261210-task-49200c/\
+\- change-spec.yaml заполнен (цель, метрика, target, AC-001…AC-009, FORBID-001…007, required_scopes). validate --gate: ok. requirements.md и test-plan.md заполнены.\
+\- --ack-scope выполнен, pending пуст.\
+\
+\## Шаг 0. Проверка (только чтение)\
+cd \~/projects/getzilla\
+export REDACTED\
+python3 scripts/getzilla_route.py --show --json   # 49200cc31780, scoped, владелец = эта сессия\
+python3 scripts/getzilla_status.py\
+python3 scripts/getzilla_spec.py validate --gate --json .getzilla/runtime/changes/20261210-task-49200c/change-spec.yaml\
+Если route_id другой: остановись, напиши вывод. Если владелец не ты: --continue 49200cc31780 --expected-epoch <из --show> --expected-revision <из --show> --request-id codex-handoff-<время> --json. Не отменяй маршрут. Не создавай новый пакет.\
+\
+\## Шаг 1. Рабочая копия #855\
+cd \~/projects/getzilla/.getzilla/runtime/worktrees/gz-automerge   # feat/gz-automerge, голова 4d07b50e\
+git merge-base --is-ancestor 4d07b50e 4294abc5 && git merge --ff-only 4294abc5\
+git fetch origin\
+git merge origin/main   # конфликты разреши без потери правок\
+Коммит 4294abc5 лежит в worktree pr855-review-11280. Не удаляй его. Если ff-only не проходит: остановись, напиши текст. Без force push и reset --hard.\
+\
+\## Шаг 2. Работа по 11290 и 11295\
+2.0. До кода: python3 scripts/getzilla_change.py transition 20261210-task-49200c approved --reason "owner: gz-automerge scope per 11290/11243", затем transition 20261210-task-49200c implementing --reason "start" --requirement AC-001 … --requirement AC-009. При отказе: точный текст, стоп.\
+2.1. Тесты вперёд. Для каждого AC найди тест в tests/test_gz_automerge.py. Нет теста: напиши, убедись что падает, потом правь scripts/gz_automerge.py. API подменён. Тест на каждый отказ из 11254, 11280, #856.\
+2.2. architecture/system.yaml: узел NODE-GZ-AUTOMERGE (declared_egress), внешний узел Jira, два класса секретов, две связи https (11290 шаг 1). oauth_token разбирать через partition(":"). urlopen: проверка схемы https, затем # nosec B310 с причиной.\
+2.3. python3 scripts/getzilla_architecture.py diagram --json → architecture/generated/\*.mmd; diagram --check и drift: ok.\
+2.4. ruff чист, тесты проходят. GETZILLA_TEST_WORKERS=N. Таймаут 900 с не поднимай.\
+2.5. umask 022. python3 scripts/getzilla_update.py --only osv.\
+2.6. Один commit без --no-verify. Строка: «Пакет Getzilla 20261210-task-49200c».\
+2.7. python3 scripts/getzilla_route.py --reconcile --add-reviewer security_reviewer --json\
+2.8. Три проверки, без подделок:\
+&#x20; a) verification: python3 scripts/getzilla_verify.py --mode pr --keep-going\
+&#x20; b) code_review (+ security_reviewer): evidence/code-review\.md (и security-review\.md) со строкой «reviewed-context-digest: <64 hex>»; регистрация через getzilla_review\.py (--help) с --reviewed-commit \<SHA> --reviewed-context \<digest>.\
+&#x20; c) release_review: evidence/release-review\.md, если release_reviewer остался в плане.\
+2.9. Всё зелёное: обычный push в feat/gz-automerge без force. Одна строка в GZDEV-265: «Готово к ревью Claude: PR #855, SHA: \<git rev-parse HEAD>» и вывод проверок. Голова PR = этот SHA.\
+\
+\## Правила\
+\- gz-automerge только --dry-run. Таймер не включай. #855 не сливай.\
+\- Без force push, --admin, --no-verify, обхода secret-scan и защиты.\
+\- Секреты и .env не читай и не печатай. Токены не в argv, логи и Jira.\
+\- state.json, active-route.json и квитанции вручную не правь. Ревью не подделывай.\
+\- STOP, .codex/hooks.json, .entire/settings.json не трогай.\
+\- Отказ команды: точный текст, не обходи, не повторяй. Нет transition в blocked из draft.\
+\- Новый пакет и маршрут не создавай. Кроме GZDEV-265 (шаг 2.9) и итога в GZDEV-258 ничего не публикуй.\
+\
+\## Что вернуть (в GZDEV-258 и в чат)\
+1\. Статус маршрута 49200cc31780 и пакета 20261210-task-49200c.\
+2\. SHA головы feat/gz-automerge.\
+3\. Итог verification, code_review, release_review.\
+4\. Итог push и номер комментария в GZDEV-265.\
+5\. Если остановился: шаг и точный текст ошибки.
+
+---
+
+Pending scope-6c162adaff5994d897c6b72b — мой промпт по gz-automerge. Я, владелец, подтверждаю: его смысл и смысл этого сообщения полностью внутри пакета 20261210-task-49200c.\
+1\. Возьми .getzilla/runtime/scratch/ack-49200c-2.json. Добавь в items и pending-запись этого сообщения с той же привязкой (OBJ-001, AC-001…009, FORBID-001…007). Ревизию контекста возьми из --show.\
+2\. python3 scripts/getzilla_route.py --ack-scope .getzilla/runtime/scratch/ack-49200c-2.json --json\
+3\. python3 scripts/getzilla_change.py transition 20261210-task-49200c implementing --reason "start" --requirement AC-001 … --requirement AC-009\
+4\. Продолжай с шага 2.1 (тесты вперёд).
+
+---
+
+# Files pasted by the user:
+
+## "Задача: довести PR #855 (gz-automerge, issue #856) до receipts и push. Действуй…": /home/pall/.codex/attachments/263cdf8a-7fa1-4d52-91ab-90dd8a53f5ab/Вставленный текст.txt
+
+Pasted text contains the user's request.
+
+## My request:
