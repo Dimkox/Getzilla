@@ -66,6 +66,27 @@ class ManagedVenvInventoryTest(unittest.TestCase):
         (self.root / ".venv").symlink_to(runtime / "environments/current-x", target_is_directory=True)
         self.assertIn(".venv", self.symlinks())
 
+    def test_activation_link_replaced_after_validation_is_refused(self):
+        (self.root / ".venv").symlink_to(self.managed, target_is_directory=True)
+        outside = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        real = architecture._is_managed_venv_activation
+        swapped = []
+
+        def validate_then_swap(root, observed=None):
+            accepted = real(root, observed)
+            if accepted and not swapped:
+                link = self.root / ".venv"
+                link.unlink()
+                link.symlink_to(outside, target_is_directory=True)
+                swapped.append(True)
+            return accepted
+
+        architecture._is_managed_venv_activation = validate_then_swap
+        self.addCleanup(setattr, architecture, "_is_managed_venv_activation", real)
+        with self.assertRaises(architecture.ArchitectureError):
+            architecture._bounded_repository_inventory(self.root)
+        self.assertEqual([True], swapped)
+
 
 if __name__ == "__main__":
     unittest.main()

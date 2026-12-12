@@ -1229,6 +1229,7 @@ def _bounded_repository_inventory(root: Path) -> tuple[_RepositoryArtifact, ...]
     )
     tracked_dot_venv_paths = _tracked_dot_venv_paths(root)
     ignored_runtime_paths = _ignored_runtime_paths(root)
+    accepted_venv: list[tuple] = []
 
     def record_file(
         directory_fd: fsx.DirHandle,
@@ -1286,10 +1287,11 @@ def _bounded_repository_inventory(root: Path) -> tuple[_RepositoryArtifact, ...]
                 relative_text = relative.as_posix()
                 if relative_text in ignored_runtime_paths:
                     continue
-                if relative == _MANAGED_VENV and _is_managed_venv_activation(
-                    root, _inventory_identity(fsx.lstat_at(directory_fd, entry.name))
-                ):
-                    continue
+                if relative == _MANAGED_VENV:
+                    venv_identity = _inventory_identity(fsx.lstat_at(directory_fd, entry.name))
+                    if _is_managed_venv_activation(root, venv_identity):
+                        accepted_venv.append(venv_identity)
+                        continue
                 if fsx.WINDOWS:
                     # Scandir entries there carry no inode identity and report
                     # junctions as directories: classify from a real lstat.
@@ -1407,6 +1409,16 @@ def _bounded_repository_inventory(root: Path) -> tuple[_RepositoryArtifact, ...]
         walk(root_descriptor, PurePosixPath(), 0)
         for relative in tracked_dot_venv_paths:
             inventory_tracked_dot_venv_path(root_descriptor, relative)
+        if accepted_venv:
+            # The omitted activation link must still be the exact entry that
+            # was accepted once the inventory is complete; a link replaced
+            # after validation would otherwise escape the symlink report.
+            final = _inventory_identity(fsx.lstat_at(root_descriptor, _MANAGED_VENV.as_posix()))
+            if final != accepted_venv[0] or not _is_managed_venv_activation(root, final):
+                raise ArchitectureError(
+                    "managed .venv activation link changed during repository inventory",
+                    code="io",
+                )
     except ArchitectureError:
         raise
     except OSError as exc:
