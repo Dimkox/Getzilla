@@ -1395,7 +1395,8 @@ class CoverageLayout(unittest.TestCase):
                     raise AssertionError(f'unexpected dependency pin check: {name}')
                 return real_version(name)
 
-            def fake_parallel(_root, _config, data_file, workers, _environment, *, test_files):
+            def fake_parallel(_root, _config, data_file, workers, _environment, *, test_files, timeout):
+                self.assertEqual(timeout, python_test_runner.TIMEOUT)
                 self.assertEqual(workers, 1)
                 self.assertEqual(test_files, ['test_sample.py'])
                 data_file.write_bytes(b'current-run-coverage')
