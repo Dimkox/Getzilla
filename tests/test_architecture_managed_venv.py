@@ -29,6 +29,14 @@ class ManagedVenvInventoryTest(unittest.TestCase):
         (self.root / ".venv").symlink_to(self.managed, target_is_directory=True)
         self.assertEqual([], self.symlinks())
 
+    def test_managed_link_with_a_different_observed_identity_is_rejected(self):
+        (self.root / ".venv").symlink_to(self.managed, target_is_directory=True)
+        other = (self.root / "README.md").lstat()
+        self.assertFalse(architecture._is_managed_venv_activation(
+            self.root, architecture._inventory_identity(other)))
+        observed = architecture._inventory_identity((self.root / ".venv").lstat())
+        self.assertTrue(architecture._is_managed_venv_activation(self.root, observed))
+
     def test_venv_link_outside_managed_environments_is_rejected(self):
         outside = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
         (self.root / ".venv").symlink_to(outside, target_is_directory=True)

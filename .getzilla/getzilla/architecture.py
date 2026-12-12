@@ -1102,7 +1102,7 @@ def _ignore_inventory_directory(relative: PurePosixPath) -> bool:
 _MANAGED_VENV = PurePosixPath(".venv")
 
 
-def _is_managed_venv_activation(root: Path) -> bool:
+def _is_managed_venv_activation(root: Path, observed: tuple | None = None) -> bool:
     """Accept only the root activation link that managed_environment publishes.
 
     The installer links .venv to .getzilla/runtime/environments/current-* and
@@ -1113,11 +1113,18 @@ def _is_managed_venv_activation(root: Path) -> bool:
     link = root / ".venv"
     runtime_parents = (root / ".getzilla", root / ".getzilla/runtime", root / ".getzilla/runtime/environments")
     try:
-        if not link.is_symlink() or any(parent.is_symlink() for parent in runtime_parents):
+        before = os.lstat(link)
+        if not stat.S_ISLNK(before.st_mode) or any(parent.is_symlink() for parent in runtime_parents):
             return False
         target = link.resolve(strict=True)
         base = runtime_parents[-1].resolve(strict=True)
+        after = os.lstat(link)
     except (OSError, RuntimeError):
+        return False
+    # The accepted link must be the exact entry the no-follow inventory observed,
+    # unchanged while its target was validated.
+    identity = _inventory_identity(before)
+    if identity != _inventory_identity(after) or (observed is not None and identity != observed):
         return False
     return target.parent == base and target.name.startswith("current-") and target.is_dir()
 
@@ -1268,7 +1275,9 @@ def _bounded_repository_inventory(root: Path) -> tuple[_RepositoryArtifact, ...]
                 relative_text = relative.as_posix()
                 if relative_text in ignored_runtime_paths:
                     continue
-                if relative == _MANAGED_VENV and _is_managed_venv_activation(root):
+                if relative == _MANAGED_VENV and _is_managed_venv_activation(
+                    root, _inventory_identity(fsx.lstat_at(directory_fd, entry.name))
+                ):
                     continue
                 if fsx.WINDOWS:
                     # Scandir entries there carry no inode identity and report
