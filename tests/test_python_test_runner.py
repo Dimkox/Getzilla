@@ -1381,6 +1381,8 @@ class CoverageLayout(unittest.TestCase):
                 self.assertEqual('--confcutdir=.' in command, os.name == 'nt')
 
     def test_measured_core_uses_parallel_coverage_without_xdist_pins(self) -> None:
+        self.enterContext(patch.dict(os.environ))
+        os.environ.pop('GETZILLA_TEST_TIMEOUT', None)  # this test pins the default budget
         with fixture() as root:
             (root / 'subject.py').write_text('value = 42\n')
             sample = root / 'tests/test_sample.py'
