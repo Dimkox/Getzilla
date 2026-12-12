@@ -1103,31 +1103,42 @@ _MANAGED_VENV = PurePosixPath(".venv")
 
 
 def _is_managed_venv_activation(root: Path, observed: tuple | None = None) -> bool:
-    """Accept only the root activation link that managed_environment publishes.
+    """Accept only the root .venv link whose target is a held current-* directory.
 
-    The installer links .venv to .getzilla/runtime/environments/current-* and
-    refuses symlinked runtime parents; any other link stays an unsafe artifact.
+    The runtime parents are opened without following links from a held root
+    descriptor, and the link's target must be that exact held directory.
     """
-    if fsx.WINDOWS:
+    if fsx.WINDOWS or not hasattr(os, 'O_NOFOLLOW') or not hasattr(os, 'O_DIRECTORY'):
         return False
     link = root / ".venv"
-    runtime_parents = (root / ".getzilla", root / ".getzilla/runtime", root / ".getzilla/runtime/environments")
+    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | getattr(os, 'O_CLOEXEC', 0)
+    descriptors = []
     try:
         before = os.lstat(link)
-        if not stat.S_ISLNK(before.st_mode) or any(parent.is_symlink() for parent in runtime_parents):
+        if not stat.S_ISLNK(before.st_mode):
             return False
-        target = link.resolve(strict=True)
-        base = runtime_parents[-1].resolve(strict=True)
+        held = os.open(root, flags)
+        descriptors.append(held)
+        for part in (".getzilla", "runtime", "environments"):
+            held = os.open(part, flags, dir_fd=held)
+            descriptors.append(held)
+        name = PurePosixPath(os.readlink(link)).name
+        if not name.startswith("current-"):
+            return False
+        child = os.open(name, flags, dir_fd=held)
+        descriptors.append(child)
+        expected = os.fstat(child)
+        target = os.stat(link)
         after = os.lstat(link)
-    except (OSError, RuntimeError):
+    except (OSError, RuntimeError, ValueError):
         return False
-    # The accepted link must be the exact entry the no-follow inventory observed,
-    # unchanged while its target was validated.
+    finally:
+        for descriptor in reversed(descriptors):
+            os.close(descriptor)
     identity = _inventory_identity(before)
     if identity != _inventory_identity(after) or (observed is not None and identity != observed):
         return False
-    return target.parent == base and target.name.startswith("current-") and target.is_dir()
-
+    return stat.S_ISDIR(target.st_mode) and (target.st_dev, target.st_ino) == (expected.st_dev, expected.st_ino)
 
 def _tracked_dot_venv_paths(root: Path) -> tuple[PurePosixPath, ...]:
     git_marker = root / ".git"
