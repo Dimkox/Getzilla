@@ -1099,6 +1099,29 @@ def _ignore_inventory_directory(relative: PurePosixPath) -> bool:
     )
 
 
+_MANAGED_VENV = PurePosixPath(".venv")
+
+
+def _is_managed_venv_activation(root: Path) -> bool:
+    """Accept only the root activation link that managed_environment publishes.
+
+    The installer links .venv to .getzilla/runtime/environments/current-* and
+    refuses symlinked runtime parents; any other link stays an unsafe artifact.
+    """
+    if fsx.WINDOWS:
+        return False
+    link = root / ".venv"
+    runtime_parents = (root / ".getzilla", root / ".getzilla/runtime", root / ".getzilla/runtime/environments")
+    try:
+        if not link.is_symlink() or any(parent.is_symlink() for parent in runtime_parents):
+            return False
+        target = link.resolve(strict=True)
+        base = runtime_parents[-1].resolve(strict=True)
+    except (OSError, RuntimeError):
+        return False
+    return target.parent == base and target.name.startswith("current-") and target.is_dir()
+
+
 def _tracked_dot_venv_paths(root: Path) -> tuple[PurePosixPath, ...]:
     git_marker = root / ".git"
     try:
@@ -1244,6 +1267,8 @@ def _bounded_repository_inventory(root: Path) -> tuple[_RepositoryArtifact, ...]
                 relative = relative_parent / entry.name
                 relative_text = relative.as_posix()
                 if relative_text in ignored_runtime_paths:
+                    continue
+                if relative == _MANAGED_VENV and _is_managed_venv_activation(root):
                     continue
                 if fsx.WINDOWS:
                     # Scandir entries there carry no inode identity and report
