@@ -56,5 +56,34 @@ class UnboundedExecutionTests(unittest.TestCase):
         self.assertNotEqual(result.returncode, 0)
 
 
+class FactoryLiveSuiteTimeoutTests(unittest.TestCase):
+    def _runner(self):
+        import importlib.util
+        spec = importlib.util.spec_from_file_location(
+            "disposable_exit_suite_timeout", Path(__file__).resolve().parents[1] / "factory/tests/run_disposable_exit.py")
+        runner = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(runner)
+        return runner
+
+    def _select(self, value):
+        runner = self._runner()
+        environment = {key: item for key, item in os.environ.items() if key != 'GETZILLA_TEST_TIMEOUT'}
+        if value is not None:
+            environment['GETZILLA_TEST_TIMEOUT'] = value
+        with patch.dict(os.environ, environment, clear=True):
+            return runner._suite_timeout()
+
+    def test_default_live_suite_budget_stays_720_seconds(self):
+        self.assertEqual(self._select(None), 720)
+
+    def test_operator_override_reaches_the_live_suite(self):
+        self.assertEqual(self._select('1400'), 1400)
+        self.assertIsNone(self._select('unlimited'))
+
+    def test_malformed_override_is_refused_for_the_live_suite(self):
+        with self.assertRaises(RunnerError):
+            self._select('0')
+
+
 if __name__ == '__main__':
     unittest.main()

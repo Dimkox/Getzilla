@@ -62,7 +62,7 @@ from .stack_toolchains import Blocker, Toolchain, ensure_toolchain, resolve_vers
 from .stacks import load_registry, stack_checks
 from .state import get_active_change, get_active_route, update_route
 from .python_test_runner import (
-    DEFAULT_CORE_CPU_RESERVE, DEFAULT_CORE_WORKER_CAP, core_test_timeout,
+    DEFAULT_CORE_CPU_RESERVE, DEFAULT_CORE_WORKER_CAP, TIMEOUT as CORE_TEST_TIMEOUT,
     OUTPUT_LIMIT as OUTPUT_LIMIT, ProcessResult, RunCancelled, RunnerError, _cancellation, core_worker_selection,
     cleanup_details, execute, run_core_tests, run_named_tests,
 )
@@ -1635,11 +1635,6 @@ def _focused_python(
     return results
 
 
-def _core_timeout_label() -> str:
-    budget = core_test_timeout()
-    return 'unlimited' if budget is None else f'{budget}s'
-
-
 @diagnostics.observed('python')
 def _python(root: Path, mode: str = 'fast', scope: dict[str, object] | None = None, *,
             keep_going: bool = False, blocked_by: str | None = None, required_plan=None) -> list[CheckResult]:
@@ -1801,7 +1796,7 @@ def _core_python_run(root: Path, mode: str, uses_pytest_runner: bool, results: l
                     results.append(CheckResult(
                         name, 'pass' if process.returncode == 0 and not cleanup_failed else 'fail',
                         f'{backend} workers={workers} exit={process.returncode} seconds={process.seconds:.3f} '
-                        f'source={selection.source} requested_workers={requested_workers} test_timeout={_core_timeout_label()}',
+                        f'source={selection.source} requested_workers={requested_workers} test_timeout={CORE_TEST_TIMEOUT}s',
                         command=reported_command, stdout=_core_output_excerpt(
                             process.stdout, failed=failed_output,
                             trusted=trusted, pytest_output=pytest_failure),
@@ -1815,7 +1810,7 @@ def _core_python_run(root: Path, mode: str, uses_pytest_runner: bool, results: l
                                   'default_worker_cap': DEFAULT_CORE_WORKER_CAP if selection.source == 'default' else None,
                                   'default_cpu_reserve': DEFAULT_CORE_CPU_RESERVE if selection.source == 'default' else None,
                                   'backend': backend,
-                                  'test_timeout_seconds': core_test_timeout(),
+                                  'test_timeout_seconds': CORE_TEST_TIMEOUT,
                                   'terminal_state': process.terminal_state,
                                   'stop': diagnostics.stop_details(process),
                                   **({'coverage_export_stop': diagnostics.stop_details(exported)} if exported is not None else {}),
