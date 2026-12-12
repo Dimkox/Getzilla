@@ -1036,7 +1036,7 @@ def _pypi_key(version: str) -> tuple[Any, ...]:
     if not isinstance(version, str) or len(version) > 512:
         raise VulnerabilityError('unsupported PyPI version (canonical PEP440 subset)')
     match = re.fullmatch(
-        r'(?:(?P<epoch>[0-9]+)!)?(?P<release>[0-9]+(?:\.[0-9]+)*)'
+        r'v?(?:(?P<epoch>[0-9]+)!)?(?P<release>[0-9]+(?:\.[0-9]+)*)'
         r'(?:(?P<pre>a|b|rc|c)(?P<pre_n>[0-9]+))?'
         r'(?:\.post(?P<post>[0-9]+))?(?:\.dev(?P<dev>[0-9]+))?'
         r'(?:\+(?P<local>[a-z0-9]+(?:\.[a-z0-9]+)*))?', version.lower())
@@ -1129,9 +1129,14 @@ def _in_ranges(version: str, affected: dict[str, Any], *, ecosystem: str | None 
         raise VulnerabilityError('malformed OSV ranges')
     if not ranges and not versions:
         raise VulnerabilityError('OSV affected version coverage is unknown for matched package')
+    # GIT ranges order commits, not releases; OSV resolves them into the
+    # enumerated versions or a sibling version range, which decide instead.
+    comparable = [item for item in ranges if not (isinstance(item, dict) and item.get('type') == 'GIT')]
+    if ranges and not comparable and not versions:
+        raise VulnerabilityError('unsupported OSV range comparator for ecosystem')
     # Validate ALL coverage before matching: a positive or accepted finding
     # must not erase an unsupported range in the same affected entry.
-    matches = [_range_contains(version, item, ecosystem=ecosystem) for item in ranges]
+    matches = [_range_contains(version, item, ecosystem=ecosystem) for item in comparable]
     if versions and ecosystem == 'Packagist':
         target = _range_key(version, kind='ECOSYSTEM', ecosystem=ecosystem)
         matches.extend(target == _range_key(value, kind='ECOSYSTEM', ecosystem=ecosystem) for value in versions)
@@ -1140,9 +1145,15 @@ def _in_ranges(version: str, affected: dict[str, Any], *, ecosystem: str | None 
         return True
     if versions:
         if ecosystem == 'PyPI':
-            key = _pypi_key
-            target = key(version)
-            matches.extend(target == key(value) for value in versions)
+            target = _pypi_key(version)
+            for value in versions:
+                try:
+                    matches.append(target == _pypi_key(value))
+                except VulnerabilityError:
+                    # A non-PEP440 tag is never a PyPI release; only a sibling
+                    # version range may decide the entry without it.
+                    if not comparable:
+                        raise
         # Other complete lists use literal identity; a miss needs no ordering.
         # Declared ranges were validated above and do not broaden that identity.
     return any(matches)
