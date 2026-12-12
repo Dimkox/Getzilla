@@ -33,6 +33,14 @@ def _identity(info):
             info.st_size, info.st_mtime_ns, info.st_ctime_ns)
 
 
+def _managed_venv(root, name, info):
+    """Only the observed managed .venv activation link at the root is outside the source."""
+    if name != '.venv' or not stat.S_ISLNK(info.st_mode):
+        return False
+    from .architecture import _inventory_identity, _is_managed_venv_activation
+    return _is_managed_venv_activation(root, _inventory_identity(info))
+
+
 def _public(info, uid, maximum):
     if (not stat.S_ISREG(info.st_mode) or info.st_uid != uid or info.st_nlink != 1
             or stat.S_IMODE(info.st_mode) not in _PUBLIC_MODES or info.st_size > maximum):
@@ -120,6 +128,8 @@ class SourceCut:
                     continue
                 targets([relative])  # no traversal, control, alias or nonportable path
                 info = os.stat(name, dir_fd=directory, follow_symlinks=False)
+                if not prefix and _managed_venv(self.root, name, info):
+                    continue
                 if stat.S_ISDIR(info.st_mode):
                     child = fsx.open_dir_at(directory, name, flags=fsx.O_CLOEXEC)
                     try:
