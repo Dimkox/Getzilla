@@ -20,10 +20,10 @@ class GitRangeTests(unittest.TestCase):
         self.assertFalse(KV._in_ranges("50.0.2", affected, ecosystem="PyPI"))
         self.assertTrue(KV._in_ranges("41.0.0", affected, ecosystem="PyPI"))
 
-    def test_commit_range_with_enumerated_versions_uses_the_enumeration(self):
+    def test_commit_range_with_only_an_enumeration_stays_unknown(self):
         affected = {"ranges": [GIT], "versions": ["1.0", "1.1"]}
-        self.assertTrue(KV._in_ranges("1.1", affected, ecosystem="PyPI"))
-        self.assertFalse(KV._in_ranges("2.0", affected, ecosystem="PyPI"))
+        with self.assertRaises(KV.VulnerabilityError):
+            KV._in_ranges("1.1", affected, ecosystem="PyPI")
 
     def test_commit_range_alone_still_has_unknown_coverage(self):
         with self.assertRaises(KV.VulnerabilityError):

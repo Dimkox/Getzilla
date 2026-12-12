@@ -1129,11 +1129,10 @@ def _in_ranges(version: str, affected: dict[str, Any], *, ecosystem: str | None 
         raise VulnerabilityError('malformed OSV ranges')
     if not ranges and not versions:
         raise VulnerabilityError('OSV affected version coverage is unknown for matched package')
-    # GIT ranges order commits, not releases; OSV resolves them into the
-    # enumerated versions or a sibling version range, which decide instead.
-    comparable = [item for item in ranges if not (isinstance(item, dict) and item.get('type') == 'GIT')]
-    if ranges and not comparable and not versions:
-        raise VulnerabilityError('unsupported OSV range comparator for ecosystem')
+    # GIT ranges order commits, not releases; a sibling version range decides instead.
+    version_ranges = [item for item in ranges if not (isinstance(item, dict) and item.get('type') == 'GIT')]
+    # A commit range alone stays unknown coverage, even beside an enumeration.
+    comparable = version_ranges or ranges
     # Validate ALL coverage before matching: a positive or accepted finding
     # must not erase an unsupported range in the same affected entry.
     matches = [_range_contains(version, item, ecosystem=ecosystem) for item in comparable]
@@ -1152,7 +1151,7 @@ def _in_ranges(version: str, affected: dict[str, Any], *, ecosystem: str | None 
                 except VulnerabilityError:
                     # A non-PEP440 tag is never a PyPI release; only a sibling
                     # version range may decide the entry without it.
-                    if not comparable:
+                    if not version_ranges:
                         raise
         # Other complete lists use literal identity; a miss needs no ordering.
         # Declared ranges were validated above and do not broaden that identity.
