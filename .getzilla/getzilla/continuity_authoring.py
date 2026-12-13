@@ -73,11 +73,39 @@ def _passive(text: str) -> bool:
     return not value or is_system_notice(value) or should_reuse_active_route(value)
 
 
+# A negation, prohibition or objective word means the text may change the goal or a prohibition: always an amendment.
+_CHANGES_SCOPE_RE = re.compile(
+    r"(?<!\w)(?:не|нельзя|без|убер\w*|отмен\w*|вместо|запрет\w*|запрещ\w*|цел[ьиею]|stop|don['\u2019]?t|do\s+not|"
+    r"never|instead|objective\w*|scope|prohibit\w*|forbid\w*)(?!\w)", re.IGNORECASE)
+
+
+def _record_instruction(root: Path, route: dict[str, Any], text: str, event_id: str | None) -> dict[str, Any] | None:
+    """Keep the recognized instruction as a closed digest record beside, never inside, the scope queue."""
+    raw = text.encode('utf-8')
+    value_digest = continuity.hashlib.sha256(raw).hexdigest()
+    records = route['context'].get('instructions', [])
+    for item in records:
+        if item['digest'] == value_digest:
+            return continuity._sync_gate_projection(root, route)
+        if event_id is not None and item['event_id'] == event_id:
+            raise ValueError('event identity collision')
+    if len(records) >= continuity.MAX_INSTRUCTIONS:
+        return None
+    updated = continuity._changed(route)
+    updated['context']['instructions'] = [*records, {
+        'id': 'instruction-' + continuity.secrets.token_hex(12), 'digest': value_digest, 'bytes': len(raw),
+        'at': continuity.now_utc(), 'event_id': event_id, 'acknowledged_in_scope': True}]
+    result = continuity.state._commit_route(root, updated, expected=route)
+    return continuity._sync_gate_projection(root, result)
+
+
 def _in_scope_instruction(root: Path, route: dict[str, Any], text: str) -> bool:
     """An instruction that names the active package and widens no obligation is not a scope amendment."""
     from .router import build_route, RISK_ORDER
     change_id = route.get('change_id')
     if not change_id:
+        return False
+    if _CHANGES_SCOPE_RE.search(text):
         return False
     named = (change_id, route['route_id'])
     if not any(re.search(r'(?<![\w-])' + re.escape(name) + r'(?![\w-])', text) for name in named):
@@ -202,8 +230,12 @@ def submit(root: Path, text: str, session_id: str | None = None, *, new_task: bo
         return route
     route = continuity.normalize_route(root, route)
     continuity.state.require_route_owner(root, route)
-    if continuity._passive(text) or _in_scope_instruction(root, route, text):
+    if continuity._passive(text):
         return continuity._sync_gate_projection(root, route)
+    if _in_scope_instruction(root, route, text):
+        recorded = _record_instruction(root, route, text, event_id)
+        if recorded is not None:
+            return recorded
     raw = text.encode('utf-8')
     value_digest = continuity.hashlib.sha256(raw).hexdigest()
     context = route['context']

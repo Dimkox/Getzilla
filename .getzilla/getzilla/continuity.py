@@ -19,6 +19,7 @@ from .util import now_utc as now_utc
 MAX_PENDING = 16
 MAX_ITEM_BYTES = 8192
 MAX_PENDING_BYTES = 65536
+MAX_INSTRUCTIONS = 32
 MAX_ORIGINAL_BYTES = 65536
 MAX_CONTEXT_BYTES = 16384
 TERMINAL = frozenset({'completed', 'released', 'archived', 'cancelled'})
@@ -157,11 +158,12 @@ def validate_route(root: Path, route: dict[str, Any], *, anchor=None) -> None:
         raise ValueError('invalid task identity, workspace or authority epoch')
     context = route.get('context')
     intake_v2 = isinstance(context, dict) and type(context.get('version')) is int and context['version'] == 2
-    if (not isinstance(context, dict) or set(context) != set(new_context()) | ({'intake'} if intake_v2 else set()) or
+    if (not isinstance(context, dict) or set(context) - {'instructions'} != set(new_context()) | ({'intake'} if intake_v2 else set()) or
             type(context['version']) is not int or context['version'] not in {1, 2} or
             not _integer(context['revision']) or type(context['legacy_compatible']) is not bool or
             not isinstance(context['pending'], list) or len(context['pending']) > MAX_PENDING):
         raise ValueError('invalid task context')
+    _validate_instructions(context.get('instructions', []))
     if intake_v2:
         from .intake_publication import validate_protocol_metadata
         validate_protocol_metadata(context['intake'])
@@ -204,6 +206,15 @@ def validate_route(root: Path, route: dict[str, Any], *, anchor=None) -> None:
                 not all(_integer(handoff[key]) for key in ('from_epoch', 'from_revision')) or
                 handoff['to_session'] != route['session_id'] or handoff['from_epoch'] + 1 != route['authority_epoch']):
             raise ValueError('invalid handoff transaction')
+
+
+def _validate_instructions(records: Any) -> None:
+    keys = {'id', 'digest', 'bytes', 'at', 'event_id', 'acknowledged_in_scope'}
+    if (not isinstance(records, list) or len(records) > MAX_INSTRUCTIONS or len({i.get('digest') for i in records if isinstance(i, dict)}) != len(records) or
+            any(not isinstance(i, dict) or set(i) != keys or not _identifier(i['id']) or not _hex(i['digest']) or not _integer(i['bytes']) or
+                not i['bytes'] or not isinstance(i['at'], str) or i['event_id'] is not None and not _identifier(i['event_id']) or
+                i['acknowledged_in_scope'] is not True for i in records)):
+        raise ValueError('invalid in-scope instruction records')
 
 
 def _active_workers(root: Path, *, anchor=None) -> dict[str, Any]:

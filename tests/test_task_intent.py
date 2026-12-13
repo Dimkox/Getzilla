@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import copy
+import hashlib
 import json
 import shlex
 import sys
@@ -14,6 +15,10 @@ from getzilla import continuity, state
 from getzilla.change import start_change
 from getzilla.policy import evaluate_pre_tool
 from getzilla.spec import dump_canonical_spec, load_spec
+
+
+def hashlib_digest(text):
+    return hashlib.sha256(text.encode('utf-8')).hexdigest()
 
 
 class TaskIntentTests(unittest.TestCase):
@@ -374,6 +379,58 @@ class TaskIntentTests(unittest.TestCase):
             self.assertIsNone(current['context']['rejected'])
             self.assertEqual(current['context']['revision'], before['context']['revision'])
             self.assertEqual(write_scope_gaps(root, current), [])
+            self.assertEqual(len(current['context']['instructions']), 1)
+
+    def test_recognized_instruction_is_kept_as_its_own_route_record_and_is_idempotent_by_digest(self):
+        import hashlib
+        with project_copy(git=True) as root:
+            route = self.task(root)
+            text = f"{route['change_id']}: also run the existing tests for B and report the result."
+            raw = text.encode('utf-8')
+            first = continuity.submit(root, text, 'intent-owner', event_id='instruction-1')
+            self.assertEqual(first['context']['pending'], [])
+            self.assertEqual(first['context']['revision'], route['context']['revision'])
+            record, = first['context']['instructions']
+            self.assertEqual(set(record), {'id', 'digest', 'bytes', 'at', 'event_id', 'acknowledged_in_scope'})
+            self.assertEqual(record['digest'], hashlib.sha256(raw).hexdigest())
+            self.assertEqual(record['bytes'], len(raw))
+            self.assertEqual(record['event_id'], 'instruction-1')
+            self.assertIs(record['acknowledged_in_scope'], True)
+            self.assertNotIn(text, json.dumps(record))
+            again = continuity.submit(root, text, 'intent-owner', event_id='instruction-2')
+            self.assertEqual(again['context']['instructions'], [record])
+            self.assertEqual(again['state_revision'], first['state_revision'])
+            other = continuity.submit(root, f"{route['change_id']}: also report the elapsed time.", 'intent-owner')
+            self.assertEqual(len(other['context']['instructions']), 2)
+            self.assertEqual(other['context']['pending'], [])
+            self.assertEqual(state.get_active_route(root)['context']['instructions'], other['context']['instructions'])
+
+    def test_malformed_instruction_record_is_refused(self):
+        with project_copy(git=True) as root:
+            route = self.task(root)
+            current = continuity.submit(root, f"{route['change_id']}: run the existing tests for A.", 'intent-owner')
+            for broken in ({**current['context']['instructions'][0], 'text': 'x'},
+                           {**current['context']['instructions'][0], 'acknowledged_in_scope': 'yes'},
+                           {**current['context']['instructions'][0], 'digest': 'abc'}):
+                tampered = copy.deepcopy(current)
+                tampered['context']['instructions'] = [broken]
+                with self.assertRaises(ValueError):
+                    continuity.validate_route(root, tampered)
+
+    def test_negation_prohibition_or_objective_words_keep_an_instruction_an_amendment(self):
+        words = ('не', 'нельзя', 'без', 'убери', 'отмени', 'вместо', 'stop', "don't", 'instead', 'цель', 'objective', 'scope')
+        with project_copy(git=True) as root:
+            route = self.task(root)
+            for index, word in enumerate(words):
+                text = f"{route['change_id']}: run the existing tests for A, {word} the rest."
+                with self.subTest(word=word):
+                    current = continuity.submit(root, text, 'intent-owner', event_id=f'word-{index}')
+                    self.assertIn(text, [item['text'] for item in current['context']['pending']])
+                    self.assertNotIn(hashlib_digest(text), [item['digest'] for item in current['context'].get('instructions', [])])
+            plain = f"{route['change_id']}: run the existing tests for A and report the result."
+            current = continuity.submit(root, plain, 'intent-owner', event_id='plain')
+            self.assertEqual([item['digest'] for item in current['context']['instructions']], [hashlib_digest(plain)])
+            self.assertNotIn(plain, [item['text'] for item in current['context']['pending']])
 
     def test_instruction_naming_the_package_but_widening_risk_is_still_an_amendment(self):
         with project_copy(git=True) as root:
