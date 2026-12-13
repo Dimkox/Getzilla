@@ -443,6 +443,17 @@ class TaskIntentTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 ci_evidence._legacy_route_projection(tampered)
 
+    def test_event_identity_is_shared_between_recorded_instructions_and_pending_amendments(self):
+        with project_copy(git=True) as root:
+            route = self.task(root)
+            change_id = route['change_id']
+            continuity.submit(root, f"{change_id}: run the existing tests for A, not the rest.", 'intent-owner', event_id='shared-a')
+            with self.assertRaises(ValueError):
+                continuity.submit(root, f"{change_id}: run the existing tests for A.", 'intent-owner', event_id='shared-a')
+            continuity.submit(root, f"{change_id}: report the result of the tests for A.", 'intent-owner', event_id='shared-b')
+            with self.assertRaises(ValueError):
+                continuity.submit(root, f"{change_id}: run the existing tests for A, without B.", 'intent-owner', event_id='shared-b')
+
     def test_negation_prohibition_or_objective_words_keep_an_instruction_an_amendment(self):
         words = ('не', 'нельзя', 'без', 'убери', 'отмени', 'вместо', 'stop', "don't", 'instead', 'цель', 'objective', 'scope',
                  'no', 'not', 'without', 'cannot', "can't", "shouldn't", 'goal', 'aim', 'target', 'avoid', 'skip', 'exclude', 'remove',

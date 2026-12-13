@@ -85,11 +85,13 @@ def _record_instruction(root: Path, route: dict[str, Any], text: str, event_id: 
     """Keep the recognized instruction as a closed digest record beside, never inside, the scope queue."""
     raw = text.encode('utf-8')
     value_digest = continuity.hashlib.sha256(raw).hexdigest()
-    records = route['context'].get('instructions', [])
-    for item in records:
+    context = route['context']
+    records = context.get('instructions', [])
+    seen = [*records, *context['pending'], *((context.get('last_ack') or {}).get('acknowledged', []))]
+    for item in [*seen, *([context['rejected']] if context['rejected'] else [])]:
         if item['digest'] == value_digest:
-            return continuity._sync_gate_projection(root, route)
-        if event_id is not None and item['event_id'] == event_id:
+            return continuity._sync_gate_projection(root, route) if item in records else None
+        if event_id is not None and item.get('event_id') == event_id:
             raise ValueError('event identity collision')
     if len(records) >= continuity.MAX_INSTRUCTIONS:
         return None
@@ -241,7 +243,7 @@ def submit(root: Path, text: str, session_id: str | None = None, *, new_task: bo
     raw = text.encode('utf-8')
     value_digest = continuity.hashlib.sha256(raw).hexdigest()
     context = route['context']
-    replay = [*context['pending'], *((context.get('last_ack') or {}).get('acknowledged', []))]
+    replay = [*context['pending'], *((context.get('last_ack') or {}).get('acknowledged', [])), *context.get('instructions', [])]
     for item in replay:
         if event_id is not None and item.get('event_id') == event_id:
             if item.get('digest') != value_digest or item.get('bytes') != len(raw):
