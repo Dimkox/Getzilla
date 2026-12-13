@@ -158,7 +158,9 @@ def test_outcome():
         environment = {**os.environ, **self.environment, 'GETZILLA_EXPECTED_HEAD': head,
             'PYTHONPATH': str(ROOT), 'PYTHONDONTWRITEBYTECODE': '1', 'PYTEST_ADDOPTS': ''}
         for key in tuple(environment):
-            if key.startswith('GETZILLA_JOURNAL'):
+            # The nested run must load the real xdist plugin by itself, also when the verify runner
+            # that hosts this test has disabled plugin autoload for its own explicit plugin list.
+            if key.startswith('GETZILLA_JOURNAL') or key == 'PYTEST_DISABLE_PLUGIN_AUTOLOAD':
                 del environment[key]
         command = [sys.executable, '-m', 'pytest', '-q', '-p', 'no:cacheprovider',
                    '-p', 'scripts.pytest_module_timings', '-n', '1', '--max-worker-restart=0',
