@@ -214,8 +214,8 @@ def _validate_instructions(records: Any) -> None:
             any(not isinstance(i, dict) or set(i) != keys or not _identifier(i['id']) or not _hex(i['digest']) or
                 type(i['bytes']) is not int or not 1 <= i['bytes'] <= MAX_ITEM_BYTES or not isinstance(i['at'], str) or
                 i['event_id'] is not None and not _identifier(i['event_id']) or i['acknowledged_in_scope'] is not True
-                for i in records) or any(len({i[k] for i in records}) != len(records) for k in ('id', 'digest'))):
-        raise ValueError('invalid in-scope instruction records')
+                for i in records) or any(len({i[k] or i['id'] for i in records}) != len(records) for k in ('id', 'digest', 'event_id'))):
+        raise ValueError('invalid instruction records')
 
 
 def _active_workers(root: Path, *, anchor=None) -> dict[str, Any]:

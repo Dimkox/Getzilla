@@ -424,7 +424,8 @@ class TaskIntentTests(unittest.TestCase):
             current = continuity.submit(root, f"{route['change_id']}: report the result of the tests for A.", 'intent-owner', event_id='two')
             first, second = current['context']['instructions']
             continuity.validate_route(root, current)
-            for broken in ([{**first, 'bytes': continuity.MAX_ITEM_BYTES + 1}], [first, {**second, 'id': first['id']}]):
+            for broken in ([{**first, 'bytes': continuity.MAX_ITEM_BYTES + 1}], [first, {**second, 'id': first['id']}],
+                       [first, {**second, 'event_id': first['event_id']}]):
                 tampered = copy.deepcopy(current)
                 tampered['context']['instructions'] = broken
                 with self.assertRaises(ValueError):
