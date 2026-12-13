@@ -431,15 +431,20 @@ class TaskIntentTests(unittest.TestCase):
                     continuity.validate_route(root, tampered)
 
     def test_negation_prohibition_or_objective_words_keep_an_instruction_an_amendment(self):
-        words = ('не', 'нельзя', 'без', 'убери', 'отмени', 'вместо', 'stop', "don't", 'instead', 'цель', 'objective', 'scope')
+        words = ('не', 'нельзя', 'без', 'убери', 'отмени', 'вместо', 'stop', "don't", 'instead', 'цель', 'objective', 'scope',
+                 'no', 'not', 'without', 'cannot', "can't", "shouldn't", 'goal', 'aim', 'target', 'avoid', 'skip', 'exclude', 'remove',
+                 'cancel', 'replace', 'ignore', 'нет', 'убрать', 'исключи', 'игнорируй', 'замени', 'удали', 'прекрати', 'отказаться')
+        for start in range(0, len(words), 8):
+            with project_copy(git=True) as root:
+                route = self.task(root)
+                for index, word in enumerate(words[start:start + 8], start):
+                    text = f"{route['change_id']}: run the existing tests for A, {word} the rest."
+                    with self.subTest(word=word):
+                        current = continuity.submit(root, text, 'intent-owner', event_id=f'word-{index}')
+                        self.assertIn(text, [item['text'] for item in current['context']['pending']])
+                        self.assertNotIn(hashlib_digest(text), [item['digest'] for item in current['context'].get('instructions', [])])
         with project_copy(git=True) as root:
             route = self.task(root)
-            for index, word in enumerate(words):
-                text = f"{route['change_id']}: run the existing tests for A, {word} the rest."
-                with self.subTest(word=word):
-                    current = continuity.submit(root, text, 'intent-owner', event_id=f'word-{index}')
-                    self.assertIn(text, [item['text'] for item in current['context']['pending']])
-                    self.assertNotIn(hashlib_digest(text), [item['digest'] for item in current['context'].get('instructions', [])])
             plain = f"{route['change_id']}: run the existing tests for A and report the result."
             current = continuity.submit(root, plain, 'intent-owner', event_id='plain')
             self.assertEqual([item['digest'] for item in current['context']['instructions']], [hashlib_digest(plain)])

@@ -75,8 +75,10 @@ def _passive(text: str) -> bool:
 
 # A negation, prohibition or objective word means the text may change the goal or a prohibition: always an amendment.
 _CHANGES_SCOPE_RE = re.compile(
-    r"(?<!\w)(?:не|нельзя|без|убер\w*|отмен\w*|вместо|запрет\w*|запрещ\w*|цел[ьиею]|stop|don['\u2019]?t|do\s+not|"
-    r"never|instead|objective\w*|scope|prohibit\w*|forbid\w*)(?!\w)", re.IGNORECASE)
+    r"(?<!\w)(?:не|нет|нельзя|без|убер\w*|убр\w*|отмен\w*|отказ\w*|вместо|замен\w*|удал\w*|исключ\w*|игнор\w*|прекрат\w*|"
+    r"запрет\w*|запрещ\w*|цел[ьиею]|stop|no|not|nor|without|cannot|\w+n['’]?t|never|instead|avoid|skip|exclud\w*|"
+    r"remov\w*|cancel\w*|replac\w*|ignor\w*|goal|aim|target|objective\w*|scope|prohibit\w*|forbid\w*|do\s+not)(?!\w)",
+    re.IGNORECASE)
 
 
 def _record_instruction(root: Path, route: dict[str, Any], text: str, event_id: str | None) -> dict[str, Any] | None:
