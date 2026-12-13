@@ -67,6 +67,65 @@ class LocalWriterTests(unittest.TestCase):
         self.assertEqual(saved['workspace_snapshot']['result_head_sha'], result.result_head_sha)
         self.assertEqual(saved['qualification'], 'review_required')
 
+    def test_confined_writer_and_checks_see_only_their_workspace(self):
+        import os
+        import socket
+        from unittest.mock import patch
+
+        from getzilla_factory.local_writer import LocalWriter
+        from getzilla_factory.writer_confine import BubblewrapConfine
+
+        if not BubblewrapConfine._binary.is_file():
+            # The live suite of the CI has one rule for an allowed skip, and this host is not that case.
+            # Without the binary only the refusal is provable; the confinement itself is proven on a host
+            # that keeps the trusted binary (Claw).
+            from getzilla_factory.launcher import LauncherError, configured_writer_confine
+            with self.assertRaisesRegex(ValueError, 'trusted bubblewrap binary is unavailable'):
+                BubblewrapConfine()
+            with patch.dict(os.environ, {'FACTORY_WORKER_ISOLATION': 'bubblewrap'}):
+                with self.assertRaisesRegex(LauncherError, 'worker_isolation_unavailable'):
+                    configured_writer_confine('bubblewrap')
+            return
+        probe = subprocess.run([str(BubblewrapConfine._binary), '--unshare-user', '--unshare-all', '--disable-userns',
+                                '--ro-bind', '/usr', '/usr', '--ro-bind', '/lib', '/lib',
+                                '--ro-bind-try', '/lib64', '/lib64', '--', '/usr/bin/true'],
+                               capture_output=True, timeout=5)
+        if probe.returncode and b'Operation not permitted' in probe.stderr:
+            self.skipTest('this Linux runner has disabled unprivileged user namespaces')
+        self.assertEqual(probe.returncode, 0, probe.stderr)
+
+        private = self.root / 'worker-private'
+        private.mkdir()
+        markers = [private / name for name in ('token-marker', 'actor-marker', 'profile-marker')]
+        for marker in markers:
+            marker.write_text('fixture marker')
+        control = private / 'control.sock'
+        listener = socket.socket(socket.AF_UNIX)
+        self.addCleanup(listener.close)
+        directory = os.open(private, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            listener.bind(f'/proc/self/fd/{directory}/control.sock')
+        finally:
+            os.close(directory)
+        self.assertTrue(control.is_socket())
+        guarded = (f'assert not any(Path(path).exists() for path in {[str(item) for item in [*markers, control]]!r})\n'
+                   'assert "FACTORY_TEST_PRIVATE_MARKER" not in os.environ\n'
+                   f'assert os.stat("/proc/self/ns/net").st_ino != {os.stat("/proc/self/ns/net").st_ino}\n'
+                   f'assert os.stat("/proc/self/ns/pid").st_ino != {os.stat("/proc/self/ns/pid").st_ino}\n')
+        guarded += ('assert Path(".git").is_file()\n'
+                    'try:\n    Path(".git").open("a").close()\n'
+                    'except OSError:\n    pass\nelse:\n    raise AssertionError("writable worktree link")\n')
+        writer_code = 'import os\n' + self.writer.read_text() + guarded
+        check_code = 'import os\nfrom pathlib import Path\nfrom answer import answer\nassert answer() == 42\n' + guarded
+        runner = LocalWriter(self.repo, self.root / 'runs', ('/usr/bin/python3', '-c', writer_code),
+                             (('/usr/bin/python3', '-c', check_code),), confine=BubblewrapConfine())
+        with patch.dict(os.environ, {'FACTORY_TEST_PRIVATE_MARKER': 'fixture marker'}):
+            result = runner.run(self.packet, 'Return 42')
+        if result.status != 'checks_passed':
+            self.fail({log.name: log.read_text() for log in result.report.parent.glob('*.log')})
+        self.assertIn(b'+    return 42', result.patch.read_bytes())
+        self.assertEqual(self.git('status', '--porcelain'), '')
+
     def test_failing_checks_are_retained_and_never_reported_as_success(self):
         self.writer.write_text(self.writer.read_text().replace('return 42', 'return 41'))
         result = self.runner().run(self.packet, 'Return 42')
@@ -74,12 +133,55 @@ class LocalWriterTests(unittest.TestCase):
         self.assertNotEqual(json.loads(result.report.read_text())['checks'][0]['returncode'], 0)
         self.assertEqual(self.git('rev-parse', 'HEAD').strip(), self.head)
 
+    def test_a_failing_check_records_the_exact_error_without_secrets(self):
+        self.writer.write_text(self.writer.read_text().replace('return 42', 'return 41'))
+        check = (sys.executable, '-B', '-c',
+                 "import sys\n"
+                 "print('postgresql://factory:pw@db:5432/factory')\n"
+                 "print('Authorization: Bearer sk-live-abc123def456')\n"
+                 "print('SOME_TOKEN=sekret-value-1234567890')\n"
+                 "print('/home/pall/.zcode/worker.token: no such file')\n"
+                 "print('check failed: answer != 42', file=sys.stderr)\n"
+                 "raise SystemExit(3)\n")
+        from getzilla_factory.local_writer import LocalWriter
+        runner = LocalWriter(self.repo, self.root / 'runs', (sys.executable, str(self.writer)), (check,))
+        result = runner.run(self.packet, 'Return 42')
+        self.assertEqual(result.status, 'checks_failed')
+        saved = json.loads(result.report.read_text())
+        failure = saved['checks'][0]['failure']
+        self.assertEqual(failure['returncode'], 3)
+        # The exact error stays readable; a database URI, a bearer header, a token assignment and a
+        # path that names a token do not. The tail reaches the journal and the run report.
+        self.assertIn('check failed: answer != 42', failure['tail'])
+        self.assertNotIn('postgresql://', failure['tail'])
+        self.assertNotIn('sk-live-abc123def456', failure['tail'])
+        self.assertNotIn('sekret-value-1234567890', failure['tail'])
+        self.assertNotIn('.zcode/worker.token', failure['tail'])
+        self.assertIn('[REDACTED]', failure['tail'])
+        self.assertTrue(all('postgresql://' not in part for part in failure['command']))
+        detail = result.failure_detail
+        self.assertIn('returned 3', detail)
+        self.assertIn('check failed: answer != 42', detail)
+        self.assertNotIn('postgresql://', detail)
+        self.assertNotIn('sk-live-abc123def456', detail)
+        self.assertNotIn('sekret-value-1234567890', detail)
+
     def test_same_task_run_is_not_executed_twice(self):
         runner = self.runner()
         first = runner.run(self.packet, 'Return 42')
         second = runner.run(self.packet, 'Return 42')
         self.assertEqual(first.result_head_sha, second.result_head_sha)
         self.assertEqual(first.report, second.report)
+
+    def test_the_run_task_file_names_the_exact_parent_results(self):
+        parents = (dict(task_id='00000000-0000-0000-0000-000000000009', run_id='run-parent',
+                        fence=2, result_digest='a' * 64),)
+        result = self.runner().run(self.packet, 'Return 42', parent_results=parents)
+        self.assertEqual(result.status, 'checks_passed')
+        task = json.loads((result.report.parent / 'task.json').read_text())
+        # The writer command reads the exact accepted runs from the task file of the run.
+        self.assertEqual(task['parent_results'], list(parents))
+        self.assertEqual(task['packet']['task_id'], self.packet.task_id)
 
     def test_changed_verification_command_cannot_reuse_previous_success(self):
         first = self.runner()
@@ -163,6 +265,87 @@ class LocalWriterTests(unittest.TestCase):
                     os.kill(int(pid_file.read_text()), signal.SIGKILL)
                 except ProcessLookupError:
                     pass
+
+    def test_external_stop_stops_the_group_of_a_running_writer_and_records_the_reason(self):
+        import os
+        import signal
+        import threading
+        import time
+        pid_file = self.root / 'owned-child.pid'
+        child_code = ('import os,signal,time;from pathlib import Path;'
+                      'signal.signal(signal.SIGTERM,signal.SIG_IGN);'
+                      f'Path({str(pid_file)!r}).write_text(str(os.getpid()));time.sleep(30)')
+        self.writer.write_text(
+            'import subprocess,sys,time\nfrom pathlib import Path\n'
+            'Path("answer.py").write_text("def answer():\\n    return 41\\n")\n'
+            f'subprocess.Popen([sys.executable,"-c",{child_code!r}])\n'
+            'time.sleep(30)\n')
+        packet = self.packet.to_dict()
+        packet.pop('packet_digest')
+        packet['limits']['wall_seconds'] = 60
+        for stage in packet['plan']['stages']:
+            stage['wall_seconds'] = 1
+        self.packet = TaskPacketV1.from_dict(packet)
+        from getzilla_factory.local_writer import WriterStop
+        from unittest.mock import patch
+        stop = WriterStop()
+        real_killpg = os.killpg
+        owned_signals = []
+        def signal_owned_group(pgid, number):
+            # A live or zombie leader must still be our waitable child before
+            # either destructive signal. WNOWAIT deliberately does not reap it.
+            os.waitid(os.P_PID, pgid, os.WEXITED | os.WNOHANG | os.WNOWAIT)
+            owned_signals.append(number)
+            return real_killpg(pgid, number)
+        def canceller():
+            deadline = time.monotonic() + 10
+            while not pid_file.exists() and time.monotonic() < deadline:
+                time.sleep(0.01)
+            stop.request('cancelled')
+        watcher = threading.Thread(target=canceller)
+        watcher.start()
+        try:
+            with patch('getzilla_factory.local_writer.os.killpg', side_effect=signal_owned_group):
+                result = self.runner().run(self.packet, 'Return 42', stop=stop)
+        finally:
+            watcher.join(10)
+            if pid_file.exists():
+                try:
+                    real_killpg(int(pid_file.read_text()), signal.SIGKILL)
+                except (ProcessLookupError, PermissionError):
+                    pass
+        self.assertEqual(result.status, 'stopped')
+        saved = json.loads(result.report.read_text())
+        self.assertEqual(saved['stop_reason'], 'cancelled')
+        self.assertEqual(saved['writer']['status'], 'stopped')
+        self.assertEqual(saved['writer']['stop_reason'], 'cancelled')
+        self.assertEqual(owned_signals, [signal.SIGTERM, signal.SIGKILL])
+        # The worktree of a stopped run stays in place: the caller holds it for quarantine.
+        self.assertTrue(result.workspace.exists())
+        pid = int(pid_file.read_text())
+        def stopped():
+            try:
+                return Path(f'/proc/{pid}/stat').read_text().rsplit(')', 1)[1].split()[0] == 'Z'
+            except FileNotFoundError:
+                return True
+        deadline = time.monotonic() + 1
+        while not stopped() and time.monotonic() < deadline:
+            time.sleep(0.01)
+        self.assertTrue(stopped(), 'owned descendant remained live after the outside stop')
+
+    def test_deadline_records_the_deadline_reason_in_the_report(self):
+        packet = self.packet.to_dict()
+        packet.pop('packet_digest')
+        packet['limits']['wall_seconds'] = 4
+        for stage in packet['plan']['stages']:
+            stage['wall_seconds'] = 1
+        self.packet = TaskPacketV1.from_dict(packet)
+        self.writer.write_text('import time\ntime.sleep(30)\n')
+        result = self.runner().run(self.packet, 'Return 42')
+        self.assertEqual(result.status, 'writer_failed')
+        saved = json.loads(result.report.read_text())
+        self.assertEqual(saved['writer']['status'], 'timeout')
+        self.assertEqual(saved['stop_reason'], 'deadline')
 
     def test_out_of_scope_change_is_refused(self):
         self.writer.write_text(self.writer.read_text() + 'Path("outside.py").write_text("bad")\n')

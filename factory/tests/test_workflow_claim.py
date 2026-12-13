@@ -79,6 +79,22 @@ class BoundaryTests(unittest.TestCase):
         with self.assertRaisesRegex(WorkflowRejected, 'task-mapping'):
             self.boundary.validate(None, candidate, 'worker', 'factory-c')
 
+    def test_a_context_without_native_graph_structures_yields_no_parent_results(self):
+        from getzilla_factory.workflow import parent_results
+
+        self.assertEqual(parent_results(self.state['context'], 'b'), ())
+        self.assertEqual(parent_results({}, 'b'), ())
+
+    def test_a_bound_node_with_dependencies_refuses_parents_shorter_than_its_dependencies(self):
+        # A ready node without dependencies has no parents and stays composable.
+        self.assertEqual(self.boundary.parent_results(None, 'factory-a', 'worker'), ())
+        # The context of the plain boundary carries no native graph structures. Once the dependency
+        # is accepted, the node is ready: it must not shrink to zero parents silently — that is the
+        # same substitution the derivation closes, only quieter. It fails closed instead.
+        self.state['accepted']['a'] = self.boundary.acceptance_binding(self.state, 'a')
+        with self.assertRaisesRegex(WorkflowRejected, 'parent-result-unavailable'):
+            self.boundary.parent_results(None, 'factory-b', 'worker')
+
 
 class NativeBoundaryTests(unittest.TestCase):
     def setUp(self):
@@ -172,6 +188,41 @@ class NativeBoundaryTests(unittest.TestCase):
         for binding in ('s.fence=r.fence', 's.owner_id=r.owner_id', 'w.task_packet_digest=p.packet_digest',
                         "v.body->>'decision'='pass'", 'FOR SHARE OF t,r'):
             self.assertIn(binding, proof_sql)
+
+    def test_parent_results_name_the_exact_accepted_run_of_each_dependency(self):
+        from getzilla_factory.workflow import parent_results
+
+        self.cursor.proofs[self.rows[0][0]] = ('a' * 64, 'b' * 64, 'c' * 64, 'run-a', 7)
+        candidate = self.boundary.candidate(self.cursor, 'b')
+        context = self.boundary.validate(self.cursor, candidate, 'worker-01', candidate.factory_task_id)
+        # The proof of the acceptance names the exact task and run of the parent result. No search
+        # over the result refs of the repository may substitute another run of the same parent task.
+        self.assertEqual(parent_results(context, 'b'), (dict(
+            task_id=self.rows[0][0], run_id='run-a', fence=7, result_digest='a' * 64),))
+        self.assertEqual(parent_results(context, 'c'), ())
+        self.assertEqual(parent_results({}, 'b'), ())
+        # A ready node whose dependency lost its proof fails closed instead of falling back.
+        context['dependency_evidence']['a'].pop('evidence')
+        with self.assertRaisesRegex(WorkflowRejected, 'parent-result-unavailable'):
+            parent_results(context, 'b')
+
+    def test_parent_results_of_a_bound_task_come_from_its_accepted_proof(self):
+        # The node that holds no dependency and a task outside the graph have no parent results.
+        self.assertEqual(self.boundary.parent_results(self.cursor, self.rows[0][0], 'worker-01'), ())
+        self.assertEqual(self.boundary.parent_results(
+            self.cursor, '00000000-0000-0000-0000-ffffffffffff', 'worker-01'), ())
+        self.cursor.proofs[self.rows[0][0]] = ('a' * 64, 'b' * 64, 'c' * 64, 'run-a', 7)
+        # The exact accepted run of the dependency is the only parent result of the node.
+        self.assertEqual(self.boundary.parent_results(self.cursor, self.rows[1][0], 'worker-01'),
+                         (dict(task_id=self.rows[0][0], run_id='run-a', fence=7,
+                               result_digest='a' * 64),))
+        # Another owner is refused, and a dependency that lost its proof blocks the node.
+        with self.assertRaisesRegex(WorkflowRejected, 'owner'):
+            self.boundary.parent_results(self.cursor, self.rows[1][0], 'handoff')
+        del self.cursor.proofs[self.rows[0][0]]
+        self.cursor.old_results.add(self.rows[0][0])
+        with self.assertRaisesRegex(WorkflowRejected, 'stale-result'):
+            self.boundary.parent_results(self.cursor, self.rows[1][0], 'worker-01')
 
     def test_current_source_and_intent_and_owner_are_required(self):
         import json
@@ -308,6 +359,12 @@ class AtomicClaimTests(NativeBoundaryTests):
     # Declare them here so the closed inventory includes their existing IDs.
     def test_native_boundary_admits_exact_legacy_graph(self):
         super().test_native_boundary_admits_exact_legacy_graph()
+
+    def test_parent_results_name_the_exact_accepted_run_of_each_dependency(self):
+        super().test_parent_results_name_the_exact_accepted_run_of_each_dependency()
+
+    def test_parent_results_of_a_bound_task_come_from_its_accepted_proof(self):
+        super().test_parent_results_of_a_bound_task_come_from_its_accepted_proof()
 
     def test_real_compile_converge_binding_and_current_result(self):
         super().test_real_compile_converge_binding_and_current_result()

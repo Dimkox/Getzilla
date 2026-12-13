@@ -8,6 +8,7 @@ import threading
 import time
 import unittest
 from unittest.mock import Mock, patch
+from uuid import uuid4
 
 import httpx
 import uvicorn
@@ -314,6 +315,19 @@ class ServerTests(unittest.TestCase):
                             snapshot_broker=snapshot_broker,
                         )
                     load.assert_not_called()
+
+    def test_t03_bootstrap_refuses_generic_runtime_login(self):
+        settings = FactorySettings(
+            "postgresql://runtime", Path("/run/factory.sock"), Path("/run/actors.json")
+        )
+        with (
+            patch("getzilla_factory.server._runtime_readiness", return_value={"session_user": "generic"}),
+            patch("getzilla_factory.server.load_actors") as load,
+            self.assertRaises(ServerError) as error,
+        ):
+            build_app(settings, t03_pdf_bytes=b"%PDF-1.7", t03_session_id=uuid4())
+        self.assertIn("dedicated Claw runtime login", str(error.exception.__cause__))
+        load.assert_not_called()
 
     def test_build_app_has_no_fallback_for_trusted_execution_dependencies(self):
         settings = FactorySettings(

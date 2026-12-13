@@ -1,0 +1,53 @@
+[Unit]
+Description=Getzilla Factory regular worker
+# The worker is a client of the server: it starts after the server and is started with it.
+After=network.target getzilla-factory.service
+Wants=getzilla-factory.service
+
+[Service]
+Type=simple
+User=getzilla-factory
+Group=getzilla-factory
+UMask=0077
+# The worker owns one directory outside /home: its own clone of the repository (repository_root) and its
+# runtime root. Never use the working copy of an agent.
+StateDirectory=getzilla-factory
+StateDirectoryMode=0700
+WorkingDirectory=/var/lib/getzilla-factory
+# The worker is a client of the control socket. The server unit owns the directory of the socket
+# (its RuntimeDirectory); this unit does not declare it, so a stop or a restart of the worker keeps
+# the socket of the server.
+ExecStart=/opt/getzilla-factory/current/venv/bin/getzilla-factory run-worker
+Environment=PYTHONDONTWRITEBYTECODE=1
+Environment=PYTHONUNBUFFERED=1
+# The native workflow boundary of the worker imports the getzilla package. The package is part of the
+# release tree, not of the virtual environment.
+Environment=PYTHONPATH=/opt/getzilla-factory/current/repository/.getzilla
+# The database, the actors, the worker, the worker token, the worker profile and the workflow root.
+# The directory is owned by the service user with mode 0700: the token, the profile and the actor file are
+# mode 0600 and must be owned by the reader.
+EnvironmentFile=/etc/getzilla-factory/factory.env
+EnvironmentFile=/etc/getzilla-factory/worker.env
+Restart=on-failure
+RestartSec=5
+TimeoutStopSec=60
+# The writer runs in its own session; a stop signal ends the whole group of the worker.
+KillMode=control-group
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+# PostgreSQL through a unix socket, or through TCP to localhost only. AF_NETLINK is required by the
+# isolated writer: bwrap asks NETLINK_ROUTE while it sets up its sandbox, and without this family
+# the unit fails every confined writer with "Failed to create NETLINK_ROUTE socket".
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK
+IPAddressAllow=localhost
+IPAddressDeny=any
+LimitNOFILE=4096
+TasksMax=256
+MemoryMax=4G
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=multi-user.target

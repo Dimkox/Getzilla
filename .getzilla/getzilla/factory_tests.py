@@ -60,6 +60,7 @@ _DATABASE_CLASSES = {
     "test_factory_stop.FactoryStopAuthorityTests": "requires bound disposable PostgreSQL",
     "test_factory_stop_migration.FactoryStopMigrationTests": "requires explicitly bound disposable PostgreSQL",
     "test_result_grade_postgres.ResultGradePostgresTests": "owned disposable PostgreSQL required",
+    "test_verification_runner_postgres.VerificationRunnerPostgresTests": "FACTORY_TEST_DATABASE_URL must name a disposable database",
 }
 _DATABASE_CASES = {
     "test_landing_failover_cli.UnixCallerTests.test_absent_primary_real_unix_secondary_lost_post_recovers_existing_winner":

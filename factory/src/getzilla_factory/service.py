@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import datetime, timezone
 from typing import Iterable
 
 from .brokers import ProposalBroker
@@ -64,6 +64,13 @@ class ResultAdmissionNotFound(LookupError):
 
 REPAIR_CHILD_BROKER_ACTOR_KIND = "repair_broker"
 REPAIR_CHILD_BROKER_ACTOR_ID = "semantic-repair-child-broker"
+
+_CLAW_LAB_REPOSITORY = "dimkox/getzilla"
+_CLAW_LAB_EXCEPTION_EXPIRY = datetime(2026, 12, 22, 20, 54, tzinfo=timezone.utc)
+_GITHUB_ADMISSION_CONTEXT = frozenset({
+    "contract_version", "repository_id", "route_id", "change_id", "exact_base_sha",
+    "spec_digest", "architecture", "governance", "policy_digest", "limits",
+})
 
 
 @dataclass(frozen=True)
@@ -215,6 +222,48 @@ class FactoryService:
             intake, actor, now, correlation_id=correlation_id
         )
 
+    def run_claw_lab_github_intake(
+        self, poller, *, actor: Actor, prepare, observe, clock, stop, interval_seconds: int,
+        authorize=None,
+    ) -> None:
+        """Compose owner-intake on Factory. The store still verifies the registered exception."""
+        from .github_intake import GitHubIssuePoller
+
+        if type(poller) is not GitHubIssuePoller or poller.repository != _CLAW_LAB_REPOSITORY:
+            raise AuthorizationError("claw lab intake requires the owner repository feed")
+        self._require(actor, "task:submit")
+        if not any(repository.lower() == _CLAW_LAB_REPOSITORY for repository in actor.repositories):
+            raise AuthorizationError("claw lab intake actor lacks repository access")
+        self.store.require_claw_lab_database()
+
+        def checked_clock():
+            at = clock()
+            if at.utcoffset() is None or at >= _CLAW_LAB_EXCEPTION_EXPIRY:
+                raise AuthorizationError("claw lab intake exception unavailable")
+            return at
+
+        def complete_context(context):
+            if authorize is not None:
+                authorize()
+            payload = dict(context)
+            if payload.keys() != _GITHUB_ADMISSION_CONTEXT:
+                raise ContractError("github_intake_context", "trusted context does not match the closed contract")
+            repository = payload["repository_id"]
+            if not isinstance(repository, str) or repository.lower() != _CLAW_LAB_REPOSITORY:
+                raise AuthorizationError("claw lab intake context must target the owner repository")
+            self._require(actor, "task:submit", repository)
+            payload["m0_authority"] = {
+                "bootstrap_exception": "claw-lab-dev",
+                "issuer": "Dimkox",
+                "scope": "Dimkox/Getzilla:claw-lab",
+                "expires_at": _CLAW_LAB_EXCEPTION_EXPIRY.isoformat(),
+            }
+            return payload
+
+        poller.run(self, actor=actor, prepare=prepare, observe=observe,
+                   clock=checked_clock, stop=stop, interval_seconds=interval_seconds,
+                   complete_context=complete_context)
+
     def get_task(self, task_id: str, *, actor: Actor):
         self._require(actor, "task:read")
         task = self.store.get_task(task_id)
@@ -260,6 +309,27 @@ class FactoryService:
         record = build_semantic_subject(**material, validation_inputs=inputs)
         return self.semantic_store.publish_subject(
             material, record, idempotency_key=idempotency_key
+        )
+
+    def semantic_candidate(
+        self, task_id: str, workspace_result_digest: str, *, actor: Actor
+    ):
+        """Read the finalized execution material with coordinator authority.
+
+        The stale-revision decision of the verification runner precedes
+        publication, so the read carries the same authorization as the
+        publication it precedes: the semantic:publish scope, a coordinator
+        operator actor and the task repository binding. Nothing is written.
+        """
+        self._require(actor, "semantic:publish")
+        if actor.kind != "operator":
+            raise AuthorizationError("semantic publication requires coordinator actor")
+        task = self.store.get_task(task_id)
+        self._require(actor, "semantic:publish", task.repository_id)
+        if self.semantic_store is None:
+            raise AuthorizationError("semantic coordinator capability unavailable")
+        return self.semantic_store.execution_material(
+            task_id, workspace_result_digest
         )
 
     def get_semantic_subject(
@@ -462,6 +532,12 @@ class FactoryService:
             ),
         )
 
+    def list_task_results(self, task_id: str, *, actor: Actor):
+        self._require(actor, "task:read")
+        task = self.store.get_task(task_id)
+        self._require(actor, "task:read", task.repository_id)
+        return self.store.task_results(task_id)
+
     def list_task_events(self, task_id: str, *, limit: int, cursor: int | None, actor: Actor):
         self._require(actor, "task:read")
         return self.store.list_task_events(
@@ -505,6 +581,16 @@ class FactoryService:
         if actor.kind != "worker":
             raise AuthorizationError("workflow admission requires worker")
         return self.store.workflow_intake_bindings(owner=actor.actor_id)
+
+    def publish_root_workflow(self, task_id, graph_digest, authority_digest, observation, *, actor, now):
+        from .workflow import NativeWorkflowBoundary, WorkflowRejected
+
+        boundary = self.store.workflow_boundary
+        if not isinstance(boundary, NativeWorkflowBoundary):
+            raise WorkflowRejected('workflow-boundary-unavailable')
+        self._require(actor, 'task:submit', boundary.repository_id)
+        return self.store.publish_root_workflow(task_id, graph_digest, authority_digest, observation,
+                                                actor=actor, now=now)
 
     def workflow_ready(self, *, node_key=None, actor: Actor):
         self._require(actor, "task:execute")
@@ -654,6 +740,21 @@ class FactoryService:
         """Read the exact durable task packet for this worker's active lease."""
         self._require_grant_actor(grant.lease, actor, "task:execute")
         return self._fenced(lambda: self.store.execution_packet(grant))
+
+    def execution_attempt(self, grant: ExecutionGrant, *, actor: Actor) -> str:
+        """Read the attempt that a result envelope of this run must name."""
+        self._require_grant_actor(grant.lease, actor, "task:execute")
+        return self._fenced(lambda: self.store.open_attempt_id(grant.lease))
+
+    def execution_parent_results(self, grant: ExecutionGrant, *, actor: Actor) -> tuple[dict[str, object], ...]:
+        """The exact parent results of the leased node, from the acceptance proof of the graph.
+
+        The launcher verifies the result ref of every parent before the writer of the node starts.
+        The derivation is one locked read of the boundary, never a search over the refs of the
+        repository, so a fresher run of the same parent task never satisfies the run.
+        """
+        self._require_grant_actor(grant.lease, actor, "task:execute")
+        return self._fenced(lambda: self.store.execution_parent_results(grant.lease))
 
     def advance_execution(
         self,
@@ -1020,13 +1121,14 @@ class FactoryService:
             product_scope=self.product_scope,
         ))
 
-    def release(self, grant: LeaseGrant, *, outcome: str | FailureClass, actor: Actor, now: datetime, idempotency_key: str | None = None, correlation_id: str | None = None):
+    def release(self, grant: LeaseGrant, *, outcome: str | FailureClass, actor: Actor, now: datetime, idempotency_key: str | None = None, correlation_id: str | None = None, diagnostic: str | None = None):
         self._require_grant_actor(grant, actor, "task:release")
         if isinstance(outcome, str) and outcome != "completed":
             outcome = FailureClass(outcome)
         return self._fenced(
             lambda: self.store.release(
-                grant, outcome, actor, now, idempotency_key=idempotency_key, correlation_id=correlation_id
+                grant, outcome, actor, now, idempotency_key=idempotency_key, correlation_id=correlation_id,
+                diagnostic=diagnostic,
             )
         )
 

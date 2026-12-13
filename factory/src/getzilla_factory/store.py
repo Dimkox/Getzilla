@@ -1,10 +1,11 @@
 from __future__ import annotations
 
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 import asyncio
 from collections.abc import Callable, Mapping
 from dataclasses import asdict, dataclass
 from datetime import datetime
+import hashlib
 import json
 import math
 import time
@@ -1241,7 +1242,9 @@ class PostgresFactoryStore:
             raise StoreError("locked task state changed during transition")
         return current
 
-    def __init__(self, database_url: str, *, workflow_boundary=None, workflow_root=None, workflow_repository=None) -> None:
+    def __init__(self, database_url: str, *, workflow_boundary=None, workflow_root=None, workflow_repository=None,
+                 workflow_product_root=None, t03_pdf_bytes: bytes | None = None,
+                 t03_session_id: uuid.UUID | None = None) -> None:
         if not database_url:
             raise StoreError("database URL is required")
         self.database_url = database_url
@@ -1250,9 +1253,18 @@ class PostgresFactoryStore:
             if workflow_boundary is not None or not workflow_repository:
                 raise StoreError("workflow native configuration is ambiguous")
             workflow_boundary = NativeWorkflowBoundary(
-                workflow_root, workflow_repository, verify_authority=self._verify_m0_authority
+                workflow_root, workflow_repository, verify_authority=self._verify_m0_authority,
+                product_root=workflow_product_root,
             )
+        elif workflow_product_root is not None:
+            raise StoreError("workflow product root requires native configuration")
         self.workflow_boundary = workflow_boundary
+        self._t03_session_id = t03_session_id
+        self._t03_pdf_sha256 = (
+            hashlib.sha256(t03_pdf_bytes).hexdigest()
+            if t03_pdf_bytes and t03_pdf_bytes.startswith(b"%PDF-")
+            else None
+        )
 
     def _connect(
         self,
@@ -2010,6 +2022,16 @@ class PostgresFactoryStore:
                     intake.policy_digest,
                 ),
             )
+        elif authority.bootstrap_exception == "claw-t03-synthetic-pdf-bootstrap":
+            cursor.execute(
+                """SELECT EXISTS (
+                    SELECT 1 FROM factory.m0_bootstrap_exceptions
+                    WHERE exception_id=%s AND approved_intent_digest=%s AND consumed_at IS NOT NULL
+                ) AND factory.m0_exception_valid(%s,%s,%s,%s,%s,%s)""",
+                (authority.bootstrap_exception, intake.intent_digest, authority.bootstrap_exception,
+                 authority.issuer, authority.scope, authority.expires_at,
+                 intake.repository_id, intake.policy_digest),
+            )
         else:
             cursor.execute(
                 "SELECT factory.m0_exception_valid(%s,%s,%s,%s,%s,%s)",
@@ -2188,6 +2210,13 @@ class PostgresFactoryStore:
         cursor.execute("UPDATE factory.audit_heads SET last_digest=%s WHERE task_id=%s", (digest, task_id))
         return received_at
 
+    def require_claw_lab_database(self) -> None:
+        """Fence the local GitHub runner to the owner's approved database."""
+        with self._transaction() as cursor:
+            cursor.execute("SELECT current_database()")
+            if cursor.fetchone() != ("factory_lab",):
+                raise AuthorityError("claw lab intake is limited to factory_lab")
+
     def intake(
         self,
         intake: TaskIntakeV1,
@@ -2196,7 +2225,14 @@ class PostgresFactoryStore:
         *,
         correlation_id: str | None = None,
     ) -> IntakeResult:
-        with self._transaction() as cursor:
+        from .workflow import WorkflowRejected, is_root_workflow_source
+
+        if intake.source_type == 'api' and is_root_workflow_source(intake.source_id):
+            raise WorkflowRejected('root-workflow-publication-required')
+        return self._intake_transaction(intake, actor, correlation_id=correlation_id)
+
+    def _intake_transaction(self, intake, actor, *, correlation_id, shared_cursor=None) -> IntakeResult:
+        with self._transaction() if shared_cursor is None else nullcontext(shared_cursor) as cursor:
             audit_correlation = correlation_id or intake.request_id
             command_key = self._intake_command_key(intake.request_id)
             replay, prior, request_digest = self._command_replay(
@@ -2256,7 +2292,8 @@ class PostgresFactoryStore:
                     raise StoreError(
                         "repair child intake head does not match proposal parent head"
                     )
-            if not self._verify_m0_authority(cursor, intake):
+            one_shot = intake.m0_authority.bootstrap_exception == "claw-t03-synthetic-pdf-bootstrap"
+            if not one_shot and not self._verify_m0_authority(cursor, intake):
                 raise AuthorityError("M0 authority is not trusted for repository/policy/action")
             cursor.execute(
                 "INSERT INTO factory.intake_identities(repository_id,source_type,source_id) VALUES (%s,%s,%s) ON CONFLICT DO NOTHING",
@@ -2268,6 +2305,8 @@ class PostgresFactoryStore:
             )
             duplicate = cursor.fetchone()
             if duplicate:
+                if one_shot and not self._verify_m0_authority(cursor, intake):
+                    raise AuthorityError("T03 bootstrap authority is not trusted")
                 result = IntakeResult(self._projection(duplicate), False)
                 self._record_command(
                     cursor,
@@ -2391,8 +2430,20 @@ class PostgresFactoryStore:
                 f"task:{task_id}",
                 "accepted",
                 audit_correlation,
-                {"intent_digest": intake.intent_digest},
+                {"intent_digest": intake.intent_digest,
+                 **({"t03_pdf_sha256": self._t03_pdf_sha256,
+                     "t03_session_id": str(self._t03_session_id)} if one_shot else {})},
             )
+            if one_shot:
+                authority = intake.m0_authority
+                cursor.execute(
+                    "SELECT factory.consume_t03_pdf_bootstrap(%s,%s,%s,%s,%s,%s,%s,%s,%s)",
+                    (authority.issuer, authority.scope, authority.expires_at,
+                     intake.repository_id, intake.policy_digest,
+                     self._t03_pdf_sha256, intake.intent_digest, task_id, self._t03_session_id),
+                )
+                if not cursor.fetchone()[0]:
+                    raise AuthorityError("T03 bootstrap authority is not trusted")
             result = IntakeResult(
                 TaskProjection(
                     str(task_id),
@@ -2711,19 +2762,25 @@ class PostgresFactoryStore:
         sequence = row[2]
         if type(sequence) is not int or not 1 <= sequence <= 9_223_372_036_854_775_807:
             raise ValueError("invalid event sequence")
-        if not isinstance(row[6], Mapping):
+        action = cls._history_text(row[5])
+        metadata = row[6]
+        if not isinstance(metadata, Mapping):
             raise ValueError("event metadata must be an object")
-        cls._validate_event_metadata(row[6])
         if type(row[7]) is not bool:
             raise ValueError("invalid mandatory cleanup marker")
+        if action == "released" and row[7] and set(metadata) == {"target", "workspace_result_digest"}:
+            # The old finalize writer included the result digest in this private event row.
+            cls._history_digest(metadata["workspace_result_digest"])
+            metadata = {"target": metadata["target"]}
+        cls._validate_event_metadata(metadata)
         return FactoryEventV1(
             event_id=event_id,
             task_id=event_task_id,
             event_sequence=sequence,
             idempotency_key=cls._history_digest(row[3]),
             actor_id=cls._history_text(row[4]),
-            action=cls._history_text(row[5]),
-            metadata=row[6],
+            action=action,
+            metadata=metadata,
             mandatory_cleanup=row[7],
             created_at=cls._history_datetime(row[8]),
         )
@@ -3066,6 +3123,40 @@ class PostgresFactoryStore:
                 raise WorkflowRejected("owner")
             return result
 
+    def publish_root_workflow(self, task_id, expected_graph, expected_authority, observation, *, actor, now):
+        from .workflow import (
+            NativeWorkflowBoundary, WorkflowRejected, build_root_workflow_intakes, root_workflow_publication_key,
+        )
+
+        boundary = self.workflow_boundary
+        if not isinstance(boundary, NativeWorkflowBoundary) or task_id != boundary.product_root:
+            raise WorkflowRejected('root-unavailable')
+        with boundary.locked(), self._transaction() as cursor:
+            current = boundary._native_inputs()
+            plan = boundary.describe(current)
+            if (plan['graph_digest'], plan['authority_digest']) != (expected_graph, expected_authority):
+                raise WorkflowRejected('stale-graph-publication')
+            if current['report']['status'] != 'pass':
+                raise WorkflowRejected('requirements-conflict')
+            root = boundary.admitted_root(cursor, current, actor=actor)
+            intakes = build_root_workflow_intakes(root, task_id, plan, observation, now=now)
+            if not self._verify_m0_authority(cursor, intakes[0][1]):
+                raise AuthorityError('M0 authority is not trusted for node publication')
+            request = {'root_task_id': task_id, 'graph_digest': expected_graph,
+                       'authority_digest': expected_authority}
+            action = 'workflow.publish/v1'
+            key = root_workflow_publication_key(task_id)
+            replay, prior, request_digest = self._command_replay(cursor, key, actor, action, request)
+            if replay:
+                return prior
+            tasks = {}
+            for node_key, intake in sorted(intakes, key=lambda pair: pair[1].source_id):
+                result = self._intake_transaction(intake, actor, correlation_id=key, shared_cursor=cursor)
+                tasks[node_key] = result.task.task_id
+            response = dict(request, nodes=tasks)
+            self._record_command(cursor, key, actor, action, request_digest, key, response)
+            return response
+
     def workflow_ready(self, *, owner: str, node_key: str | None = None):
         from .workflow import WorkflowRejected
         if self.workflow_boundary is None:
@@ -3127,6 +3218,24 @@ class PostgresFactoryStore:
                 }
             except (KeyError, TypeError) as exc:
                 raise StoreError("accepted intent cannot build an execution packet") from exc
+
+    def execution_parent_results(self, grant: LeaseGrant) -> tuple[dict[str, object], ...]:
+        """The exact task and run of the accepted results that the leased node depends on.
+
+        The derivation is one locked read of the graph boundary: the acceptance proof names the run
+        that was accepted for every dependency of the node, so the launcher can verify the exact
+        result ref of each parent instead of a fresher run of the same parent task. A task that is
+        not bound to a node of the graph has no parent results.
+        """
+        from .workflow import WorkflowRejected
+        if self.workflow_boundary is None:
+            return ()
+        with self._transaction() as cursor:
+            self._lock_grant(cursor, grant)
+            try:
+                return self.workflow_boundary.parent_results(cursor, grant.task_id, grant.owner)
+            except WorkflowRejected as exc:
+                raise StoreError("workflow_parent_results_unavailable") from exc
 
     def start_execution(
         self,
@@ -3276,6 +3385,20 @@ class PostgresFactoryStore:
         if row is None or row[0] is None:
             raise FenceError("stale execution packet or terminal manifest")
         return json.loads(row[0]) if isinstance(row[0], str) else row[0]
+
+    def open_attempt_id(self, lease: LeaseGrant) -> str:
+        """The identifier of the open attempt of the leased run; a result envelope names it."""
+        with self._transaction(lock_timeout="5s", statement_timeout="5s") as cursor:
+            self._lock_grant(cursor, lease)
+            cursor.execute(
+                "SELECT attempt_id FROM factory.attempts "
+                "WHERE task_id=%s AND run_id=%s AND finished_at IS NULL",
+                (lease.task_id, lease.run_id),
+            )
+            rows = cursor.fetchall()
+        if len(rows) != 1:
+            raise IntegrityError("execution attempt unavailable")
+        return str(rows[0][0])
 
     def execution_packet(self, grant: ExecutionGrant) -> TaskPacketV1:
         lease = grant.lease
@@ -3846,10 +3969,9 @@ class PostgresFactoryStore:
                 actor,
                 "released",
                 release_key,
-                {
-                    "target": status.value,
-                    "workspace_result_digest": result.workspace_result_digest,
-                },
+                # The metadata of an event is a closed set. The result digest is in the audit row below and
+                # in workspace_results: here it made the history of every finished task unreadable.
+                {"target": status.value},
                 mandatory_cleanup=True,
             )
             self._audit(
@@ -3949,6 +4071,25 @@ class PostgresFactoryStore:
             if result.workspace_result_digest != workspace_result_digest:
                 raise StoreError("requested workspace result digest mismatch")
             return {"result": result, "snapshot": snapshot, "packet": packet, "manifest": manifest}
+
+    def task_results(self, task_id: str) -> list[dict]:
+        """The results of the finished runs of one task, for the person who accepts the node."""
+        with self._transaction() as cursor:
+            cursor.execute("SET LOCAL statement_timeout='5s'")
+            cursor.execute(
+                "SELECT run_id,fence,workspace_result_digest,terminal_stage,exact_head_sha,created_at,"
+                "acceptance_ids FROM factory.workspace_results_of_task(%s)",
+                (task_id,),
+            )
+            return [
+                {
+                    "run_id": str(run_id), "fence": fence,
+                    "workspace_result_digest": digest.strip() if digest else None,
+                    "terminal_stage": stage, "exact_head_sha": head.strip() if head else None,
+                    "created_at": created, "acceptance_ids": list(acceptance or []),
+                }
+                for run_id, fence, digest, stage, head, created, acceptance in cursor.fetchall()
+            ]
 
     @staticmethod
     def _lock_capacity_for_run(cursor, run_id: str) -> bool:
@@ -4283,6 +4424,25 @@ class PostgresFactoryStore:
             if timeline is not None:
                 report["root_timing"] = project_root_phase_timing(created_at, as_of, timeline)
             if mission_children is not None:
+                boundary = self.workflow_boundary
+                if getattr(boundary, 'product_root', None) == root:
+                    from .workflow import root_workflow_publication_key
+
+                    cursor.execute('''SELECT result FROM factory.command_results
+                        WHERE idempotency_key=%s AND action='workflow.publish/v1' ''',
+                        (root_workflow_publication_key(root),))
+                    publication = cursor.fetchone()
+                    try:
+                        receipt = publication[0]
+                        roster = tuple(receipt['nodes'].values())
+                        if (receipt['root_task_id'] != root or root in roster or not 1 <= len(roster) <= 500
+                                or len(set(roster)) != len(roster)
+                                or any(str(uuid.UUID(task_id)) != task_id for task_id in roster)
+                                or (mission_children and set(mission_children) != set(roster))):
+                            raise ValueError('inconsistent roster')
+                    except (AttributeError, KeyError, TypeError, ValueError) as exc:
+                        raise StoreUnavailable('product workflow roster unavailable') from exc
+                    mission_children = roster
                 histories = [attempts]
                 if mission_children:
                     histories.extend(self._load_mission_child_attempts(cursor, repository, mission_children))
@@ -4578,7 +4738,7 @@ class PostgresFactoryStore:
 
     def _release_locked(
         self, cursor, grant: LeaseGrant, outcome: str | FailureClass, actor: Actor, *, allow_expired: bool = False,
-        deadline_expired: bool = False, correlation_id: str | None = None
+        deadline_expired: bool = False, correlation_id: str | None = None, diagnostic: str | None = None
     ) -> TaskStatus:
         cursor.execute("SELECT repository_id FROM factory.tasks WHERE task_id=%s", (grant.task_id,))
         repository = cursor.fetchone()
@@ -4614,12 +4774,18 @@ class PostgresFactoryStore:
                 failure_code = outcome.value
             if accounting_quarantined:
                 target = TaskStatus.NEEDS_HUMAN
+            failure_reason = diagnostic if diagnostic and not deadline_expired else None
+            failure_evidence = {"failure": failure_code}
+            if failure_reason:
+                # The reason of the release is bound to the attempt: the digest covers the code and
+                # the exact diagnostic, so a report can trust the pair it reads.
+                failure_evidence["reason"] = failure_reason
             cursor.execute(
                 "UPDATE factory.attempts SET failure_class=%s,failure_code=%s,failure_digest=%s,finished_at=clock_timestamp() WHERE run_id=%s",
                 (
                     outcome.value,
                     failure_code,
-                    canonical_digest({"failure": failure_code}),
+                    canonical_digest(failure_evidence),
                     grant.run_id,
                 ),
             )
@@ -4694,6 +4860,10 @@ class PostgresFactoryStore:
                 }
             )
             audit_reason = "deadline_expired"
+        elif diagnostic:
+            # The reason of an infrastructure release reaches the event stream of the task: the run
+            # report of T15 reads it, so the refusal is visible outside the worker journal.
+            event_metadata["reason"] = diagnostic
         self._event(
             cursor, str(task_id), actor, "released", key, event_metadata, mandatory_cleanup=True
         )
@@ -4737,14 +4907,15 @@ class PostgresFactoryStore:
             (f"{milliseconds}ms",),
         )
 
-    def release(self, grant: LeaseGrant, outcome: str | FailureClass, actor: Actor, now: datetime, *, idempotency_key: str | None = None, correlation_id: str | None = None) -> TaskStatus:
+    def release(self, grant: LeaseGrant, outcome: str | FailureClass, actor: Actor, now: datetime, *, idempotency_key: str | None = None, correlation_id: str | None = None, diagnostic: str | None = None) -> TaskStatus:
         with self._transaction() as cursor:
             outcome_value = outcome.value if isinstance(outcome, FailureClass) else outcome
             command = {"task_id": grant.task_id, "run_id": grant.run_id, "fence": grant.fence, "outcome": outcome_value}
             replay, prior, request_digest = self._command_replay(cursor, idempotency_key, actor, "release", command)
             if replay:
                 return TaskStatus(prior["status"])
-            result = self._release_locked(cursor, grant, outcome, actor, correlation_id=correlation_id)
+            result = self._release_locked(cursor, grant, outcome, actor, correlation_id=correlation_id,
+                                          diagnostic=diagnostic)
             self._record_command(cursor, idempotency_key, actor, "release", request_digest, correlation_id, {"status": result.value})
             return result
 

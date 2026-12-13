@@ -8,6 +8,7 @@ from typing import Callable
 
 from .github import GitHubClient
 from .github_app import GitHubAppAuth
+from .m0_observation import build_worker_recorder
 from .models import utc_now
 from .operator_policy_file import OperatorPolicyFile
 from .policy import Policy, PolicyCatalog, PolicyError, live_repository, read_operator_catalog
@@ -60,6 +61,7 @@ class Worker:
                 )
         store = PostgresStore(settings.common.database_url)
         signer = Signer.from_private_file(settings.ci_signing_key_path)
+        m0_recorder = build_worker_recorder(settings) if settings.m0_database_url else None
         github_auth = GitHubAppAuth(
             app_id=settings.github_app_id,
             installation_id=settings.github_installation_id,
@@ -82,6 +84,7 @@ class Worker:
                 workspace_host_root=settings.workspace_host_root,
                 holdout_host_path=policy.holdout.host_path or settings.holdout_host_path,
                 operator_catalog=worker._current_catalog if worker._binding is not None else None,
+                m0_recorder=m0_recorder,
             )
         worker = cls(settings=settings, store=store, catalog=catalog, runner_factory=runner_factory, stop_event=threading.Event())
         return worker

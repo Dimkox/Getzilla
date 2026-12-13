@@ -29,8 +29,8 @@ docker-compose-build-config:
 
 trust-ci-postgres-test:
 	@set -eu; \
-	trap 'docker compose -f trust-ci/compose.test.yaml down -v --remove-orphans >/dev/null 2>&1 || true' EXIT; \
-	docker compose -f trust-ci/compose.test.yaml up --build --abort-on-container-exit --exit-code-from postgres-integration postgres-integration
+	trap 'docker compose -p adaptive-trust-ci-test -f trust-ci/compose.test.yaml down -v --remove-orphans >/dev/null 2>&1 || true' EXIT; \
+	docker compose -p adaptive-trust-ci-test -f trust-ci/compose.test.yaml up --build --abort-on-container-exit --exit-code-from postgres-integration postgres-integration
 
 trust-ci-holdout-digest:
 	PYTHONPATH=trust-ci/src python3 -m adaptive_trust_ci.cli holdout-digest --path trust-ci/holdout.example

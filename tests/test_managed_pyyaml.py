@@ -108,6 +108,31 @@ class PyYamlBuildTests(unittest.TestCase):
                 archive.writestr('yaml/_yaml.so', b'not native code')
         return out.getvalue()
 
+    def test_compatibility_probe_evaluates_base_install_extra_markers(self):
+        def fetch(url):
+            payload = json.loads(self.fetch(url))
+            if url.endswith('/bandit/1.9.4/json'):
+                payload['info']['requires_dist'] = [
+                    'PyYAML>=5.3.1; extra == ""',
+                    'PyYAML<5; extra == "optional"',
+                ]
+            if url.endswith('/pyyaml/6.0.3/json'):
+                payload['urls'].append({
+                    'filename': 'pyyaml-6.0.3-py3-none-any.whl',
+                    'packagetype': 'bdist_wheel',
+                    'yanked': False,
+                })
+            return json.dumps(payload).encode()
+
+        def checked(command, phase):
+            self.assertEqual(phase, 'check current PyYAML wheel compatibility')
+            return subprocess.run(command, check=True, capture_output=True, text=True)
+
+        self.assertIsNone(managed_pyyaml.prepare(
+            self.root, Path(sys.executable), {'bandit': '1.9.4'},
+            fetch=fetch, checked=checked, environment={}, nonce=object(),
+        ))
+
     def test_pure_wheel_identity_and_native_output_refusals(self):
         managed_pyyaml._validate_wheel(self.wheel(), 'pyyaml-6.0.3-py3-none-any.whl', '6.0.3')
         for kwargs in ({'pure': 'false'}, {'native': True}, {'version': '6.0.2'}):

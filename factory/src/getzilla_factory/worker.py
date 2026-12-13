@@ -6,6 +6,7 @@ from dataclasses import dataclass, replace
 from datetime import datetime, timedelta, timezone
 from math import isfinite
 import signal
+import sys
 from threading import Event
 
 from .execution_contracts import ExecutionSelectionV1, TaskPacketV1
@@ -131,12 +132,15 @@ class WorkerProcess:
         self,
         worker: FactoryWorker,
         recovery: ExecutionRecovery,
-        dispatch: Callable[[ExecutionGrant, TaskPacketV1, Callable[[], LeaseGrant]], None],
+        dispatch: Callable[[ExecutionGrant, TaskPacketV1, Callable[[], LeaseGrant], Event | None], None],
     ):
         self.worker = worker
         self.recovery = recovery
         self.dispatch = dispatch
         self.cursor: ExecutionRecoveryCursor | None = None
+        # The stop event of the running cycle: the dispatch hands it to the writer of a run, so a
+        # worker that is asked to stop does not leave its writer running.
+        self.stop_event: Event | None = None
 
     def _dispatch(self, grant: ExecutionGrant, packet: TaskPacketV1) -> bool:
         lease = grant.lease
@@ -152,22 +156,39 @@ class WorkerProcess:
             renewed_grant = replace(grant, lease=renew())
         except FenceError:
             return False
-        self.dispatch(renewed_grant, packet, renew)
+        self.dispatch(renewed_grant, packet, renew, self.stop_event)
         return True
 
     def cycle(self, stop_event: Event) -> tuple[WorkerStep, ...]:
         if stop_event.is_set():
             return ()
         FactoryService.require_heartbeat_scope(self.worker.actor, self.worker.repository)
+        self.stop_event = stop_event
         self.cursor = self.recovery.reconcile(cursor=self.cursor).cursor
         return self.worker.run_until_idle(stop_event, dispatch=self._dispatch)
 
     def run(self, stop_event: Event) -> None:
+        # A worker that waits writes nothing by itself. The journal holds why it waits: a rejected
+        # graph boundary at once, and any time without work after IDLE_NOTICE_SECONDS.
+        noticed: tuple[str, datetime] | None = None
+        idle_since: datetime | None = None
         while not stop_event.is_set():
             steps = self.cycle(stop_event)
+            now = self.worker.clock()
             if steps and steps[-1].transition == 'idle':
-                delay = max(0.0, (steps[-1].next_due_at - self.worker.clock()).total_seconds())
+                reason = steps[-1].reason or 'no-ready-task'
+                idle_since = idle_since or now
+                changed = noticed is None or noticed[0] != reason
+                if changed or (now - noticed[1]).total_seconds() >= IDLE_NOTICE_SECONDS:
+                    print(f"factory worker: no work: {reason}" + (
+                        "" if changed else f", without work since {idle_since.isoformat()}"), file=sys.stderr)
+                    noticed = (reason, now)
+                delay = max(0.0, (steps[-1].next_due_at - now).total_seconds())
                 stop_event.wait(delay)
+            elif noticed is not None:
+                print(f"factory worker: work resumed after {noticed[0]}", file=sys.stderr)
+                noticed = None
+                idle_since = None
 
 
 def run_worker_foreground(process: WorkerProcess) -> int:
@@ -183,3 +204,132 @@ def run_worker_foreground(process: WorkerProcess) -> int:
             cleanup.callback(signal.signal, signum, previous)
         process.run(stop_event)
     return 0
+
+
+# --- Trusted composition -----------------------------------------------------------------------
+# An idle reason reaches the journal when it changes, and then after this time without work.
+IDLE_NOTICE_SECONDS = 600.0
+WORKER_SCOPES = frozenset({"task:claim", "task:execute", "task:heartbeat", "task:release"})
+
+
+class WorkerCompositionError(ValueError):
+    """The launcher was asked to compose a worker from parts that cannot be trusted."""
+
+
+def compose_worker(
+    service: FactoryService,
+    *,
+    actor: Actor,
+    repository: str,
+    recovery_actor: Actor,
+    workspace_releaser,
+    dispatch: Callable[[ExecutionGrant, TaskPacketV1, Callable[[], LeaseGrant], Event | None], None],
+    selection: ExecutionSelectionV1 | Mapping,
+    role: RunRole = RunRole.WRITER,
+    lease_seconds: int = 300,
+    idle_seconds: float = 1,
+    max_steps: int = 32,
+    clock: Callable[[], datetime] | None = None,
+) -> WorkerProcess:
+    """Compose the production worker from trusted parts, or refuse before anything runs.
+
+    A trusted launcher calls this and hands the result to ``getzilla-factory run-worker``. The
+    function refuses, before any cycle runs, a service without an execution registry, a service
+    that still holds a fake broker of this package, a worker actor that lacks a scope or holds the
+    wildcard repository, and parts that are not usable. It grants nothing: each claim, packet and
+    result keeps its own check in the service and in the store.
+    """
+    from .service import AuthorizationError
+    from .workspace import FakeGitBroker, FakeWorkspaceBroker
+
+    registry = getattr(service, "execution_registry", None)
+    if not callable(getattr(registry, "resolve", None)):
+        raise WorkerCompositionError("execution_disabled")
+    for name, method in (("artifact_broker", "attest_artifact"), ("snapshot_broker", "snapshot")):
+        broker = getattr(service, name, None)
+        if isinstance(broker, (FakeWorkspaceBroker, FakeGitBroker)):
+            raise WorkerCompositionError("fake_broker_forbidden")
+        if not callable(getattr(broker, method, None)):
+            raise WorkerCompositionError("execution_broker_required")
+    if not isinstance(actor, Actor) or actor.kind != "worker" or not WORKER_SCOPES <= actor.scopes:
+        raise WorkerCompositionError("worker_scopes_required")
+    if "*" in actor.repositories or repository not in actor.repositories:
+        raise WorkerCompositionError("worker_repository_required")
+    try:
+        FactoryService.require_heartbeat_scope(actor, repository)
+    except AuthorizationError as exc:
+        raise WorkerCompositionError("heartbeat_scope_required") from exc
+    if type(lease_seconds) is not int or not 30 <= lease_seconds <= 300:
+        raise WorkerCompositionError("lease_seconds_invalid")
+    if not callable(dispatch):
+        raise WorkerCompositionError("dispatch_required")
+    if not callable(getattr(workspace_releaser, "release", None)):
+        raise WorkerCompositionError("workspace_releaser_required")
+    options = {"clock": clock} if clock is not None else {}
+    worker = FactoryWorker(
+        service, actor=actor, repository=repository, role=role, selection=selection,
+        lease_seconds=lease_seconds, idle_seconds=idle_seconds, max_steps=max_steps, **options,
+    )
+    try:
+        recovery = ExecutionRecovery(service.store, workspace_releaser, recovery_actor)
+    except ValueError as exc:
+        raise WorkerCompositionError("recovery_actor_required") from exc
+    return WorkerProcess(worker, recovery, dispatch)
+
+
+
+
+# --- Worker that the settings describe -----------------------------------------------------------
+def compose_worker_from_environment(
+    settings,
+    service,
+    *,
+    actors,
+    dispatch,
+    workspace_releaser,
+    selection,
+    role: RunRole = RunRole.WRITER,
+    clock=None,
+) -> WorkerProcess:
+    """Compose the worker that ``FactorySettings`` describes, or refuse.
+
+    The settings name the worker actor and the recovery actor by their identifier in the actor
+    file. The composition refuses a name that the actor file does not hold, so an unknown name
+    cannot select an actor with wider scopes. ``dispatch``, ``workspace_releaser`` and
+    ``selection`` stay arguments of the trusted parent: the environment does not select a
+    provider, a plan, or code that runs outside the process.
+    """
+    from .settings import SettingsError
+
+    if settings.execution_enabled is not True:
+        raise WorkerCompositionError("execution_disabled")
+    try:
+        settings.validate_worker()
+    except SettingsError as exc:
+        raise WorkerCompositionError("worker_settings_invalid") from exc
+    try:
+        worker_actor = actors[settings.worker_id]
+        recovery_actor = actors[settings.worker_recovery_actor_id]
+    except (KeyError, TypeError) as exc:
+        raise WorkerCompositionError("worker_actor_unknown") from exc
+    if (
+        not isinstance(worker_actor, Actor)
+        or worker_actor.actor_id != settings.worker_id
+        or not isinstance(recovery_actor, Actor)
+        or recovery_actor.actor_id != settings.worker_recovery_actor_id
+    ):
+        raise WorkerCompositionError("worker_actor_unknown")
+    return compose_worker(
+        service,
+        actor=worker_actor,
+        repository=settings.worker_repository,
+        recovery_actor=recovery_actor,
+        workspace_releaser=workspace_releaser,
+        dispatch=dispatch,
+        selection=selection,
+        role=role,
+        lease_seconds=settings.worker_lease_seconds,
+        idle_seconds=settings.worker_idle_seconds,
+        max_steps=settings.worker_max_steps,
+        clock=clock,
+    )

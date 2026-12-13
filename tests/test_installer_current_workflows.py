@@ -15,6 +15,7 @@ from getzilla import baseline_assets
 BMAD_701 = ('v7.0.1', '2d4b685ca8aa79c9d660beddca9f018d74ebe9c7')
 BMAD_710 = ('v7.1.0', 'd3861524fe06d70d3acfe28e993b6671f50ee022')
 BMAD_720 = ('v7.2.0', 'c978bf8542c3f13f734dc70356266d40514c3a94')
+BMAD_721 = ('v7.2.1', '5b9138e610fb5f9d16e302b4be3f5f031f440864')
 
 
 class CurrentWorkflowTests(unittest.TestCase):
@@ -136,6 +137,9 @@ class CurrentWorkflowTests(unittest.TestCase):
     def test_bmad_710_identity_selects_the_closed_adapter(self):
         self.check_bmad_identity(BMAD_710)
 
+    def test_bmad_721_identity_selects_the_closed_adapter(self):
+        self.check_bmad_identity(BMAD_721)
+
     def check_bmad_identity(self, pair):
         source, payload = {'LICENSE': b'fixture source'}, object()
         with patch.object(self.module, '_source', return_value=source) as read, \
@@ -222,6 +226,16 @@ class CurrentWorkflowTests(unittest.TestCase):
         }
         self.check_bmad_data_only(BMAD_720, 470, 3213446,
                                   'ff9acf6a3f78c35eb3c77a766f24fe189f4462af455bc0154899df63dc311a85', expected)
+
+    def test_pinned_bmad_721_publication_is_data_only(self):
+        expected = {
+            '.claude': '39ba89573f334eeec05fd31cb81f96665c4eea1b371d9c26aa19c62d47044612',
+            '.qwen': '71f31068831eec9e0a5ffe79530fd182b8b77200f82616d86d18f9b0db1f94d8',
+            '.grok': 'c186c45e9087c39ca0aec4e05607cf99f49c1aa6006612b0d170a78187bbc77e',
+            '.agents': '4d152b8728277f190ac50f4d9323838d0501e335e0cdc9575069c3ff8c476e00',
+        }
+        self.check_bmad_data_only(BMAD_721, 470, 3218024,
+                                  'a9e29b7259383233329e0d091f7b8bf7b77d32bd463c4a46801cedb4c0c97fde', expected)
 
     def check_bmad_data_only(self, identity, count, byte_count, inventory, expected):
         fetch = self.pinned_bmad_source(*identity)
@@ -411,6 +425,9 @@ class CurrentWorkflowTests(unittest.TestCase):
 
     def test_pinned_bmad_720_every_selected_file_is_required_and_bound(self):
         self.check_bmad_selected_files_bound(BMAD_720)
+
+    def test_pinned_bmad_721_every_selected_file_is_required_and_bound(self):
+        self.check_bmad_selected_files_bound(BMAD_721)
 
     def check_bmad_selected_files_bound(self, binding):
         self.pinned_bmad_source(*binding)

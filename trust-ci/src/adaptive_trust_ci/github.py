@@ -197,10 +197,10 @@ class GitHubClient:
         title: str,
         summary: str,
         completed_at: datetime,
-    ) -> None:
+    ) -> dict[str, Any] | str:
         if conclusion not in {'success', 'failure', 'cancelled', 'timed_out', 'action_required', 'neutral'}:
             raise ValueError(f'unsupported check conclusion: {conclusion}')
-        self._request(
+        return self._request(
             'PATCH',
             f'/repos/{repository}/check-runs/{check_run_id}',
             {

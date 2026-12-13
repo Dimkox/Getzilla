@@ -1,0 +1,46 @@
+[Unit]
+Description=Getzilla Factory model egress proxy
+# The proxy is the only network egress of a model writer: the writer inside its boundary reaches
+# the model through the unix socket of this unit, and this unit injects the key of the API.
+# The worker that composes a model provider needs this unit running: it refuses to start otherwise
+# (the socket of the proxy must already be bound when the worker composes its writer).
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=getzilla-factory
+Group=getzilla-factory
+UMask=0077
+# The unit owns the directory of the socket: mode 0700, so only the proxy and the worker user can
+# reach it, and no other user can connect beside the confined writer or replace the socket.
+RuntimeDirectory=getzilla-factory-model-proxy
+RuntimeDirectoryPreserve=yes
+RuntimeDirectoryMode=0700
+ExecStart=/opt/getzilla-factory/current/venv/bin/python -m getzilla_factory.model_proxy --socket-path /run/getzilla-factory-model-proxy/model.sock --key-file /etc/getzilla-factory/model-proxy.key --upstream-url https://model-api.example.invalid --allow 'POST /chat/completions'
+Environment=PYTHONDONTWRITEBYTECODE=1
+Environment=PYTHONUNBUFFERED=1
+Restart=on-failure
+RestartSec=5
+TimeoutStopSec=30
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+# The proxy must reach the one upstream host of the profile. Pin its addresses here, for example
+# IPAddressAllow=1.2.3.4; the worker unit keeps localhost, and the writer has no network at all.
+IPAddressDeny=any
+# The client inside the sandbox reaches this socket through its loopback redirector, so the
+# requests of the client carry the Host of that redirector instead of the Host of the upstream.
+# Name that exact value once with --client-host <host:port> (a repeated option is a refusal to
+# start); the Host of the upstream stays acceptable, and every other Host is refused before any
+# upstream byte. For example: --client-host 127.0.0.1:8123
+LimitNOFILE=4096
+TasksMax=64
+MemoryMax=512M
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=multi-user.target
