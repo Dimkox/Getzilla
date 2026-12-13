@@ -121,6 +121,15 @@ def _in_scope_instruction(root: Path, route: dict[str, Any], text: str) -> bool:
     if assessed.get('delivery_lane') == 'full' and route.get('delivery_lane') != 'full':
         return False
     # 'generic' only says that the text names no domain; it widens nothing.
+    # A neutral prompt gets the same default agents; only agents this text adds beyond that widen authority.
+    # workflow_skills are guidance (a word like 'tests' adds one), not an obligation, and stay out of this check.
+    neutral = build_route(root, 'continue', route['session_id'], base_commit_override=route.get('base_commit'),
+                          base_fingerprint_override=route.get('base_fingerprint')).to_dict()
+    if assessed.get('write_agent') not in (None, neutral.get('write_agent'), route.get('write_agent')):
+        return False
+    if any(set(assessed.get(field, [])) - set(neutral.get(field, [])) - set(route.get(field, []))
+           for field in ('analysis_agents', 'allowed_agents')):
+        return False
     return all(set(assessed.get(field, [])) - {'generic'} <= set(route.get(field, []))
                for field in ('domains', 'task_domains', 'quality_profiles', 'required_evidence',
                              'review_agents', 'human_gates'))

@@ -455,6 +455,24 @@ class TaskIntentTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 continuity.validate_route(root, tampered)
 
+    def test_instruction_that_adds_agents_is_still_an_amendment(self):
+        from unittest import mock
+        from getzilla import continuity_authoring, router
+        with project_copy(git=True) as root:
+            route = self.task(root)
+            text = f"{route['change_id']}: run the existing tests for A."
+            real = router.build_route
+            for field in ('analysis_agents', 'allowed_agents', 'write_agent'):
+                def widened(*args, _field=field, **kwargs):
+                    assessed = real(*args, **kwargs).to_dict()
+                    if args[1] != text:
+                        return mock.Mock(to_dict=lambda: assessed)
+                    assessed[_field] = 'extra-writer' if _field == 'write_agent' else [*assessed.get(_field, []), 'extra-widening']
+                    return mock.Mock(to_dict=lambda: assessed)
+                with self.subTest(field=field), mock.patch.object(router, 'build_route', widened):
+                    self.assertFalse(continuity_authoring._in_scope_instruction(root, route, text))
+            self.assertTrue(continuity_authoring._in_scope_instruction(root, route, text))
+
     def test_event_identity_is_shared_between_recorded_instructions_and_pending_amendments(self):
         with project_copy(git=True) as root:
             route = self.task(root)
