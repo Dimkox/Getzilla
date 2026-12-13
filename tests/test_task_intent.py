@@ -417,6 +417,19 @@ class TaskIntentTests(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     continuity.validate_route(root, tampered)
 
+    def test_instruction_records_keep_their_size_bound_and_unique_ids(self):
+        with project_copy(git=True) as root:
+            route = self.task(root)
+            continuity.submit(root, f"{route['change_id']}: run the existing tests for A.", 'intent-owner', event_id='one')
+            current = continuity.submit(root, f"{route['change_id']}: report the result of the tests for A.", 'intent-owner', event_id='two')
+            first, second = current['context']['instructions']
+            continuity.validate_route(root, current)
+            for broken in ([{**first, 'bytes': continuity.MAX_ITEM_BYTES + 1}], [first, {**second, 'id': first['id']}]):
+                tampered = copy.deepcopy(current)
+                tampered['context']['instructions'] = broken
+                with self.assertRaises(ValueError):
+                    continuity.validate_route(root, tampered)
+
     def test_negation_prohibition_or_objective_words_keep_an_instruction_an_amendment(self):
         words = ('не', 'нельзя', 'без', 'убери', 'отмени', 'вместо', 'stop', "don't", 'instead', 'цель', 'objective', 'scope')
         with project_copy(git=True) as root:

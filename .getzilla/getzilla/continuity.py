@@ -210,10 +210,11 @@ def validate_route(root: Path, route: dict[str, Any], *, anchor=None) -> None:
 
 def _validate_instructions(records: Any) -> None:
     keys = {'id', 'digest', 'bytes', 'at', 'event_id', 'acknowledged_in_scope'}
-    if (not isinstance(records, list) or len(records) > MAX_INSTRUCTIONS or len({i.get('digest') for i in records if isinstance(i, dict)}) != len(records) or
-            any(not isinstance(i, dict) or set(i) != keys or not _identifier(i['id']) or not _hex(i['digest']) or not _integer(i['bytes']) or
-                not i['bytes'] or not isinstance(i['at'], str) or i['event_id'] is not None and not _identifier(i['event_id']) or
-                i['acknowledged_in_scope'] is not True for i in records)):
+    if (not isinstance(records, list) or len(records) > MAX_INSTRUCTIONS or
+            any(not isinstance(i, dict) or set(i) != keys or not _identifier(i['id']) or not _hex(i['digest']) or
+                type(i['bytes']) is not int or not 1 <= i['bytes'] <= MAX_ITEM_BYTES or not isinstance(i['at'], str) or
+                i['event_id'] is not None and not _identifier(i['event_id']) or i['acknowledged_in_scope'] is not True
+                for i in records) or any(len({i[k] for i in records}) != len(records) for k in ('id', 'digest'))):
         raise ValueError('invalid in-scope instruction records')
 
 
