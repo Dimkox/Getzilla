@@ -73,6 +73,27 @@ def _passive(text: str) -> bool:
     return not value or is_system_notice(value) or should_reuse_active_route(value)
 
 
+def _in_scope_instruction(root: Path, route: dict[str, Any], text: str) -> bool:
+    """An instruction that names the active package and widens no obligation is not a scope amendment."""
+    from .router import build_route, RISK_ORDER
+    change_id = route.get('change_id')
+    if not change_id:
+        return False
+    named = (change_id, route['route_id'])
+    if not any(re.search(r'(?<![\w-])' + re.escape(name) + r'(?![\w-])', text) for name in named):
+        return False
+    assessed = build_route(root, text, route['session_id'], base_commit_override=route.get('base_commit'),
+                           base_fingerprint_override=route.get('base_fingerprint')).to_dict()
+    if RISK_ORDER.get(assessed['risk'], 0) > RISK_ORDER.get(route['risk'], 0):
+        return False
+    if assessed.get('delivery_lane') == 'full' and route.get('delivery_lane') != 'full':
+        return False
+    # 'generic' only says that the text names no domain; it widens nothing.
+    return all(set(assessed.get(field, [])) - {'generic'} <= set(route.get(field, []))
+               for field in ('domains', 'task_domains', 'quality_profiles', 'required_evidence',
+                             'review_agents', 'human_gates'))
+
+
 def _union_assessment(root: Path, route: dict[str, Any], text: str) -> None:
     from .router import build_route, RISK_ORDER
     assessed = build_route(root, text, route['session_id'], base_commit_override=route.get('base_commit'),
@@ -181,7 +202,7 @@ def submit(root: Path, text: str, session_id: str | None = None, *, new_task: bo
         return route
     route = continuity.normalize_route(root, route)
     continuity.state.require_route_owner(root, route)
-    if continuity._passive(text):
+    if continuity._passive(text) or _in_scope_instruction(root, route, text):
         return continuity._sync_gate_projection(root, route)
     raw = text.encode('utf-8')
     value_digest = continuity.hashlib.sha256(raw).hexdigest()

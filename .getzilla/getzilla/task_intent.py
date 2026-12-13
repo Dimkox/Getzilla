@@ -186,8 +186,25 @@ def _write_scope_status(root: Path, route: dict, *, requirement_ids: tuple[str, 
     for region in _pending_regions(route):
         if requirement_ids is not None and region['targets'] and not set(requirement_ids) & set(region['targets']):
             continue
-        gaps.append('scope_sync_required: ' + region['id'] + ': synchronize the amendment and ask the human about unresolved meaning before affected implementation')
+        gaps.append('scope_sync_required: ' + region['id'] + ': ' + _scope_sync_action(route, region['id']))
     return gaps, active_ids
+
+
+def _scope_sync_action(route: dict, region_id: str) -> str:
+    """Name the queued input and the action; ask the human only while a question targets it."""
+    questions = (route.get('intent_state') or {}).get('questions', [])
+    if any(region_id in question['targets'] and question['answer'] is None for question in questions):
+        return 'synchronize the amendment and ask the human about unresolved meaning before affected implementation'
+    context = route.get('context') or {}
+    rejected = context.get('rejected') or {}
+    if rejected.get('id') == region_id:
+        return (f"input not admitted ({rejected['reason']}, {rejected['bytes']} bytes, at {rejected['at']}); "
+                'resupply it as exact safe file bytes or resolve it with --ack-scope; no question for the human is open')
+    item = next((entry for entry in context.get('pending', []) if entry['id'] == region_id), None)
+    source = f"{item['bytes']} bytes at {item['at']}" + (f", event {item['event_id']}" if item['event_id'] else '') if item else 'unknown source'
+    return (f'owner input ({source}) is queued as a scope amendment that is not acknowledged yet; '
+            'synchronize it into the typed package and acknowledge it with getzilla_route.py --ack-scope '
+            'before affected implementation; no question for the human is open')
 
 
 def write_scope_gaps(root: Path, route: dict, *, requirement_ids: tuple[str, ...] | None = None) -> list[str]:

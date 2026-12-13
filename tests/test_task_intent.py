@@ -7,7 +7,7 @@ import shlex
 import sys
 import unittest
 
-from tests._support import PROJECT, project_copy, windows_command_parser
+from tests._support import PROJECT, project_copy, run_hook, windows_command_parser
 
 sys.path.insert(0, str(PROJECT / '.getzilla'))
 from getzilla import continuity, state
@@ -358,6 +358,60 @@ class TaskIntentTests(unittest.TestCase):
             self.assertFalse(evaluate_pre_tool(root, {'tool_name': 'Edit', 'tool_input': {'file_path': 'src/a.py'}})[0])
             worker = state.record_agent_start(root, 'fixture-amendment-B', route['write_agent'], requirement_ids=('AC-002',))
             self.assertEqual(worker['requirement_ids'], ['AC-002'])
+
+    def test_owner_instruction_naming_the_active_package_inside_scope_is_not_an_amendment(self):
+        from getzilla.task_intent import write_scope_gaps
+        with project_copy(git=True) as root:
+            route = self.task(root)
+            change_id = route['change_id']
+            before = state.get_active_route(root)
+            text = f'{change_id}: run the existing tests for A and B and report the result.'
+            code, _, err = run_hook(root, 'user_prompt_submit.py', {
+                'cwd': str(root), 'session_id': 'intent-owner', 'prompt': text})
+            self.assertEqual(code, 0, err)
+            current = state.get_active_route(root)
+            self.assertEqual(current['context']['pending'], [])
+            self.assertIsNone(current['context']['rejected'])
+            self.assertEqual(current['context']['revision'], before['context']['revision'])
+            self.assertEqual(write_scope_gaps(root, current), [])
+
+    def test_instruction_naming_the_package_but_widening_risk_is_still_an_amendment(self):
+        with project_copy(git=True) as root:
+            route = self.task(root)
+            text = (f"{route['change_id']}: also migrate the production database and rotate the authentication "
+                    'secrets and payment permissions.')
+            current = continuity.submit(root, text, 'intent-owner', event_id='widening')
+            self.assertEqual([item['text'] for item in current['context']['pending']], [text])
+
+    def test_long_instruction_without_a_reference_to_the_active_package_is_still_an_amendment(self):
+        with project_copy(git=True) as root:
+            self.task(root)
+            text = 'Run the existing tests for A and B and report the result. ' * 20
+            current = continuity.submit(root, text, 'intent-owner', event_id='unreferenced')
+            self.assertEqual([item['text'] for item in current['context']['pending']], [text])
+
+    def test_scope_sync_text_without_an_open_question_does_not_ask_the_human(self):
+        from getzilla.task_intent import write_scope_gaps
+        with project_copy(git=True) as root:
+            self.task(root)
+            route = continuity.submit(root, 'Amendment: A must include archived rows.', 'intent-owner', event_id='new-A')
+            pending = route['context']['pending'][0]
+            gaps = [gap for gap in write_scope_gaps(root, route) if gap.startswith('scope_sync_required')]
+            self.assertEqual(len(gaps), 1)
+            self.assertIn(pending['id'], gaps[0])
+            self.assertIn('--ack-scope', gaps[0])
+            self.assertNotIn('ask the human', gaps[0])
+
+    def test_scope_sync_text_still_asks_the_human_when_a_question_targets_the_amendment(self):
+        from getzilla.task_intent import write_scope_gaps
+        with project_copy(git=True) as root:
+            self.task(root)
+            route = continuity.submit(root, 'Amendment: A must include archived rows.', 'intent-owner', event_id='new-A')
+            pending = route['context']['pending'][0]['id']
+            self.ask(root, targets=[pending, 'AC-001'])
+            gaps = [gap for gap in write_scope_gaps(root, state.get_active_route(root)) if gap.startswith('scope_sync_required')]
+            self.assertEqual(len(gaps), 1)
+            self.assertIn('ask the human', gaps[0])
 
     def test_unadmitted_input_does_not_allow_product_writes(self):
         with project_copy(git=True) as root:
