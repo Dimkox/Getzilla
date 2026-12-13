@@ -507,6 +507,8 @@ class ProxyServeTests(TemporaryRoot):
     def test_a_failed_accept_is_in_the_journal_and_the_proxy_keeps_serving(self):
         import errno
 
+        self.start_proxy(self.proxy(socket_path=self.socket_path, upstream=f"http://{self.upstream.authority}",
+                                    allowed=("POST /v1/chat/completions",)))
         accept = socket.socket.accept
         failures = [OSError(errno.EMFILE, "Too many open files")]
 
@@ -516,12 +518,8 @@ class ProxyServeTests(TemporaryRoot):
             return accept(listener, *arguments)
 
         journal = io.StringIO()
-        # The listener thread may reach its first accept at any moment after the socket appears. The
-        # failure is installed before the thread starts, so that no accept can precede it.
         with contextlib.redirect_stderr(journal):
             with mock_patch.object(socket.socket, "accept", accept_with_one_failure):
-                self.start_proxy(self.proxy(socket_path=self.socket_path, upstream=f"http://{self.upstream.authority}",
-                                            allowed=("POST /v1/chat/completions",)))
                 raw = unix_request(self.socket_path, "/v1/chat/completions", authority=self.upstream.authority)
         # The cause of the missed connection is in the journal of the unit, and the listener lives.
         self.assertEqual(journal.getvalue().splitlines(), ["model_proxy_accept_failed: errno=%d" % errno.EMFILE])
