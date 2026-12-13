@@ -163,7 +163,6 @@ def validate_route(root: Path, route: dict[str, Any], *, anchor=None) -> None:
             not _integer(context['revision']) or type(context['legacy_compatible']) is not bool or
             not isinstance(context['pending'], list) or len(context['pending']) > MAX_PENDING):
         raise ValueError('invalid task context')
-    _validate_instructions(context.get('instructions', []))
     if intake_v2:
         from .intake_publication import validate_protocol_metadata
         validate_protocol_metadata(context['intake'])
@@ -198,6 +197,9 @@ def validate_route(root: Path, route: dict[str, Any], *, anchor=None) -> None:
     ack = context['last_ack']
     if ack is not None:
         _validate_ack(route, ack)
+    if 'instructions' in context:
+        from .task_intent import validate_instructions
+        validate_instructions(context)
     if route.get('handoff') is not None:
         handoff = route['handoff']
         if (not isinstance(handoff, dict) or set(handoff) != {'request_id', 'from_session', 'to_session', 'from_epoch', 'from_revision'} or
@@ -206,16 +208,6 @@ def validate_route(root: Path, route: dict[str, Any], *, anchor=None) -> None:
                 not all(_integer(handoff[key]) for key in ('from_epoch', 'from_revision')) or
                 handoff['to_session'] != route['session_id'] or handoff['from_epoch'] + 1 != route['authority_epoch']):
             raise ValueError('invalid handoff transaction')
-
-
-def _validate_instructions(records: Any) -> None:
-    keys = {'id', 'digest', 'bytes', 'at', 'event_id', 'acknowledged_in_scope'}
-    if (not isinstance(records, list) or len(records) > MAX_INSTRUCTIONS or
-            any(not isinstance(i, dict) or set(i) != keys or not _identifier(i['id']) or not _hex(i['digest']) or
-                type(i['bytes']) is not int or not 1 <= i['bytes'] <= MAX_ITEM_BYTES or not isinstance(i['at'], str) or
-                i['event_id'] is not None and not _identifier(i['event_id']) or i['acknowledged_in_scope'] is not True
-                for i in records) or any(len({i[k] or i['id'] for i in records}) != len(records) for k in ('id', 'digest', 'event_id'))):
-        raise ValueError('invalid instruction records')
 
 
 def _active_workers(root: Path, *, anchor=None) -> dict[str, Any]:

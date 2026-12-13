@@ -27,6 +27,22 @@ def _identifier(value: Any) -> bool:
     return isinstance(value, str) and _ID.fullmatch(value) is not None
 
 
+def validate_instructions(context: dict[str, Any]) -> None:
+    """Recorded in-scope owner instructions: closed digest records, never the text; event ids are shared with the scope queue."""
+    from .continuity import MAX_INSTRUCTIONS, MAX_ITEM_BYTES
+    records, keys = context['instructions'], {'id', 'digest', 'bytes', 'at', 'event_id', 'acknowledged_in_scope'}
+    if (not isinstance(records, list) or len(records) > MAX_INSTRUCTIONS or any(
+            not isinstance(i, dict) or set(i) != keys or not _identifier(i['id']) or not isinstance(i['digest'], str) or
+            _HEX.fullmatch(i['digest']) is None or type(i['bytes']) is not int or not 1 <= i['bytes'] <= MAX_ITEM_BYTES or
+            not isinstance(i['at'], str) or i['event_id'] is not None and not _identifier(i['event_id']) or
+            i['acknowledged_in_scope'] is not True for i in records)):
+        raise ValueError('invalid instruction records')
+    queue = [*context['pending'], *(context['last_ack'] or {}).get('acknowledged', []), *([context['rejected']] if context['rejected'] else [])]
+    events = [i['event_id'] for i in (*records, *queue) if i['event_id'] is not None]
+    if any(len({i[k] for i in records}) != len(records) for k in ('id', 'digest')) or len(set(events)) != len(events):
+        raise ValueError('duplicate instruction identity')
+
+
 def _text(value: Any, maximum: int = 4096) -> bool:
     return isinstance(value, str) and bool(value.strip()) and len(value.encode('utf-8')) <= maximum
 

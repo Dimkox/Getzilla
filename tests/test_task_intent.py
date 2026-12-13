@@ -443,6 +443,18 @@ class TaskIntentTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 ci_evidence._legacy_route_projection(tampered)
 
+    def test_validate_route_refuses_an_event_id_reused_between_instructions_and_the_scope_queue(self):
+        with project_copy(git=True) as root:
+            route = self.task(root)
+            change_id = route['change_id']
+            continuity.submit(root, f"{change_id}: run the existing tests for A, not the rest.", 'intent-owner', event_id='queued')
+            current = continuity.submit(root, f"{change_id}: run the existing tests for A.", 'intent-owner', event_id='recorded')
+            continuity.validate_route(root, current)
+            tampered = copy.deepcopy(current)
+            tampered['context']['instructions'][0]['event_id'] = 'queued'
+            with self.assertRaises(ValueError):
+                continuity.validate_route(root, tampered)
+
     def test_event_identity_is_shared_between_recorded_instructions_and_pending_amendments(self):
         with project_copy(git=True) as root:
             route = self.task(root)
