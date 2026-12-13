@@ -198,8 +198,11 @@ def _legacy_route_data(value):
                 or value.get('task_context_version') != 1 or not isinstance(context.get('pending'), list)
                 or any(type(context[key]) is not int for key in ('version', 'revision', 'pending_bytes'))
                 or type(context.get('legacy_compatible')) is not bool
-                or set(context) != {'version', 'revision', 'pending', 'pending_bytes', 'rejected', 'last_ack', 'legacy_compatible'}):
+                or set(context) - {'instructions'} != {'version', 'revision', 'pending', 'pending_bytes', 'rejected', 'last_ack', 'legacy_compatible'}):
             raise ValueError('legacy context projection unavailable')
+        if 'instructions' in context:
+            from .continuity import _validate_instructions
+            _validate_instructions(context['instructions'])
         for item in context['pending']:
             _primitive_legacy_record(item)
             if set(item) != {'id', 'event_id', 'text', 'digest', 'bytes', 'at'}:

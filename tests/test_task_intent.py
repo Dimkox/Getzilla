@@ -430,6 +430,18 @@ class TaskIntentTests(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     continuity.validate_route(root, tampered)
 
+    def test_local_evidence_projection_carries_recorded_instructions_and_refuses_tampered_ones(self):
+        from getzilla import ci_evidence
+        with project_copy(git=True) as root:
+            route = self.task(root)
+            current = continuity.submit(root, f"{route['change_id']}: run the existing tests for A.", 'intent-owner', event_id='one')
+            projected = ci_evidence._legacy_route_projection(current)
+            self.assertEqual(projected['context']['instructions'], current['context']['instructions'])
+            tampered = copy.deepcopy(current)
+            tampered['context']['instructions'][0]['text'] = 'x'
+            with self.assertRaises(ValueError):
+                ci_evidence._legacy_route_projection(tampered)
+
     def test_negation_prohibition_or_objective_words_keep_an_instruction_an_amendment(self):
         words = ('не', 'нельзя', 'без', 'убери', 'отмени', 'вместо', 'stop', "don't", 'instead', 'цель', 'objective', 'scope',
                  'no', 'not', 'without', 'cannot', "can't", "shouldn't", 'goal', 'aim', 'target', 'avoid', 'skip', 'exclude', 'remove',
