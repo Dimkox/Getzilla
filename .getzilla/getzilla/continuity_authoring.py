@@ -79,8 +79,10 @@ def _passive(text: str) -> bool:
 # A negation, prohibition or objective word means the text may change the goal or a prohibition: always an amendment.
 _CHANGES_SCOPE_RE = re.compile(
     r"(?<!\w)(?:не|нет|нельзя|без|убер\w*|убр\w*|отмен\w*|отказ\w*|вместо|замен\w*|удал\w*|исключ\w*|игнор\w*|прекрат\w*|"
-    r"запрет\w*|запрещ\w*|цел[ьиею]|stop|no|not|nor|without|cannot|\w+n['’]?t|never|instead|avoid|skip|exclud\w*|"
-    r"remov\w*|cancel\w*|replac\w*|ignor\w*|goal|aim|target|objective\w*|scope|prohibit\w*|forbid\w*|do\s+not)(?!\w)",
+    r"запрет\w*|запрещ\w*|цел[ьиею]|stop|no|not|nor|without|cannot|(?:don|doesn|can|won|shouldn|mustn|isn|aren|wasn|weren|couldn|wouldn|didn|hasn|haven|hadn|ain)['’]?t|never|instead|avoid|skip|exclud\w*|"
+    r"remov\w*|cancel\w*|replac\w*|ignor\w*|goal|aim|target|objective\w*|scope|prohibit\w*|forbid\w*|do\s+not|"
+    # An explicit amendment marker changes a criterion or a prohibition even when the route adds no obligation.
+    r"amend\w*|must|shall|измен\w*|правк\w*)(?!\w)",
     re.IGNORECASE)
 
 

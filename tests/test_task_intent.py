@@ -578,7 +578,8 @@ class TaskIntentTests(unittest.TestCase):
         from getzilla.task_intent import read_instructions as read_records
         words = ('не', 'нельзя', 'без', 'убери', 'отмени', 'вместо', 'stop', "don't", 'instead', 'цель', 'objective', 'scope',
                  'no', 'not', 'without', 'cannot', "can't", "shouldn't", 'goal', 'aim', 'target', 'avoid', 'skip', 'exclude', 'remove',
-                 'cancel', 'replace', 'ignore', 'нет', 'убрать', 'исключи', 'игнорируй', 'замени', 'удали', 'прекрати', 'отказаться')
+                 'cancel', 'replace', 'ignore', 'нет', 'убрать', 'исключи', 'игнорируй', 'замени', 'удали', 'прекрати', 'отказаться',
+                 "doesn't", "won't", 'amendment', 'must', 'shall', 'измени', 'правку')
         for start in range(0, len(words), 8):
             with project_copy(git=True) as root:
                 route = self.task(root)
@@ -594,6 +595,33 @@ class TaskIntentTests(unittest.TestCase):
             current = continuity.submit(root, plain, 'intent-owner', event_id='plain')
             self.assertEqual([item['digest'] for item in read_records(root, current)], [hashlib_digest(plain)])
             self.assertNotIn(plain, [item['text'] for item in current['context']['pending']])
+
+    def test_words_that_end_in_nt_are_not_negations(self):
+        from getzilla import continuity_authoring
+        with project_copy(git=True) as root:
+            route = self.task(root)
+            for word in ('agent', 'current', 'content', 'comment', 'client'):
+                with self.subTest(word=word, kind='plain word'):
+                    self.assertTrue(continuity_authoring._in_scope_instruction(
+                        root, route, f"{route['change_id']}: run the existing tests for A and report the result for the {word} part."))
+            # 'event' names a domain, so it widens the route; it is still not read as a negation of B.
+            for word in ('agent', 'current', 'content', 'comment', 'event', 'client'):
+                with self.subTest(word=word, kind='negation'):
+                    self.assertFalse(continuity_authoring._in_scope_instruction(
+                        root, route, f"{route['change_id']}: run the existing tests for A, the {word} doesn't touch B."))
+
+    def test_explicit_amendment_naming_the_package_stays_an_amendment(self):
+        from getzilla.task_intent import read_instructions as read_records
+        with project_copy(git=True) as root:
+            route = self.task(root)
+            change_id = route['change_id']
+            for index, text in enumerate((f"{change_id}: Amendment: A must include archived rows.",
+                                          f"{change_id}: измени критерий A: добавить архивные строки.",
+                                          f"{change_id}: правка: A должна включать архивные строки.")):
+                with self.subTest(text=text):
+                    current = continuity.submit(root, text, 'intent-owner', event_id=f'amendment-{index}')
+                    self.assertIn(text, [item['text'] for item in current['context']['pending']])
+                    self.assertNotIn(hashlib_digest(text), [item['digest'] for item in read_records(root, current)])
 
     def test_instruction_naming_the_package_but_widening_risk_is_still_an_amendment(self):
         with project_copy(git=True) as root:
