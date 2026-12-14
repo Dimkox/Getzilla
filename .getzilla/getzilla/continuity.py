@@ -19,7 +19,6 @@ from .util import now_utc as now_utc
 MAX_PENDING = 16
 MAX_ITEM_BYTES = 8192
 MAX_PENDING_BYTES = 65536
-MAX_INSTRUCTIONS = 32
 MAX_ORIGINAL_BYTES = 65536
 MAX_CONTEXT_BYTES = 16384
 TERMINAL = frozenset({'completed', 'released', 'archived', 'cancelled'})
@@ -158,7 +157,7 @@ def validate_route(root: Path, route: dict[str, Any], *, anchor=None) -> None:
         raise ValueError('invalid task identity, workspace or authority epoch')
     context = route.get('context')
     intake_v2 = isinstance(context, dict) and type(context.get('version')) is int and context['version'] == 2
-    if (not isinstance(context, dict) or set(context) - {'instructions'} != set(new_context()) | ({'intake'} if intake_v2 else set()) or
+    if (not isinstance(context, dict) or set(context) != set(new_context()) | ({'intake'} if intake_v2 else set()) or
             type(context['version']) is not int or context['version'] not in {1, 2} or
             not _integer(context['revision']) or type(context['legacy_compatible']) is not bool or
             not isinstance(context['pending'], list) or len(context['pending']) > MAX_PENDING):
@@ -197,9 +196,6 @@ def validate_route(root: Path, route: dict[str, Any], *, anchor=None) -> None:
     ack = context['last_ack']
     if ack is not None:
         _validate_ack(route, ack)
-    if 'instructions' in context:
-        from .task_intent import validate_instructions
-        validate_instructions(context)
     if route.get('handoff') is not None:
         handoff = route['handoff']
         if (not isinstance(handoff, dict) or set(handoff) != {'request_id', 'from_session', 'to_session', 'from_epoch', 'from_revision'} or

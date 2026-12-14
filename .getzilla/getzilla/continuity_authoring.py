@@ -5,7 +5,11 @@ This module does not supply another store or change scope, epoch, grant or recei
 """
 from __future__ import annotations
 
+import json
+import os
 import re
+import secrets
+import tempfile
 from pathlib import Path
 from typing import Any
 
@@ -81,26 +85,54 @@ _CHANGES_SCOPE_RE = re.compile(
     re.IGNORECASE)
 
 
+def _store_instructions(root: Path, route: dict[str, Any], records: list[dict[str, Any]]) -> None:
+    """The only writer of the route's instruction file: temporary file, fsync, atomic rename, mode 0600, no link."""
+    from . import task_intent
+    path = task_intent.instruction_path(root, route)
+    directory = path.parent
+    if directory.is_symlink():
+        raise ValueError('linked instruction directory')
+    directory.mkdir(mode=0o700, exist_ok=True)
+    document = {'version': task_intent.INSTRUCTIONS_VERSION, 'route_id': route['route_id'],
+                'authority_epoch': route['authority_epoch'], 'instructions': records}
+    task_intent.validate_instructions(document, route)
+    descriptor, temporary = tempfile.mkstemp(dir=directory, prefix='.instructions-')
+    try:
+        with os.fdopen(descriptor, 'wb') as stream:
+            stream.write(json.dumps(document, sort_keys=True).encode('utf-8'))
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.chmod(temporary, 0o600)
+        os.replace(temporary, path)
+    except BaseException:
+        Path(temporary).unlink(missing_ok=True)
+        raise
+    opened = os.open(directory, os.O_RDONLY | getattr(os, 'O_DIRECTORY', 0))
+    try:
+        os.fsync(opened)
+    finally:
+        os.close(opened)
+
+
 def _record_instruction(root: Path, route: dict[str, Any], text: str, event_id: str | None) -> dict[str, Any] | None:
-    """Keep the recognized instruction as a closed digest record beside, never inside, the scope queue."""
+    """Keep the recognized instruction as a closed digest record in the route's own file, never inside the scope queue."""
+    from . import task_intent
     raw = text.encode('utf-8')
     value_digest = continuity.hashlib.sha256(raw).hexdigest()
     context = route['context']
-    records = context.get('instructions', [])
+    records = task_intent.read_instructions(root, route)
     seen = [*records, *context['pending'], *((context.get('last_ack') or {}).get('acknowledged', []))]
     for item in [*seen, *([context['rejected']] if context['rejected'] else [])]:
         if item['digest'] == value_digest:
             return continuity._sync_gate_projection(root, route) if item in records else None
         if event_id is not None and item.get('event_id') == event_id:
             raise ValueError('event identity collision')
-    if len(records) >= continuity.MAX_INSTRUCTIONS:
+    if len(records) >= task_intent.MAX_INSTRUCTIONS:
         return None
-    updated = continuity._changed(route)
-    updated['context']['instructions'] = [*records, {
-        'id': 'instruction-' + continuity.secrets.token_hex(12), 'digest': value_digest, 'bytes': len(raw),
-        'at': continuity.now_utc(), 'event_id': event_id, 'acknowledged_in_scope': True}]
-    result = continuity.state._commit_route(root, updated, expected=route)
-    return continuity._sync_gate_projection(root, result)
+    _store_instructions(root, route, [*records, {
+        'id': 'instruction-' + secrets.token_hex(12), 'digest': value_digest, 'bytes': len(raw),
+        'at': continuity.now_utc(), 'event_id': event_id, 'acknowledged_in_scope': True}])
+    return continuity._sync_gate_projection(root, route)
 
 
 def _in_scope_instruction(root: Path, route: dict[str, Any], text: str) -> bool:
@@ -252,7 +284,9 @@ def submit(root: Path, text: str, session_id: str | None = None, *, new_task: bo
     raw = text.encode('utf-8')
     value_digest = continuity.hashlib.sha256(raw).hexdigest()
     context = route['context']
-    replay = [*context['pending'], *((context.get('last_ack') or {}).get('acknowledged', [])), *context.get('instructions', [])]
+    from . import task_intent
+    replay = [*context['pending'], *((context.get('last_ack') or {}).get('acknowledged', [])),
+              *task_intent.read_instructions(root, route)]
     for item in replay:
         if event_id is not None and item.get('event_id') == event_id:
             if item.get('digest') != value_digest or item.get('bytes') != len(raw):

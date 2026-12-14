@@ -198,7 +198,7 @@ def _legacy_route_data(value):
                 or value.get('task_context_version') != 1 or not isinstance(context.get('pending'), list)
                 or any(type(context[key]) is not int for key in ('version', 'revision', 'pending_bytes'))
                 or type(context.get('legacy_compatible')) is not bool
-                or set(context) - {'instructions'} != {'version', 'revision', 'pending', 'pending_bytes', 'rejected', 'last_ack', 'legacy_compatible'}):
+                or set(context) != {'version', 'revision', 'pending', 'pending_bytes', 'rejected', 'last_ack', 'legacy_compatible'}):
             raise ValueError('legacy context projection unavailable')
         for item in context['pending']:
             _primitive_legacy_record(item)
@@ -224,9 +224,6 @@ def _legacy_route_data(value):
                 keys = {'id', 'action', 'digest', 'bytes'} | ({'targets'} if resolution.get('action') == 'incorporated' else {'user_event_id', 'decision'})
                 if set(resolution) != keys:
                     raise ValueError('legacy context projection unavailable')
-        if 'instructions' in context:
-            from .task_intent import validate_instructions
-            validate_instructions(context)
         result['context'] = context
     return result
 
@@ -278,6 +275,7 @@ def _export_local_evidence(root: Path, output: Path, anchor) -> None:
                     candidates.append((Path(expected), f'receipts/reports/{digest}.json'))
     candidates.extend([(Path('.getzilla/runtime/startup-capacity.json'), 'startup-capacity.json'),
                        (Path('.getzilla/runtime/evidence/verification.json'), 'verification.json')])
+    candidates.append((Path(f'.getzilla/runtime/instructions/{route_id}.json'), 'instructions.json'))
     entries, total = [], 0
     journal_report = None
     for relative, destination in candidates:

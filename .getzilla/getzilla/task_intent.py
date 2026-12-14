@@ -4,8 +4,11 @@ from __future__ import annotations
 import copy
 import hashlib
 import json
+import os
 import re
-from pathlib import Path, PurePosixPath
+import stat
+from pathlib import Path
+from pathlib import PurePosixPath
 from typing import Any
 
 from . import state
@@ -27,10 +30,29 @@ def _identifier(value: Any) -> bool:
     return isinstance(value, str) and _ID.fullmatch(value) is not None
 
 
-def validate_instructions(context: dict[str, Any]) -> None:
-    """Recorded in-scope owner instructions: closed digest records, never the text; event ids are shared with the scope queue."""
-    from .continuity import MAX_INSTRUCTIONS, MAX_ITEM_BYTES
-    records, keys = context['instructions'], {'id', 'digest', 'bytes', 'at', 'event_id', 'acknowledged_in_scope'}
+INSTRUCTIONS_VERSION = 1
+INSTRUCTIONS_DIRECTORY = '.getzilla/runtime/instructions'
+MAX_INSTRUCTIONS = 32
+MAX_ITEM_BYTES = 8192  # the scope queue item limit (continuity.MAX_ITEM_BYTES)
+MAX_DOCUMENT_BYTES = 65536
+
+
+def instruction_path(root: Path, route: dict[str, Any]) -> Path:
+    return root / INSTRUCTIONS_DIRECTORY / f"{route['route_id']}.json"
+
+
+def validate_instructions(document: Any, route: dict[str, Any]) -> list[dict[str, Any]]:
+    """Recorded in-scope owner instructions: closed digest records, never the text.
+
+    The document belongs to exactly one route and authority epoch. Event ids are shared with the scope queue.
+    """
+    context = route['context']
+    if (not isinstance(document, dict)
+            or set(document) != {'version', 'route_id', 'authority_epoch', 'instructions'}
+            or type(document['version']) is not int or document['version'] != INSTRUCTIONS_VERSION
+            or document['route_id'] != route['route_id'] or document['authority_epoch'] != route['authority_epoch']):
+        raise ValueError('instruction records do not belong to the active route')
+    records, keys = document['instructions'], {'id', 'digest', 'bytes', 'at', 'event_id', 'acknowledged_in_scope'}
     if (not isinstance(records, list) or len(records) > MAX_INSTRUCTIONS or any(
             not isinstance(i, dict) or set(i) != keys or not _identifier(i['id']) or not isinstance(i['digest'], str) or
             _HEX.fullmatch(i['digest']) is None or type(i['bytes']) is not int or not 1 <= i['bytes'] <= MAX_ITEM_BYTES or
@@ -41,6 +63,28 @@ def validate_instructions(context: dict[str, Any]) -> None:
     events = [i['event_id'] for i in (*records, *queue) if i['event_id'] is not None]
     if any(len({i[k] for i in records}) != len(records) for k in ('id', 'digest')) or len(set(events)) != len(events):
         raise ValueError('duplicate instruction identity')
+    return records
+
+
+def read_instructions(root: Path, route: dict[str, Any]) -> list[dict[str, Any]]:
+    """Read the route's instruction file; a missing file is an empty record, a damaged one is a refusal."""
+    path = instruction_path(root, route)
+    try:
+        descriptor = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | getattr(os, 'O_CLOEXEC', 0))
+    except FileNotFoundError:
+        return []
+    except OSError as exc:
+        raise ValueError('instruction records are unreadable') from exc
+    with os.fdopen(descriptor, 'rb') as stream:
+        info = os.fstat(stream.fileno())
+        raw = stream.read(MAX_DOCUMENT_BYTES + 1)
+    if not stat.S_ISREG(info.st_mode) or len(raw) > MAX_DOCUMENT_BYTES:
+        raise ValueError('instruction records are unreadable')
+    try:
+        document = json.loads(raw.decode('utf-8'))
+    except (UnicodeDecodeError, ValueError) as exc:
+        raise ValueError('instruction records are corrupted') from exc
+    return validate_instructions(document, route)
 
 
 def _text(value: Any, maximum: int = 4096) -> bool:

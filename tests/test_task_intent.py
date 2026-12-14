@@ -379,10 +379,12 @@ class TaskIntentTests(unittest.TestCase):
             self.assertIsNone(current['context']['rejected'])
             self.assertEqual(current['context']['revision'], before['context']['revision'])
             self.assertEqual(write_scope_gaps(root, current), [])
-            self.assertEqual(len(current['context']['instructions']), 1)
+            from getzilla import task_intent
+            self.assertEqual(len(task_intent.read_instructions(root, current)), 1)
 
     def test_recognized_instruction_is_kept_as_its_own_route_record_and_is_idempotent_by_digest(self):
         import hashlib
+        from getzilla import task_intent
         with project_copy(git=True) as root:
             route = self.task(root)
             text = f"{route['change_id']}: also run the existing tests for B and report the result."
@@ -390,7 +392,8 @@ class TaskIntentTests(unittest.TestCase):
             first = continuity.submit(root, text, 'intent-owner', event_id='instruction-1')
             self.assertEqual(first['context']['pending'], [])
             self.assertEqual(first['context']['revision'], route['context']['revision'])
-            record, = first['context']['instructions']
+            self.assertNotIn('instructions', first['context'])
+            record, = task_intent.read_instructions(root, first)
             self.assertEqual(set(record), {'id', 'digest', 'bytes', 'at', 'event_id', 'acknowledged_in_scope'})
             self.assertEqual(record['digest'], hashlib.sha256(raw).hexdigest())
             self.assertEqual(record['bytes'], len(raw))
@@ -398,62 +401,82 @@ class TaskIntentTests(unittest.TestCase):
             self.assertIs(record['acknowledged_in_scope'], True)
             self.assertNotIn(text, json.dumps(record))
             again = continuity.submit(root, text, 'intent-owner', event_id='instruction-2')
-            self.assertEqual(again['context']['instructions'], [record])
+            self.assertEqual(task_intent.read_instructions(root, again), [record])
             self.assertEqual(again['state_revision'], first['state_revision'])
             other = continuity.submit(root, f"{route['change_id']}: also report the elapsed time.", 'intent-owner')
-            self.assertEqual(len(other['context']['instructions']), 2)
+            self.assertEqual(len(task_intent.read_instructions(root, other)), 2)
             self.assertEqual(other['context']['pending'], [])
-            self.assertEqual(state.get_active_route(root)['context']['instructions'], other['context']['instructions'])
+            self.assertEqual(state.get_active_route(root)['context'], other['context'])
 
-    def test_malformed_instruction_record_is_refused(self):
+    def test_corrupted_or_foreign_instruction_file_is_refused_and_not_recreated(self):
+        import stat as stat_module
+        from getzilla import task_intent
         with project_copy(git=True) as root:
             route = self.task(root)
-            current = continuity.submit(root, f"{route['change_id']}: run the existing tests for A.", 'intent-owner')
-            for broken in ({**current['context']['instructions'][0], 'text': 'x'},
-                           {**current['context']['instructions'][0], 'acknowledged_in_scope': 'yes'},
-                           {**current['context']['instructions'][0], 'digest': 'abc'}):
-                tampered = copy.deepcopy(current)
-                tampered['context']['instructions'] = [broken]
+            change_id = route['change_id']
+            current = continuity.submit(root, f"{change_id}: run the existing tests for A.", 'intent-owner', event_id='one')
+            path = task_intent.instruction_path(root, current)
+            self.assertEqual(stat_module.S_IMODE(path.stat().st_mode), 0o600)
+            record, = task_intent.read_instructions(root, current)
+            original = json.loads(path.read_bytes())
+
+            def stored(instructions, **changes):
+                path.write_text(json.dumps({**original, **changes, 'instructions': instructions}), encoding='utf-8')
+
+            for broken in ({**record, 'text': 'x'}, {**record, 'acknowledged_in_scope': 'yes'}, {**record, 'digest': 'abc'}):
+                stored([broken])
                 with self.assertRaises(ValueError):
-                    continuity.validate_route(root, tampered)
+                    task_intent.read_instructions(root, current)
+            for changes in ({'route_id': '000000000000'}, {'authority_epoch': 1}, {'version': 2}):
+                stored(original['instructions'], **changes)
+                with self.assertRaises(ValueError):
+                    task_intent.read_instructions(root, current)
+            path.write_bytes(b'{not json')
+            with self.assertRaises(ValueError):
+                task_intent.read_instructions(root, current)
+            # A damaged file is never replaced silently by a later instruction.
+            with self.assertRaises(ValueError):
+                continuity.submit(root, f"{change_id}: report the elapsed time.", 'intent-owner')
+            self.assertEqual(path.read_bytes(), b'{not json')
 
     def test_instruction_records_keep_their_size_bound_and_unique_ids(self):
+        from getzilla import task_intent
         with project_copy(git=True) as root:
             route = self.task(root)
-            continuity.submit(root, f"{route['change_id']}: run the existing tests for A.", 'intent-owner', event_id='one')
-            current = continuity.submit(root, f"{route['change_id']}: report the result of the tests for A.", 'intent-owner', event_id='two')
-            first, second = current['context']['instructions']
-            continuity.validate_route(root, current)
-            for broken in ([{**first, 'bytes': continuity.MAX_ITEM_BYTES + 1}], [first, {**second, 'id': first['id']}],
-                       [first, {**second, 'event_id': first['event_id']}]):
-                tampered = copy.deepcopy(current)
-                tampered['context']['instructions'] = broken
-                with self.assertRaises(ValueError):
-                    continuity.validate_route(root, tampered)
+            change_id = route['change_id']
+            continuity.submit(root, f"{change_id}: run the existing tests for A.", 'intent-owner', event_id='one')
+            current = continuity.submit(root, f"{change_id}: report the result of the tests for A.", 'intent-owner', event_id='two')
+            path = task_intent.instruction_path(root, current)
+            original = json.loads(path.read_bytes())
+            first, second = original['instructions']
+            for broken in ([{**first, 'bytes': task_intent.MAX_ITEM_BYTES + 1}], [first, {**second, 'id': first['id']}],
+                           [first, {**second, 'event_id': first['event_id']}], [first] * (task_intent.MAX_INSTRUCTIONS + 1)):
+                with self.subTest(count=len(broken)):
+                    path.write_text(json.dumps({**original, 'instructions': broken}), encoding='utf-8')
+                    with self.assertRaises(ValueError):
+                        task_intent.read_instructions(root, current)
 
-    def test_local_evidence_projection_carries_recorded_instructions_and_refuses_tampered_ones(self):
-        from getzilla import ci_evidence
+    def test_local_evidence_projection_carries_no_instruction_records(self):
+        from getzilla import ci_evidence, task_intent
         with project_copy(git=True) as root:
             route = self.task(root)
             current = continuity.submit(root, f"{route['change_id']}: run the existing tests for A.", 'intent-owner', event_id='one')
-            projected = ci_evidence._legacy_route_projection(current)
-            self.assertEqual(projected['context']['instructions'], current['context']['instructions'])
-            tampered = copy.deepcopy(current)
-            tampered['context']['instructions'][0]['text'] = 'x'
-            with self.assertRaises(ValueError):
-                ci_evidence._legacy_route_projection(tampered)
+            self.assertEqual(len(task_intent.read_instructions(root, current)), 1)
+            self.assertNotIn('instructions', ci_evidence._legacy_route_projection(current)['context'])
 
-    def test_validate_route_refuses_an_event_id_reused_between_instructions_and_the_scope_queue(self):
+    def test_read_refuses_an_event_id_reused_between_instructions_and_the_scope_queue(self):
+        from getzilla import task_intent
         with project_copy(git=True) as root:
             route = self.task(root)
             change_id = route['change_id']
             continuity.submit(root, f"{change_id}: run the existing tests for A, not the rest.", 'intent-owner', event_id='queued')
             current = continuity.submit(root, f"{change_id}: run the existing tests for A.", 'intent-owner', event_id='recorded')
-            continuity.validate_route(root, current)
-            tampered = copy.deepcopy(current)
-            tampered['context']['instructions'][0]['event_id'] = 'queued'
+            path = task_intent.instruction_path(root, current)
+            document = json.loads(path.read_bytes())
+            document['instructions'][0]['event_id'] = 'queued'
+            path.write_text(json.dumps(document), encoding='utf-8')
             with self.assertRaises(ValueError):
-                continuity.validate_route(root, tampered)
+                task_intent.read_instructions(root, current)
 
     def test_instruction_that_adds_agents_is_still_an_amendment(self):
         from unittest import mock
@@ -485,6 +508,7 @@ class TaskIntentTests(unittest.TestCase):
                 continuity.submit(root, f"{change_id}: run the existing tests for A, without B.", 'intent-owner', event_id='shared-b')
 
     def test_negation_prohibition_or_objective_words_keep_an_instruction_an_amendment(self):
+        from getzilla.task_intent import read_instructions as read_records
         words = ('не', 'нельзя', 'без', 'убери', 'отмени', 'вместо', 'stop', "don't", 'instead', 'цель', 'objective', 'scope',
                  'no', 'not', 'without', 'cannot', "can't", "shouldn't", 'goal', 'aim', 'target', 'avoid', 'skip', 'exclude', 'remove',
                  'cancel', 'replace', 'ignore', 'нет', 'убрать', 'исключи', 'игнорируй', 'замени', 'удали', 'прекрати', 'отказаться')
@@ -496,12 +520,12 @@ class TaskIntentTests(unittest.TestCase):
                     with self.subTest(word=word):
                         current = continuity.submit(root, text, 'intent-owner', event_id=f'word-{index}')
                         self.assertIn(text, [item['text'] for item in current['context']['pending']])
-                        self.assertNotIn(hashlib_digest(text), [item['digest'] for item in current['context'].get('instructions', [])])
+                        self.assertNotIn(hashlib_digest(text), [item['digest'] for item in read_records(root, current)])
         with project_copy(git=True) as root:
             route = self.task(root)
             plain = f"{route['change_id']}: run the existing tests for A and report the result."
             current = continuity.submit(root, plain, 'intent-owner', event_id='plain')
-            self.assertEqual([item['digest'] for item in current['context']['instructions']], [hashlib_digest(plain)])
+            self.assertEqual([item['digest'] for item in read_records(root, current)], [hashlib_digest(plain)])
             self.assertNotIn(plain, [item['text'] for item in current['context']['pending']])
 
     def test_instruction_naming_the_package_but_widening_risk_is_still_an_amendment(self):
