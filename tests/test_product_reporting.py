@@ -330,3 +330,121 @@ class StoreCutWiringTests(TestCase):
                 attempts,
                 usage_observations=[observation(attempts[0].run.run_id, cost=-1)],
             ))
+class StoreCutPricingTests(TestCase):
+    """T15 store read, GZDEV-274 review 10997: the cut's priced flag is derived from the
+    recorded pricing of the cut's runs, never from the caller's word. A recorded closed
+    price table per observed digest prices the cut; the recorded zero-rate table of the
+    no-model writer profile prices the recorded zero; a subscription-style fact without
+    recorded pricing keeps the cut unpriced."""
+
+    def test_recorded_table_prices_the_cut(self):
+        from getzilla_factory.pricing import PriceTableV1, price_table_digest
+        from getzilla_factory.product_reporting import store_cut_priced
+
+        table = PriceTableV1(1, 1_000_000, 2_000_000, 0, 0, 0)
+        digest = price_table_digest(table)
+        self.assertTrue(store_cut_priced([digest], {digest: table.to_dict()}))
+
+    def test_fact_without_recorded_pricing_keeps_the_cut_unpriced(self):
+        from getzilla_factory.product_reporting import store_cut_priced
+
+        self.assertFalse(store_cut_priced(["2" * 64], {}))
+
+    def test_recorded_no_model_writer_profile_prices_the_recorded_zero(self):
+        from getzilla_factory.pricing import (
+            WRITER_WITHOUT_MODEL_PRICE_TABLE, price_table_digest,
+        )
+        from getzilla_factory.product_reporting import store_cut_priced
+
+        zero = price_table_digest(WRITER_WITHOUT_MODEL_PRICE_TABLE)
+        self.assertTrue(store_cut_priced([zero], {}))
+
+    def test_preimage_must_reproduce_the_recorded_digest(self):
+        from getzilla_factory.pricing import PriceTableV1, price_table_digest
+        from getzilla_factory.product_reporting import store_cut_priced
+
+        digest = price_table_digest(PriceTableV1(1, 1, 1, 1, 1, 1))
+        self.assertFalse(store_cut_priced(
+            [digest], {digest: PriceTableV1(1, 2, 2, 2, 2, 2).to_dict()},
+        ))
+        self.assertFalse(store_cut_priced([digest], {digest: {"schema_version": 1}}))
+
+    def test_one_unpriced_fact_keeps_the_whole_cut_unpriced(self):
+        from getzilla_factory.pricing import PriceTableV1, price_table_digest
+        from getzilla_factory.product_reporting import store_cut_priced
+
+        table = PriceTableV1(1, 1_000_000, 2_000_000, 0, 0, 0)
+        digest = price_table_digest(table)
+        self.assertFalse(store_cut_priced([digest, "2" * 64], {digest: table.to_dict()}))
+
+    def test_unobserved_cut_records_no_pricing(self):
+        from getzilla_factory.product_reporting import store_cut_priced
+
+        self.assertFalse(store_cut_priced([], {}))
+
+
+class ProductStatusServiceTests(TestCase):
+    """T15 store read: the status surface authorizes exactly like the neighbor report -
+    the task:read scope for the actor and for the product repository, and only the
+    configured root - and serves the readable summary of the one store cut."""
+
+    def cut(self):
+        return {
+            "lifecycle": lifecycle("observing", "degraded", "release-1"),
+            "attempts": history(RunStatus.FAILED, RunStatus.COMPLETED),
+            "attempts_complete": True,
+            "priced": False,
+            "usage_observations": [],
+        }
+
+    def service(self, cut, scope=("owner/repository", "root-task", "fixture-target", ())):
+        from getzilla_factory.service import FactoryService
+
+        class RecordingStore:
+            def __init__(self):
+                self.calls = []
+
+            def product_store_cut(self, root, repository, target):
+                self.calls.append((root, repository, target))
+                return cut
+
+        store = RecordingStore()
+        return FactoryService(store, product_scope=scope), store
+
+    def reader(self, repository="owner/repository", scopes=("task:read",)):
+        from getzilla_factory.models import Actor
+
+        return Actor("reader", "operator", frozenset(scopes), frozenset({repository}))
+
+    def test_serves_the_summary_of_the_store_cut_for_the_configured_root(self):
+        from getzilla_factory.product_reporting import (
+            build_product_report_from_store_cut, product_status_summary,
+        )
+
+        service, store = self.service(self.cut())
+        summary = service.product_status("root-task", actor=self.reader())
+        self.assertEqual(
+            summary, product_status_summary(build_product_report_from_store_cut(self.cut())),
+        )
+        self.assertEqual(store.calls, [("root-task", "owner/repository", "fixture-target")])
+
+    def test_requires_the_read_scope_of_the_product_repository(self):
+        from getzilla_factory.service import AuthorizationError
+
+        service, store = self.service(self.cut())
+        with self.assertRaises(AuthorizationError):
+            service.product_status("root-task", actor=self.reader(scopes=()))
+        with self.assertRaises(AuthorizationError):
+            service.product_status("root-task", actor=self.reader("owner/other"))
+        self.assertEqual(store.calls, [])
+
+    def test_answers_only_for_the_configured_root(self):
+        from getzilla_factory.service import FactoryService
+
+        service, store = self.service(self.cut())
+        with self.assertRaises(KeyError):
+            service.product_status("other-task", actor=self.reader())
+        self.assertEqual(store.calls, [])
+        plain = FactoryService(object())
+        with self.assertRaises(KeyError):
+            plain.product_status("root-task", actor=self.reader())
