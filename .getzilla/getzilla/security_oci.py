@@ -40,6 +40,11 @@ LIMITS = {'max_images': 512, 'max_compressed_bytes': 512 * 1024 * 1024,
           'max_manifest_bytes': 16 * 1024 * 1024, 'max_layers': 10000, 'deadline_seconds': 900}
 _MAX_TAR_ENTRIES = 100000
 _MEASUREMENT_CEILING = 1_000_000
+# The worker fault line is nested into the fault line of the supervisor; both share
+# one 4096-byte IPC bound with the rest of the fault. The measurement keeps a fixed
+# share of it and carries no layer content.
+_MEASUREMENT_BYTES = 2048
+_MEASUREMENT_KEYS = frozenset({'status', 'prior', 'images', 'omitted'})
 
 
 def active_limits():
@@ -83,14 +88,17 @@ def _bound_detail(value):
         base = _bound_detail({k: v for k, v in value.items() if k != 'entry_measurement'})
         observation = value['entry_measurement']
         if (base['dimension'] != 'entries' or type(observation) is not dict
-                or set(observation) != {'status', 'prior', 'images'}
+                or set(observation) != _MEASUREMENT_KEYS
                 or observation['status'] not in ('complete', 'partial')
-                or type(observation['prior']) is not int or not 0 <= observation['prior'] <= _MAX_TAR_ENTRIES):
+                or type(observation['prior']) is not int or not 0 <= observation['prior'] <= _MAX_TAR_ENTRIES
+                or type(observation['omitted']) is not int or not 0 <= observation['omitted'] <= LIMITS['max_images']
+                or len(canonical(observation)) > _MEASUREMENT_BYTES):
             raise OCIError('Invalid OCI entry measurement')
         rows = observation['images']
-        if (type(rows) is not list or not 1 <= len(rows) <= 16
+        if (type(rows) is not list or not 1 <= len(rows) <= LIMITS['max_images']
+                or len(rows) + observation['omitted'] > LIMITS['max_images']
                 or any(type(row) is not list or len(row) != 3 or type(row[0]) is not str
-                       or not re.fullmatch(r'python|postgres|docker|other|build-[0-9a-f]{64}', row[0])
+                       or not re.fullmatch(r'python|postgres|docker|other|build-[0-9a-f]{16}', row[0])
                        or type(row[1]) is not str
                        or not re.fullmatch(r'sha256:[0-9a-f]{64}', row[1])
                        or type(row[2]) is not int or row[2] < 0 for row in rows)
@@ -171,6 +179,8 @@ class _Budget:
             self._guard = self._native._GUARD
         self.entry_measurement = None
         self.entry_refusal = None
+        # The complete per-image measurement of the last import; a diagnostic, never authority.
+        self.entry_report = None
         self.image_ordinal = -1
         self._layer_facts = {}
         self._component_proof_bytes = 0
@@ -215,29 +225,52 @@ class _Budget:
         self.totals[key] += size
 
 
+def _bounded_observation(observation):
+    """The share of the fault line for the measurement.
+
+    Rows that carry no entry are omitted first. A row that carries entries is never dropped:
+    the sum of the rows must stay above the crossed limit. When even that does not fit,
+    the fault carries no measurement instead of an invalid one.
+    """
+    rows = observation['images']
+    kept = [row for row in rows if row[2]]
+    result = dict(observation, images=kept, omitted=len(rows) - len(kept))
+    return result if len(canonical(result)) <= _MEASUREMENT_BYTES else None
+
+
 @contextmanager
 def _measure_import_entries(budget, records, enabled):
     # Only the original producer catalog opts in. A crossed admission limit
     # is latched and raised before the caller can receive any verified images.
-    if not enabled or len(records) > 16:
-        yield
+    # The report needs every image: the catalog bound is the profile bound.
+    if not enabled or not 1 <= len(records) <= LIMITS['max_images']:
+        yield None
         return
     rows = []
     for record in records:
         name, digest = record['reference'].rsplit('@', 1)
         name = name.removeprefix('getzilla.local/').split(':', 1)[0]
-        label = name if re.fullmatch(r'python|postgres|docker|build-[0-9a-f]{64}', name) else 'other'
+        if re.fullmatch(r'build-[0-9a-f]{64}', name):
+            name = name[:22]  # the recipe prefix; the digest column keeps the full identity
+        label = name if re.fullmatch(r'python|postgres|docker|build-[0-9a-f]{16}', name) else 'other'
         rows.append([label, digest, 0])
-    observation = dict(status='partial', prior=budget.totals['entries'], images=rows)
+    observation = dict(status='partial', prior=budget.totals['entries'], images=rows, omitted=0)
     budget.entry_measurement = observation
     try:
-        yield
+        yield observation
         observation['status'] = 'complete'
     finally:
         refusal = budget.entry_refusal
         budget.entry_refusal = budget.entry_measurement = None
         if refusal is not None:
-            raise OCIError(str(refusal), detail=dict(refusal.detail, entry_measurement=observation)) from refusal
+            detail = dict(refusal.detail)
+            bounded = _bounded_observation(observation)
+            if bounded is not None:
+                detail['entry_measurement'] = bounded
+            raise OCIError(str(refusal), detail=detail) from refusal
+        if observation['status'] == 'complete':
+            # A complete measurement travels with the worker result, never with a fault.
+            budget.entry_report = dict(observation)
 
 
 class _Root:

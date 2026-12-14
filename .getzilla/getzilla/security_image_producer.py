@@ -185,6 +185,17 @@ def _choice_name(expression):
     return match[1] if match else None
 
 
+def _with_entry_measurement(report, measurement):
+    """Attach the per-image TAR entry measurement to the worker report.
+
+    The measurement is a diagnostic of image size. It grants no profile authority and
+    changes no limit.
+    """
+    if measurement is None or type(report) is not dict:
+        return report
+    return dict(report, image_entry_measurement=measurement)
+
+
 @contextmanager
 def produce(root, source, run, volume, builder):
     """Acquire actual source graphs and build four recipes covering five uses."""
@@ -295,7 +306,8 @@ def produce(root, source, run, volume, builder):
             images={image.reference:image for image in imported})
         try:
             require_builds(declared, source, run)
-            yield selection, catalog
+            # The entry measurement belongs to this job and this catalog only.
+            yield selection, catalog, shared_budget.entry_report
         finally:
             authority._LIVE = None
 
@@ -399,7 +411,7 @@ def _pipeline(request, volume, builder):
     with tempfile.TemporaryDirectory(prefix='source-', dir=volume) as directory:
         source = cli.source_binding(root, cli.TRUSTED_ROOT, Path(directory))
         cli.validate_selection_authority(source, request['run'])
-        with produce(root, source, request['run'], volume, builder) as (selection, catalog):
+        with produce(root, source, request['run'], volume, builder) as (selection, catalog, entry_measurement):
             selection_path, catalog_path = volume / 'selection.json', volume / 'catalog.json'
             _write(volume, selection_path.name, canonical(selection))
             _write(volume, catalog_path.name, canonical(catalog))
@@ -422,7 +434,8 @@ def _pipeline(request, volume, builder):
                 if preparation.get('status') != 'prepared':
                     raise BackendUnavailable('input preparation did not meet existing obligations')
             _event('evaluate')
-            report = cli.evaluate(root, database, artifacts, tools, profile=profile, **options)
+            report = _with_entry_measurement(
+                cli.evaluate(root, database, artifacts, tools, profile=profile, **options), entry_measurement)
             cli._atomic(Path(request['report']), canonical(report))
             # Both reports retain UNVERIFIED/fail when ordinary obligations fail.
             # Build completion never changes scanner/finalizer outcome.

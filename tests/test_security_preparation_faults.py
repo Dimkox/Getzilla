@@ -159,7 +159,7 @@ class PreparationFaultControls(unittest.TestCase):
             report=str(self.root/'report'), run={})
         @contextmanager
         def produce(*arguments):
-            yield {}, {}
+            yield {}, {}, None
         def atomic(path, raw):
             if path.name == 'preparation':
                 raise error
