@@ -251,10 +251,11 @@ class _EntryJob:
         self.totals = budget.totals
         self.images = {}
         self.stages = {}
+        self.status = 'complete'
         self.refusal = None
 
     def report(self):
-        return dict(status='complete', prior=0, images=list(self.images.values()), omitted=0,
+        return dict(status=self.status, prior=0, images=list(self.images.values()), omitted=0,
                     stages=dict(self.stages))
 
 
@@ -317,6 +318,9 @@ def _measure_import_entries(budget, records, enabled, stage='import'):
         refusal = budget.entry_refusal
         budget.entry_refusal = budget.entry_measurement = None
         if job is not None:
+            # A scanner may catch an interrupted import. Later imports cannot complete its measurement.
+            if observation['status'] == 'partial':
+                job.status = 'partial'
             job.stages[stage] += totals['entries'] - observation['prior']
             for record, row in zip(records, rows):
                 summary = job.images.setdefault(record['reference'], [row[0], row[1], 0])
@@ -328,7 +332,7 @@ def _measure_import_entries(budget, records, enabled, stage='import'):
                 # Ordinals and the 512-row bound apply to this import. Earlier imports
                 # contribute to prior and stages, even for a full catalog plus observer.
                 crossing = rows[detail['image_ordinal']]
-                observation.update(stages=dict(job.stages), stage=stage, omitted_entries=0)
+                observation.update(status=job.status, stages=dict(job.stages), stage=stage, omitted_entries=0)
             bounded = _bounded_observation(observation, crossing)
             if bounded is not None:
                 detail['entry_measurement'] = bounded

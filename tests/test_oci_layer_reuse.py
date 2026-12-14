@@ -369,6 +369,10 @@ class LayerReuseControls(unittest.TestCase):
                 oci.read_members(image, ["owned"])
             with self.assertRaises(oci.OCIError):
                 oci.observe_final_files(image, lambda name: True)
+            held.write_bytes(original)
+            for size in (len(original) - 1, len(original) + 1):
+                with self.subTest(size=size), self.assertRaisesRegex(oci.OCIError, "descriptor size"):
+                    oci._layer(held, oci.GZIP, expected, budget, descriptor_size=size)
             self.assertEqual(budget.totals["entries"], 1)
 
     def test_job_index_keeps_links_and_streams_across_pax_offsets(self):
@@ -392,6 +396,39 @@ class LayerReuseControls(unittest.TestCase):
         })
         self.assertEqual(report["prior"], 0)
         self.assertEqual(sum(row[2] for row in report["images"]), 1)
+
+    def scan_conflicting_diff_id(self):
+        catalog, inventory, profile = self.world("diffid", name="distinct")
+        path = self.root / "conflict.json"
+        path.write_bytes(oci.canonical(catalog))
+        self.scan(path, inventory, profile).assert_not_called()
+
+    def test_job_partial_scan_survives_successful_reimport(self):
+        world = self.world()
+        with self.producer_job(world) as (budget, *_):
+            self.scan_conflicting_diff_id()
+            with oci.import_layouts(*world, self.root) as images:
+                self.assertEqual(len(images), 2)
+        report = budget.entry_report
+        self.assertEqual(report["status"], "partial")
+        self.assertEqual(report["stages"]["evaluate"], 1)
+        self.assertEqual(report["stages"]["reimport"], 0)
+        self.assertEqual(sum(row[2] for row in report["images"]), 2)
+
+    def test_job_partial_scan_survives_later_bounded_refusal(self):
+        with self.assertRaises(oci.OCIError) as caught, self.producer_job(self.world()) as (budget, _, catalog, _):
+            self.scan_conflicting_diff_id()
+            with oci._measure_import_entries(budget, catalog["records"], True):
+                budget.image_ordinal = 0
+                while budget.totals["entries"] <= 100000:
+                    budget.charge("entries", 1, phase="tar-entries")
+        detail = oci.bound_fault(caught.exception)
+        self.assertEqual(detail["attempted"], 100001)
+        measurement = detail["entry_measurement"]
+        self.assertEqual(measurement["status"], "partial")
+        self.assertEqual(measurement["stages"]["evaluate"], 1)
+        self.assertEqual(sum(measurement["stages"].values()), 100001)
+        self.assertLessEqual(len(oci.canonical(measurement)), 2048)
 
     def test_job_base_refusal_has_bounded_measurement_before_yield(self):
         from tests.test_security_oci_entry_measurement import supervisor_fault
