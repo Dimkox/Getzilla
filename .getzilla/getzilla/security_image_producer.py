@@ -306,8 +306,10 @@ def produce(root, source, run, volume, builder):
             images={image.reference:image for image in imported})
         try:
             require_builds(declared, source, run)
-            # The entry measurement belongs to this job and this catalog only.
-            yield selection, catalog, shared_budget.entry_report
+            # The third value is the live observation of this job and this catalog only.
+            # It is complete after the import context exits, so the caller reads it
+            # after this producer has exited.
+            yield selection, catalog, shared_budget.entry_measurement
         finally:
             authority._LIVE = None
 
@@ -411,6 +413,7 @@ def _pipeline(request, volume, builder):
     with tempfile.TemporaryDirectory(prefix='source-', dir=volume) as directory:
         source = cli.source_binding(root, cli.TRUSTED_ROOT, Path(directory))
         cli.validate_selection_authority(source, request['run'])
+        report = None
         with produce(root, source, request['run'], volume, builder) as (selection, catalog, entry_measurement):
             selection_path, catalog_path = volume / 'selection.json', volume / 'catalog.json'
             _write(volume, selection_path.name, canonical(selection))
@@ -434,12 +437,13 @@ def _pipeline(request, volume, builder):
                 if preparation.get('status') != 'prepared':
                     raise BackendUnavailable('input preparation did not meet existing obligations')
             _event('evaluate')
-            report = _with_entry_measurement(
-                cli.evaluate(root, database, artifacts, tools, profile=profile, **options), entry_measurement)
-            cli._atomic(Path(request['report']), canonical(report))
-            # Both reports retain UNVERIFIED/fail when ordinary obligations fail.
-            # Build completion never changes scanner/finalizer outcome.
-            return report
+            report = cli.evaluate(root, database, artifacts, tools, profile=profile, **options)
+        # Read the measurement here: the import context completes it on exit.
+        # Both reports retain UNVERIFIED/fail when ordinary obligations fail.
+        # Build completion never changes scanner/finalizer outcome.
+        report = _with_entry_measurement(report, entry_measurement)
+        cli._atomic(Path(request['report']), canonical(report))
+        return report
 
 
 def _worker():

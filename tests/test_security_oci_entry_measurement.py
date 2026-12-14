@@ -1,8 +1,11 @@
 """Per-image TAR entry measurement reaches the report; the limit itself is not touched."""
-from contextlib import ExitStack
+from contextlib import ExitStack, contextmanager
 from pathlib import Path
+import io
+import json
 import sys
 import unittest
+from contextlib import redirect_stdout
 from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -146,6 +149,54 @@ class EntryMeasurementTests(unittest.TestCase):
             self.assertIsNone(observation)
             charge(value, 0, 3)
         self.assertIsNone(value.entry_report)
+
+    def test_complete_measurement_is_the_observation_after_the_import_exits(self):
+        value = budget()
+        with oci._measure_import_entries(value, records(3), True) as observation:
+            self.assertEqual(observation['status'], 'partial')
+            charge(value, 1, 4)
+            self.assertIsNone(value.entry_report)
+        # The caller of the producer reads the third value after the producer exited.
+        self.assertEqual(value.entry_report, observation)
+        self.assertEqual(observation['status'], 'complete')
+        self.assertEqual([row[2] for row in observation['images']], [0, 4, 0])
+
+    def test_pipeline_report_carries_the_complete_measurement(self):
+        # The producer yields an observation that is complete only after its exit.
+        observation = dict(status='partial', prior=0, omitted=0, images=[['postgres', 'sha256:' + 'a' * 64, 0]])
+
+        @contextmanager
+        def produce(*arguments):
+            try:
+                yield {}, {}, observation
+            finally:
+                observation['status'] = 'complete'
+                observation['images'][0][2] = 12
+
+        written = {}
+
+        def atomic(path, raw):
+            written[Path(path).name] = json.loads(raw)
+
+        request = dict(root=str(ROOT), database=str(ROOT / 'db'), artifacts=str(ROOT / 'artifacts'),
+                       tools=str(ROOT / 'tools'), profile=str(ROOT / 'profile'),
+                       preparation=str(ROOT / 'preparation'), report=str(ROOT / 'report.json'), run={})
+        evaluated = {'kind': 'image-kernel-control', 'status': 'fail', 'qualification': 'UNVERIFIED'}
+        with mock.patch.object(producer, 'produce', produce), \
+                mock.patch.object(producer, '_pipeline_tools', return_value=ROOT / 'tools'), \
+                mock.patch('getzilla.security_python_target.observe_target', return_value='descriptor'), \
+                mock.patch.object(cli, 'source_binding', return_value={}), \
+                mock.patch.object(cli, 'validate_selection_authority'), \
+                mock.patch('getzilla.security_license_scope.activate', return_value={}), \
+                mock.patch.object(cli, 'prepare_inputs', side_effect=[{}, {'status': 'prepared'}]), \
+                mock.patch.object(cli, 'evaluate', return_value=evaluated), \
+                mock.patch.object(cli, '_atomic', side_effect=atomic), \
+                mock.patch.object(producer, '_write'), redirect_stdout(io.StringIO()):
+            report = producer._pipeline(request, ROOT, object())
+        complete = dict(observation)
+        self.assertEqual(written['report.json'], dict(evaluated, image_entry_measurement=complete))
+        self.assertEqual(report, written['report.json'])
+        self.assertEqual((complete['status'], complete['images'][0][2]), ('complete', 12))
 
     def test_the_worker_report_carries_the_measurement_and_grants_nothing_else(self):
         # No module state: two jobs cannot see the measurement of each other.
