@@ -248,16 +248,22 @@ class CiEvidenceTests(unittest.TestCase):
             (package / 'state.json').write_text('{"status":"reviewing"}')
             (package / 'human-gates.json').write_text('not portable authority')
             (package / 'evidence/code-review.md').write_text('review')
+            # Owner instruction records of the package are evidence like any other analysis file.
+            from getzilla import task_intent
+            (package / 'evidence/analysis-instructions.md').write_bytes(task_intent.encode_instructions(
+                {'version': 1, 'route_id': 'test', 'authority_epoch': 1, 'change_id': 'test', 'instructions': []},
+                package / 'evidence/analysis-instructions.md'))
             (runtime / 'approvals.json').write_text('private grant')
             output = runtime / 'exports/test.zip'
             self.admit_private_fixture(root)
             export_local_evidence(root, output)
             with zipfile.ZipFile(output) as archive:
-                self.assertEqual(set(archive.namelist()), {'manifest.json', 'route.json', 'change/state.json', 'change/evidence/code-review.md'})
+                self.assertEqual(set(archive.namelist()), {'manifest.json', 'route.json', 'change/state.json', 'change/evidence/code-review.md',
+                                                   'change/evidence/analysis-instructions.md'})
                 manifest = json.loads(archive.read('manifest.json'))
                 self.assertEqual(manifest['head'], git(root, 'rev-parse', 'HEAD'))
                 self.assertEqual(manifest['route_id'], 'test')
-                self.assertEqual(len(manifest['files']), 3)
+                self.assertEqual(len(manifest['files']), 4)
 
     def test_ci_export_refuses_existing_directory_with_unselected_files(self):
         from getzilla.ci_evidence import export_evidence

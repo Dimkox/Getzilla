@@ -275,8 +275,6 @@ def _export_local_evidence(root: Path, output: Path, anchor) -> None:
                     candidates.append((Path(expected), f'receipts/reports/{digest}.json'))
     candidates.extend([(Path('.getzilla/runtime/startup-capacity.json'), 'startup-capacity.json'),
                        (Path('.getzilla/runtime/evidence/verification.json'), 'verification.json')])
-    instructions_file = '.getzilla/runtime/instructions/' + route_id + '.json'
-    candidates.append((Path(instructions_file), 'instructions.json'))
     entries, total = [], 0
     journal_report = None
     for relative, destination in candidates:

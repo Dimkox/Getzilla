@@ -17,6 +17,16 @@ from getzilla.policy import evaluate_pre_tool
 from getzilla.spec import dump_canonical_spec, load_spec
 
 
+def load_records(path):
+    from getzilla import task_intent
+    return task_intent.decode_instructions(path.read_bytes(), path)
+
+
+def store_records(path, document):
+    from getzilla import task_intent
+    path.write_bytes(task_intent.encode_instructions(document, path))
+
+
 def hashlib_digest(text):
     return hashlib.sha256(text.encode('utf-8')).hexdigest()
 
@@ -418,10 +428,10 @@ class TaskIntentTests(unittest.TestCase):
             path = task_intent.instruction_path(root, current)
             self.assertEqual(stat_module.S_IMODE(path.stat().st_mode), 0o600)
             record, = task_intent.read_instructions(root, current)
-            original = json.loads(path.read_bytes())
+            original = load_records(path)
 
             def stored(instructions, **changes):
-                path.write_text(json.dumps({**original, **changes, 'instructions': instructions}), encoding='utf-8')
+                store_records(path, {**original, **changes, 'instructions': instructions})
 
             for broken in ({**record, 'text': 'x'}, {**record, 'acknowledged_in_scope': 'yes'}, {**record, 'digest': 'abc'}):
                 stored([broken])
@@ -438,6 +448,8 @@ class TaskIntentTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 continuity.submit(root, f"{change_id}: report the elapsed time.", 'intent-owner')
             self.assertEqual(path.read_bytes(), b'{not json')
+            self.assertEqual(original['change_id'], change_id)
+            self.assertTrue(path.name == 'analysis-instructions.md' and path.parent == root / state.get_active_change(root)['path'] / 'evidence')
 
     def test_instruction_records_keep_their_size_bound_and_unique_ids(self):
         from getzilla import task_intent
@@ -447,14 +459,69 @@ class TaskIntentTests(unittest.TestCase):
             continuity.submit(root, f"{change_id}: run the existing tests for A.", 'intent-owner', event_id='one')
             current = continuity.submit(root, f"{change_id}: report the result of the tests for A.", 'intent-owner', event_id='two')
             path = task_intent.instruction_path(root, current)
-            original = json.loads(path.read_bytes())
+            original = load_records(path)
             first, second = original['instructions']
             for broken in ([{**first, 'bytes': task_intent.MAX_ITEM_BYTES + 1}], [first, {**second, 'id': first['id']}],
                            [first, {**second, 'event_id': first['event_id']}], [first] * (task_intent.MAX_INSTRUCTIONS + 1)):
                 with self.subTest(count=len(broken)):
-                    path.write_text(json.dumps({**original, 'instructions': broken}), encoding='utf-8')
+                    store_records(path, {**original, 'instructions': broken})
                     with self.assertRaises(ValueError):
                         task_intent.read_instructions(root, current)
+
+    def test_instruction_records_without_a_package_stay_in_the_route_file(self):
+        import stat as stat_module
+        from getzilla import continuity_authoring, task_intent
+        with project_copy(git=True) as root:
+            state.bind_session('intent-owner')
+            route = continuity.submit(root, 'Fix a typo in README documentation.', 'intent-owner', new_task=True)
+            self.assertIsNone(route.get('change_id'))
+            path = task_intent.instruction_path(root, route)
+            self.assertEqual(path, task_intent.route_instruction_path(root, route))
+            record = {'id': 'instruction-plain', 'digest': 'a' * 64, 'bytes': 3, 'at': continuity.now_utc(),
+                      'event_id': 'plain-1', 'acknowledged_in_scope': True}
+            continuity_authoring._store_instructions(root, route, [record])
+            self.assertEqual(task_intent.read_instructions(root, route), [record])
+            self.assertEqual(stat_module.S_IMODE(path.stat().st_mode), 0o600)
+            document = load_records(path)
+            self.assertIsNone(document['change_id'])
+            self.assertEqual(document['route_id'], route['route_id'])
+            # A package document is foreign to a route without a package.
+            foreign = {**document, 'change_id': 'other'}
+            path.write_bytes(task_intent.encode_instructions(foreign, root / 'evidence/analysis-instructions.md'))
+            with self.assertRaises(ValueError):
+                task_intent.read_instructions(root, route)
+            store_records(path, document)
+            self.assertEqual(task_intent.read_instructions(root, route), [record])
+
+    def test_records_move_from_the_route_file_into_the_package_evidence_when_a_package_is_selected(self):
+        from getzilla import continuity_authoring, task_intent
+        with project_copy(git=True) as root:
+            state.bind_session('intent-owner')
+            continuity.submit(root, 'Fix a typo in README documentation.', 'intent-owner', new_task=True)
+            plain = state.get_active_route(root)
+            record = {'id': 'instruction-plain', 'digest': 'a' * 64, 'bytes': 3, 'at': continuity.now_utc(),
+                      'event_id': 'plain-1', 'acknowledged_in_scope': True}
+            continuity_authoring._store_instructions(root, plain, [record])
+            earlier = task_intent.route_instruction_path(root, plain)
+            start_change(root)
+            route = state.get_active_route(root)
+            self.assertEqual(route['route_id'], plain['route_id'])
+            current = task_intent.instruction_path(root, route)
+            self.assertNotEqual(current, earlier)
+            # Reading the current place does not move anything by itself.
+            self.assertEqual(task_intent.read_instructions(root, route), [])
+            self.assertEqual(continuity_authoring._instruction_records(root, route), [record])
+            self.assertFalse(earlier.exists())
+            self.assertEqual(load_records(current)['change_id'], route['change_id'])
+            self.assertEqual(task_intent.read_instructions(root, route), [record])
+            # A damaged earlier file stops the move and is left as it is.
+            continuity_authoring._store_instructions(root, {**route, 'change_id': None}, [record])
+            earlier.write_bytes(b'{not json')
+            current.unlink()
+            with self.assertRaises(ValueError):
+                continuity_authoring._instruction_records(root, route)
+            self.assertEqual(earlier.read_bytes(), b'{not json')
+            self.assertFalse(current.exists())
 
     def test_local_evidence_projection_carries_no_instruction_records(self):
         from getzilla import ci_evidence, task_intent
@@ -472,9 +539,9 @@ class TaskIntentTests(unittest.TestCase):
             continuity.submit(root, f"{change_id}: run the existing tests for A, not the rest.", 'intent-owner', event_id='queued')
             current = continuity.submit(root, f"{change_id}: run the existing tests for A.", 'intent-owner', event_id='recorded')
             path = task_intent.instruction_path(root, current)
-            document = json.loads(path.read_bytes())
+            document = load_records(path)
             document['instructions'][0]['event_id'] = 'queued'
-            path.write_text(json.dumps(document), encoding='utf-8')
+            store_records(path, document)
             with self.assertRaises(ValueError):
                 task_intent.read_instructions(root, current)
 

@@ -5,7 +5,6 @@ This module does not supply another store or change scope, epoch, grant or recei
 """
 from __future__ import annotations
 
-import json
 import os
 import re
 import secrets
@@ -94,12 +93,15 @@ def _store_instructions(root: Path, route: dict[str, Any], records: list[dict[st
         raise ValueError('linked instruction directory')
     directory.mkdir(mode=0o700, exist_ok=True)
     document = {'version': task_intent.INSTRUCTIONS_VERSION, 'route_id': route['route_id'],
-                'authority_epoch': route['authority_epoch'], 'instructions': records}
-    task_intent.validate_instructions(document, route)
+                'authority_epoch': route['authority_epoch'], 'change_id': route.get('change_id'),
+                'instructions': records}
+    document['change_id'] = route.get('change_id') if path.name == task_intent.INSTRUCTIONS_NAME else None
+    task_intent.validate_instructions(document, route, path)
+    body = task_intent.encode_instructions(document, path)
     descriptor, temporary = tempfile.mkstemp(dir=directory, prefix='.instructions-')
     try:
         with os.fdopen(descriptor, 'wb') as stream:
-            stream.write(json.dumps(document, sort_keys=True).encode('utf-8'))
+            stream.write(body)
             stream.flush()
             os.fsync(stream.fileno())
         os.chmod(temporary, 0o600)
@@ -114,13 +116,24 @@ def _store_instructions(root: Path, route: dict[str, Any], records: list[dict[st
         os.close(opened)
 
 
+def _instruction_records(root: Path, route: dict[str, Any]) -> list[dict[str, Any]]:
+    """Read the current records; a route that later got a package moves its records into the package evidence once."""
+    from . import task_intent
+    current, earlier = task_intent.instruction_path(root, route), task_intent.route_instruction_path(root, route)
+    if (current != earlier and not current.exists() and not current.is_symlink()
+            and (earlier.exists() or earlier.is_symlink())):
+        _store_instructions(root, route, task_intent.read_instructions(root, route, path=earlier))
+        earlier.unlink()
+    return task_intent.read_instructions(root, route)
+
+
 def _record_instruction(root: Path, route: dict[str, Any], text: str, event_id: str | None) -> dict[str, Any] | None:
     """Keep the recognized instruction as a closed digest record in the route's own file, never inside the scope queue."""
     from . import task_intent
     raw = text.encode('utf-8')
     value_digest = continuity.hashlib.sha256(raw).hexdigest()
     context = route['context']
-    records = task_intent.read_instructions(root, route)
+    records = _instruction_records(root, route)
     seen = [*records, *context['pending'], *((context.get('last_ack') or {}).get('acknowledged', []))]
     for item in [*seen, *([context['rejected']] if context['rejected'] else [])]:
         if item['digest'] == value_digest:
@@ -284,9 +297,8 @@ def submit(root: Path, text: str, session_id: str | None = None, *, new_task: bo
     raw = text.encode('utf-8')
     value_digest = continuity.hashlib.sha256(raw).hexdigest()
     context = route['context']
-    from . import task_intent
     replay = [*context['pending'], *((context.get('last_ack') or {}).get('acknowledged', [])),
-              *task_intent.read_instructions(root, route)]
+              *_instruction_records(root, route)]
     for item in replay:
         if event_id is not None and item.get('event_id') == event_id:
             if item.get('digest') != value_digest or item.get('bytes') != len(raw):
