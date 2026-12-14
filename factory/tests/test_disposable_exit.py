@@ -37,7 +37,8 @@ class LiveProducerSourceTests(unittest.TestCase):
             environment = controller.path
             owner.manifest = output / 'factory-resources.json'
             with patch.dict(runner.os.environ, {'GETZILLA_LIVE_BINDING': 'owned',
-                    'GETZILLA_LIVE_ARTIFACTS': raw, 'UV_PROJECT_ENVIRONMENT': str(environment)}), \
+                    'GETZILLA_LIVE_ARTIFACTS': raw, 'UV_PROJECT_ENVIRONMENT': str(environment),
+                    'GETZILLA_TEST_TIMEOUT': 'unlimited'}), \
                     patch.object(runner, 'read_document', return_value=binding), \
                     patch.object(runner, 'OwnedDocker', return_value=owner), \
                     patch.object(runner, '_postgres', side_effect=[
@@ -47,8 +48,11 @@ class LiveProducerSourceTests(unittest.TestCase):
                     patch.object(runner, 'acknowledge_cleanup'), patch.object(runner, 'seal_component'), \
                     patch.object(runner, '_run', side_effect=lambda command, **kwargs: commands.append((command, kwargs))), \
                     patch('subprocess.Popen', side_effect=AssertionError('unexpected native effect')):
-                os.environ.pop('GETZILLA_TEST_TIMEOUT', None)  # default budget, not the operator's
-                self.assertEqual(runner._live_main(), 0)
+                with patch.dict(os.environ):  # patch.dict restores the operator's budget after the run
+                    os.environ.pop('GETZILLA_TEST_TIMEOUT', None)  # the default budget, not the operator's
+                    self.assertEqual(runner._live_main(), 0)
+                # The operator's setting is back after the default-budget run.
+                self.assertEqual(os.environ['GETZILLA_TEST_TIMEOUT'], 'unlimited')
             self.assertEqual(len(commands), 4)
             self.assertEqual(controller.python,
                 environment / ('Scripts/python.exe' if runner.os.name == 'nt' else 'bin/python3'))
@@ -177,8 +181,9 @@ class DisposableExitTests(unittest.TestCase):
                 redirect_stdout(stdout),
                 redirect_stderr(stderr),
             ):
-                os.environ.pop('GETZILLA_TEST_TIMEOUT', None)  # default budget, not the operator's
-                yield SimpleNamespace(events=events, commands=commands, owner=owner, stdout=stdout, stderr=stderr)
+                with patch.dict(os.environ):  # patch.dict restores the operator's budget after the run
+                    os.environ.pop('GETZILLA_TEST_TIMEOUT', None)  # the default budget, not the operator's
+                    yield SimpleNamespace(events=events, commands=commands, owner=owner, stdout=stdout, stderr=stderr)
 
     def test_pass_is_emitted_only_after_both_finalizers_succeed(self):
         with self.harness() as run:

@@ -1764,6 +1764,9 @@ def _core_python_run(root: Path, mode: str, uses_pytest_runner: bool, results: l
             core, workers = None, -1
         if core is not None:
             requested_workers, workers = workers, core.workers
+            # A run result without the field comes from an older runner contract: the default budget.
+            budget = getattr(core, 'timeout', CORE_TEST_TIMEOUT)
+            reported_budget = 'unlimited' if budget is None else f'{budget}s'
             for name, process in [('python-unittest', core.tests), ('coverage', core.coverage)]:
                 if process is not None:
                     backend = core.versions.get('engine', 'pytest-xdist' if workers else 'unittest')
@@ -1796,7 +1799,7 @@ def _core_python_run(root: Path, mode: str, uses_pytest_runner: bool, results: l
                     results.append(CheckResult(
                         name, 'pass' if process.returncode == 0 and not cleanup_failed else 'fail',
                         f'{backend} workers={workers} exit={process.returncode} seconds={process.seconds:.3f} '
-                        f'source={selection.source} requested_workers={requested_workers} test_timeout={CORE_TEST_TIMEOUT}s',
+                        f'source={selection.source} requested_workers={requested_workers} test_timeout={reported_budget}',
                         command=reported_command, stdout=_core_output_excerpt(
                             process.stdout, failed=failed_output,
                             trusted=trusted, pytest_output=pytest_failure),
@@ -1810,7 +1813,7 @@ def _core_python_run(root: Path, mode: str, uses_pytest_runner: bool, results: l
                                   'default_worker_cap': DEFAULT_CORE_WORKER_CAP if selection.source == 'default' else None,
                                   'default_cpu_reserve': DEFAULT_CORE_CPU_RESERVE if selection.source == 'default' else None,
                                   'backend': backend,
-                                  'test_timeout_seconds': CORE_TEST_TIMEOUT,
+                                  'test_timeout_seconds': budget,
                                   'terminal_state': process.terminal_state,
                                   'stop': diagnostics.stop_details(process),
                                   **({'coverage_export_stop': diagnostics.stop_details(exported)} if exported is not None else {}),
