@@ -528,8 +528,8 @@ def main() -> int:
                 if state.get(str(number)) != line:
                     state[str(number)] = line
                     state[pending_key] = line
-                elif pending_key in state:
-                    # The confirmed outcome makes an older unsent line obsolete.
+                elif pending_key in state and state[pending_key] != line:
+                    # Only an older unsent refusal is obsolete; the result itself may still be undelivered.
                     state.pop(pending_key, None)
                 save_state(state)
                 if pending_key in state:
@@ -554,8 +554,8 @@ def main() -> int:
             if state.get(str(number)) != line:
                 state[str(number)] = line
                 state[pending_key] = line
-            elif pending_key in state:
-                # The confirmed outcome makes an older unsent line obsolete.
+            elif pending_key in state and state[pending_key] != line:
+                # Only an older unsent refusal is obsolete; the result itself may still be undelivered.
                 state.pop(pending_key, None)
             save_state(state)
             if pending_key in state:

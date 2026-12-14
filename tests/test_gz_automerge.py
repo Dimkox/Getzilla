@@ -616,6 +616,24 @@ class AutoMergeTest(unittest.TestCase):
                 self.notification.assert_not_called()
                 self.assertEqual({"1": line}, json.loads(self.state.read_text()))
 
+    def test_a_pending_line_equal_to_the_confirmed_result_is_still_delivered(self):
+        for merged, line in ((True, f"# 1: слит SHA {SHA}"), (False, "# 1: отказ state=closed")):
+            with self.subTest(merged=merged):
+                self.notification.reset_mock()
+                self.state.write_text(json.dumps({"1": line, "__merge_attempt__:1": {"sha": SHA},
+                                                  "__jira_pending__:1": line}))
+
+                def closed(path, method="GET", fields=None):
+                    response = API.github(self.api, path, method, fields)
+                    if isinstance(response, dict) and "head" in response:
+                        response.update(state="closed", merged=merged)
+                    return response
+
+                self.enterContext(patch.object(automerge, "gh_api", side_effect=closed))
+                self.assertIn(line, self.main("--execute", "--pr", "1"))
+                self.assertEqual([line], [call.args[0] for call in self.notification.call_args_list])
+                self.assertEqual({"1": line}, json.loads(self.state.read_text()))
+
     def test_a_closed_pr_refusal_equal_to_the_saved_result_is_not_sent_again(self):
         refusal = "# 1: отказ state=closed"
         self.state.write_text(json.dumps({"1": refusal, "__merge_attempt__:1": {"sha": SHA}}))
