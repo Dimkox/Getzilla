@@ -340,6 +340,7 @@ class CoreTestRun:
     coverage_metadata: dict[str, object]
     progress: dict[str, object] | None = None
     coverage_export: ProcessResult | None = None
+    timeout: int | None = TIMEOUT  # the budget the tests ran with; None is unlimited
 
 
 def _stop(process: subprocess.Popen, *, grace_seconds: float | None = None) -> None:
@@ -1066,7 +1067,7 @@ def run_core_tests(root: Path, mode: str, workers: int) -> CoreTestRun:
                         exported = execute([sys.executable, '-m', 'coverage', 'json', f'--rcfile={config}', '-o', str(report_file)], root, environment, timeout=120)
                 except RunCancelled as exc:
                     exc.core_run = CoreTestRun(tests, exc.result, workers, versions, facts, progress,
-                                              exc.result if exporting else None)
+                                              exc.result if exporting else None, timeout=budget)
                     raise
                 try:
                     from coverage import Coverage
@@ -1089,7 +1090,7 @@ def run_core_tests(root: Path, mode: str, workers: int) -> CoreTestRun:
                     coverage.returncode = 1
                     coverage.stop_metadata = _action_updated_stop(coverage, result_policy='coverage_refusal')
                     coverage.stderr += '\ncoverage does not qualify an unsuccessful or incomplete test run'
-        return CoreTestRun(tests, coverage, workers, versions, facts, progress, exported)
+        return CoreTestRun(tests, coverage, workers, versions, facts, progress, exported, timeout=budget)
 
 
 def run_trust_tests(root: Path, workers: int) -> ProcessResult:
