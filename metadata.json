@@ -1,0 +1,46 @@
+{
+  "cli_version": "0.13.5",
+  "checkpoint_id": "01M9VDA3W41J37AWF2RRAB14YQ",
+  "strategy": "manual-commit",
+  "branch": "codex/gzdev-346-dep5",
+  "checkpoints_count": 3,
+  "files_touched": null,
+  "sessions": [
+    {
+      "metadata": "/0/metadata.json",
+      "transcript": "/0/full.jsonl",
+      "compact_transcript": "/0/transcript.jsonl",
+      "content_hash": "/0/content_hash.txt",
+      "prompt": "/0/prompt.txt"
+    }
+  ],
+  "token_usage": {
+    "input_tokens": 31730,
+    "cache_creation_tokens": 0,
+    "cache_read_tokens": 8367349,
+    "output_tokens": 9288,
+    "api_call_count": 55,
+    "subagent_tokens": {
+      "input_tokens": 105081,
+      "cache_creation_tokens": 0,
+      "cache_read_tokens": 2903929,
+      "output_tokens": 12342,
+      "api_call_count": 45
+    },
+    "subagent_tokens_complete": true
+  },
+  "redaction": {
+    "replacements": 708,
+    "layers": {
+      "betterleaks": 9,
+      "connection_string": 0,
+      "credential_key": 0,
+      "credential_value": 0,
+      "credentialed_uri": 8,
+      "entropy": 1115,
+      "key_context": 0,
+      "provider_token": 0,
+      "shell_stdin": 0
+    }
+  }
+}
