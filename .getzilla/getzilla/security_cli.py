@@ -869,6 +869,19 @@ def _evaluation_kwargs(args, profile, run) -> dict:
     return options
 
 
+def _refused_entry_measurement(detail):
+    """The per-image TAR entry measurement of a refused image job, from the worker fault.
+
+    A diagnostic of image size that grants no profile authority.
+    """
+    if not isinstance(detail, dict):
+        return None
+    inner = detail.get('inner_fault')
+    worker = inner.get('worker_fault') if isinstance(inner, dict) else None
+    measurement = worker.get('entry_measurement') if isinstance(worker, dict) else None
+    return measurement if isinstance(measurement, dict) else None
+
+
 def main(argv=None) -> int:
     parser = argparse.ArgumentParser(description='Run expanded security with a separately selected trusted checker checkout.')
     parser.add_argument('--root', type=Path, required=True)
@@ -907,6 +920,9 @@ def main(argv=None) -> int:
                       'gaps': ['bounded-image-producer-unavailable'], 'reason': 'owned image producer or ordinary security stage refused'}
             if isinstance(getattr(error, 'detail', None), dict):
                 report['fault'] = error.detail
+                measurement = _refused_entry_measurement(error.detail)
+                if measurement is not None:
+                    report['image_entry_measurement'] = measurement
         _atomic(args.json_out, (json.dumps(report, sort_keys=True) + '\n').encode())
         if os.geteuid() == 0 and os.environ.get('SUDO_UID', '').isdecimal() and os.environ.get('SUDO_GID', '').isdecimal():
             os.chown(args.json_out, int(os.environ['SUDO_UID']), int(os.environ['SUDO_GID']), follow_symlinks=False)

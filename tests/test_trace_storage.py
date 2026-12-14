@@ -4,6 +4,7 @@ import tempfile
 import unittest
 import json
 import subprocess
+import time
 from unittest import mock
 from pathlib import Path
 import sys
@@ -194,11 +195,22 @@ class NativeStorageTests(unittest.TestCase):
         leaf.chmod(0o600)
         inode = leaf.stat().st_ino
         real_read,cuts = os.read,[]
+        def rewrite(data):
+            # A fast machine can finish both writes inside one timestamp tick, and then the change
+            # is invisible by design. Write until the leaf shows a new mtime and ctime.
+            before = leaf.stat()
+            for _ in range(500):
+                leaf.write_bytes(data)
+                after = leaf.stat()
+                if (after.st_mtime_ns,after.st_ctime_ns) != (before.st_mtime_ns,before.st_ctime_ns):
+                    return
+                time.sleep(0.002)
+            self.fail('the file system did not advance the timestamps of the leaf')
         def restored(descriptor,size):
             raw = real_read(descriptor,size)
             if os.fstat(descriptor).st_ino == inode and raw and not cuts:
-                leaf.write_bytes(b'{}\n')
-                leaf.write_bytes(original)
+                rewrite(b'{}\n')
+                rewrite(original)
                 cuts.append(True)
             return raw
         with native_root(self.root) as anchor,mock.patch('os.read',side_effect=restored):

@@ -1036,7 +1036,7 @@ def _pypi_key(version: str) -> tuple[Any, ...]:
     if not isinstance(version, str) or len(version) > 512:
         raise VulnerabilityError('unsupported PyPI version (canonical PEP440 subset)')
     match = re.fullmatch(
-        r'(?:(?P<epoch>[0-9]+)!)?(?P<release>[0-9]+(?:\.[0-9]+)*)'
+        r'v?(?:(?P<epoch>[0-9]+)!)?(?P<release>[0-9]+(?:\.[0-9]+)*)'
         r'(?:(?P<pre>a|b|rc|c)(?P<pre_n>[0-9]+))?'
         r'(?:\.post(?P<post>[0-9]+))?(?:\.dev(?P<dev>[0-9]+))?'
         r'(?:\+(?P<local>[a-z0-9]+(?:\.[a-z0-9]+)*))?', version.lower())
@@ -1055,6 +1055,44 @@ def _pypi_key(version: str) -> tuple[Any, ...]:
     dev = (1, 0) if match['dev'] is None else (0, int(match['dev']))
     local = (0, ()) if match['local'] is None else (1, tuple(
         (1, int(part)) if part.isdigit() else (0, part) for part in match['local'].split('.')))
+    return int(match['epoch'] or 0), tuple(release), pre, post, dev, local
+
+
+# PEP 440 appendix B: every spelling that Python's packaging accepts as a release version.
+_PEP440_FULL = re.compile(
+    r'v?(?:(?P<epoch>[0-9]+)!)?(?P<release>[0-9]+(?:\.[0-9]+)*)'
+    r'(?P<pre>[-_.]?(?P<pre_l>a|b|c|rc|alpha|beta|pre|preview)[-_.]?(?P<pre_n>[0-9]+)?)?'
+    r'(?P<post>(?:-(?P<post_n1>[0-9]+))|(?:[-_.]?(?P<post_l>post|rev|r)[-_.]?(?P<post_n2>[0-9]+)?))?'
+    r'(?P<dev>[-_.]?dev[-_.]?(?P<dev_n>[0-9]+)?)?'
+    r'(?:\+(?P<local>[a-z0-9]+(?:[-_.][a-z0-9]+)*))?')
+
+
+def _pypi_full_key(version: str) -> tuple[Any, ...]:
+    """Any PEP440 spelling, normalized to the canonical key; other strings stay explicit unknown."""
+    if not isinstance(version, str) or len(version) > 512:
+        raise VulnerabilityError('unsupported PyPI version (PEP440)')
+    match = _PEP440_FULL.fullmatch(version.lower())
+    if match is None:
+        raise VulnerabilityError('unsupported PyPI version (PEP440)')
+    release = [int(part) for part in match['release'].split('.')]
+    while len(release) > 1 and release[-1] == 0:
+        release.pop()
+    if match['pre_l']:
+        pre = (0, {'a': 0, 'b': 1, 'c': 2, 'rc': 2, 'alpha': 0, 'beta': 1, 'pre': 2, 'preview': 2}[match['pre_l']],
+               int(match['pre_n'] or 0))
+    elif match['dev'] is not None and match['post_l'] is None and match['post_n1'] is None:
+        pre = (-1, 0, 0)
+    else:
+        pre = (1, 0, 0)
+    if match['post_n1'] is not None:
+        post = (0, int(match['post_n1']))
+    elif match['post_l']:
+        post = (0, int(match['post_n2'] or 0))
+    else:
+        post = (-1, 0)
+    dev = (1, 0) if match['dev'] is None else (0, int(match['dev_n'] or 0))
+    local = (0, ()) if match['local'] is None else (1, tuple(
+        (1, int(part)) if part.isdigit() else (0, part) for part in re.split(r'[-_.]', match['local'])))
     return int(match['epoch'] or 0), tuple(release), pre, post, dev, local
 
 
@@ -1129,9 +1167,13 @@ def _in_ranges(version: str, affected: dict[str, Any], *, ecosystem: str | None 
         raise VulnerabilityError('malformed OSV ranges')
     if not ranges and not versions:
         raise VulnerabilityError('OSV affected version coverage is unknown for matched package')
+    # GIT ranges order commits, not releases; a sibling version range decides instead.
+    version_ranges = [item for item in ranges if not (isinstance(item, dict) and item.get('type') == 'GIT')]
+    # A commit range alone stays unknown coverage, even beside an enumeration.
+    comparable = version_ranges or ranges
     # Validate ALL coverage before matching: a positive or accepted finding
     # must not erase an unsupported range in the same affected entry.
-    matches = [_range_contains(version, item, ecosystem=ecosystem) for item in ranges]
+    matches = [_range_contains(version, item, ecosystem=ecosystem) for item in comparable]
     if versions and ecosystem == 'Packagist':
         target = _range_key(version, kind='ECOSYSTEM', ecosystem=ecosystem)
         matches.extend(target == _range_key(value, kind='ECOSYSTEM', ecosystem=ecosystem) for value in versions)
@@ -1140,9 +1182,26 @@ def _in_ranges(version: str, affected: dict[str, Any], *, ecosystem: str | None 
         return True
     if versions:
         if ecosystem == 'PyPI':
-            key = _pypi_key
-            target = key(version)
-            matches.extend(target == key(value) for value in versions)
+            try:
+                target = _pypi_key(version)
+            except VulnerabilityError:
+                # The installed spelling gets the same full-grammar normalization as the list.
+                target = _pypi_full_key(version)
+            for value in versions:
+                try:
+                    matches.append(target == _pypi_key(value))
+                except VulnerabilityError:
+                    # Outside the canonical subset, a full PEP440 version still
+                    # names a release and must match by its normalized spelling.
+                    try:
+                        matches.append(target == _pypi_full_key(value))
+                        continue
+                    except VulnerabilityError:
+                        pass
+                    # A string that is no PEP440 version is never a PyPI release; only a
+                    # sibling version range may decide the entry without it.
+                    if not version_ranges:
+                        raise
         # Other complete lists use literal identity; a miss needs no ordering.
         # Declared ranges were validated above and do not broaden that identity.
     return any(matches)

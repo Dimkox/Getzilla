@@ -22,6 +22,11 @@ EXPECTED = {'general_implementer', 'php_implementer', 'bitrix_implementer', 'fro
 
 class WriterRoleBoundaryTests(unittest.TestCase):
     def _callTestMethod(self, method):
+        # Coverage decides lazily, on the first code object of each new file name, whether to trace it,
+        # and re-derives its matchers from the file system when sys.path changed meanwhile. Evaluate
+        # the synthetic file names here, so that this happens before the I/O deny window opens.
+        for name in ('<owned-writer-roles>', '<owned-legacy-role-wrapper>'):
+            exec(compile('pass', name, 'exec'), {})
         def deny(*args, **kwargs):
             raise AssertionError('owned role control denies undeclared I/O/process/network')
         with ExitStack() as guard:

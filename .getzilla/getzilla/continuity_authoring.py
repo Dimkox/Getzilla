@@ -5,7 +5,10 @@ This module does not supply another store or change scope, epoch, grant or recei
 """
 from __future__ import annotations
 
+import os
 import re
+import secrets
+import tempfile
 from pathlib import Path
 from typing import Any
 
@@ -71,6 +74,112 @@ def _passive(text: str) -> bool:
     from .router import is_system_notice, should_reuse_active_route
     value = text.strip()
     return not value or is_system_notice(value) or should_reuse_active_route(value)
+
+
+# A negation, prohibition or objective word means the text may change the goal or a prohibition: always an amendment.
+_CHANGES_SCOPE_RE = re.compile(
+    r"(?<!\w)(?:не|нет|нельзя|без|убер\w*|убр\w*|отмен\w*|отказ\w*|вместо|замен\w*|удал\w*|исключ\w*|игнор\w*|прекрат\w*|"
+    r"запрет\w*|запрещ\w*|цел[ьиею]|stop|no|not|nor|without|cannot|(?:don|doesn|can|won|shouldn|mustn|isn|aren|wasn|weren|couldn|wouldn|didn|hasn|haven|hadn|ain)['’]?t|never|instead|avoid|skip|exclud\w*|"
+    r"remov\w*|cancel\w*|replac\w*|ignor\w*|goal|aim|target|objective\w*|scope|prohibit\w*|forbid\w*|do\s+not|"
+    # An explicit amendment marker changes a criterion or a prohibition even when the route adds no obligation.
+    r"amend\w*|must|shall|измен\w*|правк\w*)(?!\w)",
+    re.IGNORECASE)
+
+
+def _store_instructions(root: Path, route: dict[str, Any], records: list[dict[str, Any]]) -> None:
+    """The only writer of the route's instruction file: temporary file, fsync, atomic rename, mode 0600, no link."""
+    from . import task_intent
+    path = task_intent.instruction_path(root, route)
+    directory = path.parent
+    if directory.is_symlink():
+        raise ValueError('linked instruction directory')
+    directory.mkdir(mode=0o700, exist_ok=True)
+    document = {'version': task_intent.INSTRUCTIONS_VERSION, 'route_id': route['route_id'],
+                'authority_epoch': route['authority_epoch'], 'change_id': route.get('change_id'),
+                'instructions': records}
+    document['change_id'] = route.get('change_id') if path.name == task_intent.INSTRUCTIONS_NAME else None
+    task_intent.validate_instructions(document, route, path)
+    body = task_intent.encode_instructions(document, path)
+    descriptor, temporary = tempfile.mkstemp(dir=directory, prefix='.instructions-')
+    try:
+        with os.fdopen(descriptor, 'wb') as stream:
+            stream.write(body)
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.chmod(temporary, 0o600)
+        os.replace(temporary, path)
+    except BaseException:
+        Path(temporary).unlink(missing_ok=True)
+        raise
+    opened = os.open(directory, os.O_RDONLY | getattr(os, 'O_DIRECTORY', 0))
+    try:
+        os.fsync(opened)
+    finally:
+        os.close(opened)
+
+
+def _instruction_records(root: Path, route: dict[str, Any]) -> list[dict[str, Any]]:
+    """Read the current records; a route that later got a package moves its records into the package evidence once."""
+    from . import task_intent
+    current, earlier = task_intent.instruction_path(root, route), task_intent.route_instruction_path(root, route)
+    if (current != earlier and not current.exists() and not current.is_symlink()
+            and (earlier.exists() or earlier.is_symlink())):
+        _store_instructions(root, route, task_intent.read_instructions(root, route, path=earlier))
+        earlier.unlink()
+    return task_intent.read_instructions(root, route)
+
+
+def _record_instruction(root: Path, route: dict[str, Any], text: str, event_id: str | None) -> dict[str, Any] | None:
+    """Keep the recognized instruction as a closed digest record in the route's own file, never inside the scope queue."""
+    from . import task_intent
+    raw = text.encode('utf-8')
+    value_digest = continuity.hashlib.sha256(raw).hexdigest()
+    context = route['context']
+    records = _instruction_records(root, route)
+    seen = [*records, *context['pending'], *((context.get('last_ack') or {}).get('acknowledged', []))]
+    for item in [*seen, *([context['rejected']] if context['rejected'] else [])]:
+        if item['digest'] == value_digest:
+            return continuity._sync_gate_projection(root, route) if item in records else None
+        if event_id is not None and item.get('event_id') == event_id:
+            raise ValueError('event identity collision')
+    if len(records) >= task_intent.MAX_INSTRUCTIONS:
+        return None
+    _store_instructions(root, route, [*records, {
+        'id': 'instruction-' + secrets.token_hex(12), 'digest': value_digest, 'bytes': len(raw),
+        'at': continuity.now_utc(), 'event_id': event_id, 'acknowledged_in_scope': True}])
+    return continuity._sync_gate_projection(root, route)
+
+
+def _in_scope_instruction(root: Path, route: dict[str, Any], text: str) -> bool:
+    """An instruction that names the active package and widens no obligation is not a scope amendment."""
+    from .router import build_route, RISK_ORDER
+    change_id = route.get('change_id')
+    if not change_id:
+        return False
+    if _CHANGES_SCOPE_RE.search(text):
+        return False
+    named = (change_id, route['route_id'])
+    if not any(re.search(r'(?<![\w-])' + re.escape(name) + r'(?![\w-])', text) for name in named):
+        return False
+    assessed = build_route(root, text, route['session_id'], base_commit_override=route.get('base_commit'),
+                           base_fingerprint_override=route.get('base_fingerprint')).to_dict()
+    if RISK_ORDER.get(assessed['risk'], 0) > RISK_ORDER.get(route['risk'], 0):
+        return False
+    if assessed.get('delivery_lane') == 'full' and route.get('delivery_lane') != 'full':
+        return False
+    # 'generic' only says that the text names no domain; it widens nothing.
+    # A neutral prompt gets the same default agents; only agents this text adds beyond that widen authority.
+    # workflow_skills are guidance (a word like 'tests' adds one), not an obligation, and stay out of this check.
+    neutral = build_route(root, 'continue', route['session_id'], base_commit_override=route.get('base_commit'),
+                          base_fingerprint_override=route.get('base_fingerprint')).to_dict()
+    if assessed.get('write_agent') not in (None, neutral.get('write_agent'), route.get('write_agent')):
+        return False
+    if any(set(assessed.get(field, [])) - set(neutral.get(field, [])) - set(route.get(field, []))
+           for field in ('analysis_agents', 'allowed_agents')):
+        return False
+    return all(set(assessed.get(field, [])) - {'generic'} <= set(route.get(field, []))
+               for field in ('domains', 'task_domains', 'quality_profiles', 'required_evidence',
+                             'review_agents', 'human_gates'))
 
 
 def _union_assessment(root: Path, route: dict[str, Any], text: str) -> None:
@@ -183,10 +292,15 @@ def submit(root: Path, text: str, session_id: str | None = None, *, new_task: bo
     continuity.state.require_route_owner(root, route)
     if continuity._passive(text):
         return continuity._sync_gate_projection(root, route)
+    if _in_scope_instruction(root, route, text):
+        recorded = _record_instruction(root, route, text, event_id)
+        if recorded is not None:
+            return recorded
     raw = text.encode('utf-8')
     value_digest = continuity.hashlib.sha256(raw).hexdigest()
     context = route['context']
-    replay = [*context['pending'], *((context.get('last_ack') or {}).get('acknowledged', []))]
+    replay = [*context['pending'], *((context.get('last_ack') or {}).get('acknowledged', [])),
+              *_instruction_records(root, route)]
     for item in replay:
         if event_id is not None and item.get('event_id') == event_id:
             if item.get('digest') != value_digest or item.get('bytes') != len(raw):
