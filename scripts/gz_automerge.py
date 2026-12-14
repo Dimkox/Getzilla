@@ -381,6 +381,18 @@ def open_pull_numbers() -> set[int]:
     return {int(item["number"]) for item in pulls}
 
 
+def deliver(number: int, state: dict) -> None:
+    """Send the saved Jira line of one PR; the line stays saved until Jira has it."""
+    pending_key = f"__jira_pending__:{number}"
+    try:
+        jira_comment_once(state[pending_key])
+    except Exception as exc:
+        print(f"# {number}: ошибка записи в Jira: {type(exc).__name__}", file=sys.stderr, flush=True)
+    else:
+        state.pop(pending_key, None)
+        save_state(state)
+
+
 def save_state(state: dict) -> None:
     STATE_FILE.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
     with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=STATE_FILE.parent, delete=False) as output:
@@ -416,10 +428,15 @@ def main() -> int:
         mapping_error = exc
     state = {}
     if not args.dry_run and STATE_FILE.is_file():
+        # Fail closed: without the saved markers a merge could be asked for twice.
         try:
             state = json.loads(STATE_FILE.read_text(encoding="utf-8"))
-        except (OSError, ValueError):
-            state = {}
+            if not isinstance(state, dict):
+                raise ValueError("state is not an object")
+        except (OSError, ValueError) as exc:
+            print(f"state file unreadable: {type(exc).__name__}; merge refused", file=sys.stderr, flush=True)
+            merge_lock_file.close()
+            return 1
     # A merged PR leaves the open list with its unsent Jira line or its attempt marker.
     recovering = {
         int(key.rsplit(":", 1)[1]) for key in state
@@ -443,16 +460,13 @@ def main() -> int:
                 and pull.get("head", {}).get("sha") == attempt["sha"]
             ):
                 line = f"# {number}: слит SHA {attempt['sha']}"
+                # The result and its undelivered Jira line replace the marker in one state update.
                 state.pop(attempt_key, None)
                 state[str(number)] = line
+                state[pending_key] = line
                 save_state(state)
                 print(line, flush=True)
-                try:
-                    jira_comment_once(line)
-                except Exception as exc:
-                    state[f"__jira_pending__:{number}"] = line
-                    save_state(state)
-                    print(f"# {number}: ошибка записи в Jira: {type(exc).__name__}", file=sys.stderr, flush=True)
+                deliver(number, state)
                 continue
             if pull.get("state") == "open":
                 print(f"# {number}: отказ незавершённая попытка merge требует reconciliation", flush=True)
@@ -462,13 +476,7 @@ def main() -> int:
             print(f"# {number}: отказ state={pull.get('state')}", flush=True)
             continue
         if pending_key in state:
-            try:
-                jira_comment_once(state[pending_key])
-            except Exception as exc:
-                print(f"# {number}: ошибка записи в Jira: {type(exc).__name__}", file=sys.stderr, flush=True)
-            else:
-                state.pop(pending_key, None)
-                save_state(state)
+            deliver(number, state)
             continue
         if mapping_error is not None:
             line = f"# {number}: отказ ошибка проверки: {type(mapping_error).__name__}"
@@ -489,20 +497,18 @@ def main() -> int:
                 merge_uncertain = isinstance(exc, MergeAttemptUncertain)
                 error_name = "RuntimeError" if merge_uncertain else type(exc).__name__
                 line = f"# {number}: отказ ошибка проверки: {error_name}"
-            if not args.dry_run and not merge_uncertain:
+            if not args.dry_run:
                 # An uncertain merge request keeps its marker: only reconciliation removes it.
-                state.pop(attempt_key, None)
+                # A new result and its undelivered Jira line are saved with the marker removal.
+                if not merge_uncertain:
+                    state.pop(attempt_key, None)
+                if state.get(str(number)) != line:
+                    state[str(number)] = line
+                    state[pending_key] = line
                 save_state(state)
         print(line, flush=True)
-        if not args.dry_run and state.get(str(number)) != line:
-            state[str(number)] = line
-            save_state(state)
-            try:
-                jira_comment_once(line)
-            except Exception as exc:
-                state[pending_key] = line
-                save_state(state)
-                print(f"# {number}: ошибка записи в Jira: {type(exc).__name__}", file=sys.stderr, flush=True)
+        if not args.dry_run and state.get(pending_key) == line:
+            deliver(number, state)
     if merge_lock_file is not None:
         merge_lock_file.close()
     return 0
