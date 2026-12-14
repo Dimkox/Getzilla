@@ -277,3 +277,25 @@ class VendoredWhitespaceTests(unittest.TestCase):
         self.assertEqual((summary['observed'], summary['disposed']), (2, 1))
         self.assertTrue(any(item.get('observation') and item.get('line') == 2
                             and item['effective_severity'] == 'error' for item in result.details))
+
+
+class CustodyCommitProofSize(unittest.TestCase):
+    """Upstream release commits above 128 KiB (superpowers v7.1.0 is 139773 bytes) stay provable."""
+
+    def owner(self, commit):
+        blob = git_hash('blob', b'vendored file\n')
+        tree = git_hash('tree', b'100644 file.txt\0' + bytes.fromhex(blob))
+        return {'id': 'sample', 'root': 'vendor/sample', 'repository': 'https://github.com/sample/sample',
+                'inventory': {'path': 'vendor/sample/inventory.json', 'sha256': '0' * 64},
+                'revision': git_hash('commit', commit), 'commit': commit.decode(),
+                'trees': [{'oid': tree, 'entries': [{'mode': '100644', 'name': 'file.txt', 'oid': blob}]}]}
+
+    def test_commit_proof_above_128_kib_is_accepted_and_commit_above_limit_refuses(self):
+        from getzilla import vendored_whitespace as custody
+        blob = git_hash('blob', b'vendored file\n')
+        tree = git_hash('tree', b'100644 file.txt\0' + bytes.fromhex(blob))
+        commit = b'tree ' + tree.encode() + b'\n\nrelease notes\n\n' + b'n' * 200000
+        self.assertGreater(len(commit), 131072)
+        self.assertEqual(custody._owner(self.owner(commit), lambda path: path)[0], tree)
+        with self.assertRaisesRegex(ValueError, 'pinned commit proof mismatch'):
+            custody._owner(self.owner(commit + b'n' * custody.MAX_COMMIT_BYTES), lambda path: path)
