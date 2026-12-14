@@ -103,9 +103,13 @@ def _paragraphs(body):
 
 def _dep5_body(raw):
     """Return DEP-5 bytes without comment lines, or None for unstructured copyright."""
+    in_paragraph = False
     for line in io.BytesIO(raw):
         if not line.strip(b" \t\r\n"):
-            break
+            if in_paragraph:
+                break
+            continue
+        in_paragraph = True
         if line.startswith(b"Format:"):
             return re.sub(rb"(?m)^#.*\n?", b"", raw)
     return None

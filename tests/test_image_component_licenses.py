@@ -109,12 +109,27 @@ class ImageComponentTests(unittest.TestCase):
             self.assertEqual(source["field_index"], 1)
             self.assertEqual(source["source"]["sha256"], hashlib.sha256(raw).hexdigest())
 
+    def test_leading_blank_lines_do_not_hide_dep5(self):
+        for prefix in (b"\n", b" \t\r\n"):
+            raw = prefix + COPY
+            with self.subTest(prefix=prefix, valid=True):
+                with self.held_observation([self.debian(raw)]) as result:
+                    component = result.document()["components"][0]
+                    self.assertEqual(component["expression"], "MIT")
+                    proof = component["license_paths"][0]
+                    self.assertEqual(result.proof_files()[proof["path"]], raw)
+                    self.assertEqual(proof["sha256"], hashlib.sha256(raw).hexdigest())
+            with self.subTest(prefix=prefix, valid=False):
+                with self.assertRaisesRegex(self.api().OCIError, "Malformed component metadata"):
+                    self.observe([self.debian(raw + b"broken field\n")])
+
     def test_unstructured_copyright_keeps_exact_bytes_without_license_credit(self):
         for prefix in (
             b"Comment: prose about Format: copyright-format\n\n",
             b"# Format: copyright-format\n\n",
             b"Comment: Example\n Format: copyright-format\n\n",
             b"Title: Example\r\n \t\r\n",
+            b"\n \t\r\nTitle: Example\n\n",
             b"Legacy copyright-format \xff\n\n",
         ):
             with self.subTest(prefix=prefix):
