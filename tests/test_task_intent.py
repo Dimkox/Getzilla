@@ -2,18 +2,33 @@
 from __future__ import annotations
 
 import copy
+import hashlib
 import json
 import shlex
 import sys
 import unittest
 
-from tests._support import PROJECT, project_copy, windows_command_parser
+from tests._support import PROJECT, project_copy, run_hook, windows_command_parser
 
 sys.path.insert(0, str(PROJECT / '.getzilla'))
 from getzilla import continuity, state
 from getzilla.change import start_change
 from getzilla.policy import evaluate_pre_tool
 from getzilla.spec import dump_canonical_spec, load_spec
+
+
+def load_records(path):
+    from getzilla import task_intent
+    return task_intent.decode_instructions(path.read_bytes(), path)
+
+
+def store_records(path, document):
+    from getzilla import task_intent
+    path.write_bytes(task_intent.encode_instructions(document, path))
+
+
+def hashlib_digest(text):
+    return hashlib.sha256(text.encode('utf-8')).hexdigest()
 
 
 class TaskIntentTests(unittest.TestCase):
@@ -358,6 +373,293 @@ class TaskIntentTests(unittest.TestCase):
             self.assertFalse(evaluate_pre_tool(root, {'tool_name': 'Edit', 'tool_input': {'file_path': 'src/a.py'}})[0])
             worker = state.record_agent_start(root, 'fixture-amendment-B', route['write_agent'], requirement_ids=('AC-002',))
             self.assertEqual(worker['requirement_ids'], ['AC-002'])
+
+    def test_owner_instruction_naming_the_active_package_inside_scope_is_not_an_amendment(self):
+        from getzilla.task_intent import write_scope_gaps
+        with project_copy(git=True) as root:
+            route = self.task(root)
+            change_id = route['change_id']
+            before = state.get_active_route(root)
+            text = f'{change_id}: run the existing tests for A and B and report the result.'
+            code, _, err = run_hook(root, 'user_prompt_submit.py', {
+                'cwd': str(root), 'session_id': 'intent-owner', 'prompt': text})
+            self.assertEqual(code, 0, err)
+            current = state.get_active_route(root)
+            self.assertEqual(current['context']['pending'], [])
+            self.assertIsNone(current['context']['rejected'])
+            self.assertEqual(current['context']['revision'], before['context']['revision'])
+            self.assertEqual(write_scope_gaps(root, current), [])
+            from getzilla import task_intent
+            self.assertEqual(len(task_intent.read_instructions(root, current)), 1)
+
+    def test_recognized_instruction_is_kept_as_its_own_route_record_and_is_idempotent_by_digest(self):
+        import hashlib
+        from getzilla import task_intent
+        with project_copy(git=True) as root:
+            route = self.task(root)
+            text = f"{route['change_id']}: also run the existing tests for B and report the result."
+            raw = text.encode('utf-8')
+            first = continuity.submit(root, text, 'intent-owner', event_id='instruction-1')
+            self.assertEqual(first['context']['pending'], [])
+            self.assertEqual(first['context']['revision'], route['context']['revision'])
+            self.assertNotIn('instructions', first['context'])
+            record, = task_intent.read_instructions(root, first)
+            self.assertEqual(set(record), {'id', 'digest', 'bytes', 'at', 'event_id', 'acknowledged_in_scope'})
+            self.assertEqual(record['digest'], hashlib.sha256(raw).hexdigest())
+            self.assertEqual(record['bytes'], len(raw))
+            self.assertEqual(record['event_id'], 'instruction-1')
+            self.assertIs(record['acknowledged_in_scope'], True)
+            self.assertNotIn(text, json.dumps(record))
+            again = continuity.submit(root, text, 'intent-owner', event_id='instruction-2')
+            self.assertEqual(task_intent.read_instructions(root, again), [record])
+            self.assertEqual(again['state_revision'], first['state_revision'])
+            other = continuity.submit(root, f"{route['change_id']}: also report the elapsed time.", 'intent-owner')
+            self.assertEqual(len(task_intent.read_instructions(root, other)), 2)
+            self.assertEqual(other['context']['pending'], [])
+            self.assertEqual(state.get_active_route(root)['context'], other['context'])
+
+    def test_corrupted_or_foreign_instruction_file_is_refused_and_not_recreated(self):
+        import stat as stat_module
+        from getzilla import task_intent
+        with project_copy(git=True) as root:
+            route = self.task(root)
+            change_id = route['change_id']
+            current = continuity.submit(root, f"{change_id}: run the existing tests for A.", 'intent-owner', event_id='one')
+            path = task_intent.instruction_path(root, current)
+            self.assertEqual(stat_module.S_IMODE(path.stat().st_mode), 0o600)
+            record, = task_intent.read_instructions(root, current)
+            original = load_records(path)
+
+            def stored(instructions, **changes):
+                store_records(path, {**original, **changes, 'instructions': instructions})
+
+            for broken in ({**record, 'text': 'x'}, {**record, 'acknowledged_in_scope': 'yes'}, {**record, 'digest': 'abc'}):
+                stored([broken])
+                with self.assertRaises(ValueError):
+                    task_intent.read_instructions(root, current)
+            for changes in ({'route_id': '000000000000'}, {'authority_epoch': 1}, {'version': 2}):
+                stored(original['instructions'], **changes)
+                with self.assertRaises(ValueError):
+                    task_intent.read_instructions(root, current)
+            path.write_bytes(b'{not json')
+            with self.assertRaises(ValueError):
+                task_intent.read_instructions(root, current)
+            # A damaged file is never replaced silently by a later instruction.
+            with self.assertRaises(ValueError):
+                continuity.submit(root, f"{change_id}: report the elapsed time.", 'intent-owner')
+            self.assertEqual(path.read_bytes(), b'{not json')
+            self.assertEqual(original['change_id'], change_id)
+            self.assertTrue(path.name == 'analysis-instructions.md' and path.parent == root / state.get_active_change(root)['path'] / 'evidence')
+
+    def test_instruction_records_keep_their_size_bound_and_unique_ids(self):
+        from getzilla import task_intent
+        with project_copy(git=True) as root:
+            route = self.task(root)
+            change_id = route['change_id']
+            continuity.submit(root, f"{change_id}: run the existing tests for A.", 'intent-owner', event_id='one')
+            current = continuity.submit(root, f"{change_id}: report the result of the tests for A.", 'intent-owner', event_id='two')
+            path = task_intent.instruction_path(root, current)
+            original = load_records(path)
+            first, second = original['instructions']
+            for broken in ([{**first, 'bytes': task_intent.MAX_ITEM_BYTES + 1}], [first, {**second, 'id': first['id']}],
+                           [first, {**second, 'event_id': first['event_id']}], [first] * (task_intent.MAX_INSTRUCTIONS + 1)):
+                with self.subTest(count=len(broken)):
+                    store_records(path, {**original, 'instructions': broken})
+                    with self.assertRaises(ValueError):
+                        task_intent.read_instructions(root, current)
+
+    def test_instruction_records_without_a_package_stay_in_the_route_file(self):
+        import stat as stat_module
+        from getzilla import continuity_authoring, task_intent
+        with project_copy(git=True) as root:
+            state.bind_session('intent-owner')
+            route = continuity.submit(root, 'Fix a typo in README documentation.', 'intent-owner', new_task=True)
+            self.assertIsNone(route.get('change_id'))
+            path = task_intent.instruction_path(root, route)
+            self.assertEqual(path, task_intent.route_instruction_path(root, route))
+            record = {'id': 'instruction-plain', 'digest': 'a' * 64, 'bytes': 3, 'at': continuity.now_utc(),
+                      'event_id': 'plain-1', 'acknowledged_in_scope': True}
+            continuity_authoring._store_instructions(root, route, [record])
+            self.assertEqual(task_intent.read_instructions(root, route), [record])
+            self.assertEqual(stat_module.S_IMODE(path.stat().st_mode), 0o600)
+            document = load_records(path)
+            self.assertIsNone(document['change_id'])
+            self.assertEqual(document['route_id'], route['route_id'])
+            # A package document is foreign to a route without a package.
+            foreign = {**document, 'change_id': 'other'}
+            path.write_bytes(task_intent.encode_instructions(foreign, root / 'evidence/analysis-instructions.md'))
+            with self.assertRaises(ValueError):
+                task_intent.read_instructions(root, route)
+            store_records(path, document)
+            self.assertEqual(task_intent.read_instructions(root, route), [record])
+
+    def test_records_move_from_the_route_file_into_the_package_evidence_when_a_package_is_selected(self):
+        from getzilla import continuity_authoring, task_intent
+        with project_copy(git=True) as root:
+            state.bind_session('intent-owner')
+            continuity.submit(root, 'Fix a typo in README documentation.', 'intent-owner', new_task=True)
+            plain = state.get_active_route(root)
+            record = {'id': 'instruction-plain', 'digest': 'a' * 64, 'bytes': 3, 'at': continuity.now_utc(),
+                      'event_id': 'plain-1', 'acknowledged_in_scope': True}
+            continuity_authoring._store_instructions(root, plain, [record])
+            earlier = task_intent.route_instruction_path(root, plain)
+            start_change(root)
+            route = state.get_active_route(root)
+            self.assertEqual(route['route_id'], plain['route_id'])
+            current = task_intent.instruction_path(root, route)
+            self.assertNotEqual(current, earlier)
+            # Reading the current place does not move anything by itself.
+            self.assertEqual(task_intent.read_instructions(root, route), [])
+            self.assertEqual(continuity_authoring._instruction_records(root, route), [record])
+            self.assertFalse(earlier.exists())
+            self.assertEqual(load_records(current)['change_id'], route['change_id'])
+            self.assertEqual(task_intent.read_instructions(root, route), [record])
+            # A damaged earlier file stops the move and is left as it is.
+            continuity_authoring._store_instructions(root, {**route, 'change_id': None}, [record])
+            earlier.write_bytes(b'{not json')
+            current.unlink()
+            with self.assertRaises(ValueError):
+                continuity_authoring._instruction_records(root, route)
+            self.assertEqual(earlier.read_bytes(), b'{not json')
+            self.assertFalse(current.exists())
+
+    def test_local_evidence_projection_carries_no_instruction_records(self):
+        from getzilla import ci_evidence, task_intent
+        with project_copy(git=True) as root:
+            route = self.task(root)
+            current = continuity.submit(root, f"{route['change_id']}: run the existing tests for A.", 'intent-owner', event_id='one')
+            self.assertEqual(len(task_intent.read_instructions(root, current)), 1)
+            self.assertNotIn('instructions', ci_evidence._legacy_route_projection(current)['context'])
+
+    def test_read_refuses_an_event_id_reused_between_instructions_and_the_scope_queue(self):
+        from getzilla import task_intent
+        with project_copy(git=True) as root:
+            route = self.task(root)
+            change_id = route['change_id']
+            continuity.submit(root, f"{change_id}: run the existing tests for A, not the rest.", 'intent-owner', event_id='queued')
+            current = continuity.submit(root, f"{change_id}: run the existing tests for A.", 'intent-owner', event_id='recorded')
+            path = task_intent.instruction_path(root, current)
+            document = load_records(path)
+            document['instructions'][0]['event_id'] = 'queued'
+            store_records(path, document)
+            with self.assertRaises(ValueError):
+                task_intent.read_instructions(root, current)
+
+    def test_instruction_that_adds_agents_is_still_an_amendment(self):
+        from unittest import mock
+        from getzilla import continuity_authoring, router
+        with project_copy(git=True) as root:
+            route = self.task(root)
+            text = f"{route['change_id']}: run the existing tests for A."
+            real = router.build_route
+            for field in ('analysis_agents', 'allowed_agents', 'write_agent'):
+                def widened(*args, _field=field, **kwargs):
+                    assessed = real(*args, **kwargs).to_dict()
+                    if args[1] != text:
+                        return mock.Mock(to_dict=lambda: assessed)
+                    assessed[_field] = 'extra-writer' if _field == 'write_agent' else [*assessed.get(_field, []), 'extra-widening']
+                    return mock.Mock(to_dict=lambda: assessed)
+                with self.subTest(field=field), mock.patch.object(router, 'build_route', widened):
+                    self.assertFalse(continuity_authoring._in_scope_instruction(root, route, text))
+            self.assertTrue(continuity_authoring._in_scope_instruction(root, route, text))
+
+    def test_event_identity_is_shared_between_recorded_instructions_and_pending_amendments(self):
+        with project_copy(git=True) as root:
+            route = self.task(root)
+            change_id = route['change_id']
+            continuity.submit(root, f"{change_id}: run the existing tests for A, not the rest.", 'intent-owner', event_id='shared-a')
+            with self.assertRaises(ValueError):
+                continuity.submit(root, f"{change_id}: run the existing tests for A.", 'intent-owner', event_id='shared-a')
+            continuity.submit(root, f"{change_id}: report the result of the tests for A.", 'intent-owner', event_id='shared-b')
+            with self.assertRaises(ValueError):
+                continuity.submit(root, f"{change_id}: run the existing tests for A, without B.", 'intent-owner', event_id='shared-b')
+
+    def test_negation_prohibition_or_objective_words_keep_an_instruction_an_amendment(self):
+        from getzilla.task_intent import read_instructions as read_records
+        words = ('не', 'нельзя', 'без', 'убери', 'отмени', 'вместо', 'stop', "don't", 'instead', 'цель', 'objective', 'scope',
+                 'no', 'not', 'without', 'cannot', "can't", "shouldn't", 'goal', 'aim', 'target', 'avoid', 'skip', 'exclude', 'remove',
+                 'cancel', 'replace', 'ignore', 'нет', 'убрать', 'исключи', 'игнорируй', 'замени', 'удали', 'прекрати', 'отказаться',
+                 "doesn't", "won't", 'amendment', 'must', 'shall', 'измени', 'правку')
+        for start in range(0, len(words), 8):
+            with project_copy(git=True) as root:
+                route = self.task(root)
+                for index, word in enumerate(words[start:start + 8], start):
+                    text = f"{route['change_id']}: run the existing tests for A, {word} the rest."
+                    with self.subTest(word=word):
+                        current = continuity.submit(root, text, 'intent-owner', event_id=f'word-{index}')
+                        self.assertIn(text, [item['text'] for item in current['context']['pending']])
+                        self.assertNotIn(hashlib_digest(text), [item['digest'] for item in read_records(root, current)])
+        with project_copy(git=True) as root:
+            route = self.task(root)
+            plain = f"{route['change_id']}: run the existing tests for A and report the result."
+            current = continuity.submit(root, plain, 'intent-owner', event_id='plain')
+            self.assertEqual([item['digest'] for item in read_records(root, current)], [hashlib_digest(plain)])
+            self.assertNotIn(plain, [item['text'] for item in current['context']['pending']])
+
+    def test_words_that_end_in_nt_are_not_negations(self):
+        from getzilla import continuity_authoring
+        with project_copy(git=True) as root:
+            route = self.task(root)
+            for word in ('agent', 'current', 'content', 'comment', 'client'):
+                with self.subTest(word=word, kind='plain word'):
+                    self.assertTrue(continuity_authoring._in_scope_instruction(
+                        root, route, f"{route['change_id']}: run the existing tests for A and report the result for the {word} part."))
+            # 'event' names a domain, so it widens the route; it is still not read as a negation of B.
+            for word in ('agent', 'current', 'content', 'comment', 'event', 'client'):
+                with self.subTest(word=word, kind='negation'):
+                    self.assertFalse(continuity_authoring._in_scope_instruction(
+                        root, route, f"{route['change_id']}: run the existing tests for A, the {word} doesn't touch B."))
+
+    def test_explicit_amendment_naming_the_package_stays_an_amendment(self):
+        from getzilla.task_intent import read_instructions as read_records
+        with project_copy(git=True) as root:
+            route = self.task(root)
+            change_id = route['change_id']
+            for index, text in enumerate((f"{change_id}: Amendment: A must include archived rows.",
+                                          f"{change_id}: измени критерий A: добавить архивные строки.",
+                                          f"{change_id}: правка: A должна включать архивные строки.")):
+                with self.subTest(text=text):
+                    current = continuity.submit(root, text, 'intent-owner', event_id=f'amendment-{index}')
+                    self.assertIn(text, [item['text'] for item in current['context']['pending']])
+                    self.assertNotIn(hashlib_digest(text), [item['digest'] for item in read_records(root, current)])
+
+    def test_instruction_naming_the_package_but_widening_risk_is_still_an_amendment(self):
+        with project_copy(git=True) as root:
+            route = self.task(root)
+            text = (f"{route['change_id']}: also migrate the production database and rotate the authentication "
+                    'secrets and payment permissions.')
+            current = continuity.submit(root, text, 'intent-owner', event_id='widening')
+            self.assertEqual([item['text'] for item in current['context']['pending']], [text])
+
+    def test_long_instruction_without_a_reference_to_the_active_package_is_still_an_amendment(self):
+        with project_copy(git=True) as root:
+            self.task(root)
+            text = 'Run the existing tests for A and B and report the result. ' * 20
+            current = continuity.submit(root, text, 'intent-owner', event_id='unreferenced')
+            self.assertEqual([item['text'] for item in current['context']['pending']], [text])
+
+    def test_scope_sync_text_without_an_open_question_does_not_ask_the_human(self):
+        from getzilla.task_intent import write_scope_gaps
+        with project_copy(git=True) as root:
+            self.task(root)
+            route = continuity.submit(root, 'Amendment: A must include archived rows.', 'intent-owner', event_id='new-A')
+            pending = route['context']['pending'][0]
+            gaps = [gap for gap in write_scope_gaps(root, route) if gap.startswith('scope_sync_required')]
+            self.assertEqual(len(gaps), 1)
+            self.assertIn(pending['id'], gaps[0])
+            self.assertIn('--ack-scope', gaps[0])
+            self.assertNotIn('ask the human', gaps[0])
+
+    def test_scope_sync_text_still_asks_the_human_when_a_question_targets_the_amendment(self):
+        from getzilla.task_intent import write_scope_gaps
+        with project_copy(git=True) as root:
+            self.task(root)
+            route = continuity.submit(root, 'Amendment: A must include archived rows.', 'intent-owner', event_id='new-A')
+            pending = route['context']['pending'][0]['id']
+            self.ask(root, targets=[pending, 'AC-001'])
+            gaps = [gap for gap in write_scope_gaps(root, state.get_active_route(root)) if gap.startswith('scope_sync_required')]
+            self.assertEqual(len(gaps), 1)
+            self.assertIn('ask the human', gaps[0])
 
     def test_unadmitted_input_does_not_allow_product_writes(self):
         with project_copy(git=True) as root:
