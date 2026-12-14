@@ -1258,6 +1258,18 @@ def create_app(
                 raise HTTPException(404, "product not found")
             return JSONResponse(report)
 
+        @app.get("/v1/tasks/{task_id}/product-status", tags=["tasks"], operation_id="productStatus")
+        def product_status(
+            task_id: str,
+            authorization: str | None = Header(None),
+        ):
+            actor = authenticator.authenticate(authorization, "task:read")
+            try:
+                status = service.product_status(_uuid(task_id, "task_id"), actor=actor)
+            except KeyError:
+                raise HTTPException(404, "product not found")
+            return JSONResponse(status)
+
     @app.post("/v1/transitions", tags=["worker"])
     def transition_phase(
         payload: dict,

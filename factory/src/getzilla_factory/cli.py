@@ -60,6 +60,8 @@ def main(argv: list[str] | None = None, *, worker_process=None) -> int:
     report = sub.add_parser("product-report", help="read the product's task and attempt projection")
     report.add_argument("task_id")
     report.add_argument("--mission-attempts", action="store_true")
+    status = sub.add_parser("product-status", help="read the product's external status summary")
+    status.add_argument("task_id")
     cancel = sub.add_parser("cancel")
     cancel.add_argument("task_id")
     cancel.add_argument("reason")
@@ -208,6 +210,8 @@ def main(argv: list[str] | None = None, *, worker_process=None) -> int:
         elif args.command == "product-report":
             response = client.get(f"/v1/tasks/{args.task_id}/product-report", headers=headers,
                                   params={"mission_attempts": args.mission_attempts})
+        elif args.command == "product-status":
+            response = client.get(f"/v1/tasks/{args.task_id}/product-status", headers=headers)
         elif args.command == "cancel":
             response = client.post(f"/v1/tasks/{args.task_id}/cancel", headers=headers, json={"reason": args.reason})
         elif args.command == "claim":

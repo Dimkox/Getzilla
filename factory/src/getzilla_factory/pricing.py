@@ -130,3 +130,9 @@ def calculate_cost_usd_micros(
     if cost > _MAX_SIGNED_BIGINT:
         raise PricingContractError("integer_overflow", "cost_usd_micros")
     return cost
+
+
+# The recorded pricing of the no-model writer profile: its usage facts carry this closed
+# zero-rate table's digest, so the store prices every recorded call of that profile
+# exactly. launcher.py records the same digest as LOCAL_WRITER_PRICE_DIGEST.
+WRITER_WITHOUT_MODEL_PRICE_TABLE = PriceTableV1(1, 0, 0, 0, 0, 0)
