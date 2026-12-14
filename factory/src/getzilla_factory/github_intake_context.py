@@ -27,7 +27,7 @@ HEADS_URL = 'https://api.github.com/repos/Dimkox/Getzilla/git/ref/heads/main'
 # never equal the digest of a context that was built for another purpose.
 PLANNING_MARKER = 'planning-on-exact-base'
 MAX_ANSWER_BYTES = 65536
-_ORIGIN = re.compile(r'(?:https://github\.com/|git@github\.com:)Dimkox/Getzilla(?:\.git)?/?\Z', re.IGNORECASE)
+_ORIGIN = re.compile(r'(?:https://github\.com/|git@github\.com:)Dimkox/Getzilla(?:\.git)?/?', re.IGNORECASE)
 MAX_CHECKOUT_ENTRIES = 250000
 _GIT_ENVIRONMENT = {'PATH': '/usr/bin:/bin', 'LC_ALL': 'C', 'GIT_NO_REPLACE_OBJECTS': '1',
                     'GIT_CONFIG_GLOBAL': '/dev/null', 'GIT_CONFIG_SYSTEM': '/dev/null',
@@ -40,7 +40,9 @@ def _refused(message: str) -> IssueRejected:
 
 def _git(root: Path, *arguments: str) -> str:
     try:
-        done = subprocess.run(['git', *arguments], cwd=root, env=_GIT_ENVIRONMENT, capture_output=True,
+        # The clone belongs to another account: Git refuses it without this protected exception.
+        done = subprocess.run(['git', '-c', 'safe.directory=' + os.fspath(root.absolute()), *arguments], cwd=root,
+                              env=_GIT_ENVIRONMENT, capture_output=True,
                               text=True, timeout=30, check=False)
     except (OSError, subprocess.SubprocessError) as exc:
         raise _refused('trusted checkout is unreadable') from exc
@@ -50,7 +52,12 @@ def _git(root: Path, *arguments: str) -> str:
 
 
 def _writable_by_worker(info: os.stat_result) -> bool:
-    """True when the account of this process can write through owner, group or other bits."""
+    """True when the account of this process can write through owner, group or other bits.
+
+    Root writes regardless of the bits, so root can never be the intake worker here.
+    """
+    if os.geteuid() == 0:
+        return True
     mode = info.st_mode
     try:
         groups = os.getgroups()
@@ -100,9 +107,12 @@ def _checkout(root: Path, base: str) -> None:
         _no_writable_descendant(root)
         if (git_directory / 'info' / 'grafts').exists() or (git_directory / 'shallow').exists():
             raise _refused('trusted checkout must have no grafts and must not be shallow')
+        # Objects of the base must come from this clone, not from a store outside it.
+        if (git_directory / 'objects' / 'info' / 'alternates').exists():
+            raise _refused('trusted checkout must not use object alternates')
     except OSError as exc:
         raise _refused('trusted checkout is unreadable') from exc
-    if not _ORIGIN.search(_git(root, 'remote', 'get-url', 'origin')):
+    if not _ORIGIN.fullmatch(_git(root, 'remote', 'get-url', 'origin')):
         raise _refused('trusted checkout origin is not Dimkox/Getzilla')
     _git(root, 'cat-file', '-e', base + '^{commit}')
     if _git(root, 'rev-parse', 'HEAD') != base:
@@ -172,7 +182,7 @@ class RepositoryIntakeContextSource:
                            for key in ('architecture_digest', 'architecture_evidence_digest'))):
                 raise _refused('architecture evidence does not qualify the exact base')
             governance = handoff(snapshot_loader(self.root), architecture=evidence_document,
-                                 base_sha=exact_base_sha, head_sha=exact_base_sha)
+                                 base_sha=exact_base_sha, head_sha=exact_base_sha, now=self._clock())
             if (type(governance) is not GovernanceHandoffV1 or governance.exact_base_sha != exact_base_sha
                     or governance.exact_head_sha != exact_base_sha
                     or governance.architecture_digest != evidence_document['architecture_digest']
@@ -190,7 +200,6 @@ class RepositoryIntakeContextSource:
             raise
         except Exception as exc:  # any failure of a trusted component is a refusal, never a partial context
             raise _refused('trusted intake handoffs are unavailable') from exc
-        self._clock()  # the planning time is observed, but no identifier depends on it
         return IntakeContext(
             route_id='github-' + projection.source_digest[:12],
             change_id=f'issue-{projection.number}-{projection.source_digest[:8]}',

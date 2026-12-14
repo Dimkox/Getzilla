@@ -25,7 +25,7 @@ def evidence(root, *, base_sha, head_sha, pre_risk):
                 head_kind='commit', fitness_status='pass', overall_status='pass', pre_risk=pre_risk)
 
 
-def handoff(snapshot, *, architecture, base_sha, head_sha):
+def handoff(snapshot, *, architecture, base_sha, head_sha, now=None):
     return GovernanceHandoffV1(governance_contract_version=1, governance_digest=GOVERNANCE_DIGEST,
                                governance_evidence_digest='f' * 64, architecture_digest=architecture['architecture_digest'],
                                exact_base_sha=base_sha, exact_head_sha=head_sha)
@@ -75,6 +75,10 @@ class RepositoryIntakeContextSourceTests(unittest.TestCase):
         for patcher in self.patchers:
             patcher.start()
             self.addCleanup(patcher.stop)
+        # Git of the module sees a clone of another owner, as in real work.
+        environment = patch.dict(module._GIT_ENVIRONMENT, {'GIT_TEST_ASSUME_DIFFERENT_OWNER': '1'})
+        environment.start()
+        self.addCleanup(environment.stop)
         self.projection = GitHubIssueProjection('dimkox/getzilla', 850, 'a' * 64, PLAN)
         self.source = RepositoryIntakeContextSource(self.root, fetch=lambda url: answer(self.base), trusted=trusted)
 
@@ -143,7 +147,10 @@ class RepositoryIntakeContextSourceTests(unittest.TestCase):
         cases['head ahead of the base'] = source()
         git(self.root, 'reset', '-q', '--hard', self.base)
         for url in ('https://github.com/owner/other.git', 'https://evil.example/github.com/Dimkox/Getzilla.git',
-                    'https://github.com/Dimkox/Getzilla.git/evil', 'ssh://git@evil.example/Dimkox/Getzilla.git'):
+                    'https://github.com/Dimkox/Getzilla.git/evil', 'ssh://git@evil.example/Dimkox/Getzilla.git',
+                    'https://evil.example/https://github.com/Dimkox/Getzilla.git',
+                    'ssh://git@evil.example/git@github.com:Dimkox/Getzilla.git',
+                    '/srv/mirror/https://github.com/Dimkox/Getzilla', 'https://github.com/Dimkox/Getzilla.git.evil'):
             git(self.root, 'remote', 'set-url', 'origin', url)
             cases['foreign origin ' + url] = source()
         git(self.root, 'remote', 'set-url', 'origin', 'git@github.com:Dimkox/Getzilla.git')
@@ -153,6 +160,13 @@ class RepositoryIntakeContextSourceTests(unittest.TestCase):
         (self.root / '.git' / 'shallow').write_text('')
         cases['shallow'] = source()
         (self.root / '.git' / 'shallow').unlink()
+        alternates = self.root / '.git' / 'objects' / 'info' / 'alternates'
+        alternates.parent.mkdir(exist_ok=True)
+        alternates.write_text('/srv/other/objects\n')
+        cases['object alternates'] = source()
+        alternates.unlink()
+        # Root is never a trusted intake worker.
+        cases['worker is root'] = (source(), {'os.geteuid': 0})
         nested = self.root / 'docs'
         nested.mkdir()
         (nested / 'README.md').write_text('x\n')
@@ -188,8 +202,27 @@ class RepositoryIntakeContextSourceTests(unittest.TestCase):
         self.assertEqual(good.verified_base('Dimkox/Getzilla'), self.base)
         for name, item in cases.items():
             with self.subTest(name=name):
+                if type(item) is tuple:
+                    source_item, overrides = item
+                    with patch.object(module.os, 'geteuid', return_value=overrides['os.geteuid']):
+                        with self.assertRaises(IssueRejected):
+                            source_item.build_context(self.projection, self.base)
+                    continue
                 with self.assertRaises(IssueRejected):
                     item.build_context(self.projection, self.base)
+        # The handoff builders receive the planning time of this source.
+        seen = []
+        moment = object()
+
+        def recording(load, **options):
+            seen.append(options.get('now'))
+            return handoff(load, **dict(options, now=None))
+
+        timed = source()
+        timed._trusted = lambda: (evidence, recording, Mock())
+        timed._clock = lambda: moment
+        timed.build_context(self.projection, self.base)
+        self.assertEqual(seen, [moment])
         # A clone the worker owns is not trusted: the worker could change it.
         with patch.object(module.os, 'geteuid', return_value=self.root.stat().st_uid), self.assertRaises(IssueRejected):
             source().build_context(self.projection, self.base)
