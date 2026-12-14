@@ -61,7 +61,8 @@ class GitRangeTests(unittest.TestCase):
         cases = {"v0.1.1a": "0.1.1a0", "0.1.1.RC1": "0.1.1rc1", "0.1.1-beta.1": "0.1.1b1", "0.1.1-1": "0.1.1.post1",
                  "1.0.alpha1": "1.0a1", "1.0-pre": "1.0rc0", "1.0preview3": "1.0rc3", "1.0-post2": "1.0.post2",
                  "1.0.rev3": "1.0.post3", "1.0-r4": "1.0.post4", "1.0_dev1": "1.0.dev1", "v2.0": "2.0",
-                 "v1!2.0": "1!2.0", "1.0+Ubuntu_1-2": "1.0+ubuntu.1.2"}
+                 "v1!2.0": "1!2.0", "1.0+Ubuntu_1-2": "1.0+ubuntu.1.2", "1.0.dev": "1.0.dev0", "1.0dev": "1.0.dev0",
+                 "1.0a": "1.0a0", "1.0.post": "1.0.post0", "1.0-dev": "1.0.dev0"}
         for spelling, canonical in cases.items():
             with self.subTest(spelling=spelling):
                 self.assertEqual(KV._pypi_full_key(spelling), KV._pypi_key(canonical))

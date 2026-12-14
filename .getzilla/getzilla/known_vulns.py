@@ -1080,7 +1080,7 @@ def _pypi_full_key(version: str) -> tuple[Any, ...]:
     if match['pre_l']:
         pre = (0, {'a': 0, 'b': 1, 'c': 2, 'rc': 2, 'alpha': 0, 'beta': 1, 'pre': 2, 'preview': 2}[match['pre_l']],
                int(match['pre_n'] or 0))
-    elif match['dev_n'] is not None and match['post_l'] is None and match['post_n1'] is None:
+    elif match['dev'] is not None and match['post_l'] is None and match['post_n1'] is None:
         pre = (-1, 0, 0)
     else:
         pre = (1, 0, 0)
@@ -1090,7 +1090,7 @@ def _pypi_full_key(version: str) -> tuple[Any, ...]:
         post = (0, int(match['post_n2'] or 0))
     else:
         post = (-1, 0)
-    dev = (1, 0) if match['dev_n'] is None else (0, int(match['dev_n']))
+    dev = (1, 0) if match['dev'] is None else (0, int(match['dev_n'] or 0))
     local = (0, ()) if match['local'] is None else (1, tuple(
         (1, int(part)) if part.isdigit() else (0, part) for part in re.split(r'[-_.]', match['local'])))
     return int(match['epoch'] or 0), tuple(release), pre, post, dev, local
