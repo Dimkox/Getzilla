@@ -69,6 +69,7 @@ class API:
         self.merges = []
         self.merge_errors = set()
         self.open_numbers = [1, 2]
+        self.merge_reply = {"merged": True}
         self.requests = []
         self.thread_pages = {None: threads()}
 
@@ -85,7 +86,7 @@ class API:
             self.merges.append((number, fields))
             if number in self.merge_errors:
                 raise RuntimeError("GitHub API failed: HTTP 405")
-            return {"merged": True}
+            return self.merge_reply
         if "/check-runs?" in path:
             return {"check_runs": self.runs}
         if "/files?" in path:
@@ -491,11 +492,206 @@ class AutoMergeTest(unittest.TestCase):
         self.assertEqual({"1": refusal}, json.loads(self.state.read_text()))
         self.assertEqual([], self.api.merges)
 
+    def test_a_merge_reply_without_an_explicit_confirmation_is_uncertain(self):
+        for reply in ({}, {"merged": "true"}, {"merged": False}, {"message": "Processing"}):
+            with self.subTest(reply=reply):
+                self.state.write_text("{}")
+                self.api.merge_reply = reply
+                self.assertIn("RuntimeError", self.main("--execute", "--pr", "1"))
+                self.assertIn("__merge_attempt__:1", json.loads(self.state.read_text()))
+        self.assertEqual([1, 1, 1, 1], [number for number, _ in self.api.merges])
+
+    def test_a_pr_reply_of_another_shape_keeps_the_attempt_and_still_delivers(self):
+        refusal = "# 1: отказ ошибка проверки: RuntimeError"
+        for reply in (None, [], {"state": "closed", "merged": True, "head": None}):
+            with self.subTest(reply=reply):
+                self.notification.reset_mock()
+                self.state.write_text(json.dumps({"1": refusal, "__merge_attempt__:1": {"sha": SHA},
+                                                  "__jira_pending__:1": refusal}))
+                self.enterContext(patch.object(automerge, "gh_api", return_value=reply))
+                self.assertIn("незавершённая попытка merge", self.main("--execute", "--pr", "1"))
+                self.assertEqual([refusal], [call.args[0] for call in self.notification.call_args_list])
+                self.assertEqual({"1": refusal, "__merge_attempt__:1": {"sha": SHA}}, json.loads(self.state.read_text()))
+        self.assertEqual([], self.api.merges)
+
+    def test_reconciliation_ends_an_attempt_only_on_an_explicit_outcome(self):
+        for changes in ({"state": None}, {"state": "closed"}, {"merged": None}):
+            with self.subTest(changes=changes):
+                self.state.write_text(json.dumps({"__merge_attempt__:1": {"sha": SHA}}))
+
+                def replied(path, method="GET", fields=None):
+                    response = API.github(self.api, path, method, fields)
+                    if isinstance(response, dict) and "head" in response:
+                        response.update(changes)
+                    return response
+
+                self.enterContext(patch.object(automerge, "gh_api", side_effect=replied))
+                self.assertIn("незавершённая попытка merge", self.main("--execute", "--pr", "1"))
+                self.assertEqual({"__merge_attempt__:1": {"sha": SHA}}, json.loads(self.state.read_text()))
+        self.assertEqual([], self.api.merges)
+        self.notification.assert_not_called()
+
+    def test_a_review_without_a_full_sha_is_refused_and_leaves_no_marker(self):
+        self.api.reviews = [comment(f"Ревью Claude, #1 на `{SHA[:-1]}` — одобрено")]
+        self.assertIn("последний вердикт не распознан", self.main("--execute", "--pr", "1"))
+        self.assertEqual({"1": "# 1: отказ последний вердикт не распознан"}, json.loads(self.state.read_text()))
+        self.api.reviews = [comment(f"Ревью Claude, #0 на `{SHA}` — одобрено")]
+        self.assertIn("вердикт Claude не найден", self.main("--execute", "--pr", "1"))
+        # A verdict for PR 0 never enters the batch.
+        self.api.open_numbers = [0]
+        self.assertEqual([], self.main("--execute").splitlines())
+        self.api.open_numbers = [1, 2]
+        self.assertEqual([], self.api.merges)
+
+    def test_the_attempt_marker_is_never_saved_with_a_sha_of_another_shape(self):
+        self.api.reviews = [comment(f"Ревью Claude, #1 на `{SHA[:-1]}` — одобрено")]
+        saved = []
+        original = automerge.save_state
+
+        def recording(state):
+            saved.append(json.loads(json.dumps(state)))
+            original(state)
+
+        self.enterContext(patch.object(automerge, "save_state", side_effect=recording))
+        self.main("--execute", "--pr", "1")
+        for state in saved:
+            for key, value in state.items():
+                if key.startswith("__merge_attempt__:"):
+                    self.assertRegex(value["sha"], r"^[0-9a-f]{40}$")
+        self.assertEqual([], self.api.merges)
+
+    def test_a_state_path_that_is_not_a_file_refuses_the_execute_mode(self):
+        self.state.mkdir()
+        output = io.StringIO()
+        with patch("sys.argv", ["gz_automerge", "--execute", "--pr", "1"]), \
+                contextlib.redirect_stdout(output), contextlib.redirect_stderr(io.StringIO()):
+            self.assertEqual(1, automerge.main())
+        self.assertEqual("", output.getvalue())
+        self.assertEqual([], self.api.merges)
+        self.notification.assert_not_called()
+
+    def test_a_pending_line_of_an_unresolved_attempt_is_delivered_and_the_marker_stays(self):
+        refusal = "# 1: отказ ошибка проверки: RuntimeError"
+        self.state.write_text(json.dumps({"1": refusal, "__merge_attempt__:1": {"sha": SHA},
+                                          "__jira_pending__:1": refusal}))
+        self.assertIn("незавершённая попытка merge", self.main("--execute", "--pr", "1"))
+        self.assertEqual([refusal], [call.args[0] for call in self.notification.call_args_list])
+        self.assertEqual({"1": refusal, "__merge_attempt__:1": {"sha": SHA}}, json.loads(self.state.read_text()))
+        self.assertEqual([], self.api.merges)
+
+    def test_a_merge_result_equal_to_the_saved_result_is_not_sent_again(self):
+        result = f"# 1: слит SHA {SHA}"
+        self.state.write_text(json.dumps({"1": result, "__merge_attempt__:1": {"sha": SHA}}))
+
+        def closed(path, method="GET", fields=None):
+            response = API.github(self.api, path, method, fields)
+            if isinstance(response, dict) and "head" in response:
+                response["state"] = "closed"
+                response["merged"] = True
+            return response
+
+        self.enterContext(patch.object(automerge, "gh_api", side_effect=closed))
+        errors = io.StringIO()
+        with contextlib.redirect_stderr(errors):
+            self.assertIn(result, self.main("--execute", "--pr", "1"))
+        self.assertEqual("", errors.getvalue())
+        self.notification.assert_not_called()
+        self.assertEqual({"1": result}, json.loads(self.state.read_text()))
+
+    def test_a_confirmed_result_drops_an_older_unsent_refusal(self):
+        for merged, line in ((True, f"# 1: слит SHA {SHA}"), (False, "# 1: отказ state=closed")):
+            with self.subTest(merged=merged):
+                self.notification.reset_mock()
+                self.state.write_text(json.dumps({"1": line, "__merge_attempt__:1": {"sha": SHA},
+                                                  "__jira_pending__:1": "# 1: отказ ошибка проверки: RuntimeError"}))
+
+                def closed(path, method="GET", fields=None):
+                    response = API.github(self.api, path, method, fields)
+                    if isinstance(response, dict) and "head" in response:
+                        response.update(state="closed", merged=merged)
+                    return response
+
+                self.enterContext(patch.object(automerge, "gh_api", side_effect=closed))
+                self.assertIn(line, self.main("--execute", "--pr", "1"))
+                self.notification.assert_not_called()
+                self.assertEqual({"1": line}, json.loads(self.state.read_text()))
+
+    def test_a_closed_pr_refusal_equal_to_the_saved_result_is_not_sent_again(self):
+        refusal = "# 1: отказ state=closed"
+        self.state.write_text(json.dumps({"1": refusal, "__merge_attempt__:1": {"sha": SHA}}))
+
+        def closed(path, method="GET", fields=None):
+            response = API.github(self.api, path, method, fields)
+            if isinstance(response, dict) and "head" in response:
+                response["state"] = "closed"
+                response["merged"] = False
+            return response
+
+        self.enterContext(patch.object(automerge, "gh_api", side_effect=closed))
+        errors = io.StringIO()
+        with contextlib.redirect_stderr(errors):
+            self.assertIn(refusal, self.main("--execute", "--pr", "1"))
+        self.assertEqual("", errors.getvalue())
+        self.notification.assert_not_called()
+        self.assertEqual({"1": refusal}, json.loads(self.state.read_text()))
+
+    def test_saved_entries_recover_when_the_open_listing_fails(self):
+        refusal = "# 1: отказ ошибка проверки: RuntimeError"
+        self.state.write_text(json.dumps({"1": refusal, "__merge_attempt__:1": {"sha": SHA},
+                                          "__jira_pending__:1": refusal}))
+
+        def failing(path, method="GET", fields=None):
+            if "/pulls?" in path:
+                raise OSError("GitHub down")
+            return API.github(self.api, path, method, fields)
+
+        self.enterContext(patch.object(automerge, "gh_api", side_effect=failing))
+        with contextlib.redirect_stderr(io.StringIO()):
+            self.assertIn("незавершённая попытка merge", self.main("--execute"))
+        self.assertEqual([refusal], [call.args[0] for call in self.notification.call_args_list])
+        self.assertEqual({"1": refusal, "__merge_attempt__:1": {"sha": SHA}}, json.loads(self.state.read_text()))
+        self.assertEqual([], self.api.merges)
+
+    def test_a_state_path_that_is_a_symlink_refuses_the_execute_mode(self):
+        target = self.state.with_name("target.json")
+        target.write_text("{}")
+        target.chmod(0o600)
+        self.state.symlink_to(target)
+        output = io.StringIO()
+        with patch("sys.argv", ["gz_automerge", "--execute", "--pr", "1"]),                 contextlib.redirect_stdout(output), contextlib.redirect_stderr(io.StringIO()):
+            self.assertEqual(1, automerge.main())
+        self.assertEqual("", output.getvalue())
+        self.assertTrue(self.state.is_symlink())
+        self.assertEqual("{}", target.read_text())
+        self.assertEqual([], self.api.merges)
+
+    def test_a_refusal_without_a_verdict_is_saved_with_its_jira_line(self):
+        for reviews, line in (([], "# 1: отказ вердикт Claude не найден"),):
+            with self.subTest(line=line):
+                self.api.reviews = reviews
+                self.assertIn(line, self.main("--execute", "--pr", "1"))
+                self.assertEqual([line], [call.args[0] for call in self.notification.call_args_list])
+                self.assertEqual({"1": line}, json.loads(self.state.read_text()))
+        self.assertEqual([], self.api.merges)
+
+    def test_abbreviated_options_are_refused(self):
+        for arguments in (["--e", "--pr", "1"], ["--exec", "--pr", "1"], ["--execute", "--pr", "01"]):
+            with self.subTest(arguments=arguments):
+                with patch("sys.argv", ["gz_automerge", *arguments]), contextlib.redirect_stderr(io.StringIO()):
+                    with self.assertRaises(SystemExit) as error:
+                        automerge.main()
+                self.assertEqual(2, error.exception.code)
+        self.assertEqual([], self.api.merges)
+        self.notification.assert_not_called()
+
     def test_unreadable_state_refuses_the_execute_mode(self):
         for text in ("not json", "[]", '"text"', '{"__merge_attempt__:1": null}',
                      '{"__merge_attempt__:1": {"sha": "x"}}', '{"__merge_attempt__:x": {"sha": "' + SHA + '"}}',
                      '{"__merge_attempt__:1": {"sha": "' + SHA + '", "extra": 1}}',
-                     '{"__jira_pending__:1": 5}', '{"__jira_pending__:x": "line"}', '{"1": 5}', '{"other": 1}'):
+                     '{"__jira_pending__:1": 5}', '{"__jira_pending__:x": "line"}', '{"1": 5}', '{"other": 1}',
+                     '{"__merge_attempt__:001": {"sha": "' + SHA + '"}}', '{"__jira_pending__:01": "line"}',
+                     '{"01": "line"}', '{"0": "line"}', '{"unknown:1": "line"}',
+                     '{"1": "x", "1": "y"}', '{"__merge_attempt__:1": null, "__merge_attempt__:1": {"sha": "' + SHA + '"}}'):
             with self.subTest(text=text):
                 self.state.write_text(text)
                 output = io.StringIO()

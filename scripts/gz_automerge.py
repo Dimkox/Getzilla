@@ -210,7 +210,7 @@ def verdicts() -> dict[int, dict]:
         if not header:
             continue
         number = int(header[1])
-        if number in found:
+        if number < 1 or number in found:
             continue
         detail = REVIEW_DETAIL.fullmatch(line[header.end():])
         found[number] = {
@@ -371,8 +371,9 @@ def evaluate(number: int, verdict: dict, dry_run: bool) -> str:
     if dry_run:
         return f"# {number}: сухой прогон слияние разрешено SHA {sha}"
     response = merge(number, sha)
-    if not response.get("merged"):
-        return f"# {number}: отказ GitHub merge failed"
+    if not isinstance(response, dict) or response.get("merged") is not True:
+        # Without an explicit confirmation the outcome of the request stays unknown.
+        raise MergeAttemptUncertain(RuntimeError("merge response without merged: true"))
     return f"# {number}: слит SHA {sha}"
 
 
@@ -393,19 +394,42 @@ def deliver(number: int, state: dict) -> None:
         save_state(state)
 
 
+def unique_object(pairs: list) -> dict:
+    """Decode a JSON object; a repeated key is a refusal."""
+    state = {}
+    for key, value in pairs:
+        if key in state:
+            raise ValueError(f"repeated key {key}")
+        state[key] = value
+    return state
+
+
+def canonical_number(key: str) -> str | None:
+    """The PR number of a saved key, without leading zeros; None for any other text."""
+    text = key.rsplit(":", 1)[-1]
+    return text if re.fullmatch(r"[1-9][0-9]*", text) else None
+
+
+def pr_argument(text: str) -> int:
+    """One PR number as written by GitHub: a bare positive decimal without leading zeros."""
+    if canonical_number(f"__:{text}") is None:
+        raise argparse.ArgumentTypeError("a PR number has no leading zeros")
+    return int(text)
+
+
 def valid_state(state: object) -> bool:
     """A saved state is trusted only when every record has its closed shape."""
     if not isinstance(state, dict):
         return False
     for key, value in state.items():
         if key.startswith("__merge_attempt__:"):
-            shape = (key.removeprefix("__merge_attempt__:").isdigit() and type(value) is dict
+            shape = (key.removeprefix("__merge_attempt__:") == canonical_number(key) and type(value) is dict
                      and set(value) == {"sha"} and type(value["sha"]) is str
                      and re.fullmatch(r"[0-9a-f]{40}", value["sha"]) is not None)
         elif key.startswith("__jira_pending__:"):
-            shape = key.removeprefix("__jira_pending__:").isdigit() and type(value) is str
+            shape = key.removeprefix("__jira_pending__:") == canonical_number(key) and type(value) is str
         else:
-            shape = key.isdigit() and type(value) is str
+            shape = canonical_number(key) == key and type(value) is str
         if not shape:
             return False
     return True
@@ -425,12 +449,13 @@ def save_state(state: dict) -> None:
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser()
+    # Full option names only: an abbreviation must not turn the dry run into execution.
+    parser = argparse.ArgumentParser(allow_abbrev=False)
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--dry-run", dest="dry_run", action="store_true")
     mode.add_argument("--execute", dest="dry_run", action="store_false")
     parser.set_defaults(dry_run=True)
-    parser.add_argument("--pr", type=int)
+    parser.add_argument("--pr", type=pr_argument)
     args = parser.parse_args()
     merge_lock_file = None
     if not args.dry_run:
@@ -445,10 +470,12 @@ def main() -> int:
         mapping = {}
         mapping_error = exc
     state = {}
-    if not args.dry_run and STATE_FILE.is_file():
+    if not args.dry_run and (STATE_FILE.exists() or STATE_FILE.is_symlink()):
         # Fail closed: without the saved markers a merge could be asked for twice.
         try:
-            state = json.loads(STATE_FILE.read_text(encoding="utf-8"))
+            if STATE_FILE.is_symlink() or not STATE_FILE.is_file():
+                raise ValueError("state path is not a regular file")
+            state = json.loads(STATE_FILE.read_text(encoding="utf-8"), object_pairs_hook=unique_object)
             if not valid_state(state):
                 raise ValueError("state has a record of an unknown shape")
         except (OSError, ValueError) as exc:
@@ -456,11 +483,21 @@ def main() -> int:
             merge_lock_file.close()
             return 1
     # A merged PR leaves the open list with its unsent Jira line or its attempt marker.
+    # The state was validated: every reserved key holds a canonical number.
     recovering = {
         int(key.rsplit(":", 1)[1]) for key in state
-        if key.startswith(("__jira_pending__:", "__merge_attempt__:")) and key.rsplit(":", 1)[1].isdigit()
+        if key.startswith(("__jira_pending__:", "__merge_attempt__:"))
     }
-    selected = [args.pr] if args.pr else sorted((set(mapping) & open_pull_numbers()) | recovering)
+    if args.pr:
+        selected = [args.pr]
+    else:
+        try:
+            open_numbers = set(mapping) & open_pull_numbers()
+        except Exception as exc:
+            # Saved entries do not depend on the listing of open pull requests.
+            open_numbers = set()
+            print(f"# -: отказ ошибка списка PR: {type(exc).__name__}", file=sys.stderr, flush=True)
+        selected = sorted(open_numbers | recovering)
     for number in selected:
         pending_key = f"__jira_pending__:{number}"
         attempt_key = f"__merge_attempt__:{number}"
@@ -470,41 +507,72 @@ def main() -> int:
                 pull = gh_api(f"repos/{GITHUB}/pulls/{number}")
             except Exception as exc:
                 line = f"# {number}: отказ ошибка проверки: {type(exc).__name__}"
+                if pending_key in state:
+                    deliver(number, state)
                 print(line, flush=True)
                 continue
+            if not isinstance(pull, dict) or not isinstance(pull.get("head"), dict):
+                # An answer of another shape says nothing about the attempt.
+                if pending_key in state:
+                    deliver(number, state)
+                print(f"# {number}: отказ незавершённая попытка merge требует reconciliation", flush=True)
+                continue
             if (
-                pull.get("state") != "open"
+                pull.get("state") == "closed"
                 and pull.get("merged") is True
                 and pull.get("head", {}).get("sha") == attempt["sha"]
             ):
                 line = f"# {number}: слит SHA {attempt['sha']}"
                 # The result and its undelivered Jira line replace the marker in one state update.
                 state.pop(attempt_key, None)
-                state[str(number)] = line
-                state[pending_key] = line
+                if state.get(str(number)) != line:
+                    state[str(number)] = line
+                    state[pending_key] = line
+                elif pending_key in state:
+                    # The confirmed outcome makes an older unsent line obsolete.
+                    state.pop(pending_key, None)
                 save_state(state)
+                if pending_key in state:
+                    deliver(number, state)
                 print(line, flush=True)
-                deliver(number, state)
                 continue
             if pull.get("state") == "open":
+                # The attempt stays; its undelivered line does not.
+                if pending_key in state:
+                    deliver(number, state)
+                print(f"# {number}: отказ незавершённая попытка merge требует reconciliation", flush=True)
+                continue
+            if pull.get("state") != "closed" or pull.get("merged") is not False:
+                # Only an explicit outcome of GitHub ends the attempt.
+                if pending_key in state:
+                    deliver(number, state)
                 print(f"# {number}: отказ незавершённая попытка merge требует reconciliation", flush=True)
                 continue
             # Closed without a merge: the attempt is over, and its outcome is reported like any other.
             line = f"# {number}: отказ state={pull.get('state')}"
             state.pop(attempt_key, None)
-            state[str(number)] = line
-            state[pending_key] = line
+            if state.get(str(number)) != line:
+                state[str(number)] = line
+                state[pending_key] = line
+            elif pending_key in state:
+                # The confirmed outcome makes an older unsent line obsolete.
+                state.pop(pending_key, None)
             save_state(state)
+            if pending_key in state:
+                deliver(number, state)
             print(line, flush=True)
-            deliver(number, state)
             continue
         if pending_key in state:
             deliver(number, state)
             continue
+        merge_uncertain = False
         if mapping_error is not None:
             line = f"# {number}: отказ ошибка проверки: {type(mapping_error).__name__}"
         elif number not in mapping:
             line = f"# {number}: отказ вердикт Claude не найден"
+        elif not re.fullmatch(r"[0-9a-f]{40}", mapping[number]["sha"]):
+            # The saved marker holds this SHA; a marker of another shape would spoil the state.
+            line = f"# {number}: отказ последний вердикт не распознан"
         elif not args.dry_run and state.get(str(number)) == f"# {number}: слит SHA {mapping[number]['sha']}":
             # A recorded successful merge of this exact SHA is final; never call the merge API again.
             print(state[str(number)], flush=True)
@@ -513,22 +581,21 @@ def main() -> int:
             if not args.dry_run:
                 state[attempt_key] = {"sha": mapping[number]["sha"]}
                 save_state(state)
-            merge_uncertain = False
             try:
                 line = evaluate(number, mapping[number], args.dry_run)
             except Exception as exc:
                 merge_uncertain = isinstance(exc, MergeAttemptUncertain)
                 error_name = "RuntimeError" if merge_uncertain else type(exc).__name__
                 line = f"# {number}: отказ ошибка проверки: {error_name}"
-            if not args.dry_run:
-                # An uncertain merge request keeps its marker: only reconciliation removes it.
-                # A new result and its undelivered Jira line are saved with the marker removal.
-                if not merge_uncertain:
-                    state.pop(attempt_key, None)
-                if state.get(str(number)) != line:
-                    state[str(number)] = line
-                    state[pending_key] = line
-                save_state(state)
+        if not args.dry_run:
+            # An uncertain merge request keeps its marker: only reconciliation removes it.
+            # A new result and its undelivered Jira line are saved with the marker removal.
+            if not merge_uncertain:
+                state.pop(attempt_key, None)
+            if state.get(str(number)) != line:
+                state[str(number)] = line
+                state[pending_key] = line
+            save_state(state)
         print(line, flush=True)
         if not args.dry_run and state.get(pending_key) == line:
             deliver(number, state)
