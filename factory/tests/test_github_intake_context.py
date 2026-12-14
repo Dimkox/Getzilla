@@ -1,5 +1,5 @@
 """IntakeContextSource: verified base and handoffs on the exact base of `main`."""
-from dataclasses import asdict, replace
+from dataclasses import asdict, dataclass, replace
 import json
 import os
 import subprocess
@@ -31,6 +31,30 @@ def handoff(snapshot, *, architecture, base_sha, head_sha, now=None):
                                exact_base_sha=base_sha, exact_head_sha=head_sha)
 
 
+@dataclass(frozen=True)
+class ForeignHandoff:
+    """The handoff class of the Getzilla governance module: the same fields, another type."""
+    governance_contract_version: int
+    governance_digest: str
+    governance_evidence_digest: str
+    architecture_digest: str
+    exact_base_sha: str
+    exact_head_sha: str
+
+    def to_dict(self):
+        return asdict(self)
+
+
+@dataclass(frozen=True)
+class ForeignHandoffWithNote(ForeignHandoff):
+    """A document with one field more than the contract closes."""
+    note: str = 'outside the contract'
+
+
+def foreign_handoff(snapshot, *, architecture, base_sha, head_sha, now=None):
+    return ForeignHandoff(1, GOVERNANCE_DIGEST, 'f' * 64, architecture['architecture_digest'], base_sha, head_sha)
+
+
 def git(root, *arguments):
     done = subprocess.run(['git', *arguments], cwd=root, capture_output=True, text=True, check=False,
                           env=dict(os.environ, GIT_CONFIG_GLOBAL='/dev/null', GIT_CONFIG_SYSTEM='/dev/null'))
@@ -52,6 +76,11 @@ PLAN = PlanNode(node_key='fix', title='Fix', acceptance=('AC-001',), invariants=
 
 
 class RepositoryIntakeContextSourceTests(unittest.TestCase):
+    """The worker is never root here: owner_uid > 0 refuses a clone owned by root.
+
+    The module refuses root as the intake worker, so these tests do not run as root.
+    """
+
     def setUp(self):
         import tempfile
         from pathlib import Path
@@ -126,16 +155,30 @@ class RepositoryIntakeContextSourceTests(unittest.TestCase):
                 item.verified_base('Dimkox/Getzilla')
             return item
 
-        # A base that is not the head of main on GitHub is refused before the checkout is read,
-        # even when it is a well-formed commit that exists locally.
+        github_head = '^exact base is not the head of main read from GitHub$'
         other = self.base[:-1] + ('0' if self.base[-1] != '0' else '1')
-        for fetched in (other, self.base[:-1] + '1' if other.endswith('1') else self.base[:-1] + '0'):
-            with self.subTest(name='not the GitHub head', fetched=fetched[:8]), self.assertRaises(IssueRejected):
-                RepositoryIntakeContextSource(
-                    self.root, owner_uid=self.owner, fetch=lambda url, fetched=fetched: answer(fetched), trusted=Mock()
-                ).build_context(self.projection, self.base)
-        with self.assertRaises(IssueRejected):
-            source().build_context(self.projection, other)
+        # A base that is not the head of main on GitHub is refused before the checkout is read,
+        # even when it is a well-formed commit that exists locally. The head is read again at
+        # build time: a caller cannot pass a local commit that GitHub did not name.
+        for name, fetched, asked in (('GitHub names another commit', other, self.base),
+                                     ('GitHub still names the base', self.base, other)):
+            def fetch(url, fetched=fetched):
+                return answer(fetched)
+
+            with self.subTest(name=name):
+                item = RepositoryIntakeContextSource(self.root, owner_uid=self.owner, fetch=fetch, trusted=trusted)
+                item.verified_base('Dimkox/Getzilla')
+                with self.assertRaisesRegex(IssueRejected, github_head):
+                    item.build_context(self.projection, asked)
+        # The owner of the clone is the account of the constructor argument, nothing else.
+        for bad in (None, '1000', True, 0, -1, 1000.0):
+            with self.subTest(owner_uid=bad), self.assertRaises(ValueError):
+                RepositoryIntakeContextSource(self.root, owner_uid=bad, fetch=lambda url: answer(self.base),
+                                              trusted=trusted)
+        # The worker never owns the clone it reads.
+        with patch.object(module.os, 'geteuid', return_value=self.owner), self.assertRaises(ValueError):
+            RepositoryIntakeContextSource(self.root, owner_uid=self.owner, fetch=lambda url: answer(self.base),
+                                          trusted=trusted)
 
         def refusing(message, owner=None):
             """The clone is read in its current state, with working trusted builders."""
@@ -178,7 +221,7 @@ class RepositoryIntakeContextSourceTests(unittest.TestCase):
         refusing('^trusted checkout must not use object alternates$')
         alternates.unlink()
         # The clone must belong to the expected account: any other owner is refused.
-        refusing(owned, owner=self.owner + 1)
+        refusing(owned, owner=self.owner + 2)  # the worker of these tests is owner + 1
         # Root is never a trusted intake worker.
         with patch.object(module.os, 'geteuid', return_value=0):
             refusing(writable)
@@ -205,6 +248,10 @@ class RepositoryIntakeContextSourceTests(unittest.TestCase):
         refusing(writable)
         (self.root / '.git' / 'config').chmod(0o644)
         nested.chmod(0o755)
+        # The root of the clone itself, which the walk below it does not see.
+        self.root.chmod(0o777)
+        refusing(writable)
+        self.root.chmod(0o755)
         # Any link is a refusal: inside the clone, outside it, and a dangling one.
         outside = self.root.parent / 'outside.txt'
         outside.write_text('mutable\n')
@@ -228,9 +275,6 @@ class RepositoryIntakeContextSourceTests(unittest.TestCase):
         timed._clock = lambda: moment
         timed.build_context(self.projection, self.base)
         self.assertEqual(seen, [moment])
-        # A clone the worker owns is not trusted: the worker could change it.
-        with patch.object(module.os, 'geteuid', return_value=self.owner):
-            refusing(writable)
         # A worktree of another clone is not a clone.
         worktree = self.root.parent / 'worktree'
         git(self.root, 'worktree', 'add', '-q', str(worktree), 'HEAD')
@@ -240,6 +284,36 @@ class RepositoryIntakeContextSourceTests(unittest.TestCase):
         for bad in ('abc', self.base[:-1], 12):
             with self.subTest(base=bad), self.assertRaises(IssueRejected):
                 source().build_context(self.projection, bad)
+
+    def test_a_change_of_the_clone_during_the_handoffs_is_a_refusal(self):
+        def dirty(snapshot, **options):
+            (self.root / 'changed-during-build.txt').write_text('x')
+            return handoff(snapshot, **options)
+
+        item = RepositoryIntakeContextSource(self.root, owner_uid=self.owner, fetch=lambda url: answer(self.base),
+                                             trusted=trusted)
+        item._trusted = lambda: (evidence, dirty, Mock())
+        with self.assertRaisesRegex(IssueRejected, '^trusted checkout is not clean$'):
+            item.build_context(self.projection, self.base)
+
+    def test_a_handoff_of_the_governance_module_is_read_through_the_contract(self):
+        item = RepositoryIntakeContextSource(self.root, owner_uid=self.owner, fetch=lambda url: answer(self.base),
+                                             trusted=trusted)
+        expected = item.build_context(self.projection, self.base)
+        item._trusted = lambda: (evidence, foreign_handoff, Mock())
+        self.assertEqual(item.build_context(self.projection, self.base), expected)
+        # A handoff outside the closed contract is a refusal.
+        def broken(snapshot, **options):
+            return replace(foreign_handoff(snapshot, **options), governance_digest='short')
+
+        def with_note(snapshot, **options):
+            return ForeignHandoffWithNote(**asdict(foreign_handoff(snapshot, **options)))
+
+        for name, build in (('digest outside HEX64', broken), ('field outside the closed contract', with_note)):
+            with self.subTest(name=name):
+                item._trusted = lambda build=build: (evidence, build, Mock())
+                with self.assertRaisesRegex(IssueRejected, '^governance handoff does not match the exact base$'):
+                    item.build_context(self.projection, self.base)
 
     def test_handoffs_are_built_on_the_pair_base_base_and_the_context_passes_the_preparer(self):
         calls, made = [], []
@@ -290,6 +364,20 @@ class RepositoryIntakeContextSourceTests(unittest.TestCase):
                                               clock=Mock()).build_context(self.projection, self.base)
         self.assertEqual((later.route_id, later.change_id, later.spec_digest),
                          (first.route_id, first.change_id, first.spec_digest))
+
+    def test_a_projection_of_another_repository_is_refused_before_the_clone_is_read(self):
+        outside = '^issue projection or exact base is outside the trusted intake$'
+        for repository in ('owner/other', 'Dimkox/Getzilla.git', '', None, ['dimkox/getzilla']):
+            with self.subTest(repository=repository):
+                build = Mock()
+                item = RepositoryIntakeContextSource(self.root, owner_uid=self.owner,
+                                                     fetch=lambda url: answer(self.base), trusted=build)
+                with self.assertRaisesRegex(IssueRejected, outside):
+                    item.build_context(replace(self.projection, repository=repository), self.base)
+                build.assert_not_called()
+        # The repository of this project is accepted in any letter case.
+        self.assertEqual(self.source.build_context(replace(self.projection, repository='DIMKOX/GETZILLA'), self.base),
+                         self.source.build_context(self.projection, self.base))
 
     def test_unqualified_or_failing_handoffs_are_refused_without_a_partial_context(self):
         good = evidence(self.root, base_sha=self.base, head_sha=self.base, pre_risk='red')

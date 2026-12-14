@@ -145,6 +145,9 @@ class RepositoryIntakeContextSource:
         """
         if type(owner_uid) is not int or not owner_uid > 0:
             raise ValueError('the uid of the account that owns the clone is required')
+        if owner_uid == os.geteuid():
+            # The owner of the clone can change it; the worker that reads it never owns it.
+            raise ValueError('the intake worker must not own the clone')
         self._owner_uid = owner_uid
         if not callable(fetch) or not callable(trusted):
             raise ValueError('an injected fetch and trusted handoff builders are required')
@@ -174,7 +177,10 @@ class RepositoryIntakeContextSource:
 
     def build_context(self, projection: GitHubIssueProjection, exact_base_sha: str) -> IntakeContext | None:
         if (type(projection) is not GitHubIssueProjection or not isinstance(exact_base_sha, str)
-                or not HEX40.fullmatch(exact_base_sha)):
+                or not HEX40.fullmatch(exact_base_sha)
+                # The context is bound to one repository, whatever created the projection.
+                or not isinstance(projection.repository, str)
+                or projection.repository.lower() != REPOSITORY.lower()):
             raise _refused('issue projection or exact base is outside the trusted intake')
         # The base is bound to GitHub at build time: it must still be the head of main.
         # A caller cannot pass a local commit that GitHub did not name.
@@ -200,11 +206,22 @@ class RepositoryIntakeContextSource:
                 raise _refused('architecture evidence does not qualify the exact base')
             governance = handoff(snapshot_loader(self.root), architecture=evidence_document,
                                  base_sha=exact_base_sha, head_sha=exact_base_sha, now=self._clock())
-            if (type(governance) is not GovernanceHandoffV1 or governance.exact_base_sha != exact_base_sha
+            try:
+                # The trusted builder returns the handoff class of its own module. The Factory
+                # contract is read from the document of the handoff, so a handoff of the Getzilla
+                # governance module and one of the Factory contract are both accepted, and a
+                # document outside the closed contract is a refusal.
+                governance = GovernanceHandoffV1.from_dict(asdict(governance))
+            except Exception as exc:
+                raise _refused('governance handoff does not match the exact base') from exc
+            if (governance.exact_base_sha != exact_base_sha
                     or governance.exact_head_sha != exact_base_sha
                     or governance.architecture_digest != evidence_document['architecture_digest']
                     or not HEX64.fullmatch(governance.governance_digest)):
                 raise _refused('governance handoff does not match the exact base')
+            # The builders read the clone for some time. A change of the clone during that time
+            # is a refusal, so the clone is checked again on the same base.
+            _checkout(self.root, exact_base_sha, self._owner_uid)
             architecture = ArchitectureHandoffV1(
                 architecture_contract_version=1,
                 architecture_digest=evidence_document['architecture_digest'],
