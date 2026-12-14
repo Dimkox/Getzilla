@@ -1,0 +1,14 @@
+{
+  "tool_use_id": "01a26411-90a9-7cc0-b788-088810ca1123",
+  "agent_id": "01a26411-90a9-7cc0-b788-088810ca1123",
+  "subagent_type": "security_reviewer",
+  "token_usage": {
+    "input_tokens": 38457,
+    "cache_creation_tokens": 0,
+    "cache_read_tokens": 502528,
+    "output_tokens": 3199,
+    "api_call_count": 13
+  },
+  "started_at": "2026-12-11T07:46:43.867842449Z",
+  "completed_at": "2026-12-11T11:39:12.661787765Z"
+}
