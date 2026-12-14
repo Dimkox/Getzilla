@@ -1381,6 +1381,8 @@ class CoverageLayout(unittest.TestCase):
                 self.assertEqual('--confcutdir=.' in command, os.name == 'nt')
 
     def test_measured_core_uses_parallel_coverage_without_xdist_pins(self) -> None:
+        self.enterContext(patch.dict(os.environ))
+        os.environ.pop('GETZILLA_TEST_TIMEOUT', None)  # this test pins the default budget
         with fixture() as root:
             (root / 'subject.py').write_text('value = 42\n')
             sample = root / 'tests/test_sample.py'
@@ -1395,7 +1397,8 @@ class CoverageLayout(unittest.TestCase):
                     raise AssertionError(f'unexpected dependency pin check: {name}')
                 return real_version(name)
 
-            def fake_parallel(_root, _config, data_file, workers, _environment, *, test_files):
+            def fake_parallel(_root, _config, data_file, workers, _environment, *, test_files, timeout):
+                self.assertEqual(timeout, python_test_runner.TIMEOUT)
                 self.assertEqual(workers, 1)
                 self.assertEqual(test_files, ['test_sample.py'])
                 data_file.write_bytes(b'current-run-coverage')
