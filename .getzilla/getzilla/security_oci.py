@@ -249,10 +249,18 @@ class _EntryJob:
 
     def __init__(self, budget):
         self.totals = budget.totals
+        self.unverified = set()
         self.images = {}
         self.stages = {}
         self.status = 'complete'
         self.refusal = None
+
+    def register_stage(self, stage):
+        if self.refusal is not None:
+            raise self.refusal
+        if stage not in _IMPORT_STAGES:
+            raise OCIError('Unknown OCI import stage')
+        self.stages.setdefault(stage, 0)
 
     def report(self):
         return dict(status=self.status, prior=0, images=list(self.images.values()), omitted=0,
@@ -268,6 +276,7 @@ def _entry_job(budget):
             budget.entry_report = job.report()
     finally:
         budget._layer_facts.clear()
+        job.unverified.clear()
         budget._job = None
         # A scanner can turn ValueError into a gap. It cannot admit an over-budget job.
         if job.refusal is not None:
@@ -292,11 +301,7 @@ def _measure_import_entries(budget, records, enabled, stage='import'):
     # Finish bounded diagnostics, then raise before yielding any verified images.
     job = budget._job
     if job is not None:
-        if job.refusal is not None:
-            raise job.refusal
-        if stage not in _IMPORT_STAGES:
-            raise OCIError('Unknown OCI import stage')
-        job.stages.setdefault(stage, 0)
+        job.register_stage(stage)
     elif not enabled or not 1 <= len(records) <= LIMITS['max_images']:
         yield None
         return
@@ -525,15 +530,22 @@ def _layer(path, media, expected, budget, *, descriptor_size=None):
                 budget.charge('expanded', fact.expanded, phase='layer-cached-expanded')
             else:
                 raw.seek(0)
+                if budget._job is not None:
+                    # A failed parse or final stability check leaves this digest reserved.
+                    unverified = budget._job.unverified
+                    if digest in unverified:
+                        raise OCIError('OCI layer validation already attempted')
+                    if len(budget._layer_facts) + len(unverified) >= LIMITS['max_layers']:
+                        raise OCIError('OCI job layer index exceeds bound')
+                    unverified.add(digest)
                 complete = _LayerFact(_LAYER_FACT_SEAL, key, *_parse_layer(raw, media, expected, budget))
     finally:
         source.close()
     # Insert only AFTER the held FD's final identity/stability check succeeds.
     if complete is not None:
         if budget._job is not None:
-            if len(budget._layer_facts) >= LIMITS['max_layers']:
-                raise OCIError('OCI job layer index exceeds bound')
             budget._layer_facts[digest] = complete
+            budget._job.unverified.remove(digest)
         elif len(budget._layer_facts) < _LAYER_CACHE_MAX:
             budget._layer_facts[key] = complete
 
@@ -1127,25 +1139,34 @@ def import_layouts(catalog, inventory, profile, workspace, *, _budget=None, meas
     All returned paths exist only during this context. Inputs are revalidated
     per consumption; a retained JSON declaration never grants scan credit.
     """
-    if _budget is not None and (type(_budget) is not _Budget or any(
-            _budget.profile[key] != profile[key] for key in (*LIMITS, 'platform'))):
-        raise OCIError('Shared OCI ledger differs from selected profile')
-    budget = _Budget(profile) if _budget is None else _budget
+    owner = _budget
     if _budget is not None:
+        if type(_budget) is not _Budget:
+            raise OCIError('Shared OCI ledger differs from selected profile')
         _stage = 'import' if measure_entries else 'base'
     elif authority._LIVE is not None and 'entry_budget' in authority._LIVE:
         owner = authority._LIVE['entry_budget']
-        if (type(owner) is not _Budget or owner._job is None
-                or authority._LIVE.get('native_guard') is not authority._GUARD):
+        if type(owner) is not _Budget or owner._job is None:
             raise OCIError('OCI entry job lifetime ended')
-        owner.tick()
-        budget.deadline = min(owner.deadline, budget.deadline)
-        budget._job, budget._layer_facts = owner._job, owner._layer_facts
-    if budget._guard is not None:
-        # The caller's tools/scratch directory can be outside the namespace
-        # volume. CI image copies must share the measured physical store.
-        workspace = budget._guard[0]
+    job = owner._job if owner is not None else None
+    if job is not None:
+        job.register_stage(_stage)
+    budget = _budget
+    imported = False
     try:
+        if budget is None:
+            budget = _Budget(profile)
+            if owner is not None:
+                if authority._LIVE.get('native_guard') is not authority._GUARD:
+                    raise OCIError('OCI entry job lifetime ended')
+                owner.tick()
+                budget.deadline = min(owner.deadline, budget.deadline)
+                budget._job, budget._layer_facts = job, owner._layer_facts
+        elif any(budget.profile[key] != profile[key] for key in (*LIMITS, 'platform')):
+            raise OCIError('Shared OCI ledger differs from selected profile')
+        if budget._guard is not None:
+            # CI image copies must share the measured physical store.
+            workspace = budget._guard[0]
         records = validate_selection(catalog, inventory, profile)
         with tempfile.TemporaryDirectory(prefix='verified-oci-', dir=workspace) as owned:
             images = []
@@ -1160,6 +1181,7 @@ def import_layouts(catalog, inventory, profile, workspace, *, _budget=None, meas
                     if any(value is not None and value != image.config_digest for value in wanted):
                         raise OCIError('Selected source config pin differs from OCI graph')
                     images.append(image)
+            imported = True
             budget.image_ordinal = -1
             try:
                 yield images
@@ -1170,8 +1192,11 @@ def import_layouts(catalog, inventory, profile, workspace, *, _budget=None, meas
     except (OSError, KeyError, TypeError, AttributeError, EOFError, tarfile.TarError):
         raise OCIError('Local OCI input unavailable, malformed or unsafe') from None
     finally:
-        budget.image_ordinal = -1
-        if budget._job is None:
-            budget._layer_facts.clear()
-        elif _budget is None:
-            budget._job, budget._layer_facts = None, {}
+        if job is not None and not imported and job.refusal is None:
+            job.status = 'partial'
+        if budget is not None:
+            budget.image_ordinal = -1
+            if job is None:
+                budget._layer_facts.clear()
+            elif _budget is None:
+                budget._job, budget._layer_facts = None, {}

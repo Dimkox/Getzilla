@@ -403,6 +403,68 @@ class LayerReuseControls(unittest.TestCase):
         path.write_bytes(oci.canonical(catalog))
         self.scan(path, inventory, profile).assert_not_called()
 
+    def test_job_retry_after_unstable_read_never_reparses_or_admits_failed_layer(self):
+        parse = oci._parse_layer
+
+        def unstable(raw, *args):
+            result = parse(raw, *args)
+            info = os.fstat(raw.fileno())
+            os.utime(raw.fileno(), ns=(info.st_atime_ns, info.st_mtime_ns + 1_000_000_000))
+            return result
+
+        catalog, inventory, profile = self.world(name="fresh")
+        path = self.root / "retry.json"
+        path.write_bytes(oci.canonical(catalog))
+        with self.producer_job(self.world()) as (budget, *_), mock.patch.object(
+            oci.tarfile, "open", wraps=tarfile.open
+        ) as parser:
+            with mock.patch.object(oci, "_parse_layer", side_effect=unstable):
+                self.scan(path, inventory, profile).assert_not_called()
+            retry = self.scan(path, inventory, profile)
+            self.assertEqual((parser.call_count, budget.totals["entries"]), (1, 2))
+            retry.assert_not_called()
+        self.assertEqual(budget.entry_report["status"], "partial")
+        self.assertEqual(budget.entry_report["stages"]["evaluate"], 1)
+        with self.producer_job(self.world()):
+            self.scan(path, inventory, profile).assert_called_once()
+
+    def test_job_retry_after_invalid_member_charges_one_attempt(self):
+        catalog, inventory, profile = self.world(name="../invalid")
+        path = self.root / "invalid.json"
+        path.write_bytes(oci.canonical(catalog))
+        with self.producer_job(self.world()) as (budget, *_), mock.patch.object(
+            oci.tarfile, "open", wraps=tarfile.open
+        ) as parser:
+            for _ in range(2):
+                self.scan(path, inventory, profile).assert_not_called()
+            self.assertEqual((parser.call_count, budget.totals["entries"]), (1, 2))
+        self.assertEqual(budget.entry_report["stages"]["evaluate"], 1)
+
+    def test_job_selection_abort_records_zero_and_stays_partial_after_success(self):
+        world = self.world()
+        catalog, inventory, profile = world
+        path = self.root / "stale.json"
+        path.write_bytes(oci.canonical(dict(catalog, inventory_sha256="b" * 64)))
+        with self.producer_job(world) as (budget, *_):
+            self.scan(path, inventory, profile).assert_not_called()
+            with oci.import_layouts(*world, self.root) as images:
+                self.assertEqual(len(images), 2)
+        report = budget.entry_report
+        self.assertEqual((report["status"], report.get("stages", {}).get("evaluate")), ("partial", 0))
+        self.assertEqual(report["stages"]["reimport"], 0)
+        self.assertEqual(sum(report["stages"].values()), 1)
+
+    def test_job_profile_abort_before_selection_marks_reimport_partial(self):
+        world = self.world()
+        catalog, inventory, profile = world
+        with self.producer_job(world) as (budget, *_):
+            with self.assertRaises(oci.OCIError), oci.import_layouts(
+                catalog, inventory, dict(profile, max_layers=0), self.root
+            ):
+                self.fail("invalid profile yielded images")
+        report = budget.entry_report
+        self.assertEqual((report["status"], report.get("stages", {}).get("reimport")), ("partial", 0))
+
     def test_job_partial_scan_survives_successful_reimport(self):
         world = self.world()
         with self.producer_job(world) as (budget, *_):
