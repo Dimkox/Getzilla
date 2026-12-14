@@ -1099,6 +1099,47 @@ def _ignore_inventory_directory(relative: PurePosixPath) -> bool:
     )
 
 
+_MANAGED_VENV = PurePosixPath(".venv")
+
+
+def _is_managed_venv_activation(root: Path, observed: tuple | None = None) -> bool:
+    """Accept only the root .venv link whose target is a held current-* directory.
+
+    The runtime parents are opened without following links from a held root
+    descriptor, and the link's target must be that exact held directory.
+    """
+    if fsx.WINDOWS or not hasattr(os, 'O_NOFOLLOW') or not hasattr(os, 'O_DIRECTORY'):
+        return False
+    link = root / ".venv"
+    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | getattr(os, 'O_CLOEXEC', 0)
+    descriptors = []
+    try:
+        before = os.lstat(link)
+        if not stat.S_ISLNK(before.st_mode):
+            return False
+        held = os.open(root, flags)
+        descriptors.append(held)
+        for part in (".getzilla", "runtime", "environments"):
+            held = os.open(part, flags, dir_fd=held)
+            descriptors.append(held)
+        name = PurePosixPath(os.readlink(link)).name
+        if not name.startswith("current-"):
+            return False
+        child = os.open(name, flags, dir_fd=held)
+        descriptors.append(child)
+        expected = os.fstat(child)
+        target = os.stat(link)
+        after = os.lstat(link)
+    except (OSError, RuntimeError, ValueError):
+        return False
+    finally:
+        for descriptor in reversed(descriptors):
+            os.close(descriptor)
+    identity = _inventory_identity(before)
+    if identity != _inventory_identity(after) or (observed is not None and identity != observed):
+        return False
+    return stat.S_ISDIR(target.st_mode) and (target.st_dev, target.st_ino) == (expected.st_dev, expected.st_ino)
+
 def _tracked_dot_venv_paths(root: Path) -> tuple[PurePosixPath, ...]:
     git_marker = root / ".git"
     try:
@@ -1188,6 +1229,7 @@ def _bounded_repository_inventory(root: Path) -> tuple[_RepositoryArtifact, ...]
     )
     tracked_dot_venv_paths = _tracked_dot_venv_paths(root)
     ignored_runtime_paths = _ignored_runtime_paths(root)
+    accepted_venv: list[tuple] = []
 
     def record_file(
         directory_fd: fsx.DirHandle,
@@ -1245,6 +1287,11 @@ def _bounded_repository_inventory(root: Path) -> tuple[_RepositoryArtifact, ...]
                 relative_text = relative.as_posix()
                 if relative_text in ignored_runtime_paths:
                     continue
+                if relative == _MANAGED_VENV:
+                    venv_identity = _inventory_identity(fsx.lstat_at(directory_fd, entry.name))
+                    if _is_managed_venv_activation(root, venv_identity):
+                        accepted_venv.append(venv_identity)
+                        continue
                 if fsx.WINDOWS:
                     # Scandir entries there carry no inode identity and report
                     # junctions as directories: classify from a real lstat.
@@ -1362,6 +1409,16 @@ def _bounded_repository_inventory(root: Path) -> tuple[_RepositoryArtifact, ...]
         walk(root_descriptor, PurePosixPath(), 0)
         for relative in tracked_dot_venv_paths:
             inventory_tracked_dot_venv_path(root_descriptor, relative)
+        if accepted_venv:
+            # The omitted activation link must still be the exact entry that
+            # was accepted once the inventory is complete; a link replaced
+            # after validation would otherwise escape the symlink report.
+            final = _inventory_identity(fsx.lstat_at(root_descriptor, _MANAGED_VENV.as_posix()))
+            if final != accepted_venv[0] or not _is_managed_venv_activation(root, final):
+                raise ArchitectureError(
+                    "managed .venv activation link changed during repository inventory",
+                    code="io",
+                )
     except ArchitectureError:
         raise
     except OSError as exc:

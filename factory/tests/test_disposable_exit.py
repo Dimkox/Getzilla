@@ -1,5 +1,6 @@
 from contextlib import ExitStack, contextmanager, redirect_stderr, redirect_stdout
 import io
+import os
 import tempfile
 from pathlib import Path
 import subprocess
@@ -46,6 +47,7 @@ class LiveProducerSourceTests(unittest.TestCase):
                     patch.object(runner, 'acknowledge_cleanup'), patch.object(runner, 'seal_component'), \
                     patch.object(runner, '_run', side_effect=lambda command, **kwargs: commands.append((command, kwargs))), \
                     patch('subprocess.Popen', side_effect=AssertionError('unexpected native effect')):
+                os.environ.pop('GETZILLA_TEST_TIMEOUT', None)  # default budget, not the operator's
                 self.assertEqual(runner._live_main(), 0)
             self.assertEqual(len(commands), 4)
             self.assertEqual(controller.python,
@@ -175,6 +177,7 @@ class DisposableExitTests(unittest.TestCase):
                 redirect_stdout(stdout),
                 redirect_stderr(stderr),
             ):
+                os.environ.pop('GETZILLA_TEST_TIMEOUT', None)  # default budget, not the operator's
                 yield SimpleNamespace(events=events, commands=commands, owner=owner, stdout=stdout, stderr=stderr)
 
     def test_pass_is_emitted_only_after_both_finalizers_succeed(self):

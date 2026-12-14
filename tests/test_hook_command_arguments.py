@@ -1,5 +1,7 @@
 import importlib.util
+from pathlib import Path
 import sys
+import tempfile
 import unittest
 
 from tests._support import PROJECT, project_copy, run_hook
@@ -92,8 +94,16 @@ class IndependentDenialObjectiveTests(unittest.TestCase):
         cls.lib = load_hook('_lib')
         cls.hook = load_hook('pre_tool_use')
 
+    def setUp(self):
+        # A private Getzilla root: objectives must not depend on this checkout's live route.
+        owned = tempfile.TemporaryDirectory()
+        self.addCleanup(owned.cleanup)
+        self.root = Path(owned.name).resolve()
+        (self.root / '.getzilla').mkdir()
+
     def objective(self, command, action='ambiguous-sensitive-shell', *, proven=False):
-        context = self.lib.RootContext(str(PROJECT), PROJECT, {}, PROJECT if proven else None,
+        root = self.root
+        context = self.lib.RootContext(str(root), root, {}, root if proven else None,
                                        'session-root' if proven else 'ambiguous-command-root')
         return self.hook._denial_fingerprints(
             'fixture-session', 'Bash', {'command': command},

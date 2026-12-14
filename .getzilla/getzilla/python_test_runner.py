@@ -45,8 +45,27 @@ from .verification_scope import FORCE_FULL_VARIABLE
 PINS = {'pytest': '9.1.1', 'pytest-xdist': '3.8.0', 'pytest-cov': '7.1.0', 'coverage': '7.15.4'}
 CONFIG = '.getzilla-test-runner.json'
 TIMEOUT = 900
+TIMEOUT_VARIABLE = 'GETZILLA_TEST_TIMEOUT'
+MAX_EXPLICIT_TIMEOUT = 86400
 DEFAULT_CORE_WORKER_CAP = 6
 DEFAULT_CORE_CPU_RESERVE = 2
+
+
+def core_test_timeout() -> int | None:
+    """Core test budget: 900 s unless the operator explicitly sets another one.
+
+    GETZILLA_TEST_TIMEOUT accepts whole seconds from 1 through 86400, or the
+    literal "unlimited" for no deadline. Anything else is refused rather than
+    silently falling back, so a typo cannot change the budget.
+    """
+    value = os.environ.get(TIMEOUT_VARIABLE)
+    if value is None:
+        return TIMEOUT
+    if value == 'unlimited':
+        return None
+    if not value.isascii() or not value.isdecimal() or len(value) > 5 or not 1 <= int(value) <= MAX_EXPLICIT_TIMEOUT:
+        raise RunnerError(f'{TIMEOUT_VARIABLE} must be unlimited or whole seconds from 1 to {MAX_EXPLICIT_TIMEOUT}')
+    return int(value)
 
 
 class RunnerError(ValueError):
@@ -466,7 +485,7 @@ def _output_file(retained: dict[str, ProcessResult | CleanupMetadata], label: st
 
 
 @_action_observed('owned-command', stage='command')
-def execute(command: list[str], root: Path, environment: dict[str, str], *, timeout: int = TIMEOUT,
+def execute(command: list[str], root: Path, environment: dict[str, str], *, timeout: int | None = TIMEOUT,
             termination_grace: float | None = None, inherited_fds: tuple[int, ...] = (), stdin_fd: int | None = None) -> ProcessResult:
     """Bound output and stop this invocation's process tree on interruption."""
     _action_ownership_mark('execute')
@@ -530,7 +549,7 @@ def execute(command: list[str], root: Path, environment: dict[str, str], *, time
                     reason = f'test process cancelled by {signal.Signals(cancelled()).name}'
                     stop_metadata = replace(stop_metadata, decision='owned_cancel')
                     break
-                elif time.monotonic() - started > timeout:
+                elif timeout is not None and time.monotonic() - started > timeout:
                     reason = 'test process timeout'
                     stop_metadata = replace(stop_metadata, decision='deadline')
                 elif os.fstat(stdout.fileno()).st_size + os.fstat(stderr.fileno()).st_size > OUTPUT_LIMIT:
@@ -792,7 +811,7 @@ def _diagnostic_pid(process):
 
 
 def _parallel_coverage_unittest(root: Path, config: Path, data_file: Path, workers: int, environment: dict[str, str], *,
-                                test_files: list[str] | None = None) -> ProcessResult:
+                                test_files: list[str] | None = None, timeout: int | None = TIMEOUT) -> ProcessResult:
     if test_files is None:
         test_files = _unittest_files(root)
     command = [sys.executable, '-m', 'coverage', 'run', '--parallel-mode', f'--rcfile={config}',
@@ -873,7 +892,7 @@ def _parallel_coverage_unittest(root: Path, config: Path, data_file: Path, worke
                         stderr=_read_limited(stderr),
                         stop_metadata=_action_child_stop(process.returncode, scope='selected_shard'),
                     ), result_file))
-                if time.monotonic() - started > TIMEOUT:
+                if timeout is not None and time.monotonic() - started > timeout:
                     stop_metadata = _action_StopMetadata(decision='deadline', result_policy='limit_124', cancel='none', scope='parallel_batch')
                     for _test_file, process, _stdout, _stderr, _result_file in active:
                         _stop(process)
@@ -959,6 +978,7 @@ def _run_directory(prefix: str, retained: dict[str, ProcessResult]):
 @_action_observed('core-controller', stage='run')
 def run_core_tests(root: Path, mode: str, workers: int) -> CoreTestRun:
     measured = mode in {'pr', 'release'}
+    budget = core_test_timeout()
     workers, engine = select_engine(workers, measured)
     if engine == 'pytest-xdist':
         version_requirements = list(PINS)
@@ -1015,10 +1035,11 @@ def run_core_tests(root: Path, mode: str, workers: int) -> CoreTestRun:
                 test_files = _unittest_files(root)
                 workers = min(workers, len(test_files))
                 with _action_span('core-test-process', stage='run'):
-                    tests = _parallel_coverage_unittest(root, config, data_file, workers, environment, test_files=test_files)
+                    tests = _parallel_coverage_unittest(root, config, data_file, workers, environment, test_files=test_files,
+                                                         timeout=budget)
             else:
                 with _action_span('core-test-process', stage='run'):
-                    tests = execute(command, root, environment)
+                    tests = execute(command, root, environment, timeout=budget)
                 if engine != 'pytest-xdist':
                     tests = _unittest_result(tests, result_file)
             diagnostics.record_core_stop(tests)
