@@ -1,0 +1,14 @@
+{
+  "tool_use_id": "01a276b8-f3b5-7b31-a40c-aba99f1904b8",
+  "agent_id": "01a276b8-f3b5-7b31-a40c-aba99f1904b8",
+  "subagent_type": "repo_explorer",
+  "token_usage": {
+    "input_tokens": 32484,
+    "cache_creation_tokens": 0,
+    "cache_read_tokens": 99034,
+    "output_tokens": 805,
+    "api_call_count": 5
+  },
+  "started_at": "2026-12-14T22:42:43.566101759Z",
+  "completed_at": "2026-12-14T22:53:07.164978458Z"
+}
