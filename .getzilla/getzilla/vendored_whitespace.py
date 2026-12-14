@@ -10,6 +10,8 @@ import json
 import re
 
 CATALOG_PATH = '.getzilla/config/vendored-source-catalog.json'
+# Upstream release commits carry long bodies: superpowers v7.1.0 is 139773 bytes.
+MAX_COMMIT_BYTES = 1048576
 KINDS = {'trailing-whitespace', 'space-before-tab', 'trailing-whitespace-and-space-before-tab',
          'new-blank-line-at-eof'}
 
@@ -78,7 +80,7 @@ def _owner(owner, canonical_path):
         raise ValueError('invalid custody owner')
     hash_value(owner['revision'], 40)
     commit = owner['commit']
-    if type(commit) is not str or len(commit.encode()) > 131072 or git_hash('commit', commit.encode()) != owner['revision']:
+    if type(commit) is not str or len(commit.encode()) > MAX_COMMIT_BYTES or git_hash('commit', commit.encode()) != owner['revision']:
         raise ValueError('pinned commit proof mismatch')
     root = re.match(r'tree ([0-9a-f]{40})\n', commit)
     if not root or type(owner['trees']) is not list or not 1 <= len(owner['trees']) <= 32:
