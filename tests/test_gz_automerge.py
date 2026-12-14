@@ -474,8 +474,28 @@ class AutoMergeTest(unittest.TestCase):
         self.assertEqual({"1": result}, json.loads(self.state.read_text()))
         self.assertEqual([], self.api.merges)
 
+    def test_a_pr_closed_without_merge_ends_its_attempt_with_a_reported_refusal(self):
+        self.state.write_text(json.dumps({"__merge_attempt__:1": {"sha": SHA}}))
+
+        def closed(path, method="GET", fields=None):
+            response = API.github(self.api, path, method, fields)
+            if isinstance(response, dict):
+                response["state"] = "closed"
+                response["merged"] = False
+            return response
+
+        self.enterContext(patch.object(automerge, "gh_api", side_effect=closed))
+        refusal = "# 1: отказ state=closed"
+        self.assertIn(refusal, self.main("--execute", "--pr", "1"))
+        self.assertEqual([refusal], [call.args[0] for call in self.notification.call_args_list])
+        self.assertEqual({"1": refusal}, json.loads(self.state.read_text()))
+        self.assertEqual([], self.api.merges)
+
     def test_unreadable_state_refuses_the_execute_mode(self):
-        for text in ("not json", "[]"):
+        for text in ("not json", "[]", '"text"', '{"__merge_attempt__:1": null}',
+                     '{"__merge_attempt__:1": {"sha": "x"}}', '{"__merge_attempt__:x": {"sha": "' + SHA + '"}}',
+                     '{"__merge_attempt__:1": {"sha": "' + SHA + '", "extra": 1}}',
+                     '{"__jira_pending__:1": 5}', '{"__jira_pending__:x": "line"}', '{"1": 5}', '{"other": 1}'):
             with self.subTest(text=text):
                 self.state.write_text(text)
                 output = io.StringIO()

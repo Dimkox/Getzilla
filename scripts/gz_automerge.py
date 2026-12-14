@@ -393,6 +393,24 @@ def deliver(number: int, state: dict) -> None:
         save_state(state)
 
 
+def valid_state(state: object) -> bool:
+    """A saved state is trusted only when every record has its closed shape."""
+    if not isinstance(state, dict):
+        return False
+    for key, value in state.items():
+        if key.startswith("__merge_attempt__:"):
+            shape = (key.removeprefix("__merge_attempt__:").isdigit() and type(value) is dict
+                     and set(value) == {"sha"} and type(value["sha"]) is str
+                     and re.fullmatch(r"[0-9a-f]{40}", value["sha"]) is not None)
+        elif key.startswith("__jira_pending__:"):
+            shape = key.removeprefix("__jira_pending__:").isdigit() and type(value) is str
+        else:
+            shape = key.isdigit() and type(value) is str
+        if not shape:
+            return False
+    return True
+
+
 def save_state(state: dict) -> None:
     STATE_FILE.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
     with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=STATE_FILE.parent, delete=False) as output:
@@ -431,8 +449,8 @@ def main() -> int:
         # Fail closed: without the saved markers a merge could be asked for twice.
         try:
             state = json.loads(STATE_FILE.read_text(encoding="utf-8"))
-            if not isinstance(state, dict):
-                raise ValueError("state is not an object")
+            if not valid_state(state):
+                raise ValueError("state has a record of an unknown shape")
         except (OSError, ValueError) as exc:
             print(f"state file unreadable: {type(exc).__name__}; merge refused", file=sys.stderr, flush=True)
             merge_lock_file.close()
@@ -471,9 +489,14 @@ def main() -> int:
             if pull.get("state") == "open":
                 print(f"# {number}: отказ незавершённая попытка merge требует reconciliation", flush=True)
                 continue
+            # Closed without a merge: the attempt is over, and its outcome is reported like any other.
+            line = f"# {number}: отказ state={pull.get('state')}"
             state.pop(attempt_key, None)
+            state[str(number)] = line
+            state[pending_key] = line
             save_state(state)
-            print(f"# {number}: отказ state={pull.get('state')}", flush=True)
+            print(line, flush=True)
+            deliver(number, state)
             continue
         if pending_key in state:
             deliver(number, state)
