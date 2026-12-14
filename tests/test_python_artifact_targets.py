@@ -357,7 +357,7 @@ class PythonArtifactTargetTests(unittest.TestCase):
             report=str(self.root/'report'),run={})
         @contextmanager
         def produce(*arguments):
-            yield {},{}
+            yield {}, {}, mock.Mock(entry_report=None)
         with mock.patch.object(target,'_facts',return_value=(descriptor,tags)), \
                 mock.patch.object(producer,'produce',produce), \
                 mock.patch.object(producer,'_pipeline_tools',return_value=self.root/'tools'), \
