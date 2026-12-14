@@ -159,7 +159,7 @@ class PreparationFaultControls(unittest.TestCase):
             report=str(self.root/'report'), run={})
         @contextmanager
         def produce(*arguments):
-            yield {}, {}, None
+            yield {}, {}, mock.Mock(entry_report=None)
         def atomic(path, raw):
             if path.name == 'preparation':
                 raise error

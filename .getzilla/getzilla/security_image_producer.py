@@ -306,10 +306,10 @@ def produce(root, source, run, volume, builder):
             images={image.reference:image for image in imported})
         try:
             require_builds(declared, source, run)
-            # The third value is the live observation of this job and this catalog only.
-            # It is complete after the import context exits, so the caller reads it
-            # after this producer has exited.
-            yield selection, catalog, shared_budget.entry_measurement
+            # The third value is the budget of this job and this catalog only. Its
+            # entry_report is written when the import context exits, so the caller
+            # reads it after this producer has exited.
+            yield selection, catalog, shared_budget
         finally:
             authority._LIVE = None
 
@@ -414,7 +414,7 @@ def _pipeline(request, volume, builder):
         source = cli.source_binding(root, cli.TRUSTED_ROOT, Path(directory))
         cli.validate_selection_authority(source, request['run'])
         report = None
-        with produce(root, source, request['run'], volume, builder) as (selection, catalog, entry_measurement):
+        with produce(root, source, request['run'], volume, builder) as (selection, catalog, entry_budget):
             selection_path, catalog_path = volume / 'selection.json', volume / 'catalog.json'
             _write(volume, selection_path.name, canonical(selection))
             _write(volume, catalog_path.name, canonical(catalog))
@@ -441,7 +441,7 @@ def _pipeline(request, volume, builder):
         # Read the measurement here: the import context completes it on exit.
         # Both reports retain UNVERIFIED/fail when ordinary obligations fail.
         # Build completion never changes scanner/finalizer outcome.
-        report = _with_entry_measurement(report, entry_measurement)
+        report = _with_entry_measurement(report, entry_budget.entry_report)
         cli._atomic(Path(request['report']), canonical(report))
         return report
 

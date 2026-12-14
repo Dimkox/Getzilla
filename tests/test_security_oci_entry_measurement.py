@@ -4,6 +4,7 @@ from pathlib import Path
 import io
 import json
 import sys
+import tempfile
 import unittest
 from contextlib import redirect_stdout
 from unittest import mock
@@ -158,20 +159,21 @@ class EntryMeasurementTests(unittest.TestCase):
             self.assertIsNone(value.entry_report)
         # The caller of the producer reads the third value after the producer exited.
         self.assertEqual(value.entry_report, observation)
+        self.assertIsNone(value.entry_measurement)
         self.assertEqual(observation['status'], 'complete')
         self.assertEqual([row[2] for row in observation['images']], [0, 4, 0])
 
     def test_pipeline_report_carries_the_complete_measurement(self):
         # The producer yields an observation that is complete only after its exit.
-        observation = dict(status='partial', prior=0, omitted=0, images=[['postgres', 'sha256:' + 'a' * 64, 0]])
+        # The real import context stands around the yield, as in produce(): the context
+        # writes entry_report of the budget on exit, and the pipeline reads it there.
+        value = budget()
 
         @contextmanager
         def produce(*arguments):
-            try:
-                yield {}, {}, observation
-            finally:
-                observation['status'] = 'complete'
-                observation['images'][0][2] = 12
+            with oci._measure_import_entries(value, records(3), True):
+                charge(value, 1, 12)
+                yield {}, {}, value
 
         written = {}
 
@@ -193,10 +195,33 @@ class EntryMeasurementTests(unittest.TestCase):
                 mock.patch.object(cli, '_atomic', side_effect=atomic), \
                 mock.patch.object(producer, '_write'), redirect_stdout(io.StringIO()):
             report = producer._pipeline(request, ROOT, object())
-        complete = dict(observation)
+        rows = [[name, 'sha256:' + format(index, '064x'), 12 * (name == 'python')]
+                for index, name in enumerate(('postgres', 'python', 'docker'), 1)]
+        complete = dict(status='complete', prior=0, omitted=0, images=rows)
         self.assertEqual(written['report.json'], dict(evaluated, image_entry_measurement=complete))
         self.assertEqual(report, written['report.json'])
-        self.assertEqual((complete['status'], complete['images'][0][2]), ('complete', 12))
+
+    def test_cli_report_of_a_refused_image_job_carries_the_measurement(self):
+        # The pipeline of the CLI refuses; the report on disk keeps the measurement of the job.
+        measurement = dict(status='partial', prior=0, omitted=3, images=[['postgres', 'sha256:' + 'a' * 64, 90000]])
+        fault = dict(phase='job-scope', inner_fault=dict(worker_fault=dict(phase='prepare',
+                                                                           entry_measurement=measurement)))
+        refused = producer.BackendUnavailable('image producer refused', detail=fault)
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            output = root / 'security-expanded.json'
+            arguments = ['--root', str(root), '--database', str(root / 'db'), '--artifacts', str(root / 'artifacts'),
+                         '--tools', str(root / 'tools'), '--produce-images', '--backend-tool-pins', str(root / 'pins'),
+                         '--input-profile', str(root / 'profile'), '--json-out', str(output)]
+            with mock.patch.object(producer, 'run_pipeline', side_effect=refused) as run, \
+                    mock.patch.object(cli, 'ci_run_context', return_value={}), redirect_stdout(io.StringIO()):
+                code = cli.main(arguments)
+            self.assertEqual(run.call_count, 1)
+            report = json.loads(output.read_text(encoding='utf-8'))
+        self.assertEqual(code, 1)
+        self.assertEqual((report['status'], report['qualification']), ('fail', 'UNVERIFIED'))
+        self.assertEqual(report['image_entry_measurement'], measurement)
+        self.assertEqual(report['fault'], fault)
 
     def test_the_worker_report_carries_the_measurement_and_grants_nothing_else(self):
         # No module state: two jobs cannot see the measurement of each other.
