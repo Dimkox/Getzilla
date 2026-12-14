@@ -1058,6 +1058,44 @@ def _pypi_key(version: str) -> tuple[Any, ...]:
     return int(match['epoch'] or 0), tuple(release), pre, post, dev, local
 
 
+# PEP 440 appendix B: every spelling that Python's packaging accepts as a release version.
+_PEP440_FULL = re.compile(
+    r'v?(?:(?P<epoch>[0-9]+)!)?(?P<release>[0-9]+(?:\.[0-9]+)*)'
+    r'(?P<pre>[-_.]?(?P<pre_l>a|b|c|rc|alpha|beta|pre|preview)[-_.]?(?P<pre_n>[0-9]+)?)?'
+    r'(?P<post>(?:-(?P<post_n1>[0-9]+))|(?:[-_.]?(?P<post_l>post|rev|r)[-_.]?(?P<post_n2>[0-9]+)?))?'
+    r'(?P<dev>[-_.]?dev[-_.]?(?P<dev_n>[0-9]+)?)?'
+    r'(?:\+(?P<local>[a-z0-9]+(?:[-_.][a-z0-9]+)*))?')
+
+
+def _pypi_full_key(version: str) -> tuple[Any, ...]:
+    """Any PEP440 spelling, normalized to the canonical key; other strings stay explicit unknown."""
+    if not isinstance(version, str) or len(version) > 512:
+        raise VulnerabilityError('unsupported PyPI version (PEP440)')
+    match = _PEP440_FULL.fullmatch(version.lower())
+    if match is None:
+        raise VulnerabilityError('unsupported PyPI version (PEP440)')
+    release = [int(part) for part in match['release'].split('.')]
+    while len(release) > 1 and release[-1] == 0:
+        release.pop()
+    if match['pre_l']:
+        pre = (0, {'a': 0, 'b': 1, 'c': 2, 'rc': 2, 'alpha': 0, 'beta': 1, 'pre': 2, 'preview': 2}[match['pre_l']],
+               int(match['pre_n'] or 0))
+    elif match['dev_n'] is not None and match['post_l'] is None and match['post_n1'] is None:
+        pre = (-1, 0, 0)
+    else:
+        pre = (1, 0, 0)
+    if match['post_n1'] is not None:
+        post = (0, int(match['post_n1']))
+    elif match['post_l']:
+        post = (0, int(match['post_n2'] or 0))
+    else:
+        post = (-1, 0)
+    dev = (1, 0) if match['dev_n'] is None else (0, int(match['dev_n']))
+    local = (0, ()) if match['local'] is None else (1, tuple(
+        (1, int(part)) if part.isdigit() else (0, part) for part in re.split(r'[-_.]', match['local'])))
+    return int(match['epoch'] or 0), tuple(release), pre, post, dev, local
+
+
 def _range_key(version: str, *, kind: str, ecosystem: str) -> tuple[Any, ...]:
     if kind == 'ECOSYSTEM' and ecosystem == 'Packagist':
         from .security_artifacts import composer_release_key
@@ -1149,8 +1187,15 @@ def _in_ranges(version: str, affected: dict[str, Any], *, ecosystem: str | None 
                 try:
                     matches.append(target == _pypi_key(value))
                 except VulnerabilityError:
-                    # A non-PEP440 tag is never a PyPI release; only a sibling
-                    # version range may decide the entry without it.
+                    # Outside the canonical subset, a full PEP440 version still
+                    # names a release and must match by its normalized spelling.
+                    try:
+                        matches.append(target == _pypi_full_key(value))
+                        continue
+                    except VulnerabilityError:
+                        pass
+                    # A string that is no PEP440 version is never a PyPI release; only a
+                    # sibling version range may decide the entry without it.
                     if not version_ranges:
                         raise
         # Other complete lists use literal identity; a miss needs no ordering.
