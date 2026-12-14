@@ -66,6 +66,7 @@ class RepositoryIntakeContextSourceTests(unittest.TestCase):
         git(self.root, 'commit', '-qm', 'fixture')
         git(self.root, 'remote', 'add', 'origin', 'https://github.com/Dimkox/Getzilla.git')
         self.base = git(self.root, 'rev-parse', 'HEAD')
+        self.owner = self.root.stat().st_uid
         # The clone belongs to another account: the worker is neither owner nor group member.
         for target in ('os.geteuid', 'os.getegid', 'os.getgroups'):
             self.addCleanup(setattr, os, target[3:], getattr(os, target[3:]))
@@ -80,7 +81,7 @@ class RepositoryIntakeContextSourceTests(unittest.TestCase):
         environment.start()
         self.addCleanup(environment.stop)
         self.projection = GitHubIssueProjection('dimkox/getzilla', 850, 'a' * 64, PLAN)
-        self.source = RepositoryIntakeContextSource(self.root, fetch=lambda url: answer(self.base), trusted=trusted)
+        self.source = RepositoryIntakeContextSource(self.root, owner_uid=self.owner, fetch=lambda url: answer(self.base), trusted=trusted)
 
     def test_verified_base_reads_the_head_of_main_through_the_injected_fetch(self):
         seen = []
@@ -89,7 +90,7 @@ class RepositoryIntakeContextSourceTests(unittest.TestCase):
             seen.append(url)
             return answer(self.base)
 
-        self.assertEqual(RepositoryIntakeContextSource(self.root, fetch=fetch, trusted=trusted).verified_base('Dimkox/Getzilla'), self.base)
+        self.assertEqual(RepositoryIntakeContextSource(self.root, owner_uid=self.owner, fetch=fetch, trusted=trusted).verified_base('Dimkox/Getzilla'), self.base)
         self.assertEqual(seen, [HEADS_URL])
 
     def test_unverified_base_is_refused_before_any_context_is_built(self):
@@ -102,7 +103,7 @@ class RepositoryIntakeContextSourceTests(unittest.TestCase):
                         raise OSError('offline')
                     return reply
 
-                source = RepositoryIntakeContextSource(self.root, fetch=fetch, trusted=trusted)
+                source = RepositoryIntakeContextSource(self.root, owner_uid=self.owner, fetch=fetch, trusted=trusted)
                 build = Mock()
                 source._trusted = build
                 with self.assertRaises(IssueRejected):
@@ -112,15 +113,15 @@ class RepositoryIntakeContextSourceTests(unittest.TestCase):
                 build.assert_not_called()
         for fetch, builders in ((None, trusted), (lambda url: b'', None), (lambda url: b'', 'builders')):
             with self.subTest(fetch=fetch, builders=builders), self.assertRaises(ValueError):
-                RepositoryIntakeContextSource(self.root, fetch=fetch, trusted=builders)
+                RepositoryIntakeContextSource(self.root, owner_uid=self.owner, fetch=fetch, trusted=builders)
         # A builder triple that is not three callables is a refusal, not an error.
         with self.assertRaises(IssueRejected):
-            RepositoryIntakeContextSource(self.root, fetch=lambda url: answer(self.base), trusted=lambda: (evidence, None, Mock())
+            RepositoryIntakeContextSource(self.root, owner_uid=self.owner, fetch=lambda url: answer(self.base), trusted=lambda: (evidence, None, Mock())
                                           ).build_context(self.projection, self.base)
 
     def test_checkout_that_is_not_the_exact_clean_read_only_clone_is_refused(self):
         def source(verify=True):
-            item = RepositoryIntakeContextSource(self.root, fetch=lambda url: answer(self.base), trusted=Mock())
+            item = RepositoryIntakeContextSource(self.root, owner_uid=self.owner, fetch=lambda url: answer(self.base), trusted=Mock())
             if verify:
                 item.verified_base('Dimkox/Getzilla')
             return item
@@ -131,20 +132,31 @@ class RepositoryIntakeContextSourceTests(unittest.TestCase):
         for fetched in (other, self.base[:-1] + '1' if other.endswith('1') else self.base[:-1] + '0'):
             with self.subTest(name='not the GitHub head', fetched=fetched[:8]), self.assertRaises(IssueRejected):
                 RepositoryIntakeContextSource(
-                    self.root, fetch=lambda url, fetched=fetched: answer(fetched), trusted=Mock()
+                    self.root, owner_uid=self.owner, fetch=lambda url, fetched=fetched: answer(fetched), trusted=Mock()
                 ).build_context(self.projection, self.base)
         with self.assertRaises(IssueRejected):
             source().build_context(self.projection, other)
 
-        cases = {}
+        def refusing(message, owner=None):
+            """The clone is read in its current state, with working trusted builders."""
+            item = RepositoryIntakeContextSource(
+                self.root, owner_uid=self.owner if owner is None else owner, fetch=lambda url: answer(self.base),
+                trusted=lambda: self.fail('the clone check must refuse before any handoff is built'))
+            item.verified_base('Dimkox/Getzilla')
+            with self.assertRaisesRegex(IssueRejected, message):
+                item.build_context(self.projection, self.base)
+
+        clean = '^trusted checkout is not clean$'
+        writable = '^trusted checkout must not be writable by the intake worker$'
+        owned = '^trusted checkout is not owned by the expected account$'
         (self.root / 'untracked.txt').write_text('x')
-        cases['untracked file'] = source()
+        refusing(clean)
         (self.root / 'untracked.txt').unlink()
         (self.root / 'README.md').write_text('changed\n')
-        cases['modified file'] = source()
+        refusing(clean)
         git(self.root, 'checkout', '-q', '--', 'README.md')
         git(self.root, 'commit', '-q', '--allow-empty', '-m', 'later')
-        cases['head ahead of the base'] = source()
+        refusing('^trusted checkout is not at the verified base$')
         git(self.root, 'reset', '-q', '--hard', self.base)
         for url in ('https://github.com/owner/other.git', 'https://evil.example/github.com/Dimkox/Getzilla.git',
                     'https://github.com/Dimkox/Getzilla.git/evil', 'ssh://git@evil.example/Dimkox/Getzilla.git',
@@ -152,21 +164,30 @@ class RepositoryIntakeContextSourceTests(unittest.TestCase):
                     'ssh://git@evil.example/git@github.com:Dimkox/Getzilla.git',
                     '/srv/mirror/https://github.com/Dimkox/Getzilla', 'https://github.com/Dimkox/Getzilla.git.evil'):
             git(self.root, 'remote', 'set-url', 'origin', url)
-            cases['foreign origin ' + url] = source()
+            refusing('^trusted checkout origin is not Dimkox/Getzilla$')
         git(self.root, 'remote', 'set-url', 'origin', 'git@github.com:Dimkox/Getzilla.git')
         (self.root / '.git' / 'info' / 'grafts').write_text(self.base + '\n')
-        cases['grafts'] = source()
+        refusing('^trusted checkout must have no grafts and must not be shallow$')
         (self.root / '.git' / 'info' / 'grafts').unlink()
         (self.root / '.git' / 'shallow').write_text('')
-        cases['shallow'] = source()
+        refusing('^trusted checkout must have no grafts and must not be shallow$')
         (self.root / '.git' / 'shallow').unlink()
         alternates = self.root / '.git' / 'objects' / 'info' / 'alternates'
         alternates.parent.mkdir(exist_ok=True)
         alternates.write_text('/srv/other/objects\n')
-        cases['object alternates'] = source()
+        refusing('^trusted checkout must not use object alternates$')
         alternates.unlink()
+        # The clone must belong to the expected account: any other owner is refused.
+        refusing(owned, owner=self.owner + 1)
         # Root is never a trusted intake worker.
-        cases['worker is root'] = (source(), {'os.geteuid': 0})
+        with patch.object(module.os, 'geteuid', return_value=0):
+            refusing(writable)
+        # The configuration of the clone cannot run a command under the worker.
+        marker = self.root.parent / 'fsmonitor-ran'
+        git(self.root, 'config', 'core.fsmonitor', 'touch ' + str(marker))
+        self.source.build_context(self.projection, self.base)
+        self.assertFalse(marker.exists())
+        git(self.root, 'config', '--unset', 'core.fsmonitor')
         nested = self.root / 'docs'
         nested.mkdir()
         (nested / 'README.md').write_text('x\n')
@@ -177,39 +198,23 @@ class RepositoryIntakeContextSourceTests(unittest.TestCase):
         for path in self.root.rglob('*'):
             path.chmod(path.stat().st_mode & ~0o022)
         (nested / 'README.md').chmod(0o666)
-        cases['writable nested file'] = RepositoryIntakeContextSource(
-            self.root, fetch=lambda url: answer(self.base), trusted=Mock())
+        refusing(writable)
         (nested / 'README.md').chmod(0o644)
         nested.chmod(0o775)
         (self.root / '.git' / 'config').chmod(0o666)
-        cases['writable nested directory and git file'] = RepositoryIntakeContextSource(
-            self.root, fetch=lambda url: answer(self.base), trusted=Mock())
+        refusing(writable)
         (self.root / '.git' / 'config').chmod(0o644)
         nested.chmod(0o755)
         # Any link is a refusal: inside the clone, outside it, and a dangling one.
         outside = self.root.parent / 'outside.txt'
         outside.write_text('mutable\n')
-        for name, target in (('link inside', nested / 'README.md'), ('link outside', outside),
-                              ('dangling link', self.root.parent / 'missing')):
+        for target in (nested / 'README.md', outside, self.root.parent / 'missing'):
             (nested / 'link.md').symlink_to(target)
-            cases[name] = RepositoryIntakeContextSource(
-                self.root, fetch=lambda url: answer(self.base), trusted=Mock())
+            refusing('^trusted checkout must not contain links$')
             (nested / 'link.md').unlink()
         # The good clone still passes with the new base.
-        good = source()
-        good._trusted = trusted
-        good.build_context(self.projection, self.base)
-        self.assertEqual(good.verified_base('Dimkox/Getzilla'), self.base)
-        for name, item in cases.items():
-            with self.subTest(name=name):
-                if type(item) is tuple:
-                    source_item, overrides = item
-                    with patch.object(module.os, 'geteuid', return_value=overrides['os.geteuid']):
-                        with self.assertRaises(IssueRejected):
-                            source_item.build_context(self.projection, self.base)
-                    continue
-                with self.assertRaises(IssueRejected):
-                    item.build_context(self.projection, self.base)
+        self.source.build_context(self.projection, self.base)
+        self.assertEqual(self.source.verified_base('Dimkox/Getzilla'), self.base)
         # The handoff builders receive the planning time of this source.
         seen = []
         moment = object()
@@ -224,13 +229,13 @@ class RepositoryIntakeContextSourceTests(unittest.TestCase):
         timed.build_context(self.projection, self.base)
         self.assertEqual(seen, [moment])
         # A clone the worker owns is not trusted: the worker could change it.
-        with patch.object(module.os, 'geteuid', return_value=self.root.stat().st_uid), self.assertRaises(IssueRejected):
-            source().build_context(self.projection, self.base)
+        with patch.object(module.os, 'geteuid', return_value=self.owner):
+            refusing(writable)
         # A worktree of another clone is not a clone.
         worktree = self.root.parent / 'worktree'
         git(self.root, 'worktree', 'add', '-q', str(worktree), 'HEAD')
         with self.assertRaises(IssueRejected):
-            RepositoryIntakeContextSource(worktree, fetch=lambda url: answer(self.base), trusted=trusted).build_context(
+            RepositoryIntakeContextSource(worktree, owner_uid=self.owner, fetch=lambda url: answer(self.base), trusted=trusted).build_context(
                 self.projection, self.base)
         for bad in ('abc', self.base[:-1], 12):
             with self.subTest(base=bad), self.assertRaises(IssueRejected):
@@ -249,7 +254,7 @@ class RepositoryIntakeContextSourceTests(unittest.TestCase):
             calls.append(('handoff', options))
             return handoff(load, **options)
 
-        source = RepositoryIntakeContextSource(self.root, fetch=lambda url: answer(self.base),
+        source = RepositoryIntakeContextSource(self.root, owner_uid=self.owner, fetch=lambda url: answer(self.base),
                                                trusted=lambda: (evidence_spy, handoff_spy, lambda root: snapshot))
         first = source.build_context(self.projection, self.base)
         again = source.build_context(self.projection, self.base)
@@ -281,7 +286,7 @@ class RepositoryIntakeContextSourceTests(unittest.TestCase):
         self.assertEqual(prepared['route_id'], first.route_id)
         self.assertEqual(prepared['change_id'], first.change_id)
         # The identifiers do not depend on the day of the planning.
-        later = RepositoryIntakeContextSource(self.root, fetch=lambda url: answer(self.base), trusted=trusted,
+        later = RepositoryIntakeContextSource(self.root, owner_uid=self.owner, fetch=lambda url: answer(self.base), trusted=trusted,
                                               clock=Mock()).build_context(self.projection, self.base)
         self.assertEqual((later.route_id, later.change_id, later.spec_digest),
                          (first.route_id, first.change_id, first.spec_digest))
@@ -299,7 +304,7 @@ class RepositoryIntakeContextSourceTests(unittest.TestCase):
         for name, document in variants.items():
             with self.subTest(name=name), self.assertRaises(IssueRejected):
                 RepositoryIntakeContextSource(
-                    self.root, fetch=lambda url: answer(self.base),
+                    self.root, owner_uid=self.owner, fetch=lambda url: answer(self.base),
                     trusted=lambda: (lambda *a, document=document, **k: document, handoff, Mock())).build_context(
                     self.projection, self.base)
         failures = {
@@ -313,14 +318,14 @@ class RepositoryIntakeContextSourceTests(unittest.TestCase):
         for name, failing in failures.items():
             with self.subTest(name=name), self.assertRaises(IssueRejected):
                 RepositoryIntakeContextSource(
-                    self.root, fetch=lambda url: answer(self.base),
+                    self.root, owner_uid=self.owner, fetch=lambda url: answer(self.base),
                     trusted=lambda: (evidence, failing, Mock())).build_context(self.projection, self.base)
 
         def unavailable():
             raise ImportError('getzilla is not installed')
 
         with self.assertRaises(IssueRejected):
-            RepositoryIntakeContextSource(self.root, fetch=lambda url: answer(self.base),
+            RepositoryIntakeContextSource(self.root, owner_uid=self.owner, fetch=lambda url: answer(self.base),
                                           trusted=unavailable).build_context(self.projection, self.base)
 
     def test_the_module_owns_no_network_client(self):

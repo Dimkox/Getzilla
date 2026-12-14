@@ -41,7 +41,10 @@ def _refused(message: str) -> IssueRejected:
 def _git(root: Path, *arguments: str) -> str:
     try:
         # The clone belongs to another account: Git refuses it without this protected exception.
-        done = subprocess.run(['git', '-c', 'safe.directory=' + os.fspath(root.absolute()), *arguments], cwd=root,
+        # safe.directory admits the configuration of the clone; fsmonitor would let that
+        # configuration run a command under the worker, so it stays off.
+        done = subprocess.run(['git', '-c', 'safe.directory=' + os.fspath(root.absolute()),
+                               '-c', 'core.fsmonitor=false', *arguments], cwd=root,
                               env=_GIT_ENVIRONMENT, capture_output=True,
                               text=True, timeout=30, check=False)
     except (OSError, subprocess.SubprocessError) as exc:
@@ -67,8 +70,8 @@ def _writable_by_worker(info: os.stat_result) -> bool:
             or bool(mode & stat.S_IWGRP) and (info.st_gid == os.getegid() or info.st_gid in groups))
 
 
-def _no_writable_descendant(root: Path) -> None:
-    """No entry below the clone may be a link or be writable by this process.
+def _no_writable_descendant(root: Path, owner_uid: int) -> None:
+    """No entry below the clone may be a link, belong to another account or be writable here.
 
     Dimkox/Getzilla tracks no symlink. A link could lead a handoff builder to data outside
     the verified tree, so any link is a refusal.
@@ -86,6 +89,8 @@ def _no_writable_descendant(root: Path) -> None:
                     info = entry.stat(follow_symlinks=False)
                 except OSError as exc:
                     raise _refused('trusted checkout is unreadable') from exc
+                if info.st_uid != owner_uid:
+                    raise _refused('trusted checkout is not owned by the expected account')
                 if stat.S_ISLNK(info.st_mode):
                     raise _refused('trusted checkout must not contain links')
                 if _writable_by_worker(info):
@@ -94,17 +99,23 @@ def _no_writable_descendant(root: Path) -> None:
                     pending.append(Path(entry.path))
 
 
-def _checkout(root: Path, base: str) -> None:
-    """The clone is exactly at the base, clean, whole, bound to Dimkox/Getzilla and not writable here."""
+def _checkout(root: Path, base: str, owner_uid: int) -> None:
+    """The clone is exactly at the base, clean, whole, bound to Dimkox/Getzilla, owned by the
+    expected account and not writable here.
+    """
     if not root.is_dir() or root.is_symlink() or root.resolve() != root.absolute():
         raise _refused('trusted checkout is missing or is a link')
     git_directory = root / '.git'
     if not git_directory.is_dir() or git_directory.is_symlink():
         raise _refused('trusted checkout must be a clone, not a worktree or a link')
     try:
+        # Every Git call admits the configuration of the clone, so the clone must be the one
+        # of the expected account, not any clone of an account other than the worker.
+        if any(info.st_uid != owner_uid for info in (root.stat(), git_directory.stat())):
+            raise _refused('trusted checkout is not owned by the expected account')
         if _writable_by_worker(git_directory.stat()) or _writable_by_worker(root.stat()):
             raise _refused('trusted checkout must not be writable by the intake worker')
-        _no_writable_descendant(root)
+        _no_writable_descendant(root, owner_uid)
         if (git_directory / 'info' / 'grafts').exists() or (git_directory / 'shallow').exists():
             raise _refused('trusted checkout must have no grafts and must not be shallow')
         # Objects of the base must come from this clone, not from a store outside it.
@@ -127,8 +138,14 @@ def _checkout(root: Path, base: str) -> None:
 class RepositoryIntakeContextSource:
     """Read verified repository state and handoffs bound to the exact base (IntakeContextSource)."""
 
-    def __init__(self, root: Path, *, fetch, trusted, clock=None):
-        """`trusted()` returns (architecture_evidence, build_governance_handoff, load_governance)."""
+    def __init__(self, root: Path, *, owner_uid, fetch, trusted, clock=None):
+        """`owner_uid` owns every entry of the clone and is not the worker.
+
+        `trusted()` returns (architecture_evidence, build_governance_handoff, load_governance).
+        """
+        if type(owner_uid) is not int or not owner_uid > 0:
+            raise ValueError('the uid of the account that owns the clone is required')
+        self._owner_uid = owner_uid
         if not callable(fetch) or not callable(trusted):
             raise ValueError('an injected fetch and trusted handoff builders are required')
         self.root = Path(root)
@@ -163,7 +180,7 @@ class RepositoryIntakeContextSource:
         # A caller cannot pass a local commit that GitHub did not name.
         if self.verified_base(REPOSITORY) != exact_base_sha:
             raise _refused('exact base is not the head of main read from GitHub')
-        _checkout(self.root, exact_base_sha)
+        _checkout(self.root, exact_base_sha, self._owner_uid)
         try:
             try:
                 evidence, handoff, snapshot_loader = self._trusted()
