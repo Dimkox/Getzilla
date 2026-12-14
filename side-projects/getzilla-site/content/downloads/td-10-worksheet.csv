@@ -1,0 +1,6 @@
+Signal,Maintenance consequence,Bounded response
+Repeated generated helpers,Inconsistent rule changes,Map and consolidate true shared policy
+Unexplained dependencies,Upgrade and support burden,Confirm need and remove unused packages
+Implementation-shaped tests,Uncertain behavior contract,Add independent acceptance examples
+Unowned backend resources,Slow diagnosis and risky changes,Assign owners and document boundaries
+Large unreviewed patches,Hidden coupling and assumptions,Narrow future changes and review hotspots

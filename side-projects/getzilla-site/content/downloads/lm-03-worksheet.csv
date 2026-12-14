@@ -1,0 +1,5 @@
+Intervention,Intended result,Verification
+Runtime upgrade,Supported execution environment,Representative build and integration checks
+Refactoring,Simpler change boundary,Behavior preserved under regression checks
+Replatforming,New operating environment,Deployment and recovery rehearsal
+Component replacement,New implementation of a capability,Contract and data reconciliation checks

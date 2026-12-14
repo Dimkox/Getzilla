@@ -1,0 +1,5 @@
+Behavior,Useful boundary,What it cannot establish alone
+Price formula,Direct unit,Input wiring
+Validation message,Rendered component,Live API contract
+Focus behavior,Browser component,Whole-app navigation
+Purchase journey,End-to-end,Every calculation boundary

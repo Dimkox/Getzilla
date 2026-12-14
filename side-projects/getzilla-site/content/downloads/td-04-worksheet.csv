@@ -1,0 +1,5 @@
+Finding,Evidence to collect,Possible bounded outcome
+Repeated changes to duplicated rule,Recent diffs and divergent results,Share one tested calculation
+Unreliable release check,Failed runs and rerun history,Reproduce and repair one flaky fixture
+Unsupported dependency,Locked version and actual usage,Upgrade with focused regression checks
+Unowned critical module,Recent incidents and approval path,Assign owner and add boundary tests

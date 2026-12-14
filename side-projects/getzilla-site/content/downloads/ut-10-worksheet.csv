@@ -1,0 +1,5 @@
+Review question,Concrete check,Reject when
+Does it assert the contract?,Check the result for a known input,It only checks a mock was called
+Is the expected value independent?,Work through the example separately,Expected value calls the same helper
+Is the boundary covered?,"Try just below, at and above threshold",Only one convenient input exists
+Can it fail usefully?,Deliberately change the result locally,The test still passes

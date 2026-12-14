@@ -1,0 +1,6 @@
+Debt source,Recurring consequence,Bounded next step
+Duplicated discount logic,Coordinated edits and inconsistent totals,Map differences and consolidate policy
+Shared internal reporting structure,Unnecessary cross-service releases,Define a stable reporting contract
+Unstable rule tests,Slow and ambiguous verification,Add focused deterministic checks
+Undocumented release file,Dependence on one maintainer,Rehearse a reproducible release
+Unknown retry decisions,Repeated investigation and risky changes,Recover intent and characterize behavior

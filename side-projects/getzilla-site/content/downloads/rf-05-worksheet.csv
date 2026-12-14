@@ -1,0 +1,5 @@
+Change,Potential surprise,Check
+Extract method,Changed null or overload behavior,Compile and boundary tests
+Try-with-resources,Closing a caller-owned resource,Ownership and failure-path test
+Loop to stream,Ordering or side effects change,"Empty, ordered, and repeated inputs"
+Rename class or method,Reflection or configuration reference breaks,Search configuration and integration tests

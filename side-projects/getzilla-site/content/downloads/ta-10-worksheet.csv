@@ -1,0 +1,5 @@
+Problem,Prefer,Avoid
+Delayed confirmation,Wait for confirmation condition,Fixed long sleep
+Changing layout,Stable agreed locator,Positional XPath chain
+Shared login state,Independent session fixture,Ordered test dependency
+Hard diagnosis,Assertion plus browser context,Generic failure message

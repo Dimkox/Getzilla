@@ -1,0 +1,6 @@
+Transformation risk,Input example,Expected behavior
+Left join filtering,Unmatched source row,Row retained with null match
+Classification boundary,Value at threshold,Defined category
+Null handling,Missing optional value,Defined fallback
+Duplicate join key,Repeated lookup key,Intended output grain
+Incremental branch,Explicit macro override,Expected selected rows

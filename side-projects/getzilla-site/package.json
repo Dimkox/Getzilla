@@ -1,0 +1,8 @@
+{
+  "name": "getzilla-site",
+  "private": true,
+  "dependencies": {
+    "@axe-core/playwright": "^4.14.1",
+    "playwright-core": "^1.66.0"
+  }
+}

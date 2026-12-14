@@ -1,0 +1,5 @@
+Risk,Setup,Assertion
+Pure service rule,Direct instance or TestBed,Exact result
+Template binding,Component fixture,Rendered value
+Injected error,Controlled provider,Visible error state
+HTTP request mapping,HTTP testing facilities,Request and handled response

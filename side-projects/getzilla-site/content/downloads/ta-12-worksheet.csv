@@ -1,0 +1,5 @@
+Journey step,Typical setup choice,Evidence limit
+Existing account,Fixture creation,Does not test registration
+Payment authorization,Controlled sandbox,Does not prove live settlement
+Order persistence,Real test database,Checks stored order mapping
+Confirmation page,Real browser,Checks visible user outcome

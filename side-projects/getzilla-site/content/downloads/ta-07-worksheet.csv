@@ -1,0 +1,5 @@
+Capability,Probe,Decision evidence
+Async handling,Delayed result,Readable deterministic assertion
+Fixture isolation,Parallel data changes,No cross-test interference
+Diagnostics,Intentional failure,Useful stack or trace
+Team fit,Independent handover,Engineer can extend test

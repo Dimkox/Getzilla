@@ -1,0 +1,5 @@
+Change,Contract to inspect,Practical test
+List to generator,Timing and repeat iteration,Consume twice and test failure timing
+Extract function,Defaults and exception behavior,Boundary inputs and repeated calls
+Context manager,Resource ownership and closure,Caller-owned and failing-resource cases
+Move module,Import order and side effects,Package startup and isolated imports

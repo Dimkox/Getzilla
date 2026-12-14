@@ -1,0 +1,5 @@
+Shortcut,Why it matters,Concrete gate
+Shared demo account,No customer isolation evidence,Test separate actor roles
+Permissive storage rules,Direct access may bypass UI,Reject another user's object request
+Browser-held secret,Users can inspect client assets,Move privileged operation server-side
+Unowned generated backend,Security changes have no maintainer,Assign resource and code ownership

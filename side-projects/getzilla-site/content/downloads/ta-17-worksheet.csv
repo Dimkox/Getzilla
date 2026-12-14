@@ -1,0 +1,6 @@
+Criterion,Practical probe,Evidence
+Layer fit,Representative workflow,Required interfaces exercised
+Failure quality,Intentional defect,Actionable assertion and artifacts
+Maintenance,Small product change,Reviewable repair
+Ownership,Export and offline run,Accessible tests and results
+Security,Artifact access review,Controlled sensitive data

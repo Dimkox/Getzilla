@@ -1,0 +1,5 @@
+Concern,Prefer,Reason
+Async operation,Awaited Task test,Observe failures
+Current time,Controlled clock,Stable boundary
+Data access mapping,Real provider integration,Check actual query behavior
+Case discovery,Existing framework attributes,Cases actually execute

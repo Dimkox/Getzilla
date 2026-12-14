@@ -1,0 +1,5 @@
+Record,Example,Acceptance evidence
+Expected rule,Duplicate callback must not add another credit,One logical update for repeated fixture
+Actual failure,Second request creates a second row,Baseline test reproduces duplication
+Fix boundary,Deduplicate by verified event identity,Same event blocked; new event allowed
+Regression guard,Keep the local repeated-event test,Failure on a deliberately broken candidate

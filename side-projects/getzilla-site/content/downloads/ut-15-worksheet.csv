@@ -1,0 +1,5 @@
+Need,Mechanism,Design note
+Related boundaries,Table-driven subtests,Explicit expected values
+Fatal setup failure,t.Fatalf,Stop misleading follow-up
+State cleanup,t.Cleanup,Restore after failure
+External lookup,Narrow interface or function,Return controlled error

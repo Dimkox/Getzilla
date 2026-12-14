@@ -1,0 +1,6 @@
+Criterion,Request,Evidence to assess
+Behavior preservation,Explicit stable contracts,Before-and-after regression results
+Domain understanding,Explanation of apparent duplication,Correct treatment of business exceptions
+Human ownership,Named review responsibilities,"Reviewed, understandable changes"
+Repository handling,Data flow and access policy,Approved scope and permissions
+Handover,Boundary and decision notes,Maintainers can extend the result

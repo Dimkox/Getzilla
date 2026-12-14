@@ -1,0 +1,5 @@
+Risk,Useful check,Expected result
+Discount boundary,Unit test,Exact discounted total
+Stored order,Integration test,Correct persisted fields
+Checkout navigation,Browser test,Order confirmation visible
+Confusing wording,Human exploration,Clear user understanding

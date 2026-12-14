@@ -1,0 +1,5 @@
+Input,Expected result,Reason
+Below threshold,Shipping charged,Lower boundary
+At threshold,Free shipping,Equality rule
+Above threshold,Free shipping,Upper boundary
+Invalid cart value,Defined error,Input contract

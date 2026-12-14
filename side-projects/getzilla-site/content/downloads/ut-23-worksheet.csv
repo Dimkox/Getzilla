@@ -1,0 +1,5 @@
+Behavior,Layer,Example assertion
+Validation rule,Unit,Invalid draft rejected
+Async repository result,Unit with controlled dependency,Expected state returned
+Error message rendering,Widget,Message visible
+Camera upload journey,Device integration,Uploaded resource available

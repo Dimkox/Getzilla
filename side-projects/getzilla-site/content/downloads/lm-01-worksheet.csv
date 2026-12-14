@@ -1,0 +1,6 @@
+Request,Qualification question,Scope implication
+Dependency update,Can relevant integration checks run?,Potential bounded backlog item
+Module isolation,Is behavior documented and testable?,Potential focused refactoring
+Database replacement,Who owns migration and reconciliation?,Separate migration program assessment
+Enterprise transformation,How many systems and teams depend on it?,Broader program and governance
+Ongoing operation,What response and availability duties apply?,Separate support arrangement

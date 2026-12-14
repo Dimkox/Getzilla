@@ -1,0 +1,5 @@
+Category,Illustrative task,Verification focus
+Corrective,Repair incorrect date filtering,Previously failing date cases
+Adaptive,Update an external API integration,New contract and compatibility checks
+Perfective,Simplify a frequently changed rule module,Maintainability goal and stable behavior
+Preventive,Remove a latent resource leak,Resource lifetime and failure-path checks

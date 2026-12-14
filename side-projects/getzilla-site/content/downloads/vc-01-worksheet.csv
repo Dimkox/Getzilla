@@ -1,0 +1,6 @@
+Stage,Useful goal,Evidence needed next
+Experiment,Explore a bounded interaction,Clear intended behavior
+Prototype,Demonstrate representative flow,Failure and boundary cases
+Team handover,Make implementation understandable,Ownership and dependency map
+Customer rollout,Operate within agreed constraints,Reviewed permissions and release checks
+Ongoing changes,Keep improvements reviewable,Small diffs and regression evidence

@@ -1,0 +1,5 @@
+Behavior,Setup,Assertion
+Config parsing,Direct input,Exact parsed value
+File transformation,Temporary directory,Expected file content
+Remote error handling,Injected failing lookup,Defined error result
+HTTP contract,Controlled server boundary,Status and payload

@@ -1,0 +1,6 @@
+Need,Mechanism,Caution
+Related input matrix,test.each,Independent expected values
+Promise failure,Awaited rejects assertion,Do not exit early
+Controlled collaborator,jest.fn or spy,Preserve target behavior
+Timer boundary,Fake timers,Restore environment
+Mock cleanup,"Clear, reset, or restore",Different semantics

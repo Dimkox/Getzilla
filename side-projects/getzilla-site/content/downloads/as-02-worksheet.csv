@@ -1,0 +1,5 @@
+Finding,Repair direction,Completion evidence
+Exposed token,Rotate and remove exposure path,Old token rejected
+Cross-account access,Enforce resource ownership,Unauthorized request denied
+Unsafe query,Use supported parameter binding,Injection test cannot change query intent
+Unbounded upload,Constrain size and accepted content,Oversized input rejected safely

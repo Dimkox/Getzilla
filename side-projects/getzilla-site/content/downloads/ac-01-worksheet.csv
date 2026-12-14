@@ -1,0 +1,5 @@
+Observed problem,Acceptance check,Keep outside this task
+Cross-tenant record access,Tenant B cannot read tenant A fixture,Redesign the entire identity provider
+Payment callback runs twice,Duplicate fixture produces one logical update,Replace the payment provider
+Generated test has no assertion,Wrong result makes the test fail,Maximise line coverage
+One module repeats validation,Recorded valid and invalid inputs stay unchanged,Rewrite every module

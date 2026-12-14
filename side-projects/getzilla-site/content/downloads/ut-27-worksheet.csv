@@ -1,0 +1,5 @@
+Question,Test mode,Evidence limit
+Derived name,Plan assertion,No live provider proof
+Variable validation,Plan expected failure,Specific custom condition
+Handling provider output,Supported mock,Controlled value only
+Cloud integration,Approved isolated apply,Real resource side effects

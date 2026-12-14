@@ -1,0 +1,5 @@
+Obstacle,Technique,Preservation check
+Unclear calculation block,Extract function,Same rounding and edge results
+Deep rejection nesting,Guard clauses,Same error order and side effects
+Repeated related arguments,Parameter object,Same defaults and validation
+Policy mixed with database writes,Separate calculation from orchestration,Same transaction and persistence behavior

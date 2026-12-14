@@ -1,0 +1,6 @@
+Case,Control,Assert
+Valid request,Known dependency result,Status and response fields
+Invalid body,Malformed synthetic input,Validation response
+Unauthorized user,Auth dependency override,Access denied contract
+Missing resource,Repository override,Not-found response
+Real persistence,Isolated test database,Stored side effect

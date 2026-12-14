@@ -1,0 +1,6 @@
+Criterion,Ask for,Warning sign
+System fit,Relevant constraints and proposed approach,Only a broad technology list
+Discovery,Explicit unknowns and investigation plan,Estimate without assumptions
+Migration,Data validation and rollback ownership,Migration treated as a minor detail
+Acceptance,Observable checks per increment,Progress measured only by activity
+Handover,Runbooks and maintainership plan,Ownership ends without transition

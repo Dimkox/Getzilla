@@ -1,0 +1,5 @@
+Problem and evidence,Bounded repair,Acceptance check
+Checkout and renewal apply discounts differently; compare fixture totals,Extract the shared calculation; leave UI unchanged,Both recorded totals and boundary cases match
+Import retries create duplicate fixture records,Add idempotency at the import boundary,Repeated fixture produces one logical record
+Release smoke check depends on a shared test account,Create isolated test data for that journey,Two parallel runs complete independently
+Critical module has no clear reviewer,Assign owner and document its public contract,A second maintainer reproduces the documented checks

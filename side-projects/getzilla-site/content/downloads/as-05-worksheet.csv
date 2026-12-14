@@ -1,0 +1,6 @@
+Control,Safe local check,Evidence to retain
+Object ownership,Request another user’s fixture record,"Status, redacted response and test"
+Tenant isolation,Repeat an ID under a second tenant,Denied access plus allowed control
+Secret handling,Inspect tracked files and logs,Scanner scope and owner action
+Input boundary,Submit invalid shape and oversized fixture,Validation result and limits
+Dependencies,Check locked versions with the chosen scanner,"Advisory, reachability and decision"

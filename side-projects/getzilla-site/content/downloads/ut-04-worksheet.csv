@@ -1,0 +1,5 @@
+Question,Unit test,Integration test
+Discount arithmetic,Exact input matrix,Selected persisted example
+SQL constraint,Cannot establish real constraint,Real test database
+JSON mapping,Local serializer case,HTTP response contract
+Provider compatibility,Stub cannot prove it,Contract or sandbox check

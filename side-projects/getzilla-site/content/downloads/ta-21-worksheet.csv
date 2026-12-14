@@ -1,0 +1,6 @@
+Criterion,Pilot change,Evidence to retain
+Assertions,Wrong saved value,Specific mismatch report
+Repair,Moved or renamed control,Reviewed locator change
+Parallel data,Two concurrent runs,No record collision
+Governance,Shared flow edit,Readable history
+Portability,Export exercise,Usable retained definition

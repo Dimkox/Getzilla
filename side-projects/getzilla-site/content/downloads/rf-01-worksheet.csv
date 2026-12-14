@@ -1,0 +1,5 @@
+Friction,Bounded transformation,Preserved contract
+Repeated pricing rule,Extract one shared calculation,Recorded totals and rounding
+Hard-coded external client,Introduce a narrow injected boundary,Request and error behaviour
+Large conditional,Extract named decisions,Existing branch outcomes
+Mixed parsing and persistence,Separate pure parser,Accepted input and error format

@@ -1,0 +1,6 @@
+Claim,Supporting evidence,Question to ask
+Runtime modernized,Old and new dependency constraints,Which blocked capability became available?
+Component replaced,Boundary and traffic cutover record,What remained in the old system?
+Data migrated,Reconciliation and exception results,How were inconsistent records handled?
+Release improved,Repeatable deployment and recovery checks,Which manual steps still remain?
+Costs reduced,Comparable cost baseline and period,Which costs were included?

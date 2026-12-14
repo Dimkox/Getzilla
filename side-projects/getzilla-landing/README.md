@@ -1,5 +1,7 @@
 # getzilla.app landing page
 
+> The [current getzilla.app source and build instructions](../getzilla-site/README.md) live in the adjacent project. This directory preserves the earlier single-page template and its regression fixtures.
+
 The static marketing page for https://getzilla.app/. It keeps the existing design, English copy, photographs, Pricing and inline CSS/small interface JavaScript. Onest and the responsive photographs are served locally; there is no build step or runtime dependency.
 
 Only the migration introduction was updated to current branding: “Upgrading an existing installation?” The other offer and Pricing copy stays unchanged.

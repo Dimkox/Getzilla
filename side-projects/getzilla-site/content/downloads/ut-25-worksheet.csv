@@ -1,0 +1,5 @@
+Task,Approach,What to assert
+Pure formatter,Direct imported function,Exact string
+Quantity picker,Mounted component,Displayed total
+Request error,Controlled interception,Error state
+Application checkout,End-to-end journey,Confirmed order outcome

@@ -1,0 +1,5 @@
+Transformation,Risk,Focused verification
+Mutation to copying,Caller observes a different identity,Reference and state assertions
+Promise chain to async,Lost return or changed rejection,Completion and failure tests
+Sequential to concurrent,Ordering and partial effects change,Dependency and failure scenario
+Module extraction,Initialization cycle or runtime global,Actual application build and startup

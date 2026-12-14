@@ -1,0 +1,156 @@
+<main id="main" tabindex="-1">
+<section class="hero" aria-labelledby="headline">
+  <div class="shell hero-inner">
+    <div class="hero-copy">
+      <a class="source" href="@repo@/blob/main/LICENSE">@branch@ Open source <i></i> MIT license</a>
+      <h1 id="headline">Quality gates for<br><em>AI-written code.</em></h1>
+      <p>Keep using your coding agent. Getzilla runs checks based on the risk of each change and links test results and independent reviews to the code they cover.</p>
+      <div class="actions">
+        <a class="btn" href="#how">See how it works @arrow@</a>
+        <a class="btn secondary" href="@repo@">@github@ View on GitHub</a>
+      </div>
+    </div>
+    <div class="diagram">@stack@</div>
+  </div>
+</section>
+<div class="shell agents" aria-label="Supported coding agents" role="group">
+  <span class="with">Works with</span>
+  <ul>@agents@</ul>
+</div>
+
+<section class="section walkthrough" id="how">
+ <div class="shell">
+  <div class="section-title" id="what">
+   <div><p class="eyebrow">How it works</p><h2>Which checks does<br>this change need?</h2></div>
+   <p>Getzilla starts each task on a branch. Once your agent commits the change, Getzilla reads the diff to decide which checks and independent reviews the pull request needs.</p>
+  </div>
+  <div id="checks" class="examples">
+    <div class="choices">
+      <p class="sub-label">Explore the evidence</p>
+      <div class="switch" hidden>
+        <button type="button" aria-controls="api-report" aria-pressed="true" data-choice="api-report">@code@<span>Build an API dashboard<small>Feature development</small></span>@arrow@</button>
+        <button type="button" aria-controls="docs-report" aria-pressed="false" data-choice="docs-report">@file@<span>Review documentation<small>Read-only task</small></span>@arrow@</button>
+        <button type="button" aria-controls="pr-report" aria-pressed="false" data-choice="pr-report">@branch@<span>Inspect a merged PR<small>Getzilla #647 · GitHub Actions</small></span>@arrow@</button>
+      </div>
+      <p class="note">The first two examples come from <a href="@repo@/blob/main/docs/INVESTOR_DEMO.md">the local tour</a>. The third shows a past CI run. This preview can’t run checks on your repository or authorize a merge.</p>
+    </div>
+    <div class="reports" aria-live="polite">
+      <article id="api-report" class="report">
+       <div class="report-bar"><span>@clipboard@ Sample report</span><a href="@repo@/blob/main/.getzilla/demo/sample/verification-report.json">View JSON @ext@</a></div>
+       <div class="report-content"><h3>API dashboard</h3>
+         <p>Show local verification results in a dashboard that works on desktop and mobile.</p>
+         <ul class="results">@results@</ul>
+         <p class="verdict"><strong>4 passed, 1 skipped.</strong> Browser behavior remains unverified because the optional browser test didn’t run.</p>
+       </div>
+      </article>
+      <article id="docs-report" class="report">
+       <div class="report-bar"><span>@file@ Sample task</span><a href="@repo@/blob/main/.getzilla/demo/sample/task.json">View JSON @ext@</a></div>
+       <div class="report-content"><h3>Documentation review</h3>
+         <p>Read the project docs for clarity and look for broken links. This task only asks for feedback.</p>
+         <ul class="results">
+           <li>Task type <span>Review</span></li>
+           <li>Risk <span>Low</span></li>
+           <li>Assigned writer <span>None</span></li>
+           <li>Verification <span class="skipped">@skip@ Not run</span></li>
+         </ul>
+         <p class="verdict"><strong>No test results for this task.</strong> The checks from the dashboard example apply only to that example.</p>
+       </div>
+      </article>
+      <article id="pr-report" class="report">
+       <div class="report-bar"><span>@branch@ GitHub Actions</span><a href="@repo@/actions/runs/46376248371">View run @ext@</a></div>
+       <div class="report-content"><h3>BMAD 7.1.0 support</h3>
+        <p>Getzilla <a href="@repo@/pull/647">PR #647</a> added support for a new BMAD version. Here are three jobs from the run for commit <a href="@repo@/commit/490efb7a372a7ff354ba684d33ae49c40df4d74c"><code>490efb7</code></a>.</p>
+        <ul class="results">
+          <li>Linux (required) <span class="passed">@checkcircle@ Passed</span></li>
+          <li>Windows (required) <span class="passed">@checkcircle@ Passed</span></li>
+          <li>security-expanded (optional) <span class="failed">@alert@ Failed</span></li>
+        </ul>
+        <p class="verdict"><strong>20 of 21 jobs passed.</strong> The optional scan couldn’t finish. The workflow recorded a failure, but the repository rules allowed the PR to merge.</p>
+       </div>
+      </article>
+    </div>
+  </div>
+  <div class="rules" id="claim-conditions">
+   <div>@branch@<h3>Who decides what merges?</h3></div>
+   <p>A separate reviewer checks the change. To block a merge, configure branch protection and required CI checks for the current commit. Local reports and informational checks alone can’t stop a merge.</p>
+  </div>
+ </div>
+</section>
+
+<section class="enterprise section" id="enterprise">
+ <div class="shell split">
+  <div>
+   <p class="eyebrow">Enterprise</p>
+   <h2>Keep code and prompts inside your network.</h2>
+   <p class="description">Run Getzilla in a closed environment with models you host. Your team chooses the models, sets access permissions, and defines the rules for accepting changes.</p>
+   <a class="text-link" href="@repo@/blob/main/docs/SECURITY.md">Read the security model @ext@</a>
+  </div>
+  <div class="boundary">
+   <div class="boundary-title">@lock@ Your infrastructure</div>
+   <ul>
+    <li>@server@ <div><h3>Local models</h3><p>Keep source code and prompts away from external model providers.</p></div></li>
+    <li>@checkcircle@ <div><h3>Internal verification</h3><p>Run analysis, tests, and reviews on your systems.</p></div></li>
+    <li>@archive@ <div><h3>Local evidence storage</h3><p>Keep results and review records under your access controls.</p></div></li>
+   </ul>
+  </div>
+ </div>
+</section>
+
+<section class="section pricing" id="pricing">
+ <div class="shell">
+  <div class="section-title">
+   <div><p class="eyebrow">Pricing</p><h2>What does it cost?</h2></div>
+   <p>Getzilla is free. You pay for your own model usage. The cost of CI depends on whether your repository is public or private.</p>
+  </div>
+  <div class="plans">
+   <article><span>@globe@ Public repositories</span><h3>GitHub Actions</h3>
+    <p>Getzilla can add a pinned, read-only workflow to your repository. Make it a required check in your branch protection settings.</p>
+    <div><strong>Free</strong><a class="text-link" href="#install">Get started @arrow@</a></div>
+   </article>
+   <article><span>@lock@ Private repositories</span><h3>Trust CI</h3>
+    <p>Trust CI checks the exact pull request commit on dedicated hardware. Paid access covers the whole GitHub account.</p>
+    <div><strong>Price on request</strong><a class="text-link" href="@repo@/issues/new?template=trust-ci-access.yml">Request access @ext@</a></div>
+   </article>
+  </div>
+  <p class="access-note">Access requests open a public GitHub issue. Keep private code and credentials out of the request.</p>
+ </div>
+</section>
+
+<section class="section install" id="install">
+ <div class="shell split">
+  <div>
+   <p class="eyebrow">Get started</p><h2>Try the local tour.</h2>
+   <p class="description">Open the <a href="@repo@">full Getzilla checkout</a> in a terminal and run the command with Python 3.10 or later. The tour works offline with bundled examples. You won’t need an API key or the installer.</p>
+   <a class="text-link" href="@repo@/blob/main/docs/INVESTOR_DEMO.md">Five-minute walkthrough @ext@</a>
+  </div>
+  <div class="setup">
+   <div class="cmd">
+    <div class="os-switch" hidden>
+     <button type="button" aria-pressed="true" data-os="unix">macOS / Linux</button>
+     <button type="button" aria-pressed="false" data-os="win">Windows</button>
+     <button type="button" class="copy" aria-label="Copy command">@copy@ <span>Copy</span></button>
+    </div>
+    <div class="command" id="unix"><span>macOS / Linux</span><code>python3 scripts/getzilla_demo.py --open</code></div>
+    <div class="command" id="win"><span>Windows</span><code>py -3 scripts/getzilla_demo.py --open</code></div>
+    <div class="sr-only" aria-live="polite" id="copied"></div>
+   </div>
+   <aside class="notice">
+    <h3>@alert@ Installation notice · @version@</h3>
+    <p>Fresh installs stop at the BMAD step because this release expects BMAD 6.12.4. Support for BMAD 7.0.0–7.1.0 is on <code>main</code> and hasn’t shipped in @version@.</p>
+    <a class="text-link" href="@repo@/blob/main/QUICKSTART.md">Check installation status @ext@</a>
+   </aside>
+  </div>
+ </div>
+</section>
+
+<section class="section more" id="library">
+ <div class="shell split">
+  <div><p class="eyebrow">Resources</p><h2>Plan your next change.</h2></div>
+  <div class="more-links">
+   <a href="/guides">@file@ Engineering guides @arrow@</a>
+   <a href="/services">@clipboard@ Task briefs @arrow@</a>
+   <a href="/templates">@grid@ CSV templates @arrow@</a>
+  </div>
+ </div>
+</section>
+</main>

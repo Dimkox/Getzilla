@@ -1,0 +1,5 @@
+Need,Use,Check
+Accessible control,getByRole locator,Stable role and name
+Delayed status,Awaited web assertion,Expected visible outcome
+Repeated setup,Fixture,Independent records
+Failure diagnosis,Trace policy,Sensitive data exposure

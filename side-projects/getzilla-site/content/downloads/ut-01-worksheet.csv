@@ -1,0 +1,5 @@
+Area,Expected deliverable,Acceptance evidence
+Business rules,Boundary cases,Agreed expected values
+Isolation,Small dependency seams,No live service requirement
+Execution,Local and CI instructions,Clean checkout run
+Maintenance,Ownership and gap notes,Independent handover

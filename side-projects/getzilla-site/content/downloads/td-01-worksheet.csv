@@ -1,0 +1,5 @@
+Observation,Useful classification,Acceptance direction
+Rule duplicated in three modules,Code/design debt,One clear policy boundary
+Calculation violates requirement,Defect,Correct expected result
+Requested export does not exist,Feature,New agreed capability
+Runtime no longer supported,Support constraint with possible debt,Verified upgrade or replacement

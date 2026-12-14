@@ -1,0 +1,5 @@
+Weak pattern,Better choice,Benefit
+Result is truthy,Exact expected value,Detects wrong content
+Live current time,Controlled clock,Stable boundary check
+Large shared fixture,Minimal case data,Clear relevant inputs
+Internal call count,Observable result,Safer refactoring

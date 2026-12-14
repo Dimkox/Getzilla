@@ -1,0 +1,6 @@
+Dimension,Test,Acceptance evidence
+Authorization context,Cross-account access change,Correct resource ownership explanation
+Injection analysis,Trace untrusted input to sink,Reachable path with missing control
+Fix quality,Apply suggestion in test branch,Exploit blocked and valid use preserved
+Workflow fit,Route findings to owners,No unowned critical queue
+Data exposure,Inspect permissions and retention,Approved documented configuration

@@ -1,0 +1,5 @@
+Risk,Illustrative failure,Verification
+Authorization,User reads another account's invoice,Cross-account request
+Injection,Input becomes executable query text,Review data-to-query path
+Secrets exposure,Server token bundled into frontend,Inspect built assets
+Unsafe dependency,Unverified package added for convenience,Check registry identity and advisories

@@ -1,0 +1,5 @@
+Need,Mock setup,Evidence limit
+Model property mapping,Minimal content resource,No deployment proof
+Injected service,Registered controlled service,No real service integration
+Request adaptation,Configured mock request,Chosen mock behavior
+Repository query semantics,Real integration environment,Beyond simple content fixture

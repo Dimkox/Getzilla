@@ -1,0 +1,6 @@
+Area,Question,Evidence to request
+Inference,Where are prompts processed?,Endpoint and model configuration
+Telemetry,Can source appear in logs?,Logging schema and controls
+Operations,Who patches each component?,Ownership and update runbook
+Licensing,What may we deploy and modify?,Actual component licenses
+Quality,Does the local model find our issues?,Representative evaluation results

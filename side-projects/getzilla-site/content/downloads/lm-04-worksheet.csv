@@ -1,0 +1,6 @@
+Decision,Question,Deliverable
+Boundary,Which capability can move independently?,Dependency and contract map
+Verification,How will equivalent behavior be checked?,Representative contract tests
+Data,Who owns writes during coexistence?,Authority and reconciliation plan
+Rollback,What can safely return to the old path?,Rehearsed reversal procedure
+Retirement,What old resources can be removed?,Owned decommission checklist

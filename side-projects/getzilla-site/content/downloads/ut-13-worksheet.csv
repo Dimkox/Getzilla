@@ -1,0 +1,5 @@
+Need,Useful mechanism,Check
+Input boundaries,pytest parameterization,Independent expected values
+Temporary files,tmp_path fixture,No repository writes
+Environment changes,monkeypatch,State restored
+External helper,Patch lookup namespace,No live dependency

@@ -1,0 +1,10 @@
+Options -Indexes
+RewriteEngine On
+RewriteRule ^(privacy|terms|cookies)[.]html$ /$1 [R=301,L]
+RewriteCond %{THE_REQUEST} \s/+(.+?)/+(?:[?\s])
+RewriteCond %{REQUEST_FILENAME} -d
+RewriteRule ^(.+)/$ /$1 [R=301,L,NE]
+RewriteCond %{REQUEST_FILENAME}/index.html -f
+RewriteRule ^(.+[^/])$ $1/index.html [L]
+AddType image/x-icon .ico
+AddType text/csv .csv

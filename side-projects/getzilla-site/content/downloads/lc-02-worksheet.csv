@@ -1,0 +1,5 @@
+Boundary,Invariant to preserve,Small first change
+Price calculation,Recorded rounding and discount order,Extract pure calculation
+File import,Accepted columns and error format,Isolate parser from file access
+Notification sender,Recipients and retry decision,Inject message transport
+API handler,Status and response schema,Extract validation helper

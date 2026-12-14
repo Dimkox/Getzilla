@@ -1,0 +1,5 @@
+Critical behaviour,Likely test layer,Acceptance evidence
+Discount rule boundary,Unit test,Wrong threshold causes failure
+Authenticated resource access,API integration,Allowed and denied fixture results
+Checkout confirmation,Browser journey,Receipt assertion and failure trace
+Import error handling,Component or integration,Malformed input produces documented error

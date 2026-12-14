@@ -1,0 +1,5 @@
+Original defect,Likely boundary,Regression input
+Threshold comparison,Unit,Exact equality value
+Wrong database mapping,Integration,Minimal persisted record
+Missing route link,Browser journey,Authorized user path
+Response field mismatch,API contract,Representative response shape

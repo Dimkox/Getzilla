@@ -1,0 +1,6 @@
+Checkpoint,Decision,Failure to prevent
+Routing,Which requests select each implementation?,Unpredictable or circular routing
+Contract,Which behavior must remain compatible?,Caller breakage during cutover
+Data authority,Which component owns writes?,Conflicting updates
+Fallback,When is reversal still safe?,Old code reading incompatible data
+Retirement,Who removes the old path?,Permanent duplicate operation

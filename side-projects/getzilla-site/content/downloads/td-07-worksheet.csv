@@ -1,0 +1,5 @@
+Observed friction,First bounded repair,Evidence of improvement
+Two copies of one business rule diverge,Extract one shared tested calculation,Same recorded outputs at both callers
+Developers rerun an unreliable check,Isolate fixture state,Repeat runs plus an intentional failing case
+One module is difficult to change safely,Add a characterisation boundary,Baseline and candidate outputs compared
+Release needs an undocumented manual step,Automate that step with rollback,A second maintainer follows the runbook

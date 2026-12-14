@@ -1,0 +1,5 @@
+Work,Behavior intent,Typical evidence
+Refactoring,Preserve intended external behavior,Regression checks and focused structural diff
+Bug fix,Correct a defined failure,Previously failing example now passes
+Feature,Add or change a capability,New acceptance checks
+Rewrite,Replace an implementation,Contract equivalence and migration plan

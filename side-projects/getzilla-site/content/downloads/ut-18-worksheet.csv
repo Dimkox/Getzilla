@@ -1,0 +1,5 @@
+Pitfall,Correction,Evidence gained
+Unawaited promise,Await or return it,Failure observed
+Leaked fake clock,Restore in cleanup,Independent cases
+Truthiness assertion,Exact result comparison,Wrong content rejected
+DOM assumption,Browser check where needed,Real runtime behavior

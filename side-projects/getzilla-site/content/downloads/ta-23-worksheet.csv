@@ -1,0 +1,5 @@
+Task,Useful location,Review focus
+User journey,Visual scenario,Readable intent
+Synthetic data creation,Small extension,Inputs and cleanup
+Business assertion,Visible step or named check,Exact expected result
+Secrets,Approved secret store,No embedded credentials

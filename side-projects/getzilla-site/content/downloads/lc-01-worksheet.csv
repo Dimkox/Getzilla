@@ -1,0 +1,5 @@
+Constraint,First useful move,Evidence of progress
+Missing behavior knowledge,Characterize critical workflows,Reviewed examples and tests
+Unsupported dependency,Map upgrade compatibility,Build and integration rehearsal
+Fragile deployment,Document and automate release steps,Repeatable deployment in test environment
+Tangled business logic,Isolate one policy boundary,Focused change without unrelated edits

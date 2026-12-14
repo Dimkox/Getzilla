@@ -1,0 +1,6 @@
+Field,Purpose,Example
+Revision,Identify tested code,Commit identifier
+Expected and actual,Explain failed behavior,Expected paid; got pending
+Environment,Reproduce context,Browser and service revision
+Outcome category,Prevent false confidence,Flaky after retry
+Owner,Route investigation,Billing team

@@ -1,0 +1,6 @@
+Type,Illustrative constraint,Useful first evidence
+Code,Duplicated eligibility policy,Affected modules and inconsistent edits
+Architecture,Reporting depends on payment internals,Dependency and data ownership map
+Test,Critical rules lack reliable checks,Unverified behavior and flaky-test history
+Delivery,Manual release depends on one laptop,Reproduction of build and deployment steps
+Knowledge,Unexplained retry behavior,Recovered intent and characterization examples

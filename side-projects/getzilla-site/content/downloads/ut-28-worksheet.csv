@@ -1,0 +1,6 @@
+Element,Purpose,Review check
+MunitResult function,Run one behavior,Correct signature and result
+MunitTest array,Register named cases,Sentinel and entries present
+Typed assertion,Compare defined values,Matching type and bounds
+Fixture callbacks,Manage resources,Clear ownership and cleanup
+MunitSuite,Group execution,Expected cases run

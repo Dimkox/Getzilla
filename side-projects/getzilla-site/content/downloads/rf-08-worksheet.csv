@@ -1,0 +1,5 @@
+Give the agent,Concrete example,Independent check
+Transformation,Extract duplicate shipping calculation,Diff contains one shared function
+Invariant,Free shipping starts at the same threshold,Boundary examples below and at threshold
+Scope limit,Do not change dependency versions,Manifest and lockfile comparison
+Error contract,Invalid currency keeps the same error,Negative-case assertion

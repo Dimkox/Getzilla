@@ -1,0 +1,5 @@
+Symptom,First experiment,Evidence to keep
+Duplicate writes,Replay one request identifier,Row count and side-effect calls
+Wrong total,Use fixed prices and rounding cases,Inputs and expected arithmetic
+Intermittent timeout,Stub the remote response,Timing and retry sequence
+Missing result,Await the operation explicitly,Promise completion and error path

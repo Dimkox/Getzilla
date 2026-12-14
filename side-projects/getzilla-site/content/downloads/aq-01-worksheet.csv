@@ -1,0 +1,5 @@
+Generated artifact,Main review question,Practical check
+Helper function,Does it satisfy the contract?,Boundary input tests
+Dependency change,Is the package necessary and supported?,Inspect package metadata and lockfile
+Database migration,Can data remain consistent?,Rehearse against a sanitized snapshot
+API endpoint,Who may invoke it?,Unauthorized and cross-user requests

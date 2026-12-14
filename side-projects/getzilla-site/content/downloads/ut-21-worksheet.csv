@@ -1,0 +1,5 @@
+Behavior,Query or action,Check
+Labeled input,Role and accessible name,Current displayed value
+Save action,Awaited user click,Saved confirmation
+Server failure,Controlled failing response,Useful error state
+Private hook state,Avoid direct inspection,Public outcome instead

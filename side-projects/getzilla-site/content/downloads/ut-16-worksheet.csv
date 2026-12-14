@@ -1,0 +1,5 @@
+Risk,Useful test,Avoid
+Calculation rule,Plain JUnit object test,Full app startup
+Input matrix,Parameterized cases,Copied test bodies
+Gateway failure,Controlled collaborator,Live remote account
+Database mapping,Integration test,Mock-only claim

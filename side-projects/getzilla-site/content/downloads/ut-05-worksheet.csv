@@ -1,0 +1,5 @@
+Check,Execution scope,Functional claim
+Discount function,Unit,Correct discount rule
+Cancellation endpoint,Integration,Authorized cancellation
+Account journey,End-to-end,User can cancel
+Load scenario,System performance,Separate timing requirement

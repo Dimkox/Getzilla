@@ -1,0 +1,5 @@
+Generated output,Human check,Useful evidence
+Scenario list,Matches written requirements,Risk-to-test mapping
+Assertions,Rejects wrong business outcome,Exact expected values
+Mocks,Preserves intended boundary,Dependency inventory
+Failure summary,Matches raw evidence,Logs and reproducible run

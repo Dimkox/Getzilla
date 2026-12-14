@@ -1,0 +1,5 @@
+Stage,Run,Preserve
+Change checks,Unit and static checks,Assertion output
+Integration,Database and service contracts,Logs and revision
+Release smoke,Critical browser journeys,Trace on failure
+Scheduled breadth,Larger environment matrix,Matrix and failure history

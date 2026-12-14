@@ -1,0 +1,6 @@
+Signal,Useful for,Limitation
+Confirmed debt inventory,Ownership and prioritization,Incomplete discovery
+Components touched per task,Coupling investigation,Depends on task selection
+Repeated test investigation,Verification burden,May include environment causes
+Scanner issue trend,Consistent local code signals,Does not capture all system risk
+Remediation effort range,Planning a bounded intervention,Sensitive to unknown behavior

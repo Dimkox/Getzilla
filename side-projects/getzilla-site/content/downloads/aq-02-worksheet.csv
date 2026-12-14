@@ -1,0 +1,5 @@
+Dimension,Review prompt,Evidence
+Correctness,Which contract could this violate?,Independent expected outcomes
+Maintainability,Where does the next rule change belong?,Focused modification walkthrough
+Integration,Does the installed API match this call?,Version-specific build and integration test
+Test quality,Would this catch the original defect?,Failing test on the unpatched revision

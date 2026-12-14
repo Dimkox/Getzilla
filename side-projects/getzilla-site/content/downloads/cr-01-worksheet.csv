@@ -1,0 +1,5 @@
+Area,Question,Useful follow-up
+Behavior,Which requirement does this implement?,Link acceptance example
+Failure handling,What happens if the dependency fails?,Add representative failure test
+Design,Does this responsibility belong here?,Explain boundary or move logic
+Tests,Can the assertion detect a wrong result?,Demonstrate failure before patch

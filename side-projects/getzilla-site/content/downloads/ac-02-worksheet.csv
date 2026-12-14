@@ -1,0 +1,5 @@
+Boundary,Evidence needed,Decision when missing
+Identity and ownership,Allowed and denied user fixtures,Define access rules before release
+Persistent data,Migration and restore rehearsal,Separate data recovery work
+External callbacks,Duplicate and failure fixtures,Specify idempotency and retries
+Release artifact,"Commit, configuration and rollback note",Create a reproducible candidate

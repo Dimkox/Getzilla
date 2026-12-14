@@ -1,0 +1,6 @@
+Criterion,Probe,Useful result
+Discovery,Clean checkout run,Expected tests found
+Assertions,Wrong output,Clear expected and actual
+Isolation,State-changing test,No order dependence
+Runtime fit,Async or module example,Normal build works
+CI fit,Pipeline execution,Readable retained results

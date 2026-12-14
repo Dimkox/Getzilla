@@ -1,0 +1,5 @@
+Criterion,Evaluation method,Decision evidence
+Finding quality,Replay known defects and clean changes,Verified findings and false positives
+Context depth,Use cross-module changes,Correct references to actual interfaces
+Data handling,Review official terms and settings,Approved configuration and agreement
+Total effort,Measure pilot administration and noise,Operating cost and reviewer time

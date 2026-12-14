@@ -1,0 +1,5 @@
+Stage,Useful artifact,Avoid
+Report,Exact input and expected result,Only saying it is broken
+Diagnosis,Evidence supporting one cause,Unverified explanation
+Patch,Small relevant diff,Unrelated rewrite
+Verification,Regression and adjacent-case results,Only checking the happy path

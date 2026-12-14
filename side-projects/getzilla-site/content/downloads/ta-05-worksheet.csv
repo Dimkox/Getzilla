@@ -1,0 +1,5 @@
+Risk,Check layer,Owner or trigger
+Incorrect invoice total,Unit boundaries,Billing change
+Schema mismatch,Integration contract,API change
+Purchase cannot complete,End-to-end smoke,Release candidate
+Cross-tenant access,Authorization integration,Access-control change

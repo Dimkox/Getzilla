@@ -1,0 +1,6 @@
+Inspect,Challenge,Evidence
+Contract,Which result intentionally changes?,Worked input-output examples
+Permissions,Can another user reach this record?,Allowed and denied requests
+Repeated effects,What happens on the second callback?,Idempotency fixture
+Tests,Does a wrong result make them fail?,Assertion review and local mutation
+Dependencies,Does the locked API exist?,Manifest version and primary docs
