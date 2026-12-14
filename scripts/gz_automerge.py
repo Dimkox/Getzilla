@@ -414,13 +414,18 @@ def main() -> int:
     except Exception as exc:
         mapping = {}
         mapping_error = exc
-    selected = [args.pr] if args.pr else sorted(set(mapping) & open_pull_numbers())
     state = {}
     if not args.dry_run and STATE_FILE.is_file():
         try:
             state = json.loads(STATE_FILE.read_text(encoding="utf-8"))
         except (OSError, ValueError):
             state = {}
+    # A merged PR leaves the open list with its unsent Jira line or its attempt marker.
+    recovering = {
+        int(key.rsplit(":", 1)[1]) for key in state
+        if key.startswith(("__jira_pending__:", "__merge_attempt__:")) and key.rsplit(":", 1)[1].isdigit()
+    }
+    selected = [args.pr] if args.pr else sorted((set(mapping) & open_pull_numbers()) | recovering)
     for number in selected:
         pending_key = f"__jira_pending__:{number}"
         attempt_key = f"__merge_attempt__:{number}"
@@ -484,11 +489,10 @@ def main() -> int:
                 merge_uncertain = isinstance(exc, MergeAttemptUncertain)
                 error_name = "RuntimeError" if merge_uncertain else type(exc).__name__
                 line = f"# {number}: отказ ошибка проверки: {error_name}"
-            if not args.dry_run and not merge_uncertain and not line.startswith(f"# {number}: слит SHA "):
+            if not args.dry_run and not merge_uncertain:
+                # An uncertain merge request keeps its marker: only reconciliation removes it.
                 state.pop(attempt_key, None)
                 save_state(state)
-            elif not args.dry_run:
-                state.pop(attempt_key, None)
         print(line, flush=True)
         if not args.dry_run and state.get(str(number)) != line:
             state[str(number)] = line

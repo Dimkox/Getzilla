@@ -30,6 +30,10 @@ def review(number=1, decision="одобрено", tail="", author=REVIEWER):
     return comment(f"Ревью Claude, #{number} на `{SHA}` — {decision}{tail}", author)
 
 
+UNCERTAIN_STATE = {"1": "# 1: отказ ошибка проверки: RuntimeError",
+               "__merge_attempt__:1": {"sha": SHA}}
+
+
 def run(name, run_id, status="completed", conclusion="success"):
     return {
         "id": run_id,
@@ -64,6 +68,7 @@ class API:
         self.head = SHA
         self.merges = []
         self.merge_errors = set()
+        self.open_numbers = [1, 2]
         self.requests = []
         self.thread_pages = {None: threads()}
 
@@ -86,7 +91,7 @@ class API:
         if "/files?" in path:
             return self.paths[:100] if path.endswith("page=1") else self.paths[100:]
         if "/pulls?" in path:
-            return [{"number": 1}, {"number": 2}]
+            return [{"number": number} for number in self.open_numbers]
         return {"state": "open", "draft": False, "head": {"sha": self.head}, "base": {"ref": self.base}}
 
 
@@ -384,6 +389,42 @@ class AutoMergeTest(unittest.TestCase):
         self.assertEqual([], self.api.merges)
         self.assertIn("__merge_attempt__:1", json.loads(self.state.read_text()))
 
+    def test_uncertain_merge_keeps_its_marker_and_is_not_repeated(self):
+        self.api.merge_errors.add(1)
+        self.assertIn("RuntimeError", self.main("--execute", "--pr", "1"))
+        self.assertEqual(json.loads(self.state.read_text()),
+                         UNCERTAIN_STATE)
+        self.assertIn("незавершённая попытка merge", self.main("--execute", "--pr", "1"))
+        self.assertEqual([(1, {"merge_method": "merge", "sha": SHA})], self.api.merges)
+        self.assertEqual(json.loads(self.state.read_text()),
+                         UNCERTAIN_STATE)
+        # The refusal is reported once; the second run repeats nothing.
+        self.assertEqual([call.args[0] for call in self.notification.call_args_list],
+                         ["# 1: отказ ошибка проверки: RuntimeError"])
+
+    def test_unsent_jira_line_of_a_merged_pr_is_sent_by_the_next_batch_run(self):
+        first_result = f"# 1: слит SHA {SHA}"
+        second_result = f"# 2: слит SHA {SHA}"
+        self.api.reviews.append(review(number=2))
+        failed = []
+
+        def notify(line):
+            if line == first_result and not failed:
+                failed.append(line)
+                raise OSError("Jira unavailable")
+
+        self.notification.side_effect = notify
+        with contextlib.redirect_stderr(io.StringIO()):
+            self.main("--execute")
+        self.assertIn("__jira_pending__:1", self.state.read_text())
+        # The PR is closed now: only its saved line brings it back into the batch.
+        self.api.open_numbers = [2]
+        self.assertEqual([second_result], self.main("--execute").splitlines())
+        self.assertEqual([first_result, second_result, first_result],
+                         [call.args[0] for call in self.notification.call_args_list])
+        self.assertEqual({"1": first_result, "2": second_result}, json.loads(self.state.read_text()))
+        self.assertEqual([1, 2], [number for number, _ in self.api.merges])
+
     def test_merge_and_notification_failures_do_not_stop_the_next_pr(self):
         self.api.reviews.append(review(number=2))
         self.api.merge_errors.add(1)
@@ -405,14 +446,16 @@ class AutoMergeTest(unittest.TestCase):
         self.assertEqual("# 1: ошибка записи в Jira: OSError", errors.getvalue().strip())
         self.assertEqual(
             [
-                (first_result, {"1": first_result}),
-                (second_result, {"1": first_result, "2": second_result, "__jira_pending__:1": first_result}),
+                (first_result, {"1": first_result, "__merge_attempt__:1": {"sha": SHA}}),
+                (second_result, {"1": first_result, "2": second_result, "__merge_attempt__:1": {"sha": SHA},
+                                 "__jira_pending__:1": first_result}),
             ],
             [(line, json.loads(state)) for line, state in observations],
         )
         self.assertEqual([1, 2], [number for number, _ in self.api.merges])
         self.assertEqual(
-            {"1": first_result, "2": second_result, "__jira_pending__:1": first_result},
+            {"1": first_result, "2": second_result, "__merge_attempt__:1": {"sha": SHA},
+             "__jira_pending__:1": first_result},
             json.loads(self.state.read_text()),
         )
 
