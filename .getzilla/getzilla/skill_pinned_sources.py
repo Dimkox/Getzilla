@@ -14,7 +14,7 @@ from .component_state import path_parts
 MAX_FILE_BYTES = 2097152
 MAX_TOTAL_BYTES = 16777216
 MAX_FILES = 4096
-MAX_COMMIT_BYTES = 131072
+MAX_COMMIT_BYTES = 1048576  # upstream release commits reach 140 KiB (superpowers v7.1.0)
 
 
 @dataclass(frozen=True)
