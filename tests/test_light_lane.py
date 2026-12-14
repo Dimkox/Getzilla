@@ -117,7 +117,7 @@ class LightLaneVerificationTests(unittest.TestCase):
         for path, content, reason in [('app.py', 'value = 1\n' * 51, 'code_line_limit_exceeded'),
                                       ('.getzilla/getzilla/verification_fixture.py', 'value = 1\n',
                                        'risk_requires_full_lane')]:
-            with self.subTest(path=path), project_copy(git=True) as root:
+            with self.subTest(path=path), project_copy(git=True, verification_fixture=True) as root:
                 base = git(root, 'rev-parse', 'HEAD')
                 git(root, 'update-ref', 'refs/remotes/origin/main', base)
                 original = build_route(root, 'Fix the greeting text', 'escalation-e2e').to_dict()
