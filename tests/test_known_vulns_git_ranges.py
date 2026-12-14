@@ -57,7 +57,13 @@ class GitRangeTests(unittest.TestCase):
                 self.assertTrue(KV._in_ranges(installed, {"versions": affected["versions"]}, ecosystem="PyPI"))
         self.assertFalse(KV._in_ranges("1.5", {"versions": affected["versions"]}, ecosystem="PyPI"))
 
-    def test_full_pypi_grammar_normalizes_to_the_canonical_subset_key(self):
+    def test_installed_version_in_a_valid_non_canonical_spelling_is_compared(self):
+        for installed, listed in (("1.0.dev", "1.0.dev0"), ("1.0a", "1.0a0"), ("1.0.Post1", "1.0.post1")):
+            with self.subTest(installed=installed):
+                self.assertTrue(KV._in_ranges(installed, {"versions": [listed]}, ecosystem="PyPI"))
+        with self.assertRaises(KV.VulnerabilityError):
+            KV._in_ranges("release-1.0", {"versions": ["1.0.dev0"]}, ecosystem="PyPI")
+
         cases = {"v0.1.1a": "0.1.1a0", "0.1.1.RC1": "0.1.1rc1", "0.1.1-beta.1": "0.1.1b1", "0.1.1-1": "0.1.1.post1",
                  "1.0.alpha1": "1.0a1", "1.0-pre": "1.0rc0", "1.0preview3": "1.0rc3", "1.0-post2": "1.0.post2",
                  "1.0.rev3": "1.0.post3", "1.0-r4": "1.0.post4", "1.0_dev1": "1.0.dev1", "v2.0": "2.0",

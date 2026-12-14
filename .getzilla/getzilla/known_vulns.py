@@ -1182,7 +1182,11 @@ def _in_ranges(version: str, affected: dict[str, Any], *, ecosystem: str | None 
         return True
     if versions:
         if ecosystem == 'PyPI':
-            target = _pypi_key(version)
+            try:
+                target = _pypi_key(version)
+            except VulnerabilityError:
+                # The installed spelling gets the same full-grammar normalization as the list.
+                target = _pypi_full_key(version)
             for value in versions:
                 try:
                     matches.append(target == _pypi_key(value))
