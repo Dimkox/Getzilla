@@ -201,8 +201,15 @@ def produce(root, source, run, volume, builder):
     """Acquire actual source graphs and build four recipes covering five uses."""
     if authority._LIVE is not None or type(builder) is not BuildKit:
         raise BackendUnavailable('nested build producer is forbidden')
+    from .security_oci import _Budget, _entry_job
+    shared_budget = _Budget(dict(active_limits(), images=[], platform='linux/amd64'))
+    with _entry_job(shared_budget):
+        yield from _produce(root, source, run, volume, builder, shared_budget)
+
+
+def _produce(root, source, run, volume, builder, shared_budget):
     root, volume = Path(root), Path(volume)
-    deadline = time.monotonic() + LIMITS['deadline_seconds']
+    deadline = shared_budget.deadline
     registry = Registry(deadline=deadline)
     layout = volume / 'oci'
     layout.mkdir(mode=0o700)
@@ -247,9 +254,6 @@ def produce(root, source, run, volume, builder):
     for digest, raw in registry.blobs.items():
         _write(layout, 'blobs/sha256/' + digest[7:], raw)
     del registry.blobs
-    from .security_oci import _Budget
-    shared_budget=_Budget(dict(active_limits(),images=[],platform='linux/amd64'))
-    shared_budget.deadline=min(shared_budget.deadline,deadline)
     base_targets,observed_bases={},{}
     completed, by_service, by_recipe = {}, {}, {}
     if builder.deadline > deadline:
@@ -303,12 +307,10 @@ def produce(root, source, run, volume, builder):
         authority._LIVE = dict(source=source, run=run, builds=completed,native_guard=authority._GUARD,
             build_inputs=json.loads(json.dumps(declared['builds'])),base_targets=base_targets,
             root=root,declared_inventory=json.loads(json.dumps(declared)),
-            images={image.reference:image for image in imported})
+            images={image.reference:image for image in imported}, entry_budget=shared_budget)
         try:
             require_builds(declared, source, run)
-            # The third value is the budget of this job and this catalog only. Its
-            # entry_report is written when the import context exits, so the caller
-            # reads it after this producer has exited.
+            # The entry report is complete only after the producer exits.
             yield selection, catalog, shared_budget
         finally:
             authority._LIVE = None
@@ -438,7 +440,7 @@ def _pipeline(request, volume, builder):
                     raise BackendUnavailable('input preparation did not meet existing obligations')
             _event('evaluate')
             report = cli.evaluate(root, database, artifacts, tools, profile=profile, **options)
-        # Read the measurement here: the import context completes it on exit.
+        # All declaration, refresh and evaluation imports have now finished.
         # Both reports retain UNVERIFIED/fail when ordinary obligations fail.
         # Build completion never changes scanner/finalizer outcome.
         report = _with_entry_measurement(report, entry_budget.entry_report)
