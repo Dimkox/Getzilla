@@ -223,6 +223,22 @@ else:
                     spec_digest=canonical_digest(dict(planning=PLANNING_MARKER, exact_base_sha=base,
                                                      source_digest=digest, plan=asdict(projection.plan))))
 
+    def test_rejected_patch_keeps_the_usage_proposal_and_fails_the_run(self):
+        from factory.tests.test_launcher import EXECUTION, PACKET, FakeWriter, ModelUsageTests
+
+        usage_case = ModelUsageTests()
+        self.addCleanup(usage_case.doCleanups)
+        usage_case.setUp()
+        dispatch = usage_case.dispatch(journal_records=[usage_case.record(input_tokens=11, output_tokens=7)])
+        with patch.object(FakeWriter, "status", "patch_limit_exceeded"):
+            dispatch(EXECUTION, PACKET, usage_case.renew)
+        commits = usage_case.usage_commits()
+        self.assertEqual(len(commits), 1)
+        usage = commits[0][2]["payload"]
+        self.assertEqual((usage["input_tokens"], usage["output_tokens"]), (11, 7))
+        self.assertEqual(usage_case.service.commit_execution_proposal.call_args.kwargs["event_type"], "run.failed")
+        self.assertEqual(usage_case.admit.call_args.args[1].outcome, "rejected")
+
     def test_only_a_verified_packet_can_bind_the_installed_template(self):
         from dataclasses import replace
         from contextlib import nullcontext
