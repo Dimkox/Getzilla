@@ -44,10 +44,10 @@ class PacketClientTests(unittest.TestCase):
         self.assertNotIn("private", str(call.call_args))
         self.assertEqual((self.tree / "answer.py").read_text(), "value = 2\n")
 
-    def test_exact_response_model_and_one_optional_json_fence(self):
+    def test_free_response_model_and_one_optional_json_fence(self):
         message = self.reply["choices"][0]["message"]
         raw = message["content"]
-        for model in (packet_client.MODEL, packet_client.MODEL.removesuffix(":free")):
+        for model in (packet_client.MODEL, "nvidia/nemotron-3.5-super-vl:free", "a/" + "b" * 121 + ":free"):
             for content in (raw, f"```json\n{raw}\n```", f"\n```\r\n{raw}\r\n```\n"):
                 with self.subTest(model=model, content=content):
                     self.reply["model"] = model
@@ -66,11 +66,23 @@ class PacketClientTests(unittest.TestCase):
             with self.subTest(content=content), self.assertRaisesRegex(ValueError, "^answer_not_json$"):
                 self.run_client()
         message["content"] = raw
-        for model in (packet_client.MODEL + ":free", packet_client.MODEL.upper(), "recursive/flint-v1.1:paid",
-                      "nvidia/nemotron-3.5-super-vl:free"):
+        for model in (packet_client.MODEL.removesuffix(":free"), "a/B:free", "recursive/flint-v1.1:paid",
+                      "missing-provider:free", "a/b/c:free", "a/_b:free", "a/b:free\n", "a/b x:free",
+                      "a/" + "b" * 122 + ":free", None, ["a/b:free"]):
             self.reply["model"] = model
             with self.subTest(model=model), self.assertRaisesRegex(ValueError, "^model_id_mismatch$"):
                 self.run_client()
+        self.assertEqual((self.tree / "answer.py").read_bytes(), b"value = 1\n")
+
+    def test_raw_and_fenced_json_reject_duplicate_keys_and_nonstandard_constants(self):
+        message = self.reply["choices"][0]["message"]
+        raw = message["content"]
+        for invalid in ('{"edits":[],' + raw[1:], raw.replace('"path":', '"path":"private","path":'),
+                        '{"edits":[NaN]}', '{"edits":[Infinity]}', '{"edits":[-Infinity]}'):
+            for content in (invalid, f"```json\n{invalid}\n```", f"```\n{invalid}\n```"):
+                message["content"] = content
+                with self.subTest(content=content), self.assertRaisesRegex(ValueError, "^answer_not_json$"):
+                    self.run_client()
         self.assertEqual((self.tree / "answer.py").read_bytes(), b"value = 1\n")
 
     def test_cli_writes_only_the_fixed_refusal_code(self):
@@ -141,6 +153,8 @@ class PacketClientTests(unittest.TestCase):
                     packet_client.apply(self.task, names, root=self.tree)
             for bad in ({"role": "reader"}, {"repository_id": "unapproved"}, {"provider": {"model_id": "paid"}},
                         {"provider": {"model_id": packet_client.MODEL.removesuffix(":free"),
+                                      "adapter_id": packet_client.CLIENT}},
+                        {"provider": {"model_id": "nvidia/nemotron-3.5-super-vl:free",
                                       "adapter_id": packet_client.CLIENT}},
                         {"provider": {"model_id": packet_client.MODEL, "adapter_id": "other"}}):
                 with patch.dict(self.task["packet"], bad), self.assertRaises(ValueError):
@@ -243,7 +257,7 @@ Path('answer.py').write_text('value = 2')
                 headers = dict(line.split(b": ", 1) for line in iter(stream.readline, b"\r\n"))
                 self.assertEqual(headers[b"Host"], b"127.0.0.1:18791\r\n")
                 question = json.loads(stream.read(int(headers[b"Content-Length"])))
-                body = json.dumps(self.reply).encode()
+                body = json.dumps(dict(self.reply, model="nvidia/nemotron-3.5-super-vl:free")).encode()
                 conn.sendall(b"HTTP/1.1 200 OK\r\nContent-Length: %d\r\n\r\n" % len(body) + body)
                 return question
 

@@ -744,6 +744,7 @@ class LocalWriterDispatch:
             print(f"factory worker: run {packet.run_id} failed checks: {result.failure_detail}",
                   file=sys.stderr)
         model_usage = None
+        model_note = ""
         if model is not None:
             # The usage of a model run is the fact of the proxy: the buckets that the upstream
             # answers carried while the writer of this run was the only caller of the proxy.
@@ -774,6 +775,11 @@ class LocalWriterDispatch:
                 self._quarantine_unknown_usage(handle, pulse.lease or lease,
                                                "model_writer_usage_unavailable: no completed model call")
                 raise LauncherError("model_writer_usage_unavailable")
+            # The packet client sends one request. Attribute only an unambiguous proxy record.
+            if model.client_id == packet_client.CLIENT and len(records) == 1:
+                actual = records[0].get("model")
+                if packet_client.valid_response_model(actual):
+                    model_note = f" (model={actual})"
         # The result commit gets its ref before anything else can fail or end this process.
         anchored = None
         if result.status == "checks_passed" and result.result_head_sha != result.input_head_sha:
@@ -870,8 +876,8 @@ class LocalWriterDispatch:
                 packet_digest=packet.packet_digest,
                 sequence=2,
                 event_type="run.completed" if passed else "run.failed",
-                payload=({"summary": "local writer checks passed"} if passed else
-                         {"failure_class": "validation", "diagnostic": diagnostic}),
+                payload=({"summary": "local writer checks passed" + model_note} if passed else
+                         {"failure_class": "validation", "diagnostic": diagnostic + model_note}),
                 actor=self.actor,
                 idempotency_key=canonical_digest({"command": command, "phase": "proposal"}),
                 correlation_id=command,

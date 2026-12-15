@@ -2,6 +2,7 @@
 
 import json
 from pathlib import Path
+import re
 import socket
 import stat
 import sys
@@ -74,10 +75,26 @@ def request(prompt, sources):
     return json.loads(data)
 
 
+def valid_response_model(value):
+    return (isinstance(value, str) and len(value) <= 128 and value.endswith(":free")
+            and re.fullmatch(r"[a-z0-9][a-z0-9._-]*/[a-z0-9][a-z0-9._:-]*", value) is not None)
+
+
+def _unique_object(pairs):
+    result = dict(pairs)
+    if len(result) != len(pairs):
+        raise ValueError("duplicate key")
+    return result
+
+
+def _reject_constant(_value):
+    raise ValueError("invalid JSON constant")
+
+
 def _edits(reply):
     if not isinstance(reply, dict):
         raise Refusal("model_response_unavailable")
-    if reply.get("model") not in (MODEL, MODEL.removesuffix(":free")):
+    if not valid_response_model(reply.get("model")):
         raise Refusal("model_id_mismatch")
     choices = reply.get("choices")
     if not isinstance(choices, list) or len(choices) != 1 or not isinstance(choices[0], dict):
@@ -94,7 +111,7 @@ def _edits(reply):
         if opening.removesuffix("\r") not in ("```", "```json") or closing != "```":
             raise Refusal("answer_not_json")
     try:
-        answer = json.loads(content)
+        answer = json.loads(content, object_pairs_hook=_unique_object, parse_constant=_reject_constant)
     except (ValueError, RecursionError):
         raise Refusal("answer_not_json") from None
     edits = answer.get("edits") if isinstance(answer, dict) else None

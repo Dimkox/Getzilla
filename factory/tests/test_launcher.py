@@ -1254,7 +1254,9 @@ class ModelUsageTests(TemporaryRoot):
                 if item[0] == "commit_execution_proposal" and item[2]["event_type"] == "usage.reported"]
 
     def test_packet_refusal_preserves_one_usage_and_one_validation_failure(self):
-        dispatch = self.dispatch(journal_records=[self.record(input_tokens=11, output_tokens=7)])
+        self.profile = replace(self.profile, model=replace(self.profile.model, client_id=launcher.packet_client.CLIENT))
+        actual = "nvidia/nemotron-3.5-super-vl:free"
+        dispatch = self.dispatch(journal_records=[dict(self.record(input_tokens=11, output_tokens=7), model=actual)])
         with patch.object(FakeWriter, "status", "writer_failed"), \
                 patch.object(FakeWriter, "failure_detail", "answer_not_json"):
             dispatch(EXECUTION, PACKET, self.renew)
@@ -1262,9 +1264,32 @@ class ModelUsageTests(TemporaryRoot):
         proposals = [call[2] for call in self.service.method_calls if call[0] == "commit_execution_proposal"]
         self.assertEqual([item["event_type"] for item in proposals], ["usage.reported", "run.failed"])
         self.assertEqual(proposals[1]["payload"], {
-            "failure_class": "validation", "diagnostic": "local writer result writer_failed: answer_not_json",
+            "failure_class": "validation",
+            "diagnostic": f"local writer result writer_failed: answer_not_json (model={actual})",
         })
         self.assertEqual((dispatch.outcome.status, dispatch.outcome.anchored_ref), ("rejected", None))
+
+    def test_only_a_valid_packet_response_model_is_included_in_the_run_summary(self):
+        actual = "nvidia/nemotron-3.5-super-vl:free"
+        client = launcher.packet_client.CLIENT
+        proxy_lock = launcher.ModelProxyLock(self.profile.model.proxy_socket)
+        self.addCleanup(proxy_lock._stream.close)
+        for writer, model, suffix in (
+            (client, actual, f" (model={actual})"),
+            (client, "other/unqualified", ""),
+            (client, "other/BAD:free", ""),
+            (self.profile.model.client_id, actual, ""),
+        ):
+            with self.subTest(writer=writer, model=model):
+                self.service.reset_mock()
+                self.profile = replace(self.profile, model=replace(self.profile.model, client_id=writer))
+                record = dict(self.record(input_tokens=2, output_tokens=1), model=model)
+                dispatch = self.dispatch(journal_records=[record], proxy_lock=proxy_lock)
+                dispatch(EXECUTION, PACKET, self.renew)
+                self.assertIsNone(dispatch.last_error)
+                proposals = [call[2] for call in self.service.method_calls if call[0] == "commit_execution_proposal"]
+                self.assertEqual([item["event_type"] for item in proposals], ["usage.reported", "run.completed"])
+                self.assertEqual(proposals[1]["payload"], {"summary": "local writer checks passed" + suffix})
 
     def test_the_usage_proposal_comes_from_the_journal_of_the_proxy(self):
         from getzilla_factory.pricing import UsageTokens, calculate_cost_usd_micros
