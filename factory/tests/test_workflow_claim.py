@@ -508,6 +508,87 @@ class AtomicClaimTests(NativeBoundaryTests):
         self.assertEqual(self.cursor.lease_count, 1)
 
 
+class PacketReservationTests(unittest.TestCase):
+    def test_only_the_validated_packet_can_select_the_lab_issue(self):
+        import sqlite3
+        from contextlib import closing, nullcontext
+        from unittest.mock import Mock, patch
+        from factory.tests.test_contracts import NOW
+        from getzilla_factory.models import Actor, RunRole
+        from getzilla_factory.packet_scope import PacketBoundary
+        from getzilla_factory.service import ClaimRequest
+        from getzilla_factory.store import PostgresFactoryStore
+
+        repo = "Dimkox/Getzilla"
+        issue = "dimkox/getzilla/issues/857"
+        projection = "github_issue_projection"
+        actor = Actor("claw-worker", "worker", frozenset({"task:claim"}), frozenset({repo}))
+        candidate = WorkflowCandidate("node", "reserved", "a" * 64)
+        boundary = PacketBoundary(lambda _: None)
+        store = PostgresFactoryStore("fixture")
+        cursor = Mock()
+        cursor.fetchone.return_value = None
+
+        def selected(profile, work=None, repository=repo):
+            request = ClaimRequest(actor.actor_id, RunRole.WRITER, (repository,), 300)
+            store.workflow_boundary = profile
+            cursor.reset_mock()
+            cursor.fetchall.return_value = [(repository,)]
+            with (patch.object(store, "_transaction", return_value=nullcontext(cursor)),
+                  patch.object(store, "_is_killed", return_value=False),
+                  patch.object(boundary, "validate") as validate):
+                store.claim(request, actor, NOW, workflow_candidate=work)
+                if work is not None and profile is boundary:
+                    validate.assert_called_once_with(cursor, work, actor.actor_id, work.factory_task_id)
+            (query, params), = [call.args for call in cursor.execute.call_args_list
+                                if "FOR UPDATE SKIP LOCKED" in call.args[0]]
+            # Run the real eligibility predicate. Adapt only PostgreSQL syntax and external functions.
+            sql = (query.replace("=ANY(%s)", "=%s").replace("::uuid", "").replace("%s", "?")
+                   .replace("FOR UPDATE SKIP LOCKED", "").replace("factory.semantic_task_claimable", "eligible"))
+            return db.execute(sql, (params[0][0], *params[1:])).fetchone()
+
+        with closing(sqlite3.connect(":memory:")) as db:
+            db.execute("ATTACH ':memory:' AS factory")
+            db.create_function("clock_timestamp", 0, lambda: 1)
+            db.create_function("eligible", 6, lambda *_: True)
+            db.execute("CREATE TABLE factory.budget_reservations(task_id,released_at)")
+            db.execute("CREATE TABLE factory.accepted_intents(intent_id,source_id,source_type,repository_id)")
+            db.execute("""CREATE TABLE factory.tasks(task_id,repository_id,packet_digest,deadline_at,
+                infrastructure_retries,state,intent_id,accounting_blocked,cost_reserved_micros,tokens_reserved,
+                wall_reserved_seconds,intake_actor_kind,intake_actor_id,created_at,source_id,source_type)""")
+            for index, (task, source, kind) in enumerate((
+                ("reserved", issue, projection), ("native", "workflow:v1:node", "api"),
+                ("other", "dimkox/getzilla/issues/858", projection), ("api", issue, "api"),
+            )):
+                db.execute("INSERT INTO factory.accepted_intents VALUES(?,?,?,?)", (index, source, kind, repo))
+                db.execute("""INSERT INTO factory.tasks VALUES(?,?,'digest',2,1,'queued',?,0,0,0,0,
+                           'operator','claw-operator',?,?,?)""", (task, repo, index, index, source, kind))
+            self.assertEqual(selected(boundary, candidate)[0], "reserved")
+            self.assertIsNone(selected(Mock(spec=WorkflowBoundary), candidate))
+            for profile in (boundary, None):
+                self.assertEqual(selected(profile)[0], "other")
+            db.execute("UPDATE factory.tasks SET state='leased' WHERE task_id='other'")
+            self.assertEqual(selected(None)[0], "api")
+            db.execute("UPDATE factory.tasks SET state='leased' WHERE task_id='api'")
+            self.assertIsNone(selected(None))
+            db.execute("UPDATE factory.tasks SET repository_id='other/repo' WHERE task_id='reserved'")
+            db.execute("UPDATE factory.accepted_intents SET repository_id='other/repo' WHERE intent_id=0")
+            self.assertEqual(selected(None, repository="other/repo")[0], "reserved")
+        # A change in the locked row must still stop the authorized packet before allocation.
+        store.workflow_boundary = boundary
+        cursor.reset_mock()
+        cursor.fetchall.return_value = [(repo,)]
+        cursor.fetchone.return_value = ("reserved", repo, "digest", NOW, 1, "queued")
+        with (patch.object(store, "_transaction", return_value=nullcontext(cursor)),
+              patch.object(store, "_is_killed", return_value=False),
+              patch.object(boundary, "validate", side_effect=[None, WorkflowRejected("stale")]) as validate,
+              self.assertRaisesRegex(WorkflowRejected, "stale")):
+            store.claim(ClaimRequest(actor.actor_id, RunRole.WRITER, (repo,), 300),
+                        actor, NOW, workflow_candidate=candidate)
+        self.assertEqual(validate.call_count, 2)
+        self.assertIn("FOR UPDATE SKIP LOCKED", cursor.execute.call_args.args[0])
+
+
 class WorkflowApiTests(unittest.TestCase):
     def test_ready_exposes_only_candidate_and_claim_rejects_added_done_bits(self):
         from fastapi.testclient import TestClient
