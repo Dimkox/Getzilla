@@ -3704,7 +3704,6 @@
         "factory/src/getzilla_factory/model_writer.py",
         "factory/src/getzilla_factory/model_proxy.py",
         "factory/src/getzilla_factory/planner.py",
-        "factory/src/getzilla_factory/github_intake.py",
         "factory/src/getzilla_factory/m0_actions.py",
         "factory/src/getzilla_factory/github_intake_preparer.py",
         "factory/src/getzilla_factory/github_intake_context.py"
@@ -4384,6 +4383,8 @@
       "owner": "local factory operators",
       "public_contracts": [],
       "repository_paths": [
+        "factory/src/getzilla_factory/github_intake.py",
+        "factory/tests/test_github_intake_runner.py",
         "scripts/getzilla_factory_intake.py"
       ],
       "runtime": {
@@ -4392,9 +4393,7 @@
         "lifecycle": "on_demand",
         "network": "declared_egress"
       },
-      "secrets": [
-        "SECRET-FACTORY-DATABASE"
-      ],
+      "secrets": [],
       "trust_domain": "TD-LOCAL-PREFLIGHT",
       "type": "local_component"
     },

@@ -12,10 +12,7 @@ import httpx
 
 from getzilla_factory.github_intake import GitHubIssuePoller, GitHubPollResult
 from getzilla_factory.github_intake_context import HEADS_URL, MAX_ANSWER_BYTES, REPOSITORY, RepositoryIntakeContextSource
-from getzilla_factory.github_intake_preparer import installed_actor_resolver, run
-from getzilla_factory.service import FactoryService
-from getzilla_factory.settings import FactorySettings
-from getzilla_factory.store import PostgresFactoryStore
+from getzilla_factory.github_intake_preparer import run_installed
 
 
 def trusted():
@@ -57,10 +54,6 @@ def main(*, transport=None, clock=utcnow):
         stop.set()
 
     try:
-        settings = FactorySettings.from_environment()
-        actors = settings.actors_file
-        resolve = installed_actor_resolver(actors, actors.parent / "tokens/operator.token")
-        service = FactoryService(PostgresFactoryStore(settings.database_url))
         with (
             httpx.Client(headers={"Accept-Encoding": "identity"}, trust_env=False, follow_redirects=False,
                          timeout=10.0, transport=transport) as client,
@@ -71,8 +64,7 @@ def main(*, transport=None, clock=utcnow):
                 Path(os.environ["FACTORY_INTAKE_CHECKOUT"]), owner_uid=int(os.environ["FACTORY_INTAKE_OWNER_UID"]),
                 fetch=lambda url: read_main(client, url), trusted=trusted, clock=clock,
             )
-            run(service, poller, resolve_actor=resolve, source=source, observe=observe, clock=clock,
-                stop=stop, interval_seconds=1)
+            run_installed(poller, source=source, observe=observe, clock=clock, stop=stop)
     except Exception:
         # Never log a driver exception, connection string, credential path or GitHub body.
         print(json.dumps({"error": "factory_intake_unavailable"}))

@@ -13,7 +13,7 @@ import httpx
 from factory.tests import test_github_intake as feed
 from factory.tests import test_github_intake_context as context
 from factory.tests.test_contracts import NOW
-from getzilla_factory import github_intake_context
+from getzilla_factory import github_intake_context, github_intake_preparer
 from getzilla_factory.github_intake import initialize_admission_state
 from scripts import getzilla_factory_intake as runner
 
@@ -69,7 +69,7 @@ class FactoryIntakeRunnerTests(unittest.TestCase):
         output = io.StringIO()
         with (
             patch.dict(os.environ, self.environment, clear=True),
-            patch.object(runner, "PostgresFactoryStore", return_value=self.store),
+            patch.object(github_intake_preparer, "PostgresFactoryStore", return_value=self.store),
             patch.object(runner, "trusted", context.trusted),
             patch.object(github_intake_context, "_checkout", side_effect=checkout_error) as checkout,
             redirect_stdout(output),
