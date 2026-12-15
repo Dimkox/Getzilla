@@ -85,8 +85,91 @@ _BOUND_KEYS = {'dimension', 'oci_phase', 'limit_name', 'before', 'charge', 'atte
                'profile_compressed', 'profile_unpacked', 'profile_storage', 'image_ordinal'}
 
 
+def _unpacked_detail(base, report):
+    """Only accepted bytes from the failing ledger. No source paths or free text."""
+    invalid = OCIError('Invalid OCI unpacked measurement')
+    if (base['dimension'] != 'unpacked' or type(report) is not dict
+            or set(report) != {'origin', 'stage', 'stages', 'phases', 'images', 'omitted', 'omitted_bytes'}
+            or type(report['origin']) is not str or report['origin'] not in _IMPORT_STAGES
+            or type(report['stage']) is not str or report['stage'] not in {report['origin'], 'member-read', 'component-read'}
+            or type(report['omitted']) is not int or not 0 <= report['omitted'] <= LIMITS['max_layers']
+            or type(report['omitted_bytes']) is not int or not 0 <= report['omitted_bytes'] <= base['before']
+            or not report['omitted'] and report['omitted_bytes']):
+        raise invalid
+    for name, keys in (('stages', _ENTRY_STAGES), ('phases', _BOUND_PHASES['unpacked'])):
+        counts = report[name]
+        if (type(counts) is not dict or not counts.keys() <= keys
+                or any(type(n) is not int or n < 0 for n in counts.values())
+                or sum(counts.values()) != base['before']):
+            raise invalid
+    rows = report['images']
+    if type(rows) is not list or not 1 <= len(rows) <= LIMITS['max_images']:
+        raise invalid
+    seen, amounts = set(), {}
+    for row in rows:
+        if (type(row) is not list or len(row) != 6 or type(row[0]) is not str or row[0] not in _IMPORT_STAGES
+                or type(row[1]) is not int or not 0 <= row[1] < LIMITS['max_images']
+                or type(row[2]) is not str or not HEX.fullmatch(row[2])
+                or any(type(n) is not int or n < 0 for n in row[3:]) or tuple(row[:3]) in seen):
+            raise invalid
+        seen.add(tuple(row[:3]))
+        for stage, count in zip((row[0], 'member-read', 'component-read'), row[3:]):
+            amounts[stage] = amounts.get(stage, 0) + count
+    if (rows[0][:2] != [report['origin'], base['image_ordinal']]
+            or any(count > report['stages'].get(stage, 0) for stage, count in amounts.items())
+            or sum(amounts.values()) + report['omitted_bytes'] != base['before']
+            or len(canonical(report)) > _MEASUREMENT_BYTES):
+        raise invalid
+    return dict(base, unpacked_measurement=report)
+
+
+class _Unpacked:
+    """One per byte ledger. The base and catalog can both have ordinal zero."""
+    def __init__(self):
+        self.context = None
+        self.images = {}
+        self.stages = {}
+        self.phases = {}
+
+    def begin(self, origin, stage, digests):
+        previous = self.context
+        self.context = origin, stage, digests
+        return previous
+
+    def _row(self, ordinal):
+        origin, stage, digests = self.context
+        key = (origin, ordinal, digests[ordinal])
+        return self.images.setdefault(key, [*key, 0, 0, 0])
+
+    def accept(self, ordinal, phase, size):
+        if self.context is None or not size:
+            return
+        origin, stage, _ = self.context
+        self._row(ordinal)[3 if stage == origin else 4 if stage == 'member-read' else 5] += size
+        self.stages[stage] = self.stages.get(stage, 0) + size
+        self.phases[phase] = self.phases.get(phase, 0) + size
+
+    def report(self, ordinal, before):
+        origin, stage, _ = self.context
+        crossing = self._row(ordinal)
+        result = dict(origin=origin, stage=stage, stages=dict(self.stages), phases=dict(self.phases),
+                      images=[], omitted=len(self.images), omitted_bytes=before)
+        # Keep the crossing row even if it has no accepted bytes. Leave room
+        # for JSON whitespace, preparation metadata and both IPC envelopes.
+        for row in [crossing, *(r for r in self.images.values() if r is not crossing)]:
+            if len(canonical(result)) + len(canonical(row)) + 1 > _MEASUREMENT_BYTES - 256:
+                break
+            result['images'].append(row.copy())
+            result['omitted'] -= 1
+            result['omitted_bytes'] -= sum(row[3:])
+        return result
+
+
 def _bound_detail(value):
     """Validate refusal-only observations; these fields grant no profile authority."""
+    if type(value) is dict and set(value) == _BOUND_KEYS | {'unpacked_measurement'}:
+        base = _bound_detail({k: v for k, v in value.items() if k != 'unpacked_measurement'})
+        return _unpacked_detail(base, value['unpacked_measurement'])
     if type(value) is dict and set(value) == _BOUND_KEYS | {'entry_measurement'}:
         base = _bound_detail({k: v for k, v in value.items() if k != 'entry_measurement'})
         observation = value['entry_measurement']
@@ -202,6 +285,7 @@ class _Budget:
         self.image_ordinal = -1
         self._layer_facts = {}
         self._component_proof_bytes = 0
+        self.unpacked = _Unpacked()
         self.deadline = time.monotonic() + profile['deadline_seconds']
         self.totals = dict(compressed=0, unpacked=0, storage=0, layers=0, entries=0, expanded=0)
 
@@ -230,6 +314,8 @@ class _Budget:
                           profile_compressed=self.profile['max_compressed_bytes'],
                           profile_unpacked=self.profile['max_unpacked_bytes'],
                           profile_storage=self.profile['max_storage_bytes'], image_ordinal=self.image_ordinal)
+            if key == 'unpacked' and self.unpacked.context is not None:
+                detail['unpacked_measurement'] = self.unpacked.report(self.image_ordinal, totals[key])
             try:
                 detail = _bound_detail(detail)
             except OCIError:
@@ -237,10 +323,16 @@ class _Budget:
             refusal = OCIError(f'Aggregate OCI resource bound exceeded: {key} {detail["attempted"]}>{ceiling} ({phase})',
                            detail=detail)
             if not measuring:
+                # Site-package probes and scanners can catch ValueError. Keep
+                # the first job limit refusal through the end of the context.
+                if key == 'unpacked' and self._job is not None and self._job.refusal is None:
+                    self._job.refusal = refusal
                 raise refusal
             self.entry_refusal = refusal
         if measuring:
             self.entry_measurement['images'][self.image_ordinal][2] += 1
+        if key == 'unpacked':
+            self.unpacked.accept(self.image_ordinal, phase, size)
         totals[key] += size
 
 
@@ -250,6 +342,7 @@ class _EntryJob:
     def __init__(self, budget):
         self.totals = budget.totals
         self.unverified = set()
+        self.proof_bytes = 0
         self.images = {}
         self.stages = {}
         self.status = 'complete'
@@ -316,10 +409,12 @@ def _measure_import_entries(budget, records, enabled, stage='import'):
     totals = budget.totals if job is None else job.totals
     observation = dict(status='partial', prior=totals['entries'], images=rows, omitted=0)
     budget.entry_measurement = observation
+    previous = budget.unpacked.begin(stage, stage, [row[1] for row in rows])
     try:
         yield observation
         observation['status'] = 'complete'
     finally:
+        budget.unpacked.context = previous
         refusal = budget.entry_refusal
         budget.entry_refusal = budget.entry_measurement = None
         if job is not None:
@@ -342,7 +437,7 @@ def _measure_import_entries(budget, records, enabled, stage='import'):
             if bounded is not None:
                 detail['entry_measurement'] = bounded
             error = OCIError(str(refusal), detail=detail)
-            if job is not None:
+            if job is not None and job.refusal is None:
                 job.refusal = error
             raise error from refusal
         if job is None and observation['status'] == 'complete':
@@ -445,6 +540,52 @@ def _decoded_layer(raw, media, expected, budget):
             raise OCIError('OCI uncompressed layer digest differs')
 
 
+def _component_path(path):
+    leaf = path.rsplit("/", 1)[-1].lower()
+    return (
+        path in {"var/lib/dpkg/status", "lib/apk/db/installed"}
+        or path.startswith("var/lib/dpkg/info/")
+        or path.startswith(("usr/share/doc/", "usr/share/common-licenses/"))
+        and (leaf == "copyright" or path.startswith("usr/share/common-licenses/"))
+        or ".dist-info/" in path
+        and leaf in {"metadata", "record", "wheel"}
+        or leaf in {"vendor.txt", "license.txt", "license", "copying", "notice", "notice.txt"}
+        or "license" in leaf
+        or ".dist-info/licenses/" in path
+    )
+
+
+_PROOF_MEMBER = 8 * 1024 * 1024
+_PROOF_TOTAL = 512 * 1024 * 1024
+
+
+class _FileFact(NamedTuple):
+    sha256: str
+    elf: bool
+    go_binary: bool
+    body: bytes | None
+
+
+def _file_fact(budget, size, chunks, selected):
+    measured, count, head = hashlib.sha256(), 0, b''
+    parts, window, go_binary = [], b'', False
+    for chunk in chunks:
+        budget.tick()
+        count += len(chunk)
+        if count > size:
+            raise OCIError('Component observation member exceeds declared size')
+        measured.update(chunk)
+        if len(head) < 4:
+            head = (head + chunk)[:4]
+        window = window[-16:] + chunk
+        go_binary = go_binary or b'\xff Go buildinf:' in window
+        if selected:
+            parts.append(chunk)
+    if count != size:
+        raise OCIError('Component observation member truncated')
+    return _FileFact(measured.hexdigest(), head == b'\x7fELF', go_binary, b''.join(parts) if selected else None)
+
+
 class _Member(NamedTuple):
     name: str
     type: bytes
@@ -452,6 +593,7 @@ class _Member(NamedTuple):
     mode: int
     size: int
     offset_data: int
+    file: _FileFact | None = None
 
     def isfile(self):
         return self.type in tarfile.REGULAR_TYPES
@@ -586,11 +728,21 @@ def _parse_layer(raw, media, expected, budget, *, visit=None):
                     visit(member, _archive_chunks(archive, member))
                 elif budget.entry_refusal is None:
                     link = member.linkname if member.issym() or member.islnk() else ''
-                    members.append(_Member(name, member.type, link, member.mode, member.size, member.offset_data))
+                    file = None
+                    if budget._job is not None and member.isfile():
+                        # Only the fixed component policy can retain bodies. A sibling
+                        # platform need not supply evidence for the selected image.
+                        selected = (_component_path(name.removeprefix('./').rstrip('/'))
+                                    and member.size <= _PROOF_MEMBER
+                                    and budget._job.proof_bytes + member.size <= _PROOF_TOTAL)
+                        if selected:
+                            budget._job.proof_bytes += member.size
+                        file = _file_fact(budget, member.size, _archive_chunks(archive, member), selected)
+                    members.append(_Member(name, member.type, link, member.mode, member.size, member.offset_data, file))
     return stream._decoded_bytes, declared, tuple(members)
 
 
-def _visit_layer(raw, size, layer, diff, budget, visit):
+def _visit_layer(raw, size, layer, diff, budget, visit, *, components=False):
     media, digest, declared_size = _descriptor(layer)
     if media not in LAYER_MEDIA or declared_size != size or not HEX.fullmatch(diff):
         raise OCIError('Verified OCI layer descriptor differs')
@@ -600,6 +752,15 @@ def _visit_layer(raw, size, layer, diff, budget, visit):
             raise OCIError('Verified OCI job layer index missing')
         # A standalone import may have filled its small cache. Charge every new parse.
         _parse_layer(raw, media, diff, budget, visit=visit)
+        return
+    if components and budget._job is not None:
+        # The caller just hashed the held blob. Replay facts, never resolved
+        # paths or inodes, so lower layers and whiteouts remain image-specific.
+        for indexed in fact.members:
+            budget.tick()
+            if indexed.isfile() and indexed.file is None:
+                raise OCIError('Missing verified component facts')
+            visit(indexed, indexed.file)
         return
     declared = 0
     with _decoded_layer(raw, media, diff, budget) as stream:
@@ -611,7 +772,8 @@ def _visit_layer(raw, size, layer, diff, budget, visit):
 
 
 class VerifiedOCIImage:
-    __slots__ = ('reference', 'platform', 'layout', 'manifest_digest', 'config_digest', '_proof', '_files', '_budget', '_ordinal')
+    __slots__ = ('reference', 'platform', 'layout', 'manifest_digest', 'config_digest', '_proof', '_files',
+                 '_budget', '_ordinal', '_origin')
 
     def __init__(self, reference, platform, layout, manifest_digest, config_digest, proof, budget, files):
         if proof is not _PROOF:
@@ -621,6 +783,7 @@ class VerifiedOCIImage:
         self._proof = proof
         self._budget = budget
         self._ordinal = budget.image_ordinal
+        self._origin = budget.unpacked.context[0] if budget.unpacked.context else None
         self._files = files
 
     def remaining_seconds(self):
@@ -632,8 +795,10 @@ class VerifiedOCIImage:
     def _begin_read(self, stage):
         if self._budget._job is not None:
             self._budget._job.stages.setdefault(stage, 0)
-        previous = self._budget.image_ordinal
+        previous = self._budget.image_ordinal, self._budget.unpacked.context
         self._budget.image_ordinal = self._ordinal
+        if self._origin:
+            self._budget.unpacked.begin(self._origin, stage, {self._ordinal: self.reference.rsplit('@', 1)[1]})
         return previous
 
 
@@ -722,22 +887,22 @@ def read_members(image, paths, *, member_limit=2 * 1024 * 1024, total_limit=16 *
     except (OSError, KeyError, TypeError, EOFError, tarfile.TarError, gzip.BadGzipFile):
         raise OCIError('Requested OCI installation evidence unavailable') from None
     finally:
-        image._budget.image_ordinal = previous
+        image._budget.image_ordinal, image._budget.unpacked.context = previous
         root.close()
 
 
 def observe_final_files(image, retain):
-    """Visit final installed files in a LIVE graph; retain only bounded data.
+    """Visit final installed files in a LIVE graph and retain only bounded data.
 
     This is component inventory, not extraction or runtime integrity. File bodies
-    are hashed while streaming, links remain image data, and historical paths
+    are hashed during the first job decode, links remain image data, and historical paths
     removed by whiteouts do not become installed software. All layer reads use
     the importer's existing shared ledger and verify the retained blob anew.
     """
     if type(image) is not VerifiedOCIImage or image._proof is not _PROOF or not callable(retain):
         raise OCIError('Component observation requires a live verified OCI image')
     image._budget.tick()
-    root, final, retained = _Root(image.layout), {}, 0
+    root, final = _Root(image.layout), {}
     previous = image._begin_read('component-read')
     def blob(digest):
         with _verified_blob(root, image, digest) as (stream, size):
@@ -751,7 +916,6 @@ def observe_final_files(image, retain):
         for layer, diff in zip(manifest['layers'], config['rootfs']['diff_ids']):
             changes, removals = {}, []
             def visit(member, body):
-                nonlocal retained
                 name = member.name.removeprefix('./').rstrip('/')
                 parent, _, leaf = name.rpartition('/')
                 if leaf.startswith('.wh.'):
@@ -779,32 +943,21 @@ def observe_final_files(image, retain):
                     row.update(kind='symlink', target=member.linkname)
                 else:
                     row['kind'] = 'file'
-                    selected, chunks, measured, count, head = bool(retain(name)), [], hashlib.sha256(), 0, b''
-                    window, go_binary = b'', False
-                    if selected and (member.size > 8 * 1024 * 1024 or image._budget._component_proof_bytes + member.size > 512 * 1024 * 1024):
-                        raise OCIError('Component package proof exceeds bound')
+                    selected = bool(retain(name))
                     if selected:
+                        if member.size > _PROOF_MEMBER or image._budget._component_proof_bytes + member.size > _PROOF_TOTAL:
+                            raise OCIError('Component package proof exceeds bound')
                         image._budget._component_proof_bytes += member.size
-                    for chunk in body:
-                        image._budget.tick()
-                        measured.update(chunk)
-                        count += len(chunk)
-                        if len(head) < 4:
-                            head = (head + chunk)[:4]
-                        window = window[-16:] + chunk
-                        go_binary = go_binary or b'\xff Go buildinf:' in window
-                        if selected:
-                            chunks.append(chunk)
-                    if count != member.size:
-                        raise OCIError('Component observation member truncated')
-                    row.update(sha256=measured.hexdigest(), elf=head == b'\x7fELF', executable=bool(member.mode & 0o111), go_binary=go_binary)
+                    file = body if type(body) is _FileFact else _file_fact(image._budget, member.size, body, selected)
+                    row.update(sha256=file.sha256, elf=file.elf, executable=bool(member.mode & 0o111), go_binary=file.go_binary)
                     if selected:
-                        row['body'] = b''.join(chunks)
-                        retained += count
+                        if file.body is None or len(file.body) != member.size:
+                            raise OCIError('Component package proof unavailable within bound')
+                        row['body'] = file.body
                 changes[name] = row
             with _verified_blob(root, image, layer['digest']) as (stream, size):
                 image._budget.charge('compressed', size, phase='component-read')
-                _visit_layer(stream, size, layer, diff, image._budget, visit)
+                _visit_layer(stream, size, layer, diff, image._budget, visit, components=retain is _component_path)
             removed_paths = {path for path, opaque in removals if not opaque}
             opaque_paths = {path for path, opaque in removals if opaque}
             for row in changes.values():
@@ -840,7 +993,7 @@ def observe_final_files(image, retain):
     except (OSError, KeyError, TypeError, EOFError, tarfile.TarError, gzip.BadGzipFile):
         raise OCIError('Component observation bytes unavailable') from None
     finally:
-        image._budget.image_ordinal = previous
+        image._budget.image_ordinal, image._budget.unpacked.context = previous
         root.close()
 
 

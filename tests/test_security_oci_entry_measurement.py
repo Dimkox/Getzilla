@@ -47,6 +47,62 @@ class EntryMeasurementTests(unittest.TestCase):
         for port in ("socket.socket", "socket.getaddrinfo", "subprocess.Popen", "subprocess.run"):
             effects.enter_context(mock.patch(port, side_effect=AssertionError("outside effects denied")))
 
+    def test_unpacked_fault_keeps_crossing_image_and_reconciles_omitted_bytes(self):
+        value = budget()
+        inputs = records(512)
+        with self.assertRaises(oci.OCIError) as caught, oci._entry_job(value):
+            with oci._measure_import_entries(value, inputs, True):
+                for value.image_ordinal in range(512):
+                    value.charge("unpacked", 123, phase="layer-cached-unpacked")
+                    value.charge("unpacked", 1, phase="attestation-bytes")
+                value.charge("unpacked", value.profile["max_unpacked_bytes"], phase="layer-decoded")
+        detail = oci.bound_fault(caught.exception)
+        report = detail["unpacked_measurement"]
+        self.assertEqual(report["stages"], {"import": 512 * 124})
+        self.assertEqual(report["phases"], {"layer-cached-unpacked": 512 * 123, "attestation-bytes": 512})
+        self.assertEqual(len(report["images"]) + report["omitted"], 512)
+        self.assertEqual(sum(sum(row[3:]) for row in report["images"]) + report["omitted_bytes"], detail["before"])
+        self.assertIn(["import", 511, inputs[-1]["reference"].split("@")[1], 124, 0, 0], report["images"])
+        self.assertLessEqual(len(oci.canonical(report)), 2048)
+        with mock.patch.object(producer.os, "write") as write:
+            producer._fault(caught.exception)
+        worker = json.loads(write.call_args.args[1])["fault"]
+        self.assertEqual(worker["unpacked_measurement"], report)
+        self.assertLessEqual(len(oci.canonical(supervisor_fault(worker))) + 1, 4096)
+        worker["preparation"] = {"error_kind": "oci", "stage": "package-artifacts"}
+        self.assertLessEqual(len(json.dumps(supervisor_fault(worker)).encode()) + 1, 4096)
+        for change in (dict(stage="private/path"), dict(phases={"secret": 1}), dict(omitted=True),
+                       dict(omitted_bytes=0), dict(stages={"import": 0}), dict(extra="private"),
+                       dict(images=[]), dict(images=[report["images"][0]] * 512)):
+            with self.subTest(field=list(change)), self.assertRaises(oci.OCIError):
+                oci.OCIError("bad", detail=dict(detail, unpacked_measurement=dict(report, **change)))
+
+    def test_cli_exposes_only_validated_unpack_measurements(self):
+        value = budget()
+        with self.assertRaises(oci.OCIError) as caught, oci._entry_job(value):
+            with oci._measure_import_entries(value, records(1), True, "declare"):
+                value.image_ordinal = 0
+                value.charge("unpacked", 1, phase="layer-decoded")
+                value.charge("unpacked", value.profile["max_unpacked_bytes"], phase="layer-cached-unpacked")
+        worker = dict(oci.bound_fault(caught.exception), phase="declare", command_id="worker")
+        fault = dict(inner_fault=dict(worker_fault=worker))
+        refused = producer.BackendUnavailable("image producer refused", detail=fault)
+        with tempfile.TemporaryDirectory() as directory:
+            output = Path(directory) / "report.json"
+            arguments = ["--root", directory, "--database", directory, "--artifacts", directory, "--tools", directory,
+                         "--produce-images", "--backend-tool-pins", directory, "--input-profile", directory,
+                         "--json-out", str(output)]
+            with mock.patch.object(producer, "run_pipeline", side_effect=refused), mock.patch.object(
+                cli, "ci_run_context", return_value={}
+            ):
+                self.assertEqual(cli.main(arguments), 1)
+                report = json.loads(output.read_bytes())
+                self.assertEqual(report["image_unpacked_measurement"]["stages"], {"declare": 1})
+                self.assertEqual(report["qualification"], "UNVERIFIED")
+                worker["unpacked_measurement"]["images"][0][2] = "not-a-digest"
+                self.assertEqual(cli.main(arguments), 1)
+                self.assertNotIn("image_unpacked_measurement", json.loads(output.read_bytes()))
+
     def test_the_limit_and_the_counting_order_are_unchanged(self):
         self.assertEqual(oci._MAX_TAR_ENTRIES, 100000)
         value = budget()

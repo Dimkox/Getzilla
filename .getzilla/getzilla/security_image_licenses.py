@@ -22,19 +22,7 @@ from .security_license_texts import recognized_license
 _PROOF = object()
 
 
-def _retain(path):
-    leaf = path.rsplit("/", 1)[-1].lower()
-    return (
-        path in {"var/lib/dpkg/status", "lib/apk/db/installed"}
-        or path.startswith("var/lib/dpkg/info/")
-        or path.startswith(("usr/share/doc/", "usr/share/common-licenses/"))
-        and (leaf == "copyright" or path.startswith("usr/share/common-licenses/"))
-        or ".dist-info/" in path
-        and leaf in {"metadata", "record", "wheel"}
-        or leaf in {"vendor.txt", "license.txt", "license", "copying", "notice", "notice.txt"}
-        or "license" in leaf
-        or ".dist-info/licenses/" in path
-    )
+_retain = oci._component_path
 
 
 def _safe(path):

@@ -565,12 +565,47 @@ class LayerReuseControls(unittest.TestCase):
             self.assertEqual((parser.call_count, failed.totals["entries"], fresh.totals["entries"]), (2, 1, 1))
 
     def test_job_reader_fault_uses_requested_image_ordinal(self):
-        with self.producer_job(self.world()) as (budget, image, *_):
-            budget.profile["max_unpacked_bytes"] = budget.totals["unpacked"]
-            with self.assertRaises(oci.OCIError) as caught:
-                oci.observe_final_files(image, lambda name: False)
-            detail = oci.bound_fault(caught.exception)
-            self.assertEqual((detail["dimension"], detail["image_ordinal"]), ("unpacked", 0))
+        with self.assertRaises(oci.OCIError) as caught:
+            with self.producer_job(self.world()) as (budget, image, *_):
+                budget.profile["max_unpacked_bytes"] = budget.totals["unpacked"]
+                # Installation evidence may catch ValueError to try a second site-packages root.
+                with self.assertRaises(oci.OCIError):
+                    oci.read_members(image, ["owned"])
+        detail = oci.bound_fault(caught.exception)
+        self.assertEqual((detail["dimension"], detail["image_ordinal"]), ("unpacked", 0))
+        report = detail["unpacked_measurement"]
+        self.assertEqual(report["stage"], "member-read")
+        self.assertEqual(report["origin"], "import")
+        self.assertEqual(report["stages"], {"base": 10240, "import": 20480, "member-read": 10240})
+        self.assertEqual(report["phases"], {"layer-decoded": 20480, "layer-cached-unpacked": 20480})
+        self.assertEqual(sum(sum(row[3:]) for row in report["images"]), detail["before"])
+        self.assertEqual({tuple(row[:2]) for row in report["images"]}, {("base", 0), ("import", 0), ("import", 1)})
+
+    def test_components_reuse_first_decode_across_images_and_recheck_blobs(self):
+        from getzilla import security_image_licenses as licenses
+
+        for variant in (None, "plain"):
+            with self.subTest(variant=variant), self.producer_job(
+                self.world(variant, name="LICENSE"), observer=self.world()
+            ) as (budget, image, *_):
+                before = dict(budget.totals)
+                with mock.patch.object(oci, "_decoded_layer", side_effect=AssertionError("second inflation")):
+                    for current in oci.authority._LIVE["images"].values():
+                        files = oci.observe_final_files(current, licenses._retain)
+                        self.assertEqual(files["LICENSE"]["body"], b"owned")
+                        self.assertEqual(files["LICENSE"]["sha256"], hashlib.sha256(b"owned").hexdigest())
+                    self.assertEqual(budget.totals["unpacked"], before["unpacked"])
+                    self.assertEqual(budget.totals["expanded"], before["expanded"])
+                    self.assertGreater(budget.totals["compressed"], before["compressed"])
+                    self.assertEqual(budget._component_proof_bytes, 10)
+                    blobs = image.layout / "blobs/sha256"
+                    layer = oci.document((blobs / image.manifest_digest[7:]).read_bytes())["layers"][0]
+                    held = blobs / layer["digest"][7:]
+                    changed = bytearray(held.read_bytes())
+                    changed[4] ^= 1
+                    held.write_bytes(changed)
+                    with self.assertRaisesRegex(oci.OCIError, "blob changed"):
+                        oci.observe_final_files(image, licenses._retain)
 
     def test_complete_records_keep_all_bytes_and_fresh_identity_validation(self):
         catalog, inventory, profile = self.world()

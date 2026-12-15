@@ -29,7 +29,7 @@ from .security_licenses import evaluate_artifacts
 from .security_license_contracts import ALLOWED, _select_expression, load_policy
 from .security_artifacts import MAX_INDEX_BYTES, read_file, ArtifactError as ArtifactError
 from .security_osv_snapshot import VulnerabilityError as VulnerabilityError
-from .security_oci import source_bindings, bound_fault, _bound_detail
+from .security_oci import source_bindings, bound_fault, _bound_detail, _BOUND_KEYS
 from .public_security_context import current_context as current_context, bind_context, validate_context
 from .public_security_context import (  # noqa: F401 compatibility exports for source declarations
     _PREPARATION_SEAL,
@@ -882,6 +882,18 @@ def _refused_entry_measurement(detail):
     return measurement if isinstance(measurement, dict) else None
 
 
+def _refused_unpacked_measurement(detail):
+    inner = detail.get('inner_fault')
+    worker = inner.get('worker_fault') if isinstance(inner, dict) else None
+    if not isinstance(worker, dict) or 'unpacked_measurement' not in worker:
+        return None
+    try:
+        fields = _BOUND_KEYS | {'unpacked_measurement'}
+        return _bound_detail({key: worker[key] for key in fields})['unpacked_measurement']
+    except (ValueError, KeyError, TypeError):
+        return None
+
+
 def main(argv=None) -> int:
     parser = argparse.ArgumentParser(description='Run expanded security with a separately selected trusted checker checkout.')
     parser.add_argument('--root', type=Path, required=True)
@@ -923,6 +935,9 @@ def main(argv=None) -> int:
                 measurement = _refused_entry_measurement(error.detail)
                 if measurement is not None:
                     report['image_entry_measurement'] = measurement
+                unpacked = _refused_unpacked_measurement(error.detail)
+                if unpacked is not None:
+                    report['image_unpacked_measurement'] = unpacked
         _atomic(args.json_out, (json.dumps(report, sort_keys=True) + '\n').encode())
         if os.geteuid() == 0 and os.environ.get('SUDO_UID', '').isdecimal() and os.environ.get('SUDO_GID', '').isdecimal():
             os.chown(args.json_out, int(os.environ['SUDO_UID']), int(os.environ['SUDO_GID']), follow_symlinks=False)
