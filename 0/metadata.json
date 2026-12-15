@@ -1,0 +1,48 @@
+{
+  "cli_version": "0.13.5",
+  "checkpoint_id": "01M9XDCY6TY1N77ZMBQ7C2EAN3",
+  "session_id": "01a2632f-f1d1-7e13-9cdf-74a41dbb3eb3",
+  "strategy": "manual-commit",
+  "created_at": "2026-12-15T17:53:26.580909969Z",
+  "branch": "fix/791-bubblewrap-sysctl",
+  "checkpoints_count": 2,
+  "save_step_count": 1,
+  "files_touched": [
+    "STOP"
+  ],
+  "agent": "Codex",
+  "model": "gpt-5.6-luna",
+  "turn_id": "4e2a1ed2db8c",
+  "compact_transcript_start": 0,
+  "token_usage": {
+    "input_tokens": 88476,
+    "cache_creation_tokens": 0,
+    "cache_read_tokens": 1102848,
+    "output_tokens": 3890,
+    "api_call_count": 23
+  },
+  "session_token_usage": {
+    "input_tokens": 88476,
+    "cache_creation_tokens": 0,
+    "cache_read_tokens": 1102848,
+    "output_tokens": 3890,
+    "api_call_count": 23
+  },
+  "redaction": {
+    "replacements": 0,
+    "layers": {
+      "betterleaks": 0,
+      "connection_string": 0,
+      "credential_key": 0,
+      "credential_value": 0,
+      "credentialed_uri": 0,
+      "entropy": 0,
+      "key_context": 0,
+      "provider_token": 0,
+      "shell_stdin": 0
+    }
+  },
+  "session_metrics": {
+    "turn_count": 2
+  }
+}
