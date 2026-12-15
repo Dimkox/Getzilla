@@ -4,6 +4,7 @@ flowchart LR
     node_0456afc65ddefc44["NODE-ENTIRE | external_system | Entire"]
     node_57e24ded05c6433e["NODE-EPSS-SECURITY-FEED | external_system | public EPSS feed endpoint"]
     node_8b8a8cd21b180532["NODE-GITHUB | external_system | GitHub"]
+    node_35089d2976855ec9["NODE-JIRA | external_system | Atlassian"]
     node_744d7e0230f6accd["NODE-NPM-REGISTRY | external_system | public npm registry and package source endpoints"]
     node_7b13ed12e8efab1c["NODE-OSV-ADVISORY-BUCKET | external_system | OSV public advisory service"]
     node_8acae282d21dd9c2["NODE-OSV-API | external_system | OSV public advisory service"]
@@ -37,6 +38,7 @@ flowchart LR
   end
   subgraph domain_fa5ae843eb45e375["TD-LOCAL-PREFLIGHT"]
     node_23677f8757246623["NODE-GOVERNANCE-VALIDATOR | local_component | repository engineering"]
+    node_dec25250781a0dbc["NODE-GZ-AUTOMERGE | local_component | repository engineering"]
     node_a02e5f5306abe637["NODE-ISOLATED-ACCEPTANCE | local_component | repository engineering"]
     node_29363a281e26c870["NODE-ISOLATED-DOCKER | local_component | ephemeral local or GitHub Actions runner; never production"]
     node_81fcab772d947882["NODE-LIVE-COMPONENT-OBSERVER | local_component | local component test operators"]
@@ -150,6 +152,8 @@ flowchart LR
   node_8b8a8cd21b180532 -->|"EDGE-GITHUB-TRUST-CI-API | data_flow | https"| node_d0e570b2fbe52f98
   node_dfd1104494c6ab8f -->|"EDGE-GOVERNANCE-REGISTRIES-VALIDATOR | data_flow | filesystem"| node_23677f8757246623
   node_23677f8757246623 -->|"EDGE-GOVERNANCE-VALIDATOR-LOCAL-VERIFIER | data_flow | filesystem"| node_23bed8fcbfc79861
+  node_dec25250781a0dbc -->|"EDGE-GZ-AUTOMERGE-GITHUB | data_flow | https"| node_8b8a8cd21b180532
+  node_dec25250781a0dbc -->|"EDGE-GZ-AUTOMERGE-JIRA | data_flow | https"| node_35089d2976855ec9
   node_e4e37173e410ad23 -->|"EDGE-HUMAN-TRUST-CI-API | data_flow | https"| node_d0e570b2fbe52f98
   node_c34615bfcff3f67f -->|"EDGE-IMAGE-BUILD-HTTP-INPUTS | dependency | http"| node_ff513e24cb7ef2d8
   node_c34615bfcff3f67f -->|"EDGE-IMAGE-BUILD-HTTPS-INPUTS | dependency | https"| node_ff513e24cb7ef2d8
