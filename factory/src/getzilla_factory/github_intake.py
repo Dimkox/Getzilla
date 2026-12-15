@@ -13,9 +13,8 @@ from pathlib import Path
 from threading import Event
 from typing import Any
 
-import httpx
-
 from .contracts import ACCEPTANCE_ID, TaskIntakeV1, canonical_digest
+from .github_transport import GitHubPollError, IssueReader
 from .models import Actor
 from .planner import PlanNode, PlannerError, build_dag
 from .service import FactoryService
@@ -25,15 +24,9 @@ _REPOSITORY = re.compile(r"[A-Za-z0-9][A-Za-z0-9-]{0,38}/[A-Za-z0-9_.-]{1,100}")
 _TOKEN = re.compile(r"[A-Za-z0-9_-]+")
 _PAGE_SIZE = 100
 _MAX_PAGES = 10
-_MAX_PAGE_BYTES = 16 * 1024 * 1024
-_READ_CHUNK_BYTES = 64 * 1024
 _OWNER = "dimkox"
 _OWNER_ID = 4_751_099
 _GITHUB_TIME = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z")
-
-
-class GitHubPollError(RuntimeError):
-    """The poll could not complete its bounded GitHub read."""
 
 
 class IssueRejected(RuntimeError):
@@ -153,7 +146,7 @@ class GitHubIssuePoller:
 
     def __init__(
         self, repository: str, token: str | None = None, *,
-        admission_state: Path, transport: httpx.BaseTransport | None = None,
+        admission_state: Path, transport=None,
     ):
         if not _REPOSITORY.fullmatch(repository) or repository.rsplit("/", 1)[1] in {".", ".."}:
             raise ValueError("invalid GitHub repository")
@@ -166,9 +159,8 @@ class GitHubIssuePoller:
         with closing(_open_admission_state(admission_state)) as db:
             db.execute("SELECT event_id, labeled_at, digest, context FROM issue_admission LIMIT 0")
         self._state = admission_state
-        self._client = httpx.Client(
-            headers=headers, trust_env=False, follow_redirects=False, timeout=10.0, transport=transport
-        )
+        self._client = IssueReader(headers, transport)
+        self.progress = GitHubPollResult(0, 0)
 
     @property
     def repository(self) -> str:
@@ -182,23 +174,7 @@ class GitHubIssuePoller:
 
     def _get_json(self, suffix: str, params: dict | None = None) -> object:
         url = f"https://api.github.com/repos/{self._repository}/issues{suffix}"
-        try:
-            with self._client.stream("GET", url, params=params) as response:
-                if response.status_code != 200:
-                    raise GitHubPollError(f"github_poll_status_{response.status_code}")
-                if response.headers.get("content-encoding", "identity").strip().lower() != "identity":
-                    raise GitHubPollError("github_poll_unsupported_encoding")
-                body = bytearray()
-                for chunk in response.iter_bytes(chunk_size=_READ_CHUNK_BYTES):
-                    if len(body) + len(chunk) > _MAX_PAGE_BYTES:
-                        raise GitHubPollError("github_poll_page_too_large")
-                    body.extend(chunk)
-            items = json.loads(body)
-        except httpx.HTTPError:
-            raise GitHubPollError("github_poll_transport_failed") from None
-        except (ValueError, RecursionError):
-            raise GitHubPollError("github_poll_invalid_page") from None
-        return items
+        return self._client.get_json(url, params)
 
     def _pages(self, suffix: str = "", **filters):
         for number in range(1, _MAX_PAGES + 1):
@@ -295,10 +271,12 @@ class GitHubIssuePoller:
     def _poll(self) -> tuple[dict[int, GitHubIssueProjection], int]:
         projections: dict[int, GitHubIssueProjection] = {}
         skipped = 0
+        self.progress = GitHubPollResult(0, 0)
         for item in self._pages(state="open", labels="factory", sort="created", direction="asc"):
             projection = _project(self._repository, item)
             if projection is None or projection.number in projections:
                 skipped += 1
+                self.progress = GitHubPollResult(0, skipped)
             else:
                 projections[projection.number] = projection
         return projections, skipped
@@ -347,7 +325,8 @@ class GitHubIssuePoller:
                 skipped += 1
             else:
                 submitted += 1
-        return GitHubPollResult(submitted, skipped)
+            self.progress = GitHubPollResult(submitted, skipped)
+        return self.progress
 
     def poll_into(
         self,

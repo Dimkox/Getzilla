@@ -12,8 +12,9 @@ from .contracts import HEX40, HEX64, ArchitectureHandoffV1, GovernanceHandoffV1,
 from .github_intake import GitHubIssueProjection, IssueRejected
 from .models import Actor
 from .server import ServerError, load_actors
-from .service import AuthorizationError
-from .settings import SettingsError, read_token_file
+from .service import AuthorizationError, FactoryService
+from .settings import FactorySettings, SettingsError, read_token_file
+from .store import PostgresFactoryStore
 
 _REPOSITORY = "Dimkox/Getzilla"
 _REPOSITORY_ID = _REPOSITORY.lower()
@@ -110,3 +111,13 @@ def run(service, poller, *, resolve_actor, source, observe, clock, stop, interva
         stop=stop, interval_seconds=interval_seconds,
         authorize=lambda: _authorized_operator(resolve_actor),
     )
+
+
+def run_installed(poller, *, source, observe, clock, stop) -> None:
+    """Keep the installed credentials inside Factory. Only the restricted actor reaches the poller."""
+    settings = FactorySettings.from_environment()
+    actors = settings.actors_file
+    resolve = installed_actor_resolver(actors, actors.parent / "tokens/operator.token")
+    service = FactoryService(PostgresFactoryStore(settings.database_url))
+    run(service, poller, resolve_actor=resolve, source=source, observe=observe, clock=clock,
+        stop=stop, interval_seconds=1)
