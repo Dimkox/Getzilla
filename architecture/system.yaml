@@ -1747,27 +1747,27 @@
     },
     {
       "allowed_data": [
-        "DATA-FACTORY-INTENT",
-        "DATA-FACTORY-STATE"
+        "DATA-REPOSITORY-SOURCE",
+        "DATA-PR-PROJECTION"
       ],
       "authentication": "local_os",
       "direction": "from_to",
       "failure_behavior": {
-        "correlation_id": "required",
-        "idempotency": "required",
+        "correlation_id": "not_required",
+        "idempotency": "not_required",
         "max_retries": 0,
         "mode": "fail_closed",
         "observable_signal": "SIG-FACTORY-CONTROL-FAILURE",
         "terminal_action": "reject",
-        "timeout_ms": 5000
+        "timeout_ms": 15000
       },
-      "from": "NODE-LOCAL-FACTORY-INTAKE",
-      "id": "EDGE-LOCAL-FACTORY-INTAKE-CONTROL",
+      "from": "NODE-FACTORY-CONTROL",
+      "id": "EDGE-FACTORY-CONTROL-LOCAL-INTAKE",
       "network_policy": "no_network",
-      "protocol": "python_call",
+      "protocol": "local_subprocess",
       "sync_or_async": "synchronous",
-      "to": "NODE-FACTORY-CONTROL",
-      "type": "control"
+      "to": "NODE-LOCAL-FACTORY-INTAKE",
+      "type": "dependency"
     },
     {
       "allowed_data": [
@@ -3704,6 +3704,8 @@
         "factory/src/getzilla_factory/model_writer.py",
         "factory/src/getzilla_factory/model_proxy.py",
         "factory/src/getzilla_factory/planner.py",
+        "factory/src/getzilla_factory/github_intake.py",
+        "scripts/getzilla_factory_intake.py",
         "factory/src/getzilla_factory/m0_actions.py",
         "factory/src/getzilla_factory/github_intake_preparer.py",
         "factory/src/getzilla_factory/github_intake_context.py"
@@ -3715,7 +3717,8 @@
         "network": "local_only"
       },
       "secrets": [
-        "SECRET-FACTORY-DATABASE"
+        "SECRET-FACTORY-DATABASE",
+        "SECRET-FACTORY-TOKEN"
       ],
       "trust_domain": "TD-FACTORY-CONTROL",
       "type": "local_component"
@@ -4378,14 +4381,13 @@
       "type": "local_component"
     },
     {
-      "data_classification": "DATA-FACTORY-INTENT",
+      "data_classification": "DATA-PR-PROJECTION",
       "id": "NODE-LOCAL-FACTORY-INTAKE",
       "owner": "local factory operators",
       "public_contracts": [],
       "repository_paths": [
-        "factory/src/getzilla_factory/github_intake.py",
-        "factory/tests/test_github_intake_runner.py",
-        "scripts/getzilla_factory_intake.py"
+        "factory/src/getzilla_factory/github_reader.py",
+        "factory/src/getzilla_factory/github_transport.py"
       ],
       "runtime": {
         "evidence": "source_described",

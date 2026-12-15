@@ -8,12 +8,12 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest.mock import Mock, patch
 
-import httpx
+import subprocess
 
 from factory.tests import test_github_intake as feed
 from factory.tests import test_github_intake_context as context
 from factory.tests.test_contracts import NOW
-from getzilla_factory import github_intake_context, github_intake_preparer
+from getzilla_factory import github_intake_context, github_intake_preparer, github_reader, github_transport
 from getzilla_factory.github_intake import initialize_admission_state
 from scripts import getzilla_factory_intake as runner
 
@@ -37,8 +37,11 @@ class FactoryIntakeRunnerTests(unittest.TestCase):
         self.save_actor()
         self.store = Mock()
         self.requests = []
+        self.issues = [feed.issue()]
+        self.status = 200
+        self.encoding = 'identity'
         self.revoke_on_scan = False
-        self.reply = lambda: httpx.Response(200, content=context.answer(context.BASE))
+        self.reply = lambda: context.answer(context.BASE)
         self.environment = {
             "FACTORY_ACTORS_FILE": str(self.config), "FACTORY_DATABASE_URL": "local-test",
             "FACTORY_INTAKE_CHECKOUT": str(self.root / "checkout"),
@@ -49,21 +52,46 @@ class FactoryIntakeRunnerTests(unittest.TestCase):
     def save_actor(self):
         self.config.write_text(json.dumps({"actors": [self.operator]}))
 
-    def respond(self, request):
-        self.requests.append(request.url.path)
-        self.assertEqual((request.method, request.url.scheme, request.url.host), ("GET", "https", "api.github.com"))
-        self.assertNotIn("Authorization", request.headers)
-        if str(request.url) == context.HEADS_URL:
-            return self.reply()
-        if request.url.path.endswith("/events"):
-            return httpx.Response(200, json=[feed.event()])
-        if request.url.path.endswith("/42"):
-            return httpx.Response(200, json=feed.issue())
-        self.assertEqual(request.url.path, "/repos/dimkox/getzilla/issues")
-        if self.revoke_on_scan:
-            self.operator["scopes"] = ["task:read"]
-            self.save_actor()
-        return httpx.Response(200, json=[feed.issue()])
+    def respond(self, argv, **kwargs):
+        self.assertEqual(argv[0], "/usr/bin/bwrap")
+        self.assertEqual(argv[-3:-1], ["-IB", "/reader.py"])
+        self.assertIn("--clearenv", argv)
+        self.assertIn("--disable-userns", argv)
+        self.assertEqual(kwargs["env"], {})
+        self.assertEqual(kwargs["stdin"], subprocess.DEVNULL)
+        self.assertTrue(kwargs["close_fds"])
+        self.assertNotIn(str(self.config.parent), str(argv))
+        path = argv[-1].split("?")[0]
+        self.requests.append(path)
+        # Drive the actual allowlist and HTTP checks with a local stub.
+        with patch.object(github_reader, "HTTPSConnection") as make:
+            client = make.return_value
+            response = client.getresponse.return_value
+            response.status = 200
+            response.length = 0
+            response.getheader.return_value = "identity"
+            if path.endswith("/main"):
+                response.read.return_value = self.reply()
+                response.status = self.status
+                response.getheader.return_value = self.encoding
+            elif path.endswith("/events"):
+                response.read.return_value = json.dumps([feed.event()]).encode()
+            elif path.rsplit("/", 1)[-1].isdigit():
+                response.read.return_value = json.dumps(feed.issue(number=int(path.rsplit("/", 1)[1]))).encode()
+            else:
+                self.assertEqual(path, "/repos/dimkox/getzilla/issues")
+                if self.revoke_on_scan:
+                    self.operator["scopes"] = ["task:read"]
+                    self.save_actor()
+                response.read.return_value = json.dumps(self.issues).encode()
+            try:
+                data = github_reader.fetch(argv[-1])
+            except ValueError:
+                raise subprocess.CalledProcessError(1, argv) from None
+            make.assert_called_once_with("api.github.com", timeout=10)
+            self.assertEqual(client.request.call_args.args, ("GET", argv[-1]))
+            self.assertNotIn("Authorization", client.request.call_args.kwargs["headers"])
+            return subprocess.CompletedProcess(argv, 0, stdout=data)
 
     def invoke(self, expected, *, checkout_error=None):
         output = io.StringIO()
@@ -72,9 +100,10 @@ class FactoryIntakeRunnerTests(unittest.TestCase):
             patch.object(github_intake_preparer, "PostgresFactoryStore", return_value=self.store),
             patch.object(runner, "trusted", context.trusted),
             patch.object(github_intake_context, "_checkout", side_effect=checkout_error) as checkout,
+            patch.object(github_transport.subprocess, 'run', side_effect=self.respond),
             redirect_stdout(output),
         ):
-            status = runner.main(transport=httpx.MockTransport(self.respond), clock=lambda: NOW)
+            status = runner.main(clock=lambda: NOW)
         self.assertEqual(status, expected, output.getvalue())
         self.assertNotIn("test-only-operator-token", output.getvalue())
         return checkout, json.loads(output.getvalue())
@@ -104,28 +133,29 @@ class FactoryIntakeRunnerTests(unittest.TestCase):
         self.assertEqual(self.store.intake.call_count, 2)
 
     def test_no_submission_on_bad_github_response_or_checkout(self):
-        for response in (
-            lambda: httpx.Response(302, headers={"location": "https://example.invalid"}),
-            lambda: httpx.Response(200, content=context.answer(context.BASE).ljust(65537)),
-            lambda: httpx.Response(200, headers={"content-encoding": "deflate"}, content=b""),
-            lambda: httpx.Response(200, content=b"{}"),
+        good = context.answer(context.BASE)
+        for status, encoding, data in (
+            (302, "identity", good), (200, "gzip", good), (200, "identity", good.ljust(65537)),
+            (200, "identity", good.replace(b"/main", b"/next")),
+            (200, "identity", good.replace(b'"ref"', b'"missing"')), (200, "identity", b"{}"),
         ):
-            with self.subTest(response=response):
-                self.reply = response
+            with self.subTest(status=status, encoding=encoding, data=data[:120]):
+                self.status, self.encoding = status, encoding
+                self.reply = lambda: data
                 check, _ = self.invoke(1)
                 check.assert_not_called()
-        self.reply = lambda: httpx.Response(200, content=context.answer(context.BASE))
+        self.reply = lambda: good
         self.invoke(1, checkout_error=feed.IssueRejected("checkout rejected"))
         self.store.intake.assert_not_called()
 
     def test_poll_transport_failure_is_visible_and_stops_the_scan(self):
-        def offline(request):
-            self.requests.append(request.method)
-            raise httpx.ReadTimeout("test-only-operator-token")
+        def offline(argv, **kwargs):
+            self.requests.append(argv[0])
+            raise OSError("test-only-operator-token")
         self.respond = offline
         _, counts = self.invoke(1)
         self.assertEqual(counts["rejected"], 1)
-        self.assertEqual(self.requests, ["GET"])
+        self.assertEqual(self.requests, ["/usr/bin/bwrap"])
         self.store.intake.assert_not_called()
 
     def test_provisioned_operator_has_no_other_capabilities(self):
@@ -143,3 +173,45 @@ class FactoryIntakeRunnerTests(unittest.TestCase):
         self.assertFalse(self.state.exists())
         self.assertEqual(self.requests, [])
         self.store.intake.assert_not_called()
+
+    def test_revocation_after_pin_prevents_first_delivery_and_replay(self):
+        original = runner.GitHubIssuePoller._deliver
+
+        def revoke(poller, *args):
+            self.operator["scopes"] = ["task:read"]
+            self.save_actor()
+            return original(poller, *args)
+
+        with patch.object(runner.GitHubIssuePoller, "_deliver", revoke):
+            for expected_builds in (2, 0):
+                self.operator["scopes"] = ["task:submit"]
+                self.save_actor()
+                checkout, _ = self.invoke(2)
+                self.assertEqual(checkout.call_count, expected_builds)
+        self.store.intake.assert_not_called()
+
+    def test_partial_submission_count_survives_second_store_error(self):
+        self.issues.append(feed.issue(number=43))
+        self.store.intake.side_effect = [None, RuntimeError("test-only-operator-token")]
+        _, counts = self.invoke(2)
+        self.assertEqual(counts["submitted"], 1)
+        self.assertEqual(self.store.intake.call_count, 2)
+
+    def test_ledger_must_be_private(self):
+        self.state.chmod(0o644)
+        self.invoke(2)
+        self.assertEqual(self.requests, [])
+        self.store.intake.assert_not_called()
+
+    def test_trusted_builder_order(self):
+        from getzilla.architecture_fitness import architecture_evidence
+        from getzilla.governance import build_governance_handoff, load_governance
+        self.assertEqual(runner.trusted(), (architecture_evidence, build_governance_handoff, load_governance))
+
+    def test_reader_refuses_other_endpoints_before_connecting(self):
+        with patch.object(github_reader, "HTTPSConnection") as make:
+            for path in ("/repos/other/repo/issues/42", "/repos/dimkox/getzilla/issues/1?token=x",
+                         "/repos/Dimkox/Getzilla/git/ref/heads/dev", "//other.invalid/", "/issues\r\n"):
+                with self.assertRaises(ValueError):
+                    github_reader.fetch(path)
+            make.assert_not_called()

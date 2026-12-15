@@ -170,7 +170,7 @@ class RepositoryIntakeContextSource:
         except (UnicodeDecodeError, ValueError) as exc:
             raise _refused('trusted GitHub base is unavailable') from exc
         head = answer.get('object') if isinstance(answer, dict) else None
-        if (not isinstance(head, dict) or head.get('type') != 'commit'
+        if (not isinstance(head, dict) or answer.get('ref') != 'refs/heads/main' or head.get('type') != 'commit'
                 or not isinstance(head.get('sha'), str) or not HEX40.fullmatch(head['sha'])):
             raise _refused('trusted GitHub base is unavailable')
         return head['sha']

@@ -8,11 +8,10 @@ from datetime import datetime, timezone
 from pathlib import Path
 from threading import Event
 
-import httpx
-
 from getzilla_factory.github_intake import GitHubIssuePoller, GitHubPollResult
-from getzilla_factory.github_intake_context import HEADS_URL, MAX_ANSWER_BYTES, REPOSITORY, RepositoryIntakeContextSource
+from getzilla_factory.github_intake_context import HEADS_URL, REPOSITORY, RepositoryIntakeContextSource
 from getzilla_factory.github_intake_preparer import run_installed
+from getzilla_factory.github_transport import PublicGitHubTransport, read_public
 
 
 def trusted():
@@ -23,29 +22,24 @@ def trusted():
     return architecture_evidence, build_governance_handoff, load_governance
 
 
-def read_main(client, url):
+def read_main(url):
     if url != HEADS_URL:
         raise ValueError("unexpected GitHub reference")
-    with client.stream("GET", HEADS_URL) as response:
-        if response.status_code != 200 or response.headers.get("content-encoding", "identity").lower() != "identity":
-            raise ValueError("main reference unavailable")
-        body = bytearray()
-        for part in response.iter_bytes(chunk_size=8192):
-            if len(body) + len(part) > MAX_ANSWER_BYTES:
-                raise ValueError("main reference too large")
-            body.extend(part)
-    return bytes(body)
+    return read_public("/repos/Dimkox/Getzilla/git/ref/heads/main")
 
 
 def utcnow():
     return datetime.now(timezone.utc)
 
 
-def main(*, transport=None, clock=utcnow):
+def main(*, clock=utcnow):
     stop = Event()
     result = {"submitted": 0, "skipped": 0, "rejected": 0}
 
     def observe(event):
+        if event == "github_issue_submitted":
+            result["submitted"] += 1
+            return
         if isinstance(event, GitHubPollResult):
             result.update(submitted=event.submitted, skipped=event.skipped)
         else:
@@ -54,20 +48,16 @@ def main(*, transport=None, clock=utcnow):
         stop.set()
 
     try:
-        with (
-            httpx.Client(headers={"Accept-Encoding": "identity"}, trust_env=False, follow_redirects=False,
-                         timeout=10.0, transport=transport) as client,
-            GitHubIssuePoller(REPOSITORY, admission_state=Path(os.environ["FACTORY_INTAKE_LEDGER"]),
-                              transport=transport) as poller,
-        ):
+        with GitHubIssuePoller(REPOSITORY, admission_state=Path(os.environ["FACTORY_INTAKE_LEDGER"]),
+                               transport=PublicGitHubTransport()) as poller:
             source = RepositoryIntakeContextSource(
                 Path(os.environ["FACTORY_INTAKE_CHECKOUT"]), owner_uid=int(os.environ["FACTORY_INTAKE_OWNER_UID"]),
-                fetch=lambda url: read_main(client, url), trusted=trusted, clock=clock,
+                fetch=read_main, trusted=trusted, clock=clock,
             )
             run_installed(poller, source=source, observe=observe, clock=clock, stop=stop)
     except Exception:
         # Never log a driver exception, connection string, credential path or GitHub body.
-        print(json.dumps({"error": "factory_intake_unavailable"}))
+        print(json.dumps({**result, "error": "factory_intake_unavailable"}))
         return 2
     print(json.dumps(result, sort_keys=True))
     return 1 if result["rejected"] else 0
