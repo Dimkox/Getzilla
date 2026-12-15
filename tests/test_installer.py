@@ -113,6 +113,7 @@ class InstallerTests(unittest.TestCase):
             'engineering/contracts/openapi/factory-result-admission.v2.json',
             'scripts/getzilla_m8.py',
             'scripts/getzilla_landing_publish.py',
+            'scripts/getzilla_factory_intake.py',
             'delivery/src/getzilla_delivery/landing_filesystem.py',
             'delivery/src/getzilla_delivery/landing_publication.py',
             'delivery/src/getzilla_delivery/landing_publication_contracts.py',
@@ -154,7 +155,7 @@ expected = {'factory.tests.' + path.stem for path in (root / 'factory/tests').gl
 assert expected and expected <= set(sys.modules)
 for name in expected | {'getzilla_factory.owner_autonomy', 'getzilla_delivery.landing_filesystem',
                         'getzilla_delivery.landing_publication', 'getzilla_delivery.landing_publication_contracts',
-                        'scripts.getzilla_m8', 'scripts.getzilla_landing_publish'}:
+                        'scripts.getzilla_m8', 'scripts.getzilla_landing_publish', 'scripts.getzilla_factory_intake'}:
     module = importlib.import_module(name)
     assert pathlib.Path(module.__file__).resolve().is_relative_to(root), name
 assert suite.countTestCases() > 0

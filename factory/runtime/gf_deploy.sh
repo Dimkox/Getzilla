@@ -186,7 +186,7 @@ def actor(actor_id, kind, scopes, repositories):
                                                 "claw-adjudicator": "adjudicator"}[actor_id]) + ".token"}
 execution = ["task:claim", "task:execute", "task:heartbeat", "task:release"]
 document = {"actors": [
-    actor("claw-operator", "operator", ["task:read", "task:submit"], ["Dimkox/Getzilla", "owner/repository"]),
+    actor("claw-operator", "operator", ["task:submit"], ["Dimkox/Getzilla"]),
     actor("claw-worker", "worker", execution + ["task:budget"], ["Dimkox/Getzilla", "owner/repository"]),
     actor("claw-coordinator", "operator", ["task:read", "semantic:read", "semantic:publish", "semantic:assign"], ["Dimkox/Getzilla", "owner/repository"]),
     actor("claw-validator", "validator", ["task:read", "semantic:read", "semantic:validate"], ["Dimkox/Getzilla", "owner/repository"]),

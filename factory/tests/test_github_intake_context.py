@@ -1,4 +1,5 @@
 """IntakeContextSource: verified base and handoffs on the exact base of `main`."""
+from functools import partial
 from dataclasses import asdict, dataclass, replace
 import json
 import os
@@ -12,9 +13,11 @@ from getzilla_factory.github_intake import GitHubIssueProjection, IssueRejected
 from getzilla_factory.planner import PlanNode
 from getzilla_factory.github_intake_preparer import IntakeContext, configure
 from getzilla_factory import github_intake_context as module
-from getzilla_factory.github_intake_context import HEADS_URL, PLANNING_MARKER, RepositoryIntakeContextSource
+from getzilla_factory.github_intake_context import HEADS_URL, PLANNING_MARKER
+from getzilla.architecture_diff import run_git_read
 from getzilla_factory.models import Actor
 
+RepositoryIntakeContextSource = partial(module.RepositoryIntakeContextSource, read_git=run_git_read)
 BASE = 'b' * 40
 DIGESTS = {'architecture_digest': 'c' * 64, 'architecture_evidence_digest': 'd' * 64}
 GOVERNANCE_DIGEST = 'e' * 64
@@ -105,10 +108,6 @@ class RepositoryIntakeContextSourceTests(unittest.TestCase):
         for patcher in self.patchers:
             patcher.start()
             self.addCleanup(patcher.stop)
-        # Git of the module sees a clone of another owner, as in real work.
-        environment = patch.dict(module._GIT_ENVIRONMENT, {'GIT_TEST_ASSUME_DIFFERENT_OWNER': '1'})
-        environment.start()
-        self.addCleanup(environment.stop)
         self.projection = GitHubIssueProjection('dimkox/getzilla', 850, 'a' * 64, PLAN)
         self.source = RepositoryIntakeContextSource(self.root, owner_uid=self.owner, fetch=lambda url: answer(self.base), trusted=trusted)
 
@@ -284,6 +283,16 @@ class RepositoryIntakeContextSourceTests(unittest.TestCase):
         for bad in ('abc', self.base[:-1], 12):
             with self.subTest(base=bad), self.assertRaises(IssueRejected):
                 source().build_context(self.projection, bad)
+
+    def test_checkout_uses_isolated_git_metadata(self):
+        # A required filter with no handler would break status if Git loaded the clone config.
+        (self.root / '.git/info/attributes').write_text('README.md filter=fixture\n')
+        git(self.root, 'config', 'filter.fixture.required', 'true')
+        os.utime(self.root / 'README.md', (1000000000, 1000000000))
+        self.source.build_context(self.projection, self.base)
+        (self.root / 'README.md').write_text('dirty\n')
+        with self.assertRaisesRegex(IssueRejected, '^trusted checkout is not clean$'):
+            self.source.build_context(self.projection, self.base)
 
     def test_a_change_of_the_clone_during_the_handoffs_is_a_refusal(self):
         def dirty(snapshot, **options):
