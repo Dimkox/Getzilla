@@ -1,0 +1,49 @@
+{
+  "cli_version": "0.13.5",
+  "checkpoint_id": "01M9XRVG128TCPPWZ7PXX6KBH8",
+  "strategy": "manual-commit",
+  "branch": "codex/gzdev-258-writer-diagnostic",
+  "checkpoints_count": 1,
+  "files_touched": [
+    "factory/tests/test_launcher.py",
+    "factory/tests/test_packet_writer.py"
+  ],
+  "sessions": [
+    {
+      "metadata": "/0/metadata.json",
+      "transcript": "/0/full.jsonl",
+      "compact_transcript": "/0/transcript.jsonl",
+      "content_hash": "/0/content_hash.txt",
+      "prompt": "/0/prompt.txt"
+    }
+  ],
+  "token_usage": {
+    "input_tokens": 25601,
+    "cache_creation_tokens": 0,
+    "cache_read_tokens": 9185766,
+    "output_tokens": 7683,
+    "api_call_count": 42,
+    "subagent_tokens": {
+      "input_tokens": 113898,
+      "cache_creation_tokens": 0,
+      "cache_read_tokens": 12184476,
+      "output_tokens": 15873,
+      "api_call_count": 72
+    },
+    "subagent_tokens_complete": true
+  },
+  "redaction": {
+    "replacements": 114,
+    "layers": {
+      "betterleaks": 18,
+      "connection_string": 0,
+      "credential_key": 0,
+      "credential_value": 6,
+      "credentialed_uri": 0,
+      "entropy": 90,
+      "key_context": 0,
+      "provider_token": 0,
+      "shell_stdin": 0
+    }
+  }
+}
