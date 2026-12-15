@@ -49,7 +49,7 @@ def worker_properties():
     result = subprocess.run(
         ["/usr/bin/systemctl", "--system", "show", "getzilla-factory-worker.service",
          "--property=" + ",".join(names)], timeout=10, check=True, env={"LANG": "C"},
-        stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True, close_fds=True,
+        stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True, encoding='utf-8', close_fds=True,
     )
     return dict(line.split("=", 1) for line in result.stdout.splitlines())
 
@@ -168,7 +168,7 @@ def scheduled(*, check=False):
             root = RELEASE_ROOT
             release = root / "releases" / base
             if ((root / "current").resolve(strict=True) != release or release.resolve() != release
-                    or (release / "RELEASE_SHA").read_text().strip() != base
+                    or (release / "RELEASE_SHA").read_text(encoding='utf-8').strip() != base
                     or not os.statvfs(checkout).f_flag & os.ST_RDONLY or checkout.resolve() != checkout):
                 raise ValueError("release or checkout mismatch")
             owner = int(os.environ["FACTORY_INTAKE_OWNER_UID"])
