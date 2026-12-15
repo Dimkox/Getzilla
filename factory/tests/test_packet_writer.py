@@ -324,6 +324,62 @@ else:
         self.assertEqual(usage_case.service.commit_execution_proposal.call_args.kwargs["event_type"], "run.failed")
         self.assertEqual(usage_case.admit.call_args.args[1].outcome, "rejected")
 
+    def test_packet_refusal_preserves_one_usage_and_one_validation_failure(self):
+        from dataclasses import replace
+        from factory.tests.test_launcher import EXECUTION, PACKET, FakeWriter, ModelUsageTests
+
+        usage_case = ModelUsageTests()
+        self.addCleanup(usage_case.doCleanups)
+        usage_case.setUp()
+        model = replace(usage_case.profile.model, client_id=packet_client.CLIENT)
+        usage_case.profile = replace(usage_case.profile, model=model)
+        actual = "nvidia/nemotron-3.5-super-vl:free"
+        record = dict(usage_case.record(input_tokens=11, output_tokens=7), model=actual)
+        dispatch = usage_case.dispatch(journal_records=[record])
+        self.addCleanup(dispatch.proxy_lock._stream.close)
+        with patch.object(FakeWriter, "status", "writer_failed"), \
+                patch.object(FakeWriter, "failure_detail", "answer_not_json"):
+            dispatch(EXECUTION, PACKET, usage_case.renew)
+        self.assertIsNone(dispatch.last_error)
+        proposals = [call[2] for call in usage_case.service.method_calls if call[0] == "commit_execution_proposal"]
+        self.assertEqual([item["event_type"] for item in proposals], ["usage.reported", "run.failed"])
+        self.assertEqual(proposals[1]["payload"], {
+            "failure_class": "validation",
+            "diagnostic": f"local writer result writer_failed: answer_not_json (model={actual})",
+        })
+        self.assertEqual((dispatch.outcome.status, dispatch.outcome.anchored_ref), ("rejected", None))
+
+    def test_only_a_valid_packet_response_model_is_included_in_the_run_summary(self):
+        from dataclasses import replace
+        from factory.tests.test_launcher import EXECUTION, PACKET, ModelUsageTests
+        from getzilla_factory.model_writer import ModelProxyLock
+
+        usage_case = ModelUsageTests()
+        self.addCleanup(usage_case.doCleanups)
+        usage_case.setUp()
+        actual = "nvidia/nemotron-3.5-super-vl:free"
+        client = packet_client.CLIENT
+        proxy_lock = ModelProxyLock(usage_case.profile.model.proxy_socket)
+        self.addCleanup(proxy_lock._stream.close)
+        for writer, model, suffix in (
+            (client, actual, f" (model={actual})"),
+            (client, "other/unqualified", ""),
+            (client, "other/BAD:free", ""),
+            (usage_case.profile.model.client_id, actual, ""),
+        ):
+            with self.subTest(writer=writer, model=model):
+                usage_case.service.reset_mock()
+                profile = replace(usage_case.profile.model, client_id=writer)
+                usage_case.profile = replace(usage_case.profile, model=profile)
+                record = dict(usage_case.record(input_tokens=2, output_tokens=1), model=model)
+                dispatch = usage_case.dispatch(journal_records=[record], proxy_lock=proxy_lock)
+                dispatch(EXECUTION, PACKET, usage_case.renew)
+                self.assertIsNone(dispatch.last_error)
+                proposals = [call[2] for call in usage_case.service.method_calls
+                             if call[0] == "commit_execution_proposal"]
+                self.assertEqual([item["event_type"] for item in proposals], ["usage.reported", "run.completed"])
+                self.assertEqual(proposals[1]["payload"], {"summary": "local writer checks passed" + suffix})
+
     def test_only_a_verified_packet_can_bind_the_installed_template(self):
         from dataclasses import replace
         from contextlib import nullcontext
