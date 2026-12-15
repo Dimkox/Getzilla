@@ -1,0 +1,20 @@
+[Unit]
+Description=Read the approved Getzilla Factory issue once
+ConditionUser=getzilla-factory
+
+[Service]
+Type=oneshot
+UMask=0077
+WorkingDirectory=/var/lib/getzilla-factory/intake
+EnvironmentFile=/etc/getzilla-factory/factory.env
+EnvironmentFile=/etc/systemd/system/getzilla-packet.conf
+Environment=FACTORY_INTAKE_LEDGER=/var/lib/getzilla-factory/intake/admission.sqlite
+ExecStart=/opt/getzilla-factory/current/venv/bin/python -IB /opt/getzilla-factory/current/repository/scripts/getzilla_factory_intake.py --scheduled
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+ReadOnlyPaths=/opt/getzilla-factory
+ReadWritePaths=/var/lib/getzilla-factory/intake
+PrivateTmp=yes
+TimeoutStartSec=10min
+KillMode=control-group

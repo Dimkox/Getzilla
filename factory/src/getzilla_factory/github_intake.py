@@ -146,11 +146,13 @@ class GitHubIssuePoller:
 
     def __init__(
         self, repository: str, token: str | None = None, *,
-        admission_state: Path, transport=None,
+        admission_state: Path, transport=None, packet_only=False,
     ):
         if not _REPOSITORY.fullmatch(repository) or repository.rsplit("/", 1)[1] in {".", ".."}:
             raise ValueError("invalid GitHub repository")
         self._repository = repository.lower()
+        self.packet_only = packet_only
+        self.before_delivery = None
         headers = {"Accept": "application/vnd.github+json", "Accept-Encoding": "identity"}
         if token is not None:
             if not _TOKEN.fullmatch(token):
@@ -214,6 +216,8 @@ class GitHubIssuePoller:
             raise IssueRejected("ambiguous factory label order")
         if latest.action != "labeled" or not latest.by_owner:
             raise IssueRejected("factory label not applied by owner")
+        if self.packet_only and (latest.id, latest.created_at) != (38921588843, "2026-12-10T17:43:20Z"):
+            raise IssueRejected("packet label changed")
         return latest
 
     def _pin(self, projection, owner_label, updated_at, build_intake, prepare_context=None):
@@ -231,7 +235,7 @@ class GitHubIssuePoller:
                     if (prepare_context is None) != (context is None):
                         raise IssueRejected("admission context mode changed")
                     return build_intake(json.loads(context) if context is not None else None)
-                if owner_label.id == event_id or owner_label.created_at <= labeled_at:
+                if self.packet_only or owner_label.id == event_id or owner_label.created_at <= labeled_at:
                     raise IssueRejected("factory label is older than admitted revision")
             if updated_at > owner_label.created_at:
                 raise IssueRejected("issue updated after owner label")
@@ -266,6 +270,8 @@ class GitHubIssuePoller:
             ).fetchone()
             if pin != (owner_label.id, owner_label.created_at, projection.source_digest):
                 raise IssueRejected("issue admission changed concurrently")
+            if self.packet_only:
+                self.before_delivery(intake)
             service.intake(intake, actor=actor, now=now)
 
     def _poll(self) -> tuple[dict[int, GitHubIssueProjection], int]:
@@ -274,6 +280,10 @@ class GitHubIssuePoller:
         self.progress = GitHubPollResult(0, 0)
         for item in self._pages(state="open", labels="factory", sort="created", direction="asc"):
             projection = _project(self._repository, item)
+            if self.packet_only and projection is not None:
+                from .packet_scope import SOURCE
+                if projection.number != 857 or projection.source_digest != SOURCE:
+                    projection = None
             if projection is None or projection.number in projections:
                 skipped += 1
                 self.progress = GitHubPollResult(0, skipped)
