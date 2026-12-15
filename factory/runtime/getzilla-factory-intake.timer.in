@@ -1,0 +1,11 @@
+[Unit]
+Description=Check the approved Getzilla Factory issue hourly
+
+[Timer]
+OnActiveSec=1h
+OnUnitInactiveSec=1h
+AccuracySec=30s
+Unit=getzilla-factory-intake.service
+
+[Install]
+WantedBy=timers.target

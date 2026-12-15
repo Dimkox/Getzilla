@@ -128,6 +128,20 @@ def _checkout(root: Path, base: str, owner_uid: int, read_git) -> None:
         raise _refused('trusted checkout replaces the verified base')
 
 
+def main_sha(raw):
+    if not isinstance(raw, bytes) or not 0 < len(raw) <= MAX_ANSWER_BYTES:
+        raise _refused('trusted GitHub base is unavailable')
+    try:
+        answer = json.loads(raw.decode('utf-8'))
+    except (UnicodeDecodeError, ValueError) as exc:
+        raise _refused('trusted GitHub base is unavailable') from exc
+    head = answer.get('object') if isinstance(answer, dict) else None
+    if (not isinstance(head, dict) or answer.get('ref') != 'refs/heads/main' or head.get('type') != 'commit'
+            or not isinstance(head.get('sha'), str) or not HEX40.fullmatch(head['sha'])):
+        raise _refused('trusted GitHub base is unavailable')
+    return head['sha']
+
+
 class RepositoryIntakeContextSource:
     """Read verified repository state and handoffs bound to the exact base (IntakeContextSource)."""
 
@@ -157,17 +171,7 @@ class RepositoryIntakeContextSource:
             raw = self.fetch(HEADS_URL)
         except Exception as exc:  # any transport failure is a refusal, never a fallback
             raise _refused('trusted GitHub base is unavailable') from exc
-        if not isinstance(raw, bytes) or not 0 < len(raw) <= MAX_ANSWER_BYTES:
-            raise _refused('trusted GitHub base is unavailable')
-        try:
-            answer = json.loads(raw.decode('utf-8'))
-        except (UnicodeDecodeError, ValueError) as exc:
-            raise _refused('trusted GitHub base is unavailable') from exc
-        head = answer.get('object') if isinstance(answer, dict) else None
-        if (not isinstance(head, dict) or answer.get('ref') != 'refs/heads/main' or head.get('type') != 'commit'
-                or not isinstance(head.get('sha'), str) or not HEX40.fullmatch(head['sha'])):
-            raise _refused('trusted GitHub base is unavailable')
-        return head['sha']
+        return main_sha(raw)
 
     def build_context(self, projection: GitHubIssueProjection, exact_base_sha: str) -> IntakeContext | None:
         if (type(projection) is not GitHubIssueProjection or not isinstance(exact_base_sha, str)
@@ -180,6 +184,10 @@ class RepositoryIntakeContextSource:
         # A caller cannot pass a local commit that GitHub did not name.
         if self.verified_base(REPOSITORY) != exact_base_sha:
             raise _refused('exact base is not the head of main read from GitHub')
+        return self._local_context(projection, exact_base_sha)
+
+    def _local_context(self, projection: GitHubIssueProjection, exact_base_sha: str) -> IntakeContext:
+        """Rebuild the local evidence. Only build_context qualifies a new admission."""
         _checkout(self.root, exact_base_sha, self._owner_uid, self._read_git)
         try:
             try:

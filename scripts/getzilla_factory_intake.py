@@ -4,6 +4,7 @@
 import json
 import os
 import sys
+from contextlib import contextmanager
 sys.dont_write_bytecode = True
 from datetime import datetime, timezone
 from pathlib import Path
@@ -13,6 +14,8 @@ from getzilla_factory.github_intake import GitHubIssuePoller, GitHubPollResult
 from getzilla_factory.github_intake_context import HEADS_URL, REPOSITORY, RepositoryIntakeContextSource
 from getzilla_factory.github_intake_preparer import run_installed
 from getzilla_factory.github_transport import PublicGitHubTransport, read_public
+
+RELEASE_ROOT = Path("/opt/getzilla-factory")
 
 
 def trusted():
@@ -39,7 +42,157 @@ def utcnow():
     return datetime.now(timezone.utc)
 
 
-def main(*, clock=utcnow):
+def worker_properties():
+    import subprocess
+    names = ("ActiveState", "SubState", "MainPID", "ExecMainStartTimestampMonotonic", "DropInPaths",
+             "InvocationID", "NeedDaemonReload", "StatusText")
+    result = subprocess.run(
+        ["/usr/bin/systemctl", "--system", "show", "getzilla-factory-worker.service",
+         "--property=" + ",".join(names)], timeout=10, check=True, env={"LANG": "C"},
+        stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True, encoding='utf-8', close_fds=True,
+    )
+    return dict(line.split("=", 1) for line in result.stdout.splitlines())
+
+
+def lab_transaction(**options):
+    from urllib.parse import urlsplit
+    from getzilla_factory.settings import FactorySettings
+    from getzilla_factory.store import PostgresFactoryStore
+    settings = FactorySettings.from_environment()
+    target = urlsplit(settings.database_url)
+    if (target.scheme not in {"postgres", "postgresql"} or target.hostname not in {"127.0.0.1", "::1", "localhost"}
+            or target.path != "/factory_lab" or target.query or target.fragment):
+        raise ValueError("lab database required")
+    return PostgresFactoryStore(settings.database_url)._transaction(**options)
+
+
+def schedule_guard(policy):
+    import time
+    import re
+    from getzilla_factory.service import _CLAW_LAB_EXCEPTION_EXPIRY
+    facts = worker_properties()
+    selector = "/etc/systemd/system/getzilla-factory-worker.service.d/99-packet-worker.conf"
+    start = int(facts["ExecMainStartTimestampMonotonic"])
+    base = os.environ["FACTORY_PACKET_BASE"]
+    invocation = facts["InvocationID"]
+    if (facts["ActiveState"] != "active" or facts["SubState"] != "running" or int(facts["MainPID"]) <= 0
+            or facts["NeedDaemonReload"] != "no" or not re.fullmatch("[a-f0-9]{32}", invocation)
+            or facts["StatusText"] != f"Factory packet 857 {base} {invocation}"
+            or selector not in facts["DropInPaths"].split() or start <= 0
+            or time.monotonic() - start / 1_000_000 <= 600):
+        raise ValueError("stable packet worker required")
+    with lab_transaction(consistent_read=True, connect_timeout=5) as cursor:
+        cursor.execute(
+            """SELECT true FROM factory.m0_bootstrap_exceptions
+               WHERE current_database()='factory_lab' AND exception_id='claw-lab-dev'
+                 AND issuer='Dimkox' AND scope='Dimkox/Getzilla:claw-lab' AND action='task:intake'
+                 AND repository_id='Dimkox/Getzilla' AND revoked_at IS NULL
+                 AND expires_at>clock_timestamp() AND expires_at=%s AND policy_digest=%s""",
+            (_CLAW_LAB_EXCEPTION_EXPIRY, policy))
+        if cursor.fetchall() != [(True,)]:
+            raise ValueError("current lab authority required")
+    return facts["MainPID"], invocation, start
+
+
+@contextmanager
+def scan_lock(path):
+    import fcntl
+    from contextlib import closing
+    from getzilla_factory.github_intake import _open_admission_state
+    with closing(_open_admission_state(path)) as db, path.open("rb") as stream:
+        fcntl.flock(stream, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        yield db
+
+
+@contextmanager
+def locked_clone(state):
+    import fcntl
+    from getzilla_factory.intake_clone import check_state
+    check_state(state)
+    fd = os.open(state, os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
+        yield state / "clone"
+    finally:
+        os.close(fd)
+
+
+def check_ledger(db, source, base, policy):
+    from dataclasses import asdict
+    from getzilla_factory import packet_scope
+    from getzilla_factory.contracts import canonical_digest
+    from getzilla_factory.github_intake import GitHubIssueProjection, PACKET_LABEL
+
+    rows = db.execute("SELECT repository,number,event_id,labeled_at,digest,context FROM issue_admission LIMIT 2").fetchall()
+    if not rows:
+        return
+    projection = GitHubIssueProjection(REPOSITORY.lower(), 857, packet_scope.SOURCE, packet_scope.NODE)
+    if len(rows) != 1 or rows[0][:5] != (projection.repository, 857, *PACKET_LABEL, projection.source_digest):
+        raise ValueError("unexpected ledger record")
+    local = source._local_context(projection, base)
+    expected = dict(asdict(local), contract_version=1, repository_id=REPOSITORY, exact_base_sha=base)
+    if local.policy_digest != policy or canonical_digest(json.loads(rows[0][5])) != canonical_digest(expected):
+        raise ValueError("unexpected ledger context")
+
+
+def scheduled_actors():
+    from getzilla_factory.settings import read_private_file
+    directory = Path(os.environ["CREDENTIALS_DIRECTORY"])
+    path = directory / "actors"
+    if (directory != Path("/run/credentials/getzilla-factory-intake.service")
+            or path.resolve(strict=True) != path or not path.is_file()
+            or not os.statvfs(path).f_flag & os.ST_RDONLY):
+        raise ValueError("missing systemd credential")
+    with path.open("rb") as stream:
+        snapshot = stream.read(65_537)
+    source = Path(os.environ["FACTORY_ACTORS_FILE"])
+    if (source != Path("/etc/getzilla-factory/actors.json") or not snapshot
+            or snapshot != read_private_file(source, 65_536, single_link=True)):
+        raise ValueError("actor configuration changed")
+    return snapshot
+
+
+def scheduled(*, check=False):
+    from getzilla_factory.contracts import HEX40
+    from getzilla_factory.intake_clone import STATE, sync_uid
+    from getzilla.governance import governance_digests, load_governance
+    try:
+        allowed = {"FACTORY_INTAKE_OWNER_UID", "FACTORY_INTAKE_LEDGER", "FACTORY_PACKET_BASE",
+                   "FACTORY_ACTORS_FILE", "FACTORY_SOCKET_PATH", "FACTORY_DATABASE_URL"}
+        if any(key.startswith("FACTORY_") and key not in allowed for key in os.environ):
+            raise ValueError("unexpected Factory setting")
+        with scan_lock(Path(os.environ["FACTORY_INTAKE_LEDGER"])) as db, locked_clone(STATE) as checkout:
+            base = os.environ["FACTORY_PACKET_BASE"]
+            if not HEX40.fullmatch(base):
+                raise ValueError("invalid base")
+            root = RELEASE_ROOT
+            release = root / "releases" / base
+            if ((root / "current").resolve(strict=True) != release or release.resolve() != release
+                    or (release / "RELEASE_SHA").read_text(encoding='utf-8').strip() != base
+                    or not os.statvfs(checkout).f_flag & os.ST_RDONLY or checkout.resolve() != checkout):
+                raise ValueError("release or checkout mismatch")
+            owner = int(os.environ["FACTORY_INTAKE_OWNER_UID"])
+            if owner != sync_uid() or owner == os.geteuid():
+                raise ValueError("untrusted sync uid")
+            actors = scheduled_actors()
+            source = RepositoryIntakeContextSource(checkout, owner_uid=owner, fetch=read_main,
+                                                   read_git=read_git, trusted=trusted, clock=utcnow)
+            policy = governance_digests(load_governance(release / "repository"))["governance_digest"]
+            if source.verified_base(REPOSITORY) != base:
+                raise ValueError("main changed")
+            check_ledger(db, source, base, policy)
+            if check:
+                from getzilla_factory.github_intake_context import _checkout
+                _checkout(checkout, base, owner, read_git)
+                schedule_guard(policy)
+                return 0
+            return main(scheduled=True, policy=policy, source=source, actors=actors)
+    except Exception:
+        print('{"error":"intake_schedule_unavailable"}')
+        return 2
+
+
+def main(*, clock=utcnow, scheduled=False, policy=None, source=None, actors=None):
     poller = None
     stop = Event()
     result = {"submitted": 0, "skipped": 0, "rejected": 0}
@@ -53,13 +206,32 @@ def main(*, clock=utcnow):
         stop.set()
 
     try:
+        if scheduled:
+            worker = schedule_guard(policy)
         with GitHubIssuePoller(REPOSITORY, admission_state=Path(os.environ["FACTORY_INTAKE_LEDGER"]),
-                               transport=PublicGitHubTransport()) as poller:
-            source = RepositoryIntakeContextSource(
+                               transport=PublicGitHubTransport(), packet_only=scheduled) as poller:
+            source = source or RepositoryIntakeContextSource(
                 Path(os.environ["FACTORY_INTAKE_CHECKOUT"]), owner_uid=int(os.environ["FACTORY_INTAKE_OWNER_UID"]),
                 fetch=read_main, read_git=read_git, trusted=trusted, clock=clock,
             )
-            run_installed(poller, source=source, observe=observe, clock=clock, stop=stop)
+            if scheduled:
+                from getzilla_factory import packet_scope
+                from getzilla_factory.github_intake import IssueRejected
+                from getzilla_factory.github_intake_context import _checkout
+
+                def validate(intake):
+                    base = os.environ["FACTORY_PACKET_BASE"]
+                    fields = dict(intake.to_dict(), exact_head_sha=intake.governance.exact_head_sha)
+                    if (any(fields.get(key) != value for key, value in packet_scope.expected(base).items())
+                            or intake.policy_digest != policy or intake.governance.exact_base_sha != base
+                            or source.verified_base(REPOSITORY) != base):
+                        raise IssueRejected("stale packet")
+                    _checkout(source.root, base, source._owner_uid, read_git)
+                    if schedule_guard(policy) != worker:
+                        raise IssueRejected("packet worker changed")
+
+                poller.before_delivery = validate
+            run_installed(poller, actor_snapshot=actors, source=source, observe=observe, clock=clock, stop=stop)
     except Exception:
         # Never log a driver exception, connection string, credential path or GitHub body.
         if poller is not None:
@@ -70,7 +242,13 @@ def main(*, clock=utcnow):
     return 1 if result["rejected"] else 0
 
 
+def cli(args):
+    if args in (["--scheduled"], ["--check"]):
+        return scheduled(check=args == ["--check"])
+    return 2 if args else main()
+
+
 if __name__ == "__main__":
     # Run with the release venv and -IB. Never import from the input checkout.
     sys.path.insert(0, str(Path(__file__).resolve().parents[1] / ".getzilla"))
-    raise SystemExit(main())
+    raise SystemExit(cli(sys.argv[1:]))

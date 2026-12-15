@@ -1,0 +1,393 @@
+"""Exercise the system service without a live system manager, PostgreSQL, repo or GitHub."""
+from contextlib import contextmanager
+import json
+import os
+from pathlib import Path
+import sys
+import tempfile
+import unittest
+from unittest.mock import Mock, patch
+
+from scripts import getzilla_factory_intake as runner
+
+
+@unittest.skipUnless(sys.platform == "linux", "the system timer uses Linux")
+class IntakeTimerTests(unittest.TestCase):
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.root = Path(temporary.name).resolve()
+        self.reload = Mock()
+        self.units = self.root / "units"
+        self.state = self.root / "intake"
+        self.ledger = self.state / "admission.sqlite"
+        self.legacy = self.root / "legacy" / "admission.sqlite"
+
+    def install(self):
+        from factory.runtime import intake_units
+        intake_units.install(self.units, self.state, sync_uid=993,
+                             ledger_check=lambda state, existing: intake_units.prepare_ledger(
+                                 state, existing, self.legacy), reload=self.reload)
+
+    def remove(self):
+        from factory.runtime import intake_units
+        intake_units.remove(self.units, sync_uid=993, reload=self.reload)
+
+    def test_legacy_ledger_moves_once_and_rejects_sidecars_or_multiple_links(self):
+        from getzilla_factory.github_intake import initialize_admission_state
+        self.legacy.parent.mkdir(mode=0o700)
+        initialize_admission_state(self.legacy)
+        inode = self.legacy.stat().st_ino
+        for suffix in ("-wal", "-shm", "-journal"):
+            sidecar = Path(str(self.legacy) + suffix)
+            sidecar.touch()
+            with self.assertRaises(ValueError):
+                self.install()
+            sidecar.unlink()
+            self.assertFalse(self.state.exists())
+        alias = self.root / "alias"
+        os.link(self.legacy, alias)
+        with self.assertRaises(ValueError):
+            self.install()
+        alias.unlink()
+        self.legacy.chmod(0o644)
+        with self.assertRaises(ValueError):
+            self.install()
+        self.legacy.chmod(0o600)
+        self.reload.side_effect = [OSError("reload failed"), None]
+        with self.assertRaises(OSError):
+            self.install()
+        self.assertTrue(self.legacy.exists())
+        self.assertFalse(self.state.exists())
+        self.reload.side_effect = None
+        self.install()
+        self.assertFalse(self.legacy.exists())
+        self.assertEqual(self.ledger.stat().st_ino, inode)
+        self.install()
+        self.assertEqual(self.ledger.stat().st_ino, inode)
+
+    def test_provision_failure_does_not_leave_an_empty_ledger_or_units(self):
+        def fail(path):
+            path.touch(mode=0o600)
+            raise OSError("incomplete schema")
+
+        with patch("getzilla_factory.github_intake.initialize_admission_state", side_effect=fail):
+            with self.assertRaises(OSError):
+                self.install()
+        self.assertFalse(self.state.exists())
+        self.assertFalse(list(self.units.iterdir()))
+
+    def test_sync_uid_excludes_factory_root_and_pall(self):
+        from factory.runtime import intake_units
+        account = Mock(pw_name="getzilla-intake-sync", pw_uid=993, pw_shell="/usr/sbin/nologin")
+        with (patch.object(intake_units.pwd, "getpwnam", side_effect=lambda name:
+                           Mock(pw_uid=1000) if name == "pall" else account),
+              patch.object(intake_units.pwd, "getpwuid", return_value=account),
+              patch.object(os, "geteuid", return_value=0)):
+            self.assertEqual(intake_units.checked_sync_uid(), 993)
+            for uid in (0, 994, 1000):
+                account.pw_uid = uid
+                with self.assertRaises(ValueError):
+                    intake_units.checked_sync_uid()
+
+    def test_missing_legacy_ledger_never_reinitialized(self):
+        self.legacy.parent.mkdir(mode=0o700)
+        with self.assertRaises(ValueError):
+            self.install()
+        self.assertFalse(self.ledger.exists())
+
+    def test_failed_reload_removes_only_new_units(self):
+        self.install()
+        timer = self.units / "getzilla-factory-intake.timer"
+        timer.unlink()
+        original = set(self.units.iterdir())
+        self.reload.side_effect = [OSError("reload failed"), None]
+        with self.assertRaises(OSError):
+            self.install()
+        self.assertEqual(set(self.units.iterdir()), original)
+        self.assertTrue(self.ledger.is_file())
+
+    def test_disabled_install_is_repeatable_and_preserves_the_pin_on_removal(self):
+        self.install()
+        inode = self.ledger.stat().st_ino
+        self.assertEqual(self.ledger.stat().st_mode & 0o777, 0o600)
+        self.assertEqual(self.state.stat().st_mode & 0o777, 0o700)
+        service = self.units / "getzilla-factory-intake.service"
+        timer = service.with_suffix(".timer")
+        fetch = self.units / "getzilla-factory-intake-sync.service"
+        self.assertEqual(set(self.units.iterdir()), {service, timer, fetch})
+        self.assertIn("ExecStartPost=+/usr/bin/python3 -ISB ", fetch.read_text())
+        self.assertIn("intake_credentials.py", fetch.read_text())
+        self.assertIn("StateDirectory=getzilla-factory-intake", service.read_text())
+        self.assertIn("LoadCredential=actors:/run/getzilla-intake-credentials/actors", service.read_text())
+        self.assertNotRegex(service.read_text(), r"(?m)^\s*Exec\w+\s*=\s*[-:@|]*[+!]")
+        self.assertIn("FACTORY_INTAKE_OWNER_UID=993", service.read_text())
+        self.assertIn("User=getzilla-intake-sync", fetch.read_text())
+        self.assertIn("OnActiveSec=1h", timer.read_text())
+        self.assertIn("StateDirectoryMode=0700", service.read_text())
+        for unit in (service, fetch):
+            self.assertIn("ProtectHome=true", unit.read_text())
+            self.assertNotIn("PrivateUsers", unit.read_text())
+            self.assertNotIn("IPAddressDeny", unit.read_text())
+            self.assertIn("ProtectSystem=strict", unit.read_text())
+            self.assertIn("NoNewPrivileges=yes", unit.read_text())
+            self.assertNotIn("TemporaryFileSystem=/etc", unit.read_text())
+            self.assertNotIn("/home/pall", unit.read_text())
+            self.assertNotIn("UID=1000", unit.read_text())
+        self.assertIn("StateDirectory=getzilla-intake-sync", fetch.read_text())
+        self.assertIn("StateDirectoryMode=0755", fetch.read_text())
+        self.assertIn("RefuseManualStart=yes", fetch.read_text())
+        self.assertNotIn("EnvironmentFile=", fetch.read_text())
+        self.assertIn("-IB -m getzilla_factory.intake_clone", fetch.read_text())
+        self.assertIn("Requires=" + fetch.name, service.read_text())
+        self.assertIn("After=" + fetch.name, service.read_text())
+        self.assertIn("ReadOnlyPaths=/var/lib/getzilla-intake-sync", service.read_text())
+        self.assertIn(" --check", service.read_text())
+        self.assertIn("OnUnitInactiveSec=1h", timer.read_text())
+        for part in ("Type=oneshot", "UMask=0077", "User=getzilla-factory",
+                     "ReadOnlyPaths=/opt/getzilla-factory", "-IB", "--scheduled"):
+            self.assertIn(part, service.read_text())
+        removed = {key for line in service.read_text().splitlines() if line.startswith("UnsetEnvironment=")
+                   for key in line.split("=", 1)[1].split()}
+        for role in ("ARTIFACT_ATTESTOR", "SEMANTIC_ADJUDICATOR", "SEMANTIC_COORDINATOR", "SEMANTIC_VALIDATOR"):
+            self.assertIn(f"FACTORY_{role}_DATABASE_URL", removed)
+        self.assertNotIn("FACTORY_DATABASE_URL", removed)
+        self.assertIn("FACTORY_WORKER_REPOSITORY", removed)
+        self.install()
+        self.assertEqual(inode, self.ledger.stat().st_ino)
+        timer.write_text("foreign")
+        for operation in (self.install, self.remove):
+            with self.assertRaises(ValueError):
+                operation()
+            self.assertEqual(timer.read_text(), "foreign")
+            self.assertTrue(service.exists())
+        timer.unlink()
+        self.install()
+        self.remove()
+        self.assertFalse(list(self.units.iterdir()))
+        self.assertEqual(inode, self.ledger.stat().st_ino)
+        self.ledger.unlink()
+        with self.assertRaises(FileNotFoundError):
+            self.install()
+        self.assertFalse(self.ledger.exists())
+
+    def test_reject_enablement_lost_state_and_invalid_ledger(self):
+        wants = self.units / "timers.target.wants"
+        self.units.mkdir(mode=0o700)
+        wants.mkdir(mode=0o700)
+        link = wants / "getzilla-factory-intake.timer"
+        link.symlink_to(self.units / link.name)
+        with self.assertRaises(ValueError):
+            self.install()
+        self.assertFalse(self.state.exists())
+        link.unlink()
+        self.install()
+        self.state.rename(self.root / "backup")
+        with self.assertRaises(ValueError):
+            self.install()
+        self.assertFalse(self.state.exists())
+        self.state.mkdir(mode=0o700)
+        self.ledger.touch(mode=0o600)
+        with self.assertRaises(ValueError), runner.scan_lock(self.ledger):
+            self.fail("empty ledger")
+
+    def test_missing_ledger_or_overlap_refuses_before_poll(self):
+        self.install()
+        with patch.dict(os.environ, FACTORY_INTAKE_LEDGER=str(self.ledger)), patch.object(runner, "main") as main:
+            with runner.scan_lock(self.ledger):
+                with self.assertRaises(BlockingIOError), runner.scan_lock(self.ledger):
+                    self.fail("overlapping scan")
+            self.ledger.unlink()
+            self.assertEqual(runner.scheduled(), 2)
+            main.assert_not_called()
+
+    def test_cli_executes_only_scheduled_mode(self):
+        with patch.object(runner, "scheduled", return_value=7) as schedule:
+            self.assertEqual(runner.cli(["--scheduled"]), 7)
+            schedule.assert_called_once_with(check=False)
+            self.assertEqual(runner.cli(["--check"]), 7)
+            schedule.assert_called_with(check=True)
+            self.assertEqual(runner.cli(["--unknown"]), 2)
+            self.assertEqual(schedule.call_count, 2)
+
+    def test_sync_must_use_a_different_owner_and_hide_home(self):
+        from getzilla_factory import intake_clone
+        root = Mock()
+        root.resolve.return_value = root
+        root.stat.return_value.st_uid = 993
+        root.stat.return_value.st_mode = 0o40755
+        with (patch.object(intake_clone, "sync_uid", return_value=993),
+              patch.object(Path, "lstat", side_effect=FileNotFoundError) as home):
+            intake_clone.check_state(root)
+            home.side_effect = None
+            with self.assertRaises(ValueError):
+                intake_clone.check_state(root)
+            home.side_effect = PermissionError
+            for owner, mode in ((994, 0o40755), (993, 0o40775)):
+                root.stat.return_value.st_uid = owner
+                root.stat.return_value.st_mode = mode
+                with self.assertRaises(ValueError):
+                    intake_clone.check_state(root)
+
+    def test_prepare_requires_exact_release_and_exclusive_access(self):
+        from getzilla_factory import intake_clone
+        from factory.tests.test_github_intake_context import answer
+        base = "b" * 40
+        release = self.root / base
+        release.mkdir()
+        (release / "RELEASE_SHA").write_text(base)
+        with (patch.dict(os.environ, STATE_DIRECTORY=str(self.root), clear=True),
+              patch.object(sys, "prefix", str(release / "venv")),
+              patch.object(intake_clone, "STATE", self.root),
+              patch.object(intake_clone, "sync_uid", return_value=os.geteuid()),
+              patch.object(intake_clone, "check_state"),
+              patch.object(intake_clone, "read_public", return_value=answer("c" * 40)) as ref,
+              patch.object(intake_clone, "prepare") as refresh):
+            self.assertEqual(intake_clone.main(), 2)
+            refresh.assert_not_called()
+            ref.return_value = answer(base)
+            with runner.locked_clone(self.root):
+                self.assertEqual(intake_clone.main(), 2)
+            refresh.assert_not_called()
+            self.assertEqual(intake_clone.main(), 0)
+            refresh.assert_called_once_with(self.root, base)
+            refresh.side_effect = OSError("offline")
+            self.assertEqual(intake_clone.main(), 2)
+
+    def test_only_read_only_checkout_for_current_release_can_run(self):
+        self.install()
+        base = "b" * 40
+        release = self.root / "releases" / base
+        release.mkdir(parents=True)
+        stamp = release / "RELEASE_SHA"
+        stamp.write_text(base)
+        (self.root / "current").symlink_to(release)
+        checkout = self.root / "private" / "clone"
+        checkout.mkdir(parents=True, mode=0o700)
+        with (patch.object(runner, "RELEASE_ROOT", self.root),
+              patch.dict(os.environ, FACTORY_INTAKE_LEDGER=str(self.ledger), FACTORY_PACKET_BASE=base,
+                         FACTORY_INTAKE_OWNER_UID=str(os.geteuid()+1), clear=True),
+              patch("getzilla_factory.intake_clone.sync_uid", return_value=os.geteuid()+1),
+              patch.object(runner, "scheduled_actors", return_value=b"snapshot"),
+              patch("getzilla_factory.intake_clone.STATE", checkout.parent),
+              patch("getzilla_factory.intake_clone.check_state"),
+              patch.object(runner, "read_main", return_value=json.dumps(
+                  {"ref": "refs/heads/main", "object": {"type": "commit", "sha": base}}).encode()),
+              patch("getzilla.governance.load_governance"), patch("getzilla.governance.governance_digests",
+                  return_value={"governance_digest": "a" * 64}),
+              patch.object(runner, "main", return_value=0) as main, patch.object(os, "statvfs") as vfs):
+            vfs.return_value.f_flag = 0
+            self.assertEqual(runner.scheduled(), 2)
+            main.assert_not_called()
+            vfs.return_value.f_flag = os.ST_RDONLY
+            stamp.write_text("a" * 40)
+            self.assertEqual(runner.scheduled(), 2)
+            main.assert_not_called()
+            stamp.write_text(base)
+            with patch.object(runner, "read_main", return_value=b"{}"):
+                self.assertEqual(runner.scheduled(), 2)
+                main.assert_not_called()
+            with patch.object(runner, "schedule_guard") as guard, \
+                    patch("getzilla_factory.github_intake_context._checkout") as verify:
+                self.assertEqual(runner.scheduled(check=True), 0)
+                verify.assert_called_once_with(checkout, base, os.geteuid()+1, runner.read_git)
+                guard.assert_called_once_with("a" * 64)
+                main.assert_not_called()
+            self.assertEqual(runner.scheduled(), 0)
+            source = main.call_args.kwargs["source"]
+            self.assertEqual(source.root, checkout)
+            main.assert_called_once_with(scheduled=True, policy="a" * 64, source=source, actors=b"snapshot")
+            with patch.dict(os.environ, FACTORY_SEMANTIC_VALIDATOR_DATABASE_URL="unused"):
+                self.assertEqual(runner.scheduled(), 2)
+            from contextlib import closing
+            import sqlite3
+            from getzilla_factory import packet_scope
+            with closing(sqlite3.connect(self.ledger)) as db, db:
+                db.execute("INSERT INTO issue_admission VALUES (?,?,?,?,?,?)",
+                           ("dimkox/getzilla", 857, 38921588843, "2026-12-10T17:43:20Z", packet_scope.SOURCE, "{}"))
+            with patch.object(runner, "schedule_guard"), patch("getzilla_factory.github_intake_context._checkout"):
+                self.assertEqual(runner.scheduled(check=True), 2)
+            self.assertEqual(main.call_count, 1)
+
+    def test_packet_worker_reports_running_release_to_its_manager(self):
+        from getzilla_factory import worker, packet_client, packet_scope
+        import socket
+        import uuid
+        process = Mock()
+        process.worker.selection.provider.adapter_id = packet_client.CLIENT
+        process.worker.service.store.workflow_boundary = packet_scope.PacketBoundary(lambda _: None)
+        address = "factory-test-" + uuid.uuid4().hex
+        release = self.root / ("a" * 40)
+        release.mkdir()
+        stamp = release / "RELEASE_SHA"
+        stamp.write_text("a" * 40)
+        with (socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM) as receiver,
+              patch.object(worker, "_RELEASES", self.root, create=True),
+              patch.object(worker, "_WORKER_PATH", release / "venv/lib/getzilla_factory/worker.py", create=True),
+              patch.dict(os.environ, FACTORY_PACKET_BASE="a" * 40, INVOCATION_ID="b" * 32,
+                         NOTIFY_SOCKET="@" + address)):
+            receiver.settimeout(1)
+            receiver.bind("\0" + address)
+            with patch.dict(os.environ, FACTORY_PACKET_BASE="invalid"), self.assertRaises(worker.WorkerCompositionError):
+                worker.run_worker_foreground(process)
+            with patch.object(worker, "_WORKER_PATH", self.root / "other/venv/worker.py"), \
+                    self.assertRaises(worker.WorkerCompositionError):
+                worker.run_worker_foreground(process)
+            stamp.write_text("d" * 40)
+            with self.assertRaises(worker.WorkerCompositionError):
+                worker.run_worker_foreground(process)
+            stamp.write_text("a" * 40)
+            process.run.assert_not_called()
+            worker.run_worker_foreground(process)
+            expected = "STATUS=Factory packet 857 " + "a" * 40 + " " + "b" * 32
+            self.assertEqual(receiver.recv(512), expected.encode())
+
+    def test_guard_rechecks_worker_and_registered_exception(self):
+        self.enterContext(patch.dict(os.environ, FACTORY_PACKET_BASE="a" * 40))
+        info = {"ActiveState": "active", "SubState": "running", "MainPID": "130",
+                "StatusText": "Factory packet 857 " + "a" * 40 + " " + "a" * 32, "NeedDaemonReload": "no",
+                "ExecMainStartTimestampMonotonic": "1000000", "InvocationID": "a" * 32,
+                "DropInPaths": "/etc/systemd/system/getzilla-factory-worker.service.d/99-packet-worker.conf"}
+        cursor = Mock()
+        cursor.fetchall.return_value = [(True,)]
+        @contextmanager
+        def db(**kwargs):
+            self.assertTrue(kwargs["consistent_read"])
+            yield cursor
+
+        with patch.object(runner, "worker_properties", return_value=info), \
+                patch.object(runner, "lab_transaction", db), patch("time.monotonic", return_value=602):
+            self.assertEqual(runner.schedule_guard("b" * 64), ("130", "a" * 32, 1000000))
+            sql, params = cursor.execute.call_args.args
+            self.assertIn("revoked_at IS NULL", sql)
+            self.assertIn("expires_at>clock_timestamp()", sql)
+            self.assertIn("factory_lab", sql)
+            self.assertIn("b" * 64, params)
+            import sqlite3
+            from contextlib import closing
+            with closing(sqlite3.connect(":memory:")) as db:
+                db.execute("ATTACH ':memory:' AS factory")
+                db.create_function("current_database", 0, lambda: "factory_lab")
+                db.create_function("clock_timestamp", 0, lambda: 10)
+                db.execute("""CREATE TABLE factory.m0_bootstrap_exceptions(
+                             exception_id,issuer,scope,action,repository_id,revoked_at,expires_at,policy_digest)""")
+                db.execute("""INSERT INTO factory.m0_bootstrap_exceptions VALUES(
+                           'claw-lab-dev','Dimkox','Dimkox/Getzilla:claw-lab','task:intake','Dimkox/Getzilla',
+                           NULL,20,?)""", (params[1],))
+                query = sql.replace("%s", "?")
+                self.assertEqual(db.execute(query, (20, params[1])).fetchall(), [(1,)])
+                self.assertEqual(db.execute(query, (20, "c" * 64)).fetchall(), [])
+                db.execute("UPDATE factory.m0_bootstrap_exceptions SET issuer='other'")
+                self.assertEqual(db.execute(query, (20, params[1])).fetchall(), [])
+                db.execute("UPDATE factory.m0_bootstrap_exceptions SET issuer='Dimkox'")
+                db.execute("UPDATE factory.m0_bootstrap_exceptions SET expires_at=21")
+                self.assertEqual(db.execute(query, (20, params[1])).fetchall(), [])
+            cursor.fetchall.return_value = []
+            with self.assertRaises(ValueError):
+                runner.schedule_guard("b" * 64)
+            cursor.fetchall.return_value = [(True,)]
+            for name, value in (("MainPID", "0"), ("SubState", "auto-restart"), ("DropInPaths", ""),
+                                ("ActiveState", "failed"), ("ExecMainStartTimestampMonotonic", "2000000"),
+                                ("StatusText", ""), ("NeedDaemonReload", "yes"), ("InvocationID", "b" * 32)):
+                with patch.dict(info, {name: value}), self.assertRaises(ValueError):
+                    runner.schedule_guard("b" * 64)

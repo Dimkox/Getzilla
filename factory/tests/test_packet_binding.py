@@ -53,6 +53,8 @@ class LabCursor(ClaimCursor):
                             *source, body["source_digest"], BASE, body["spec_digest"], body["policy_digest"],
                             body["governance"]["governance_digest"], body["architecture"]["architecture_digest"]))
             row = db.execute(sql.replace("%s", "?"), params).fetchone()
+            if "SELECT 1 FROM factory.tasks" in sql:
+                return row
             return (*row[:-2], json.loads(row[-2]), self.now) if row else None
 
     def execute(self, sql, params=()):
@@ -75,7 +77,7 @@ class LabCursor(ClaimCursor):
             self.issuer = params[-1]
             self.rows.append((str(params[0]), "queued", None, self.body))
             self.one = (NOW + timedelta(hours=1),)
-        elif "WITH latest AS" in sql:
+        elif "WITH latest AS" in sql or "SELECT 1 FROM factory.tasks" in sql:
             self.one = self.latest(sql, params)
         elif "FROM factory.tasks t WHERE" in sql and self.one:
             self.one = (self.one[0], REPO, *self.one[2:])
@@ -86,6 +88,8 @@ class LabCursor(ClaimCursor):
                         self.deadline)
 
     def fetchall(self):
+        if "SELECT task_id FROM factory.tasks WHERE" in self.last_sql and "state NOT IN" in self.last_sql:
+            return [(row[0],) for row in self.rows if row[1] == "queued"]
         if "capacity_eligible_repositories" in self.last_sql:
             return [(REPO,)]
         return super().fetchall()
@@ -186,6 +190,28 @@ class PacketBindingTests(unittest.TestCase):
         self.runner.invoke(0)
         candidate = boundary.candidate(self.sql, packet_scope.NODE.node_key)
         self.assertEqual(candidate.factory_task_id, self.sql.rows[0][0])
+
+    def test_restored_empty_ledger_cannot_reissue_packet_on_new_base(self):
+        from factory.tests.test_github_intake_runner import context, feed
+        runner = self.runner
+        runner.environment["FACTORY_PACKET_BASE"] = BASE
+        runner.operator.update(scopes=["task:submit"], repositories=[REPO])
+        runner.save_actor()
+        runner.event = feed.event(38921588843, at="2026-12-10T17:43:20Z")
+        backup = runner.state.read_bytes()
+        with patch("scripts.getzilla_factory_intake.schedule_guard", return_value="stable"):
+            for _ in range(2):
+                runner.invoke(0, scheduled=True)
+            self.assertEqual(len(self.sql.rows), 1)
+            task, _, lease, body = self.sql.rows[0]
+            self.sql.rows[:] = [(task, "ready_for_human", lease, body)]
+            first = list(self.sql.rows)
+            runner.state.write_bytes(backup)
+            runner.environment["FACTORY_PACKET_BASE"] = "a" * 40
+            runner.reply = lambda: context.answer("a" * 40)
+            runner.invoke(2, scheduled=True)
+            self.assertEqual(self.sql.rows, first)
+            self.assertEqual(sum("INSERT INTO factory.tasks" in q for q, _ in self.sql.calls), 1)
 
     def test_two_polls_one_task_and_one_fenced_execution(self):
         worker = self.launched_worker()

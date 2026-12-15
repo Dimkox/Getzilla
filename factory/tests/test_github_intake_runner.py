@@ -76,7 +76,7 @@ class FactoryIntakeRunnerTests(unittest.TestCase):
                 response.status = self.status
                 response.getheader.return_value = self.encoding
             elif path.endswith("/events"):
-                response.read.return_value = json.dumps([feed.event()]).encode()
+                response.read.return_value = json.dumps([getattr(self, "event", feed.event())]).encode()
             elif path.rsplit("/", 1)[-1].isdigit():
                 number = int(path.rsplit("/", 1)[1])
                 response.read.return_value = json.dumps(next(i for i in self.issues if i["number"] == number)).encode()
@@ -95,7 +95,7 @@ class FactoryIntakeRunnerTests(unittest.TestCase):
             self.assertNotIn("Authorization", client.request.call_args.kwargs["headers"])
             return subprocess.CompletedProcess(argv, 0, stdout=data)
 
-    def invoke(self, expected, *, checkout_error=None):
+    def invoke(self, expected, *, checkout_error=None, scheduled=False):
         output = io.StringIO()
         with (
             patch.dict(os.environ, self.environment, clear=True),
@@ -105,10 +105,109 @@ class FactoryIntakeRunnerTests(unittest.TestCase):
             patch.object(github_transport.subprocess, 'run', side_effect=self.respond),
             redirect_stdout(output),
         ):
-            status = runner.main(clock=lambda: self.now)
+            status = runner.main(clock=lambda: self.now, scheduled=scheduled, policy=context.GOVERNANCE_DIGEST)
         self.assertEqual(status, expected, output.getvalue())
         self.assertNotIn("test-only-operator-token", output.getvalue())
         return checkout, json.loads(output.getvalue())
+
+    def test_first_scheduled_scan_rejects_another_owner_event(self):
+        from getzilla_factory import packet_scope
+        self.issues = [feed.issue(number=857, title=packet_scope.TITLE, body=packet_scope.BODY)]
+        self.environment["FACTORY_PACKET_BASE"] = context.BASE
+        with patch.object(runner, "schedule_guard"):
+            for event in (feed.event(38921588844, at="2026-12-10T17:43:20Z"),
+                          feed.event(38921588843, at="2026-12-11T17:43:20Z")):
+                self.event = event
+                self.invoke(1, scheduled=True)
+        self.store.intake.assert_not_called()
+
+    def test_scheduled_scan_checks_scope_and_authority_on_replay(self):
+        from getzilla_factory import packet_scope
+        self.issues.append(feed.issue(number=857, title=packet_scope.TITLE, body=packet_scope.BODY))
+        self.event = feed.event(event_id=38921588843, at="2026-12-10T17:43:20Z")
+        self.environment["FACTORY_PACKET_BASE"] = context.BASE
+        with patch.object(runner, "schedule_guard") as guard:
+            for _ in range(2):
+                _, result = self.invoke(0, scheduled=True)
+                self.assertEqual((result["submitted"], result["skipped"]), (1, 1))
+            self.assertEqual(self.store.intake.call_count, 2)
+            self.assertEqual(len({call.args[0].intent_digest for call in self.store.intake.call_args_list}), 1)
+            self.assertEqual(self.store.intake.call_args.args[0].source_id, "dimkox/getzilla/issues/857")
+            self.assertTrue(all("/857" in path or path.endswith(("/issues", "/main")) for path in self.requests))
+            self.assertGreaterEqual(guard.call_count, 4)
+            guard.side_effect = [None, RuntimeError("private operator failure")]
+            self.invoke(2, scheduled=True)
+            guard.side_effect = None
+            with patch.dict(self.environment, FACTORY_PACKET_BASE="a" * 40):
+                self.invoke(1, scheduled=True)
+            for other in (feed.event(38921588843, login="foreign", at="2026-12-10T17:43:20Z"),
+                          feed.event(38921588844, at="2026-12-11T17:43:20Z")):
+                self.event = other
+                self.invoke(1, scheduled=True)
+            self.issues[1]["title"] = "changed"
+            self.assertEqual(self.invoke(0, scheduled=True)[1]["submitted"], 0)
+            self.assertEqual(self.store.intake.call_count, 2)
+
+    def test_scheduled_replay_rejects_modified_context_old_pin_or_worker_change(self):
+        import sqlite3
+        from contextlib import closing
+        from getzilla_factory import packet_scope
+
+        self.issues = [feed.issue(number=857, title=packet_scope.TITLE, body=packet_scope.BODY)]
+        self.event = feed.event(event_id=38921588843, at="2026-12-10T17:43:20Z")
+        self.environment["FACTORY_PACKET_BASE"] = context.BASE
+        with patch.object(runner, "schedule_guard", return_value="one") as guard, \
+                closing(sqlite3.connect(self.state)) as db:
+            self.invoke(0, scheduled=True)
+            saved, = db.execute("SELECT context FROM issue_admission").fetchone()
+            source = github_intake_context.RepositoryIntakeContextSource(
+                self.root, owner_uid=os.geteuid() + 1, fetch=self.fail, read_git=self.fail,
+                trusted=context.trusted, clock=lambda: self.now)
+            with patch.object(github_intake_context, "_checkout"):
+                runner.check_ledger(db, source, context.BASE, context.GOVERNANCE_DIGEST)
+                with db:
+                    db.execute("UPDATE issue_admission SET number=858")
+                with self.assertRaises(ValueError):
+                    runner.check_ledger(db, source, context.BASE, context.GOVERNANCE_DIGEST)
+                with db:
+                    db.execute("UPDATE issue_admission SET number=857")
+            for section, key in (("governance", "governance_evidence_digest"),
+                                 ("architecture", "architecture_evidence_digest"), ("limits", "max_events")):
+                body = json.loads(saved)
+                body[section][key] = body[section][key] - 1 if section == "limits" else "0" * 64
+                with db:
+                    db.execute("UPDATE issue_admission SET context=?", (json.dumps(body),))
+                self.invoke(1, scheduled=True)
+            with db:
+                db.execute("UPDATE issue_admission SET context=?", (saved,))
+            guard.side_effect = ["one", "two"]
+            self.invoke(1, scheduled=True)
+            guard.side_effect = None
+            with db:
+                db.execute("UPDATE issue_admission SET event_id=1,labeled_at='2026-12-09T12:00:00Z'")
+            self.invoke(1, scheduled=True)
+            self.assertEqual(db.execute("SELECT event_id FROM issue_admission").fetchone(), (1,))
+            self.store.intake.assert_called_once()
+
+    def test_scheduled_delivery_rechecks_pin_under_lock(self):
+        import sqlite3
+        from contextlib import closing
+        from getzilla_factory import packet_scope
+
+        self.issues = [feed.issue(number=857, title=packet_scope.TITLE, body=packet_scope.BODY)]
+        self.event = feed.event(event_id=38921588843, at="2026-12-10T17:43:20Z")
+        self.environment["FACTORY_PACKET_BASE"] = context.BASE
+        pin = runner.GitHubIssuePoller._pin
+
+        def changed(poller, *args, **kwargs):
+            intake = pin(poller, *args, **kwargs)
+            with closing(sqlite3.connect(self.state)) as db, db:
+                db.execute("UPDATE issue_admission SET context='{}'")
+            return intake
+
+        with patch.object(runner, "schedule_guard"), patch.object(runner.GitHubIssuePoller, "_pin", changed):
+            self.invoke(1, scheduled=True)
+        self.store.intake.assert_not_called()
 
     def test_submit_with_exact_main_and_replay_with_the_same_identity(self):
         check, result = self.invoke(0)

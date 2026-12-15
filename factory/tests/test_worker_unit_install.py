@@ -10,6 +10,58 @@ from pathlib import Path
 
 @unittest.skipUnless(sys.platform == "linux", "the release toolkit uses Linux systemd")
 class WorkerUnitInstallTests(unittest.TestCase):
+    def test_intake_stage_installs_disabled_system_units_and_rolls_back(self):
+        self.units.chmod(0o755)
+        runtime = Path(__file__).resolve().parents[1] / "runtime"
+        release = self.root / "releases" / self.sha
+        (self.root / "current").symlink_to(release)
+        (release / "RELEASE_SHA").write_text(self.sha)
+        templates = release / "repository/factory/runtime"
+        for path in runtime.glob("getzilla-factory-intake*.in"):
+            shutil.copy(path, templates)
+        # Keep the actual installer, redirect only account and host boundaries.
+        installer = (runtime / "intake_units.py").read_text()
+        installer = installer.replace("/etc/systemd/system", str(self.units))
+        installer = installer.replace("/var/lib/getzilla-intake-sync", str(self.root / "sync"))
+        installer = installer.replace("sync_uid=checked_sync_uid()", "sync_uid=993")
+        installer = installer.replace("ledger_check=_service_ledger", "ledger_check=lambda *_: None")
+        (templates / "intake_units.py").write_text(installer)
+        for name, body in {
+            "getent": "exit 2",
+            "userdel": 'echo "$@" > rolled-back',
+            "useradd": 'echo "$@" > account',
+            "systemctl": 'echo "$@" >> actions; test ! -f fail',
+        }.items():
+            script = self.root / name
+            script.write_text("#!/bin/sh\n" + body + "\n")
+            script.chmod(0o700)
+
+        def invoke(stage):
+            return subprocess.run(
+                ["bash", str(self.script), stage, self.sha], cwd=self.root, capture_output=True,
+                env={"PATH": f"{self.root}:/usr/bin:/bin"}, timeout=15,
+            )
+
+        failure = self.root / "fail"
+        failure.touch()
+        self.assertNotEqual(invoke("intake").returncode, 0)
+        self.assertFalse(list(self.units.iterdir()))
+        self.assertEqual((self.root / "rolled-back").read_text().strip(), "getzilla-intake-sync")
+        failure.unlink()
+        shallow = self.root / "sync/clone/.git/shallow"
+        shallow.parent.mkdir(parents=True)
+        shallow.touch()
+        self.assertNotEqual(invoke("intake").returncode, 0)
+        self.assertFalse(list(self.units.iterdir()))
+        shallow.unlink()
+        result = invoke("intake")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("--shell /usr/sbin/nologin getzilla-intake-sync", (self.root / "account").read_text())
+        self.assertEqual(len(list(self.units.iterdir())), 3)
+        self.assertEqual(invoke("intake-off").returncode, 0)
+        self.assertFalse(list(self.units.iterdir()))
+        self.assertEqual(set((self.root / "actions").read_text().splitlines()), {"daemon-reload"})
+
     def setUp(self):
         temporary = tempfile.TemporaryDirectory()
         self.addCleanup(temporary.cleanup)
