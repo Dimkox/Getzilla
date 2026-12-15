@@ -84,14 +84,16 @@ before each change. Keep the timer disabled during installation.
 1. Use `gf_deploy.sh` to install the release, units and `packet-worker` profile.
    Restart the server and worker. Verify bubblewrap and the approved free model.
 2. Put a clean, full clone of `https://github.com/Dimkox/Getzilla.git` at
-   `/opt/getzilla-factory/intake/<SHA>`. Use a separate trusted non-root owner.
+   `/opt/getzilla-factory/intake/<SHA>`. Verify that `pall` owns UID 1000 on claw.
+   The intake unit pins this UID and removes worker and other database roles.
    Detach HEAD at the release SHA. Give the service account read access only.
    Exclude links, alternates and local changes.
 3. Use the approved user manager for `getzilla-factory`. Check linger and the
    user masks. As this user, run the release Python with
    `-IB factory/runtime/intake_units.py install` from the release repository.
    Run `systemctl --user daemon-reload`. Keep the private admission ledger across
-   upgrades. Restore a missing ledger from backup.
+   upgrades. Restore a missing ledger from backup. The database refuses a new
+   generation of issue 857 even if a restored ledger lacks the original record.
 4. Wait for the same worker to run for more than ten minutes. Run the intake
    service command once with `--check` in the same service environment and
    read-only mount namespace. Require a zero exit status. This checks the

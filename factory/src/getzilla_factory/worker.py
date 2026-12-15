@@ -5,6 +5,7 @@ from contextlib import ExitStack
 from dataclasses import dataclass, replace
 from datetime import datetime, timedelta, timezone
 from math import isfinite
+from pathlib import Path
 import signal
 import sys
 from threading import Event
@@ -16,6 +17,10 @@ from .recovery import ExecutionRecovery, ExecutionRecoveryCursor
 from .service import FactoryService
 from .store import FenceError
 from .workflow import WorkflowRejected
+
+
+_RELEASES = Path("/opt/getzilla-factory/releases")
+_WORKER_PATH = Path(__file__).resolve()
 
 
 @dataclass(frozen=True)
@@ -209,8 +214,11 @@ def run_worker_foreground(process: WorkerProcess) -> int:
     if address and process.worker.selection.provider.adapter_id == packet_client.CLIENT:
         base = os.environ.get("FACTORY_PACKET_BASE", "")
         invocation = os.environ.get("INVOCATION_ID", "")
+        release = _RELEASES / base
         if (type(process.worker.service.store.workflow_boundary) is not packet_scope.PacketBoundary
-                or not re.fullmatch("[a-f0-9]{40}", base) or not re.fullmatch("[a-f0-9]{32}", invocation)):
+                or not re.fullmatch("[a-f0-9]{40}", base) or not re.fullmatch("[a-f0-9]{32}", invocation)
+                or release.resolve() != release or not _WORKER_PATH.is_relative_to(release / "venv")
+                or (release / "RELEASE_SHA").read_text(encoding="ascii").strip() != base):
             raise WorkerCompositionError("packet_identity_required")
         with socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM) as notify:
             notify.settimeout(2)

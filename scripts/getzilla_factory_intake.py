@@ -99,16 +99,45 @@ def scan_lock(path):
     import fcntl
     from contextlib import closing
     from getzilla_factory.github_intake import _open_admission_state
-    with closing(_open_admission_state(path)), path.open("rb") as stream:
+    with closing(_open_admission_state(path)) as db, path.open("rb") as stream:
         fcntl.flock(stream, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        yield
+        yield db
+
+
+def checkout_owner(checkout):
+    owner = int(os.environ["FACTORY_INTAKE_OWNER_UID"])
+    if owner <= 0 or owner == os.geteuid() or checkout.stat().st_uid != owner:
+        raise ValueError("untrusted checkout owner")
+    return owner
+
+
+def check_ledger(db, source, base, policy):
+    from dataclasses import asdict
+    from getzilla_factory import packet_scope
+    from getzilla_factory.contracts import canonical_digest
+    from getzilla_factory.github_intake import GitHubIssueProjection, PACKET_LABEL
+
+    rows = db.execute("SELECT repository,number,event_id,labeled_at,digest,context FROM issue_admission LIMIT 2").fetchall()
+    if not rows:
+        return
+    projection = GitHubIssueProjection(REPOSITORY.lower(), 857, packet_scope.SOURCE, packet_scope.NODE)
+    if len(rows) != 1 or rows[0][:5] != (projection.repository, 857, *PACKET_LABEL, projection.source_digest):
+        raise ValueError("unexpected ledger record")
+    local = source._local_context(projection, base)
+    expected = dict(asdict(local), contract_version=1, repository_id=REPOSITORY, exact_base_sha=base)
+    if local.policy_digest != policy or canonical_digest(json.loads(rows[0][5])) != canonical_digest(expected):
+        raise ValueError("unexpected ledger context")
 
 
 def scheduled(*, check=False):
     from getzilla_factory.contracts import HEX40
     from getzilla.governance import governance_digests, load_governance
     try:
-        with scan_lock(Path(os.environ["FACTORY_INTAKE_LEDGER"])):
+        allowed = {"FACTORY_INTAKE_LEDGER", "FACTORY_INTAKE_OWNER_UID", "FACTORY_PACKET_BASE",
+                   "FACTORY_ACTORS_FILE", "FACTORY_SOCKET_PATH", "FACTORY_DATABASE_URL"}
+        if any(key.startswith("FACTORY_") and key not in allowed for key in os.environ):
+            raise ValueError("unexpected Factory setting")
+        with scan_lock(Path(os.environ["FACTORY_INTAKE_LEDGER"])) as db:
             base = os.environ["FACTORY_PACKET_BASE"]
             if not HEX40.fullmatch(base):
                 raise ValueError("invalid base")
@@ -119,21 +148,23 @@ def scheduled(*, check=False):
                     or (release / "RELEASE_SHA").read_text().strip() != base
                     or not os.statvfs(checkout).f_flag & os.ST_RDONLY or checkout.resolve() != checkout):
                 raise ValueError("release or checkout mismatch")
-            os.environ["FACTORY_INTAKE_CHECKOUT"] = str(checkout)
-            os.environ["FACTORY_INTAKE_OWNER_UID"] = str(checkout.stat().st_uid)
+            owner = checkout_owner(checkout)
+            source = RepositoryIntakeContextSource(checkout, owner_uid=owner, fetch=read_main,
+                                                   read_git=read_git, trusted=trusted, clock=utcnow)
             policy = governance_digests(load_governance(release / "repository"))["governance_digest"]
+            check_ledger(db, source, base, policy)
             if check:
                 from getzilla_factory.github_intake_context import _checkout
-                _checkout(checkout, base, checkout.stat().st_uid, read_git)
+                _checkout(checkout, base, owner, read_git)
                 schedule_guard(policy)
                 return 0
-            return main(scheduled=True, policy=policy)
+            return main(scheduled=True, policy=policy, source=source)
     except Exception:
         print('{"error":"intake_schedule_unavailable"}')
         return 2
 
 
-def main(*, clock=utcnow, scheduled=False, policy=None):
+def main(*, clock=utcnow, scheduled=False, policy=None, source=None):
     poller = None
     stop = Event()
     result = {"submitted": 0, "skipped": 0, "rejected": 0}
@@ -151,7 +182,7 @@ def main(*, clock=utcnow, scheduled=False, policy=None):
             worker = schedule_guard(policy)
         with GitHubIssuePoller(REPOSITORY, admission_state=Path(os.environ["FACTORY_INTAKE_LEDGER"]),
                                transport=PublicGitHubTransport(), packet_only=scheduled) as poller:
-            source = RepositoryIntakeContextSource(
+            source = source or RepositoryIntakeContextSource(
                 Path(os.environ["FACTORY_INTAKE_CHECKOUT"]), owner_uid=int(os.environ["FACTORY_INTAKE_OWNER_UID"]),
                 fetch=read_main, read_git=read_git, trusted=trusted, clock=clock,
             )
@@ -183,9 +214,13 @@ def main(*, clock=utcnow, scheduled=False, policy=None):
     return 1 if result["rejected"] else 0
 
 
+def cli(args):
+    if args in (["--scheduled"], ["--check"]):
+        return scheduled(check=args == ["--check"])
+    return 2 if args else main()
+
+
 if __name__ == "__main__":
     # Run with the release venv and -IB. Never import from the input checkout.
     sys.path.insert(0, str(Path(__file__).resolve().parents[1] / ".getzilla"))
-    if sys.argv[1:] in (["--scheduled"], ["--check"]):
-        raise SystemExit(scheduled(check=sys.argv[1] == "--check"))
-    raise SystemExit(2 if sys.argv[1:] else main())
+    raise SystemExit(cli(sys.argv[1:]))

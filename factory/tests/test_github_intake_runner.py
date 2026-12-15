@@ -110,6 +110,17 @@ class FactoryIntakeRunnerTests(unittest.TestCase):
         self.assertNotIn("test-only-operator-token", output.getvalue())
         return checkout, json.loads(output.getvalue())
 
+    def test_first_scheduled_scan_rejects_another_owner_event(self):
+        from getzilla_factory import packet_scope
+        self.issues = [feed.issue(number=857, title=packet_scope.TITLE, body=packet_scope.BODY)]
+        self.environment["FACTORY_PACKET_BASE"] = context.BASE
+        with patch.object(runner, "schedule_guard"):
+            for event in (feed.event(38921588844, at="2026-12-10T17:43:20Z"),
+                          feed.event(38921588843, at="2026-12-11T17:43:20Z")):
+                self.event = event
+                self.invoke(1, scheduled=True)
+        self.store.intake.assert_not_called()
+
     def test_scheduled_scan_checks_scope_and_authority_on_replay(self):
         from getzilla_factory import packet_scope
         self.issues.append(feed.issue(number=857, title=packet_scope.TITLE, body=packet_scope.BODY))
@@ -149,6 +160,17 @@ class FactoryIntakeRunnerTests(unittest.TestCase):
                 closing(sqlite3.connect(self.state)) as db:
             self.invoke(0, scheduled=True)
             saved, = db.execute("SELECT context FROM issue_admission").fetchone()
+            source = github_intake_context.RepositoryIntakeContextSource(
+                self.root, owner_uid=os.geteuid() + 1, fetch=self.fail, read_git=self.fail,
+                trusted=context.trusted, clock=lambda: self.now)
+            with patch.object(github_intake_context, "_checkout"):
+                runner.check_ledger(db, source, context.BASE, context.GOVERNANCE_DIGEST)
+                with db:
+                    db.execute("UPDATE issue_admission SET number=858")
+                with self.assertRaises(ValueError):
+                    runner.check_ledger(db, source, context.BASE, context.GOVERNANCE_DIGEST)
+                with db:
+                    db.execute("UPDATE issue_admission SET number=857")
             for section, key in (("governance", "governance_evidence_digest"),
                                  ("architecture", "architecture_evidence_digest"), ("limits", "max_events")):
                 body = json.loads(saved)

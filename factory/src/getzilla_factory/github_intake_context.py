@@ -180,6 +180,10 @@ class RepositoryIntakeContextSource:
         # A caller cannot pass a local commit that GitHub did not name.
         if self.verified_base(REPOSITORY) != exact_base_sha:
             raise _refused('exact base is not the head of main read from GitHub')
+        return self._local_context(projection, exact_base_sha)
+
+    def _local_context(self, projection: GitHubIssueProjection, exact_base_sha: str) -> IntakeContext:
+        """Rebuild the local evidence. Only build_context qualifies a new admission."""
         _checkout(self.root, exact_base_sha, self._owner_uid, self._read_git)
         try:
             try:

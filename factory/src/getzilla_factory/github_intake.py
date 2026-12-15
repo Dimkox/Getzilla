@@ -23,6 +23,7 @@ from .service import FactoryService, _GITHUB_ADMISSION_CONTEXT
 _REPOSITORY = re.compile(r"[A-Za-z0-9][A-Za-z0-9-]{0,38}/[A-Za-z0-9_.-]{1,100}")
 _TOKEN = re.compile(r"[A-Za-z0-9_-]+")
 _PAGE_SIZE = 100
+PACKET_LABEL = (38921588843, "2026-12-10T17:43:20Z")
 _MAX_PAGES = 10
 _OWNER = "dimkox"
 _OWNER_ID = 4_751_099
@@ -235,7 +236,7 @@ class GitHubIssuePoller:
             raise IssueRejected("ambiguous factory label order")
         if latest.action != "labeled" or not latest.by_owner:
             raise IssueRejected("factory label not applied by owner")
-        if self.packet_only and (latest.id, latest.created_at) != (38921588843, "2026-12-10T17:43:20Z"):
+        if self.packet_only and (latest.id, latest.created_at) != PACKET_LABEL:
             raise IssueRejected("packet label changed")
         return latest
 
