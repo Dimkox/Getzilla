@@ -97,3 +97,48 @@ class WorkerUnitInstallTests(unittest.TestCase):
         self.assertNotEqual(self.install_units().returncode, 0)
         self.assertFalse(self.boundary.exists())
         self.assertFalse((self.root / "reloaded").exists())
+
+    def test_packet_stage_preserves_the_prototype_and_can_be_reversed(self):
+        self.units.chmod(0o755)
+        target = self.root / "releases" / self.sha
+        client = target / "repository/factory/src/getzilla_factory/packet_client.py"
+        client.parent.mkdir(parents=True)
+        client.write_text("# fixture client\n")
+        (target / "RELEASE_SHA").write_text(self.sha + "\n")
+        (self.root / "current").symlink_to(target)
+        tool = self.root / "libexec"
+        self.script.write_text(self.script.read_text().replace("/usr/local/libexec", "$PWD/libexec"))
+        helper = self.root / "runuser"
+        helper.write_text('#!/bin/sh\n[ "$2" = getzilla-factory ] && [ "$7" = getzilla_factory.packet_install ]\n')
+        helper.chmod(0o700)
+        self.boundary.parent.mkdir(mode=0o755)
+        prototype = self.boundary.parent / "90-spike-dag.conf"
+        prototype.write_text("[Service]\nEnvironmentFile=/etc/getzilla-factory/worker-spike-dag.env\n")
+        before = prototype.read_bytes()
+        self.check_installed()
+        def stage(stage):
+            return subprocess.run(["bash", str(self.script), stage, self.sha], cwd=self.root,
+                                  env={"PATH": f"{self.root}:/usr/bin:/bin"}, capture_output=True, timeout=15)
+
+        systemctl = self.root / "systemctl"
+        original = systemctl.read_bytes()
+        systemctl.write_text("#!/bin/sh\nexit 1\n")
+        self.assertNotEqual(stage("packet-worker").returncode, 0)
+        selectors = (self.boundary.parent / "99-packet-worker.conf",
+                     self.units / "getzilla-factory.service.d/99-packet-worker.conf",
+                     self.units / "getzilla-packet.conf")
+        self.assertFalse(any(path.exists() for path in selectors))
+        systemctl.write_bytes(original)
+        installed = stage("packet-worker")
+        self.assertEqual(installed.returncode, 0, installed.stderr)
+        self.assertEqual(next(tool.iterdir()).read_bytes(), client.read_bytes())
+        selector = self.boundary.parent / "99-packet-worker.conf"
+        self.assertIn("EnvironmentFile=\n", selector.read_text())
+        self.assertIn("worker-profile-packet-v1.json", (self.units / "getzilla-packet.conf").read_text())
+        self.assertEqual(before, prototype.read_bytes())
+        self.assertEqual(stage("packet-worker").returncode, 0)
+        tool.rename(self.root / "missing-tools")
+        self.assertEqual(stage("packet-worker-off").returncode, 0)
+        self.assertFalse(selector.exists())
+        self.assertFalse(any(path.exists() for path in selectors))
+        self.assertEqual(before, prototype.read_bytes())

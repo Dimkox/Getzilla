@@ -641,6 +641,16 @@ class FactoryService:
         if self.execution_registry is None:
             raise ExecutionContractError("provider_ineligible")
         selected = self.execution_registry.resolve(selected, role=role.value)
+        from . import packet_client, packet_scope
+        packet_writer = selected.provider.adapter_id == packet_client.CLIENT
+        if packet_writer and type(getattr(self.store, "workflow_boundary", None)) is not packet_scope.PacketBoundary:
+            raise packet_scope.WorkflowRejected("packet-workflow-required")
+        if packet_writer and (workflow_candidate is None or workflow_candidate.node_key != packet_scope.NODE.node_key
+                              or selected.capability_policy.allowed_paths or role is not RunRole.WRITER
+                              or selected.prompt_template_digest != packet_scope.PROMPT_DIGEST
+                              or selected.provider.model_id != packet_client.MODEL
+                              or repositories != ("Dimkox/Getzilla",)):
+            raise ExecutionContractError("packet_workflow_required")
         lease_key = (
             canonical_digest({"command": idempotency_key, "phase": "execution_lease"})
             if idempotency_key is not None
@@ -666,6 +676,10 @@ class FactoryService:
                 {"workflow_candidate": workflow_candidate} if workflow_candidate is not None else {}
             ))
             selected_data = selected.to_dict()
+            if packet_writer:
+                context = self.workflow_context(grant, actor=actor)
+                selected_data["capability_policy"]["allowed_paths"] = packet_scope.bind(
+                    material, workflow_candidate, grant, context)
             packet = TaskPacketV1.from_dict(
                 {
                     "contract_version": 1,

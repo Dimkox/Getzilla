@@ -32,6 +32,7 @@ from .contracts import canonical_digest
 from .execution_contracts import ExecutionSelectionV1, TaskPacketV1
 from .local_writer import LocalWriter, WriterStop, local_result_envelope
 from .model_writer import ModelProxyLock, ModelWriterError, ModelWriterProfile, local_model_writer
+from . import packet_client, packet_scope
 from .model_proxy import ModelProxyError, require_healthy_usage_journal, snapshot_usage_journal
 from .models import Actor, ExecutionGrant, ExecutionStage, FailureClass, LeaseGrant
 from .pricing import PriceTableV1, price_table_digest
@@ -160,6 +161,14 @@ def load_worker_profile(path: Path) -> WorkerProfile:
             model = ModelWriterProfile.from_dict(model_data)
         except (ValueError, TypeError, KeyError) as exc:
             raise LauncherError("worker_model_profile_invalid") from exc
+    if provider.adapter_id == packet_client.CLIENT or (model and model.client_id == packet_client.CLIENT):
+        digest = hashlib.sha256(Path(packet_client.__file__).read_bytes()).hexdigest()
+        if (model is None or model.client_id != packet_client.CLIENT or provider.adapter_id != packet_client.CLIENT
+                or model.model_id != packet_client.MODEL or provider.model_id != packet_client.MODEL
+                or provider.adapter_digest != digest or provider.native_digest != digest
+                or selection.prompt_template_digest != packet_scope.PROMPT_DIGEST
+                or selection.capability_policy.allowed_paths or roles != ("writer",)):
+            raise LauncherError("worker_packet_template_invalid")
     # The conformance states exactly the profile that the operator holds; nothing is observed at run time.
     conformance = AdapterConformance(
         provider_id=provider.provider_id,

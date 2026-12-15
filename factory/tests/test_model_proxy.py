@@ -134,7 +134,7 @@ class TemporaryRoot(unittest.TestCase):
     def proxy(self, *, socket_path, key=None, upstream, client=None,
               allowed=("POST /v1/chat/completions",), **changes):
         parts = {"socket_path": socket_path, "key_file": key or self.key_file(), "upstream_url": upstream,
-                 "allowed": allowed}
+                 "allowed": allowed, "client": client}
         parts.update(changes)
         return ModelProxy(**parts)
 
@@ -327,6 +327,30 @@ class ProxyServeTests(TemporaryRoot):
         self.addCleanup(stop.set)
         self.addCleanup(thread.join, 5)
         return stop
+
+    def test_packet_client_uses_the_installed_loopback_upstream_over_the_unix_proxy(self):
+        from unittest.mock import MagicMock
+        from getzilla_factory import packet_client
+
+        client = MagicMock(spec=["stream"])
+        response = client.stream.return_value.__enter__.return_value
+        response.status_code, response.reason_phrase = 200, "OK"
+        response.iter_bytes.return_value = [b'{"usage":{"prompt_tokens":2,"completion_tokens":1}}']
+        response.headers.multi_items.return_value = [("content-type", "application/json")]
+        with mock_patch("getzilla_factory.model_proxy.httpx.Client", side_effect=AssertionError("network forbidden")):
+            proxy = self.proxy(socket_path=self.socket_path, upstream="http://127.0.0.1:18791",
+                               allowed=("POST /chat/completions",), client=client)
+            self.assertIs(proxy._client, client)
+            stop = self.start_proxy(proxy)
+            try:
+                with mock_patch.object(packet_client, "PROXY", str(self.socket_path)):
+                    packet_client.request("test", {"example.txt": "fixture"})
+                client.stream.assert_called_once()
+                self.assertEqual(client.stream.call_args.args, ("POST", "/chat/completions"))
+                body = json.loads(client.stream.call_args.kwargs["content"])
+                self.assertEqual(body["model"], "recursive/flint-v1.1:free")
+            finally:
+                stop.set()
 
     def test_one_request_reaches_only_the_allowed_host_and_the_key_stays_with_the_proxy(self):
         self.start_proxy(self.proxy(socket_path=self.socket_path, upstream=f"http://{self.upstream.authority}"))

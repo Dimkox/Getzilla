@@ -177,7 +177,11 @@ class LocalWriter:
         if self.confine is not None:
             from .writer_confine import WriterSpec
 
-            command = self.confine.command(WriterSpec(self.repository, workspace, run / 'home')) + command
+            spec = WriterSpec(self.repository, workspace, run / 'home', checking=phase != 'writer')
+            if phase == 'writer' and getattr(self.confine, 'packet_only', False):
+                spec = WriterSpec(self.repository, workspace, run / 'home',
+                                  packet_files=tuple(packet.capability_policy.allowed_paths))
+            command = self.confine.command(spec) + command
         environment = {name: os.environ[name] for name in packet.capability_policy.environment_names
                        if name in {'PATH', 'LANG', 'LC_ALL', 'TZ'} and name in os.environ}
         environment.update(PATH=environment.get('PATH', os.defpath), HOME=str(run / 'home'),
@@ -363,7 +367,18 @@ class LocalWriter:
                 status = 'scope_violation'
             diff = self._git(workspace, 'diff', '--cached', '--binary', expected)
             if len(diff) > packet.limits.max_output_bytes:
-                raise ValueError('result patch exceeds output budget')
+                if not getattr(self.confine, 'packet_only', False):
+                    raise ValueError('result patch exceeds output budget')
+                # Return a rejected run through normal proxy accounting. Publish no patch or commit.
+                # Restore only the packet files in the new detached workspace, never the source checkout.
+                if not allowed or any(name and name not in allowed for name in names):
+                    raise ValueError('rejected patch outside packet')
+                self._git(workspace, '--literal-pathspecs', 'restore', '--source=' + expected,
+                          '--staged', '--worktree', '--', *allowed)
+                if self._git(workspace, 'status', '--porcelain'):
+                    raise ValueError('dirty workspace after packet rejection')
+                status = 'patch_limit_exceeded'
+                diff = b''
             fd = os.open(patch, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
             with os.fdopen(fd, 'wb') as target:
                 target.write(diff)
