@@ -5,6 +5,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import sqlite3
 import subprocess
 import sys
 import tempfile
@@ -46,8 +47,7 @@ class PublicationTests(unittest.TestCase):
         self.path.write_bytes(b"after\n")
         self.metadata = dict(task_id=TASK, run_id=RUN, model=MODEL, base=self.base, head=self.commit(),
                              max_output_bytes=100000)
-        diff = self.git("diff", "--no-ext-diff", "--no-textconv", "--full-index", "--binary", self.base, "HEAD")
-        self.metadata["diff_sha256"] = hashlib.sha256((diff + "\n").encode()).hexdigest()
+        self.metadata["diff_sha256"] = self.digest()
         self.remote = Mock(spec=publish.Operator)
         self.remote.clone.side_effect = self.clone
         self.remote.branch.return_value = None
@@ -74,8 +74,13 @@ class PublicationTests(unittest.TestCase):
         self.git("clone", "--no-local", "--single-branch", "--no-checkout", "--branch", "main",
                  str(self.repo), str(path))
 
-    def create_ref(self, repo, branch, manifest):
-        self.remote.branch.return_value = manifest["head"]
+    def create_ref(self, branch, head):
+        self.remote.branch.return_value = head
+
+    def digest(self):
+        diff = export.git(self.repo, "diff", "--no-ext-diff", "--no-textconv", "--full-index",
+                          "--binary", self.base, "HEAD")
+        return hashlib.sha256(diff).hexdigest()
 
     def export(self):
         export.export_result(self.repo, self.outbox, self.metadata)
@@ -115,7 +120,9 @@ class PublicationTests(unittest.TestCase):
         created = {"ref": "refs/heads/" + BRANCH, "object": {"sha": head}}
         responses = [{"sha": blob}, {"sha": tree}, {"sha": head}, created]
         with patch.object(publish.api, "gh_api", side_effect=responses) as api:
-            publish.Operator().create_ref(self.repo, BRANCH, manifest)
+            operator = publish.Operator()
+            operator.stage_objects(self.repo, manifest)
+            operator.create_ref(BRANCH, head)
         requests = [item.args for item in api.call_args_list]
         self.assertEqual([args[:2] for args in requests], [
             ("repos/Dimkox/Getzilla/git/" + path, "POST") for path in ("blobs", "trees", "commits", "refs")])
@@ -132,8 +139,37 @@ class PublicationTests(unittest.TestCase):
         self.assertEqual(requests[3][2], {"ref": created["ref"], "sha": head})
         with patch.object(publish.api, "gh_api", side_effect=responses[:2] + [{"sha": "a" * 40}]) as api:
             with self.assertRaisesRegex(ValueError, "commit mismatch"):
-                publish.Operator().create_ref(self.repo, BRANCH, manifest)
+                operator.stage_objects(self.repo, manifest)
             self.assertEqual(api.call_count, 3)
+
+    def test_select_only_released_completed_writer(self):
+        cursor = Mock()
+        cursor.fetchall.return_value = []
+        export.selected(cursor)
+        sql, params = cursor.execute.call_args.args
+        # Evaluate the selector itself with SQLite equivalents for PostgreSQL schema, binds and functions.
+        query = sql.replace("factory.", "").replace("%s", "?")
+        db = sqlite3.connect(":memory:")
+        self.addCleanup(db.close)
+        db.create_function("current_database", 0, lambda: "factory_lab")
+        db.create_function("current_setting", 1, lambda key: "on" if key == "transaction_read_only" else "off")
+        db.create_function("execution_result_for_run", 2, lambda task, run: run)
+        db.execute("""CREATE TABLE tasks AS SELECT ? task_id, 1 intent_id, 'Dimkox/Getzilla' repository_id,
+                   'github_issue_projection' source_type, 'dimkox/getzilla/issues/857' source_id,
+                   2 generation, 'ready_for_human' state, 0 accounting_blocked, NULL current_run_id,
+                   'digest' packet_digest, 100000 output_limit_bytes""", (TASK,))
+        db.execute("""CREATE TABLE accepted_intents AS SELECT intent_id, repository_id, source_id, source_type,
+                   ? source_digest, packet_digest intent_digest, ? exact_base_sha FROM tasks""",
+                   (export.packet_scope.SOURCE, self.base))
+        db.execute("CREATE TABLE runs(task_id, run_id, role, state, released_at)")
+        for role, state, released, eligible in (("writer", "completed", 1, True),
+                                                ("reviewer", "completed", 1, False),
+                                                ("writer", "failed", 1, False),
+                                                ("writer", "completed", None, False)):
+            with self.subTest(role=role, state=state, released=released):
+                db.execute("DELETE FROM runs")
+                db.execute("INSERT INTO runs VALUES (?, ?, ?, ?, ?)", (TASK, RUN, role, state, released))
+                self.assertEqual(bool(db.execute(query, params).fetchall()), eligible)
 
     def test_select_requires_completed_packet_and_actual_free_model(self):
         cursor = Mock()
@@ -192,6 +228,7 @@ class PublicationTests(unittest.TestCase):
                     path = self.path if kind == "binary" else self.repo / (kind + ".txt")
                     path.write_bytes(b"changed\0" if kind == "binary" else b"changed")
                 self.metadata["head"] = self.commit()
+                self.metadata["diff_sha256"] = self.digest()
                 with self.assertRaises(ValueError):
                     self.export()
                 self.assertFalse((self.outbox / RUN).exists())
@@ -239,8 +276,29 @@ class PublicationTests(unittest.TestCase):
         self.remote.branch.return_value = self.metadata["head"]
         with self.assertRaises(ValueError):
             self.publish()
+        self.remote.stage_objects.assert_not_called()
         self.remote.create_ref.assert_not_called()
         self.remote.open_pr.assert_not_called()
+
+    def test_upload_failure_does_not_consume_creation_intent(self):
+        self.export()
+        self.remote.stage_objects.side_effect = [TimeoutError, None]
+        with self.assertRaises(TimeoutError):
+            self.publish()
+        self.remote.create_ref.assert_not_called()
+        self.publish()
+        self.publish()
+        self.assertEqual(self.remote.stage_objects.call_count, 2)
+        self.remote.create_ref.assert_called_once_with(BRANCH, self.metadata["head"])
+        self.remote.open_pr.assert_called_once()
+        self.remote.request.assert_called_once()
+
+    def test_branch_created_during_upload_prevents_creation(self):
+        self.export()
+        self.remote.branch.side_effect = [None, self.metadata["head"]]
+        with self.assertRaises(ValueError):
+            self.publish()
+        self.remote.create_ref.assert_not_called()
 
     def test_changed_pr_head_prevents_review_request(self):
         self.export()
@@ -251,7 +309,7 @@ class PublicationTests(unittest.TestCase):
 
     def test_changed_branch_prevents_opening_pr(self):
         self.export()
-        self.remote.branch.side_effect = [None, "0" * 40]
+        self.remote.branch.side_effect = [None, None, "0" * 40]
         with self.assertRaises(ValueError):
             self.publish()
         self.remote.open_pr.assert_not_called()
@@ -261,6 +319,10 @@ class PublicationTests(unittest.TestCase):
         self.remote.create_ref.side_effect = TimeoutError
         with self.assertRaises(TimeoutError):
             self.publish()
+        with self.assertRaisesRegex(ValueError, "uncertain branch creation"):
+            self.publish()
+        self.remote.stage_objects.assert_called_once()
+        self.remote.create_ref.assert_called_once()
         self.remote.branch.return_value = self.metadata["head"]
         self.remote.open_pr.side_effect = TimeoutError
         with self.assertRaises(TimeoutError):
@@ -269,6 +331,9 @@ class PublicationTests(unittest.TestCase):
         self.remote.request.side_effect = TimeoutError
         with self.assertRaises(TimeoutError):
             self.publish()
+        with self.assertRaisesRegex(ValueError, "uncertain review request"):
+            self.publish()
+        self.remote.request.assert_called_once()
         self.remote.requested.return_value = True
         self.publish()
         for method in (self.remote.create_ref, self.remote.open_pr, self.remote.request):

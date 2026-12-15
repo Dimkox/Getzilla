@@ -76,7 +76,8 @@ class Operator:
         refs = api.gh_api(GITHUB + "git/matching-refs/heads/" + name)
         return next((r["object"]["sha"] for r in refs if r["ref"] == "refs/heads/" + name), None)
 
-    def create_ref(self, repo, name, manifest):
+    def stage_objects(self, repo, manifest):
+        """Only upload immutable Git objects, identified and checked by their SHA."""
         commit = _commit(repo, manifest)
         head = manifest["head"]
         entries = []
@@ -91,6 +92,8 @@ class Operator:
         require(tree["sha"] == commit["tree"], "tree mismatch")
         saved = api.gh_api(GITHUB + "git/commits", "POST", commit)
         require(saved["sha"] == head, "commit mismatch")
+
+    def create_ref(self, name, head):
         ref = "refs/heads/" + name
         created = api.gh_api(GITHUB + "git/refs", "POST", dict(ref=ref, sha=head))
         require(created["ref"] == ref and created["object"]["sha"] == head, "unexpected branch")
@@ -137,10 +140,13 @@ def deliver(repo, manifest, journal, entry, remote):
     branch = "factory/857-" + run[:8]
     title = f"Factory #857 task {manifest['task_id']} run {run} base {manifest['base']} model {manifest['model']}"
     body = title + "\n\nReview the generated landing section names."
-    if entry["stage"] == "new":
+    if entry["stage"] in ("new", "staging"):
         require(remote.branch(branch) is None and remote.pr(branch) is None, "branch or pull already exists")
+        record("staging")
+        remote.stage_objects(repo, manifest)
+        require(remote.branch(branch) is None, "branch already exists")
         record("creating_ref")
-        remote.create_ref(repo, branch, manifest)
+        remote.create_ref(branch, head)
         record("ref_created")
     if entry["stage"] == "creating_ref":
         require(remote.branch(branch) == head, "uncertain branch creation")
