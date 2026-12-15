@@ -266,8 +266,6 @@ class FactoryService:
                 if authorize is not None and authorize() != actor:
                     raise AuthorizationError("claw lab operator changed")
                 self.intake(intake, actor=actor, now=checked_clock())
-                if authorize is not None:
-                    observe("github_issue_submitted")
 
         poller.run(Delivery(), actor=actor, prepare=prepare, observe=observe,
                    clock=checked_clock, stop=stop, interval_seconds=interval_seconds,

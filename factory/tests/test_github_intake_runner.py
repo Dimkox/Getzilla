@@ -35,6 +35,7 @@ class FactoryIntakeRunnerTests(unittest.TestCase):
         self.operator = dict(actor_id="claw-operator", kind="operator", scopes=["task:read", "task:submit"],
                              repositories=["Dimkox/Getzilla", "owner/repository"], token_file=str(key))
         self.save_actor()
+        self.now = NOW
         self.store = Mock()
         self.requests = []
         self.issues = [feed.issue()]
@@ -103,7 +104,7 @@ class FactoryIntakeRunnerTests(unittest.TestCase):
             patch.object(github_transport.subprocess, 'run', side_effect=self.respond),
             redirect_stdout(output),
         ):
-            status = runner.main(clock=lambda: NOW)
+            status = runner.main(clock=lambda: self.now)
         self.assertEqual(status, expected, output.getvalue())
         self.assertNotIn("test-only-operator-token", output.getvalue())
         return checkout, json.loads(output.getvalue())
@@ -190,11 +191,26 @@ class FactoryIntakeRunnerTests(unittest.TestCase):
                 self.assertEqual(checkout.call_count, expected_builds)
         self.store.intake.assert_not_called()
 
+    def test_expiry_after_pin_prevents_first_delivery_and_replay(self):
+        original = runner.GitHubIssuePoller._deliver
+
+        def expire(poller, *args):
+            self.now = NOW.replace(year=2027)
+            return original(poller, *args)
+
+        with patch.object(runner.GitHubIssuePoller, "_deliver", expire):
+            for expected_builds in (2, 0):
+                self.now = NOW
+                checkout, _ = self.invoke(2)
+                self.assertEqual(checkout.call_count, expected_builds)
+        self.store.intake.assert_not_called()
+
     def test_partial_submission_count_survives_second_store_error(self):
-        self.issues.append(feed.issue(number=43))
+        self.issues.extend([feed.issue(number=43), feed.issue(number=44, user={"login": "other"})])
         self.store.intake.side_effect = [None, RuntimeError("test-only-operator-token")]
         _, counts = self.invoke(2)
         self.assertEqual(counts["submitted"], 1)
+        self.assertEqual(counts["skipped"], 1)
         self.assertEqual(self.store.intake.call_count, 2)
 
     def test_ledger_must_be_private(self):

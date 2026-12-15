@@ -11,7 +11,6 @@ import json
 import os
 import re
 import stat
-import subprocess
 from dataclasses import asdict
 from datetime import datetime, timezone
 from pathlib import Path
@@ -29,9 +28,6 @@ PLANNING_MARKER = 'planning-on-exact-base'
 MAX_ANSWER_BYTES = 65536
 _ORIGIN = re.compile(r'(?:https://github\.com/|git@github\.com:)Dimkox/Getzilla(?:\.git)?/?', re.IGNORECASE)
 MAX_CHECKOUT_ENTRIES = 250000
-_GIT_ENVIRONMENT = {'PATH': '/usr/bin:/bin', 'LC_ALL': 'C', 'GIT_NO_REPLACE_OBJECTS': '1',
-                    'GIT_CONFIG_GLOBAL': '/dev/null', 'GIT_CONFIG_SYSTEM': '/dev/null',
-                    'GIT_TERMINAL_PROMPT': '0', 'HOME': '/nonexistent'}
 
 
 def _refused(message: str) -> IssueRejected:
@@ -39,19 +35,18 @@ def _refused(message: str) -> IssueRejected:
 
 
 def _git(root: Path, *arguments: str) -> str:
+    # The installed read view copies only inert metadata. Never pass the clone's config to Git.
     try:
-        # The clone belongs to another account: Git refuses it without this protected exception.
-        # safe.directory admits the configuration of the clone; fsmonitor would let that
-        # configuration run a command under the worker, so it stays off.
-        done = subprocess.run(['git', '-c', 'safe.directory=' + os.fspath(root.absolute()),
-                               '-c', 'core.fsmonitor=false', *arguments], cwd=root,
-                              env=_GIT_ENVIRONMENT, capture_output=True,
-                              text=True, timeout=30, check=False)
-    except (OSError, subprocess.SubprocessError) as exc:
+        from getzilla.architecture_diff import run_git_read
+
+        code, output, _ = run_git_read(root, list(arguments), timeout=30)
+        if code:
+            raise _refused('trusted checkout does not answer a required Git question')
+        return output.decode('utf-8').removesuffix('\n')
+    except IssueRejected:
+        raise
+    except Exception as exc:
         raise _refused('trusted checkout is unreadable') from exc
-    if done.returncode:
-        raise _refused('trusted checkout does not answer a required Git question')
-    return done.stdout.strip()
 
 
 def _writable_by_worker(info: os.stat_result) -> bool:
@@ -123,12 +118,12 @@ def _checkout(root: Path, base: str, owner_uid: int) -> None:
             raise _refused('trusted checkout must not use object alternates')
     except OSError as exc:
         raise _refused('trusted checkout is unreadable') from exc
-    if not _ORIGIN.fullmatch(_git(root, 'remote', 'get-url', 'origin')):
+    if not _ORIGIN.fullmatch(_git(root, 'config', '--get-all', 'remote.origin.url')):
         raise _refused('trusted checkout origin is not Dimkox/Getzilla')
     _git(root, 'cat-file', '-e', base + '^{commit}')
     if _git(root, 'rev-parse', 'HEAD') != base:
         raise _refused('trusted checkout is not at the verified base')
-    if _git(root, 'status', '--porcelain'):
+    if _git(root, 'status', '--porcelain', '--untracked-files=all'):
         raise _refused('trusted checkout is not clean')
     replaced = _git(root, 'rev-parse', base + '^{commit}')
     if replaced != base:

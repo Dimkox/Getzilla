@@ -33,13 +33,11 @@ def utcnow():
 
 
 def main(*, clock=utcnow):
+    poller = None
     stop = Event()
     result = {"submitted": 0, "skipped": 0, "rejected": 0}
 
     def observe(event):
-        if event == "github_issue_submitted":
-            result["submitted"] += 1
-            return
         if isinstance(event, GitHubPollResult):
             result.update(submitted=event.submitted, skipped=event.skipped)
         else:
@@ -57,6 +55,8 @@ def main(*, clock=utcnow):
             run_installed(poller, source=source, observe=observe, clock=clock, stop=stop)
     except Exception:
         # Never log a driver exception, connection string, credential path or GitHub body.
+        if poller is not None:
+            result.update(submitted=poller.progress.submitted, skipped=poller.progress.skipped)
         print(json.dumps({**result, "error": "factory_intake_unavailable"}))
         return 2
     print(json.dumps(result, sort_keys=True))
