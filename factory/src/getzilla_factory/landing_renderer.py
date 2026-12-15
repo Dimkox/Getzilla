@@ -298,8 +298,8 @@ def _render_main(spec: StaticLandingSpecV1, repairs: tuple[str, ...]) -> str:
             raise LandingRenderError("cta_path") from exc
         lines.extend(
             [
-                f'    <section class="l5-section" id="section-{index}">',
-                f"      <h2>{html.escape(section.heading)}</h2>",
+                f'    <section class="l5-section" id="section-{index}" aria-labelledby="section-{index}-title">',
+                f'      <h2 id="section-{index}-title">{html.escape(section.heading)}</h2>',
             ]
         )
         if section.body:
