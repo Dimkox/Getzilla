@@ -9,6 +9,7 @@
 #   clone SHA          /var/lib/getzilla-factory/repo: the own clone of the worker, detached at SHA
 #   env                /etc/getzilla-factory: passwords, environment files, actor tokens
 #   bootstrap DB       migrations and the logins of database DB (factory_lab or factory_t03)
+#   intake SHA | intake-off SHA   install disabled intake units or remove them after stopping
 #   units SHA          system units of the server and the worker from the templates of release SHA
 #   packet-worker SHA | packet-worker-off SHA   select the ordinary packet writer or restore prior unit settings
 #   start|stop|status|restart
@@ -333,6 +334,23 @@ FACTORY_SEMANTIC_ADJUDICATOR_PASSWORD=$(cat "$etc/adjudicator.password")"
       done
     fi
     systemctl daemon-reload
+    ;;
+
+  intake|intake-off)
+    sha=${2:?exact commit}
+    [[ "$sha" =~ ^[0-9a-f]{40}$ ]]
+    target=$release_root/releases/$sha
+    [[ $(readlink -f "$release_root/current") == "$target" && $(cat "$target/RELEASE_SHA") == "$sha" ]]
+    installer=$target/repository/factory/runtime/intake_units.py
+    [[ -f $installer ]]
+    action=remove
+    if [[ $1 == intake ]]; then
+      action=install
+      if ! getent passwd getzilla-intake-sync >/dev/null; then
+        useradd --system --no-create-home --home-dir /nonexistent --shell /usr/sbin/nologin getzilla-intake-sync
+      fi
+    fi
+    /usr/bin/python3 -ISB "$installer" "$action"
     ;;
 
   units)

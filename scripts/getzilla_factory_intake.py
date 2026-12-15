@@ -135,12 +135,29 @@ def check_ledger(db, source, base, policy):
         raise ValueError("unexpected ledger context")
 
 
+def scheduled_actors():
+    from getzilla_factory.settings import read_private_file
+    directory = Path(os.environ["CREDENTIALS_DIRECTORY"])
+    path = directory / "actors"
+    if (directory != Path("/run/credentials/getzilla-factory-intake.service")
+            or path.resolve(strict=True) != path or not path.is_file()
+            or not os.statvfs(path).f_flag & os.ST_RDONLY):
+        raise ValueError("missing systemd credential")
+    with path.open("rb") as stream:
+        snapshot = stream.read(65_537)
+    source = Path(os.environ["FACTORY_ACTORS_FILE"])
+    if (source != Path("/etc/getzilla-factory/actors.json") or not snapshot
+            or snapshot != read_private_file(source, 65_536, single_link=True)):
+        raise ValueError("actor configuration changed")
+    return snapshot
+
+
 def scheduled(*, check=False):
     from getzilla_factory.contracts import HEX40
-    from getzilla_factory.intake_clone import STATE
+    from getzilla_factory.intake_clone import STATE, sync_uid
     from getzilla.governance import governance_digests, load_governance
     try:
-        allowed = {"FACTORY_INTAKE_LEDGER", "FACTORY_PACKET_BASE",
+        allowed = {"FACTORY_INTAKE_OWNER_UID", "FACTORY_INTAKE_LEDGER", "FACTORY_PACKET_BASE",
                    "FACTORY_ACTORS_FILE", "FACTORY_SOCKET_PATH", "FACTORY_DATABASE_URL"}
         if any(key.startswith("FACTORY_") and key not in allowed for key in os.environ):
             raise ValueError("unexpected Factory setting")
@@ -154,7 +171,10 @@ def scheduled(*, check=False):
                     or (release / "RELEASE_SHA").read_text().strip() != base
                     or not os.statvfs(checkout).f_flag & os.ST_RDONLY or checkout.resolve() != checkout):
                 raise ValueError("release or checkout mismatch")
-            owner = os.geteuid()
+            owner = int(os.environ["FACTORY_INTAKE_OWNER_UID"])
+            if owner != sync_uid() or owner == os.geteuid():
+                raise ValueError("untrusted sync uid")
+            actors = scheduled_actors()
             source = RepositoryIntakeContextSource(checkout, owner_uid=owner, fetch=read_main,
                                                    read_git=read_git, trusted=trusted, clock=utcnow)
             policy = governance_digests(load_governance(release / "repository"))["governance_digest"]
@@ -166,13 +186,13 @@ def scheduled(*, check=False):
                 _checkout(checkout, base, owner, read_git)
                 schedule_guard(policy)
                 return 0
-            return main(scheduled=True, policy=policy, source=source)
+            return main(scheduled=True, policy=policy, source=source, actors=actors)
     except Exception:
         print('{"error":"intake_schedule_unavailable"}')
         return 2
 
 
-def main(*, clock=utcnow, scheduled=False, policy=None, source=None):
+def main(*, clock=utcnow, scheduled=False, policy=None, source=None, actors=None):
     poller = None
     stop = Event()
     result = {"submitted": 0, "skipped": 0, "rejected": 0}
@@ -211,7 +231,7 @@ def main(*, clock=utcnow, scheduled=False, policy=None, source=None):
                         raise IssueRejected("packet worker changed")
 
                 poller.before_delivery = validate
-            run_installed(poller, source=source, observe=observe, clock=clock, stop=stop)
+            run_installed(poller, actor_snapshot=actors, source=source, observe=observe, clock=clock, stop=stop)
     except Exception:
         # Never log a driver exception, connection string, credential path or GitHub body.
         if poller is not None:

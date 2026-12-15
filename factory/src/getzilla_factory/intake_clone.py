@@ -1,4 +1,4 @@
-"""Prepare one private, anonymous GitHub checkout before the read-only poll."""
+"""Prepare one anonymous GitHub checkout before the read-only poll."""
 import fcntl
 import os
 from pathlib import Path
@@ -11,18 +11,26 @@ from .contracts import HEX40
 from .github_intake_context import main_sha
 from .github_transport import read_public
 
-STATE = Path("/var/lib/getzilla-factory/.local/state/getzilla-intake")
+STATE = Path("/var/lib/getzilla-intake-sync")
 URL = "https://github.com/Dimkox/Getzilla.git"
 _CONFIG = ('[core]\n\trepositoryformatversion = 0\n\tfilemode = true\n\tbare = false\n'
            '[remote "origin"]\n\turl = ' + URL + '\n').encode()
 
 
+def sync_uid():
+    import pwd
+    account = pwd.getpwnam("getzilla-intake-sync")
+    if (account.pw_uid <= 0 or account.pw_uid == pwd.getpwnam("getzilla-factory").pw_uid
+            or account.pw_shell != "/usr/sbin/nologin"):
+        raise ValueError("invalid checkout account")
+    return account.pw_uid
+
+
 def check_state(state):
     info = state.stat()
-    if (os.geteuid() != 994 or info.st_uid != 994 or not stat.S_ISDIR(info.st_mode)
-            or stat.S_IMODE(info.st_mode) != 0o700 or state.resolve() != state
-            or Path("/proc/self/uid_map").read_text().split() != ["994", "994", "1"]):
-        raise ValueError("private service state required")
+    if (info.st_uid != sync_uid() or not stat.S_ISDIR(info.st_mode)
+            or stat.S_IMODE(info.st_mode) != 0o755 or state.resolve() != state):
+        raise ValueError("separate sync state required")
     # Check the effective view before either unit makes a network request.
     try:
         Path("/home/pall").lstat()
@@ -59,7 +67,7 @@ def _git(root, *args):
 
 def _validate(root):
     # A previous scan must not supply configuration, redirects or an alternate object store.
-    if root.resolve() != root or stat.S_IMODE(root.stat().st_mode) != 0o700:
+    if root.resolve() != root or stat.S_IMODE(root.stat().st_mode) != 0o755:
         raise ValueError("unsafe clone")
     pending = [root]
     while pending:
@@ -104,7 +112,7 @@ def prepare(state, base):
         return
     with tempfile.TemporaryDirectory(dir=state) as folder:
         stage = Path(folder) / "clone"
-        stage.mkdir(mode=0o700)
+        stage.mkdir(mode=0o755)
         _git(stage, "init", "--template=", "-q")
         (stage / ".git/config").write_bytes(_CONFIG)
         (stage / ".git/info").mkdir(exist_ok=True)
@@ -114,7 +122,7 @@ def prepare(state, base):
 
 def main():
     try:
-        if os.environ.get("STATE_DIRECTORY") != str(STATE):
+        if os.geteuid() != sync_uid() or os.environ.get("STATE_DIRECTORY") != str(STATE):
             raise ValueError("unexpected state directory")
         check_state(STATE)
         fd = os.open(STATE, os.O_DIRECTORY | os.O_NOFOLLOW)
@@ -128,7 +136,7 @@ def main():
         finally:
             os.close(fd)
     except Exception:
-        print("private checkout unavailable", file=sys.stderr)
+        print("checkout unavailable", file=sys.stderr)
         return 2
     return 0
 

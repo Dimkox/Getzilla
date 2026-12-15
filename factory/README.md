@@ -78,38 +78,33 @@ The local `run-worker` command accepts a worker supplied by a trusted Python lau
 ## Enable the hourly intake for issue 857
 
 Use the approved main commit for the release, the worker clone and the intake
-clone. Back up the release link, units, user settings and private intake state
-before each change. Keep the timer disabled during installation.
+clone. Back up the release link, units and private admission ledger.
+Keep the timer disabled during installation.
 
 1. Use `gf_deploy.sh` to install the release, units and `packet-worker` profile.
    Restart the server and worker. Verify bubblewrap and the approved free model.
-2. Use the private state of `getzilla-factory` (UID 994). Keep the user namespace
-   mapping `994 994 1`. Both units hide home directories. Only the fetch unit
-   writes to `~getzilla-factory/.local/state/getzilla-intake/clone` (0700).
-   Each run fetches public main over HTTPS without credentials. It verifies
-   the commit against GitHub and the release before detaching HEAD. The intake
-   unit mounts this clone read-only. A failed fetch blocks polling.
-3. Use the approved user manager for `getzilla-factory`. Check linger and the
-   user masks. As this user, run the release Python with
-   `-IB factory/runtime/intake_units.py install` from the release repository.
-   Run `systemctl --user daemon-reload`. Keep the private admission ledger across
-   upgrades. Restore a missing ledger from backup. The database refuses a new
-   generation of issue 857 even if a restored ledger lacks the original record.
+2. Run `gf_deploy.sh intake SHA` as root. The installer creates the
+   `getzilla-intake-sync` system account without login if absent. The sync
+   service fetches public main anonymously into `/var/lib/getzilla-intake-sync/clone`.
+   It checks the SHA against GitHub and the release and detaches HEAD.
+   The poller runs as `getzilla-factory` with the checkout mounted read-only.
+   Both services hide home directories.
+3. Check that the timer is disabled. A root service validates ownership,
+   mode and link count of `actors.json` before systemd loads the snapshot.
+   The poller rejects a changed configuration. Keep the private ledger in
+   `/var/lib/getzilla-factory/intake`. Restore missing state from backup.
 4. Wait for the same worker to run for more than ten minutes. Verify the
-   current `claw-lab-dev` policy in `factory_lab`. After merge, start
-   `systemctl --user start getzilla-factory-intake.service` once. The service
-   runs `--check` before the scheduled command. Require exit 0 from both
-   units. Verify the task in Factory before enabling the timer.
-5. Run `systemctl --user enable --now getzilla-factory-intake.timer`. Check the
-   first service result and the task identity. A scan can report a submission
-   when it replays the same request. Check the stored task count separately.
+   current `claw-lab-dev` policy in `factory_lab`. After merge, run
+   `systemctl start getzilla-factory-intake.service` once. Require exit 0.
+   Check the reported JSON and the task in Factory before enabling the timer.
+5. Run `systemctl enable --now getzilla-factory-intake.timer`. Check the
+   first hourly result and the stored task count. A submission can be a replay.
 
-On failure, disable and stop the user timer. Stop the intake service.
-Preserve the latest ledger. Check the stored task and use the matching ledger
-backup when you restore a release. Use `intake_units.py remove` for newly installed
-units. Restore the saved units and release. Reload the managers and verify
-the previous services. Restore only user masks and linger changed in this
-operation. Check existing work before resuming.
+On failure, disable and stop the timer. Stop the intake and sync services.
+Run `gf_deploy.sh intake-off SHA` before restoring the previous release.
+Preserve the ledger, checkout and sync account for reuse. Restore the saved
+units and release. Reload the system manager and verify the previous services.
+Check existing work before resuming.
 
 ## Local API and CLI
 

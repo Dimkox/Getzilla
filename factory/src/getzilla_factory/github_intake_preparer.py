@@ -53,11 +53,11 @@ def _authorized_operator(resolve_actor: Callable[[], Actor]) -> Actor:
     return Actor(actor.actor_id, actor.kind, frozenset({_SUBMIT}), frozenset({_REPOSITORY}))
 
 
-def installed_actor_resolver(actors_file: Path, credential_file: Path) -> Callable[[], Actor]:
+def installed_actor_resolver(actors_file: Path, credential_file: Path, *, snapshot=None) -> Callable[[], Actor]:
     """Reauthenticate the installed operator before every admission or replay."""
     def authenticate() -> Actor:
         try:
-            authenticator = Authenticator(load_actors(actors_file))
+            authenticator = Authenticator(load_actors(actors_file, snapshot=snapshot))
             credential = read_token_file(credential_file)
             return authenticator.authenticate(f"Bearer {credential}", _SUBMIT)
         except (HTTPException, ServerError, SettingsError) as exc:
@@ -113,11 +113,11 @@ def run(service, poller, *, resolve_actor, source, observe, clock, stop, interva
     )
 
 
-def run_installed(poller, *, source, observe, clock, stop) -> None:
+def run_installed(poller, *, actor_snapshot=None, source, observe, clock, stop) -> None:
     """Keep the installed credentials inside Factory. Only the restricted actor reaches the poller."""
     settings = FactorySettings.from_environment()
     actors = settings.actors_file
-    resolve = installed_actor_resolver(actors, actors.parent / "tokens/operator.token")
+    resolve = installed_actor_resolver(actors, actors.parent / "tokens/operator.token", snapshot=actor_snapshot)
     service = FactoryService(PostgresFactoryStore(settings.database_url))
     run(service, poller, resolve_actor=resolve, source=source, observe=observe, clock=clock,
         stop=stop, interval_seconds=1)

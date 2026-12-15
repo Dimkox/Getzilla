@@ -63,16 +63,6 @@ def _writable_by_worker(info: os.stat_result) -> bool:
             or bool(mode & stat.S_IWGRP) and (info.st_gid == os.getegid() or info.st_gid in groups))
 
 
-def _read_only_mount(path):
-    return bool(os.statvfs(path).f_flag & os.ST_RDONLY)
-
-
-def _private_clone(root):
-    from .intake_clone import STATE
-    return (root == STATE / "clone" and root.resolve() == root and stat.S_IMODE(root.stat().st_mode) == 0o700
-            and _read_only_mount(root))
-
-
 def _no_writable_descendant(root: Path, owner_uid: int) -> None:
     """No entry below the clone may be a link, belong to another account or be writable here.
 
@@ -96,10 +86,7 @@ def _no_writable_descendant(root: Path, owner_uid: int) -> None:
                     raise _refused('trusted checkout is not owned by the expected account')
                 if stat.S_ISLNK(info.st_mode):
                     raise _refused('trusted checkout must not contain links')
-                if owner_uid == os.geteuid():
-                    if not _read_only_mount(entry.path) or (entry.is_file() and info.st_nlink != 1):
-                        raise _refused('private checkout must be read only without links')
-                elif _writable_by_worker(info):
+                if _writable_by_worker(info):
                     raise _refused('trusted checkout must not be writable by the intake worker')
                 if stat.S_ISDIR(info.st_mode):
                     pending.append(Path(entry.path))
@@ -115,20 +102,13 @@ def _checkout(root: Path, base: str, owner_uid: int, read_git) -> None:
     if not git_directory.is_dir() or git_directory.is_symlink():
         raise _refused('trusted checkout must be a clone, not a worktree or a link')
     try:
-        # Check the owner and all entries before reading any checkout metadata.
+        # Every Git call admits the configuration of the clone, so the clone must be the one
+        # of the expected account, not any clone of an account other than the worker.
         if any(info.st_uid != owner_uid for info in (root.stat(), git_directory.stat())):
             raise _refused('trusted checkout is not owned by the expected account')
-        if owner_uid == os.geteuid() and owner_uid > 0:
-            if not _private_clone(root):
-                raise _refused('private checkout must be read only')
-        elif _writable_by_worker(git_directory.stat()) or _writable_by_worker(root.stat()):
+        if _writable_by_worker(git_directory.stat()) or _writable_by_worker(root.stat()):
             raise _refused('trusted checkout must not be writable by the intake worker')
         _no_writable_descendant(root, owner_uid)
-        if owner_uid == os.geteuid():
-            from .intake_clone import _CONFIG
-            if ((git_directory / "HEAD").read_bytes() != (base + "\n").encode()
-                    or (git_directory / "config").read_bytes() != _CONFIG):
-                raise _refused('expected detached private checkout')
         if (git_directory / 'info' / 'grafts').exists() or (git_directory / 'shallow').exists():
             raise _refused('trusted checkout must have no grafts and must not be shallow')
         # Objects of the base must come from this clone, not from a store outside it.
@@ -166,14 +146,15 @@ class RepositoryIntakeContextSource:
     """Read verified repository state and handoffs bound to the exact base (IntakeContextSource)."""
 
     def __init__(self, root: Path, *, owner_uid, fetch, trusted, read_git, clock=None):
-        """Only the scheduled private read-only mount may belong to the worker.
+        """`owner_uid` owns every entry of the clone and is not the worker.
 
         `trusted()` returns (architecture_evidence, build_governance_handoff, load_governance).
         """
         if type(owner_uid) is not int or not owner_uid > 0:
             raise ValueError('the uid of the account that owns the clone is required')
-        if owner_uid == os.geteuid() and not _private_clone(Path(root)):
-            raise ValueError('the intake worker requires a private read-only clone')
+        if owner_uid == os.geteuid():
+            # The owner of the clone can change it; the worker that reads it never owns it.
+            raise ValueError('the intake worker must not own the clone')
         self._owner_uid = owner_uid
         if not callable(fetch) or not callable(trusted) or not callable(read_git):
             raise ValueError('an injected fetch, isolated Git reader and trusted handoff builders are required')

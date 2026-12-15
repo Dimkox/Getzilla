@@ -122,35 +122,18 @@ class RepositoryIntakeContextSourceTests(unittest.TestCase):
         self.assertEqual(seen, [HEADS_URL])
 
     @unittest.skipUnless(sys.platform == "linux", "systemd intake")
-    def test_poll_private_clone_needs_readonly_mount_and_detached_head(self):
-        from getzilla_factory import intake_clone
-        self.root.chmod(0o700)
-        with (patch.object(os, "geteuid", return_value=self.owner),
-              patch.object(intake_clone, "STATE", self.root.parent), patch.object(os, "statvfs") as vfs):
-            vfs.return_value.f_flag = 0
+    def test_even_readonly_clone_must_not_belong_to_worker(self):
+        with patch.object(os, "geteuid", return_value=self.owner), patch.object(os, "statvfs") as vfs:
+            vfs.return_value.f_flag = os.ST_RDONLY
             with self.assertRaises(ValueError):
                 RepositoryIntakeContextSource(self.root, owner_uid=self.owner, fetch=Mock(), trusted=trusted)
-            vfs.return_value.f_flag = os.ST_RDONLY
-            source = RepositoryIntakeContextSource(self.root, owner_uid=self.owner,
-                                                   fetch=lambda url: answer(self.base), trusted=trusted)
-            (self.root / ".git/config").write_bytes(intake_clone._CONFIG)
-            with self.assertRaises(IssueRejected):
-                source.build_context(self.projection, self.base)
-            git(self.root, "checkout", "--detach", self.base)
-            self.assertEqual(source.build_context(self.projection, self.base).governance.exact_head_sha, self.base)
-            vfs.return_value.f_flag = 0
-            with self.assertRaises(IssueRejected):
-                source.build_context(self.projection, self.base)
-            vfs.return_value.f_flag = os.ST_RDONLY
-            with self.assertRaises(ValueError):
-                RepositoryIntakeContextSource(self.root.parent, owner_uid=self.owner, fetch=Mock(), trusted=trusted)
 
     @unittest.skipUnless(sys.platform == "linux", "systemd intake")
-    def test_fetch_public_main_and_reuse_private_clone(self):
+    def test_fetch_public_main_and_reuse_sync_clone(self):
         from getzilla_factory import intake_clone as clone
         from pathlib import Path
         from tempfile import TemporaryDirectory
-        self.addCleanup(os.umask, os.umask(0o077))
+        self.addCleanup(os.umask, os.umask(0o022))
         with TemporaryDirectory() as folder, patch.object(os, "geteuid", return_value=self.owner):
             state = Path(folder)
             out = state / "clone"
@@ -169,7 +152,7 @@ class RepositoryIntakeContextSourceTests(unittest.TestCase):
                 clone.prepare(state, self.base)
                 first = (out / ".git/objects").stat().st_ino
                 self.assertEqual((out / ".git/HEAD").read_text().strip(), self.base)
-                self.assertEqual(out.stat().st_mode & 0o777, 0o700)
+                self.assertEqual(out.stat().st_mode & 0o777, 0o755)
                 self.assertEqual(out.stat().st_uid, self.owner)
                 clone.prepare(state, self.base)
                 self.assertEqual((out / ".git/objects").stat().st_ino, first)

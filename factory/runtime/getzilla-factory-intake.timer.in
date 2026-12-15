@@ -1,9 +1,8 @@
 [Unit]
 Description=Check the approved Getzilla Factory issue hourly
-ConditionUser=getzilla-factory
 
 [Timer]
-OnActiveSec=1min
+OnActiveSec=1h
 OnUnitInactiveSec=1h
 AccuracySec=30s
 Unit=getzilla-factory-intake.service
