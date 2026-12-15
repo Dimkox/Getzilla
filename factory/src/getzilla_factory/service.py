@@ -636,6 +636,8 @@ class FactoryService:
         selected = self.execution_registry.resolve(selected, role=role.value)
         from . import packet_client, packet_scope
         packet_writer = selected.provider.adapter_id == packet_client.CLIENT
+        if packet_writer and type(getattr(self.store, "workflow_boundary", None)) is not packet_scope.PacketBoundary:
+            raise packet_scope.WorkflowRejected("packet-workflow-required")
         if packet_writer and (workflow_candidate is None or workflow_candidate.node_key != packet_scope.NODE.node_key
                               or selected.capability_policy.allowed_paths or role is not RunRole.WRITER
                               or selected.prompt_template_digest != packet_scope.PROMPT_DIGEST
@@ -668,7 +670,9 @@ class FactoryService:
             ))
             selected_data = selected.to_dict()
             if packet_writer:
-                selected_data["capability_policy"]["allowed_paths"] = packet_scope.bind(material, workflow_candidate, grant)
+                context = self.workflow_context(grant, actor=actor)
+                selected_data["capability_policy"]["allowed_paths"] = packet_scope.bind(
+                    material, workflow_candidate, grant, context)
             packet = TaskPacketV1.from_dict(
                 {
                     "contract_version": 1,

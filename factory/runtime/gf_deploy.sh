@@ -244,8 +244,12 @@ FACTORY_SEMANTIC_ADJUDICATOR_PASSWORD=$(cat "$etc/adjudicator.password")"
     worker=$system/getzilla-factory-worker.service.d
     server=$system/getzilla-factory.service.d
     tools=/usr/local/libexec
-    for dir in "$system" "$worker" "$server" "$tools"; do
-      if [[ $dir == "$server" && ! -e $dir && ! -L $dir ]]; then mkdir -m 0755 "$dir"; fi
+    directories=("$system" "$worker" "$server")
+    if [[ $1 == packet-worker ]]; then directories+=("${tools%/*}" "$tools"); fi
+    for dir in "${directories[@]}"; do
+      if [[ ( $dir == "$server" || $dir == "$tools" ) && ! -e $dir && ! -L $dir ]]; then
+        mkdir -m 0755 "$dir"
+      fi
       [[ -d $dir && ! -L $dir && -O $dir ]]
       mode=$(stat -c %a "$dir")
       (( (8#$mode & 022) == 0 ))

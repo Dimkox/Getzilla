@@ -3204,9 +3204,6 @@ class PostgresFactoryStore:
                 return {
                     "repository_id": repository_id,
                     "legacy_intent_digest": legacy_digest.strip(),
-                    "source_type": body.get("source_type"),
-                    "source_id": body.get("source_id"),
-                    "source_digest": body.get("source_digest"),
                     "route_id": body["route_id"],
                     "change_id": body["change_id"],
                     "exact_base_sha": body["exact_base_sha"],

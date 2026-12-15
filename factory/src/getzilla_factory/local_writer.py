@@ -370,6 +370,13 @@ class LocalWriter:
                 if not getattr(self.confine, 'packet_only', False):
                     raise ValueError('result patch exceeds output budget')
                 # Return a rejected run through normal proxy accounting. Publish no patch or commit.
+                # Restore only the packet files in the new detached workspace, never the source checkout.
+                if not allowed or any(name and name not in allowed for name in names):
+                    raise ValueError('rejected patch outside packet')
+                self._git(workspace, '--literal-pathspecs', 'restore', '--source=' + expected,
+                          '--staged', '--worktree', '--', *allowed)
+                if self._git(workspace, 'status', '--porcelain'):
+                    raise ValueError('dirty workspace after packet rejection')
                 status = 'patch_limit_exceeded'
                 diff = b''
             fd = os.open(patch, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)

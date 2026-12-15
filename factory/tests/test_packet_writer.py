@@ -205,13 +205,35 @@ else:
 """)
         self.assertEqual(result.returncode, 0, result.stderr)
 
+    def _intake(self):
+        from dataclasses import asdict
+        from getzilla_factory import packet_scope
+        from getzilla_factory.contracts import canonical_digest
+        from getzilla_factory.github_intake import _project
+        from getzilla_factory.github_intake_context import PLANNING_MARKER
+
+        projection = _project("dimkox/getzilla", dict(number=857, title=packet_scope.TITLE, body=packet_scope.BODY,
+                              labels=[dict(name="factory")], user=dict(login="Dimkox", id=4751099), state="open"))
+        digest = projection.source_digest
+        base = "1" * 40
+        return dict(repository_id="Dimkox/Getzilla", source_type="github_issue_projection",
+                    source_id="dimkox/getzilla/issues/857", source_digest=digest,
+                    route_id="github-" + digest[:12], change_id="issue-857-" + digest[:8],
+                    acceptance_ids=sorted(projection.plan.acceptance), exact_base_sha=base, exact_head_sha=base,
+                    spec_digest=canonical_digest(dict(planning=PLANNING_MARKER, exact_base_sha=base,
+                                                     source_digest=digest, plan=asdict(projection.plan))))
+
     def test_only_a_verified_packet_can_bind_the_installed_template(self):
         from dataclasses import replace
+        from contextlib import nullcontext
+        from unittest.mock import Mock
+        from factory.tests.test_workflow_claim import snapshot
+        from getzilla_factory.store import PostgresFactoryStore
         from factory.tests.test_execution_service import GRANT, NOW, WORKER, FakeExecutionStore, selection, trusted_registry
         from getzilla_factory import packet_scope
         from getzilla_factory.service import FactoryService
         from getzilla_factory.worker import FactoryWorker
-        from getzilla_factory.workflow import WorkflowCandidate, WorkflowRejected
+        from getzilla_factory.workflow import WorkflowBoundary, WorkflowRejected
         from getzilla_factory.models import RunRole
 
         actor = replace(WORKER, repositories=frozenset({"Dimkox/Getzilla"}))
@@ -219,16 +241,59 @@ else:
         template["provider"].update(adapter_id=packet_client.CLIENT, model_id=packet_client.MODEL)
         template["capability_policy"]["allowed_paths"] = []
         template["prompt_template_digest"] = packet_scope.PROMPT_DIGEST
-        candidate = WorkflowCandidate("factory-issue-857", GRANT.task_id, "a" * 64)
         store = FakeExecutionStore()
         material = store.execution_material(GRANT)
-        material.update(packet_scope.expected("1" * 40))
+        revision = self._intake()
+        self.assertEqual(revision, packet_scope.expected("1" * 40))
+        material.update(revision)
+        for field in ("source_type", "source_id", "source_digest"):
+            del material[field]
+        state = snapshot()
+        key = "factory-issue-857"
+        node = dict(state["nodes"][0], key=key, files=sorted(packet_scope.NODE.files))
+        state.update(owner=GRANT.owner, nodes=[node], bindings={key: GRANT.task_id})
+        context = state["context"]
+        context.update(base_sha="1" * 40, head_sha="1" * 40,
+                       github_packet=dict(revision, task_id=GRANT.task_id, intent_digest=GRANT.packet_digest))
+        store.workflow_context = lambda grant: context
+        store.get_task = lambda task_id: replace(FakeExecutionStore.get_task(store, task_id), repository_id="Dimkox/Getzilla")
         store.execution_material = lambda *a, **kw: material
+        store.workflow_boundary = WorkflowBoundary(lambda cursor: state)
+        store.workflow_boundary.repository_id = "Dimkox/Getzilla"
+        store.workflow_ready = lambda *, owner, node_key=None: (
+            store.workflow_boundary.candidate(None, node_key) if node_key else store.workflow_boundary.ready(None))
         service = FactoryService(store, execution_registry=trusted_registry(template))
-        service.workflow_ready = lambda *, actor, node_key=None: candidate if node_key else {
-            "ready": [candidate.node_key], "snapshot_digest": candidate.snapshot_digest}
         worker = FactoryWorker(service, actor=actor, repository="Dimkox/Getzilla", role=RunRole.WRITER,
                                selection=template, lease_seconds=300)
+        store.calls.clear()
+        self.assertEqual(worker.step(NOW).transition, "idle")
+        self.assertEqual(store.calls, [])
+        store.workflow_boundary = packet_scope.PacketBoundary(lambda cursor: state)
+        postgres = PostgresFactoryStore("unused", workflow_boundary=store.workflow_boundary)
+        cursor = Mock()
+        postgres._transaction = lambda: nullcontext(cursor)
+        # Return a valid candidate and change the source only inside the claim transaction.
+        original_loader = store.workflow_boundary._load_current
+        def reloaded(transaction):
+            if transaction is cursor:
+                github = dict(context["github_packet"], source_type="api")
+                return dict(state, context=dict(context, github_packet=github))
+            return state
+        with patch.object(store, "claim", postgres.claim), patch.object(store.workflow_boundary, "_load_current", reloaded):
+            self.assertEqual(worker.step(NOW).reason, "packet-scope-mismatch")
+        self.assertIs(store.workflow_boundary._load_current, original_loader)
+        with patch.object(store, "claim", postgres.claim):
+            for field in ("source_type", "source_id", "source_digest", "task_id", "intent_digest", "spec_digest"):
+                with self.subTest(field=field), patch.dict(context["github_packet"], {field: "api"}):
+                    self.assertEqual(worker.step(NOW).reason, "packet-scope-mismatch")
+            with patch.dict(node, files=["private"]):
+                self.assertEqual(worker.step(NOW).reason, "packet-scope-mismatch")
+        self.assertEqual(cursor.mock_calls, [])
+        self.assertEqual(store.calls, [])
+        candidate = store.workflow_boundary.candidate(None, key)
+        with patch.dict(material, spec_digest="f" * 64):
+            self.assertEqual(worker.step(NOW).reason, "packet-scope-mismatch")
+        self.assertFalse(any(row[0] == "start" for row in store.calls))
         self.assertEqual(worker.step(NOW).transition, "prepared")
         packet = next(row[2] for row in store.calls if row[0] == "start")
         self.assertEqual(packet.capability_policy.allowed_paths,
@@ -240,11 +305,11 @@ else:
         policy = replace(packet.capability_policy, allowed_paths=("private",))
         with self.assertRaises(WorkflowRejected):
             packet_scope.verify_packet(replace(packet, capability_policy=policy), packet_scope.PROMPT.decode())
-        for field in ("source_type", "source_id", "source_digest", "spec_digest", "exact_head_sha", "repository_id"):
+        for field in ("legacy_intent_digest", "spec_digest", "exact_head_sha", "repository_id"):
             with self.subTest(field=field), patch.dict(material, {field: "different"}), self.assertRaises(WorkflowRejected):
-                packet_scope.bind(material, candidate, GRANT)
+                packet_scope.bind(material, candidate, GRANT, context)
         with self.assertRaises(WorkflowRejected):
-            packet_scope.bind(material, replace(candidate, factory_task_id="unrelated"), GRANT)
+            packet_scope.bind(material, replace(candidate, factory_task_id="unrelated"), GRANT, context)
 
     def test_install_separate_empty_profile_and_retain_original(self):
         from factory.tests.test_launcher import model_worker_profile_data, write_profile
@@ -305,7 +370,12 @@ else:
         self.assertEqual(destination.read_text(), "unrelated")
 
     def _compose(self, profile):
-        from getzilla_factory.launcher import default_writer_port
+        from getzilla_factory.launcher import LauncherError, default_writer_port
+        from getzilla_factory.local_writer import LocalWriter
+        from getzilla_factory.execution_contracts import TaskPacketV1
+        from getzilla_factory import packet_scope
+        from getzilla_factory.workflow import WorkflowRejected
+        from factory.tests.test_execution_contracts import valid_packet
         from unittest.mock import Mock
         import os
         import stat
@@ -320,6 +390,25 @@ else:
                 patch.object(Path, "stat", lambda p, **kw: fake if p in (tool, proxy) else original_stat(p, **kw)), \
                 patch.object(Path, "read_bytes", lambda p: original_read(Path(packet_client.__file__) if p == tool else p)):
             writer = default_writer_port(profile, boundary, proxy_lock=Mock(socket_path=proxy))
+            with patch.object(Path, "read_bytes", lambda p: b"bad" if p == tool else original_read(p)), \
+                    self.assertRaisesRegex(LauncherError, "model_writer_packet_client_invalid"):
+                default_writer_port(profile, boundary, proxy_lock=Mock(socket_path=proxy))
+            data = valid_packet()
+            revision = self._intake()
+            data.update(repository_id=revision["repository_id"], acceptance_ids=revision["acceptance_ids"],
+                        provider=profile.selection.to_dict()["provider"])
+            data["authority"].update({key: value for key, value in revision.items() if key in data["authority"]})
+            data["authority"]["prompt_template_digest"] = profile.selection.prompt_template_digest
+            data["capability_policy"]["allowed_paths"] = sorted(packet_scope.NODE.files)
+            packet = TaskPacketV1.from_dict(data)
+            with patch.object(LocalWriter, "run", autospec=True) as execute:
+                with self.assertRaises(WorkflowRejected):
+                    writer.run(packet, "different")
+                execute.assert_not_called()
+                prompt = packet_scope.PROMPT.decode()
+                self.assertIs(writer.run(packet, prompt), execute.return_value)
+                execute.assert_called_once()
+                self.assertEqual(execute.call_args.args[0].command[-2:], packet.capability_policy.allowed_paths)
             confine = writer._writer.confine
             self.assertTrue(confine.packet_only)
             args = confine.command(WriterSpec(self.repo, self.tree, self.home, packet_files=tuple(self.paths)))

@@ -107,7 +107,6 @@ class WorkerUnitInstallTests(unittest.TestCase):
         (target / "RELEASE_SHA").write_text(self.sha + "\n")
         (self.root / "current").symlink_to(target)
         tool = self.root / "libexec"
-        tool.mkdir(mode=0o755)
         self.script.write_text(self.script.read_text().replace("/usr/local/libexec", "$PWD/libexec"))
         helper = self.root / "runuser"
         helper.write_text('#!/bin/sh\n[ "$2" = getzilla-factory ] && [ "$7" = getzilla_factory.packet_install ]\n')
@@ -138,6 +137,7 @@ class WorkerUnitInstallTests(unittest.TestCase):
         self.assertIn("worker-profile-packet-v1.json", (self.units / "getzilla-packet.conf").read_text())
         self.assertEqual(before, prototype.read_bytes())
         self.assertEqual(stage("packet-worker").returncode, 0)
+        tool.rename(self.root / "missing-tools")
         self.assertEqual(stage("packet-worker-off").returncode, 0)
         self.assertFalse(selector.exists())
         self.assertFalse(any(path.exists() for path in selectors))

@@ -1,13 +1,14 @@
 """The first approved packet. Pin the reviewed request, never interpret its commands."""
 
+from contextlib import nullcontext
 from dataclasses import asdict
 import hashlib
 
-from .contracts import HEX40, canonical_digest
+from .contracts import HEX40, HEX64, canonical_digest
 from .execution_contracts import TaskPacketV1
 from . import packet_client
 from .planner import build_dag
-from .workflow import WorkflowRejected
+from .workflow import WorkflowBoundary, WorkflowRejected
 
 TITLE = "Give generated landing sections accessible names"
 BODY = """Generated content sections have visible headings but no explicit accessible names. Use each section's existing heading to name the section, following the pattern already used for the hero.
@@ -44,11 +45,43 @@ def expected(base):
                                                   source_digest=SOURCE, plan=asdict(NODE))))
 
 
-def bind(material, candidate, grant):
+def _verified(context, task_id):
+    packet = context.get("github_packet")
+    intent = packet.get("intent_digest") if isinstance(packet, dict) else None
+    revision = expected(context.get("base_sha"))
+    if (not isinstance(intent, str) or not HEX64.fullmatch(intent)
+            or context.get("head_sha") != revision["exact_head_sha"]
+            or packet != dict(revision, task_id=task_id, intent_digest=intent)):
+        raise WorkflowRejected("packet-scope-mismatch")
+    return revision, intent
+
+
+class PacketBoundary(WorkflowBoundary):
+    """Only for the trusted database loader. It locks the accepted intake on the store cursor."""
+
+    repository_id = "Dimkox/Getzilla"
+
+    def locked(self):
+        # All mutable authority lives in the transaction, with no native file locks.
+        return nullcontext()
+
+    def _snapshot(self, cursor):
+        state, nodes = super()._snapshot(cursor)
+        if (set(nodes) != {NODE.node_key} or nodes[NODE.node_key]["files"] != sorted(NODE.files)
+                or nodes[NODE.node_key]["covers"] != sorted(NODE.acceptance)):
+            raise WorkflowRejected("packet-scope-mismatch")
+        # The store calls validate() in the claim transaction before replay or lease allocation.
+        _verified(state["context"], state["bindings"][NODE.node_key])
+        return state, nodes
+
+
+def bind(material, candidate, grant, context):
     # The registry template holds no file grants. Derive them only after the store
     # verifies a fenced claim against the same approved workflow snapshot.
+    revision, intent = _verified(context, grant.task_id)
     if (candidate.node_key != NODE.node_key or candidate.factory_task_id != grant.task_id
-            or any(material.get(k) != v for k, v in expected(material.get("exact_base_sha")).items())):
+            or intent != grant.packet_digest or material.get("legacy_intent_digest") != intent
+            or any(material.get(k) != v for k, v in revision.items() if not k.startswith("source_"))):
         raise WorkflowRejected("packet-scope-mismatch")
     return sorted(NODE.files)
 
