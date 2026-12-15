@@ -804,6 +804,7 @@ def create_app(
         if payload.get("request_id") != key:
             raise HTTPException(409, "idempotency header does not match closed request")
         if (payload.get("repository_id") == "Dimkox/Getzilla"
+                and payload.get("source_id") == "dimkox/getzilla/issues/857"
                 and payload.get("source_type") == "github_issue_projection"):
             raise HTTPException(403, "lab issue projections require the installed poller")
         result = service.intake(

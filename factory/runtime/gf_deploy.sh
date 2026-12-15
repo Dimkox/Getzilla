@@ -262,15 +262,15 @@ FACTORY_SEMANTIC_ADJUDICATOR_PASSWORD=$(cat "$etc/adjudicator.password")"
       local rc=$? i
       if ((rc != 0 && ${#modified[@]})); then
         for i in "${modified[@]}"; do
-          if [[ $1 == packet-worker ]]; then
-            rm -f -- "${files[i]}"
-          else
+          if [[ -e $tmp/previous-$i ]]; then
             mv -T "$tmp/previous-$i" "${files[i]}"
+          else
+            rm -f -- "${files[i]}"
           fi
         done
         systemctl daemon-reload || echo "reload after packet rollback failed" >&2
       fi
-      rm -f -- "$tmp"/{profile,worker,server,previous-0,previous-1,previous-2}
+      rm -f -- "$tmp"/{profile,worker,server,previous-0,previous-1,previous-2,prior}
       rmdir "$tmp"
     }
     trap 'finish_packet "$1"' EXIT
@@ -283,11 +283,23 @@ FACTORY_SEMANTIC_ADJUDICATOR_PASSWORD=$(cat "$etc/adjudicator.password")"
     chmod 0644 "$tmp"/{profile,worker,server}
     files=("$system/getzilla-packet.conf" "$server/99-packet-worker.conf" "$worker/99-packet-worker.conf")
     parts=(profile server worker)
+    replace_profile=no
     for i in 0 1 2; do
       file=${files[i]}
       if [[ -e $file || -L $file ]]; then
         [[ -f $file && ! -L $file && -O $file && $(stat -c %a "$file") == 644 ]]
-        cmp -s "$file" "$tmp/${parts[i]}" || { echo "conflicting packet unit" >&2; exit 1; }
+        if ! cmp -s "$file" "$tmp/${parts[i]}"; then
+          # Only the original one-line selector and exact older release selectors can migrate.
+          [[ $i == 0 && $(stat -c %s "$file") -le 256 ]] || { echo "conflicting packet unit" >&2; exit 1; }
+          head -n 1 "$tmp/profile" > "$tmp/prior"
+          if ! cmp -s "$file" "$tmp/prior"; then
+            old=$(sed -n '3s/^FACTORY_PACKET_BASE=//p' "$file")
+            [[ "$old" =~ ^[0-9a-f]{40}$ ]] || { echo "conflicting packet unit" >&2; exit 1; }
+            sed "3s/$sha/$old/" "$tmp/profile" > "$tmp/prior"
+            cmp -s "$file" "$tmp/prior" || { echo "conflicting packet unit" >&2; exit 1; }
+          fi
+          replace_profile=yes
+        fi
       fi
     done
     if [[ $1 == packet-worker-off ]]; then
@@ -308,6 +320,11 @@ FACTORY_SEMANTIC_ADJUDICATOR_PASSWORD=$(cat "$etc/adjudicator.password")"
       [[ -f $tool && ! -L $tool && -O $tool && $(stat -c %a "$tool") == 644 ]]
       cmp -s "$tool" "$client"
       runuser -u "$service_user" -- "$target/venv/bin/python" -IB -m getzilla_factory.packet_install
+      if [[ $replace_profile == yes ]]; then
+        cp -p "${files[0]}" "$tmp/previous-0"
+        mv -T "$tmp/profile" "${files[0]}"
+        modified+=(0)
+      fi
       for i in 0 1 2; do
         if [[ ! -e ${files[i]} ]]; then
           mv -T "$tmp/${parts[i]}" "${files[i]}"

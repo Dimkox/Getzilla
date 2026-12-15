@@ -573,6 +573,9 @@ class FactoryService:
             raise ValueError("lease_seconds must be between 30 and 300")
         if actor.kind != "worker":
             raise AuthorizationError("claim requires worker actor")
+        from .packet_scope import PacketBoundary, WorkflowRejected
+        if workflow_candidate is None and isinstance(getattr(self.store, "workflow_boundary", None), PacketBoundary):
+            raise WorkflowRejected("packet-workflow-required")
         return self.store.claim(
             ClaimRequest(actor.actor_id, role, repositories, lease_seconds), actor, now,
             idempotency_key=idempotency_key, correlation_id=correlation_id,
@@ -738,6 +741,7 @@ class FactoryService:
             failure = (
                 FailureClass.VALIDATION
                 if isinstance(exc, (ExecutionContractError, KeyError, TypeError, ValueError))
+                and not isinstance(exc, packet_scope.PacketBusy)
                 else FailureClass.DATABASE_UNAVAILABLE
             )
             cleanup_key = canonical_digest({
