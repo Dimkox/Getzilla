@@ -236,6 +236,7 @@ else:
         self.addCleanup(usage_case.doCleanups)
         usage_case.setUp()
         dispatch = usage_case.dispatch(journal_records=[usage_case.record(input_tokens=11, output_tokens=7)])
+        self.addCleanup(dispatch.proxy_lock._stream.close)
         with patch.object(FakeWriter, "status", "patch_limit_exceeded"):
             dispatch(EXECUTION, PACKET, usage_case.renew)
         commits = usage_case.usage_commits()

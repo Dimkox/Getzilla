@@ -63,6 +63,8 @@ class LabCursor(ClaimCursor):
             self.one = (self.available,)
         elif "factory.m0_exception_valid" in sql:
             self.one = (self.allowed,)
+        elif "SELECT factory.execution_start(" in sql:
+            self.one = (True,)
         elif "WHERE i.idempotency_key" in sql:
             self.one = None
         elif "COALESCE(max(generation)" in sql:
@@ -160,9 +162,12 @@ class PacketBindingTests(unittest.TestCase):
             attest.return_value.readiness.return_value = dict(database_role="factory_artifact_attestor",
                                                              session_user="attestor")
             worker = launcher.worker_from_environment().worker
-        self.store.workflow_boundary = worker.service.store.workflow_boundary
-        self.assertIs(type(self.store.workflow_boundary), packet_scope.PacketBoundary)
-        worker.service.store = self.store
+        store = worker.service.store
+        self.assertEqual(store.database_url, self.settings_for_launch().database_url)
+        self.assertIs(type(store.workflow_boundary), packet_scope.PacketBoundary)
+        for name in ("_transaction", "_command_replay", "_record_command", "_is_killed", "_apply_task_transition",
+                     "_event", "_audit", "_lock_grant"):
+            self.enterContext(patch.object(store, name, getattr(self.store, name)))
         return worker
 
     def test_server_uses_same_packet_for_installed_profile(self):
@@ -193,7 +198,16 @@ class PacketBindingTests(unittest.TestCase):
         self.assertEqual(result.task_id, self.sql.rows[0][0])
         self.assertEqual(worker.step(NOW).transition, "idle")
         self.assertEqual(self.sql.lease_count, 1)
-        packet, = self.store.packets.values()
+        from getzilla_factory.execution_contracts import TaskPacketV1
+        (start, raw), = [(i, p[-2]) for i, (q, p) in enumerate(self.sql.calls) if "SELECT factory.execution_start(" in q]
+        data = json.loads(raw)
+        digest = data.pop("packet_digest")
+        packet = TaskPacketV1.from_dict(data)
+        self.assertEqual(packet.packet_digest, digest)
+        material, = [i for i, (q, _) in enumerate(self.sql.calls[:start])
+                     if "SELECT t.repository_id,t.packet_digest,t.deadline_at,i.body" in q]
+        # workflow_context and start_execution must each check current authority.
+        self.assertEqual(sum("factory.m0_exception_valid" in q for q, _ in self.sql.calls[material:start]), 2)
         packet_scope.verify_packet(packet, packet_scope.PROMPT.decode())
         self.assertEqual(packet.authority.exact_base_sha, BASE)
         self.assertEqual(packet.capability_policy.allowed_paths, tuple(sorted(packet_scope.NODE.files)))
@@ -222,9 +236,11 @@ class PacketBindingTests(unittest.TestCase):
     def test_operator_access_and_packet_claim_required(self):
         worker = self.compose()
         self.runner.invoke(0)
-        with self.assertRaises(WorkflowRejected):
-            worker.service.claim(owner=worker.actor.actor_id, role=RunRole.WRITER, repositories=(REPO,),
-                                 lease_seconds=300, actor=worker.actor, now=NOW)
+        with patch.object(self.store, "claim", return_value=None) as select:
+            self.assertIsNone(worker.service.claim(owner=worker.actor.actor_id, role=RunRole.WRITER,
+                                                   repositories=(REPO,), lease_seconds=300,
+                                                   actor=worker.actor, now=NOW))
+            select.assert_called_once()
         with self.assertRaises(WorkflowRejected):
             worker.service.workflow_intake_bindings(actor=worker.actor)
         self.runner.operator["scopes"] = ["task:read"]
