@@ -1,0 +1,20 @@
+[Unit]
+Description=Read the completed Factory packet for issue 857
+RefuseManualStart=yes
+
+[Service]
+Type=oneshot
+User=getzilla-factory
+UMask=0077
+ProtectSystem=strict
+ProtectHome=true
+NoNewPrivileges=true
+PrivateTmp=true
+TimeoutStartSec=5min
+StateDirectory=getzilla-factory-publish-select
+StateDirectoryMode=0700
+EnvironmentFile=/etc/getzilla-factory/factory.env
+UnsetEnvironment=FACTORY_ARTIFACT_ATTESTOR_DATABASE_URL FACTORY_SEMANTIC_COORDINATOR_DATABASE_URL FACTORY_SEMANTIC_VALIDATOR_DATABASE_URL FACTORY_SEMANTIC_ADJUDICATOR_DATABASE_URL FACTORY_EXECUTION_ENABLED FACTORY_WORKER_PROFILE_FILE
+IPAddressDeny=any
+IPAddressAllow=localhost
+ExecStart=/opt/getzilla-factory/current/venv/bin/python -IB /opt/getzilla-factory/current/repository/scripts/getzilla_factory_publish.py select
