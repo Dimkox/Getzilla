@@ -738,6 +738,7 @@ class FactoryService:
             failure = (
                 FailureClass.VALIDATION
                 if isinstance(exc, (ExecutionContractError, KeyError, TypeError, ValueError))
+                and not isinstance(exc, packet_scope.PacketBusy)
                 else FailureClass.DATABASE_UNAVAILABLE
             )
             cleanup_key = canonical_digest({

@@ -56,10 +56,17 @@ def _verified(context, task_id):
     return revision, intent
 
 
+class PacketBusy(WorkflowRejected):
+    """Contention on the intake identity is temporary, including after a lease."""
+
+
 class PacketBoundary(WorkflowBoundary):
     """Only for the trusted database loader. It locks the accepted intake on the store cursor."""
 
     repository_id = "Dimkox/Getzilla"
+
+    def describe(self):
+        raise WorkflowRejected("packet-intake-already-admitted")
 
     def locked(self):
         # All mutable authority lives in the transaction, with no native file locks.
@@ -81,7 +88,7 @@ def _accepted(cursor, revision):
     identity = tuple(revision[k] for k in ("repository_id", "source_type", "source_id"))
     cursor.execute("SELECT pg_try_advisory_xact_lock(hashtextextended(%s,0))", ("\x1f".join(identity),))
     if cursor.fetchone() != (True,):
-        raise WorkflowRejected("packet-intake-busy")
+        raise PacketBusy("packet-intake-busy")
     # Keep capacity before task locks. claim() revalidates after locking the exact
     # row. Never filter cancelled or expired revisions out of the latest lookup.
     cursor.execute(
@@ -128,13 +135,25 @@ def _accepted(cursor, revision):
     return str(task), intake
 
 
-def lab_boundary(base, verify_authority):
+def lab_boundary(base, verify_authority, actors_file):
     """Use only the projection for this release. The compiled node owns the file list."""
     from .service import _CLAW_LAB_EXCEPTION_EXPIRY
     revision = expected(base)
 
     def load(cursor):
+        from .server import load_actors, ServerError
+        from .settings import SettingsError
+
         task, intake = _accepted(cursor, revision)
+        try:
+            actors = load_actors(actors_file)
+        except (ServerError, SettingsError, OSError, ValueError) as exc:
+            raise WorkflowRejected("packet-operator-unavailable") from exc
+        operators = ([a for a in actors.values() if a.actor_id == "claw-operator"]
+                     if isinstance(actors, dict) else [])
+        if (len(operators) != 1 or operators[0].kind != "operator" or "task:submit" not in operators[0].scopes
+                or revision["repository_id"] not in operators[0].repositories):
+            raise WorkflowRejected("packet-operator-unavailable")
         authority = intake.m0_authority
         if (authority.bootstrap_exception != "claw-lab-dev" or authority.issuer != "Dimkox"
                 or authority.scope != "Dimkox/Getzilla:claw-lab"
