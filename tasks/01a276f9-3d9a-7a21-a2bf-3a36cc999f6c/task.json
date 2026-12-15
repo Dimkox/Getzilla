@@ -1,0 +1,14 @@
+{
+  "tool_use_id": "01a276f9-3d9a-7a21-a2bf-3a36cc999f6c",
+  "agent_id": "01a276f9-3d9a-7a21-a2bf-3a36cc999f6c",
+  "subagent_type": "data_architect",
+  "token_usage": {
+    "input_tokens": 106298,
+    "cache_creation_tokens": 0,
+    "cache_read_tokens": 1574259,
+    "output_tokens": 5468,
+    "api_call_count": 26
+  },
+  "started_at": "2026-12-14T23:52:56.90459326Z",
+  "completed_at": "2026-12-15T00:06:10.167521801Z"
+}
