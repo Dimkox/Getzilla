@@ -29,7 +29,7 @@ from .security_licenses import evaluate_artifacts
 from .security_license_contracts import ALLOWED, _select_expression, load_policy
 from .security_artifacts import MAX_INDEX_BYTES, read_file, ArtifactError as ArtifactError
 from .security_osv_snapshot import VulnerabilityError as VulnerabilityError
-from .security_oci import source_bindings, bound_fault, _bound_detail
+from .security_oci import source_bindings, bound_fault, _bound_detail, _BOUND_KEYS
 from .public_security_context import current_context as current_context, bind_context, validate_context
 from .public_security_context import (  # noqa: F401 compatibility exports for source declarations
     _PREPARATION_SEAL,
@@ -882,6 +882,15 @@ def _refused_entry_measurement(detail):
     return measurement if isinstance(measurement, dict) else None
 
 
+def _refused_unpacked_measurement(detail):
+    inner = detail.get('inner_fault')
+    worker = inner.get('worker_fault') if isinstance(inner, dict) else None
+    if not isinstance(worker, dict) or 'unpacked_measurement' not in worker:
+        return None
+    fields = _BOUND_KEYS | {'unpacked_measurement', 'entry_measurement'}
+    return _bound_detail({key: worker[key] for key in fields if key in worker})['unpacked_measurement']
+
+
 def main(argv=None) -> int:
     parser = argparse.ArgumentParser(description='Run expanded security with a separately selected trusted checker checkout.')
     parser.add_argument('--root', type=Path, required=True)
@@ -919,10 +928,18 @@ def main(argv=None) -> int:
             report = {'kind': 'public-security-input-refusal', 'status': 'fail', 'qualification': 'UNVERIFIED',
                       'gaps': ['bounded-image-producer-unavailable'], 'reason': 'owned image producer or ordinary security stage refused'}
             if isinstance(getattr(error, 'detail', None), dict):
-                report['fault'] = error.detail
-                measurement = _refused_entry_measurement(error.detail)
-                if measurement is not None:
-                    report['image_entry_measurement'] = measurement
+                try:
+                    unpacked = _refused_unpacked_measurement(error.detail)
+                except (ValueError, KeyError, TypeError):
+                    # The nested fault and captured stderr can both echo invalid input.
+                    report['reason'] = 'invalid OCI unpacked measurement'
+                else:
+                    report['fault'] = error.detail
+                    measurement = _refused_entry_measurement(error.detail)
+                    if measurement is not None:
+                        report['image_entry_measurement'] = measurement
+                    if unpacked is not None:
+                        report['image_unpacked_measurement'] = unpacked
         _atomic(args.json_out, (json.dumps(report, sort_keys=True) + '\n').encode())
         if os.geteuid() == 0 and os.environ.get('SUDO_UID', '').isdecimal() and os.environ.get('SUDO_GID', '').isdecimal():
             os.chown(args.json_out, int(os.environ['SUDO_UID']), int(os.environ['SUDO_GID']), follow_symlinks=False)

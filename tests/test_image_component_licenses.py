@@ -53,6 +53,29 @@ class ImageComponentTests(unittest.TestCase):
             ("usr/share/doc/tiny/copyright", copyright_body),
         ]
 
+    def test_job_preserves_streamed_components_and_proof_limits_without_redecode(self):
+        from unittest.mock import patch
+        from getzilla import security_image_licenses as licenses
+
+        a = self.api()
+        rows = self.debian()
+        rows.append(("usr/bin/old", b"removed"))
+        inv, cat = self.image([rows, [("usr/bin/.wh.old", b""), ("usr/share/doc/tiny/copyright", COPY)]])
+        with a.import_layouts(cat, inv, self.profile, self.stage) as images:
+            expected = licenses.observe_components(images[0]).document()
+        budget = a._Budget(self.profile)
+        with a._entry_job(budget), a.import_layouts(cat, inv, self.profile, self.stage, _budget=budget) as images:
+            with patch.object(a, "_decoded_layer", side_effect=AssertionError("second inflation")):
+                self.assertEqual(licenses.observe_components(images[0]).document(), expected)
+                files = a.observe_final_files(images[0], licenses._retain)
+                self.assertNotIn("usr/bin/old", files)
+                self.assertNotIn("body", files["usr/bin/tiny"])
+                self.assertTrue(files["usr/bin/tiny"]["elf"])
+                budget._component_proof_bytes = 512 * 1024 * 1024
+                with self.assertRaisesRegex(a.OCIError, "package proof"):
+                    a.observe_final_files(images[0], licenses._retain)
+        self.assertFalse(budget._layer_facts)
+
     def test_actual_dpkg_component_hash_and_complete_terms(self):
         value = self.observe([self.debian()])
         self.assertEqual(value["unresolved"], [])
@@ -292,7 +315,7 @@ class ImageComponentTests(unittest.TestCase):
                         item.mode = mode
                     archive.addfile(item, None if isinstance(mode, str) else io.BytesIO(body))
             raw = buffer.getvalue()
-            descriptors.append(self.blob(gzip.compress(raw), LAYER))
+            descriptors.append(self.blob(gzip.compress(raw, mtime=0), LAYER))
             diffs.append("sha256:" + hashlib.sha256(raw).hexdigest())
         config = self.blob(dict(os="linux", architecture="amd64", rootfs=dict(type="layers", diff_ids=diffs)), CONFIG)
         manifest = self.blob(dict(schemaVersion=2, mediaType=MANIFEST, config=config, layers=descriptors), MANIFEST)
@@ -439,6 +462,35 @@ class ImageComponentTests(unittest.TestCase):
             final = a.observe_final_files(images[0], lambda p: True)
             self.assertEqual(final["usr/share/doc/tiny/copyright"].get("body"), MIT)
             self.assertEqual(final["usr/share/doc/tiny/copyright"]["sha256"], hashlib.sha256(MIT).hexdigest())
+
+    def test_job_replays_hardlink_against_current_lower_layer(self):
+        from getzilla import security_image_licenses as licenses
+
+        a = self.api()
+        target, link = "usr/share/common-licenses/MIT", "usr/share/doc/tiny/copyright"
+        budget = a._Budget(self.profile)
+        with a._entry_job(budget):
+            for body in (b"first", b"second"):
+                inv, cat = self.linked_image([[(target, body, 0o644)], [(link, target, "hardlink")],
+                                              [(target, b"later", 0o644)]])
+                with a.import_layouts(cat, inv, self.profile, self.stage, _budget=budget) as images:
+                    final = a.observe_final_files(images[0], licenses._retain)
+                    self.assertEqual(final[link]["body"], body)
+                    self.assertEqual(final[target]["body"], b"later")
+            self.assertEqual(budget.totals["entries"], 4)
+
+    def test_job_proof_cache_exhaustion_never_authorizes_incomplete_evidence(self):
+        from getzilla import security_image_licenses as licenses
+
+        a = self.api()
+        inv, cat = self.image([[("LICENSE", b"owned")]])
+        budget = a._Budget(self.profile)
+        with a._entry_job(budget):
+            budget._job.proof_bytes = 512 * 1024 * 1024
+            with a.import_layouts(cat, inv, self.profile, self.stage, _budget=budget) as images:
+                self.assertEqual(budget._job.proof_bytes, 512 * 1024 * 1024)
+                with self.assertRaisesRegex(a.OCIError, "proof unavailable"):
+                    a.observe_final_files(images[0], licenses._retain)
 
     def test_retained_proof_bytes_are_actual_and_expire_with_live_context(self):
         from getzilla import security_image_licenses as license_api
