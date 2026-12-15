@@ -1,0 +1,14 @@
+{
+  "tool_use_id": "01a278a8-9c1e-7c71-bc3a-4e54bd0c138e",
+  "agent_id": "01a278a8-9c1e-7c71-bc3a-4e54bd0c138e",
+  "subagent_type": "docs_researcher",
+  "token_usage": {
+    "input_tokens": 59421,
+    "cache_creation_tokens": 0,
+    "cache_read_tokens": 739508,
+    "output_tokens": 3676,
+    "api_call_count": 18
+  },
+  "started_at": "2026-12-15T07:44:07.345729433Z",
+  "completed_at": "2026-12-15T07:48:48.734263573Z"
+}
