@@ -574,6 +574,19 @@ class PacketReservationTests(unittest.TestCase):
             db.execute("UPDATE factory.tasks SET repository_id='other/repo' WHERE task_id='reserved'")
             db.execute("UPDATE factory.accepted_intents SET repository_id='other/repo' WHERE intent_id=0")
             self.assertEqual(selected(None, repository="other/repo")[0], "reserved")
+        # A change in the locked row must still stop the authorized packet before allocation.
+        store.workflow_boundary = boundary
+        cursor.reset_mock()
+        cursor.fetchall.return_value = [(repo,)]
+        cursor.fetchone.return_value = ("reserved", repo, "digest", NOW, 1, "queued")
+        with (patch.object(store, "_transaction", return_value=nullcontext(cursor)),
+              patch.object(store, "_is_killed", return_value=False),
+              patch.object(boundary, "validate", side_effect=[None, WorkflowRejected("stale")]) as validate,
+              self.assertRaisesRegex(WorkflowRejected, "stale")):
+            store.claim(ClaimRequest(actor.actor_id, RunRole.WRITER, (repo,), 300),
+                        actor, NOW, workflow_candidate=candidate)
+        self.assertEqual(validate.call_count, 2)
+        self.assertIn("FOR UPDATE SKIP LOCKED", cursor.execute.call_args.args[0])
 
 
 class WorkflowApiTests(unittest.TestCase):
