@@ -22,6 +22,12 @@ def trusted():
     return architecture_evidence, build_governance_handoff, load_governance
 
 
+def read_git(root, arguments, *, timeout):
+    from getzilla.architecture_diff import run_git_read
+
+    return run_git_read(root, arguments, timeout=timeout)
+
+
 def read_main(url):
     if url != HEADS_URL:
         raise ValueError("unexpected GitHub reference")
@@ -50,7 +56,7 @@ def main(*, clock=utcnow):
                                transport=PublicGitHubTransport()) as poller:
             source = RepositoryIntakeContextSource(
                 Path(os.environ["FACTORY_INTAKE_CHECKOUT"]), owner_uid=int(os.environ["FACTORY_INTAKE_OWNER_UID"]),
-                fetch=read_main, trusted=trusted, clock=clock,
+                fetch=read_main, read_git=read_git, trusted=trusted, clock=clock,
             )
             run_installed(poller, source=source, observe=observe, clock=clock, stop=stop)
     except Exception:

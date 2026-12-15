@@ -34,12 +34,10 @@ def _refused(message: str) -> IssueRejected:
     return IssueRejected(message)
 
 
-def _git(root: Path, *arguments: str) -> str:
+def _git(read_git, root: Path, *arguments: str) -> str:
     # The installed read view copies only inert metadata. Never pass the clone's config to Git.
     try:
-        from getzilla.architecture_diff import run_git_read
-
-        code, output, _ = run_git_read(root, list(arguments), timeout=30)
+        code, output, _ = read_git(root, list(arguments), timeout=30)
         if code:
             raise _refused('trusted checkout does not answer a required Git question')
         return output.decode('utf-8').removesuffix('\n')
@@ -94,7 +92,7 @@ def _no_writable_descendant(root: Path, owner_uid: int) -> None:
                     pending.append(Path(entry.path))
 
 
-def _checkout(root: Path, base: str, owner_uid: int) -> None:
+def _checkout(root: Path, base: str, owner_uid: int, read_git) -> None:
     """The clone is exactly at the base, clean, whole, bound to Dimkox/Getzilla, owned by the
     expected account and not writable here.
     """
@@ -118,14 +116,14 @@ def _checkout(root: Path, base: str, owner_uid: int) -> None:
             raise _refused('trusted checkout must not use object alternates')
     except OSError as exc:
         raise _refused('trusted checkout is unreadable') from exc
-    if not _ORIGIN.fullmatch(_git(root, 'config', '--get-all', 'remote.origin.url')):
+    if not _ORIGIN.fullmatch(_git(read_git, root, 'config', '--get-all', 'remote.origin.url')):
         raise _refused('trusted checkout origin is not Dimkox/Getzilla')
-    _git(root, 'cat-file', '-e', base + '^{commit}')
-    if _git(root, 'rev-parse', 'HEAD') != base:
+    _git(read_git, root, 'cat-file', '-e', base + '^{commit}')
+    if _git(read_git, root, 'rev-parse', 'HEAD') != base:
         raise _refused('trusted checkout is not at the verified base')
-    if _git(root, 'status', '--porcelain', '--untracked-files=all'):
+    if _git(read_git, root, 'status', '--porcelain', '--untracked-files=all'):
         raise _refused('trusted checkout is not clean')
-    replaced = _git(root, 'rev-parse', base + '^{commit}')
+    replaced = _git(read_git, root, 'rev-parse', base + '^{commit}')
     if replaced != base:
         raise _refused('trusted checkout replaces the verified base')
 
@@ -133,7 +131,7 @@ def _checkout(root: Path, base: str, owner_uid: int) -> None:
 class RepositoryIntakeContextSource:
     """Read verified repository state and handoffs bound to the exact base (IntakeContextSource)."""
 
-    def __init__(self, root: Path, *, owner_uid, fetch, trusted, clock=None):
+    def __init__(self, root: Path, *, owner_uid, fetch, trusted, read_git, clock=None):
         """`owner_uid` owns every entry of the clone and is not the worker.
 
         `trusted()` returns (architecture_evidence, build_governance_handoff, load_governance).
@@ -144,10 +142,11 @@ class RepositoryIntakeContextSource:
             # The owner of the clone can change it; the worker that reads it never owns it.
             raise ValueError('the intake worker must not own the clone')
         self._owner_uid = owner_uid
-        if not callable(fetch) or not callable(trusted):
-            raise ValueError('an injected fetch and trusted handoff builders are required')
+        if not callable(fetch) or not callable(trusted) or not callable(read_git):
+            raise ValueError('an injected fetch, isolated Git reader and trusted handoff builders are required')
         self.root = Path(root)
         self.fetch = fetch
+        self._read_git = read_git
         self._trusted = trusted
         self._clock = clock or (lambda: datetime.now(timezone.utc))
 
@@ -181,7 +180,7 @@ class RepositoryIntakeContextSource:
         # A caller cannot pass a local commit that GitHub did not name.
         if self.verified_base(REPOSITORY) != exact_base_sha:
             raise _refused('exact base is not the head of main read from GitHub')
-        _checkout(self.root, exact_base_sha, self._owner_uid)
+        _checkout(self.root, exact_base_sha, self._owner_uid, self._read_git)
         try:
             try:
                 evidence, handoff, snapshot_loader = self._trusted()
@@ -216,7 +215,7 @@ class RepositoryIntakeContextSource:
                 raise _refused('governance handoff does not match the exact base')
             # The builders read the clone for some time. A change of the clone during that time
             # is a refusal, so the clone is checked again on the same base.
-            _checkout(self.root, exact_base_sha, self._owner_uid)
+            _checkout(self.root, exact_base_sha, self._owner_uid, self._read_git)
             architecture = ArchitectureHandoffV1(
                 architecture_contract_version=1,
                 architecture_digest=evidence_document['architecture_digest'],

@@ -116,7 +116,7 @@ class FactoryIntakeRunnerTests(unittest.TestCase):
         self.assertEqual(len(self.requests), 6)
         self.assertEqual(self.requests[-2:], ["/repos/Dimkox/Getzilla/git/ref/heads/main"] * 2)
         self.assertEqual(check.call_count, 2)
-        check.assert_called_with(self.root / "checkout", context.BASE, os.geteuid() + 1)
+        check.assert_called_with(self.root / "checkout", context.BASE, os.geteuid() + 1, runner.read_git)
         self.store.intake.assert_called_once()
         intake, actor, _ = self.store.intake.call_args.args
         self.assertEqual(actor.scopes, {"task:submit"})

@@ -1,4 +1,5 @@
 """IntakeContextSource: verified base and handoffs on the exact base of `main`."""
+from functools import partial
 from dataclasses import asdict, dataclass, replace
 import json
 import os
@@ -12,9 +13,11 @@ from getzilla_factory.github_intake import GitHubIssueProjection, IssueRejected
 from getzilla_factory.planner import PlanNode
 from getzilla_factory.github_intake_preparer import IntakeContext, configure
 from getzilla_factory import github_intake_context as module
-from getzilla_factory.github_intake_context import HEADS_URL, PLANNING_MARKER, RepositoryIntakeContextSource
+from getzilla_factory.github_intake_context import HEADS_URL, PLANNING_MARKER
+from getzilla.architecture_diff import run_git_read
 from getzilla_factory.models import Actor
 
+RepositoryIntakeContextSource = partial(module.RepositoryIntakeContextSource, read_git=run_git_read)
 BASE = 'b' * 40
 DIGESTS = {'architecture_digest': 'c' * 64, 'architecture_evidence_digest': 'd' * 64}
 GOVERNANCE_DIGEST = 'e' * 64
