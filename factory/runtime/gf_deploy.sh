@@ -44,6 +44,39 @@ hex32() { openssl rand -hex 32; }
 # A file that the service user reads: mode 0600, owner getzilla-factory, written by a rename.
 service_file() { local path=$1; printf '%s\n' "$2" > "$path.new"; chmod 0600 "$path.new"; chown "$service_user:$service_user" "$path.new"; mv -f "$path.new" "$path"; }
 
+# The model writer refuses to start without isolation. Own just this drop-in.
+install_worker_boundary() (
+  local dir="/etc/systemd/system/getzilla-factory-worker.service.d"
+  local target=$dir/99-model-boundary.conf
+  if [[ ! -e $dir && ! -L $dir ]]; then
+    mkdir -m 0755 "$dir"
+  fi
+  local mode
+  mode=$(stat -c %a "$dir")
+  if [[ -L $dir || ! -d $dir || ! -O $dir ]] || (( (8#$mode & 022) != 0 )); then
+    echo "unsafe worker drop-in directory" >&2
+    exit 1
+  fi
+  exec 9< "$dir"
+  flock -w 30 9
+  local tmp
+  tmp=$(mktemp "$dir/.boundary.XXXXXXXX")
+  trap 'rm -f -- "$tmp"' EXIT
+  printf '%s\n' '[Service]' 'Environment=FACTORY_WORKER_ISOLATION=bubblewrap' > "$tmp"
+  chmod 0644 "$tmp"
+  if [[ -e $target || -L $target ]]; then
+    if [[ -L $target || ! -f $target || ! -O $target || $(stat -c %h "$target") != 1 ]]; then
+      echo "unsafe worker boundary file" >&2
+      exit 1
+    fi
+    if [[ -s $target ]]; then
+      cmp -s "$tmp" "$target" || { echo "conflicting worker boundary" >&2; exit 1; }
+      if [[ $(stat -c %a "$target") == 644 ]]; then exit 0; fi
+    fi
+  fi
+  mv -fT -- "$tmp" "$target"
+)
+
 case "${1:-}" in
   pg)
     if [ ! -f "$pg_env" ]; then printf 'POSTGRES_PASSWORD=%s\n' "$(hex32)" > "$pg_env"; chmod 0600 "$pg_env"; fi
@@ -203,7 +236,10 @@ FACTORY_SEMANTIC_ADJUDICATOR_PASSWORD=$(cat "$etc/adjudicator.password")"
 
   units)
     sha=${2:?exact commit}
+    [[ "$sha" =~ ^[0-9a-f]{40}$ ]]
     templates=$release_root/releases/$sha/repository/factory/runtime
+    [[ -f $templates/getzilla-factory.service.in && -f $templates/getzilla-factory-worker.service.in ]]
+    install_worker_boundary
     install -m 0644 "$templates/getzilla-factory.service.in" /etc/systemd/system/getzilla-factory.service
     install -m 0644 "$templates/getzilla-factory-worker.service.in" /etc/systemd/system/getzilla-factory-worker.service
     systemctl daemon-reload
