@@ -150,6 +150,7 @@ class RepositoryIntakeContextSourceTests(unittest.TestCase):
         from getzilla_factory import intake_clone as clone
         from pathlib import Path
         from tempfile import TemporaryDirectory
+        self.addCleanup(os.umask, os.umask(0o077))
         with TemporaryDirectory() as folder, patch.object(os, "geteuid", return_value=self.owner):
             state = Path(folder)
             out = state / "clone"
@@ -202,6 +203,7 @@ class RepositoryIntakeContextSourceTests(unittest.TestCase):
         command, = args
         self.assertEqual(command[0], "/usr/bin/bwrap")
         for item in ("--clearenv", "--disable-userns", "GIT_TERMINAL_PROMPT", "GIT_ALLOW_PROTOCOL", "https",
+                     "TMPDIR", "/scratch", "--tmpfs",
                      "GIT_CONFIG_NOSYSTEM", "credential.helper=", "http.followRedirects=false",
                      "core.hooksPath=/dev/null", "fetch.fsckObjects=true"):
             self.assertIn(item, command)

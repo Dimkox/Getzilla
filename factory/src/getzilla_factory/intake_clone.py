@@ -23,6 +23,12 @@ def check_state(state):
             or stat.S_IMODE(info.st_mode) != 0o700 or state.resolve() != state
             or Path("/proc/self/uid_map").read_text().split() != ["994", "994", "1"]):
         raise ValueError("private service state required")
+    # Check the effective view before either unit makes a network request.
+    try:
+        Path("/home/pall").lstat()
+    except (FileNotFoundError, PermissionError):
+        return
+    raise ValueError("home directory is visible")
 
 
 def _git(root, *args):
@@ -37,7 +43,8 @@ def _git(root, *args):
         "/usr/bin/bwrap", "--unshare-all", "--unshare-user", *network, "--disable-userns",
         "--die-with-parent", "--new-session", "--cap-drop", "ALL", "--clearenv",
         "--ro-bind", "/usr", "/usr", "--ro-bind", "/lib", "/lib", "--ro-bind-try", "/lib64", "/lib64",
-        "--dev", "/dev", "--tmpfs", "/tmp", "--bind", str(root), "/clone", "--chdir", "/clone",
+        "--dev", "/dev", "--tmpfs", "/scratch", "--setenv", "TMPDIR", "/scratch",
+        "--bind", str(root), "/clone", "--chdir", "/clone",
         "--setenv", "HOME", "/nonexistent", "--setenv", "PATH", "/usr/bin:/bin",
         "--setenv", "GIT_CONFIG_NOSYSTEM", "1", "--setenv", "GIT_CONFIG_GLOBAL", "/dev/null",
         "--setenv", "GIT_TERMINAL_PROMPT", "0", "--setenv", "GIT_ALLOW_PROTOCOL", "https",

@@ -120,7 +120,15 @@ class IntakeTimerTests(unittest.TestCase):
         root.resolve.return_value = root
         root.stat.return_value.st_uid = 994
         root.stat.return_value.st_mode = 0o40700
-        with patch.object(os, "geteuid", return_value=994), patch.object(Path, "read_text", return_value="994 994 1") as read:
+        with (patch.object(os, "geteuid", return_value=994),
+              patch.object(Path, "read_text", return_value="994 994 1") as read,
+              patch.object(Path, "lstat", side_effect=FileNotFoundError) as home):
+            intake_clone.check_state(root)
+            self.assertEqual(home.call_count, 1)
+            home.side_effect = None
+            with self.assertRaises(ValueError):
+                intake_clone.check_state(root)
+            home.side_effect = PermissionError
             intake_clone.check_state(root)
             for mapping in ("994 994 2", "994 994 1 1000 1000 1", "0 0 1"):
                 read.return_value = mapping
