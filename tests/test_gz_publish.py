@@ -59,8 +59,8 @@ class PublicationTests(unittest.TestCase):
         worker.start()
         self.addCleanup(worker.stop)
 
-    def git(self, *args):
-        env = dict(PATH=os.defpath, HOME="/nonexistent", GIT_CONFIG_NOSYSTEM="1", TZ="UTC")
+    def git(self, *args, **dates):
+        env = dict(PATH=os.defpath, HOME="/nonexistent", GIT_CONFIG_NOSYSTEM="1", TZ="UTC", **dates)
         return subprocess.check_output(["git", *args], cwd=self.repo, env=env, stderr=subprocess.PIPE).decode().strip()
 
     def commit(self):
@@ -141,6 +141,23 @@ class PublicationTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "commit mismatch"):
                 operator.stage_objects(self.repo, manifest)
             self.assertEqual(api.call_count, 3)
+
+    def test_api_commit_preserves_each_git_timezone(self):
+        tree = self.git("rev-parse", "HEAD^{tree}")
+        head = self.git("commit-tree", tree, "-p", self.base, "-m", "Local task " + TASK,
+                        GIT_AUTHOR_DATE="2026-12-15T12:15:00+0300", GIT_COMMITTER_DATE="2026-12-15T05:10:01-0430")
+        manifest = dict(self.metadata, head=head, files=self.files[:1])
+        blob = self.git("rev-parse", head + ":" + self.files[0])
+        with patch.object(publish.api, "gh_api", side_effect=[{"sha": blob}, {"sha": tree}, {"sha": head}]) as api:
+            publish.Operator().stage_objects(self.repo, manifest)
+        commit = api.call_args.args[2]
+        self.assertEqual(commit["author"]["date"], "2026-12-15T12:15:00+03:00")
+        self.assertEqual(commit["committer"]["date"], "2026-12-15T05:10:01-04:30")
+        raw = export.git(self.repo, "cat-file", "commit", head)
+        for bad in (b"+0360", b"-2400"):
+            with patch.object(publish, "git", side_effect=[tree.encode(), raw.replace(b"+0300", bad)]):
+                with self.assertRaises(ValueError):
+                    publish._commit(self.repo, manifest)
 
     def test_select_only_released_completed_writer(self):
         cursor = Mock()

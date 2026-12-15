@@ -2,7 +2,7 @@
 """Publish a verified Factory #857 bundle using the operator's GitHub and Jira access."""
 
 import base64
-from datetime import datetime, timezone
+from datetime import datetime
 import json
 import os
 from pathlib import Path
@@ -55,14 +55,17 @@ def _commit(repo, manifest):
     tree = git(repo, "rev-parse", head + "^{tree}").decode().strip()
     message = "Local task " + manifest["task_id"] + "\n"
     name, email = "Getzilla local writer", "local-writer@example.invalid"
-    actor = re.escape(name + " <" + email + "> ") + r"([0-9]+) \+0000"
+    actor = re.escape(name + " <" + email + "> ") + r"([0-9]+) ([+-][0-9]{4})"
     match = re.fullmatch(f"tree {tree}\nparent {base}\nauthor {actor}\ncommitter {actor}\n\n{message}",
                          git(repo, "cat-file", "commit", head).decode())
     require(match, "unexpected result commit")
-    def person(timestamp):
-        date = datetime.fromtimestamp(int(timestamp), tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    def person(timestamp, offset):
+        zone = datetime.strptime(offset, "%z").tzinfo
+        suffix = "Z" if offset == "+0000" else offset[:3] + ":" + offset[3:]
+        date = datetime.fromtimestamp(int(timestamp), tz=zone).strftime("%Y-%m-%dT%H:%M:%S") + suffix
         return dict(name=name, email=email, date=date)
-    return dict(message=message, tree=tree, parents=[base], author=person(match[1]), committer=person(match[2]))
+    return dict(message=message, tree=tree, parents=[base],
+                author=person(match[1], match[2]), committer=person(match[3], match[4]))
 
 
 class Operator:
