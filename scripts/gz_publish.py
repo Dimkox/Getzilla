@@ -12,6 +12,8 @@ import sys
 import tempfile
 import urllib.request
 
+sys.dont_write_bytecode = True
+
 if __name__ == "__main__":
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
