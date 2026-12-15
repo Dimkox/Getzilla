@@ -1253,6 +1253,19 @@ class ModelUsageTests(TemporaryRoot):
         return [item for item in self.service.method_calls
                 if item[0] == "commit_execution_proposal" and item[2]["event_type"] == "usage.reported"]
 
+    def test_packet_refusal_preserves_one_usage_and_one_validation_failure(self):
+        dispatch = self.dispatch(journal_records=[self.record(input_tokens=11, output_tokens=7)])
+        with patch.object(FakeWriter, "status", "writer_failed"), \
+                patch.object(FakeWriter, "failure_detail", "answer_not_json"):
+            dispatch(EXECUTION, PACKET, self.renew)
+        self.assertIsNone(dispatch.last_error)
+        proposals = [call[2] for call in self.service.method_calls if call[0] == "commit_execution_proposal"]
+        self.assertEqual([item["event_type"] for item in proposals], ["usage.reported", "run.failed"])
+        self.assertEqual(proposals[1]["payload"], {
+            "failure_class": "validation", "diagnostic": "local writer result writer_failed: answer_not_json",
+        })
+        self.assertEqual((dispatch.outcome.status, dispatch.outcome.anchored_ref), ("rejected", None))
+
     def test_the_usage_proposal_comes_from_the_journal_of_the_proxy(self):
         from getzilla_factory.pricing import UsageTokens, calculate_cost_usd_micros
         from getzilla_factory.protocol import PROTOCOL_VERSION_V2
