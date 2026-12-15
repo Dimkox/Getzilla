@@ -1,0 +1,67 @@
+{
+  "cli_version": "0.13.5",
+  "checkpoint_id": "01M9XX9JQB5ARVAZ07TD7TXJSS",
+  "session_id": "01a27ad6-0010-77d0-a08a-9d9a03243f4e",
+  "strategy": "manual-commit",
+  "created_at": "2026-12-15T22:31:20.971299751Z",
+  "branch": "codex/gzdev-258-publish-857",
+  "checkpoints_count": 1,
+  "files_touched": [
+    "scripts/getzilla_factory_publish.py",
+    "scripts/gz_publish.py",
+    "tests/test_product_reporting.py"
+  ],
+  "agent": "Codex",
+  "model": "gpt-6.3-astra",
+  "turn_id": "bf7099b30121",
+  "checkpoint_transcript_start": 7783,
+  "transcript_lines_at_start": 7783,
+  "compact_transcript_start": 1323,
+  "token_usage": {
+    "input_tokens": 127530,
+    "cache_creation_tokens": 0,
+    "cache_read_tokens": 10066103,
+    "output_tokens": 8244,
+    "api_call_count": 48,
+    "subagent_tokens": {
+      "input_tokens": 97753,
+      "cache_creation_tokens": 0,
+      "cache_read_tokens": 5820631,
+      "output_tokens": 8253,
+      "api_call_count": 44
+    },
+    "subagent_tokens_complete": true
+  },
+  "session_token_usage": {
+    "input_tokens": 944122,
+    "cache_creation_tokens": 0,
+    "cache_read_tokens": 126904034,
+    "output_tokens": 182102,
+    "api_call_count": 927,
+    "subagent_tokens": {
+      "input_tokens": 1846249,
+      "cache_creation_tokens": 0,
+      "cache_read_tokens": 95650124,
+      "output_tokens": 176869,
+      "api_call_count": 787
+    },
+    "subagent_tokens_complete": true
+  },
+  "redaction": {
+    "replacements": 166,
+    "layers": {
+      "betterleaks": 18,
+      "connection_string": 0,
+      "credential_key": 0,
+      "credential_value": 6,
+      "credentialed_uri": 0,
+      "entropy": 142,
+      "key_context": 0,
+      "provider_token": 0,
+      "shell_stdin": 0
+    }
+  },
+  "session_metrics": {
+    "turn_count": 8
+  }
+}
