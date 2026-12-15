@@ -121,6 +121,15 @@ class WorkerUnitInstallTests(unittest.TestCase):
             return subprocess.run(["bash", str(self.script), stage, self.sha], cwd=self.root,
                                   env={"PATH": f"{self.root}:/usr/bin:/bin"}, capture_output=True, timeout=15)
 
+        systemctl = self.root / "systemctl"
+        original = systemctl.read_bytes()
+        systemctl.write_text("#!/bin/sh\nexit 1\n")
+        self.assertNotEqual(stage("packet-worker").returncode, 0)
+        selectors = (self.boundary.parent / "99-packet-worker.conf",
+                     self.units / "getzilla-factory.service.d/99-packet-worker.conf",
+                     self.units / "getzilla-packet.conf")
+        self.assertFalse(any(path.exists() for path in selectors))
+        systemctl.write_bytes(original)
         installed = stage("packet-worker")
         self.assertEqual(installed.returncode, 0, installed.stderr)
         self.assertEqual(next(tool.iterdir()).read_bytes(), client.read_bytes())
@@ -131,4 +140,5 @@ class WorkerUnitInstallTests(unittest.TestCase):
         self.assertEqual(stage("packet-worker").returncode, 0)
         self.assertEqual(stage("packet-worker-off").returncode, 0)
         self.assertFalse(selector.exists())
+        self.assertFalse(any(path.exists() for path in selectors))
         self.assertEqual(before, prototype.read_bytes())

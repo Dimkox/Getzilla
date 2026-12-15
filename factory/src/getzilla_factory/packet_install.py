@@ -6,7 +6,7 @@ import os
 from pathlib import Path
 import tempfile
 
-from . import packet_client
+from . import packet_client, packet_scope
 from .launcher import MAX_PROFILE_BYTES, load_worker_profile
 from .settings import read_private_file
 
@@ -40,14 +40,26 @@ def install_profile(source, destination):
                     native_version="1.0.0", native_digest=digest)
     # A template cannot grant files. Only a separate approved task can supply them.
     selection["capability_policy"]["allowed_paths"] = []
-    prompt = b"Follow only the admitted task. Edit only the supplied files."
+    prompt = packet_scope.PROMPT
     selection["prompt_template_digest"] = hashlib.sha256(prompt).hexdigest()
     prompt_file = destination.with_suffix(".prompt")
     data.update(prompt_file=str(prompt_file), checks=[
         ["/usr/bin/env", "PYTHONPATH=factory/src", "/usr/bin/python3", "-B", "-m", "unittest",
          "factory.tests.test_landing_renderer"]])
+    with tempfile.TemporaryDirectory(dir=destination.parent) as stage:
+        candidate = Path(stage) / "candidate.json"
+        trial_prompt = Path(stage) / "candidate.prompt"
+        _create(trial_prompt, prompt)
+        _create(candidate, json.dumps(dict(data, prompt_file=str(trial_prompt))).encode())
+        load_worker_profile(candidate)
+    raw = (json.dumps(data, sort_keys=True) + "\n").encode()
+    if len(raw) > MAX_PROFILE_BYTES:
+        raise ValueError("oversized packet profile")
+    if destination.exists() or destination.is_symlink():
+        if read_private_file(destination, MAX_PROFILE_BYTES, single_link=True) != raw:
+            raise ValueError("conflicting packet profile")
     _create(prompt_file, prompt)
-    _create(destination, (json.dumps(data, sort_keys=True) + "\n").encode())
+    _create(destination, raw)
     load_worker_profile(destination)
 
 

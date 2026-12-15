@@ -19,9 +19,10 @@ def files(root, paths):
     for name in paths:
         path = root / name
         if (not name or Path(name).is_absolute() or str(Path(name)) != name
-                or path.suffix.lower() in {".pem", ".key", ".p12", ".pfx"}
-                or any(part in {"..", ".git", ".env", ".ssh", ".gnupg", ".aws", ".netrc"}
-                       or part.startswith(".env.") for part in Path(name).parts)):
+                or path.suffix.lower() in {".pem", ".key", ".p12", ".pfx", ".env"}
+                or any(part in {"..", ".git", ".env", ".ssh", ".gnupg", ".aws", ".netrc", ".kube",
+                                "credentials", "secrets", "id_rsa", "id_ed25519", "id_ecdsa"}
+                       or part.startswith(".env.") for part in Path(name.lower()).parts)):
             raise ValueError("invalid packet path")
         try:
             info = path.lstat()
@@ -90,7 +91,7 @@ def apply(task, names, *, root):
         if key not in sources or not old or old == new or "\0" in new:
             raise ValueError("invalid edit target")
         current = changed.get(key, sources[key])
-        if current.count(old) != 1:
+        if current.find(old) < 0 or current.find(old) != current.rfind(old):
             raise ValueError("non-unique edit")
         changed[key] = current.replace(old, new, 1)
     encoded = {name: text.encode("utf-8") for name, text in changed.items()}

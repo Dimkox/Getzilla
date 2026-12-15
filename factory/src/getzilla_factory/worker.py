@@ -11,6 +11,7 @@ from threading import Event
 
 from .execution_contracts import ExecutionSelectionV1, TaskPacketV1
 from .models import Actor, ExecutionGrant, LeaseGrant, RunRole
+from . import packet_client, packet_scope
 from .recovery import ExecutionRecovery, ExecutionRecoveryCursor
 from .service import FactoryService
 from .store import FenceError
@@ -61,12 +62,15 @@ class FactoryWorker:
         """Try the ready nodes in graph order and prepare at most one run."""
         due = now + self.idle_delay
         task_id = None
-        if (isinstance(self.selection, ExecutionSelectionV1)
-                and self.selection.provider.adapter_id == "getzilla-packet"
-                and not self.selection.capability_policy.allowed_paths):
-            return WorkerStep('idle', next_due_at=due, reason='packet-files-required')
+        selected = self.selection
+        if isinstance(selected, Mapping):
+            selected = ExecutionSelectionV1.from_dict(selected)
         try:
             readiness = self.service.workflow_ready(actor=self.actor)
+            if selected.provider.adapter_id == packet_client.CLIENT:
+                if selected.capability_policy.allowed_paths or packet_scope.NODE.node_key not in readiness['ready']:
+                    return WorkerStep('idle', next_due_at=due, reason='packet-files-required')
+                readiness = dict(readiness, ready=[packet_scope.NODE.node_key])
             for node_key in readiness['ready']:
                 candidate = self.service.workflow_ready(node_key=node_key, actor=self.actor)
                 task_id = candidate.factory_task_id

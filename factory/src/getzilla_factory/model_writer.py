@@ -345,6 +345,9 @@ class LocalModelWriter:
         files = tuple(packet.capability_policy.allowed_paths)
         if not files:
             raise ModelWriterError("model_writer_files_empty")
+        if self.model.identity.client_id == CLIENT:
+            from .packet_scope import verify_packet
+            verify_packet(packet, prompt)
         writer = self._writer
         if self._files_index is not None:
             # One argument per path, without a shell; the files sit at the tail of the command.

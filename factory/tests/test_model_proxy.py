@@ -134,7 +134,7 @@ class TemporaryRoot(unittest.TestCase):
     def proxy(self, *, socket_path, key=None, upstream, client=None,
               allowed=("POST /v1/chat/completions",), **changes):
         parts = {"socket_path": socket_path, "key_file": key or self.key_file(), "upstream_url": upstream,
-                 "allowed": allowed}
+                 "allowed": allowed, "client": client}
         parts.update(changes)
         return ModelProxy(**parts)
 
@@ -327,6 +327,29 @@ class ProxyServeTests(TemporaryRoot):
         self.addCleanup(stop.set)
         self.addCleanup(thread.join, 5)
         return stop
+
+    def test_packet_client_uses_the_installed_loopback_upstream_over_the_unix_proxy(self):
+        from unittest.mock import patch
+        from getzilla_factory import packet_client
+        import httpx
+
+        calls = []
+
+        def answer(request):
+            calls.append((str(request.url), json.loads(request.content)["model"]))
+            return httpx.Response(200, json={"usage": {"prompt_tokens": 2, "completion_tokens": 1}})
+
+        with httpx.Client(base_url="https://upstream.invalid", transport=httpx.MockTransport(answer)) as client:
+            proxy = self.proxy(socket_path=self.socket_path, upstream="http://127.0.0.1:18791",
+                               allowed=("POST /chat/completions",), client=client)
+            self.assertIs(proxy._client, client)
+            stop = self.start_proxy(proxy)
+            try:
+                with patch.object(packet_client, "PROXY", str(self.socket_path)):
+                    packet_client.request("test", {"example.txt": "fixture"})
+                self.assertEqual(calls, [("https://upstream.invalid/chat/completions", "recursive/flint-v1.1:free")])
+            finally:
+                stop.set()
 
     def test_one_request_reaches_only_the_allowed_host_and_the_key_stays_with_the_proxy(self):
         self.start_proxy(self.proxy(socket_path=self.socket_path, upstream=f"http://{self.upstream.authority}"))

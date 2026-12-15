@@ -1253,6 +1253,17 @@ class ModelUsageTests(TemporaryRoot):
         return [item for item in self.service.method_calls
                 if item[0] == "commit_execution_proposal" and item[2]["event_type"] == "usage.reported"]
 
+    def test_rejected_patch_keeps_the_usage_proposal_and_fails_the_run(self):
+        dispatch = self.dispatch(journal_records=[self.record(input_tokens=11, output_tokens=7)])
+        with patch.object(FakeWriter, "status", "patch_limit_exceeded"):
+            dispatch(EXECUTION, PACKET, self.renew)
+        commits = self.usage_commits()
+        self.assertEqual(len(commits), 1)
+        usage = commits[0][2]["payload"]
+        self.assertEqual((usage["input_tokens"], usage["output_tokens"]), (11, 7))
+        self.assertEqual(self.service.commit_execution_proposal.call_args.kwargs["event_type"], "run.failed")
+        self.assertEqual(self.admit.call_args.args[1].outcome, "rejected")
+
     def test_the_usage_proposal_comes_from_the_journal_of_the_proxy(self):
         from getzilla_factory.pricing import UsageTokens, calculate_cost_usd_micros
         from getzilla_factory.protocol import PROTOCOL_VERSION_V2

@@ -253,7 +253,23 @@ FACTORY_SEMANTIC_ADJUDICATOR_PASSWORD=$(cat "$etc/adjudicator.password")"
     exec 9< "$system"
     flock -w 30 9
     tmp=$(mktemp -d "$system/.packet.XXXXXXXX")
-    trap 'rm -f -- "$tmp"/{profile,worker,server}; rmdir "$tmp"' EXIT
+    modified=()
+    finish_packet() {
+      local rc=$? i
+      if ((rc != 0 && ${#modified[@]})); then
+        for i in "${modified[@]}"; do
+          if [[ $1 == packet-worker ]]; then
+            rm -f -- "${files[i]}"
+          else
+            mv -T "$tmp/previous-$i" "${files[i]}"
+          fi
+        done
+        systemctl daemon-reload || echo "reload after packet rollback failed" >&2
+      fi
+      rm -f -- "$tmp"/{profile,worker,server,previous-0,previous-1,previous-2}
+      rmdir "$tmp"
+    }
+    trap 'finish_packet "$1"' EXIT
     printf '%s\n' 'FACTORY_WORKER_PROFILE_FILE=/etc/getzilla-factory/worker-profile-packet-v1.json' > "$tmp/profile"
     printf '%s\n' '[Service]' "EnvironmentFile=$system/getzilla-packet.conf" > "$tmp/server"
     # Reset just the ordinary worker list. Keep the existing DAG file untouched for rollback.
@@ -270,7 +286,12 @@ FACTORY_SEMANTIC_ADJUDICATOR_PASSWORD=$(cat "$etc/adjudicator.password")"
       fi
     done
     if [[ $1 == packet-worker-off ]]; then
-      rm -f -- "${files[2]}" "${files[1]}" "${files[0]}"
+      for i in 2 1 0; do
+        if [[ -e ${files[i]} ]]; then
+          mv -T "${files[i]}" "$tmp/previous-$i"
+          modified+=("$i")
+        fi
+      done
     else
       client=$target/repository/factory/src/getzilla_factory/packet_client.py
       [[ -f $client && ! -L $client && -O $client ]]
@@ -283,7 +304,10 @@ FACTORY_SEMANTIC_ADJUDICATOR_PASSWORD=$(cat "$etc/adjudicator.password")"
       cmp -s "$tool" "$client"
       runuser -u "$service_user" -- "$target/venv/bin/python" -IB -m getzilla_factory.packet_install
       for i in 0 1 2; do
-        if [[ ! -e ${files[i]} ]]; then mv -T "$tmp/${parts[i]}" "${files[i]}"; fi
+        if [[ ! -e ${files[i]} ]]; then
+          mv -T "$tmp/${parts[i]}" "${files[i]}"
+          modified+=("$i")
+        fi
       done
     fi
     systemctl daemon-reload

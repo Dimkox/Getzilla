@@ -367,7 +367,11 @@ class LocalWriter:
                 status = 'scope_violation'
             diff = self._git(workspace, 'diff', '--cached', '--binary', expected)
             if len(diff) > packet.limits.max_output_bytes:
-                raise ValueError('result patch exceeds output budget')
+                if not getattr(self.confine, 'packet_only', False):
+                    raise ValueError('result patch exceeds output budget')
+                # Return a rejected run through normal proxy accounting. Publish no patch or commit.
+                status = 'patch_limit_exceeded'
+                diff = b''
             fd = os.open(patch, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
             with os.fdopen(fd, 'wb') as target:
                 target.write(diff)

@@ -53,6 +53,19 @@ class LocalWriterTests(unittest.TestCase):
         return LocalWriter(self.repo, self.root / 'runs', (sys.executable, str(self.writer)),
                            ((sys.executable, '-B', 'check.py'),))
 
+    def test_packet_patch_overflow_returns_rejection_for_usage_reporting(self):
+        from dataclasses import replace
+        from unittest.mock import Mock
+
+        runner = self.runner()
+        runner.confine = Mock(packet_only=True, identity="fixture")
+        runner.confine.command.return_value = ()
+        packet = replace(self.packet, limits=replace(self.packet.limits, max_output_bytes=64))
+        result = runner.run(packet, "Return 42")
+        self.assertEqual(result.status, "patch_limit_exceeded")
+        self.assertEqual(result.result_head_sha, self.head)
+        self.assertEqual(result.patch.read_bytes(), b"")
+
     def test_writer_changes_only_isolated_worktree_and_retains_tested_patch(self):
         result = self.runner().run(self.packet, 'Return 42')
         self.assertEqual(result.status, 'checks_passed')
