@@ -1,5 +1,6 @@
 """Exercise the user service without a live user manager, PostgreSQL, repo or GitHub."""
 from contextlib import contextmanager
+import json
 import os
 from pathlib import Path
 import sys
@@ -28,10 +29,24 @@ class IntakeTimerTests(unittest.TestCase):
         self.assertEqual(self.state.stat().st_mode & 0o777, 0o700)
         service = self.units / "getzilla-factory-intake.service"
         timer = service.with_suffix(".timer")
-        self.assertEqual(set(self.units.iterdir()), {service, timer})
+        fetch = self.units / "getzilla-factory-intake-fetch.service"
+        self.assertEqual(set(self.units.iterdir()), {service, timer, fetch})
+        for unit in (service, fetch):
+            self.assertIn("ProtectHome=yes", unit.read_text())
+            self.assertIn("PrivateUsers=yes", unit.read_text())
+            self.assertNotIn("/home/pall", unit.read_text())
+            self.assertNotIn("UID=1000", unit.read_text())
+        self.assertIn("StateDirectory=getzilla-intake", fetch.read_text())
+        self.assertIn("StateDirectoryMode=0700", fetch.read_text())
+        self.assertIn("RefuseManualStart=yes", fetch.read_text())
+        self.assertNotIn("EnvironmentFile=", fetch.read_text())
+        self.assertIn("-IB -m getzilla_factory.intake_clone", fetch.read_text())
+        self.assertIn("Requires=" + fetch.name, service.read_text())
+        self.assertIn("After=" + fetch.name, service.read_text())
+        self.assertIn("ReadOnlyPaths=/var/lib/getzilla-factory/.local/state/getzilla-intake", service.read_text())
+        self.assertIn(" --check", service.read_text())
         self.assertIn("OnUnitInactiveSec=1h", timer.read_text())
         for part in ("Type=oneshot", "UMask=0077", "ConditionUser=getzilla-factory",
-                     "Environment=FACTORY_INTAKE_OWNER_UID=1000",
                      "ReadOnlyPaths=/opt/getzilla-factory", "-IB", "--scheduled"):
             self.assertIn(part, service.read_text())
         removed = {key for line in service.read_text().splitlines() if line.startswith("UnsetEnvironment=")
@@ -39,6 +54,7 @@ class IntakeTimerTests(unittest.TestCase):
         for role in ("ARTIFACT_ATTESTOR", "SEMANTIC_ADJUDICATOR", "SEMANTIC_COORDINATOR", "SEMANTIC_VALIDATOR"):
             self.assertIn(f"FACTORY_{role}_DATABASE_URL", removed)
         self.assertNotIn("FACTORY_DATABASE_URL", removed)
+        self.assertIn("FACTORY_WORKER_REPOSITORY", removed)
         intake_units.install(self.units, self.state)
         self.assertEqual(inode, self.ledger.stat().st_ino)
         timer.write_text("foreign")
@@ -98,18 +114,48 @@ class IntakeTimerTests(unittest.TestCase):
             self.assertEqual(runner.cli(["--unknown"]), 2)
             self.assertEqual(schedule.call_count, 2)
 
-    def test_checkout_owner_is_independent(self):
-        checkout = Mock()
-        with patch.dict(os.environ, FACTORY_INTAKE_OWNER_UID="1000"), patch.object(os, "geteuid", return_value=994):
-            checkout.stat.return_value.st_uid = 1000
-            self.assertEqual(runner.checkout_owner(checkout), 1000)
-            for uid in (0, 994, 1001):
-                checkout.stat.return_value.st_uid = uid
+    def test_private_service_state_requires_exact_uid_and_mapping(self):
+        from getzilla_factory import intake_clone
+        root = Mock()
+        root.resolve.return_value = root
+        root.stat.return_value.st_uid = 994
+        root.stat.return_value.st_mode = 0o40700
+        with patch.object(os, "geteuid", return_value=994), patch.object(Path, "read_text", return_value="994 994 1") as read:
+            intake_clone.check_state(root)
+            for mapping in ("994 994 2", "994 994 1 1000 1000 1", "0 0 1"):
+                read.return_value = mapping
                 with self.assertRaises(ValueError):
-                    runner.checkout_owner(checkout)
-                if uid in (0, 994):
-                    with patch.dict(os.environ, FACTORY_INTAKE_OWNER_UID=str(uid)), self.assertRaises(ValueError):
-                        runner.checkout_owner(checkout)
+                    intake_clone.check_state(root)
+            read.return_value = "994 994 1"
+            for owner, mode in ((1000, 0o40700), (994, 0o40750)):
+                root.stat.return_value.st_uid = owner
+                root.stat.return_value.st_mode = mode
+                with self.assertRaises(ValueError):
+                    intake_clone.check_state(root)
+
+    def test_prepare_requires_exact_release_and_exclusive_access(self):
+        from getzilla_factory import intake_clone
+        from factory.tests.test_github_intake_context import answer
+        base = "b" * 40
+        release = self.root / base
+        release.mkdir()
+        (release / "RELEASE_SHA").write_text(base)
+        with (patch.dict(os.environ, STATE_DIRECTORY=str(self.root), clear=True),
+              patch.object(sys, "prefix", str(release / "venv")),
+              patch.object(intake_clone, "STATE", self.root),
+              patch.object(intake_clone, "check_state"),
+              patch.object(intake_clone, "read_public", return_value=answer("c" * 40)) as ref,
+              patch.object(intake_clone, "prepare") as refresh):
+            self.assertEqual(intake_clone.main(), 2)
+            refresh.assert_not_called()
+            ref.return_value = answer(base)
+            with runner.locked_clone(self.root):
+                self.assertEqual(intake_clone.main(), 2)
+            refresh.assert_not_called()
+            self.assertEqual(intake_clone.main(), 0)
+            refresh.assert_called_once_with(self.root, base)
+            refresh.side_effect = OSError("offline")
+            self.assertEqual(intake_clone.main(), 2)
 
     def test_only_read_only_checkout_for_current_release_can_run(self):
         from factory.runtime import intake_units
@@ -120,12 +166,14 @@ class IntakeTimerTests(unittest.TestCase):
         stamp = release / "RELEASE_SHA"
         stamp.write_text(base)
         (self.root / "current").symlink_to(release)
-        checkout = self.root / "intake" / base
-        checkout.mkdir(parents=True)
+        checkout = self.root / "private" / "clone"
+        checkout.mkdir(parents=True, mode=0o700)
         with (patch.object(runner, "RELEASE_ROOT", self.root),
-              patch.dict(os.environ, FACTORY_INTAKE_LEDGER=str(self.ledger), FACTORY_PACKET_BASE=base,
-                         FACTORY_INTAKE_OWNER_UID=str(os.geteuid() + 1), clear=True),
-              patch.object(runner, "checkout_owner", return_value=os.geteuid() + 1, create=True),
+              patch.dict(os.environ, FACTORY_INTAKE_LEDGER=str(self.ledger), FACTORY_PACKET_BASE=base, clear=True),
+              patch("getzilla_factory.intake_clone.STATE", checkout.parent),
+              patch("getzilla_factory.intake_clone.check_state"),
+              patch.object(runner, "read_main", return_value=json.dumps(
+                  {"ref": "refs/heads/main", "object": {"type": "commit", "sha": base}}).encode()),
               patch("getzilla.governance.load_governance"), patch("getzilla.governance.governance_digests",
                   return_value={"governance_digest": "a" * 64}),
               patch.object(runner, "main", return_value=0) as main, patch.object(os, "statvfs") as vfs):
@@ -137,10 +185,13 @@ class IntakeTimerTests(unittest.TestCase):
             self.assertEqual(runner.scheduled(), 2)
             main.assert_not_called()
             stamp.write_text(base)
+            with patch.object(runner, "read_main", return_value=b"{}"):
+                self.assertEqual(runner.scheduled(), 2)
+                main.assert_not_called()
             with patch.object(runner, "schedule_guard") as guard, \
                     patch("getzilla_factory.github_intake_context._checkout") as verify:
                 self.assertEqual(runner.scheduled(check=True), 0)
-                verify.assert_called_once_with(checkout, base, int(os.environ["FACTORY_INTAKE_OWNER_UID"]), runner.read_git)
+                verify.assert_called_once_with(checkout, base, os.geteuid(), runner.read_git)
                 guard.assert_called_once_with("a" * 64)
                 main.assert_not_called()
             self.assertEqual(runner.scheduled(), 0)
@@ -227,6 +278,9 @@ class IntakeTimerTests(unittest.TestCase):
                 query = sql.replace("%s", "?")
                 self.assertEqual(db.execute(query, (20, params[1])).fetchall(), [(1,)])
                 self.assertEqual(db.execute(query, (20, "c" * 64)).fetchall(), [])
+                db.execute("UPDATE factory.m0_bootstrap_exceptions SET issuer='other'")
+                self.assertEqual(db.execute(query, (20, params[1])).fetchall(), [])
+                db.execute("UPDATE factory.m0_bootstrap_exceptions SET issuer='Dimkox'")
                 db.execute("UPDATE factory.m0_bootstrap_exceptions SET expires_at=21")
                 self.assertEqual(db.execute(query, (20, params[1])).fetchall(), [])
             cursor.fetchall.return_value = []

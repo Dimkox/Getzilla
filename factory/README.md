@@ -83,27 +83,30 @@ before each change. Keep the timer disabled during installation.
 
 1. Use `gf_deploy.sh` to install the release, units and `packet-worker` profile.
    Restart the server and worker. Verify bubblewrap and the approved free model.
-2. Put a clean, full clone of `https://github.com/Dimkox/Getzilla.git` at
-   `/opt/getzilla-factory/intake/<SHA>`. Verify that `pall` owns UID 1000 on claw.
-   The intake unit pins this UID and removes worker and other database roles.
-   Detach HEAD at the release SHA. Give the service account read access only.
-   Exclude links, alternates and local changes.
+2. Use the private state of `getzilla-factory` (UID 994). Keep the user namespace
+   mapping `994 994 1`. Both units hide home directories. Only the fetch unit
+   writes to `~getzilla-factory/.local/state/getzilla-intake/clone` (0700).
+   Each run fetches public main over HTTPS without credentials. It verifies
+   the commit against GitHub and the release before detaching HEAD. The intake
+   unit mounts this clone read-only. A failed fetch blocks polling.
 3. Use the approved user manager for `getzilla-factory`. Check linger and the
    user masks. As this user, run the release Python with
    `-IB factory/runtime/intake_units.py install` from the release repository.
    Run `systemctl --user daemon-reload`. Keep the private admission ledger across
    upgrades. Restore a missing ledger from backup. The database refuses a new
    generation of issue 857 even if a restored ledger lacks the original record.
-4. Wait for the same worker to run for more than ten minutes. Run the intake
-   service command once with `--check` in the same service environment and
-   read-only mount namespace. Require a zero exit status. This checks the
-   checkout, worker identity and current `claw-lab-dev` policy in `factory_lab`.
+4. Wait for the same worker to run for more than ten minutes. Verify the
+   current `claw-lab-dev` policy in `factory_lab`. After merge, start
+   `systemctl --user start getzilla-factory-intake.service` once. The service
+   runs `--check` before the scheduled command. Require exit 0 from both
+   units. Verify the task in Factory before enabling the timer.
 5. Run `systemctl --user enable --now getzilla-factory-intake.timer`. Check the
    first service result and the task identity. A scan can report a submission
    when it replays the same request. Check the stored task count separately.
 
 On failure, disable and stop the user timer. Stop the intake service.
-Preserve the latest ledger. Use `intake_units.py remove` for newly installed
+Preserve the latest ledger. Check the stored task and use the matching ledger
+backup when you restore a release. Use `intake_units.py remove` for newly installed
 units. Restore the saved units and release. Reload the managers and verify
 the previous services. Restore only user masks and linger changed in this
 operation. Check existing work before resuming.

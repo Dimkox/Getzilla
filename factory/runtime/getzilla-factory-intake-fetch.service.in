@@ -1,0 +1,17 @@
+[Unit]
+Description=Prepare the private checkout for one Factory intake
+RefuseManualStart=yes
+
+[Service]
+Type=oneshot
+UMask=0077
+StateDirectory=getzilla-intake
+StateDirectoryMode=0700
+ExecStart=/opt/getzilla-factory/current/venv/bin/python -IB -m getzilla_factory.intake_clone
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateUsers=yes
+PrivateTmp=yes
+TimeoutStartSec=6min
+KillMode=control-group

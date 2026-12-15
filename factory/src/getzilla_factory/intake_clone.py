@@ -1,0 +1,130 @@
+"""Prepare one private, anonymous GitHub checkout before the read-only poll."""
+import fcntl
+import os
+from pathlib import Path
+import stat
+import subprocess
+import sys
+import tempfile
+
+from .contracts import HEX40
+from .github_intake_context import main_sha
+from .github_transport import read_public
+
+STATE = Path("/var/lib/getzilla-factory/.local/state/getzilla-intake")
+URL = "https://github.com/Dimkox/Getzilla.git"
+_CONFIG = ('[core]\n\trepositoryformatversion = 0\n\tfilemode = true\n\tbare = false\n'
+           '[remote "origin"]\n\turl = ' + URL + '\n').encode()
+
+
+def check_state(state):
+    info = state.stat()
+    if (os.geteuid() != 994 or info.st_uid != 994 or not stat.S_ISDIR(info.st_mode)
+            or stat.S_IMODE(info.st_mode) != 0o700 or state.resolve() != state
+            or Path("/proc/self/uid_map").read_text().split() != ["994", "994", "1"]):
+        raise ValueError("private service state required")
+
+
+def _git(root, *args):
+    # Only the explicit fetch has a network namespace shared with the host.
+    network = []
+    if args[0] == "fetch":
+        if args != _FETCH:
+            raise ValueError("unexpected GitHub fetch")
+        network = ["--share-net", "--ro-bind", "/etc/resolv.conf", "/etc/resolv.conf",
+                   "--ro-bind", "/etc/ssl/certs/ca-certificates.crt", "/etc/ssl/certs/ca-certificates.crt"]
+    argv = [
+        "/usr/bin/bwrap", "--unshare-all", "--unshare-user", *network, "--disable-userns",
+        "--die-with-parent", "--new-session", "--cap-drop", "ALL", "--clearenv",
+        "--ro-bind", "/usr", "/usr", "--ro-bind", "/lib", "/lib", "--ro-bind-try", "/lib64", "/lib64",
+        "--dev", "/dev", "--tmpfs", "/tmp", "--bind", str(root), "/clone", "--chdir", "/clone",
+        "--setenv", "HOME", "/nonexistent", "--setenv", "PATH", "/usr/bin:/bin",
+        "--setenv", "GIT_CONFIG_NOSYSTEM", "1", "--setenv", "GIT_CONFIG_GLOBAL", "/dev/null",
+        "--setenv", "GIT_TERMINAL_PROMPT", "0", "--setenv", "GIT_ALLOW_PROTOCOL", "https",
+        "--", "/usr/bin/git", "--no-replace-objects", "-c", "core.hooksPath=/dev/null",
+        "-c", "credential.helper=", "-c", "http.followRedirects=false", "-c", "fetch.fsckObjects=true",
+        "-c", "core.fsmonitor=false", "-c", "submodule.recurse=false", *args,
+    ]
+    return subprocess.run(argv, env={}, cwd="/", close_fds=True, stdin=subprocess.DEVNULL,
+                          stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, check=True, timeout=240
+                          ).stdout.decode("ascii").strip()
+
+
+def _validate(root):
+    # A previous scan must not supply configuration, redirects or an alternate object store.
+    if root.resolve() != root or stat.S_IMODE(root.stat().st_mode) != 0o700:
+        raise ValueError("unsafe clone")
+    pending = [root]
+    while pending:
+        path = pending.pop()
+        info = path.lstat()
+        if info.st_uid != os.geteuid() or info.st_mode & 0o022:
+            raise ValueError("unsafe clone owner")
+        if stat.S_ISDIR(info.st_mode):
+            pending.extend(path.iterdir())
+        elif not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+            raise ValueError("unexpected clone entry")
+    meta = root / ".git"
+    if (not meta.is_dir() or (meta / "config").read_bytes() != _CONFIG
+            or any((meta / name).exists() for name in (
+                "commondir", "config.worktree", "objects/info/alternates", "objects/info/http-alternates",
+                "info/grafts", "shallow", "refs/replace"))):
+        raise ValueError("unexpected clone metadata")
+
+
+_FETCH = ("fetch", "--no-auto-maintenance", "--no-tags", "--no-recurse-submodules",
+          "--no-write-fetch-head", URL, "refs/heads/main:refs/remotes/origin/main")
+
+
+def _update(root, base):
+    _validate(root)
+    _git(root, *_FETCH)
+    if _git(root, "rev-parse", "--verify", "refs/remotes/origin/main^{commit}") != base:
+        raise ValueError("public main changed")
+    _git(root, "checkout", "--detach", "--no-recurse-submodules", base)
+    _validate(root)
+    if ((root / ".git/HEAD").read_text() != base + "\n"
+            or _git(root, "status", "--porcelain", "--untracked-files=all", "--ignored")):
+        raise ValueError("unclean intake checkout")
+
+
+def prepare(state, base):
+    if not HEX40.fullmatch(base):
+        raise ValueError("invalid main")
+    root = state / "clone"
+    if os.path.lexists(root):
+        _update(root, base)
+        return
+    with tempfile.TemporaryDirectory(dir=state) as folder:
+        stage = Path(folder) / "clone"
+        stage.mkdir(mode=0o700)
+        _git(stage, "init", "--template=", "-q")
+        (stage / ".git/config").write_bytes(_CONFIG)
+        (stage / ".git/info").mkdir(exist_ok=True)
+        _update(stage, base)
+        stage.rename(root)
+
+
+def main():
+    try:
+        if os.environ.get("STATE_DIRECTORY") != str(STATE):
+            raise ValueError("unexpected state directory")
+        check_state(STATE)
+        fd = os.open(STATE, os.O_DIRECTORY | os.O_NOFOLLOW)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            release = Path(sys.prefix).resolve().parent
+            sha = (release / "RELEASE_SHA").read_text(encoding="ascii").strip()
+            if release.name != sha or main_sha(read_public("/repos/Dimkox/Getzilla/git/ref/heads/main")) != sha:
+                raise ValueError("release differs from public main")
+            prepare(STATE, sha)
+        finally:
+            os.close(fd)
+    except Exception:
+        print("private checkout unavailable", file=sys.stderr)
+        return 2
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

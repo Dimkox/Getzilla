@@ -121,6 +121,96 @@ class RepositoryIntakeContextSourceTests(unittest.TestCase):
         self.assertEqual(RepositoryIntakeContextSource(self.root, owner_uid=self.owner, fetch=fetch, trusted=trusted).verified_base('Dimkox/Getzilla'), self.base)
         self.assertEqual(seen, [HEADS_URL])
 
+    @unittest.skipUnless(sys.platform == "linux", "systemd intake")
+    def test_poll_private_clone_needs_readonly_mount_and_detached_head(self):
+        from getzilla_factory import intake_clone
+        self.root.chmod(0o700)
+        with (patch.object(os, "geteuid", return_value=self.owner),
+              patch.object(intake_clone, "STATE", self.root.parent), patch.object(os, "statvfs") as vfs):
+            vfs.return_value.f_flag = 0
+            with self.assertRaises(ValueError):
+                RepositoryIntakeContextSource(self.root, owner_uid=self.owner, fetch=Mock(), trusted=trusted)
+            vfs.return_value.f_flag = os.ST_RDONLY
+            source = RepositoryIntakeContextSource(self.root, owner_uid=self.owner,
+                                                   fetch=lambda url: answer(self.base), trusted=trusted)
+            (self.root / ".git/config").write_bytes(intake_clone._CONFIG)
+            with self.assertRaises(IssueRejected):
+                source.build_context(self.projection, self.base)
+            git(self.root, "checkout", "--detach", self.base)
+            self.assertEqual(source.build_context(self.projection, self.base).governance.exact_head_sha, self.base)
+            vfs.return_value.f_flag = 0
+            with self.assertRaises(IssueRejected):
+                source.build_context(self.projection, self.base)
+            vfs.return_value.f_flag = os.ST_RDONLY
+            with self.assertRaises(ValueError):
+                RepositoryIntakeContextSource(self.root.parent, owner_uid=self.owner, fetch=Mock(), trusted=trusted)
+
+    @unittest.skipUnless(sys.platform == "linux", "systemd intake")
+    def test_fetch_public_main_and_reuse_private_clone(self):
+        from getzilla_factory import intake_clone as clone
+        from pathlib import Path
+        from tempfile import TemporaryDirectory
+        with TemporaryDirectory() as folder, patch.object(os, "geteuid", return_value=self.owner):
+            state = Path(folder)
+            out = state / "clone"
+            calls = []
+
+            def offline(root, *args):
+                calls.append(args)
+                if "fetch" in args:
+                    self.assertIn("https://github.com/Dimkox/Getzilla.git", args)
+                    self.assertIn("--no-tags", args)
+                    self.assertIn("--no-recurse-submodules", args)
+                    args = tuple(str(self.root) if arg == clone.URL else arg for arg in args)
+                return git(root, *args)
+
+            with patch.object(clone, "_git", offline):
+                clone.prepare(state, self.base)
+                first = (out / ".git/objects").stat().st_ino
+                self.assertEqual((out / ".git/HEAD").read_text().strip(), self.base)
+                self.assertEqual(out.stat().st_mode & 0o777, 0o700)
+                self.assertEqual(out.stat().st_uid, self.owner)
+                clone.prepare(state, self.base)
+                self.assertEqual((out / ".git/objects").stat().st_ino, first)
+                self.assertEqual(sum("fetch" in c for c in calls), 2)
+                with self.assertRaises(ValueError):
+                    clone.prepare(state, "0" * 40)
+                self.assertEqual((out / ".git/HEAD").read_text().strip(), self.base)
+                before = len(calls)
+                link = out / "foreign"
+                link.symlink_to(self.root)
+                with self.assertRaises(ValueError):
+                    clone.prepare(state, self.base)
+                link.unlink()
+                self.assertEqual(len(calls), before)
+                (out / ".git/config").write_text("[core]\\nrepositoryformatversion = 1\\n")
+                with self.assertRaises(ValueError):
+                    clone.prepare(state, self.base)
+                self.assertEqual(len(calls), before)
+
+    @unittest.skipUnless(sys.platform == "linux", "systemd intake")
+    def test_fetch_sandbox_has_no_credentials_or_host_home(self):
+        from getzilla_factory import intake_clone as clone
+        with patch.object(subprocess, "run") as run:
+            run.return_value.stdout = b""
+            for other in ("http://github.com/Dimkox/Getzilla", "https://example.invalid"):
+                with self.assertRaises(ValueError):
+                    clone._git(self.root, "fetch", other, "refs/heads/main")
+            run.assert_not_called()
+            clone._git(self.root, *clone._FETCH)
+        args, kwargs = run.call_args
+        command, = args
+        self.assertEqual(command[0], "/usr/bin/bwrap")
+        for item in ("--clearenv", "--disable-userns", "GIT_TERMINAL_PROMPT", "GIT_ALLOW_PROTOCOL", "https",
+                     "GIT_CONFIG_NOSYSTEM", "credential.helper=", "http.followRedirects=false",
+                     "core.hooksPath=/dev/null", "fetch.fsckObjects=true"):
+            self.assertIn(item, command)
+        self.assertEqual(kwargs["env"], {})
+        self.assertTrue(kwargs["check"])
+        self.assertNotIn("/home", command)
+        self.assertNotIn("/etc/getzilla-factory", command)
+        self.assertNotIn("/var/lib/getzilla-factory", command)
+
     def test_multiple_origin_urls_refuse_the_checkout_even_if_last_is_trusted(self):
         for first in ("https://other.invalid/repository", "https://github.com/Dimkox/Getzilla.git"):
             git(self.root, "config", "--replace-all", "remote.origin.url", first)

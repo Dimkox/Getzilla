@@ -18,8 +18,8 @@ def _directory(path):
 def _targets(units):
     _directory(units)
     pending = {}
-    for kind in ("service", "timer"):
-        path = units / ("getzilla-factory-intake." + kind)
+    for suffix in ("-fetch.service", ".service", ".timer"):
+        path = units / ("getzilla-factory-intake" + suffix)
         if (any(units.glob("*.wants/" + path.name)) or any(units.glob("*.requires/" + path.name))
                 or os.path.lexists(path.with_name(path.name + ".d"))):
             raise ValueError("disable intake units and remove overrides first")

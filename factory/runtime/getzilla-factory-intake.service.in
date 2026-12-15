@@ -1,6 +1,8 @@
 [Unit]
 Description=Read the approved Getzilla Factory issue once
 ConditionUser=getzilla-factory
+Requires=getzilla-factory-intake-fetch.service
+After=getzilla-factory-intake-fetch.service
 
 [Service]
 Type=oneshot
@@ -9,13 +11,15 @@ WorkingDirectory=/var/lib/getzilla-factory/intake
 EnvironmentFile=/etc/getzilla-factory/factory.env
 EnvironmentFile=/etc/systemd/system/getzilla-packet.conf
 UnsetEnvironment=FACTORY_ARTIFACT_ATTESTOR_DATABASE_URL FACTORY_SEMANTIC_COORDINATOR_DATABASE_URL FACTORY_SEMANTIC_VALIDATOR_DATABASE_URL FACTORY_SEMANTIC_ADJUDICATOR_DATABASE_URL FACTORY_EXECUTION_ENABLED FACTORY_WORKER_PROFILE_FILE FACTORY_WORKER_ID FACTORY_WORKER_REPOSITORY FACTORY_WORKER_RECOVERY_ACTOR FACTORY_WORKER_LEASE_SECONDS FACTORY_WORKER_MAX_STEPS
-Environment=FACTORY_INTAKE_OWNER_UID=1000
 Environment=FACTORY_INTAKE_LEDGER=/var/lib/getzilla-factory/intake/admission.sqlite
+ExecStartPre=/opt/getzilla-factory/current/venv/bin/python -IB /opt/getzilla-factory/current/repository/scripts/getzilla_factory_intake.py --check
 ExecStart=/opt/getzilla-factory/current/venv/bin/python -IB /opt/getzilla-factory/current/repository/scripts/getzilla_factory_intake.py --scheduled
 NoNewPrivileges=yes
 ProtectSystem=strict
 ProtectHome=yes
+PrivateUsers=yes
 ReadOnlyPaths=/opt/getzilla-factory
+ReadOnlyPaths=/var/lib/getzilla-factory/.local/state/getzilla-intake
 ReadWritePaths=/var/lib/getzilla-factory/intake
 PrivateTmp=yes
 TimeoutStartSec=10min

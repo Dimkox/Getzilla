@@ -104,11 +104,17 @@ def scan_lock(path):
         yield db
 
 
-def checkout_owner(checkout):
-    owner = int(os.environ["FACTORY_INTAKE_OWNER_UID"])
-    if owner <= 0 or owner == os.geteuid() or checkout.stat().st_uid != owner:
-        raise ValueError("untrusted checkout owner")
-    return owner
+@contextmanager
+def locked_clone(state):
+    import fcntl
+    from getzilla_factory.intake_clone import check_state
+    check_state(state)
+    fd = os.open(state, os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
+        yield state / "clone"
+    finally:
+        os.close(fd)
 
 
 def check_ledger(db, source, base, policy):
@@ -131,27 +137,29 @@ def check_ledger(db, source, base, policy):
 
 def scheduled(*, check=False):
     from getzilla_factory.contracts import HEX40
+    from getzilla_factory.intake_clone import STATE
     from getzilla.governance import governance_digests, load_governance
     try:
-        allowed = {"FACTORY_INTAKE_LEDGER", "FACTORY_INTAKE_OWNER_UID", "FACTORY_PACKET_BASE",
+        allowed = {"FACTORY_INTAKE_LEDGER", "FACTORY_PACKET_BASE",
                    "FACTORY_ACTORS_FILE", "FACTORY_SOCKET_PATH", "FACTORY_DATABASE_URL"}
         if any(key.startswith("FACTORY_") and key not in allowed for key in os.environ):
             raise ValueError("unexpected Factory setting")
-        with scan_lock(Path(os.environ["FACTORY_INTAKE_LEDGER"])) as db:
+        with scan_lock(Path(os.environ["FACTORY_INTAKE_LEDGER"])) as db, locked_clone(STATE) as checkout:
             base = os.environ["FACTORY_PACKET_BASE"]
             if not HEX40.fullmatch(base):
                 raise ValueError("invalid base")
             root = RELEASE_ROOT
             release = root / "releases" / base
-            checkout = root / "intake" / base
             if ((root / "current").resolve(strict=True) != release or release.resolve() != release
                     or (release / "RELEASE_SHA").read_text().strip() != base
                     or not os.statvfs(checkout).f_flag & os.ST_RDONLY or checkout.resolve() != checkout):
                 raise ValueError("release or checkout mismatch")
-            owner = checkout_owner(checkout)
+            owner = os.geteuid()
             source = RepositoryIntakeContextSource(checkout, owner_uid=owner, fetch=read_main,
                                                    read_git=read_git, trusted=trusted, clock=utcnow)
             policy = governance_digests(load_governance(release / "repository"))["governance_digest"]
+            if source.verified_base(REPOSITORY) != base:
+                raise ValueError("main changed")
             check_ledger(db, source, base, policy)
             if check:
                 from getzilla_factory.github_intake_context import _checkout
@@ -198,7 +206,7 @@ def main(*, clock=utcnow, scheduled=False, policy=None, source=None):
                             or intake.policy_digest != policy or intake.governance.exact_base_sha != base
                             or source.verified_base(REPOSITORY) != base):
                         raise IssueRejected("stale packet")
-                    _checkout(source.root, base, int(os.environ["FACTORY_INTAKE_OWNER_UID"]), read_git)
+                    _checkout(source.root, base, source._owner_uid, read_git)
                     if schedule_guard(policy) != worker:
                         raise IssueRejected("packet worker changed")
 
