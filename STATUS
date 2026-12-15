@@ -1,1 +1,1 @@
-2026-12-15T22:14Z timezone-tests 0 c690f2db #897 reproduced timezone error, fixed both offsets, 19 tests passed
+2026-12-15T22:16Z publisher-review 0 #897 c690f2db third round passed, timezone fix sent to Claude, awaiting CI
