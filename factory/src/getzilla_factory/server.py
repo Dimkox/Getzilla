@@ -59,7 +59,7 @@ def _read_private_file(path: Path, maximum: int) -> bytes:
         raise ServerError("configuration file cannot be opened safely") from exc
 
 
-def load_actors(path: Path, *, snapshot: bytes | None = None) -> dict[str, Actor] | AccessAuthority:
+def load_actors(path: Path) -> dict[str, Actor] | AccessAuthority:
     try:
         metadata = path.lstat()
         if not stat.S_ISREG(metadata.st_mode) or metadata.st_nlink != 1:
@@ -68,10 +68,6 @@ def load_actors(path: Path, *, snapshot: bytes | None = None) -> dict[str, Actor
         raise ServerError('actor configuration custody is unavailable') from None
     try:
         raw = _read_private_file(path, 1_048_576)
-        if snapshot is not None:
-            if snapshot != raw:
-                raise ServerError("actor configuration changed")
-            raw = snapshot
         payload = json.loads(raw)
     except (UnicodeDecodeError, json.JSONDecodeError) as exc:
         raise ServerError("actor configuration must be valid JSON") from exc

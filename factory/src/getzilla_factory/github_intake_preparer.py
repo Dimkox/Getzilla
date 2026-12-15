@@ -13,7 +13,7 @@ from .github_intake import GitHubIssueProjection, IssueRejected
 from .models import Actor
 from .server import ServerError, load_actors
 from .service import AuthorizationError, FactoryService
-from .settings import FactorySettings, SettingsError, read_token_file
+from .settings import FactorySettings, SettingsError, read_private_file, read_token_file
 from .store import PostgresFactoryStore
 
 _REPOSITORY = "Dimkox/Getzilla"
@@ -55,12 +55,23 @@ def _authorized_operator(resolve_actor: Callable[[], Actor]) -> Actor:
 
 def installed_actor_resolver(actors_file: Path, credential_file: Path, *, snapshot=None) -> Callable[[], Actor]:
     """Reauthenticate the installed operator before every admission or replay."""
+    def verify_snapshot():
+        if snapshot is None:
+            return None
+        if read_private_file(actors_file, 65_536, single_link=True) != snapshot:
+            raise AuthorizationError("actor configuration changed")
+        info = actors_file.lstat()
+        return info.st_dev, info.st_ino, info.st_ctime_ns
+
     def authenticate() -> Actor:
         try:
-            authenticator = Authenticator(load_actors(actors_file, snapshot=snapshot))
+            identity = verify_snapshot()
+            authenticator = Authenticator(load_actors(actors_file))
             credential = read_token_file(credential_file)
+            if verify_snapshot() != identity:
+                raise AuthorizationError("actor configuration changed during authentication")
             return authenticator.authenticate(f"Bearer {credential}", _SUBMIT)
-        except (HTTPException, ServerError, SettingsError) as exc:
+        except (HTTPException, ServerError, SettingsError, OSError) as exc:
             raise AuthorizationError("installed operator authentication failed") from exc
 
     return lambda: _authorized_operator(authenticate)

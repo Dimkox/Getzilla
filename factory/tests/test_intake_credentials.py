@@ -82,6 +82,29 @@ class IntakeCredentialTests(unittest.TestCase):
                 runner.scheduled_actors()
 
     def test_reauthentication_rejects_replaced_actor_document(self):
-        from getzilla_factory.server import load_actors, ServerError
-        with self.assertRaisesRegex(ServerError, "actor configuration changed"):
-            load_actors(self.actors, snapshot=b"old")
+        import json
+        from getzilla_factory import github_intake_preparer as preparer
+        token = self.directory / "fixture"
+        token.touch(mode=0o600)
+        token.write_text("test-only-operator-token")
+        document = json.dumps({"actors": [{
+            "actor_id": "claw-operator", "kind": "operator", "scopes": ["task:submit"],
+            "repositories": ["Dimkox/Getzilla"], "token_file": str(token),
+        }]}).encode()
+        self.actors.write_bytes(document)
+        resolve = preparer.installed_actor_resolver(self.actors, token, snapshot=document)
+        self.assertEqual(resolve().actor_id, "claw-operator")
+        self.actors.write_bytes(document + b" ")
+        with self.assertRaises(preparer.AuthorizationError):
+            resolve()
+        self.actors.write_bytes(document)
+        original = preparer.load_actors
+
+        def change_during_load(path):
+            result = original(path)
+            self.actors.write_bytes(document + b" ")
+            return result
+
+        with patch.object(preparer, "load_actors", side_effect=change_during_load):
+            with self.assertRaises(preparer.AuthorizationError):
+                resolve()
