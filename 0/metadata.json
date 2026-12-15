@@ -1,0 +1,80 @@
+{
+  "cli_version": "0.13.5",
+  "checkpoint_id": "01M9XDV0JRNK9N9CTAG1RT6BNA",
+  "session_id": "01a27ad6-0010-77d0-a08a-9d9a03243f4e",
+  "strategy": "manual-commit",
+  "created_at": "2026-12-15T18:01:10.244894556Z",
+  "branch": "codex/gzdev-258-intake-timer",
+  "checkpoints_count": 1,
+  "files_touched": [
+    "factory/README.md",
+    "factory/runtime/getzilla-factory-intake-credentials.service.in",
+    "factory/runtime/getzilla-factory-intake-fetch.service.in",
+    "factory/runtime/getzilla-factory-intake-sync.service.in",
+    "factory/runtime/getzilla-factory-intake.service.in",
+    "factory/runtime/getzilla-factory-intake.timer.in",
+    "factory/runtime/gf_deploy.sh",
+    "factory/runtime/intake_credentials.py",
+    "factory/runtime/intake_units.py",
+    "factory/src/getzilla_factory/github_intake_context.py",
+    "factory/src/getzilla_factory/github_intake_preparer.py",
+    "factory/src/getzilla_factory/intake_clone.py",
+    "factory/src/getzilla_factory/server.py",
+    "factory/tests/test_github_intake_context.py",
+    "factory/tests/test_intake_credentials.py",
+    "factory/tests/test_intake_timer.py",
+    "factory/tests/test_worker_unit_install.py",
+    "scripts/getzilla_factory_intake.py"
+  ],
+  "agent": "Codex",
+  "model": "gpt-6.3-astra",
+  "turn_id": "bb79d58336f4",
+  "compact_transcript_start": 0,
+  "token_usage": {
+    "input_tokens": 67734,
+    "cache_creation_tokens": 0,
+    "cache_read_tokens": 2259137,
+    "output_tokens": 7020,
+    "api_call_count": 53,
+    "subagent_tokens": {
+      "input_tokens": 89523,
+      "cache_creation_tokens": 0,
+      "cache_read_tokens": 3436426,
+      "output_tokens": 14458,
+      "api_call_count": 74
+    },
+    "subagent_tokens_complete": true
+  },
+  "session_token_usage": {
+    "input_tokens": 67734,
+    "cache_creation_tokens": 0,
+    "cache_read_tokens": 2259137,
+    "output_tokens": 7020,
+    "api_call_count": 53,
+    "subagent_tokens": {
+      "input_tokens": 89523,
+      "cache_creation_tokens": 0,
+      "cache_read_tokens": 3436426,
+      "output_tokens": 14458,
+      "api_call_count": 74
+    },
+    "subagent_tokens_complete": true
+  },
+  "redaction": {
+    "replacements": 12,
+    "layers": {
+      "betterleaks": 0,
+      "connection_string": 0,
+      "credential_key": 0,
+      "credential_value": 0,
+      "credentialed_uri": 0,
+      "entropy": 12,
+      "key_context": 0,
+      "provider_token": 0,
+      "shell_stdin": 0
+    }
+  },
+  "session_metrics": {
+    "turn_count": 1
+  }
+}
