@@ -173,6 +173,8 @@ def operator_retry(action):
     def check():
         # The installed root supervisor starts the lab probe only after scan_lock.
         with socket.socket(fileno=0) as channel:
+            if channel.family != socket.AF_UNIX or channel.type != socket.SOCK_SEQPACKET:
+                raise ValueError("unexpected retry channel")
             credentials = channel.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, struct.calcsize("3i"))
             if struct.unpack("3i", credentials)[1] != 0:
                 raise ValueError("operator required")
@@ -183,8 +185,8 @@ def operator_retry(action):
                 raise ValueError("retry refused")
             return base
 
-    backup = retry_packet(Path("/var/lib/getzilla-factory-intake/admission.sqlite"), check)
-    print(json.dumps({"backup": backup.name, "removed": 857}))
+    # Commit is the last operation. Broken stdout must never report a failed deletion.
+    retry_packet(Path("/var/lib/getzilla-factory-intake/admission.sqlite"), check)
 
 
 @contextmanager

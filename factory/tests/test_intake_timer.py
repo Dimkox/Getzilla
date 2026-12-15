@@ -343,15 +343,27 @@ class IntakeTimerTests(unittest.TestCase):
         import socket
         import struct
 
+        rows = self.seed_retry()
+        retry_packet = runner.retry_packet
+        account = os.geteuid()
+
+        def retry_fixture(path, check):
+            with patch.object(os, "geteuid", return_value=account):
+                return retry_packet(self.ledger, check)
+
         with (patch.object(os, "geteuid", return_value=0) as uid,
               patch.object(pwd, "getpwuid", return_value=Mock(pw_name="getzilla-factory")),
               patch.object(socket, "socket") as connect,
-              patch.object(runner, "retry_packet") as retry):
+              patch.object(runner, "retry_packet", side_effect=retry_fixture) as retry):
             self.assertEqual(runner.cli(["--retry-packet"]), 2)
             retry.assert_not_called()
             uid.return_value = 994
             channel = connect.return_value.__enter__.return_value
-            retry.side_effect = lambda path, check: Path(check())
+            for family, kind in ((None, socket.SOCK_SEQPACKET), (socket.AF_UNIX, socket.SOCK_STREAM)):
+                channel.family, channel.type = family, kind
+                self.assertEqual(runner.cli(["--retry-packet"]), 2)
+            channel.getsockopt.assert_not_called()
+            channel.family, channel.type = socket.AF_UNIX, socket.SOCK_SEQPACKET
             channel.getsockopt.return_value = struct.pack("3i", 1, 994, 994)
             self.assertEqual(runner.cli(["--retry-packet"]), 2)
             channel.sendall.assert_not_called()
@@ -360,8 +372,11 @@ class IntakeTimerTests(unittest.TestCase):
             self.assertEqual(runner.cli(["--retry-packet"]), 2)
             channel.sendall.assert_called_once_with(b"locked")
             channel.recv.return_value = b"b" * 40
-            with patch("builtins.print"):
+            with patch("builtins.print", side_effect=BrokenPipeError):
                 self.assertEqual(runner.cli(["--retry-packet"]), 0)
+        self.assertEqual(self.admissions(self.ledger), rows[1:])
+        backup, = self.state.glob("admission-857-*.sqlite")
+        self.assertEqual(self.admissions(backup), rows)
 
     def test_cli_executes_only_scheduled_mode(self):
         with patch.object(runner, "scheduled", return_value=7) as schedule:

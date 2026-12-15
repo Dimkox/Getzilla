@@ -115,6 +115,8 @@ It checks the latest generation in `factory_lab` in read-only mode.
 The old base must match the pin and differ from the installed base.
 It verifies a private `admission-857-*.sqlite` backup beside the ledger
 before removing only the #857 row. SQLite rolls back a failed transaction.
+The command exits silently on success. Use the exit status and check the
+new backup under `/var/lib/getzilla-factory-intake/`.
 The next scan can create one generation if all prior generations are
 `needs_human`, `dead`, `cancelled` or `superseded`. Check the task history
 and ledger before restoring any backup after an interrupted retry.

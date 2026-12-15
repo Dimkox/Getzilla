@@ -167,7 +167,7 @@ def retry_packet(release):
     service = Path(__file__).with_name("getzilla-factory-intake.service.in")
     unset = next(line for line in service.read_text(encoding="utf-8").splitlines()
                  if line.startswith("UnsetEnvironment="))
-    parent, child = socket.socketpair(type=socket.SOCK_SEQPACKET)
+    parent, child = socket.socketpair(socket.AF_UNIX, socket.SOCK_SEQPACKET)
     with parent, child, subprocess.Popen(
         ["/usr/sbin/runuser", "-u", "getzilla-factory", "--", *command, "--retry-packet"],
         stdin=child, stderr=subprocess.DEVNULL,
