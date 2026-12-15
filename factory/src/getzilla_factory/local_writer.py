@@ -22,6 +22,7 @@ from typing import TYPE_CHECKING
 from ._payload_engine import PayloadError, redact
 from .contracts import canonical_digest
 from .execution_contracts import TaskPacketV1
+from .packet_client import REFUSAL_CODES
 from .workspace import WorkspaceSnapshotV1
 
 if TYPE_CHECKING:
@@ -39,8 +40,7 @@ class LocalWriterResult:
     report: Path
     workspace: Path
     run_identity: tuple[int, int]
-    # The exact failure of the check that failed the run: which command, its return code and a
-    # masked tail of its output. None for a run whose checks did not fail.
+    # A masked check failure or a fixed category for a failed packet writer.
     failure_detail: str | None = None
 
 
@@ -49,6 +49,8 @@ class LocalWriterResult:
 # release of the run directory.
 MAX_CHECK_TAIL_BYTES = 8192
 MAX_FAILURE_DETAIL_CHARS = 2000
+_PACKET_REFUSALS = {hashlib.sha256((code + '\n').encode()).hexdigest(): code
+                    for code in REFUSAL_CODES if re.fullmatch('[a-z_]{1,64}', code)}
 _POSTGRES_URI = re.compile(r"(?i)\bpostgres(?:ql)?://[^\s'\"<>]+")
 _PATH_CANDIDATE = re.compile(r"/[^\s'\"<>]{1,1024}")
 _SENSITIVE_PATH = re.compile(
@@ -266,6 +268,16 @@ class LocalWriter:
         record['tail'] = _mask_text(tail)
         return record
 
+    def _result_detail(self, status: str, writer: dict, detail: str | None) -> str | None:
+        if status != 'writer_failed' or not getattr(self.confine, 'packet_only', False):
+            return detail
+        # Recompute on replay too. Never relay writer output or a cached diagnostic.
+        if writer.get('status') == 'timeout':
+            return 'packet_process_timeout'
+        if writer.get('status') == 'completed' and writer.get('returncode') == 1:
+            return _PACKET_REFUSALS.get(writer.get('log_sha256'), 'packet_process_failed')
+        return 'packet_process_failed'
+
     def run(self, packet: TaskPacketV1, prompt: str, stop: WriterStop | None = None,
             parent_results: tuple[dict, ...] = ()) -> LocalWriterResult:
         """Run the writer for one packet.
@@ -313,9 +325,10 @@ class LocalWriter:
                         or saved['prompt_sha256'] != hashlib.sha256(prompt.encode()).hexdigest()
                         or saved['command_digest'] != command_digest):
                     raise ValueError('run identity already belongs to another task input')
+                detail = self._result_detail(saved['status'], saved.get('writer', {}), saved.get('failure_detail'))
                 return LocalWriterResult(saved['status'], packet.packet_digest, expected,
                                          saved['result_head_sha'], patch, report, workspace, run_identity,
-                                         saved.get('failure_detail'))
+                                         detail)
             if workspace.exists():
                 raise ValueError('interrupted run requires recovery; not executing twice')
             deadline = time.monotonic() + packet.limits.wall_seconds
@@ -404,6 +417,7 @@ class LocalWriter:
                      'workspace_snapshot': snapshot.to_dict()}
             if stop_reason is not None:
                 saved['stop_reason'] = stop_reason
+            failure_detail = self._result_detail(status, invocation, failure_detail)
             if failure_detail is not None:
                 saved['failure_detail'] = failure_detail
             self._save(report, saved)

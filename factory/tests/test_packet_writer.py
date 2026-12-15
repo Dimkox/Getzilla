@@ -44,6 +44,80 @@ class PacketClientTests(unittest.TestCase):
         self.assertNotIn("private", str(call.call_args))
         self.assertEqual((self.tree / "answer.py").read_text(), "value = 2\n")
 
+    def test_free_response_model_and_one_optional_json_fence(self):
+        message = self.reply["choices"][0]["message"]
+        raw = message["content"]
+        for model in (packet_client.MODEL, "nvidia/nemotron-3.5-super-vl:free", "a/" + "b" * 121 + ":free"):
+            for content in (raw, f"```json\n{raw}\n```", f"\n```\r\n{raw}\r\n```\n"):
+                with self.subTest(model=model, content=content):
+                    self.reply["model"] = model
+                    message["content"] = content
+                    (self.tree / "answer.py").write_text("value = 1\n", encoding="utf-8")
+                    self.run_client().assert_called_once()
+                    self.assertEqual((self.tree / "answer.py").read_bytes(), b"value = 2\n")
+
+    def test_rejects_prose_multiple_blocks_and_model_variants(self):
+        message = self.reply["choices"][0]["message"]
+        raw = message["content"]
+        block = f"```json\n{raw}\n```"
+        for content in ("prefix\n" + block, block + "\nextra", block + "\n" + block,
+                        f"```js\n{raw}\n```", f"```\n{raw} extra\n```", raw + raw, f"```{raw}```"):
+            message["content"] = content
+            with self.subTest(content=content), self.assertRaisesRegex(ValueError, "^answer_not_json$"):
+                self.run_client()
+        message["content"] = raw
+        for model in (packet_client.MODEL.removesuffix(":free"), "a/B:free", "recursive/flint-v1.1:paid",
+                      "missing-provider:free", "a/b/c:free", "a/_b:free", "a/b:free\n", "a/b x:free",
+                      "a/" + "b" * 122 + ":free", None, ["a/b:free"]):
+            self.reply["model"] = model
+            with self.subTest(model=model), self.assertRaisesRegex(ValueError, "^model_id_mismatch$"):
+                self.run_client()
+        self.assertEqual((self.tree / "answer.py").read_bytes(), b"value = 1\n")
+
+    def test_raw_and_fenced_json_reject_duplicate_keys_and_nonstandard_constants(self):
+        message = self.reply["choices"][0]["message"]
+        raw = message["content"]
+        for invalid in ('{"edits":[],' + raw[1:], raw.replace('"path":', '"path":"private","path":'),
+                        '{"edits":[NaN]}', '{"edits":[Infinity]}', '{"edits":[-Infinity]}'):
+            for content in (invalid, f"```json\n{invalid}\n```", f"```\n{invalid}\n```"):
+                message["content"] = content
+                with self.subTest(content=content), self.assertRaisesRegex(ValueError, "^answer_not_json$"):
+                    self.run_client()
+        self.assertEqual((self.tree / "answer.py").read_bytes(), b"value = 1\n")
+
+    def test_cli_writes_only_the_fixed_refusal_code(self):
+        import io
+        import sys
+
+        def reply(content):
+            return dict(self.reply, choices=[dict(finish_reason="stop", message=dict(content=content))])
+
+        def edit(**changes):
+            item = dict(path="answer.py", old="value", new="updated")
+            return reply(json.dumps({"edits": [dict(item, **changes)]}))
+
+        for reason, response in (
+            ("model_response_unavailable", OSError("private output")),
+            ("model_id_mismatch", dict(self.reply, model="private output")),
+            ("finish_reason_not_stop", dict(self.reply, choices=[dict(finish_reason="private output")])),
+            ("answer_not_json", reply("private output")),
+            ("invalid_edits", reply('{"edits":["private output"]}')),
+            ("edit_target_invalid", edit(path="private")),
+            ("non_unique_edit", edit(old="private output")),
+            ("output_too_large", edit(new="x" * 4097)),
+            ("scope_mismatch", self.reply),
+        ):
+            proxy = "private output" if reason == "scope_mismatch" else packet_client.PROXY
+            with self.subTest(reason=reason), patch.object(sys, "argv", ["client", proxy, *self.paths]), \
+                    patch.object(Path, "cwd", return_value=self.tree), \
+                    patch.object(sys, "stdin", io.StringIO(json.dumps(self.task))), \
+                    patch.object(sys, "stderr", io.StringIO()) as stderr, \
+                    patch.object(packet_client, "request", side_effect=[response]) as request:
+                self.assertEqual(packet_client.main(), 1)
+                self.assertEqual(stderr.getvalue(), reason + "\n")
+                self.assertEqual(request.call_count, int(reason != "scope_mismatch"))
+                self.assertEqual((self.tree / "answer.py").read_bytes(), b"value = 1\n")
+
     def test_broken_reply_or_second_unauthorized_change_leaves_files_untouched(self):
         edits = json.loads(self.reply["choices"][0]["message"]["content"])["edits"]
         for bad in (edits + [dict(edits[0], path="private")], [dict(edits[0], old="missing")], [], edits * 2):
@@ -78,6 +152,10 @@ class PacketClientTests(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     packet_client.apply(self.task, names, root=self.tree)
             for bad in ({"role": "reader"}, {"repository_id": "unapproved"}, {"provider": {"model_id": "paid"}},
+                        {"provider": {"model_id": packet_client.MODEL.removesuffix(":free"),
+                                      "adapter_id": packet_client.CLIENT}},
+                        {"provider": {"model_id": "nvidia/nemotron-3.5-super-vl:free",
+                                      "adapter_id": packet_client.CLIENT}},
                         {"provider": {"model_id": packet_client.MODEL, "adapter_id": "other"}}):
                 with patch.dict(self.task["packet"], bad), self.assertRaises(ValueError):
                     packet_client.apply(self.task, self.paths, root=self.tree)
@@ -179,7 +257,7 @@ Path('answer.py').write_text('value = 2')
                 headers = dict(line.split(b": ", 1) for line in iter(stream.readline, b"\r\n"))
                 self.assertEqual(headers[b"Host"], b"127.0.0.1:18791\r\n")
                 question = json.loads(stream.read(int(headers[b"Content-Length"])))
-                body = json.dumps(self.reply).encode()
+                body = json.dumps(dict(self.reply, model="nvidia/nemotron-3.5-super-vl:free")).encode()
                 conn.sendall(b"HTTP/1.1 200 OK\r\nContent-Length: %d\r\n\r\n" % len(body) + body)
                 return question
 
@@ -245,6 +323,62 @@ else:
         self.assertEqual((usage["input_tokens"], usage["output_tokens"]), (11, 7))
         self.assertEqual(usage_case.service.commit_execution_proposal.call_args.kwargs["event_type"], "run.failed")
         self.assertEqual(usage_case.admit.call_args.args[1].outcome, "rejected")
+
+    def test_packet_refusal_preserves_one_usage_and_one_validation_failure(self):
+        from dataclasses import replace
+        from factory.tests.test_launcher import EXECUTION, PACKET, FakeWriter, ModelUsageTests
+
+        usage_case = ModelUsageTests()
+        self.addCleanup(usage_case.doCleanups)
+        usage_case.setUp()
+        model = replace(usage_case.profile.model, client_id=packet_client.CLIENT)
+        usage_case.profile = replace(usage_case.profile, model=model)
+        actual = "nvidia/nemotron-3.5-super-vl:free"
+        record = dict(usage_case.record(input_tokens=11, output_tokens=7), model=actual)
+        dispatch = usage_case.dispatch(journal_records=[record])
+        self.addCleanup(dispatch.proxy_lock._stream.close)
+        with patch.object(FakeWriter, "status", "writer_failed"), \
+                patch.object(FakeWriter, "failure_detail", "answer_not_json"):
+            dispatch(EXECUTION, PACKET, usage_case.renew)
+        self.assertIsNone(dispatch.last_error)
+        proposals = [call[2] for call in usage_case.service.method_calls if call[0] == "commit_execution_proposal"]
+        self.assertEqual([item["event_type"] for item in proposals], ["usage.reported", "run.failed"])
+        self.assertEqual(proposals[1]["payload"], {
+            "failure_class": "validation",
+            "diagnostic": f"local writer result writer_failed: answer_not_json (model={actual})",
+        })
+        self.assertEqual((dispatch.outcome.status, dispatch.outcome.anchored_ref), ("rejected", None))
+
+    def test_only_a_valid_packet_response_model_is_included_in_the_run_summary(self):
+        from dataclasses import replace
+        from factory.tests.test_launcher import EXECUTION, PACKET, ModelUsageTests
+        from getzilla_factory.model_writer import ModelProxyLock
+
+        usage_case = ModelUsageTests()
+        self.addCleanup(usage_case.doCleanups)
+        usage_case.setUp()
+        actual = "nvidia/nemotron-3.5-super-vl:free"
+        client = packet_client.CLIENT
+        proxy_lock = ModelProxyLock(usage_case.profile.model.proxy_socket)
+        self.addCleanup(proxy_lock._stream.close)
+        for writer, model, suffix in (
+            (client, actual, f" (model={actual})"),
+            (client, "other/unqualified", ""),
+            (client, "other/BAD:free", ""),
+            (usage_case.profile.model.client_id, actual, ""),
+        ):
+            with self.subTest(writer=writer, model=model):
+                usage_case.service.reset_mock()
+                profile = replace(usage_case.profile.model, client_id=writer)
+                usage_case.profile = replace(usage_case.profile, model=profile)
+                record = dict(usage_case.record(input_tokens=2, output_tokens=1), model=model)
+                dispatch = usage_case.dispatch(journal_records=[record], proxy_lock=proxy_lock)
+                dispatch(EXECUTION, PACKET, usage_case.renew)
+                self.assertIsNone(dispatch.last_error)
+                proposals = [call[2] for call in usage_case.service.method_calls
+                             if call[0] == "commit_execution_proposal"]
+                self.assertEqual([item["event_type"] for item in proposals], ["usage.reported", "run.completed"])
+                self.assertEqual(proposals[1]["payload"], {"summary": "local writer checks passed" + suffix})
 
     def test_only_a_verified_packet_can_bind_the_installed_template(self):
         from dataclasses import replace

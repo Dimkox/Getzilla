@@ -2,6 +2,7 @@
 
 import json
 from pathlib import Path
+import re
 import socket
 import stat
 import sys
@@ -10,6 +11,15 @@ MODEL = "recursive/flint-v1.1:free"
 CLIENT = "getzilla-packet"
 PROXY = "/run/getzilla-factory-model-proxy/model.sock"
 LIMIT = 1024 * 1024
+REFUSAL_CODES = frozenset({
+    "model_response_unavailable", "model_id_mismatch", "finish_reason_not_stop",
+    "answer_not_json", "invalid_edits", "edit_target_invalid", "non_unique_edit",
+    "output_too_large", "scope_mismatch",
+})
+
+
+class Refusal(ValueError):
+    """A fixed reason that can cross the packet sandbox boundary."""
 
 
 def files(root, paths):
@@ -65,46 +75,98 @@ def request(prompt, sources):
     return json.loads(data)
 
 
+def valid_response_model(value):
+    return (isinstance(value, str) and len(value) <= 128 and value.endswith(":free")
+            and re.fullmatch(r"[a-z0-9][a-z0-9._-]*/[a-z0-9][a-z0-9._:-]*", value) is not None)
+
+
+def _unique_object(pairs):
+    result = dict(pairs)
+    if len(result) != len(pairs):
+        raise ValueError("duplicate key")
+    return result
+
+
+def _reject_constant(_value):
+    raise ValueError("invalid JSON constant")
+
+
+def _edits(reply):
+    if not isinstance(reply, dict):
+        raise Refusal("model_response_unavailable")
+    if not valid_response_model(reply.get("model")):
+        raise Refusal("model_id_mismatch")
+    choices = reply.get("choices")
+    if not isinstance(choices, list) or len(choices) != 1 or not isinstance(choices[0], dict):
+        raise Refusal("model_response_unavailable")
+    if choices[0].get("finish_reason") != "stop":
+        raise Refusal("finish_reason_not_stop")
+    message = choices[0].get("message")
+    if not isinstance(message, dict) or not isinstance(message.get("content"), str):
+        raise Refusal("answer_not_json")
+    content = message["content"].strip(" \t\r\n")
+    if content.startswith("```"):
+        opening, _, body = content.partition("\n")
+        content, _, closing = body.rpartition("\n")
+        if opening.removesuffix("\r") not in ("```", "```json") or closing != "```":
+            raise Refusal("answer_not_json")
+    try:
+        answer = json.loads(content, object_pairs_hook=_unique_object, parse_constant=_reject_constant)
+    except (ValueError, RecursionError):
+        raise Refusal("answer_not_json") from None
+    edits = answer.get("edits") if isinstance(answer, dict) else None
+    if not isinstance(edits, list) or len(answer) != 1 or not 1 <= len(edits) <= 128:
+        raise Refusal("invalid_edits")
+    return edits
+
+
 def apply(task, names, *, root):
     packet = task["packet"]
     if (packet["role"] != "writer" or packet["repository_id"] != "Dimkox/Getzilla"
             or packet["provider"]["model_id"] != MODEL or packet["provider"]["adapter_id"] != CLIENT
             or packet["capability_policy"]["allowed_paths"] != names):
-        raise ValueError("packet scope mismatch")
+        raise Refusal("scope_mismatch")
     paths = files(root, names)
     if sum(path.stat().st_size for path in paths.values()) > LIMIT:
         raise ValueError("packet too large")
     sources = {key: path.read_bytes().decode("utf-8") for key, path in paths.items()}
-    reply = request(task["prompt"], sources)
-    if reply.get("model") != MODEL or len(reply["choices"]) != 1 or reply["choices"][0]["finish_reason"] != "stop":
-        raise ValueError("unqualified model answer")
-    answer = json.loads(reply["choices"][0]["message"]["content"])
-    edits = answer["edits"]
-    if set(answer) != {"edits"} or not isinstance(edits, list) or not 1 <= len(edits) <= 128:
-        raise ValueError("invalid edits")
+    try:
+        reply = request(task["prompt"], sources)
+    except (OSError, ValueError, RecursionError):
+        raise Refusal("model_response_unavailable") from None
     changed = {}
     budget = min(packet["limits"]["max_output_bytes"], LIMIT)
-    for edit in edits:
-        if set(edit) != {"path", "old", "new"} or not all(isinstance(v, str) for v in edit.values()):
-            raise ValueError("invalid edit")
+    for edit in _edits(reply):
+        if (not isinstance(edit, dict) or set(edit) != {"path", "old", "new"}
+                or not all(isinstance(v, str) for v in edit.values())):
+            raise Refusal("invalid_edits")
         key, old, new = edit["path"], edit["old"], edit["new"]
         if key not in sources or not old or old == new or "\0" in new:
-            raise ValueError("invalid edit target")
+            raise Refusal("edit_target_invalid")
         current = changed.get(key, sources[key])
         if current.find(old) < 0 or current.find(old) != current.rfind(old):
-            raise ValueError("non-unique edit")
+            raise Refusal("non_unique_edit")
         changed[key] = current.replace(old, new, 1)
     encoded = {name: text.encode("utf-8") for name, text in changed.items()}
     if sum(map(len, encoded.values())) > budget:
-        raise ValueError("output too large")
+        raise Refusal("output_too_large")
     for name, data in encoded.items():
         paths[name].write_bytes(data)
 
 
-if __name__ == "__main__":
+def main():
     try:
         if sys.argv[1] != PROXY:
             raise ValueError("unexpected proxy")
         apply(json.load(sys.stdin), sys.argv[2:], root=Path.cwd())
+        return 0
+    except Refusal as exc:
+        code = str(exc)
     except Exception:
-        raise SystemExit("packet_client_refused") from None
+        code = "scope_mismatch"
+    print(code if code in REFUSAL_CODES else "scope_mismatch", file=sys.stderr)
+    return 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

@@ -53,13 +53,61 @@ class LocalWriterTests(unittest.TestCase):
         return LocalWriter(self.repo, self.root / 'runs', (sys.executable, str(self.writer)),
                            ((sys.executable, '-B', 'check.py'),))
 
-    def test_packet_patch_overflow_returns_rejection_for_usage_reporting(self):
-        from dataclasses import replace
+    def packet_runner(self):
         from unittest.mock import Mock
 
         runner = self.runner()
         runner.confine = Mock(packet_only=True, identity="fixture")
         runner.confine.command.return_value = ()
+        return runner
+
+    def test_packet_writer_failure_detail_and_replay(self):
+        from unittest.mock import patch
+
+        marker = "answer_not_json"
+        for index, (message, code, expected) in enumerate((
+            (marker, 1, marker),
+            ("private output\n" + marker, 1, "packet_process_failed"),
+            (marker + "\r", 1, "packet_process_failed"),
+            (marker, 2, "packet_process_failed"),
+            ("private_output", 1, "packet_process_failed"),
+        )):
+            with self.subTest(index=index):
+                runner = self.packet_runner()
+                runner.runtime /= str(index)
+                self.writer.write_text(f"print({message!r})\nraise SystemExit({code})\n", encoding="utf-8")
+                result = runner.run(self.packet, "Return 42")
+                self.assertEqual((result.status, result.failure_detail), ("writer_failed", expected))
+                saved = json.loads(result.report.read_bytes())
+                self.assertEqual(saved["failure_detail"], expected)
+                self.assertNotIn("private output", result.report.read_text(encoding="utf-8"))
+                saved["failure_detail"] = "private output"
+                result.report.write_text(json.dumps(saved), encoding="utf-8")
+                with patch.object(runner, "_process", side_effect=AssertionError("ran twice")):
+                    self.assertEqual(runner.run(self.packet, "Return 42").failure_detail, expected)
+
+    def test_packet_writer_timeout_before_spawn_has_no_log(self):
+        from unittest.mock import patch
+
+        runner = self.packet_runner()
+        timeout = dict(phase="writer", status="timeout", returncode=None, stop_reason="deadline")
+        with patch.object(runner, "_process", return_value=timeout):
+            result = runner.run(self.packet, "Return 42")
+        self.assertEqual((result.status, result.failure_detail), ("writer_failed", "packet_process_timeout"))
+
+    def test_packet_diagnostic_excludes_success_and_ordinary_writers(self):
+        self.assertIsNone(self.packet_runner().run(self.packet, "Return 42").failure_detail)
+        self.writer.write_text('raise SystemExit("answer_not_json")\n', encoding="utf-8")
+        runner = self.runner()
+        runner.runtime /= "ordinary"
+        result = runner.run(self.packet, "Return 42")
+        self.assertEqual((result.status, result.failure_detail), ("writer_failed", None))
+
+    def test_packet_patch_overflow_returns_rejection_for_usage_reporting(self):
+        from dataclasses import replace
+        from unittest.mock import Mock
+
+        runner = self.packet_runner()
         packet = replace(self.packet, limits=replace(self.packet.limits, max_output_bytes=64))
         result = runner.run(packet, "Return 42")
         self.assertEqual(result.status, "patch_limit_exceeded")
