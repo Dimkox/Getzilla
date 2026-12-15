@@ -1,0 +1,324 @@
+"""Poll twice through the real intake, claim and packet paths. Substitute SQL and external I/O."""
+import json
+import os
+import sqlite3
+import unittest
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing
+from datetime import timedelta
+from threading import Barrier
+from types import SimpleNamespace
+from unittest.mock import patch
+
+from factory.tests.test_contracts import NOW
+from factory.tests.test_github_intake_context import BASE
+from factory.tests.test_workflow_claim import ClaimCursor
+from getzilla_factory import launcher, packet_client, packet_scope, server
+from getzilla_factory.models import Actor, RunRole
+from getzilla_factory.store import AuthorityError, PostgresFactoryStore
+from getzilla_factory.worker import WORKER_SCOPES
+from getzilla_factory.workflow import WorkflowRejected
+
+REPO = "Dimkox/Getzilla"
+
+
+class LabCursor(ClaimCursor):
+    allowed = True
+    available = True
+    database = "factory_lab"
+    now = NOW
+    issuer = "claw-operator"
+    kind = "operator"
+    expired = False
+
+    def latest(self, sql, params):
+        # Execute the loader query, including the predicates and the generation order.
+        with closing(sqlite3.connect(":memory:")) as db:
+            db.execute("ATTACH ':memory:' AS factory")
+            db.create_function("current_database", 0, lambda: self.database)
+            db.create_function("clock_timestamp", 0, lambda: self.now.timestamp())
+            db.execute("""CREATE TABLE factory.tasks(task_id,state,intake_actor_id,packet_digest,intent_id,
+                       intake_actor_kind,deadline_at,repository_id,source_id,source_type,generation)""")
+            db.execute("""CREATE TABLE factory.accepted_intents(intent_id,intent_digest,idempotency_key,
+                       body,repository_id,source_id,source_type,source_digest,exact_base_sha,spec_digest,
+                       policy_digest,governance_digest,architecture_digest)""")
+            for generation, (task, state, _, body) in enumerate(self.rows):
+                source = REPO, "dimkox/getzilla/issues/857", "github_issue_projection"
+                deadline = self.now.timestamp() + (0 if self.expired else 60)
+                db.execute("INSERT INTO factory.tasks VALUES(?,?,?,?,?,?,?,?,?,?,?)",
+                           (task, state, self.issuer, body["intent_digest"], generation, self.kind,
+                            deadline, *source, generation))
+                db.execute("INSERT INTO factory.accepted_intents VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                           (generation, body["intent_digest"], body["idempotency_key"], json.dumps(body),
+                            *source, body["source_digest"], BASE, body["spec_digest"], body["policy_digest"],
+                            body["governance"]["governance_digest"], body["architecture"]["architecture_digest"]))
+            row = db.execute(sql.replace("%s", "?"), params).fetchone()
+            return (*row[:-2], json.loads(row[-2]), self.now) if row else None
+
+    def execute(self, sql, params=()):
+        super().execute(sql, params)
+        if "SELECT current_database()" in sql:
+            self.one = (self.database,)
+        elif "pg_try_advisory_xact_lock" in sql:
+            self.one = (self.available,)
+        elif "factory.m0_exception_valid" in sql:
+            self.one = (self.allowed,)
+        elif "SELECT factory.execution_start(" in sql:
+            self.one = (True,)
+        elif "WHERE i.idempotency_key" in sql:
+            self.one = None
+        elif "COALESCE(max(generation)" in sql:
+            self.one = (1,)
+        elif "INSERT INTO factory.accepted_intents" in sql:
+            self.body = json.loads(params[-1])
+        elif "INSERT INTO factory.tasks" in sql:
+            self.issuer = params[-1]
+            self.rows.append((str(params[0]), "queued", None, self.body))
+            self.one = (NOW + timedelta(hours=1),)
+        elif "WITH latest AS" in sql:
+            self.one = self.latest(sql, params)
+        elif "FROM factory.tasks t WHERE" in sql and self.one:
+            self.one = (self.one[0], REPO, *self.one[2:])
+        elif "WHERE t.task_id=%s AND t.current_run_id" in sql:
+            self.one = (REPO, self.body["intent_digest"], self.deadline, self.body)
+        elif "WHERE t.task_id=%s" in sql:
+            self.one = (params[0], REPO, "leased", 1, self.body["intent_digest"], self.body["intent_digest"],
+                        self.deadline)
+
+    def fetchall(self):
+        if "capacity_eligible_repositories" in self.last_sql:
+            return [(REPO,)]
+        return super().fetchall()
+
+
+class PacketBindingTests(unittest.TestCase):
+    def setUp(self):
+        from factory.tests.test_github_intake_runner import FactoryIntakeRunnerTests, feed
+        from factory.tests.test_launcher import model_worker_profile_data, write_profile
+        from factory.tests.test_workflow_claim import AtomicClaimTests
+        from getzilla_factory.packet_install import install_profile
+
+        fixture = AtomicClaimTests()
+        runner = self.runner = FactoryIntakeRunnerTests()
+        for case in (fixture, runner):
+            self.addCleanup(case.doCleanups)
+            case.setUp()
+        fixture.rows.clear()
+        self.sql = fixture.cursor = LabCursor(fixture.rows)
+        self.store = fixture.store
+        self.store.execution_material = PostgresFactoryStore.execution_material.__get__(self.store)
+        runner.store = self.store
+        runner.issues = [feed.issue(number=857, title=packet_scope.TITLE, body=packet_scope.BODY)]
+        profile = model_worker_profile_data(runner.root)
+        profile["model"].update(model_id=packet_client.MODEL, proxy_socket=packet_client.PROXY)
+        profile["selection"]["provider"]["model_id"] = packet_client.MODEL
+        self.target = runner.root / "packet.json"
+        install_profile(write_profile(runner.root, profile), self.target)
+        self.profile = launcher.load_worker_profile(self.target)
+        self.settings = SimpleNamespace(worker_id="claw-worker", worker_repository=REPO, database_url="fixture",
+                                        actors_file=runner.config)
+        self.env = {"FACTORY_PACKET_BASE": BASE, "FACTORY_WORKER_ISOLATION": "bubblewrap",
+                    "FACTORY_WORKER_PROFILE_FILE": str(self.target),
+                    "FACTORY_WORKER_WORKFLOW_ROOT": str(runner.root)}
+
+    def compose(self):
+        with patch.dict(os.environ, self.env, clear=True), patch.object(
+            PostgresFactoryStore, "_transaction", self.store._transaction
+        ):
+            new = launcher._worker_store(self.settings, self.profile, self.runner.root)
+        self.store.workflow_boundary = new.workflow_boundary
+        actor = Actor("claw-worker", "worker", WORKER_SCOPES | {"task:budget"}, frozenset({REPO}))
+        from getzilla_factory.service import FactoryService
+        from getzilla_factory.worker import FactoryWorker
+        service = FactoryService(self.store, execution_registry=self.profile.registry)
+        return FactoryWorker(service, actor=actor, repository=REPO, role=RunRole.WRITER,
+                             selection=self.profile.selection, lease_seconds=300)
+
+    def settings_for_launch(self):
+        return launcher.FactorySettings("fixture", self.runner.root / "control.sock", self.runner.config,
+                                        "fixture-attestation", True, worker_id="claw-worker",
+                                        worker_repository=REPO, worker_recovery_actor_id="recovery")
+
+    def launched_worker(self):
+        actor = Actor("claw-worker", "worker", WORKER_SCOPES | {"task:budget"}, frozenset({REPO}))
+        recovery = Actor("recovery", "operator", frozenset({"factory:reconcile"}), frozenset({"*"}))
+        actors = {a.actor_id: a for a in (actor, recovery)}
+        with (
+            patch.dict(os.environ, self.env, clear=True),
+            patch.object(launcher.FactorySettings, "from_environment", return_value=self.settings_for_launch()),
+            patch.object(launcher, "_worker_actor", return_value=(actors, actor, self.target, "fixture")),
+            patch.object(launcher, "private_runtime_root"),
+            patch.object(launcher, "validate_writer_boundary"),
+            patch.object(launcher, "configured_writer_confine"),
+            patch.object(launcher, "ModelProxyLock"),
+            patch.object(launcher, "default_writer_port"),
+            patch.object(launcher, "compose_trusted_runtime"),
+            patch.object(launcher, "WorkspaceJanitor"),
+            patch.object(launcher.httpx, "Client"),
+            patch.object(server, "_runtime_readiness", return_value={"session_user": "runtime"}),
+            patch("getzilla_factory.store.PostgresArtifactAttestationStore") as attest,
+            patch.object(PostgresFactoryStore, "_transaction", self.store._transaction),
+        ):
+            attest.return_value.readiness.return_value = dict(database_role="factory_artifact_attestor",
+                                                             session_user="attestor")
+            worker = launcher.worker_from_environment().worker
+        store = worker.service.store
+        self.assertEqual(store.database_url, self.settings_for_launch().database_url)
+        self.assertIs(type(store.workflow_boundary), packet_scope.PacketBoundary)
+        for name in ("_transaction", "_command_replay", "_record_command", "_is_killed", "_apply_task_transition",
+                     "_event", "_audit", "_lock_grant"):
+            self.enterContext(patch.object(store, name, getattr(self.store, name)))
+        return worker
+
+    def test_server_uses_same_packet_for_installed_profile(self):
+        with (
+            patch.dict(os.environ, self.env, clear=True),
+            patch.object(launcher.FactorySettings, "from_environment", return_value=self.settings_for_launch()),
+            patch("getzilla_factory.store.PostgresArtifactAttestationStore"),
+            patch.object(launcher, "compose_trusted_runtime"),
+            patch.object(server, "build_app", side_effect=RuntimeError("captured")) as build,
+            self.assertRaisesRegex(RuntimeError, "captured"),
+        ):
+            os.environ.pop("FACTORY_WORKER_ISOLATION")
+            server.main()
+        boundary = build.call_args.kwargs["packet_boundary"]
+        self.assertIs(type(boundary), packet_scope.PacketBoundary)
+        self.runner.invoke(0)
+        candidate = boundary.candidate(self.sql, packet_scope.NODE.node_key)
+        self.assertEqual(candidate.factory_task_id, self.sql.rows[0][0])
+
+    def test_two_polls_one_task_and_one_fenced_execution(self):
+        worker = self.launched_worker()
+        self.assertEqual(worker.step(NOW).transition, "idle")
+        for _ in range(2):
+            self.assertEqual(self.runner.invoke(0)[1]["submitted"], 1)
+        self.assertEqual(len(self.sql.rows), 1)
+        result = worker.step(NOW)
+        self.assertEqual(result.transition, "prepared", result)
+        self.assertEqual(result.task_id, self.sql.rows[0][0])
+        self.assertEqual(worker.step(NOW).transition, "idle")
+        self.assertEqual(self.sql.lease_count, 1)
+        from getzilla_factory.execution_contracts import TaskPacketV1
+        (start, raw), = [(i, p[-2]) for i, (q, p) in enumerate(self.sql.calls) if "SELECT factory.execution_start(" in q]
+        data = json.loads(raw)
+        digest = data.pop("packet_digest")
+        packet = TaskPacketV1.from_dict(data)
+        self.assertEqual(packet.packet_digest, digest)
+        material, = [i for i, (q, _) in enumerate(self.sql.calls[:start])
+                     if "SELECT t.repository_id,t.packet_digest,t.deadline_at,i.body" in q]
+        # workflow_context and start_execution must each check current authority.
+        self.assertEqual(sum("factory.m0_exception_valid" in q for q, _ in self.sql.calls[material:start]), 2)
+        packet_scope.verify_packet(packet, packet_scope.PROMPT.decode())
+        self.assertEqual(packet.authority.exact_base_sha, BASE)
+        self.assertEqual(packet.capability_policy.allowed_paths, tuple(sorted(packet_scope.NODE.files)))
+        key, = [p for q, p in self.sql.calls if "SELECT pg_advisory_xact_lock" in q]
+        self.assertEqual(key, (REPO + "\x1fgithub_issue_projection\x1fdimkox/getzilla/issues/857",))
+        self.assertIn(key, [p for q, p in self.sql.calls if "pg_try_advisory_xact_lock" in q])
+        grant, = [i for i, (q, _) in enumerate(self.sql.calls) if "INSERT INTO factory.runs" in q]
+        lock, = [i for i, (q, p) in enumerate(self.sql.calls[:grant])
+                 if "FOR UPDATE SKIP LOCKED" in q and p[1] == result.task_id]
+        self.assertTrue(any("WITH latest AS" in q for q, _ in self.sql.calls[lock + 1:grant]))
+
+    def test_recheck_actor_after_task_lock_and_before_grant(self):
+        worker = self.compose()
+        self.runner.invoke(0)
+        execute = self.sql.execute
+
+        def lock(sql, params=()):
+            execute(sql, params)
+            if "FOR UPDATE SKIP LOCKED" in sql:
+                self.sql.issuer = "other"
+
+        with patch.object(self.sql, "execute", lock):
+            self.assertEqual(worker.step(NOW).reason, "packet-intent-mismatch")
+        self.assertEqual(self.sql.lease_count, 0)
+
+    def test_operator_access_and_packet_claim_required(self):
+        worker = self.compose()
+        self.runner.invoke(0)
+        with patch.object(self.store, "claim", return_value=None) as select:
+            self.assertIsNone(worker.service.claim(owner=worker.actor.actor_id, role=RunRole.WRITER,
+                                                   repositories=(REPO,), lease_seconds=300,
+                                                   actor=worker.actor, now=NOW))
+            select.assert_called_once()
+        with self.assertRaises(WorkflowRejected):
+            worker.service.workflow_intake_bindings(actor=worker.actor)
+        self.runner.operator["scopes"] = ["task:read"]
+        self.runner.save_actor()
+        self.assertEqual(worker.step(NOW).reason, "packet-operator-unavailable")
+        self.assertEqual(self.sql.lease_count, 0)
+
+    def test_contention_after_lease_is_retryable(self):
+        from getzilla_factory.state import classify_retry
+
+        worker = self.compose()
+        self.runner.invoke(0)
+        execute = self.sql.execute
+
+        def busy(sql, params=()):
+            if self.sql.lease_count:
+                self.sql.available = False
+            execute(sql, params)
+
+        with patch.object(self.store, "release") as release, patch.object(self.sql, "execute", busy):
+            self.assertEqual(worker.step(NOW).reason, "packet-intake-busy")
+        decision = classify_retry(release.call_args.args[1], attempt_no=1, infrastructure_retries=2)
+        self.assertTrue(decision.retry)
+
+    def test_competing_steps_cannot_prepare_twice(self):
+        workers = self.compose(), self.compose()
+        self.runner.invoke(0)
+        together = Barrier(2)
+        def claim(worker):
+            together.wait(timeout=10)
+            return worker.step(NOW).transition
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            self.assertCountEqual(pool.map(claim, workers), ["idle", "prepared"])
+        self.assertEqual(self.sql.lease_count, 1)
+
+    def test_only_installed_lab_worker(self):
+        for field in ("worker_id", "worker_repository"):
+            with patch.object(self.settings, field, "other"), self.assertRaises(ValueError):
+                self.compose()
+        for env in ({"FACTORY_PACKET_BASE": ""}, {"FACTORY_WORKFLOW_ROOT_TASK": "another"},
+                    {"FACTORY_WORKER_ISOLATION": ""}):
+            with patch.dict(self.env, env), self.assertRaises(ValueError):
+                self.compose()
+        with patch.object(self.sql, "database", "other"), self.assertRaises(AuthorityError) as caught:
+            self.compose()
+        self.assertIn("factory_lab", str(caught.exception))
+
+    def test_superseded_request_fails_before_lease_or_capacity(self):
+        worker = self.compose()
+        self.runner.invoke(0)
+        original = self.store.claim
+
+        def supersede(*args, **kwargs):
+            task, state, run, body = self.sql.rows[0]
+            self.sql.rows.append(("00000000-0000-0000-0000-000000000123", state, run, body))
+            return original(*args, **kwargs)
+
+        with patch.object(self.store, "claim", supersede):
+            self.assertEqual(worker.step(NOW).reason, "task-mapping")
+        self.assertFalse(any("capacity_eligible" in sql for sql, _ in self.sql.calls))
+        self.assertEqual(self.sql.lease_count, 0)
+
+    def test_revalidate_on_claim_and_never_fall_back_to_old_generation(self):
+        worker = self.compose()
+        self.runner.invoke(0)
+        boundary = self.store.workflow_boundary
+        candidate = boundary.candidate(self.sql, packet_scope.NODE.node_key)
+        for key, value in (("allowed", False), ("available", False), ("issuer", "other"),
+                           ("kind", "worker"), ("kind", None), ("expired", True), ("now", NOW + timedelta(days=500))):
+            with patch.object(self.sql, key, value), self.assertRaises(WorkflowRejected):
+                boundary.validate(self.sql, candidate, "claw-worker", candidate.factory_task_id)
+        for field in ("source_digest", "spec_digest", "intent_digest", "idempotency_key"):
+            with patch.dict(self.sql.body, {field: "0" * 64}), self.assertRaises(WorkflowRejected):
+                boundary.validate(self.sql, candidate, "claw-worker", candidate.factory_task_id)
+        with patch.dict(self.env, FACTORY_PACKET_BASE="a" * 40):
+            self.assertEqual(self.compose().step(NOW).transition, "idle")
+        self.compose()
+        self.sql.rows.append((candidate.factory_task_id, "cancelled", None, self.sql.body))
+        self.assertEqual(worker.step(NOW).reason, "packet-inactive")
+        self.assertEqual(self.sql.lease_count, 0)

@@ -125,28 +125,34 @@ class PacketClientTests(unittest.TestCase):
         if not BubblewrapConfine._binary.is_file():
             with self.assertRaises(ValueError):
                 BubblewrapConfine()
-            return
+            self.skipTest("bubblewrap unavailable")
         boundary = BubblewrapConfine()
         prerequisite = subprocess.run([str(boundary._binary), "--unshare-user", "--ro-bind", "/usr", "/usr",
                                        "--ro-bind", "/lib", "/lib", "--ro-bind-try", "/lib64", "/lib64",
                                        "--", "/usr/bin/true"], capture_output=True, timeout=10)
         if prerequisite.returncode and b"Operation not permitted" in prerequisite.stderr:
             self.assertIn(b"bwrap:", prerequisite.stderr)
-            return
+            self.skipTest("user namespaces unavailable")
         self.assertEqual(prerequisite.returncode, 0, prerequisite.stderr)
-        spec = WriterSpec(self.repo, self.tree, self.home, packet_files=tuple(self.paths))
+        nested = self.tree / "src/pkg"
+        nested.mkdir(parents=True)
+        (nested / "visible.py").write_text("yes")
+        (nested / "private.py").write_text("no")
+        spec = WriterSpec(self.repo, self.tree, self.home, packet_files=(*self.paths, "src/pkg/visible.py"))
         probe = subprocess.run([*boundary.command(spec), "/usr/bin/python3", "-IBS", "-"], cwd=self.tree,
                                capture_output=True, timeout=10, input=b"""
 from pathlib import Path
 assert Path.cwd() == Path('/work')
 assert not Path('private').exists() and not Path('.git').exists()
 assert not Path('/proc/1/root/work/private').exists()
+assert Path('src/pkg/visible.py').read_text() == 'yes'
+assert not Path('src/pkg/private.py').exists()
 assert Path('answer.py').read_text().strip() == 'value = 1'
 Path('answer.py').write_text('value = 2')
 """)
         self.assertEqual(probe.returncode, 0, probe.stderr)
         self.assertEqual((self.tree / "answer.py").read_text(), "value = 2")
-        self._round_trip(boundary, spec)
+        self._round_trip(boundary, WriterSpec(self.repo, self.tree, self.home, packet_files=tuple(self.paths)))
 
     def _round_trip(self, boundary, spec):
         import socket
@@ -230,6 +236,7 @@ else:
         self.addCleanup(usage_case.doCleanups)
         usage_case.setUp()
         dispatch = usage_case.dispatch(journal_records=[usage_case.record(input_tokens=11, output_tokens=7)])
+        self.addCleanup(dispatch.proxy_lock._stream.close)
         with patch.object(FakeWriter, "status", "patch_limit_exceeded"):
             dispatch(EXECUTION, PACKET, usage_case.renew)
         commits = usage_case.usage_commits()
@@ -326,6 +333,10 @@ else:
                 packet_scope.bind(material, candidate, GRANT, context)
         with self.assertRaises(WorkflowRejected):
             packet_scope.bind(material, replace(candidate, factory_task_id="unrelated"), GRANT, context)
+        with self.assertRaises(WorkflowRejected):
+            packet_scope.bind(material, candidate, GRANT, dict(context, head_sha="different"))
+        with self.assertRaises(WorkflowRejected):
+            packet_scope.bind(material, candidate, replace(GRANT, packet_digest="different"), context)
 
     def test_install_separate_empty_profile_and_retain_original(self):
         from factory.tests.test_launcher import model_worker_profile_data, write_profile
