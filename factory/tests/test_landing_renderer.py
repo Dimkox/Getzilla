@@ -329,6 +329,8 @@ class LandingRendererTests(unittest.TestCase):
         self.assertNotIn("@import", candidate_css.lower())
         self.assertNotIn("url(http", candidate_css.lower())
         self.assertTrue(snapshot.content_css.startswith(snapshot.source_content_css))
+        self.assertIn('aria-labelledby="section-2-title"', candidate_html)
+        self.assertIn('<h2 id="section-2-title">One controlled loop</h2>', candidate_html)
         with self.assertRaises(FrozenInstanceError):
             snapshot.candidate_sha = "0" * 40
 
