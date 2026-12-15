@@ -177,7 +177,11 @@ class LocalWriter:
         if self.confine is not None:
             from .writer_confine import WriterSpec
 
-            command = self.confine.command(WriterSpec(self.repository, workspace, run / 'home')) + command
+            spec = WriterSpec(self.repository, workspace, run / 'home', checking=phase != 'writer')
+            if phase == 'writer' and getattr(self.confine, 'packet_only', False):
+                spec = WriterSpec(self.repository, workspace, run / 'home',
+                                  packet_files=tuple(packet.capability_policy.allowed_paths))
+            command = self.confine.command(spec) + command
         environment = {name: os.environ[name] for name in packet.capability_policy.environment_names
                        if name in {'PATH', 'LANG', 'LC_ALL', 'TZ'} and name in os.environ}
         environment.update(PATH=environment.get('PATH', os.defpath), HOME=str(run / 'home'),

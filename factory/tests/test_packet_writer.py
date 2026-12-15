@@ -1,0 +1,234 @@
+"""Regression tests for the ordinary model writer."""
+import json
+from pathlib import Path
+import tempfile
+import unittest
+from unittest.mock import patch
+
+from getzilla_factory import packet_client
+from getzilla_factory.writer_confine import BubblewrapConfine, WriterSpec
+from getzilla_factory.model_writer import _ProxySocketConfine
+
+
+class PacketClientTests(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name).resolve()
+        self.repo, self.tree, self.home = (self.root / p for p in ("repo", "tree", "home"))
+        for path in (self.repo, self.tree, self.home):
+            path.mkdir()
+        (self.repo / ".git").mkdir()
+        (self.tree / ".git").touch()
+        (self.tree / "answer.py").write_text("value = 1\n")
+        (self.tree / "private").write_text("private other file")
+        self.paths = ["answer.py"]
+        self.task = {"prompt": "Increase the value", "parent_results": [{"value": "private parent"}],
+                     "packet": {"role": "writer", "repository_id": "Dimkox/Getzilla",
+                                "capability_policy": {"allowed_paths": self.paths},
+                                "provider": {"model_id": packet_client.MODEL, "adapter_id": packet_client.CLIENT},
+                                "limits": {"max_output_bytes": 4096}}}
+        self.reply = {"model": packet_client.MODEL, "choices": [{"finish_reason": "stop",
+                      "message": {"content": json.dumps({"edits": [
+                          {"path": "answer.py", "old": "value = 1", "new": "value = 2"}]})}}]}
+
+    def run_client(self, paths=None):
+        with patch.object(packet_client, "request", return_value=self.reply) as call:
+            packet_client.apply(self.task, self.paths if paths is None else paths, root=self.tree)
+            return call
+
+    def test_only_named_file_and_task_prompt_reach_model(self):
+        call = self.run_client()
+        call.assert_called_once()
+        self.assertIn("value = 1", str(call.call_args))
+        self.assertNotIn("private", str(call.call_args))
+        self.assertEqual((self.tree / "answer.py").read_text(), "value = 2\n")
+
+    def test_broken_reply_or_second_unauthorized_change_leaves_files_untouched(self):
+        edits = json.loads(self.reply["choices"][0]["message"]["content"])["edits"]
+        for bad in (edits + [dict(edits[0], path="private")], [dict(edits[0], old="missing")], [], edits * 2):
+            self.reply["choices"][0]["message"]["content"] = json.dumps({"edits": bad})
+            with self.assertRaises(ValueError):
+                self.run_client()
+            self.assertEqual((self.tree / "answer.py").read_text(), "value = 1\n")
+            self.assertEqual((self.tree / "private").read_text(), "private other file")
+
+    def test_wrong_file_list_role_or_model_is_refused(self):
+        with patch.object(packet_client, "request") as call:
+            for names in (["private"], [], ["answer.py", "private"]):
+                with self.assertRaises(ValueError):
+                    packet_client.apply(self.task, names, root=self.tree)
+            for bad in ({"role": "reader"}, {"repository_id": "unapproved"}, {"provider": {"model_id": "paid"}},
+                        {"provider": {"model_id": packet_client.MODEL, "adapter_id": "other"}}):
+                with patch.dict(self.task["packet"], bad), self.assertRaises(ValueError):
+                    packet_client.apply(self.task, self.paths, root=self.tree)
+            call.assert_not_called()
+        self.reply["model"] = "paid"
+        with self.assertRaises(ValueError):
+            self.run_client()
+
+    def test_confined_files_are_exact_and_checks_have_no_socket(self):
+        spec = WriterSpec(self.repo, self.tree, self.home, packet_files=tuple(self.paths))
+        proxy = self.root / "proxy"
+        tool = self.root / "client"
+        proxy.touch()
+        tool.touch()
+        base = object.__new__(BubblewrapConfine)
+        base.identity = "fixture"
+        boundary = _ProxySocketConfine(base, proxy, (tool,), packet_only=True)
+        args = boundary.command(spec)
+        self.assertIn(str(proxy), args)
+        self.assertIn(str(tool), args)
+        self.assertIn(str(self.tree / "answer.py"), args)
+        self.assertNotIn(str(self.repo / ".git"), args)
+        self.assertNotIn(str(self.tree), args)
+        self.assertNotIn(str(self.home), args)
+        checks = boundary.command(WriterSpec(self.repo, self.tree, self.home, checking=True))
+        self.assertNotIn(str(proxy), checks)
+        self.assertNotIn(str(tool), checks)
+        self.assertEqual(checks[checks.index(str(self.tree)) - 1], "--ro-bind")
+        self.assertNotIn(str(self.home), checks)
+        self.assertNotIn(str(self.repo / ".git"), checks)
+
+    def test_boundary_refuses_missing_directory_link_and_traversal(self):
+        (self.tree / "link").symlink_to("private")
+        (self.tree / "dir").mkdir()
+        (self.tree / "alias").hardlink_to(self.tree / "private")
+        (self.tree / ".env").touch()
+        (self.tree / "key.pem").touch()
+        for paths in ((), ("dir",), ("link",), ("alias",), ("../home",), (".git",), ("absent",), ("/etc",),
+                      (".env",), ("key.pem",)):
+            with self.subTest(paths=paths), self.assertRaises(ValueError):
+                packet_client.files(self.tree, paths)
+
+    def test_confined_client_reads_only_named_input_on_linux(self):
+        import subprocess
+        if not BubblewrapConfine._binary.is_file():
+            with self.assertRaises(ValueError):
+                BubblewrapConfine()
+            return
+        boundary = BubblewrapConfine()
+        prerequisite = subprocess.run([str(boundary._binary), "--unshare-user", "--ro-bind", "/usr", "/usr",
+                                       "--ro-bind", "/lib", "/lib", "--ro-bind-try", "/lib64", "/lib64",
+                                       "--", "/usr/bin/true"], capture_output=True, timeout=10)
+        if prerequisite.returncode and b"Operation not permitted" in prerequisite.stderr:
+            self.assertIn(b"bwrap:", prerequisite.stderr)
+            return
+        self.assertEqual(prerequisite.returncode, 0, prerequisite.stderr)
+        spec = WriterSpec(self.repo, self.tree, self.home, packet_files=tuple(self.paths))
+        probe = subprocess.run([*boundary.command(spec), "/usr/bin/python3", "-IBS", "-"], cwd=self.tree,
+                               capture_output=True, timeout=10, input=b"""
+from pathlib import Path
+assert Path.cwd() == Path('/work')
+assert not Path('private').exists() and not Path('.git').exists()
+assert not Path('/proc/1/root/work/private').exists()
+assert Path('answer.py').read_text().strip() == 'value = 1'
+Path('answer.py').write_text('value = 2')
+""")
+        self.assertEqual(probe.returncode, 0, probe.stderr)
+        self.assertEqual((self.tree / "answer.py").read_text(), "value = 2")
+        self._round_trip(boundary, spec)
+
+    def _round_trip(self, boundary, spec):
+        import socket
+        import subprocess
+        from concurrent.futures import ThreadPoolExecutor
+        from factory.tests.test_execution_contracts import valid_packet
+        from getzilla_factory.execution_contracts import TaskPacketV1
+
+        packet = valid_packet()
+        packet["provider"].update(model_id=packet_client.MODEL, adapter_id=packet_client.CLIENT)
+        packet["repository_id"] = "Dimkox/Getzilla"
+        packet["capability_policy"]["allowed_paths"] = self.paths
+        self.task["packet"] = TaskPacketV1.from_dict(packet).to_dict()
+        (self.tree / "answer.py").write_text("value = 1")
+        tool = Path(packet_client.__file__).resolve()
+        proxy = self.root / "fixture.sock"
+        wrapper = _ProxySocketConfine(boundary, proxy, (tool,), packet_only=True)
+
+        def respond(server):
+            conn, _ = server.accept()
+            with conn, conn.makefile("rb") as stream:
+                conn.settimeout(5)
+                self.assertEqual(stream.readline(), b"POST /chat/completions HTTP/1.1\r\n")
+                headers = dict(line.split(b": ", 1) for line in iter(stream.readline, b"\r\n"))
+                question = json.loads(stream.read(int(headers[b"Content-Length"])))
+                body = json.dumps(self.reply).encode()
+                conn.sendall(b"HTTP/1.1 200 OK\r\nContent-Length: %d\r\n\r\n" % len(body) + body)
+                return question
+
+        with socket.socket(socket.AF_UNIX) as server, ThreadPoolExecutor(1) as pool:
+            server.bind(str(proxy))
+            server.listen(1)
+            server.settimeout(5)
+            request = pool.submit(respond, server)
+            args = list(wrapper.command(spec))
+            # Mount only the test socket at the in-sandbox endpoint.
+            args[args.index(str(proxy)) + 1] = packet_client.PROXY
+            result = subprocess.run([*args, "/usr/bin/python3", "-IBS", str(tool), packet_client.PROXY, *self.paths],
+                                    cwd=self.tree, input=json.dumps(self.task).encode(), capture_output=True, timeout=10)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertNotIn("private", str(request.result()))
+        checks = wrapper.command(WriterSpec(self.repo, self.tree, self.home, checking=True))
+        result = subprocess.run([*checks, "/usr/bin/python3", "-IBS", "-"], cwd=self.tree, capture_output=True,
+                                timeout=10, input=b"""
+from pathlib import Path
+assert not Path('/run/getzilla-factory-model-proxy/model.sock').exists()
+assert Path('answer.py').read_text() == 'value = 2'
+try:
+    Path('private').write_text('changed')
+except OSError:
+    pass
+else:
+    raise AssertionError('check has write access')
+""")
+        self.assertEqual(result.returncode, 0, result.stderr)
+
+    def test_install_separate_empty_profile_and_retain_original(self):
+        from factory.tests.test_launcher import model_worker_profile_data, write_profile
+        from getzilla_factory.launcher import load_worker_profile
+        from getzilla_factory.packet_install import install_profile
+        from getzilla_factory.worker import FactoryWorker
+        from unittest.mock import Mock
+        from factory.tests.test_worker import NOW, WORKER
+        from getzilla_factory.models import RunRole
+
+        profile = model_worker_profile_data(self.root)
+        profile["model"].update(model_id=packet_client.MODEL, proxy_socket=packet_client.PROXY)
+        profile["selection"]["provider"]["model_id"] = packet_client.MODEL
+        source = write_profile(self.root, profile)
+        before = source.read_bytes()
+        destination = self.root / "ordinary.json"
+        install_profile(source, destination)
+        self.assertEqual(source.read_bytes(), before)
+        loaded = load_worker_profile(destination)
+        self.assertEqual(loaded.selection.capability_policy.allowed_paths, ())
+        self.assertEqual(loaded.model.client_id, packet_client.CLIENT)
+        self.assertEqual(loaded.model.client_command[-1], "{files}")
+        self.assertEqual(loaded.model.price_table.to_dict(), profile["model"]["price_table"])
+        self.assertFalse(any("spike" in arg for arg in loaded.model.client_command))
+        self.assertEqual(loaded.selection.provider.adapter_digest, loaded.selection.provider.native_digest)
+        marker = destination.stat().st_ino
+        install_profile(source, destination)
+        self.assertEqual(marker, destination.stat().st_ino)
+        service = Mock()
+        worker = FactoryWorker(service, actor=WORKER, repository="Dimkox/Getzilla", role=RunRole.WRITER,
+                               selection=loaded.selection, lease_seconds=300)
+        self.assertEqual(worker.step(NOW).reason, "packet-files-required")
+        service.claim_execution.assert_not_called()
+        from getzilla_factory.launcher import LauncherError
+        for unsafe in ("other-client", "unapproved-paths", "wrong-digest"):
+            altered = json.loads(destination.read_bytes())
+            if unsafe == "other-client":
+                altered["model"]["client_id"] = "other"
+            elif unsafe == "unapproved-paths":
+                altered["selection"]["capability_policy"]["allowed_paths"] = ["answer.py"]
+            else:
+                altered["selection"]["provider"]["adapter_digest"] = "a" * 64
+            destination.write_text(json.dumps(altered))
+            with self.subTest(unsafe=unsafe), self.assertRaises(LauncherError):
+                load_worker_profile(destination)
+        destination.write_text("unrelated")
+        with self.assertRaises(ValueError):
+            install_profile(source, destination)
+        self.assertEqual(destination.read_text(), "unrelated")

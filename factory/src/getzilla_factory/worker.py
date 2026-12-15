@@ -61,6 +61,10 @@ class FactoryWorker:
         """Try the ready nodes in graph order and prepare at most one run."""
         due = now + self.idle_delay
         task_id = None
+        if (isinstance(self.selection, ExecutionSelectionV1)
+                and self.selection.provider.adapter_id == "getzilla-packet"
+                and not self.selection.capability_policy.allowed_paths):
+            return WorkerStep('idle', next_due_at=due, reason='packet-files-required')
         try:
             readiness = self.service.workflow_ready(actor=self.actor)
             for node_key in readiness['ready']:

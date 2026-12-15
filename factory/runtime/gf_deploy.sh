@@ -10,6 +10,7 @@
 #   env                /etc/getzilla-factory: passwords, environment files, actor tokens
 #   bootstrap DB       migrations and the logins of database DB (factory_lab or factory_t03)
 #   units SHA          system units of the server and the worker from the templates of release SHA
+#   packet-worker SHA | packet-worker-off SHA   select the ordinary packet writer or restore prior unit settings
 #   start|stop|status|restart
 #                      the server and the worker: a restart covers both, so the worker never stays
 #                      on the previous code; the units of the T03 graph (getzilla-factory-t03*) are
@@ -232,6 +233,60 @@ FACTORY_SEMANTIC_ADJUDICATOR_PASSWORD=$(cat "$etc/adjudicator.password")"
     docker exec "$pg_name" psql -U postgres -Atc "SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE datname='$db' AND pid<>pg_backend_pid()" >/dev/null
     docker exec "$pg_name" psql -U postgres -Atc "DROP DATABASE IF EXISTS $db"
     exec "$0" bootstrap "$db"
+    ;;
+
+  packet-worker|packet-worker-off)
+    sha=${2:?exact commit}
+    [[ "$sha" =~ ^[0-9a-f]{40}$ ]]
+    target=$release_root/releases/$sha
+    [[ $(readlink "$release_root/current") == "$target" && $(cat "$target/RELEASE_SHA") == "$sha" ]]
+    system=/etc/systemd/system
+    worker=$system/getzilla-factory-worker.service.d
+    server=$system/getzilla-factory.service.d
+    tools=/usr/local/libexec
+    for dir in "$system" "$worker" "$server" "$tools"; do
+      if [[ $dir == "$server" && ! -e $dir && ! -L $dir ]]; then mkdir -m 0755 "$dir"; fi
+      [[ -d $dir && ! -L $dir && -O $dir ]]
+      mode=$(stat -c %a "$dir")
+      (( (8#$mode & 022) == 0 ))
+    done
+    exec 9< "$system"
+    flock -w 30 9
+    tmp=$(mktemp -d "$system/.packet.XXXXXXXX")
+    trap 'rm -f -- "$tmp"/{profile,worker,server}; rmdir "$tmp"' EXIT
+    printf '%s\n' 'FACTORY_WORKER_PROFILE_FILE=/etc/getzilla-factory/worker-profile-packet-v1.json' > "$tmp/profile"
+    printf '%s\n' '[Service]' "EnvironmentFile=$system/getzilla-packet.conf" > "$tmp/server"
+    # Reset just the ordinary worker list. Keep the existing DAG file untouched for rollback.
+    printf '%s\n' '[Service]' 'EnvironmentFile=' 'EnvironmentFile=/etc/getzilla-factory/factory.env' \
+      'EnvironmentFile=/etc/getzilla-factory/worker.env' "EnvironmentFile=$system/getzilla-packet.conf" > "$tmp/worker"
+    chmod 0644 "$tmp"/{profile,worker,server}
+    files=("$system/getzilla-packet.conf" "$server/99-packet-worker.conf" "$worker/99-packet-worker.conf")
+    parts=(profile server worker)
+    for i in 0 1 2; do
+      file=${files[i]}
+      if [[ -e $file || -L $file ]]; then
+        [[ -f $file && ! -L $file && -O $file && $(stat -c %a "$file") == 644 ]]
+        cmp -s "$file" "$tmp/${parts[i]}" || { echo "conflicting packet unit" >&2; exit 1; }
+      fi
+    done
+    if [[ $1 == packet-worker-off ]]; then
+      rm -f -- "${files[2]}" "${files[1]}" "${files[0]}"
+    else
+      client=$target/repository/factory/src/getzilla_factory/packet_client.py
+      [[ -f $client && ! -L $client && -O $client ]]
+      digest=$(sha256sum "$client" | cut -d' ' -f1)
+      tool=$tools/getzilla-packet-$digest.py
+      if [[ ! -e $tool && ! -L $tool ]]; then
+        install -m 0644 "$client" "$tool"
+      fi
+      [[ -f $tool && ! -L $tool && -O $tool && $(stat -c %a "$tool") == 644 ]]
+      cmp -s "$tool" "$client"
+      runuser -u "$service_user" -- "$target/venv/bin/python" -IB -m getzilla_factory.packet_install
+      for i in 0 1 2; do
+        if [[ ! -e ${files[i]} ]]; then mv -T "$tmp/${parts[i]}" "${files[i]}"; fi
+      done
+    fi
+    systemctl daemon-reload
     ;;
 
   units)
