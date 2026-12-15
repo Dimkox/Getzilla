@@ -70,7 +70,9 @@ class LabCursor(ClaimCursor):
         elif "WHERE i.idempotency_key" in sql:
             self.one = None
         elif "COALESCE(max(generation)" in sql:
-            self.one = (1,)
+            self.one = (len(self.rows) + 1,)
+        elif "SELECT factory.execution_recovery_cancel_task" in sql:
+            self.one = ("already_terminal",)
         elif "INSERT INTO factory.accepted_intents" in sql:
             self.body = json.loads(params[-1])
         elif "INSERT INTO factory.tasks" in sql:
@@ -89,7 +91,7 @@ class LabCursor(ClaimCursor):
 
     def fetchall(self):
         if "SELECT task_id FROM factory.tasks WHERE" in self.last_sql and "state NOT IN" in self.last_sql:
-            return [(row[0],) for row in self.rows if row[1] == "queued"]
+            return [(row[0],) for row in self.rows if row[1] in {"queued", "needs_human"}]
         if "capacity_eligible_repositories" in self.last_sql:
             return [(REPO,)]
         return super().fetchall()
@@ -204,14 +206,48 @@ class PacketBindingTests(unittest.TestCase):
                 runner.invoke(0, scheduled=True)
             self.assertEqual(len(self.sql.rows), 1)
             task, _, lease, body = self.sql.rows[0]
-            self.sql.rows[:] = [(task, "ready_for_human", lease, body)]
-            first = list(self.sql.rows)
-            runner.state.write_bytes(backup)
             runner.environment["FACTORY_PACKET_BASE"] = "a" * 40
             runner.reply = lambda: context.answer("a" * 40)
-            runner.invoke(2, scheduled=True)
-            self.assertEqual(self.sql.rows, first)
+            for state in ("queued", "leased", "ready_for_human"):
+                with self.subTest(state=state):
+                    first = [(task, state, lease, body), ("later", "dead", None, body)]
+                    self.sql.rows[:] = first
+                    runner.state.write_bytes(backup)
+                    runner.invoke(2, scheduled=True)
+                    self.assertEqual(self.sql.rows, first)
             self.assertEqual(sum("INSERT INTO factory.tasks" in q for q, _ in self.sql.calls), 1)
+
+    def test_new_base_after_needs_human_supersedes_once_and_replays(self):
+        from factory.tests.test_github_intake_runner import context, feed
+        from getzilla_factory.models import TaskStatus
+        from getzilla_factory.state import TransitionOperation
+        from getzilla_factory.store import TerminalizationResult
+        from scripts.getzilla_factory_intake import retry_packet
+
+        runner = self.runner
+        runner.environment["FACTORY_PACKET_BASE"] = BASE
+        runner.operator.update(scopes=["task:submit"], repositories=[REPO])
+        runner.save_actor()
+        runner.event = feed.event(38921588843, at="2026-12-10T17:43:20Z")
+        with patch("scripts.getzilla_factory_intake.schedule_guard", return_value="stable"):
+            runner.invoke(0, scheduled=True)
+            task, _, lease, body = self.sql.rows[0]
+            self.sql.rows[0] = (task, "needs_human", lease, body)
+            retry_packet(runner.state, lambda: BASE)
+            runner.environment["FACTORY_PACKET_BASE"] = "a" * 40
+            runner.reply = lambda: context.answer("a" * 40)
+
+            def supersede(cursor, old, target):
+                self.assertEqual((old, target), (task, TaskStatus.SUPERSEDED))
+                self.sql.rows[0] = (task, target.value, lease, body)
+                return TerminalizationResult(True, False, TaskStatus.NEEDS_HUMAN, TransitionOperation.SUPERSEDE)
+
+            with patch.object(self.store, "_terminalize_task", side_effect=supersede) as terminal:
+                for _ in range(2):
+                    runner.invoke(0, scheduled=True)
+                terminal.assert_called_once()
+            self.assertEqual([row[1] for row in self.sql.rows], ["superseded", "queued"])
+            self.assertEqual([p[5] for q, p in self.sql.calls if "INSERT INTO factory.tasks" in q], [1, 2])
 
     def test_two_polls_one_task_and_one_fenced_execution(self):
         worker = self.launched_worker()

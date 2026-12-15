@@ -10,6 +10,20 @@ from pathlib import Path
 
 @unittest.skipUnless(sys.platform == "linux", "the release toolkit uses Linux systemd")
 class WorkerUnitInstallTests(unittest.TestCase):
+    def test_retry_uses_the_installed_release_only(self):
+        release = self.root / "releases" / self.sha
+        installer = release / "repository/factory/runtime/intake_units.py"
+        installer.write_text("import sys\nassert sys.argv[1:] == ['retry-packet']\n", encoding="utf-8")
+        (self.root / "current").symlink_to(release)
+        command = ["bash", str(self.script), "retry-packet", self.sha]
+        stamp = release / "RELEASE_SHA"
+        stamp.write_text("b" * 40, encoding="utf-8")
+        self.assertNotEqual(subprocess.run(command, cwd=self.root, timeout=5).returncode, 0)
+        stamp.write_text(self.sha, encoding="utf-8")
+        self.assertEqual(subprocess.run(command, cwd=self.root, timeout=5).returncode, 0)
+        installer.write_text("raise SystemExit(2)\n", encoding="utf-8")
+        self.assertNotEqual(subprocess.run(command, cwd=self.root, timeout=5).returncode, 0)
+
     def test_intake_stage_installs_disabled_system_units_and_rolls_back(self):
         self.units.chmod(0o755)
         runtime = Path(__file__).resolve().parents[1] / "runtime"

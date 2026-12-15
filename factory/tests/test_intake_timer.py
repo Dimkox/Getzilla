@@ -1,8 +1,9 @@
 """Exercise the system service without a live system manager, PostgreSQL, repo or GitHub."""
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 import json
 import os
 from pathlib import Path
+import sqlite3
 import sys
 import tempfile
 import unittest
@@ -200,6 +201,167 @@ class IntakeTimerTests(unittest.TestCase):
             self.ledger.unlink()
             self.assertEqual(runner.scheduled(), 2)
             main.assert_not_called()
+
+    def seed_retry(self):
+        from getzilla_factory import packet_scope
+        from getzilla_factory.github_intake import PACKET_LABEL
+
+        self.install()
+        row = ("dimkox/getzilla", 857, *PACKET_LABEL, packet_scope.SOURCE,
+               json.dumps({"exact_base_sha": "b" * 40}))
+        rows = [row, (row[0], 858, *row[2:])]
+        with runner.scan_lock(self.ledger) as db, db:
+            db.executemany("INSERT INTO issue_admission VALUES (?,?,?,?,?,?)", rows)
+        return rows
+
+    @staticmethod
+    def admissions(path):
+        with runner.scan_lock(path) as db:
+            return db.execute("SELECT * FROM issue_admission ORDER BY number").fetchall()
+
+    def test_retry_packet_locks_through_check_and_removes_only_backed_up_row(self):
+        rows = self.seed_retry()
+
+        def verify():
+            with self.assertRaises(BlockingIOError), runner.scan_lock(self.ledger):
+                self.fail("unlocked during database check")
+            return "b" * 40
+
+        with runner.scan_lock(self.ledger), self.assertRaises(BlockingIOError):
+            runner.retry_packet(self.ledger, Mock(side_effect=AssertionError))
+        backup = runner.retry_packet(self.ledger, verify)
+        self.assertEqual(self.admissions(backup), rows)
+        self.assertEqual(backup.stat().st_mode & 0o777, 0o600)
+        self.assertEqual(self.admissions(self.ledger), rows[1:])
+        with self.assertRaises(ValueError):
+            runner.retry_packet(self.ledger, verify)
+        self.assertEqual(self.admissions(self.ledger), rows[1:])
+
+    def test_retry_packet_requires_matching_base_and_verified_backup(self):
+        rows = self.seed_retry()
+        with self.assertRaises(ValueError):
+            runner.retry_packet(self.ledger, lambda: "c" * 40)
+        with patch.object(runner, "backup_packet", side_effect=OSError), self.assertRaises(OSError):
+            runner.retry_packet(self.ledger, lambda: "b" * 40)
+        self.assertEqual(self.admissions(self.ledger), rows)
+
+    def test_retry_packet_rolls_back_if_delete_fails(self):
+        rows = self.seed_retry()
+        scan = runner.scan_lock
+
+        @contextmanager
+        def refuse(path):
+            with scan(path) as db:
+                db.execute("""CREATE TEMP TRIGGER fail AFTER DELETE ON issue_admission
+                              BEGIN SELECT RAISE(FAIL, 'rollback required'); END""")
+                yield db
+
+        with patch.object(runner, "scan_lock", refuse), self.assertRaises(sqlite3.IntegrityError):
+            runner.retry_packet(self.ledger, lambda: "b" * 40)
+        self.assertEqual(self.admissions(self.ledger), rows)
+
+    def test_retry_packet_requires_latest_failed_lab_generation_read_only(self):
+        from getzilla_factory import packet_scope
+        with closing(sqlite3.connect(":memory:")) as db:
+            db.execute("ATTACH ':memory:' AS factory")
+            db.create_function("current_database", 0, lambda: "factory_lab")
+            db.execute("CREATE TABLE factory.tasks(repository_id,source_type,source_id,generation,state,intent_id)")
+            db.execute("CREATE TABLE factory.accepted_intents(intent_id,exact_base_sha,source_digest)")
+            db.execute("INSERT INTO factory.accepted_intents VALUES(1,?,?)", ("b" * 40, packet_scope.SOURCE))
+
+            @contextmanager
+            def lab(**options):
+                self.assertTrue(options["consistent_read"])
+                cursor = Mock()
+                def execute(sql, args):
+                    self.assertTrue(sql.lstrip().startswith("SELECT"))
+                    cursor.fetchone.return_value = db.execute(sql.replace("%s", "?"), args).fetchone()
+                cursor.execute.side_effect = execute
+                yield cursor
+
+            with patch.object(runner, "lab_transaction", lab):
+                with self.assertRaises(ValueError):
+                    runner.failed_packet_base()
+                for generation, state in enumerate(("needs_human", "dead", "cancelled", "superseded",
+                                                    "queued", "leased", "ready_for_human")):
+                    db.execute("INSERT INTO factory.tasks VALUES(?,?,?,?,?,1)", (
+                        "Dimkox/Getzilla", "github_issue_projection", "dimkox/getzilla/issues/857", generation, state))
+                    with self.subTest(state=state):
+                        if state in ("queued", "leased", "ready_for_human"):
+                            with self.assertRaises(ValueError):
+                                runner.failed_packet_base()
+                        else:
+                            self.assertEqual(runner.failed_packet_base(), "b" * 40)
+                db.execute("UPDATE factory.tasks SET state='dead'")
+                db.create_function("current_database", 0, lambda: "other")
+                with self.assertRaises(ValueError):
+                    runner.failed_packet_base()
+
+    def test_operator_checks_lab_only_after_locked_and_sends_only_a_distinct_base(self):
+        from factory.runtime import intake_units
+
+        release = self.root / ("a" * 40)
+        with (patch.object(os, "geteuid", return_value=0),
+              patch.object(intake_units.pwd, "getpwnam", return_value=Mock(pw_uid=994)),
+              patch.object(intake_units.subprocess, "Popen") as start,
+              patch.object(intake_units.subprocess, "run") as query):
+            def launch(argv, *, stdin, **kwargs):
+                self.assertEqual(argv[:4], ["/usr/sbin/runuser", "-u", "getzilla-factory", "--"])
+                self.assertEqual(argv[-1], "--retry-packet")
+                query.assert_not_called()
+                self.channel = self.enterContext(stdin.dup())
+                self.channel.settimeout(1)
+                self.channel.sendall(message)
+                return start.return_value
+
+            start.side_effect = launch
+            start.return_value.__enter__.return_value.wait.return_value = 0
+            message = b"unlocked"
+            with self.assertRaises(ValueError):
+                intake_units.retry_packet(release)
+            query.assert_not_called()
+            message = b"locked"
+            for output in (b"", b"a" * 40 + b"\n", b"prefix" + b"b" * 40 + b"\n", b"b" * 40 + b"\n"):
+                query.reset_mock()
+                query.return_value.stdout = output
+                if output == b"b" * 40 + b"\n":
+                    intake_units.retry_packet(release)
+                    self.assertEqual(self.channel.recv(41), output[:-1])
+                else:
+                    with self.assertRaises(ValueError):
+                        intake_units.retry_packet(release)
+                    self.assertEqual(self.channel.recv(41), b"")
+                argv, = query.call_args.args
+                self.assertIn("--uid=getzilla-factory", argv)
+                self.assertIn("--property=EnvironmentFile=/etc/getzilla-factory/factory.env", argv)
+                self.assertTrue(any(x.startswith("--property=UnsetEnvironment=") for x in argv))
+                self.assertEqual(argv[-1], "--failed-packet-base")
+                self.assertTrue(query.call_args.kwargs["check"])
+
+    def test_retry_cli_requires_service_account_and_root_supervisor(self):
+        import pwd
+        import socket
+        import struct
+
+        with (patch.object(os, "geteuid", return_value=0) as uid,
+              patch.object(pwd, "getpwuid", return_value=Mock(pw_name="getzilla-factory")),
+              patch.object(socket, "socket") as connect,
+              patch.object(runner, "retry_packet") as retry):
+            self.assertEqual(runner.cli(["--retry-packet"]), 2)
+            retry.assert_not_called()
+            uid.return_value = 994
+            channel = connect.return_value.__enter__.return_value
+            retry.side_effect = lambda path, check: Path(check())
+            channel.getsockopt.return_value = struct.pack("3i", 1, 994, 994)
+            self.assertEqual(runner.cli(["--retry-packet"]), 2)
+            channel.sendall.assert_not_called()
+            channel.getsockopt.return_value = struct.pack("3i", 1, 0, 0)
+            channel.recv.return_value = b""
+            self.assertEqual(runner.cli(["--retry-packet"]), 2)
+            channel.sendall.assert_called_once_with(b"locked")
+            channel.recv.return_value = b"b" * 40
+            with patch("builtins.print"):
+                self.assertEqual(runner.cli(["--retry-packet"]), 0)
 
     def test_cli_executes_only_scheduled_mode(self):
         with patch.object(runner, "scheduled", return_value=7) as schedule:
