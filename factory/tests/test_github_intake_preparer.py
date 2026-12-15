@@ -6,8 +6,6 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 import json
 
-import httpx
-
 from factory.tests import test_github_intake as github
 from factory.tests.test_contracts import NOW, valid_intake
 from getzilla_factory.contracts import ArchitectureHandoffV1, GovernanceHandoffV1, TaskLimitsV1
@@ -81,9 +79,7 @@ class GitHubIntakePreparerTests(unittest.TestCase):
             stop = Mock(spec=Event)
             stop.is_set.return_value = False
             stop.wait.side_effect = wait
-            transport = httpx.MockTransport(lambda _: httpx.Response(200, json=[record]))
-            with fixture.poller("Dimkox/Getzilla", transport=transport,
-                                events=[label], details={42: record}) as poller:
+            with github.public_feed(fixture.admission_state, record, label) as poller:
                 run(service, poller, resolve_actor=self.resolve, source=self.source,
                     observe=Mock(), clock=lambda: NOW, stop=stop, interval_seconds=60)
 

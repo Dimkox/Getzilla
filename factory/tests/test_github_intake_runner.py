@@ -259,3 +259,69 @@ class FactoryIntakeRunnerTests(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     github_reader.fetch(path)
             make.assert_not_called()
+
+    def test_poller_never_constructs_an_implicit_http_client(self):
+        with patch.object(github_transport.httpx, "Client") as client:
+            with self.assertRaises(TypeError):
+                runner.GitHubIssuePoller("Dimkox/Getzilla", admission_state=self.state)
+            with self.assertRaises(ValueError):
+                runner.GitHubIssuePoller("Dimkox/Getzilla", admission_state=self.state, transport=None)
+            with self.assertRaises(ValueError):
+                github_transport.IssueReader({}, None)
+            with self.assertRaises(ValueError):
+                runner.GitHubIssuePoller("Dimkox/Getzilla", admission_state=self.state, transport=Mock())
+            with self.assertRaises(ValueError):
+                github_transport.IssueReader({}, object())
+            client.assert_not_called()
+
+    def test_lab_requires_an_exact_anonymous_transport_before_access(self):
+        from threading import Event
+        from getzilla_factory.models import Actor
+        from getzilla_factory.service import AuthorizationError, FactoryService
+
+        actor = Actor("claw-operator", "operator", frozenset({"task:submit"}), frozenset({"Dimkox/Getzilla"}))
+        for transport, token in ((github_transport.PublicGitHubTransport(), "test-only"),
+                                 (github_transport.httpx.MockTransport(Mock()), None)):
+            with self.subTest(kind=type(transport)), runner.GitHubIssuePoller(
+                    "Dimkox/Getzilla", token, admission_state=self.state, transport=transport) as poller:
+                with patch.object(poller, "run") as run, self.assertRaises(AuthorizationError):
+                    FactoryService(self.store).run_claw_lab_github_intake(
+                        poller, actor=actor, prepare=Mock(), observe=Mock(), clock=lambda: NOW,
+                        stop=Event(), interval_seconds=60)
+                run.assert_not_called()
+        self.assertEqual(self.store.method_calls, [])
+
+    def test_subclass_cannot_override_the_sandbox(self):
+        class Other(github_transport.PublicGitHubTransport):
+            pass
+
+        with self.assertRaises(ValueError):
+            runner.GitHubIssuePoller("Dimkox/Getzilla", admission_state=self.state, transport=Other())
+
+    def test_public_transport_rejects_non_get_authorization_and_foreign_hosts(self):
+        with patch.object(github_transport, "read_public") as read:
+            for method, authority, headers in (("GET", "api.github.com", {"Authorization": "test"}),
+                                               ("POST", "api.github.com", {}), ("GET", "other.invalid", {}),
+                                               ("GET", "api.github.com:8443", {})):
+                request = github_transport.httpx.Request(method, f"https://{authority}/repos/dimkox/getzilla/issues",
+                                                        headers=headers)
+                with self.subTest(method=method, host=authority), self.assertRaises(github_transport.httpx.TransportError):
+                    github_transport.PublicGitHubTransport().handle_request(request)
+            read.assert_not_called()
+
+    def test_reader_bounds_each_resource_and_refuses_truncation(self):
+        with patch.object(github_reader, "HTTPSConnection") as make:
+            response = make.return_value.getresponse.return_value
+            response.status = 200
+            response.getheader.return_value = "identity"
+            for path, limit in (("/repos/Dimkox/Getzilla/git/ref/heads/main", 65536),
+                                ("/repos/dimkox/getzilla/issues/857", 16 * 1024 * 1024)):
+                response.length = 0
+                response.read.return_value = b"x" * limit
+                self.assertEqual(len(github_reader.fetch(path)), limit)
+                response.read.assert_called_with(limit + 1)
+                for length, size in ((1, 3), (0, limit + 1)):
+                    response.length = length
+                    response.read.return_value = b"x" * size
+                    with self.assertRaisesRegex(ValueError, "response size"):
+                        github_reader.fetch(path)

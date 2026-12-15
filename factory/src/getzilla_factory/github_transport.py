@@ -45,9 +45,18 @@ class GitHubPollError(RuntimeError):
 
 class IssueReader:
     def __init__(self, headers, transport):
+        # A caller cannot enable the default network transport or substitute a live adapter.
+        # Synthetic feeds use the in-memory transport. Lab admission excludes those feeds.
+        if type(transport) not in (PublicGitHubTransport, httpx.MockTransport):
+            raise ValueError("unsupported GitHub transport")
+        self._transport = transport
         self._client = httpx.Client(
             headers=headers, trust_env=False, follow_redirects=False, timeout=10.0, transport=transport
         )
+
+    @property
+    def anonymous_public(self) -> bool:
+        return type(self._transport) is PublicGitHubTransport and "authorization" not in self._client.headers
 
     def close(self):
         self._client.close()
