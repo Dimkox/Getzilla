@@ -146,7 +146,7 @@ class GitHubIssuePoller:
 
     def __init__(
         self, repository: str, token: str | None = None, *,
-        admission_state: Path, transport=None,
+        admission_state: Path, transport,
     ):
         if not _REPOSITORY.fullmatch(repository) or repository.rsplit("/", 1)[1] in {".", ".."}:
             raise ValueError("invalid GitHub repository")
@@ -165,6 +165,10 @@ class GitHubIssuePoller:
     @property
     def repository(self) -> str:
         return self._repository
+
+    @property
+    def anonymous_public(self) -> bool:
+        return type(self._client) is IssueReader and self._client.anonymous_public
 
     def __enter__(self) -> "GitHubIssuePoller":
         return self

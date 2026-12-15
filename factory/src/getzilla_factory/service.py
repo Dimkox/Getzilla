@@ -231,6 +231,8 @@ class FactoryService:
 
         if type(poller) is not GitHubIssuePoller or poller.repository != _CLAW_LAB_REPOSITORY:
             raise AuthorizationError("claw lab intake requires the owner repository feed")
+        if not poller.anonymous_public:
+            raise AuthorizationError("claw lab intake requires anonymous sandbox transport")
         self._require(actor, "task:submit")
         if not any(repository.lower() == _CLAW_LAB_REPOSITORY for repository in actor.repositories):
             raise AuthorizationError("claw lab intake actor lacks repository access")
