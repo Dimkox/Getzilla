@@ -329,25 +329,26 @@ class ProxyServeTests(TemporaryRoot):
         return stop
 
     def test_packet_client_uses_the_installed_loopback_upstream_over_the_unix_proxy(self):
-        from unittest.mock import patch
+        from unittest.mock import MagicMock
         from getzilla_factory import packet_client
-        import httpx
 
-        calls = []
-
-        def answer(request):
-            calls.append((str(request.url), json.loads(request.content)["model"]))
-            return httpx.Response(200, json={"usage": {"prompt_tokens": 2, "completion_tokens": 1}})
-
-        with httpx.Client(base_url="https://upstream.invalid", transport=httpx.MockTransport(answer)) as client:
+        client = MagicMock(spec=["stream"])
+        response = client.stream.return_value.__enter__.return_value
+        response.status_code, response.reason_phrase = 200, "OK"
+        response.iter_bytes.return_value = [b'{"usage":{"prompt_tokens":2,"completion_tokens":1}}']
+        response.headers.multi_items.return_value = [("content-type", "application/json")]
+        with mock_patch("getzilla_factory.model_proxy.httpx.Client", side_effect=AssertionError("network forbidden")):
             proxy = self.proxy(socket_path=self.socket_path, upstream="http://127.0.0.1:18791",
                                allowed=("POST /chat/completions",), client=client)
             self.assertIs(proxy._client, client)
             stop = self.start_proxy(proxy)
             try:
-                with patch.object(packet_client, "PROXY", str(self.socket_path)):
+                with mock_patch.object(packet_client, "PROXY", str(self.socket_path)):
                     packet_client.request("test", {"example.txt": "fixture"})
-                self.assertEqual(calls, [("https://upstream.invalid/chat/completions", "recursive/flint-v1.1:free")])
+                client.stream.assert_called_once()
+                self.assertEqual(client.stream.call_args.args, ("POST", "/chat/completions"))
+                body = json.loads(client.stream.call_args.kwargs["content"])
+                self.assertEqual(body["model"], "recursive/flint-v1.1:free")
             finally:
                 stop.set()
 
