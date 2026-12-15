@@ -1,0 +1,72 @@
+{
+  "cli_version": "0.13.5",
+  "checkpoint_id": "01M9XRGVVX0RY2P0A5CTFXBB5R",
+  "session_id": "01a27ad6-0010-77d0-a08a-9d9a03243f4e",
+  "strategy": "manual-commit",
+  "created_at": "2026-12-15T21:07:52.715332039Z",
+  "branch": "codex/gzdev-258-retry-packet",
+  "checkpoints_count": 1,
+  "files_touched": [
+    "factory/README.md",
+    "factory/runtime/gf_deploy.sh",
+    "factory/runtime/intake_units.py",
+    "factory/src/getzilla_factory/store.py",
+    "factory/tests/test_intake_timer.py",
+    "factory/tests/test_packet_binding.py",
+    "factory/tests/test_worker_unit_install.py",
+    "scripts/getzilla_factory_intake.py"
+  ],
+  "agent": "Codex",
+  "model": "gpt-6.3-astra",
+  "turn_id": "6b48db15f220",
+  "checkpoint_transcript_start": 4758,
+  "transcript_lines_at_start": 4758,
+  "compact_transcript_start": 797,
+  "token_usage": {
+    "input_tokens": 6934,
+    "cache_creation_tokens": 0,
+    "cache_read_tokens": 1833106,
+    "output_tokens": 1392,
+    "api_call_count": 9,
+    "subagent_tokens": {
+      "input_tokens": 10023,
+      "cache_creation_tokens": 0,
+      "cache_read_tokens": 2444407,
+      "output_tokens": 2339,
+      "api_call_count": 12
+    },
+    "subagent_tokens_complete": true
+  },
+  "session_token_usage": {
+    "input_tokens": 541044,
+    "cache_creation_tokens": 0,
+    "cache_read_tokens": 67020741,
+    "output_tokens": 103834,
+    "api_call_count": 554,
+    "subagent_tokens": {
+      "input_tokens": 1106109,
+      "cache_creation_tokens": 0,
+      "cache_read_tokens": 43707912,
+      "output_tokens": 97939,
+      "api_call_count": 453
+    },
+    "subagent_tokens_complete": true
+  },
+  "redaction": {
+    "replacements": 109,
+    "layers": {
+      "betterleaks": 18,
+      "connection_string": 0,
+      "credential_key": 0,
+      "credential_value": 6,
+      "credentialed_uri": 0,
+      "entropy": 85,
+      "key_context": 0,
+      "provider_token": 0,
+      "shell_stdin": 0
+    }
+  },
+  "session_metrics": {
+    "turn_count": 8
+  }
+}

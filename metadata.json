@@ -1,0 +1,55 @@
+{
+  "cli_version": "0.13.5",
+  "checkpoint_id": "01M9XRGVVX0RY2P0A5CTFXBB5R",
+  "strategy": "manual-commit",
+  "branch": "codex/gzdev-258-retry-packet",
+  "checkpoints_count": 1,
+  "files_touched": [
+    "factory/README.md",
+    "factory/runtime/gf_deploy.sh",
+    "factory/runtime/intake_units.py",
+    "factory/src/getzilla_factory/store.py",
+    "factory/tests/test_intake_timer.py",
+    "factory/tests/test_packet_binding.py",
+    "factory/tests/test_worker_unit_install.py",
+    "scripts/getzilla_factory_intake.py"
+  ],
+  "sessions": [
+    {
+      "metadata": "/0/metadata.json",
+      "transcript": "/0/full.jsonl",
+      "compact_transcript": "/0/transcript.jsonl",
+      "content_hash": "/0/content_hash.txt",
+      "prompt": "/0/prompt.txt"
+    }
+  ],
+  "token_usage": {
+    "input_tokens": 6934,
+    "cache_creation_tokens": 0,
+    "cache_read_tokens": 1833106,
+    "output_tokens": 1392,
+    "api_call_count": 9,
+    "subagent_tokens": {
+      "input_tokens": 10023,
+      "cache_creation_tokens": 0,
+      "cache_read_tokens": 2444407,
+      "output_tokens": 2339,
+      "api_call_count": 12
+    },
+    "subagent_tokens_complete": true
+  },
+  "redaction": {
+    "replacements": 109,
+    "layers": {
+      "betterleaks": 18,
+      "connection_string": 0,
+      "credential_key": 0,
+      "credential_value": 6,
+      "credentialed_uri": 0,
+      "entropy": 85,
+      "key_context": 0,
+      "provider_token": 0,
+      "shell_stdin": 0
+    }
+  }
+}
