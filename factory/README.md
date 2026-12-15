@@ -75,6 +75,37 @@ A trusted Factory launcher can pass `worker_factory` to `getzilla_factory.server
 
 The local `run-worker` command accepts a worker supplied by a trusted Python launcher through `worker_process`. It refuses to start without that composition. Worker identity and provider selection come from the launcher. The command accepts no model or credential options. SIGINT and SIGTERM request shutdown.
 
+## Enable the hourly intake for issue 857
+
+Use the approved main commit for the release, the worker clone and the intake
+clone. Back up the release link, units, user settings and private intake state
+before each change. Keep the timer disabled during installation.
+
+1. Use `gf_deploy.sh` to install the release, units and `packet-worker` profile.
+   Restart the server and worker. Verify bubblewrap and the approved free model.
+2. Put a clean, full clone of `https://github.com/Dimkox/Getzilla.git` at
+   `/opt/getzilla-factory/intake/<SHA>`. Use a separate trusted non-root owner.
+   Detach HEAD at the release SHA. Give the service account read access only.
+   Exclude links, alternates and local changes.
+3. Use the approved user manager for `getzilla-factory`. Check linger and the
+   user masks. As this user, run the release Python with
+   `-IB factory/runtime/intake_units.py install` from the release repository.
+   Run `systemctl --user daemon-reload`. Keep the private admission ledger across
+   upgrades. Restore a missing ledger from backup.
+4. Wait for the same worker to run for more than ten minutes. Run the intake
+   service command once with `--check` in the same service environment and
+   read-only mount namespace. Require a zero exit status. This checks the
+   checkout, worker identity and current `claw-lab-dev` policy in `factory_lab`.
+5. Run `systemctl --user enable --now getzilla-factory-intake.timer`. Check the
+   first service result and the task identity. A scan can report a submission
+   when it replays the same request. Check the stored task count separately.
+
+On failure, disable and stop the user timer. Stop the intake service.
+Preserve the latest ledger. Use `intake_units.py remove` for newly installed
+units. Restore the saved units and release. Reload the managers and verify
+the previous services. Restore only user masks and linger changed in this
+operation. Check existing work before resuming.
+
 ## Local API and CLI
 
 The supported composition command is `getzilla-factory-server`. It builds the store, service, authenticator and ASGI application, then pre-binds only an operator-owned Unix socket (default `/run/getzilla-factory/control.sock`) at mode `0660`; there is no TCP option. The socket parent must be owned by the process user and not group/world writable. Actor configuration and every referenced token file require an absolute, owner-pinned, no-follow descriptor walk and a mode-`0600` leaf; see `actors.example.json`. The service login must be a `NOINHERIT` member of `factory_runtime`: every store connection executes `SET ROLE factory_runtime`, while migrations use a separate owner connection.

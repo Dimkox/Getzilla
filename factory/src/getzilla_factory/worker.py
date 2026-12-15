@@ -201,6 +201,21 @@ class WorkerProcess:
 
 def run_worker_foreground(process: WorkerProcess) -> int:
     """Run the configured consumer until the process receives a stop signal."""
+    import os
+    import re
+    import socket
+
+    address = os.environ.get("NOTIFY_SOCKET")
+    if address and process.worker.selection.provider.adapter_id == packet_client.CLIENT:
+        base = os.environ.get("FACTORY_PACKET_BASE", "")
+        invocation = os.environ.get("INVOCATION_ID", "")
+        if (type(process.worker.service.store.workflow_boundary) is not packet_scope.PacketBoundary
+                or not re.fullmatch("[a-f0-9]{40}", base) or not re.fullmatch("[a-f0-9]{32}", invocation)):
+            raise WorkerCompositionError("packet_identity_required")
+        with socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM) as notify:
+            notify.settimeout(2)
+            endpoint = "\0" + address[1:] if address.startswith("@") else address
+            notify.sendto(f"STATUS=Factory packet 857 {base} {invocation}".encode(), endpoint)
     stop_event = Event()
 
     def request_stop(_signum, _frame):

@@ -44,7 +44,8 @@ def utcnow():
 
 def worker_properties():
     import subprocess
-    names = ("ActiveState", "SubState", "MainPID", "ExecMainStartTimestampMonotonic", "DropInPaths")
+    names = ("ActiveState", "SubState", "MainPID", "ExecMainStartTimestampMonotonic", "DropInPaths",
+             "InvocationID", "NeedDaemonReload", "StatusText")
     result = subprocess.run(
         ["/usr/bin/systemctl", "--system", "show", "getzilla-factory-worker.service",
          "--property=" + ",".join(names)], timeout=10, check=True, env={"LANG": "C"},
@@ -67,11 +68,16 @@ def lab_transaction(**options):
 
 def schedule_guard(policy):
     import time
+    import re
     from getzilla_factory.service import _CLAW_LAB_EXCEPTION_EXPIRY
     facts = worker_properties()
     selector = "/etc/systemd/system/getzilla-factory-worker.service.d/99-packet-worker.conf"
     start = int(facts["ExecMainStartTimestampMonotonic"])
+    base = os.environ["FACTORY_PACKET_BASE"]
+    invocation = facts["InvocationID"]
     if (facts["ActiveState"] != "active" or facts["SubState"] != "running" or int(facts["MainPID"]) <= 0
+            or facts["NeedDaemonReload"] != "no" or not re.fullmatch("[a-f0-9]{32}", invocation)
+            or facts["StatusText"] != f"Factory packet 857 {base} {invocation}"
             or selector not in facts["DropInPaths"].split() or start <= 0
             or time.monotonic() - start / 1_000_000 <= 600):
         raise ValueError("stable packet worker required")
@@ -85,6 +91,7 @@ def schedule_guard(policy):
             (_CLAW_LAB_EXCEPTION_EXPIRY, policy))
         if cursor.fetchall() != [(True,)]:
             raise ValueError("current lab authority required")
+    return facts["MainPID"], invocation, start
 
 
 @contextmanager
@@ -141,7 +148,7 @@ def main(*, clock=utcnow, scheduled=False, policy=None):
 
     try:
         if scheduled:
-            schedule_guard(policy)
+            worker = schedule_guard(policy)
         with GitHubIssuePoller(REPOSITORY, admission_state=Path(os.environ["FACTORY_INTAKE_LEDGER"]),
                                transport=PublicGitHubTransport(), packet_only=scheduled) as poller:
             source = RepositoryIntakeContextSource(
@@ -161,7 +168,8 @@ def main(*, clock=utcnow, scheduled=False, policy=None):
                             or source.verified_base(REPOSITORY) != base):
                         raise IssueRejected("stale packet")
                     _checkout(source.root, base, int(os.environ["FACTORY_INTAKE_OWNER_UID"]), read_git)
-                    schedule_guard(policy)
+                    if schedule_guard(policy) != worker:
+                        raise IssueRejected("packet worker changed")
 
                 poller.before_delivery = validate
             run_installed(poller, source=source, observe=observe, clock=clock, stop=stop)

@@ -17,7 +17,7 @@ from .contracts import ACCEPTANCE_ID, TaskIntakeV1, canonical_digest
 from .github_transport import GitHubPollError, IssueReader
 from .models import Actor
 from .planner import PlanNode, PlannerError, build_dag
-from .service import FactoryService
+from .service import FactoryService, _GITHUB_ADMISSION_CONTEXT
 
 
 _REPOSITORY = re.compile(r"[A-Za-z0-9][A-Za-z0-9-]{0,38}/[A-Za-z0-9_.-]{1,100}")
@@ -110,29 +110,44 @@ def _check_state_parent(path: Path) -> None:
         raise ValueError("admission state parent must be private and operator-owned")
 
 
+_SCHEMA = """
+    CREATE TABLE issue_admission (
+        repository TEXT NOT NULL, number INTEGER NOT NULL,
+        event_id INTEGER NOT NULL, labeled_at TEXT NOT NULL, digest TEXT NOT NULL,
+        context TEXT,
+        PRIMARY KEY (repository, number)
+    )
+"""
+
+
 def initialize_admission_state(path: Path) -> None:
     """Provision one new ledger explicitly. Runtime never recreates missing state."""
     _check_state_parent(path)
     descriptor = os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY | os.O_NOFOLLOW, 0o600)
     os.close(descriptor)
-    with closing(_open_admission_state(path)) as db, db:
-        db.execute("""
-            CREATE TABLE issue_admission (
-                repository TEXT NOT NULL, number INTEGER NOT NULL,
-                event_id INTEGER NOT NULL, labeled_at TEXT NOT NULL, digest TEXT NOT NULL,
-                context TEXT,
-                PRIMARY KEY (repository, number)
-            )
-        """)
+    with closing(_connect_admission_state(path)) as db, db:
+        db.execute(_SCHEMA)
 
 
-def _open_admission_state(path: Path) -> sqlite3.Connection:
+def _connect_admission_state(path: Path) -> sqlite3.Connection:
     _check_state_parent(path)
     info = path.lstat()
     if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.geteuid()
             or stat.S_IMODE(info.st_mode) != 0o600 or info.st_nlink != 1):
         raise ValueError("admission state must be a private operator-owned file")
     return sqlite3.connect(path.as_uri() + "?mode=rw", uri=True)
+
+
+def _open_admission_state(path: Path) -> sqlite3.Connection:
+    db = _connect_admission_state(path)
+    try:
+        rows = db.execute("SELECT sql FROM sqlite_master WHERE sql IS NOT NULL").fetchall()
+        if len(rows) != 1 or rows[0][0].split() != _SCHEMA.split():
+            raise ValueError("invalid admission schema")
+        return db
+    except BaseException:
+        db.close()
+        raise
 
 
 class GitHubIssuePoller:
@@ -238,7 +253,11 @@ class GitHubIssuePoller:
                         raise IssueRejected("issue changed after admission")
                     if (prepare_context is None) != (context is None):
                         raise IssueRejected("admission context mode changed")
-                    return build_intake(json.loads(context) if context is not None else None)
+                    saved = json.loads(context) if context is not None else None
+                    if self.packet_only and (prepare_context is None
+                                             or canonical_digest(saved) != canonical_digest(prepare_context(projection))):
+                        raise IssueRejected("packet context changed")
+                    return build_intake(saved)
                 if self.packet_only or owner_label.id == event_id or owner_label.created_at <= labeled_at:
                     raise IssueRejected("factory label is older than admitted revision")
             if updated_at > owner_label.created_at:
@@ -269,12 +288,16 @@ class GitHubIssuePoller:
         with closing(_open_admission_state(self._state)) as db, db:
             db.execute("BEGIN IMMEDIATE")
             pin = db.execute(
-                "SELECT event_id, labeled_at, digest FROM issue_admission WHERE repository=? AND number=?",
+                "SELECT event_id, labeled_at, digest, context FROM issue_admission WHERE repository=? AND number=?",
                 (projection.repository, projection.number),
             ).fetchone()
-            if pin != (owner_label.id, owner_label.created_at, projection.source_digest):
+            if not pin or pin[:3] != (owner_label.id, owner_label.created_at, projection.source_digest):
                 raise IssueRejected("issue admission changed concurrently")
             if self.packet_only:
+                body = intake.to_dict()
+                expected = {key: body[key] for key in _GITHUB_ADMISSION_CONTEXT}
+                if not pin[3] or canonical_digest(json.loads(pin[3])) != canonical_digest(expected):
+                    raise IssueRejected("packet context changed concurrently")
                 self.before_delivery(intake)
             service.intake(intake, actor=actor, now=now)
 

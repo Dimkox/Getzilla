@@ -20,6 +20,9 @@ def _targets(units):
     pending = {}
     for kind in ("service", "timer"):
         path = units / ("getzilla-factory-intake." + kind)
+        if (any(units.glob("*.wants/" + path.name)) or any(units.glob("*.requires/" + path.name))
+                or os.path.lexists(path.with_name(path.name + ".d"))):
+            raise ValueError("disable intake units and remove overrides first")
         template = Path(__file__).with_name(path.name + ".in").read_bytes()
         if os.path.lexists(path):
             info = path.lstat()
@@ -35,6 +38,8 @@ def install(units, state):
     pending = _targets(units)
     ledger = state / "admission.sqlite"
     if not os.path.lexists(state):
+        if any(os.path.lexists(path) for path in pending):
+            raise ValueError("restore the existing admission ledger")
         state.mkdir(mode=0o700)
         initialize_admission_state(ledger)
     _directory(state)

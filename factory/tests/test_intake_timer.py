@@ -51,6 +51,27 @@ class IntakeTimerTests(unittest.TestCase):
             intake_units.install(self.units, self.state)
         self.assertFalse(self.ledger.exists())
 
+    def test_reject_enablement_lost_state_and_invalid_ledger(self):
+        from factory.runtime import intake_units
+        wants = self.units / "timers.target.wants"
+        self.units.mkdir(mode=0o700)
+        wants.mkdir(mode=0o700)
+        link = wants / "getzilla-factory-intake.timer"
+        link.symlink_to(self.units / link.name)
+        with self.assertRaises(ValueError):
+            intake_units.install(self.units, self.state)
+        self.assertFalse(self.state.exists())
+        link.unlink()
+        intake_units.install(self.units, self.state)
+        self.state.rename(self.root / "backup")
+        with self.assertRaises(ValueError):
+            intake_units.install(self.units, self.state)
+        self.assertFalse(self.state.exists())
+        self.state.mkdir(mode=0o700)
+        self.ledger.touch(mode=0o600)
+        with self.assertRaises(ValueError), runner.scan_lock(self.ledger):
+            self.fail("empty ledger")
+
     def test_missing_ledger_or_overlap_refuses_before_poll(self):
         from factory.runtime import intake_units
         intake_units.install(self.units, self.state)
@@ -86,11 +107,39 @@ class IntakeTimerTests(unittest.TestCase):
             self.assertEqual(runner.scheduled(), 2)
             main.assert_not_called()
             stamp.write_text(base)
+            with patch.object(runner, "schedule_guard") as guard, \
+                    patch("getzilla_factory.github_intake_context._checkout") as verify:
+                self.assertEqual(runner.scheduled(check=True), 0)
+                verify.assert_called_once_with(checkout, base, checkout.stat().st_uid, runner.read_git)
+                guard.assert_called_once_with("a" * 64)
+                main.assert_not_called()
             self.assertEqual(runner.scheduled(), 0)
             main.assert_called_once_with(scheduled=True, policy="a" * 64)
 
+    def test_packet_worker_reports_running_release_to_its_manager(self):
+        from getzilla_factory import worker, packet_client, packet_scope
+        import socket
+        import uuid
+        process = Mock()
+        process.worker.selection.provider.adapter_id = packet_client.CLIENT
+        process.worker.service.store.workflow_boundary = packet_scope.PacketBoundary(lambda _: None)
+        address = "factory-test-" + uuid.uuid4().hex
+        with (socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM) as receiver,
+              patch.dict(os.environ, FACTORY_PACKET_BASE="a" * 40, INVOCATION_ID="b" * 32,
+                         NOTIFY_SOCKET="@" + address)):
+            receiver.settimeout(1)
+            receiver.bind("\0" + address)
+            with patch.dict(os.environ, FACTORY_PACKET_BASE="invalid"), self.assertRaises(worker.WorkerCompositionError):
+                worker.run_worker_foreground(process)
+            process.run.assert_not_called()
+            worker.run_worker_foreground(process)
+            expected = "STATUS=Factory packet 857 " + "a" * 40 + " " + "b" * 32
+            self.assertEqual(receiver.recv(512), expected.encode())
+
     def test_guard_rechecks_worker_and_registered_exception(self):
+        self.enterContext(patch.dict(os.environ, FACTORY_PACKET_BASE="a" * 40))
         info = {"ActiveState": "active", "SubState": "running", "MainPID": "130",
+                "StatusText": "Factory packet 857 " + "a" * 40 + " " + "a" * 32, "NeedDaemonReload": "no",
                 "ExecMainStartTimestampMonotonic": "1000000", "InvocationID": "a" * 32,
                 "DropInPaths": "/etc/systemd/system/getzilla-factory-worker.service.d/99-packet-worker.conf"}
         cursor = Mock()
@@ -102,17 +151,32 @@ class IntakeTimerTests(unittest.TestCase):
 
         with patch.object(runner, "worker_properties", return_value=info), \
                 patch.object(runner, "lab_transaction", db), patch("time.monotonic", return_value=602):
-            runner.schedule_guard("b" * 40)
+            self.assertEqual(runner.schedule_guard("b" * 64), ("130", "a" * 32, 1000000))
             sql, params = cursor.execute.call_args.args
             self.assertIn("revoked_at IS NULL", sql)
             self.assertIn("expires_at>clock_timestamp()", sql)
             self.assertIn("factory_lab", sql)
-            self.assertIn("b" * 40, params)
+            self.assertIn("b" * 64, params)
+            import sqlite3
+            from contextlib import closing
+            with closing(sqlite3.connect(":memory:")) as db:
+                db.execute("ATTACH ':memory:' AS factory")
+                db.create_function("current_database", 0, lambda: "factory_lab")
+                db.create_function("clock_timestamp", 0, lambda: 10)
+                db.execute("""CREATE TABLE factory.m0_bootstrap_exceptions(
+                             exception_id,issuer,scope,action,repository_id,revoked_at,expires_at,policy_digest)""")
+                db.execute("""INSERT INTO factory.m0_bootstrap_exceptions VALUES(
+                           'claw-lab-dev','Dimkox','Dimkox/Getzilla:claw-lab','task:intake','Dimkox/Getzilla',
+                           NULL,20,?)""", (params[1],))
+                query = sql.replace("%s", "?")
+                self.assertEqual(db.execute(query, (20, params[1])).fetchall(), [(1,)])
+                self.assertEqual(db.execute(query, (20, "c" * 64)).fetchall(), [])
             cursor.fetchall.return_value = []
             with self.assertRaises(ValueError):
-                runner.schedule_guard("b" * 40)
+                runner.schedule_guard("b" * 64)
             cursor.fetchall.return_value = [(True,)]
             for name, value in (("MainPID", "0"), ("SubState", "auto-restart"), ("DropInPaths", ""),
-                                ("ActiveState", "failed"), ("ExecMainStartTimestampMonotonic", "2000000")):
+                                ("ActiveState", "failed"), ("ExecMainStartTimestampMonotonic", "2000000"),
+                                ("StatusText", ""), ("NeedDaemonReload", "yes"), ("InvocationID", "b" * 32)):
                 with patch.dict(info, {name: value}), self.assertRaises(ValueError):
-                    runner.schedule_guard("b" * 40)
+                    runner.schedule_guard("b" * 64)
