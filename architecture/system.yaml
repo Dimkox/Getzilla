@@ -4390,7 +4390,8 @@
       "public_contracts": [],
       "repository_paths": [
         "factory/src/getzilla_factory/github_reader.py",
-        "factory/src/getzilla_factory/github_transport.py"
+        "factory/src/getzilla_factory/github_transport.py",
+        "factory/src/getzilla_factory/intake_clone.py"
       ],
       "runtime": {
         "evidence": "source_described",
