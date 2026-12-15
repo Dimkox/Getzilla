@@ -121,6 +121,14 @@ class RepositoryIntakeContextSourceTests(unittest.TestCase):
         self.assertEqual(RepositoryIntakeContextSource(self.root, owner_uid=self.owner, fetch=fetch, trusted=trusted).verified_base('Dimkox/Getzilla'), self.base)
         self.assertEqual(seen, [HEADS_URL])
 
+    def test_multiple_origin_urls_refuse_the_checkout_even_if_last_is_trusted(self):
+        for first in ("https://other.invalid/repository", "https://github.com/Dimkox/Getzilla.git"):
+            git(self.root, "config", "--replace-all", "remote.origin.url", first)
+            git(self.root, "config", "--add", "remote.origin.url", "https://github.com/Dimkox/Getzilla.git")
+            self.source.verified_base("Dimkox/Getzilla")
+            with self.assertRaisesRegex(IssueRejected, "origin"):
+                self.source.build_context(self.projection, self.base)
+
     def test_unverified_base_is_refused_before_any_context_is_built(self):
         for name, reply in (('missing', None), ('malformed', b'{'), ('tag', json.dumps({'object': {'sha': 'c' * 40, 'type': 'tag'}}).encode()),
                             ('short', json.dumps({'object': {'sha': 'abc', 'type': 'commit'}}).encode()), ('empty', b''),
