@@ -1,4 +1,4 @@
-"""Exercise the user service without a live system manager, PostgreSQL, repo or GitHub."""
+"""Exercise the system service without a live system manager, PostgreSQL, repo or GitHub."""
 from contextlib import contextmanager
 import json
 import os
@@ -21,15 +21,80 @@ class IntakeTimerTests(unittest.TestCase):
         self.units = self.root / "units"
         self.state = self.root / "intake"
         self.ledger = self.state / "admission.sqlite"
+        self.legacy = self.root / "legacy" / "admission.sqlite"
 
     def install(self):
         from factory.runtime import intake_units
         intake_units.install(self.units, self.state, sync_uid=993,
-                             ledger_check=intake_units.prepare_ledger, reload=self.reload)
+                             ledger_check=lambda state, existing: intake_units.prepare_ledger(
+                                 state, existing, self.legacy), reload=self.reload)
 
     def remove(self):
         from factory.runtime import intake_units
         intake_units.remove(self.units, sync_uid=993, reload=self.reload)
+
+    def test_legacy_ledger_moves_once_and_rejects_sidecars_or_multiple_links(self):
+        from getzilla_factory.github_intake import initialize_admission_state
+        self.legacy.parent.mkdir(mode=0o700)
+        initialize_admission_state(self.legacy)
+        inode = self.legacy.stat().st_ino
+        for suffix in ("-wal", "-shm", "-journal"):
+            sidecar = Path(str(self.legacy) + suffix)
+            sidecar.touch()
+            with self.assertRaises(ValueError):
+                self.install()
+            sidecar.unlink()
+            self.assertFalse(self.state.exists())
+        alias = self.root / "alias"
+        os.link(self.legacy, alias)
+        with self.assertRaises(ValueError):
+            self.install()
+        alias.unlink()
+        self.legacy.chmod(0o644)
+        with self.assertRaises(ValueError):
+            self.install()
+        self.legacy.chmod(0o600)
+        self.reload.side_effect = [OSError("reload failed"), None]
+        with self.assertRaises(OSError):
+            self.install()
+        self.assertTrue(self.legacy.exists())
+        self.assertFalse(self.state.exists())
+        self.reload.side_effect = None
+        self.install()
+        self.assertFalse(self.legacy.exists())
+        self.assertEqual(self.ledger.stat().st_ino, inode)
+        self.install()
+        self.assertEqual(self.ledger.stat().st_ino, inode)
+
+    def test_provision_failure_does_not_leave_an_empty_ledger_or_units(self):
+        def fail(path):
+            path.touch(mode=0o600)
+            raise OSError("incomplete schema")
+
+        with patch("getzilla_factory.github_intake.initialize_admission_state", side_effect=fail):
+            with self.assertRaises(OSError):
+                self.install()
+        self.assertFalse(self.state.exists())
+        self.assertFalse(list(self.units.iterdir()))
+
+    def test_sync_uid_excludes_factory_root_and_pall(self):
+        from factory.runtime import intake_units
+        account = Mock(pw_name="getzilla-intake-sync", pw_uid=993, pw_shell="/usr/sbin/nologin")
+        with (patch.object(intake_units.pwd, "getpwnam", side_effect=lambda name:
+                           Mock(pw_uid=1000) if name == "pall" else account),
+              patch.object(intake_units.pwd, "getpwuid", return_value=account),
+              patch.object(os, "geteuid", return_value=0)):
+            self.assertEqual(intake_units.checked_sync_uid(), 993)
+            for uid in (0, 994, 1000):
+                account.pw_uid = uid
+                with self.assertRaises(ValueError):
+                    intake_units.checked_sync_uid()
+
+    def test_missing_legacy_ledger_never_reinitialized(self):
+        self.legacy.parent.mkdir(mode=0o700)
+        with self.assertRaises(ValueError):
+            self.install()
+        self.assertFalse(self.ledger.exists())
 
     def test_failed_reload_removes_only_new_units(self):
         self.install()
@@ -50,10 +115,10 @@ class IntakeTimerTests(unittest.TestCase):
         service = self.units / "getzilla-factory-intake.service"
         timer = service.with_suffix(".timer")
         fetch = self.units / "getzilla-factory-intake-sync.service"
-        prep = self.units / "getzilla-factory-intake-credentials.service"
-        self.assertEqual(set(self.units.iterdir()), {service, timer, fetch, prep})
-        self.assertIn("User=root", prep.read_text())
-        self.assertIn("RuntimeDirectoryMode=0700", prep.read_text())
+        self.assertEqual(set(self.units.iterdir()), {service, timer, fetch})
+        self.assertIn("ExecStartPost=+/usr/bin/python3 -ISB ", fetch.read_text())
+        self.assertIn("intake_credentials.py", fetch.read_text())
+        self.assertIn("StateDirectory=getzilla-factory-intake", service.read_text())
         self.assertIn("LoadCredential=actors:/run/getzilla-intake-credentials/actors", service.read_text())
         self.assertIn("FACTORY_INTAKE_OWNER_UID=993", service.read_text())
         self.assertIn("User=getzilla-intake-sync", fetch.read_text())
@@ -73,8 +138,8 @@ class IntakeTimerTests(unittest.TestCase):
         self.assertIn("RefuseManualStart=yes", fetch.read_text())
         self.assertNotIn("EnvironmentFile=", fetch.read_text())
         self.assertIn("-IB -m getzilla_factory.intake_clone", fetch.read_text())
-        self.assertIn("Requires=" + fetch.name + " " + prep.name, service.read_text())
-        self.assertIn("After=" + fetch.name + " " + prep.name, service.read_text())
+        self.assertIn("Requires=" + fetch.name, service.read_text())
+        self.assertIn("After=" + fetch.name, service.read_text())
         self.assertIn("ReadOnlyPaths=/var/lib/getzilla-intake-sync", service.read_text())
         self.assertIn(" --check", service.read_text())
         self.assertIn("OnUnitInactiveSec=1h", timer.read_text())

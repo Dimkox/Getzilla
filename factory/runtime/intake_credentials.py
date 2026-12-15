@@ -32,18 +32,22 @@ def prepare():
     from tempfile import NamedTemporaryFile
 
     directory = Path("/run/getzilla-intake-credentials")
+    directory.mkdir(mode=0o700, exist_ok=True)
     info = directory.lstat()
     if (os.geteuid() != 0 or info.st_uid != 0 or not stat.S_ISDIR(info.st_mode)
             or stat.S_IMODE(info.st_mode) != 0o700):
         raise ValueError("untrusted runtime directory")
     uid = pwd.getpwnam("getzilla-factory").pw_uid
-    if uid <= 0:
+    if uid != 994:
         raise ValueError("invalid service account")
     data = read_actors("/etc/getzilla-factory", uid)
-    with NamedTemporaryFile(dir=directory) as stage:
-        stage.write(data)
-        stage.flush()
-        os.link(stage.name, directory / "actors")
+    with NamedTemporaryFile(dir=directory, delete=False) as stage:
+        try:
+            stage.write(data)
+            stage.flush()
+            os.replace(stage.name, directory / "actors")
+        finally:
+            Path(stage.name).unlink(missing_ok=True)
 
 
 if __name__ == "__main__":

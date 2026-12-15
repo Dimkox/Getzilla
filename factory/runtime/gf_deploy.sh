@@ -343,14 +343,21 @@ FACTORY_SEMANTIC_ADJUDICATOR_PASSWORD=$(cat "$etc/adjudicator.password")"
     [[ $(readlink -f "$release_root/current") == "$target" && $(cat "$target/RELEASE_SHA") == "$sha" ]]
     installer=$target/repository/factory/runtime/intake_units.py
     [[ -f $installer ]]
+    created_sync=no
     action=remove
     if [[ $1 == intake ]]; then
       action=install
       if ! getent passwd getzilla-intake-sync >/dev/null; then
         useradd --system --no-create-home --home-dir /nonexistent --shell /usr/sbin/nologin getzilla-intake-sync
+        created_sync=yes
       fi
     fi
-    /usr/bin/python3 -ISB "$installer" "$action"
+    if ! /usr/bin/python3 -ISB "$installer" "$action"; then
+      if [[ $created_sync == yes ]]; then
+        userdel getzilla-intake-sync || echo "sync account rollback failed" >&2
+      fi
+      exit 1
+    fi
     ;;
 
   units)
