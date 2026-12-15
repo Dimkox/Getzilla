@@ -2958,12 +2958,16 @@ class PostgresFactoryStore:
             eligible_repositories = tuple(row[0] for row in cursor.fetchall())
             if not eligible_repositories:
                 return no_grant()
+            # Keep the approved projection reserved even after a worker profile rollback.
+            from .packet_scope import PacketBoundary
             cursor.execute(
                 """SELECT t.task_id,t.repository_id,t.packet_digest,t.deadline_at,t.infrastructure_retries,t.state
                 FROM factory.tasks t WHERE t.state IN ('queued','retry') AND t.repository_id=ANY(%s)
                 AND (%s::uuid IS NULL OR t.task_id=%s::uuid)
                 AND (%s OR NOT EXISTS (SELECT 1 FROM factory.accepted_intents wi
                     WHERE wi.intent_id=t.intent_id AND wi.source_id LIKE 'workflow:v1:%%'))
+                AND (%s OR (t.repository_id,t.source_type,t.source_id) <>
+                    ('Dimkox/Getzilla','github_issue_projection','dimkox/getzilla/issues/857'))
                 AND t.deadline_at>clock_timestamp() AND NOT t.accounting_blocked
                 AND t.cost_reserved_micros=0 AND t.tokens_reserved=0 AND t.wall_reserved_seconds=0
                 AND NOT EXISTS (SELECT 1 FROM factory.budget_reservations b
@@ -2977,6 +2981,7 @@ class PostgresFactoryStore:
                  workflow_candidate.factory_task_id if workflow_candidate else None,
                  workflow_candidate.factory_task_id if workflow_candidate else None,
                  workflow_candidate is not None,
+                 workflow_candidate is not None and type(self.workflow_boundary) is PacketBoundary,
                  request.owner, request.role.value),
             )
             row = cursor.fetchone()
