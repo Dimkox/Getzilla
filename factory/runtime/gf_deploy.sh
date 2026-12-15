@@ -10,6 +10,7 @@
 #   env                /etc/getzilla-factory: passwords, environment files, actor tokens
 #   bootstrap DB       migrations and the logins of database DB (factory_lab or factory_t03)
 #   intake SHA | intake-off SHA   install disabled intake units or remove them after stopping
+#   retry-packet SHA   back up the intake ledger and release the failed #857 pin
 #   units SHA          system units of the server and the worker from the templates of release SHA
 #   packet-worker SHA | packet-worker-off SHA   select the ordinary packet writer or restore prior unit settings
 #   start|stop|status|restart
@@ -336,7 +337,7 @@ FACTORY_SEMANTIC_ADJUDICATOR_PASSWORD=$(cat "$etc/adjudicator.password")"
     systemctl daemon-reload
     ;;
 
-  intake|intake-off)
+  intake|intake-off|retry-packet)
     sha=${2:?exact commit}
     [[ "$sha" =~ ^[0-9a-f]{40}$ ]]
     target=$release_root/releases/$sha
@@ -345,7 +346,9 @@ FACTORY_SEMANTIC_ADJUDICATOR_PASSWORD=$(cat "$etc/adjudicator.password")"
     [[ -f $installer ]]
     created_sync=no
     action=remove
-    if [[ $1 == intake ]]; then
+    if [[ $1 == retry-packet ]]; then
+      action=retry-packet
+    elif [[ $1 == intake ]]; then
       action=install
       if ! getent passwd getzilla-intake-sync >/dev/null; then
         useradd --system --no-create-home --home-dir /nonexistent --shell /usr/sbin/nologin getzilla-intake-sync

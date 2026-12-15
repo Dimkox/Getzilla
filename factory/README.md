@@ -108,6 +108,19 @@ Keep the timer disabled during installation.
 5. Run `systemctl enable --now getzilla-factory-intake.timer`. Check the
    first hourly result and the stored task count. A submission can be a replay.
 
+For an approved retry of #857, first install the new base and repeat the
+worker stability checks. Run `gf_deploy.sh retry-packet SHA` as root.
+The command runs the ledger change as UID 994 under the scan lock.
+It checks the latest generation in `factory_lab` in read-only mode.
+The old base must match the pin and differ from the installed base.
+It verifies a private `admission-857-*.sqlite` backup beside the ledger
+before removing only the #857 row. SQLite rolls back a failed transaction.
+The command exits silently on success. Use the exit status and check the
+new backup under `/var/lib/getzilla-factory-intake/`.
+The next scan can create one generation if all prior generations are
+`needs_human`, `dead`, `cancelled` or `superseded`. Check the task history
+and ledger before restoring any backup after an interrupted retry.
+
 On failure, disable and stop the timer. Stop the intake and sync services.
 Run `gf_deploy.sh intake-off SHA` before restoring the previous release.
 Preserve the ledger, checkout and sync account for reuse. If reverting to a

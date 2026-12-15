@@ -3,6 +3,8 @@ from contextlib import closing
 import os
 import pwd
 from pathlib import Path
+import re
+import socket
 import stat
 import subprocess
 import sys
@@ -156,11 +158,53 @@ def checked_sync_uid():
     return account.pw_uid
 
 
+def retry_packet(release):
+    """Keep both the ledger and the service environment out of the root process."""
+    if os.geteuid() != 0 or pwd.getpwnam("getzilla-factory").pw_uid != 994:
+        raise ValueError("unexpected retry account")
+    command = [str(release / "venv/bin/python"), "-IB",
+               str(release / "repository/scripts/getzilla_factory_intake.py")]
+    service = Path(__file__).with_name("getzilla-factory-intake.service.in")
+    unset = next(line for line in service.read_text(encoding="utf-8").splitlines()
+                 if line.startswith("UnsetEnvironment="))
+    parent, child = socket.socketpair(socket.AF_UNIX, socket.SOCK_SEQPACKET)
+    with parent, child, subprocess.Popen(
+        ["/usr/sbin/runuser", "-u", "getzilla-factory", "--", *command, "--retry-packet"],
+        stdin=child, stderr=subprocess.DEVNULL,
+    ) as worker:
+        child.close()
+        try:
+            parent.settimeout(15)
+            if parent.recv(16) != b"locked":
+                raise ValueError("ledger unavailable")
+            # Only the read-only lab probe gets the service environment.
+            result = subprocess.run([
+                "/usr/bin/systemd-run", "--quiet", "--wait", "--pipe", "--collect", "--uid=getzilla-factory",
+                "--property=EnvironmentFile=/etc/getzilla-factory/factory.env",
+                "--property=" + unset,
+                "--property=NoNewPrivileges=yes", "--property=ProtectHome=true",
+                "--property=ProtectSystem=strict", "--property=RuntimeMaxSec=15s",
+                *command, "--failed-packet-base",
+            ], check=True, timeout=20, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+            if not re.fullmatch(rb"[0-9a-f]{40}\n", result.stdout) or result.stdout[:-1] == release.name.encode():
+                raise ValueError("new release required")
+            parent.sendall(result.stdout[:-1])
+        finally:
+            parent.close()
+        if worker.wait(timeout=15):
+            raise ValueError("retry refused")
+
+
 if __name__ == "__main__":
     state = Path("/var/lib/getzilla-factory-intake")
     units = Path("/etc/systemd/system")
     action, = sys.argv[1:]
-    if action in ("provision", "check"):
+    if action == "retry-packet":
+        try:
+            retry_packet(Path(__file__).resolve().parents[3])
+        except Exception:
+            raise SystemExit("packet retry unavailable") from None
+    elif action in ("provision", "check"):
         if os.geteuid() != 994 or pwd.getpwuid(994).pw_name != "getzilla-factory":
             raise SystemExit(2)
         legacy = Path("/var/lib/getzilla-factory/intake/admission.sqlite")

@@ -104,6 +104,91 @@ def scan_lock(path):
         yield db
 
 
+def failed_packet_base():
+    from getzilla_factory import packet_scope
+    with lab_transaction(consistent_read=True, connect_timeout=5, statement_timeout="5s") as cursor:
+        cursor.execute(
+            """SELECT t.state,i.exact_base_sha,i.source_digest FROM factory.tasks t
+               JOIN factory.accepted_intents i ON i.intent_id=t.intent_id
+               WHERE current_database()='factory_lab' AND t.repository_id=%s
+                 AND t.source_type=%s AND t.source_id=%s
+               ORDER BY t.generation DESC LIMIT 1""",
+            (REPOSITORY, "github_issue_projection", "dimkox/getzilla/issues/857"))
+        row = cursor.fetchone()
+        if (not row or row[0] not in ("needs_human", "dead", "cancelled", "superseded")
+                or row[2] != packet_scope.SOURCE):
+            raise ValueError("no failed packet")
+        return row[1]
+
+
+def packet_row(db):
+    return db.execute("SELECT event_id,labeled_at,digest,context FROM issue_admission "
+                      "WHERE repository=? AND number=857", (REPOSITORY.lower(),)).fetchone()
+
+
+def backup_packet(path, original):
+    from contextlib import closing
+    import tempfile
+    from getzilla_factory.github_intake import _connect_admission_state, _open_admission_state
+
+    # Keep BEGIN IMMEDIATE on the writer. SQLite backup needs a separate reader.
+    with tempfile.NamedTemporaryFile(dir=path.parent, prefix="admission-857-", suffix=".sqlite", delete=False) as file:
+        backup = Path(file.name)
+    with closing(_open_admission_state(path)) as reader, closing(_connect_admission_state(backup)) as copy:
+        reader.backup(copy)
+    with closing(_open_admission_state(backup)) as checked:
+        if checked.execute("PRAGMA quick_check").fetchall() != [("ok",)] or packet_row(checked) != original:
+            raise ValueError("invalid backup")
+    return backup
+
+
+def retry_packet(path, check):
+    from getzilla_factory import packet_scope
+    from getzilla_factory.github_intake import PACKET_LABEL
+
+    with scan_lock(path) as db, db:
+        db.execute("BEGIN IMMEDIATE")
+        row = packet_row(db)
+        if not row or row[:3] != (*PACKET_LABEL, packet_scope.SOURCE) or not row[3]:
+            raise ValueError("missing packet admission")
+        if json.loads(row[3])["exact_base_sha"] != check():
+            raise ValueError("different packet generation")
+        backup = backup_packet(path, row)
+        if db.execute("DELETE FROM issue_admission WHERE repository=? AND number=857",
+                      (REPOSITORY.lower(),)).rowcount != 1:
+            raise ValueError("unexpected admission count")
+    return backup
+
+
+def operator_retry(action):
+    import pwd
+    import socket
+    import struct
+    if os.geteuid() != 994 or pwd.getpwuid(994).pw_name != "getzilla-factory":
+        raise ValueError("unexpected retry account")
+    if action == "--failed-packet-base":
+        print(failed_packet_base())
+        return
+
+    def check():
+        # The installed root supervisor starts the lab probe only after scan_lock.
+        with socket.socket(fileno=0) as channel:
+            if channel.family != socket.AF_UNIX or channel.type != socket.SOCK_SEQPACKET:
+                raise ValueError("unexpected retry channel")
+            credentials = channel.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, struct.calcsize("3i"))
+            if struct.unpack("3i", credentials)[1] != 0:
+                raise ValueError("operator required")
+            channel.settimeout(25)
+            channel.sendall(b"locked")
+            base = channel.recv(41).decode("ascii")
+            if len(base) != 40:
+                raise ValueError("retry refused")
+            return base
+
+    # Commit is the last operation. Broken stdout must never report a failed deletion.
+    retry_packet(Path("/var/lib/getzilla-factory-intake/admission.sqlite"), check)
+
+
 @contextmanager
 def locked_clone(state):
     import fcntl
@@ -245,6 +330,12 @@ def main(*, clock=utcnow, scheduled=False, policy=None, source=None, actors=None
 def cli(args):
     if args in (["--scheduled"], ["--check"]):
         return scheduled(check=args == ["--check"])
+    if args in (["--retry-packet"], ["--failed-packet-base"]):
+        try:
+            operator_retry(args[0])
+            return 0
+        except Exception:
+            return 2
     return 2 if args else main()
 
 

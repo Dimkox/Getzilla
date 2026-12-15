@@ -2320,12 +2320,13 @@ class PostgresFactoryStore:
                 return result
             if repair_intake_status == "bound":
                 raise StoreError("bound repair proposal source cannot be superseded")
-            # The packet has one approved generation. Keep the durable check under
-            # the same source lock, even after a ledger restore or terminal state.
+            # A new base can replace failed packets only. Check every generation
+            # under the source lock before the usual audited supersession.
             identity = (intake.repository_id, intake.source_type, intake.source_id)
             if identity == ("Dimkox/Getzilla", "github_issue_projection", "dimkox/getzilla/issues/857"):
                 cursor.execute(
-                    "SELECT 1 FROM factory.tasks WHERE repository_id=%s AND source_type=%s AND source_id=%s LIMIT 1",
+                    """SELECT 1 FROM factory.tasks WHERE repository_id=%s AND source_type=%s AND source_id=%s
+                       AND state NOT IN ('needs_human','dead','cancelled','superseded') LIMIT 1""",
                     identity,
                 )
                 if cursor.fetchone() is not None:
