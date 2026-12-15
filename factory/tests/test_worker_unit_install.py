@@ -135,6 +135,9 @@ class WorkerUnitInstallTests(unittest.TestCase):
         selector = self.boundary.parent / "99-packet-worker.conf"
         self.assertIn("EnvironmentFile=\n", selector.read_text())
         self.assertIn("worker-profile-packet-v1.json", (self.units / "getzilla-packet.conf").read_text())
+        settings = (self.units / "getzilla-packet.conf").read_text().splitlines()
+        self.assertIn("FACTORY_WORKER_REPOSITORY=Dimkox/Getzilla", settings)
+        self.assertIn("FACTORY_PACKET_BASE=" + self.sha, settings)
         self.assertEqual(before, prototype.read_bytes())
         self.assertEqual(stage("packet-worker").returncode, 0)
         tool.rename(self.root / "missing-tools")

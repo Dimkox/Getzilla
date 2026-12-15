@@ -315,6 +315,12 @@ class ApiTests(unittest.TestCase):
         self.assertEqual(self.service.calls[-1][3], "correlation-001")
         self.assertNotIn(self.token, response.text)
 
+    def test_cannot_impersonate_the_lab_poller(self):
+        body = dict(self.payload(), repository_id="Dimkox/Getzilla", source_type="github_issue_projection",
+                    source_id="dimkox/getzilla/issues/857")
+        self.assertEqual(self.client.post("/v1/tasks", headers=self.auth, json=body).status_code, 403)
+        self.assertEqual(self.service.calls, [])
+
     def test_malformed_acceptance_ids_return_422_before_admission(self):
         with TestClient(self.client.app, raise_server_exceptions=False) as client:
             for acceptance in ([["AC-001"]], [{"id": "AC-001"}], [7, "AC-001"]):

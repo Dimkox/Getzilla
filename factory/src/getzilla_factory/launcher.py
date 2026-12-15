@@ -949,6 +949,24 @@ def configured_writer_confine(value: str) -> WriterConfine | None:
         raise LauncherError('worker_isolation_unavailable') from exc
 
 
+def _worker_store(settings, profile, workflow_root):
+    from .store import PostgresFactoryStore
+
+    product_root = os.environ.get("FACTORY_WORKFLOW_ROOT_TASK") or None
+    if profile.selection.provider.adapter_id != packet_client.CLIENT:
+        return PostgresFactoryStore(
+            settings.database_url, workflow_root=Path(workflow_root),
+            workflow_repository=settings.worker_repository, workflow_product_root=product_root,
+        )
+    if (settings.worker_id != "claw-worker" or settings.worker_repository != "Dimkox/Getzilla"
+            or product_root or os.environ.get("FACTORY_WORKER_ISOLATION") != "bubblewrap"):
+        raise ValueError("packet_worker_configuration")
+    boundary = packet_scope.lab_boundary(os.environ.get("FACTORY_PACKET_BASE"), PostgresFactoryStore._verify_m0_authority)
+    store = PostgresFactoryStore(settings.database_url, workflow_boundary=boundary)
+    store.require_claw_lab_database()
+    return store
+
+
 def worker_from_environment() -> WorkerProcess:
     """Compose the regular worker from the environment, or refuse before a cycle runs.
 
@@ -959,7 +977,7 @@ def worker_from_environment() -> WorkerProcess:
     """
     from .server import _runtime_readiness
     from .service import FactoryService
-    from .store import PostgresArtifactAttestationStore, PostgresFactoryStore
+    from .store import PostgresArtifactAttestationStore
 
     settings = FactorySettings.from_environment()
     if not settings.worker_id:
@@ -993,10 +1011,7 @@ def worker_from_environment() -> WorkerProcess:
             raise LauncherError(str(exc)) from exc
     default_writer_port(profile, confine, proxy_lock=proxy_lock)
     try:
-        store = PostgresFactoryStore(
-            settings.database_url, workflow_root=Path(workflow_root), workflow_repository=settings.worker_repository,
-            workflow_product_root=os.environ.get("FACTORY_WORKFLOW_ROOT_TASK") or None,
-        )
+        store = _worker_store(settings, profile, workflow_root)
         runtime_session = _runtime_readiness(store).get("session_user")
     except Exception as exc:
         raise LauncherError("database_not_ready") from exc

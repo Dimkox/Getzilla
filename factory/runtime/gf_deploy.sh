@@ -274,7 +274,8 @@ FACTORY_SEMANTIC_ADJUDICATOR_PASSWORD=$(cat "$etc/adjudicator.password")"
       rmdir "$tmp"
     }
     trap 'finish_packet "$1"' EXIT
-    printf '%s\n' 'FACTORY_WORKER_PROFILE_FILE=/etc/getzilla-factory/worker-profile-packet-v1.json' > "$tmp/profile"
+    printf '%s\n' 'FACTORY_WORKER_PROFILE_FILE=/etc/getzilla-factory/worker-profile-packet-v1.json' \
+      'FACTORY_WORKER_REPOSITORY=Dimkox/Getzilla' "FACTORY_PACKET_BASE=$sha" > "$tmp/profile"
     printf '%s\n' '[Service]' "EnvironmentFile=$system/getzilla-packet.conf" > "$tmp/server"
     # Reset just the ordinary worker list. Keep the existing DAG file untouched for rollback.
     printf '%s\n' '[Service]' 'EnvironmentFile=' 'EnvironmentFile=/etc/getzilla-factory/factory.env' \

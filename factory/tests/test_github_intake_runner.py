@@ -78,7 +78,8 @@ class FactoryIntakeRunnerTests(unittest.TestCase):
             elif path.endswith("/events"):
                 response.read.return_value = json.dumps([feed.event()]).encode()
             elif path.rsplit("/", 1)[-1].isdigit():
-                response.read.return_value = json.dumps(feed.issue(number=int(path.rsplit("/", 1)[1]))).encode()
+                number = int(path.rsplit("/", 1)[1])
+                response.read.return_value = json.dumps(next(i for i in self.issues if i["number"] == number)).encode()
             else:
                 self.assertEqual(path, "/repos/dimkox/getzilla/issues")
                 if self.revoke_on_scan:
