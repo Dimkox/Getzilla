@@ -1723,6 +1723,54 @@
     },
     {
       "allowed_data": [
+        "DATA-REPOSITORY-SOURCE",
+        "DATA-PR-PROJECTION"
+      ],
+      "authentication": "none",
+      "direction": "from_to",
+      "failure_behavior": {
+        "correlation_id": "not_required",
+        "idempotency": "not_required",
+        "max_retries": 0,
+        "mode": "fail_closed",
+        "observable_signal": "SIG-LOCAL-VALIDATION-FAILURE",
+        "terminal_action": "reject",
+        "timeout_ms": 10000
+      },
+      "from": "NODE-LOCAL-FACTORY-INTAKE",
+      "id": "EDGE-LOCAL-FACTORY-INTAKE-GITHUB",
+      "network_policy": "allowlisted_egress",
+      "protocol": "https",
+      "sync_or_async": "synchronous",
+      "to": "NODE-GITHUB",
+      "type": "dependency"
+    },
+    {
+      "allowed_data": [
+        "DATA-FACTORY-INTENT",
+        "DATA-FACTORY-STATE"
+      ],
+      "authentication": "local_os",
+      "direction": "from_to",
+      "failure_behavior": {
+        "correlation_id": "required",
+        "idempotency": "required",
+        "max_retries": 0,
+        "mode": "fail_closed",
+        "observable_signal": "SIG-FACTORY-CONTROL-FAILURE",
+        "terminal_action": "reject",
+        "timeout_ms": 5000
+      },
+      "from": "NODE-LOCAL-FACTORY-INTAKE",
+      "id": "EDGE-LOCAL-FACTORY-INTAKE-CONTROL",
+      "network_policy": "no_network",
+      "protocol": "python_call",
+      "sync_or_async": "synchronous",
+      "to": "NODE-FACTORY-CONTROL",
+      "type": "control"
+    },
+    {
+      "allowed_data": [
         "DATA-CHECK-STATUS"
       ],
       "authentication": "none",
@@ -4327,6 +4375,26 @@
         "network": "none"
       },
       "secrets": [],
+      "trust_domain": "TD-LOCAL-PREFLIGHT",
+      "type": "local_component"
+    },
+    {
+      "data_classification": "DATA-FACTORY-INTENT",
+      "id": "NODE-LOCAL-FACTORY-INTAKE",
+      "owner": "local factory operators",
+      "public_contracts": [],
+      "repository_paths": [
+        "scripts/getzilla_factory_intake.py"
+      ],
+      "runtime": {
+        "evidence": "source_described",
+        "kind": "python_process",
+        "lifecycle": "on_demand",
+        "network": "declared_egress"
+      },
+      "secrets": [
+        "SECRET-FACTORY-DATABASE"
+      ],
       "trust_domain": "TD-LOCAL-PREFLIGHT",
       "type": "local_component"
     },
