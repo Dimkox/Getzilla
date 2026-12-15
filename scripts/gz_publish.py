@@ -1,0 +1,223 @@
+#!/usr/bin/env python3
+"""Publish a verified Factory #857 bundle using the operator's GitHub and Jira access."""
+
+import base64
+from datetime import datetime
+import json
+import os
+from pathlib import Path
+import re
+import stat
+import sys
+import tempfile
+import urllib.request
+
+sys.dont_write_bytecode = True
+
+if __name__ == "__main__":
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+from scripts import getzilla_factory_publish as export, gz_automerge as api
+from scripts.getzilla_factory_publish import git, require
+
+WORKER_UID = 994
+REPOSITORY = "Dimkox/Getzilla"
+GITHUB = "repos/" + REPOSITORY + "/"
+JIRA = "https://ii-tonya.atlassian.net"
+REVIEW = "GZDEV-265"
+GIT_URL = "https://github.com/" + REPOSITORY + ".git"
+
+
+def read_file(directory, name, maximum):
+    fd = os.open(name, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW, dir_fd=directory)
+    with os.fdopen(fd, "rb") as stream:
+        info = os.fstat(fd)
+        require(stat.S_ISREG(info.st_mode) and info.st_nlink == 1 and info.st_uid == WORKER_UID
+                and stat.S_IMODE(info.st_mode) == 0o644 and 0 < info.st_size <= maximum, "unsafe export")
+        data = stream.read(maximum + 1)
+        require(len(data) == info.st_size, "export changed")
+        return data
+
+
+def verify(repo, bundle, manifest):
+    ref = export.identity(manifest)
+    base, head = manifest["base"], manifest["head"]
+    git(repo, "merge-base", "--is-ancestor", base, "refs/remotes/origin/main")
+    git(repo, "bundle", "verify", str(bundle))
+    require(git(repo, "bundle", "list-heads", str(bundle)).decode().split() == [head, ref],
+            "unexpected bundle ref")
+    git(repo, "fetch", "--no-tags", "--no-auto-maintenance", "--no-write-fetch-head",
+        "--no-recurse-submodules", str(bundle), ref)
+    require(export.validate(repo, manifest) == manifest["files"], "manifest mismatch")
+
+
+def _commit(repo, manifest):
+    """Only reconstruct LocalWriter's exact, unsigned single-parent commit."""
+    base, head = manifest["base"], manifest["head"]
+    tree = git(repo, "rev-parse", head + "^{tree}").decode().strip()
+    message = "Local task " + manifest["task_id"] + "\n"
+    name, email = "Getzilla local writer", "local-writer@example.invalid"
+    actor = re.escape(name + " <" + email + "> ") + r"([0-9]+) ([+-][0-9]{4})"
+    match = re.fullmatch(f"tree {tree}\nparent {base}\nauthor {actor}\ncommitter {actor}\n\n{message}",
+                         git(repo, "cat-file", "commit", head).decode())
+    require(match, "unexpected result commit")
+    def person(timestamp, offset):
+        zone = datetime.strptime(offset, "%z").tzinfo
+        suffix = "Z" if offset == "+0000" else offset[:3] + ":" + offset[3:]
+        date = datetime.fromtimestamp(int(timestamp), tz=zone).strftime("%Y-%m-%dT%H:%M:%S") + suffix
+        return dict(name=name, email=email, date=date)
+    return dict(message=message, tree=tree, parents=[base],
+                author=person(match[1], match[2]), committer=person(match[3], match[4]))
+
+
+class Operator:
+    """Never update a ref. The GitHub create-ref API also rejects a concurrent creator."""
+
+    def clone(self, path):
+        git(path.parent, "clone", "--no-checkout", "--no-tags", "--single-branch", "--branch", "main",
+            "--no-recurse-submodules", GIT_URL, str(path))
+
+    def branch(self, name):
+        refs = api.gh_api(GITHUB + "git/matching-refs/heads/" + name)
+        return next((r["object"]["sha"] for r in refs if r["ref"] == "refs/heads/" + name), None)
+
+    def stage_objects(self, repo, manifest):
+        """Only upload immutable Git objects, identified and checked by their SHA."""
+        commit = _commit(repo, manifest)
+        head = manifest["head"]
+        entries = []
+        for path in manifest["files"]:
+            obj = head + ":" + path
+            payload = dict(content=base64.b64encode(git(repo, "cat-file", "blob", obj)).decode(), encoding="base64")
+            sha = api.gh_api(GITHUB + "git/blobs", "POST", payload)["sha"]
+            require(sha == git(repo, "rev-parse", obj).decode().strip(), "blob mismatch")
+            entries.append(dict(path=path, mode="100644", type="blob", sha=sha))
+        base_tree = git(repo, "rev-parse", manifest["base"] + "^{tree}").decode().strip()
+        tree = api.gh_api(GITHUB + "git/trees", "POST", dict(base_tree=base_tree, tree=entries))
+        require(tree["sha"] == commit["tree"], "tree mismatch")
+        saved = api.gh_api(GITHUB + "git/commits", "POST", commit)
+        require(saved["sha"] == head, "commit mismatch")
+
+    def create_ref(self, name, head):
+        ref = "refs/heads/" + name
+        created = api.gh_api(GITHUB + "git/refs", "POST", dict(ref=ref, sha=head))
+        require(created["ref"] == ref and created["object"]["sha"] == head, "unexpected branch")
+
+    def pr(self, branch):
+        matches = api.gh_api(GITHUB + "pulls?state=all&base=main&head=Dimkox:" + branch)
+        require(len(matches) <= 1, "ambiguous pull request")
+        return matches[0]["number"] if matches else None
+
+    def open_pr(self, branch, title, body):
+        return api.gh_api(GITHUB + "pulls", "POST", dict(base="main", head=branch, title=title, body=body))["number"]
+
+    def check_pr(self, number, branch, manifest, title, body):
+        pr = api.gh_api(GITHUB + f"pulls/{number}")
+        require(pr["number"] == number and pr["state"] == "open" and pr["base"]["ref"] == "main"
+                and pr["head"]["repo"]["full_name"] == REPOSITORY and pr["head"]["ref"] == branch
+                and pr["head"]["sha"] == manifest["head"] and pr["title"] == title and pr["body"] == body,
+                "pull request changed")
+
+    def requested(self, text):
+        require(api.JIRA_BASE == JIRA, "unexpected Jira origin")
+        return any(api.flat(item["body"]).strip() == text for item in api.comments(REVIEW))
+
+    def request(self, text):
+        require(api.JIRA_BASE == JIRA, "unexpected Jira origin")
+        document = {"type": "doc", "version": 1, "content": [
+            {"type": "paragraph", "content": [{"type": "text", "text": text}]}]}
+        request = urllib.request.Request(JIRA + "/rest/api/3/issue/" + REVIEW + "/comment",
+                                         data=json.dumps({"body": document}).encode(), method="POST",
+                                         headers={"Content-Type": "application/json", "Accept": "application/json"})
+        auth = (os.environ["JIRA_EMAIL"] + ":" + os.environ["JIRA_API_TOKEN"]).encode()
+        request.add_unredirected_header("Authorization", "Basic " + base64.b64encode(auth).decode())
+        with api.open_api_request(request, timeout=20):
+            return
+
+
+def deliver(repo, manifest, journal, entry, remote):
+    """Persist each intent first. After a lost reply only observe that effect."""
+    def record(stage, number=None):
+        entry.update(stage=stage, number=number)
+        export.save(journal, entry)
+
+    run, head = manifest["run_id"], manifest["head"]
+    branch = "factory/857-" + run[:8]
+    title = f"Factory #857 task {manifest['task_id']} run {run} base {manifest['base']} model {manifest['model']}"
+    body = title + "\n\nReview the generated landing section names."
+    if entry["stage"] in ("new", "staging"):
+        require(remote.branch(branch) is None and remote.pr(branch) is None, "branch or pull already exists")
+        record("staging")
+        remote.stage_objects(repo, manifest)
+        require(remote.branch(branch) is None, "branch already exists")
+        record("creating_ref")
+        remote.create_ref(branch, head)
+        record("ref_created")
+    if entry["stage"] == "creating_ref":
+        require(remote.branch(branch) == head, "uncertain branch creation")
+        record("ref_created")
+    if entry["stage"] == "ref_created":
+        require(remote.branch(branch) == head, "branch changed")
+        record("opening_pr")
+        record("pr_open", remote.open_pr(branch, title, body))
+    if entry["stage"] == "opening_pr":
+        number = remote.pr(branch)
+        require(type(number) is int and number > 0, "uncertain pull request")
+        record("pr_open", number)
+    number = entry["number"]
+    require(type(number) is int and number > 0, "invalid pull request")
+    remote.check_pr(number, branch, manifest, title, body)
+    text = f"Готово к ревью Claude: PR #{number}, SHA: {head}"
+    if entry["stage"] == "requesting":
+        require(remote.requested(text), "uncertain review request")
+    else:
+        require(entry["stage"] == "pr_open", "invalid journal")
+        if not remote.requested(text):
+            record("requesting", number)
+            remote.request(text)
+    record("reviewed", number)
+
+
+def publish(outbox, state, remote):
+    import fcntl
+    state.mkdir(parents=True, mode=0o700, exist_ok=True)
+    require(state.resolve() == state and state.stat().st_uid == os.geteuid()
+            and stat.S_IMODE(state.stat().st_mode) == 0o700, "private journal required")
+    if not outbox.exists():
+        return
+    lock = os.open(state, os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        require(outbox.resolve() == outbox and outbox.stat().st_uid == WORKER_UID, "unexpected outbox")
+        for folder in sorted(outbox.iterdir()):
+            directory = os.open(folder, os.O_DIRECTORY | os.O_NOFOLLOW)
+            try:
+                meta = json.loads(read_file(directory, "manifest.json", 4096), object_pairs_hook=api.unique_object)
+                export.identity(meta)
+                require(meta["run_id"] == folder.name, "wrong run directory")
+                journal = state / (folder.name + ".json")
+                entry = json.loads(journal.read_bytes()) if journal.exists() else dict(stage="new", manifest=meta)
+                require(entry["manifest"] == meta, "manifest changed")
+                if entry["stage"] == "reviewed":
+                    continue
+                data = read_file(directory, "change.bundle", 4 * export.MAX_OUTPUT)
+            finally:
+                os.close(directory)
+            with tempfile.TemporaryDirectory(dir=state) as temp:
+                root = Path(temp)
+                bundle, repo = root / "change.bundle", root / "repo"
+                bundle.write_bytes(data)
+                bundle.chmod(0o400)
+                remote.clone(repo)
+                verify(repo, bundle, meta)
+                deliver(repo, meta, journal, entry, remote)
+    finally:
+        os.close(lock)
+
+
+if __name__ == "__main__":
+    try:
+        publish(export.OUTBOX, Path.home() / ".local/state/gz-publish", Operator())
+    except Exception as exc:
+        print("Factory #857 publication failed", type(exc).__name__, file=sys.stderr)
+        raise SystemExit(1) from None

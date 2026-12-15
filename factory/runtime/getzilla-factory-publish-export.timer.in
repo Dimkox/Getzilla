@@ -1,0 +1,11 @@
+[Unit]
+Description=Check for a completed Factory #857 result every ten minutes
+
+[Timer]
+OnActiveSec=10min
+OnUnitInactiveSec=10min
+AccuracySec=30s
+Unit=getzilla-factory-publish-export.service
+
+[Install]
+WantedBy=timers.target
