@@ -77,6 +77,19 @@ class EntryMeasurementTests(unittest.TestCase):
             with self.subTest(field=list(change)), self.assertRaises(oci.OCIError):
                 oci.OCIError("bad", detail=dict(detail, unpacked_measurement=dict(report, **change)))
 
+    def test_partial_entry_refusal_survives_later_unpack_limit_in_same_import(self):
+        value = budget()
+        with self.assertRaises(oci.OCIError) as caught, oci._entry_job(value):
+            with oci._measure_import_entries(value, records(2), True):
+                charge(value, 0, 100001)
+                value.image_ordinal = 1
+                value.charge("unpacked", value.profile["max_unpacked_bytes"] + 1, phase="layer-cached-unpacked")
+        detail = oci.bound_fault(caught.exception)
+        self.assertEqual((detail["dimension"], detail["image_ordinal"], detail["attempted"]), ("entries", 0, 100001))
+        self.assertEqual(detail["entry_measurement"]["status"], "partial")
+        self.assertEqual(detail["entry_measurement"]["stages"], {"import": 100001})
+        self.assertEqual(value.totals["unpacked"], 0)
+
     def test_cli_exposes_only_validated_unpack_measurements(self):
         value = budget()
         with self.assertRaises(oci.OCIError) as caught, oci._entry_job(value):
@@ -100,8 +113,10 @@ class EntryMeasurementTests(unittest.TestCase):
                 self.assertEqual(report["image_unpacked_measurement"]["stages"], {"declare": 1})
                 self.assertEqual(report["qualification"], "UNVERIFIED")
                 worker["unpacked_measurement"]["images"][0][2] = "not-a-digest"
+                fault["inner_fault"]["stderr"] = {"first": "not-a-digest"}
                 self.assertEqual(cli.main(arguments), 1)
                 self.assertNotIn("image_unpacked_measurement", json.loads(output.read_bytes()))
+                self.assertNotIn(b"not-a-digest", output.read_bytes())
 
     def test_the_limit_and_the_counting_order_are_unchanged(self):
         self.assertEqual(oci._MAX_TAR_ENTRIES, 100000)

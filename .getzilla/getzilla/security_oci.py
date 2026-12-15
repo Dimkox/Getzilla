@@ -325,7 +325,9 @@ class _Budget:
             if not measuring:
                 # Site-package probes and scanners can catch ValueError. Keep
                 # the first job limit refusal through the end of the context.
-                if key == 'unpacked' and self._job is not None and self._job.refusal is None:
+                # An earlier TAR refusal is still collecting its partial measurement.
+                if (key == 'unpacked' and self.entry_refusal is None
+                        and self._job is not None and self._job.refusal is None):
                     self._job.refusal = refusal
                 raise refusal
             self.entry_refusal = refusal

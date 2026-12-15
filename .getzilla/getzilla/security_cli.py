@@ -887,11 +887,8 @@ def _refused_unpacked_measurement(detail):
     worker = inner.get('worker_fault') if isinstance(inner, dict) else None
     if not isinstance(worker, dict) or 'unpacked_measurement' not in worker:
         return None
-    try:
-        fields = _BOUND_KEYS | {'unpacked_measurement'}
-        return _bound_detail({key: worker[key] for key in fields})['unpacked_measurement']
-    except (ValueError, KeyError, TypeError):
-        return None
+    fields = _BOUND_KEYS | {'unpacked_measurement', 'entry_measurement'}
+    return _bound_detail({key: worker[key] for key in fields if key in worker})['unpacked_measurement']
 
 
 def main(argv=None) -> int:
@@ -931,13 +928,18 @@ def main(argv=None) -> int:
             report = {'kind': 'public-security-input-refusal', 'status': 'fail', 'qualification': 'UNVERIFIED',
                       'gaps': ['bounded-image-producer-unavailable'], 'reason': 'owned image producer or ordinary security stage refused'}
             if isinstance(getattr(error, 'detail', None), dict):
-                report['fault'] = error.detail
-                measurement = _refused_entry_measurement(error.detail)
-                if measurement is not None:
-                    report['image_entry_measurement'] = measurement
-                unpacked = _refused_unpacked_measurement(error.detail)
-                if unpacked is not None:
-                    report['image_unpacked_measurement'] = unpacked
+                try:
+                    unpacked = _refused_unpacked_measurement(error.detail)
+                except (ValueError, KeyError, TypeError):
+                    # The nested fault and captured stderr can both echo invalid input.
+                    report['reason'] = 'invalid OCI unpacked measurement'
+                else:
+                    report['fault'] = error.detail
+                    measurement = _refused_entry_measurement(error.detail)
+                    if measurement is not None:
+                        report['image_entry_measurement'] = measurement
+                    if unpacked is not None:
+                        report['image_unpacked_measurement'] = unpacked
         _atomic(args.json_out, (json.dumps(report, sort_keys=True) + '\n').encode())
         if os.geteuid() == 0 and os.environ.get('SUDO_UID', '').isdecimal() and os.environ.get('SUDO_GID', '').isdecimal():
             os.chown(args.json_out, int(os.environ['SUDO_UID']), int(os.environ['SUDO_GID']), follow_symlinks=False)
