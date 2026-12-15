@@ -1,0 +1,14 @@
+{
+  "tool_use_id": "01a2795f-5747-7b00-874c-852d70666f78",
+  "agent_id": "01a2795f-5747-7b00-874c-852d70666f78",
+  "subagent_type": "task_analyst",
+  "token_usage": {
+    "input_tokens": 84394,
+    "cache_creation_tokens": 0,
+    "cache_read_tokens": 1618056,
+    "output_tokens": 4931,
+    "api_call_count": 29
+  },
+  "started_at": "2026-12-15T11:03:42.569127576Z",
+  "completed_at": "2026-12-15T11:17:27.430523655Z"
+}
