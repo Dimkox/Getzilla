@@ -120,6 +120,7 @@ class IntakeTimerTests(unittest.TestCase):
         self.assertIn("intake_credentials.py", fetch.read_text())
         self.assertIn("StateDirectory=getzilla-factory-intake", service.read_text())
         self.assertIn("LoadCredential=actors:/run/getzilla-intake-credentials/actors", service.read_text())
+        self.assertNotRegex(service.read_text(), r"(?m)^\s*Exec\w+\s*=\s*[-:@|]*[+!]")
         self.assertIn("FACTORY_INTAKE_OWNER_UID=993", service.read_text())
         self.assertIn("User=getzilla-intake-sync", fetch.read_text())
         self.assertIn("OnActiveSec=1h", timer.read_text())

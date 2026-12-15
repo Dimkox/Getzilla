@@ -18,7 +18,6 @@ UnsetEnvironment=FACTORY_ARTIFACT_ATTESTOR_DATABASE_URL FACTORY_SEMANTIC_COORDIN
 Environment=FACTORY_INTAKE_LEDGER=/var/lib/getzilla-factory-intake/admission.sqlite
 ExecStartPre=/opt/getzilla-factory/current/venv/bin/python -IB /opt/getzilla-factory/current/repository/scripts/getzilla_factory_intake.py --check
 ExecStart=/opt/getzilla-factory/current/venv/bin/python -IB /opt/getzilla-factory/current/repository/scripts/getzilla_factory_intake.py --scheduled
-ExecStopPost=+/usr/bin/rm -f /run/getzilla-intake-credentials/actors
 NoNewPrivileges=yes
 ProtectSystem=strict
 ProtectHome=true

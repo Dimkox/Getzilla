@@ -92,6 +92,9 @@ Keep the timer disabled during installation.
 3. Check that the timer is disabled. The final sync step runs as root.
    It checks the owner, mode and link count of `actors.json` and stages the
    checked bytes under `/run` for systemd to load as a read-only credential.
+   The staging directory is root-owned (0700). Each successful sync atomically
+   replaces the previous snapshot. It stays there until replacement or reboot.
+   The poller runs all commands as `getzilla-factory`.
    The poller rejects a changed configuration. The installer moves
    `/var/lib/getzilla-factory/intake/admission.sqlite` to
    `/var/lib/getzilla-factory-intake/admission.sqlite` as UID 994. On a fresh
