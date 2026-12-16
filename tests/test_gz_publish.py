@@ -325,6 +325,18 @@ class PublicationTests(unittest.TestCase):
         self.assertEqual([call.args[1][0] for call in cursor.execute.call_args_list],
                          ["dimkox/getzilla/issues/857", "dimkox/getzilla/issues/963"])
 
+    def test_selector_reports_an_invalid_pin_and_queries_only_the_valid_issue(self):
+        def admissions(*, on_invalid):
+            on_invalid()
+            return (self.admission,)
+
+        cursor = Mock()
+        cursor.fetchall.return_value = []
+        with patch.object(export.packet_scope, "read_admissions", side_effect=admissions):
+            self.assertEqual(export.selected(cursor), {"ready": [], "refused": True})
+        cursor.execute.assert_called_once()
+        self.assertEqual(cursor.execute.call_args.args[1][0], "dimkox/getzilla/issues/963")
+
     def test_select_refuses_one_invalid_result_and_exports_the_rest_on_replay(self):
         from contextlib import nullcontext
         other = export.packet_scope.projection_for(857, fixture.TITLE, fixture.BODY, *fixture.LABEL)

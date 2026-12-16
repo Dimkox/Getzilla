@@ -335,7 +335,6 @@ class PacketBindingTests(unittest.TestCase):
         self.assertEqual(self.sql.lease_count, 1)
 
     def test_isolated_export_reads_do_not_make_invalid_records_claimable(self):
-        from scripts import getzilla_factory_publish as export
         from unittest.mock import Mock
 
         self.runner.invoke(0, scheduled=True)
@@ -344,12 +343,13 @@ class PacketBindingTests(unittest.TestCase):
                        ("dimkox/getzilla", 963, 42, fixture_issue.LABEL[1], fixture_issue.SOURCE, "{}"))
         with self.assertRaises(WorkflowRejected):
             packet_scope.read_admissions()
-        cursor = Mock()
-        cursor.fetchall.return_value = []
-        self.assertEqual(export.selected(cursor), {"ready": [], "refused": True})
-        cursor.execute.assert_called_once()
-        self.assertEqual(cursor.execute.call_args.args[1][0], "dimkox/getzilla/issues/857")
+        refused = Mock()
+        admissions = packet_scope.read_admissions(on_invalid=refused)
+        refused.assert_called_once_with()
+        self.assertEqual([issue.number for issue, _ in admissions], [857])
         self.assertEqual(packet_scope.read_admissions(number=857)[0][0].number, 857)
+        with self.assertRaises(WorkflowRejected):
+            packet_scope.read_admissions(number=963)
 
     def test_two_issues_do_not_exchange_their_files_prompt_or_lease(self):
         from factory.tests.test_github_intake_runner import feed
