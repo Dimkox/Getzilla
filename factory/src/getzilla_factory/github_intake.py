@@ -378,7 +378,14 @@ class GitHubIssuePoller:
                     )
                     payload.pop("request_id", None)
                     payload["request_id"] = "github-" + canonical_digest(payload)
-                    return TaskIntakeV1.from_dict(payload, now=now)
+                    intake = TaskIntakeV1.from_dict(payload, now=now)
+                    if self.packet_only:
+                        from .packet_scope import check_admission_size
+                        try:
+                            check_admission_size(projection, intake)
+                        except ValueError as exc:
+                            raise IssueRejected("unsupported packet scope") from exc
+                    return intake
 
                 intake = self._pin(
                     projection, owner_label, updated_at, build_intake,

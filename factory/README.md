@@ -82,6 +82,8 @@ as the same account after the last edit. Keep the issue open. Use the format
 of [#857](https://github.com/Dimkox/Getzilla/issues/857).
 
 - Give each acceptance criterion an ID such as `AC-001` under `## AC`.
+  Use up to 64 IDs. The worker keeps one copy of the complete specification.
+  Intake checks the prompt and scope limits before recording an issue.
 - Under `## FILES`, list one existing regular text file per line. Include
   the test file. Keep the list within the packet size and file limits.
 - Under `## RED` and `## GREEN`, give one `python3 -m unittest` command
@@ -100,7 +102,9 @@ each prompt and file list to its accepted task and the installed base.
 Legacy pins and pins for an older base prevent duplicate submissions.
 Use a new issue for new scope.
 
-The offline exporter selects completed runs for each issue. The operator
+The offline exporter selects completed runs for each issue. It reports
+invalid results after processing other eligible runs. A database failure
+stops selection and leaves the previous batch unavailable. The operator
 checks the live issue and its label again before publishing `factory/<issue>-<run prefix>`.
 A stale issue causes a failure after the operator processes other valid runs.
 Keep the private publication journal. A reviewed entry skips only the

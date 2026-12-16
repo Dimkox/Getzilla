@@ -9,7 +9,7 @@ import re
 import sqlite3
 
 from .contracts import HEX40, HEX64, TaskIntakeV1, TaskLimitsV1, canonical_digest
-from .execution_contracts import TaskPacketV1, _path_list
+from .execution_contracts import TaskPacketV1, _path_list, _sorted_unique
 from . import packet_client
 from .workflow import WorkflowBoundary, WorkflowRejected
 
@@ -79,6 +79,27 @@ def expected(base, projection):
                 spec_digest=planning_digest(projection, base))
 
 
+def _workflow_context(issue, revision, task, intake):
+    base = revision["exact_base_sha"]
+    return dict(goal=issue.plan.title, specification=issue.body, number=issue.number,
+                owner_label=issue.owner_label, decisions=[],
+                requirements={key: "specification#" + key for key in issue.plan.acceptance},
+                base_sha=base, head_sha=base, verification=[issue.plan.red_check, issue.plan.green_check],
+                limits=asdict(intake.limits), github_packet=dict(revision, task_id=task,
+                                                               intent_digest=intake.intent_digest))
+
+
+def check_admission_size(issue, intake):
+    """Measure the same closed packet and mandatory context before reserving work."""
+    revision = expected(intake.exact_base_sha, issue)
+    _sorted_unique(revision["acceptance_ids"], "acceptance_ids")
+    # PostgreSQL assigns a UUID after admission. Its serialized width is fixed.
+    context = _workflow_context(issue, revision, " " * 36, intake)
+    if (len(prompt(issue).encode()) > 262144
+            or len(json.dumps(context, ensure_ascii=True).encode()) > WorkflowBoundary.MAX_SCOPE_BYTES):
+        raise WorkflowRejected("scope-limit")
+
+
 def _validate_context(context):
     from .contracts import ArchitectureHandoffV1, GovernanceHandoffV1
     from .service import _GITHUB_ADMISSION_CONTEXT
@@ -112,35 +133,50 @@ def historical_pin(saved, issue, base):
     return legacy or context["exact_base_sha"] != base
 
 
-def admissions(db):
+def _admission(row):
     from .service import _GITHUB_ADMISSION_CONTEXT
-    for repo, number, event, labeled_at, digest, raw in db.execute(
-            "SELECT repository,number,event_id,labeled_at,digest,context FROM issue_admission ORDER BY rowid"):
-        data = json.loads(raw or "null")
-        if repo != "dimkox/getzilla" or not isinstance(data, dict):
-            raise WorkflowRejected("packet-ledger-invalid")
-        # A previous release recorded only context. Retain the pin for duplicate
-        # protection, but never turn it into executable input.
-        if data.keys() == _GITHUB_ADMISSION_CONTEXT:
-            _validate_context(data)
+    repo, number, event, labeled_at, digest, raw = row
+    data = json.loads(raw or "null")
+    if repo != "dimkox/getzilla" or not isinstance(data, dict):
+        raise WorkflowRejected("packet-ledger-invalid")
+    # A previous release recorded only context. Retain the pin for duplicate
+    # protection, but never turn it into executable input.
+    if data.keys() == _GITHUB_ADMISSION_CONTEXT:
+        _validate_context(data)
+        return None
+    if (set(data) != {"packet_version", "title", "body", "context"} or data["packet_version"] != 2
+            or not isinstance(data["context"], dict) or data["context"].keys() != _GITHUB_ADMISSION_CONTEXT):
+        raise WorkflowRejected("packet-ledger-invalid")
+    issue = projection_for(number, data["title"], data["body"], event, labeled_at)
+    context = data["context"]
+    _validate_context(context)
+    revision = expected(context["exact_base_sha"], issue)
+    if digest != issue.source_digest or any(context[k] != revision[k] for k in revision.keys() & context.keys()):
+        raise WorkflowRejected("packet-ledger-mismatch")
+    return issue, context
+
+
+def admissions(db, *, number=None, on_invalid=None):
+    query = "SELECT repository,number,event_id,labeled_at,digest,context FROM issue_admission"
+    if number is not None:
+        query += " WHERE number=?"
+    for row in db.execute(query + " ORDER BY rowid", (number,) if number is not None else ()):
+        try:
+            admission = _admission(row)
+        except (TypeError, KeyError, ValueError, RecursionError):
+            if on_invalid is None:
+                raise
+            on_invalid()
             continue
-        if (set(data) != {"packet_version", "title", "body", "context"} or data["packet_version"] != 2
-                or not isinstance(data["context"], dict) or data["context"].keys() != _GITHUB_ADMISSION_CONTEXT):
-            raise WorkflowRejected("packet-ledger-invalid")
-        issue = projection_for(number, data["title"], data["body"], event, labeled_at)
-        context = data["context"]
-        _validate_context(context)
-        revision = expected(context["exact_base_sha"], issue)
-        if digest != issue.source_digest or any(context[k] != revision[k] for k in revision.keys() & context.keys()):
-            raise WorkflowRejected("packet-ledger-mismatch")
-        yield issue, context
+        if admission is not None:
+            yield admission
 
 
-def read_admissions():
+def read_admissions(*, number=None, on_invalid=None):
     from .github_intake import _open_admission_state
     try:
         with closing(_open_admission_state(LEDGER, readonly=True)) as db:
-            return tuple(admissions(db))
+            return tuple(admissions(db, number=number, on_invalid=on_invalid))
     except (OSError, sqlite3.Error, TypeError, KeyError, ValueError, RecursionError) as exc:
         raise WorkflowRejected("packet-ledger-unavailable") from exc
 
@@ -295,12 +331,7 @@ def lab_boundary(base, verify_authority, actors_file):
                 or authority.expires_at != _CLAW_LAB_EXCEPTION_EXPIRY or not verify_authority(cursor, intake)):
             raise WorkflowRejected("packet-authority-unavailable")
         node = _node(issue)
-        context = dict(goal=issue.plan.title, specification=issue.body, number=issue.number,
-                       owner_label=issue.owner_label, decisions=[],
-                       requirements=dict.fromkeys(issue.plan.acceptance, issue.body),
-                       base_sha=base, head_sha=base, verification=[issue.plan.red_check, issue.plan.green_check],
-                       limits=asdict(intake.limits), github_packet=dict(revision, task_id=task,
-                                                                      intent_digest=intake.intent_digest))
+        context = _workflow_context(issue, revision, task, intake)
         return dict(owner="claw-worker", permission="allow", source_current=True, convergence="pass",
                     authority_digest=intake.intent_digest, graph_digest=intake.spec_digest, nodes=[node],
                     bindings={issue.plan.node_key: task}, accepted={}, context=context)
@@ -319,9 +350,9 @@ def bind(material, candidate, grant, context):
     return issue
 
 
-def verify_packet(packet, text=None):
+def verify_packet(packet, text=None, *, number=None):
     """Only the live private admission matching the packet may supply its prompt and checks."""
-    matches = [(issue, context) for issue, context in read_admissions()
+    matches = [(issue, context) for issue, context in read_admissions(number=number)
                if context["change_id"] == packet.authority.change_id]
     if len(matches) != 1:
         raise WorkflowRejected("packet-scope-mismatch")

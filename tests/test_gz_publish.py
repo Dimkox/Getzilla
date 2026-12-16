@@ -164,6 +164,21 @@ class PublicationTests(unittest.TestCase):
                 self.publish()
         self.remote.stage_objects.assert_not_called()
 
+    def test_issue_edited_after_stable_owner_label_refuses_before_writes(self):
+        from factory.tests.test_github_intake import issue, event
+        source = issue(number=963, title=self.issue.plan.title, body=self.issue.body,
+                       updated_at="2026-12-10T17:43:21Z")
+        owner = event(42, at=self.issue.owner_label[1])
+        self.export()
+        self.remote.issue.side_effect = publish.Operator().issue
+        with patch.object(publish.api, "gh_api", side_effect=[[owner], source, [owner]]):
+            with self.assertRaisesRegex(ValueError, "issues refused"):
+                self.publish()
+        self.remote.stage_objects.assert_not_called()
+        self.remote.create_ref.assert_not_called()
+        self.remote.open_pr.assert_not_called()
+        self.remote.request.assert_not_called()
+
     def test_revoked_entry_does_not_block_an_independent_valid_entry(self):
         stale = "a0000000-0000-4000-8000-000000000003"
         folder = self.export()
@@ -269,7 +284,7 @@ class PublicationTests(unittest.TestCase):
     def test_select_requires_completed_packet_and_actual_free_model(self):
         cursor = Mock()
         cursor.fetchall.return_value = []
-        self.assertEqual(export.selected(cursor), [])
+        self.assertEqual(export.selected(cursor), {"ready": [], "refused": False})
         sql, params = cursor.execute.call_args.args
         self.assertIn("current_setting('transaction_read_only')='on'", sql)
         self.assertIn("current_database()='factory_lab'", sql)
@@ -279,7 +294,7 @@ class PublicationTests(unittest.TestCase):
         row = (TASK, RUN, self.base, 100000, "digest", {})
         cursor.fetchall.return_value = [row, row]
         with self.assertRaisesRegex(ValueError, "ambiguous"):
-            export.selected(cursor)
+            export._completed(cursor, *self.admission)
         cursor.fetchall.return_value = [row]
         result = Mock(task_id=TASK, run_id=RUN, m4_status="ready_for_human", terminal_stage="completed",
                       exact_head_sha=self.metadata["head"], terminal_proposal_digest="e" * 64)
@@ -289,16 +304,16 @@ class PublicationTests(unittest.TestCase):
         with patch.object(export.PostgresFactoryStore, "_workspace_bundle", return_value=(result, snapshot, packet, None)), \
                 patch.object(export.packet_scope, "verify_packet", return_value=self.issue) as verify:
             cursor.fetchone.return_value = (f"local writer checks passed (model={MODEL})",)
-            self.assertEqual(export.selected(cursor), [self.metadata])
-            verify.assert_called_once_with(packet)
+            self.assertEqual(export.selected(cursor), {"ready": [self.metadata], "refused": False})
+            verify.assert_called_once_with(packet, number=self.issue.number)
             self.assertEqual(cursor.execute.call_args.args[1], (TASK, RUN, result.terminal_proposal_digest))
             for summary in ("local writer checks passed", "local writer checks passed (model=vendor/paid)"):
                 cursor.fetchone.return_value = (summary,)
                 with self.assertRaisesRegex(ValueError, "actual free model missing"):
-                    export.selected(cursor)
+                    export._completed(cursor, *self.admission)
             result.terminal_stage = "failed"
             with self.assertRaisesRegex(ValueError, "result binding"):
-                export.selected(cursor)
+                export._completed(cursor, *self.admission)
 
     def test_select_considers_the_latest_generation_for_each_admission(self):
         other = export.packet_scope.projection_for(857, fixture.TITLE, fixture.BODY, *fixture.LABEL)
@@ -306,9 +321,57 @@ class PublicationTests(unittest.TestCase):
         cursor = Mock()
         cursor.fetchall.return_value = []
         with patch.object(export.packet_scope, "read_admissions", return_value=(older, self.admission)):
-            self.assertEqual(export.selected(cursor), [])
+            self.assertEqual(export.selected(cursor), {"ready": [], "refused": False})
         self.assertEqual([call.args[1][0] for call in cursor.execute.call_args_list],
                          ["dimkox/getzilla/issues/857", "dimkox/getzilla/issues/963"])
+
+    def test_select_refuses_one_invalid_result_and_exports_the_rest_on_replay(self):
+        from contextlib import nullcontext
+        other = export.packet_scope.projection_for(857, fixture.TITLE, fixture.BODY, *fixture.LABEL)
+        bad = other, export.packet_scope.expected(self.base, other)
+        ready = self.root / "ready.json"
+
+        def result(cursor, issue, context):
+            if issue == other:
+                raise ValueError("ambiguous result")
+            return self.metadata
+
+        with (patch.object(export, "READY", ready), patch.object(export, "OUTBOX", self.outbox),
+              patch.object(export, "REPO", self.repo), patch.object(export, "_completed", side_effect=result),
+              patch("scripts.getzilla_factory_intake.lab_transaction", return_value=nullcontext(Mock()))):
+            for order in ((bad, self.admission), (self.admission, bad)):
+                with patch.object(export.packet_scope, "read_admissions", return_value=order):
+                    self.assertEqual(export.main(["select"]), 0)
+                    self.assertNotEqual(export.main(["export"]), 0)
+                    self.assertTrue((self.outbox / RUN / "change.bundle").is_file())
+                    self.publish()
+            self.remote.open_pr.assert_called_once()
+            self.remote.request.assert_called_once()
+            with patch("scripts.getzilla_factory_intake.lab_transaction", side_effect=ConnectionError):
+                with self.assertRaises(ConnectionError):
+                    export.main(["select"])
+            with patch.object(export, "export_result") as attempt:
+                self.assertNotEqual(export.main(["export"]), 0)
+                attempt.assert_not_called()
+
+    def test_executable_or_missing_anchor_does_not_block_export_in_either_order_or_on_replay(self):
+        ready = self.root / "ready.json"
+        bad = dict(self.metadata, run_id="c1111111-0000-4000-8000-000000000003")
+        self.git("switch", "-q", "--detach", self.base)
+        self.path.chmod(0o755)
+        executable = dict(bad, run_id="d1111111-0000-4000-8000-000000000004", head=self.commit(),
+                          diff_sha256=self.digest())
+        self.git("update-ref", export.result_ref(TASK, RUN), self.metadata["head"])
+        self.git("update-ref", export.result_ref(TASK, executable["run_id"]), executable["head"])
+        with (patch.object(export, "READY", ready), patch.object(export, "OUTBOX", self.outbox),
+              patch.object(export, "REPO", self.repo)):
+            for order in ([bad, executable, self.metadata], [self.metadata, executable, bad]):
+                export.save(ready, {"ready": order, "refused": False})
+                self.assertNotEqual(export.main(["export"]), 0)
+                self.assertEqual(list(self.outbox.iterdir()), [self.outbox / RUN])
+                self.publish()
+            self.remote.open_pr.assert_called_once()
+            self.remote.request.assert_called_once()
 
     def test_wrong_parent_and_limit_fail_before_export(self):
         self.path.write_bytes(b"another edit")

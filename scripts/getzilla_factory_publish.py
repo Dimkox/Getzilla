@@ -20,7 +20,7 @@ if __name__ == "__main__":
 from getzilla_factory import packet_client, packet_scope
 from getzilla_factory.contracts import TaskLimitsV1
 from getzilla_factory.launcher import result_ref
-from getzilla_factory.store import PostgresFactoryStore
+from getzilla_factory.store import PostgresFactoryStore, StoreError
 
 REPO = Path("/var/lib/getzilla-factory/repo")
 READY = Path("/var/lib/getzilla-factory-publish-select/ready.json")
@@ -44,12 +44,22 @@ def binding(issue, base):
 
 def selected(cursor):
     # Apply the latest-generation and ambiguity rules independently for each issue.
-    ready = []
-    for issue, context in packet_scope.read_admissions():
-        meta = _completed(cursor, issue, context)
+    batch = {"ready": [], "refused": False}
+
+    def reject():
+        batch["refused"] = True
+
+    for issue, context in packet_scope.read_admissions(on_invalid=reject):
+        try:
+            meta = _completed(cursor, issue, context)
+        except (ValueError, KeyError, TypeError, RecursionError, StoreError):
+            # Invalid result data belongs to one issue. Database exceptions
+            # still abort the entire read-only transaction.
+            reject()
+            continue
         if meta is not None:
-            ready.append(meta)
-    return ready
+            batch["ready"].append(meta)
+    return batch
 
 
 def _completed(cursor, issue, context):
@@ -78,7 +88,7 @@ def _completed(cursor, issue, context):
     require(len(rows) == 1, "ambiguous result")
     task, run, base, limit, intent, value = rows[0]
     result, snapshot, packet, _ = PostgresFactoryStore._workspace_bundle(value)
-    require(packet_scope.verify_packet(packet) == issue and packet.legacy_intent_digest == intent
+    require(packet_scope.verify_packet(packet, number=issue.number) == issue and packet.legacy_intent_digest == intent
             and result.task_id == str(task) == packet.task_id and result.run_id == str(run) == packet.run_id
             and result.m4_status == "ready_for_human" and result.terminal_stage == "completed"
             and snapshot.input_head_sha == base == packet.authority.exact_base_sha
@@ -160,7 +170,7 @@ def validate(repo, meta, issue):
 def export_result(repo, outbox, meta):
     ref = identity(meta)
     require(git(repo, "rev-parse", "--verify", ref).decode().strip() == meta["head"], "missing anchor")
-    matches = [issue for issue, context in packet_scope.read_admissions()
+    matches = [issue for issue, context in packet_scope.read_admissions(number=meta["issue"])
                if issue.number == meta["issue"] and context["exact_base_sha"] == meta["base"]]
     require(len(matches) == 1, "admission unavailable")
     manifest = dict(meta, files=validate(repo, meta, matches[0]))
@@ -194,16 +204,28 @@ def export_result(repo, outbox, meta):
 def main(args):
     if args == ["select"]:
         from scripts.getzilla_factory_intake import lab_transaction
+        # A failed or interrupted read must leave no previous batch eligible.
+        save(READY, {"ready": [], "refused": True})
         with lab_transaction(consistent_read=True, connect_timeout=5, statement_timeout="10s") as cursor:
-            ready = selected(cursor)
-        save(READY, ready)
+            batch = selected(cursor)
+        # systemd requires a successful selector before it can start export.
+        # Carry individual refusals through to the final service exit code.
+        save(READY, batch)
     elif args == ["export"]:
-        ready = json.loads(READY.read_bytes())
-        for meta in ready:
-            export_result(REPO, OUTBOX, meta)
+        batch = json.loads(READY.read_bytes())
+        require(isinstance(batch, dict) and set(batch) == {"ready", "refused"}
+                and isinstance(batch["ready"], list) and type(batch["refused"]) is bool, "invalid batch")
+        for meta in batch["ready"]:
+            try:
+                export_result(REPO, OUTBOX, meta)
+            except (ValueError, KeyError, TypeError, AttributeError, OSError, subprocess.SubprocessError):
+                batch["refused"] = True
+        if batch["refused"]:
+            print("factory publish refused one or more results", file=sys.stderr)
+            return 1
     else:
         return 2
-    print("factory publish ready" if ready else "factory publish idle")
+    print("factory publish ready" if batch["ready"] else "factory publish idle")
     return 0
 
 

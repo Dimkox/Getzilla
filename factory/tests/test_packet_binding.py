@@ -290,6 +290,67 @@ class PacketBindingTests(unittest.TestCase):
                  if "FOR UPDATE SKIP LOCKED" in q and p[1] == result.task_id]
         self.assertTrue(any("WITH latest AS" in q for q, _ in self.sql.calls[lock + 1:grant]))
 
+    def test_many_criteria_share_the_complete_specification_and_do_not_block_the_queue(self):
+        from factory.tests.test_github_intake_runner import feed
+        worker = self.compose()
+        criteria = "\n".join(f"AC-{n:03} Criterion {n}" for n in range(1, 21))
+        body = fixture_issue.BODY.replace("AC-001", criteria)
+        body += "x" * (56310 - len(body.encode()))
+        self.runner.issues[0]["body"] = body
+        self.runner.issues.append(feed.issue(number=963, body=fixture_issue.OTHER_BODY))
+        self.runner.events = {963: feed.event(42)}
+        self.runner.invoke(0, scheduled=True)
+        first = worker.step(NOW)
+        self.assertEqual(first.transition, "prepared", first)
+        context = self.store.workflow_context(first.grant.lease)
+        self.assertEqual(context["specification"], body)
+        self.assertEqual(set(context["requirements"]), {f"AC-{n:03}" for n in range(1, 21)})
+        self.assertNotIn(body, context["requirements"].values())
+        task, _, _, intent = self.sql.rows[0]
+        self.sql.rows[0] = task, "ready_for_human", None, intent
+        second = worker.step(NOW)
+        self.assertEqual(second.transition, "prepared", second)
+        self.assertEqual(second.task_id, self.sql.rows[1][0])
+
+    def test_unsupported_criteria_or_scope_never_get_a_pin_or_lease(self):
+        from factory.tests.test_github_intake_runner import feed
+        worker = self.compose()
+        criteria = " ".join(f"AC-{n:03}" for n in range(1, 65))
+        self.runner.issues = [
+            feed.issue(number=901, body=fixture_issue.BODY.replace("AC-001", criteria + " AC-065")),
+            # Escaped Unicode in the mandatory scope can exceed 1 MiB even
+            # when the UTF-8 prompt itself fits the packet.
+            feed.issue(number=902, body=fixture_issue.BODY + "😀" * 50000),
+            feed.issue(number=903, body=fixture_issue.BODY.replace("AC-001", criteria)),
+        ]
+        self.runner.events = {number: feed.event(number) for number in range(901, 904)}
+        _, result = self.runner.invoke(1, scheduled=True)
+        self.assertEqual(result["submitted"], 1)
+        with closing(sqlite3.connect(self.runner.state)) as db:
+            self.assertEqual(db.execute("SELECT number FROM issue_admission").fetchall(), [(903,)])
+        self.assertEqual(len(self.sql.rows), 1)
+        step = worker.step(NOW)
+        self.assertEqual(step.transition, "prepared", step)
+        self.assertEqual(len(self.store.workflow_context(step.grant.lease)["requirements"]), 64)
+        self.assertEqual(self.sql.lease_count, 1)
+
+    def test_isolated_export_reads_do_not_make_invalid_records_claimable(self):
+        from scripts import getzilla_factory_publish as export
+        from unittest.mock import Mock
+
+        self.runner.invoke(0, scheduled=True)
+        with closing(sqlite3.connect(self.runner.state)) as db, db:
+            db.execute("INSERT INTO issue_admission VALUES(?,?,?,?,?,?)",
+                       ("dimkox/getzilla", 963, 42, fixture_issue.LABEL[1], fixture_issue.SOURCE, "{}"))
+        with self.assertRaises(WorkflowRejected):
+            packet_scope.read_admissions()
+        cursor = Mock()
+        cursor.fetchall.return_value = []
+        self.assertEqual(export.selected(cursor), {"ready": [], "refused": True})
+        cursor.execute.assert_called_once()
+        self.assertEqual(cursor.execute.call_args.args[1][0], "dimkox/getzilla/issues/857")
+        self.assertEqual(packet_scope.read_admissions(number=857)[0][0].number, 857)
+
     def test_two_issues_do_not_exchange_their_files_prompt_or_lease(self):
         from factory.tests.test_github_intake_runner import feed
         worker = self.compose()
