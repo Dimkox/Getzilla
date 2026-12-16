@@ -276,7 +276,7 @@ FACTORY_SEMANTIC_ADJUDICATOR_PASSWORD=$(cat "$etc/adjudicator.password")"
       rmdir "$tmp"
     }
     trap 'finish_packet "$1"' EXIT
-    printf '%s\n' 'FACTORY_WORKER_PROFILE_FILE=/etc/getzilla-factory/worker-profile-packet-v1.json' \
+    printf '%s\n' 'FACTORY_WORKER_PROFILE_FILE=/etc/getzilla-factory/worker-profile-packet-v2.json' \
       'FACTORY_WORKER_REPOSITORY=Dimkox/Getzilla' "FACTORY_PACKET_BASE=$sha" > "$tmp/profile"
     printf '%s\n' '[Service]' "EnvironmentFile=$system/getzilla-packet.conf" > "$tmp/server"
     # Reset just the ordinary worker list. Keep the existing DAG file untouched for rollback.
@@ -293,11 +293,15 @@ FACTORY_SEMANTIC_ADJUDICATOR_PASSWORD=$(cat "$etc/adjudicator.password")"
         if ! cmp -s "$file" "$tmp/${parts[i]}"; then
           # Only the original one-line selector and exact older release selectors can migrate.
           [[ $i == 0 && $(stat -c %s "$file") -le 256 ]] || { echo "conflicting packet unit" >&2; exit 1; }
-          head -n 1 "$tmp/profile" > "$tmp/prior"
+          prior_version=v2
+          if grep -q '^FACTORY_WORKER_PROFILE_FILE=/etc/getzilla-factory/worker-profile-packet-v1\.json$' "$file"; then
+            prior_version=v1
+          fi
+          sed -n "1s/packet-v2/packet-$prior_version/p" "$tmp/profile" > "$tmp/prior"
           if ! cmp -s "$file" "$tmp/prior"; then
             old=$(sed -n '3s/^FACTORY_PACKET_BASE=//p' "$file")
             [[ "$old" =~ ^[0-9a-f]{40}$ ]] || { echo "conflicting packet unit" >&2; exit 1; }
-            sed "3s/$sha/$old/" "$tmp/profile" > "$tmp/prior"
+            sed "1s/packet-v2/packet-$prior_version/;3s/$sha/$old/" "$tmp/profile" > "$tmp/prior"
             cmp -s "$file" "$tmp/prior" || { echo "conflicting packet unit" >&2; exit 1; }
           fi
           replace_profile=yes

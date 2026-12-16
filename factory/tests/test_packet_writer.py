@@ -5,6 +5,7 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
+from factory.tests import packet_fixture as fixture
 from getzilla_factory import packet_client
 from getzilla_factory.writer_confine import BubblewrapConfine, WriterSpec
 from getzilla_factory.model_writer import _ProxySocketConfine
@@ -290,22 +291,28 @@ else:
         self.assertEqual(result.returncode, 0, result.stderr)
 
     def _intake(self):
-        from dataclasses import asdict
+        from dataclasses import asdict, replace
         from getzilla_factory import packet_scope
         from getzilla_factory.contracts import canonical_digest
         from getzilla_factory.github_intake import _project
         from getzilla_factory.github_intake_context import PLANNING_MARKER
 
-        projection = _project("dimkox/getzilla", dict(number=857, title=packet_scope.TITLE, body=packet_scope.BODY,
+        projection = _project("dimkox/getzilla", dict(number=857, title=fixture.TITLE, body=fixture.BODY,
                               labels=[dict(name="factory")], user=dict(login="Dimkox", id=4751099), state="open"))
         digest = projection.source_digest
         base = "1" * 40
-        return dict(repository_id="Dimkox/Getzilla", source_type="github_issue_projection",
+        self.issue = replace(projection, owner_label=fixture.LABEL)
+        revision = dict(repository_id="Dimkox/Getzilla", source_type="github_issue_projection",
                     source_id="dimkox/getzilla/issues/857", source_digest=digest,
                     route_id="github-" + digest[:12], change_id="issue-857-" + digest[:8],
                     acceptance_ids=sorted(projection.plan.acceptance), exact_base_sha=base, exact_head_sha=base,
                     spec_digest=canonical_digest(dict(planning=PLANNING_MARKER, exact_base_sha=base,
-                                                     source_digest=digest, plan=asdict(projection.plan))))
+                                                     source_digest=digest, plan=asdict(projection.plan),
+                                                     packet_version=2, owner_label=fixture.LABEL)))
+        saved = dict(revision, architecture=dict(architecture_digest="4" * 64),
+                     governance=dict(governance_digest="5" * 64), policy_digest="6" * 64)
+        self.enterContext(patch.object(packet_scope, "read_admissions", return_value=((self.issue, saved),)))
+        return revision
 
     def test_rejected_patch_keeps_the_usage_proposal_and_fails_the_run(self):
         from factory.tests.test_launcher import EXECUTION, PACKET, FakeWriter, ModelUsageTests
@@ -380,6 +387,20 @@ else:
                 self.assertEqual([item["event_type"] for item in proposals], ["usage.reported", "run.completed"])
                 self.assertEqual(proposals[1]["payload"], {"summary": "local writer checks passed" + suffix})
 
+    def test_only_one_literal_unittest_target_in_files_is_accepted_per_check(self):
+        from dataclasses import replace
+        from getzilla_factory import packet_scope
+        red, green = packet_scope.checks(fixture.NODE)
+        self.assertIn("LandingRendererTests.test_renderer", red[-1])
+        self.assertEqual(green[-1], "factory.tests.test_landing_renderer")
+        for bad in ("python3 -m unittest tests.test_elsewhere", "pytest",
+                    "python3 -m unittest factory.tests.test_landing_renderer && other",
+                    "python3 -m unittest factory.tests.test_landing_renderer --verbose",
+                    fixture.NODE.red_check + " `other`"):
+            for field in ("red_check", "green_check"):
+                with self.subTest(field=field, bad=bad), self.assertRaises(ValueError):
+                    packet_scope.checks(replace(fixture.NODE, **{field: bad}))
+
     def test_only_a_verified_packet_can_bind_the_installed_template(self):
         from dataclasses import replace
         from contextlib import nullcontext
@@ -393,24 +414,30 @@ else:
         from getzilla_factory.workflow import WorkflowBoundary, WorkflowRejected
         from getzilla_factory.models import RunRole
 
-        actor = replace(WORKER, repositories=frozenset({"Dimkox/Getzilla"}))
+        from getzilla_factory.contracts import TaskLimitsV1
+        from dataclasses import asdict
+        GRANT = replace(GRANT, owner="claw-worker")
+        actor = replace(WORKER, actor_id=GRANT.owner, repositories=frozenset({"Dimkox/Getzilla"}))
         template = selection()
         template["provider"].update(adapter_id=packet_client.CLIENT, model_id=packet_client.MODEL)
         template["capability_policy"]["allowed_paths"] = []
-        template["prompt_template_digest"] = packet_scope.PROMPT_DIGEST
-        store = FakeExecutionStore()
+        template["prompt_template_digest"] = packet_scope.TEMPLATE_DIGEST
+        store = FakeExecutionStore(grant=GRANT)
         material = store.execution_material(GRANT)
         revision = self._intake()
-        self.assertEqual(revision, packet_scope.expected("1" * 40))
-        material.update(revision)
+        self.assertEqual(revision, packet_scope.expected("1" * 40, self.issue))
+        material.update(revision, limits=asdict(TaskLimitsV1()))
         for field in ("source_type", "source_id", "source_digest"):
             del material[field]
         state = snapshot()
         key = "factory-issue-857"
-        node = dict(state["nodes"][0], key=key, files=sorted(packet_scope.NODE.files))
-        state.update(owner=GRANT.owner, nodes=[node], bindings={key: GRANT.task_id})
+        node = packet_scope._node(self.issue)
+        state.update(owner=GRANT.owner, nodes=[node], bindings={key: GRANT.task_id},
+                     graph_digest=revision["spec_digest"], authority_digest=GRANT.packet_digest)
         context = state["context"]
-        context.update(base_sha="1" * 40, head_sha="1" * 40,
+        context.update(base_sha="1" * 40, head_sha="1" * 40, number=857, owner_label=fixture.LABEL,
+                       verification=[fixture.NODE.red_check, fixture.NODE.green_check],
+                       goal=fixture.TITLE, specification=fixture.BODY,
                        github_packet=dict(revision, task_id=GRANT.task_id, intent_digest=GRANT.packet_digest))
         store.workflow_context = lambda grant: context
         store.get_task = lambda task_id: replace(FakeExecutionStore.get_task(store, task_id), repository_id="Dimkox/Getzilla")
@@ -456,12 +483,12 @@ else:
         self.assertEqual(packet.capability_policy.allowed_paths,
                          ("factory/src/getzilla_factory/landing_renderer.py", "factory/tests/test_landing_renderer.py"))
         self.assertEqual(template["capability_policy"]["allowed_paths"], [])
-        packet_scope.verify_packet(packet, packet_scope.PROMPT.decode())
+        packet_scope.verify_packet(packet, fixture.PROMPT.decode())
         with self.assertRaises(WorkflowRejected):
             packet_scope.verify_packet(packet, "different")
         policy = replace(packet.capability_policy, allowed_paths=("private",))
         with self.assertRaises(WorkflowRejected):
-            packet_scope.verify_packet(replace(packet, capability_policy=policy), packet_scope.PROMPT.decode())
+            packet_scope.verify_packet(replace(packet, capability_policy=policy), fixture.PROMPT.decode())
         for field in ("legacy_intent_digest", "spec_digest", "exact_head_sha", "repository_id"):
             with self.subTest(field=field), patch.dict(material, {field: "different"}), self.assertRaises(WorkflowRejected):
                 packet_scope.bind(material, candidate, GRANT, context)
@@ -559,17 +586,23 @@ else:
             data.update(repository_id=revision["repository_id"], acceptance_ids=revision["acceptance_ids"],
                         provider=profile.selection.to_dict()["provider"])
             data["authority"].update({key: value for key, value in revision.items() if key in data["authority"]})
-            data["authority"]["prompt_template_digest"] = profile.selection.prompt_template_digest
-            data["capability_policy"]["allowed_paths"] = sorted(packet_scope.NODE.files)
+            from dataclasses import asdict
+            import hashlib
+            from getzilla_factory.contracts import TaskLimitsV1
+            data.update(owner="claw-worker", limits=asdict(TaskLimitsV1()))
+            data["authority"]["prompt_template_digest"] = hashlib.sha256(fixture.PROMPT).hexdigest()
+            data["capability_policy"]["allowed_paths"] = sorted(fixture.NODE.files)
             packet = TaskPacketV1.from_dict(data)
             with patch.object(LocalWriter, "run", autospec=True) as execute:
                 with self.assertRaises(WorkflowRejected):
                     writer.run(packet, "different")
                 execute.assert_not_called()
-                prompt = packet_scope.PROMPT.decode()
+                prompt = fixture.PROMPT.decode()
                 self.assertIs(writer.run(packet, prompt), execute.return_value)
                 execute.assert_called_once()
                 self.assertEqual(execute.call_args.args[0].command[-2:], packet.capability_policy.allowed_paths)
+                red, green = packet_scope.checks(fixture.NODE)
+                self.assertEqual(execute.call_args.args[0].checks, (red, red, green))
             confine = writer._writer.confine
             self.assertTrue(confine.packet_only)
             args = confine.command(WriterSpec(self.repo, self.tree, self.home, packet_files=tuple(self.paths)))

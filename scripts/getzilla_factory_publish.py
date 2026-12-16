@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Read the completed #857 packet locally, then export its exact commit offline."""
+"""Select completed owner packets locally and export their exact commits offline."""
 
 import hashlib
 import json
@@ -26,7 +26,9 @@ REPO = Path("/var/lib/getzilla-factory/repo")
 READY = Path("/var/lib/getzilla-factory-publish-select/ready.json")
 OUTBOX = Path("/var/lib/getzilla-factory-publish/outbox")
 MAX_OUTPUT = TaskLimitsV1().max_output_bytes
-FIELDS = {"task_id", "run_id", "base", "head", "model", "max_output_bytes", "diff_sha256"}
+MAX_MANIFEST = 4096
+FIELDS = {"task_id", "run_id", "base", "head", "model", "max_output_bytes", "diff_sha256",
+          "issue", "event_id", "labeled_at", "source_digest", "spec_digest"}
 
 
 def require(ok, reason):
@@ -34,14 +36,30 @@ def require(ok, reason):
         raise ValueError(reason)
 
 
+def binding(issue, base):
+    event, labeled_at = issue.owner_label
+    return dict(issue=issue.number, event_id=event, labeled_at=labeled_at, source_digest=issue.source_digest,
+                spec_digest=packet_scope.expected(base, issue)["spec_digest"])
+
+
 def selected(cursor):
+    # Apply the latest-generation and ambiguity rules independently for each issue.
+    ready = []
+    for issue, context in packet_scope.read_admissions():
+        meta = _completed(cursor, issue, context)
+        if meta is not None:
+            ready.append(meta)
+    return ready
+
+
+def _completed(cursor, issue, context):
     cursor.execute("""
         WITH latest AS (
           SELECT * FROM factory.tasks WHERE repository_id='Dimkox/Getzilla'
-            AND source_type='github_issue_projection' AND source_id='dimkox/getzilla/issues/857'
+            AND source_type='github_issue_projection' AND source_id=%s
           ORDER BY generation DESC LIMIT 1
         )
-        SELECT t.task_id, r.run_id, i.exact_base_sha, t.output_limit_bytes,
+        SELECT t.task_id, r.run_id, i.exact_base_sha, t.output_limit_bytes, t.packet_digest,
                factory.execution_result_for_run(t.task_id, r.run_id)
         FROM latest t JOIN factory.accepted_intents i ON i.intent_id=t.intent_id
           JOIN factory.runs r ON r.task_id=t.task_id
@@ -49,17 +67,19 @@ def selected(cursor):
           AND t.state='ready_for_human' AND NOT t.accounting_blocked
           AND t.current_run_id IS NULL AND i.repository_id=t.repository_id
           AND i.source_id=t.source_id AND i.source_type=t.source_type
-          AND i.source_digest=%s AND t.packet_digest=i.intent_digest
+          AND t.intake_actor_kind='operator' AND t.intake_actor_id='claw-operator'
+          AND i.source_digest=%s AND i.exact_base_sha=%s AND i.spec_digest=%s AND t.packet_digest=i.intent_digest
           AND r.role='writer' AND r.state='completed' AND r.released_at IS NOT NULL
-        LIMIT 2""", (packet_scope.SOURCE,))
+        LIMIT 2""", (f"{issue.repository}/issues/{issue.number}", issue.source_digest,
+                     context["exact_base_sha"], context["spec_digest"]))
     rows = cursor.fetchall()
     if not rows:
         return None
     require(len(rows) == 1, "ambiguous result")
-    task, run, base, limit, value = rows[0]
+    task, run, base, limit, intent, value = rows[0]
     result, snapshot, packet, _ = PostgresFactoryStore._workspace_bundle(value)
-    packet_scope.verify_packet(packet, packet_scope.PROMPT.decode())
-    require(result.task_id == str(task) and result.run_id == str(run)
+    require(packet_scope.verify_packet(packet) == issue and packet.legacy_intent_digest == intent
+            and result.task_id == str(task) == packet.task_id and result.run_id == str(run) == packet.run_id
             and result.m4_status == "ready_for_human" and result.terminal_stage == "completed"
             and snapshot.input_head_sha == base == packet.authority.exact_base_sha
             and limit == packet.limits.max_output_bytes, "result binding")
@@ -69,7 +89,7 @@ def selected(cursor):
     match = re.fullmatch(r"local writer checks passed \(model=([^()]+)\)", summary or "")
     require(match and packet_client.valid_response_model(match[1]), "actual free model missing")
     return dict(task_id=str(task), run_id=str(run), base=base, head=result.exact_head_sha, model=match[1],
-                max_output_bytes=limit, diff_sha256=snapshot.diff_digest)
+                max_output_bytes=limit, diff_sha256=snapshot.diff_digest, **binding(issue, base))
 
 
 def save(path, data):
@@ -100,17 +120,21 @@ def identity(meta):
         require(str(UUID(meta[key])) == meta[key], "bad identity")
     for key in ("base", "head"):
         require(re.fullmatch("[0-9a-f]{40}", meta[key]), "bad commit")
-    require(re.fullmatch("[0-9a-f]{64}", meta["diff_sha256"]), "bad digest")
+    for key in ("issue", "event_id"):
+        require(type(meta[key]) is int and 1 <= meta[key] <= 2**63 - 1, "bad issue identity")
+    for key in ("diff_sha256", "source_digest", "spec_digest"):
+        require(re.fullmatch("[0-9a-f]{64}", meta[key]), "bad digest")
     require(packet_client.valid_response_model(meta["model"]), "model unavailable")
     limit = meta["max_output_bytes"]
     require(type(limit) is int and 0 < limit <= MAX_OUTPUT, "invalid limit")
     return result_ref(meta["task_id"], meta["run_id"])
 
 
-def validate(repo, meta):
+def validate(repo, meta, issue):
     """Check objects without checking out or executing any part of the change."""
     identity(meta)
     base, head = meta["base"], meta["head"]
+    require(all(meta[k] == v for k, v in binding(issue, base).items()), "issue mismatch")
     require(git(repo, "rev-list", "--parents", "-1", head).split() == [head.encode(), base.encode()],
             "expected one exact parent")
     options = ("diff", "--no-ext-diff", "--no-textconv")
@@ -118,7 +142,7 @@ def validate(repo, meta):
     files = []
     for entry, raw in zip(records[:-1:2], records[1::2], strict=True):
         name = raw.decode()
-        require(name in packet_scope.NODE.files and entry.startswith(b":100644 100644 ")
+        require(name in issue.plan.files and entry.startswith(b":100644 100644 ")
                 and entry.endswith(b" M"), "unsupported change")
         for revision in (base, head):
             obj = revision + ":" + name
@@ -136,7 +160,11 @@ def validate(repo, meta):
 def export_result(repo, outbox, meta):
     ref = identity(meta)
     require(git(repo, "rev-parse", "--verify", ref).decode().strip() == meta["head"], "missing anchor")
-    manifest = dict(meta, files=validate(repo, meta))
+    matches = [issue for issue, context in packet_scope.read_admissions()
+               if issue.number == meta["issue"] and context["exact_base_sha"] == meta["base"]]
+    require(len(matches) == 1, "admission unavailable")
+    manifest = dict(meta, files=validate(repo, meta, matches[0]))
+    require(len(json.dumps(manifest, sort_keys=True).encode()) <= MAX_MANIFEST, "oversized manifest")
     outbox.mkdir(mode=0o755, exist_ok=True)
     require(not outbox.is_symlink(), "invalid outbox")
     outbox.chmod(0o755)
@@ -171,8 +199,8 @@ def main(args):
         save(READY, ready)
     elif args == ["export"]:
         ready = json.loads(READY.read_bytes())
-        if ready:
-            export_result(REPO, OUTBOX, ready)
+        for meta in ready:
+            export_result(REPO, OUTBOX, meta)
     else:
         return 2
     print("factory publish ready" if ready else "factory publish idle")

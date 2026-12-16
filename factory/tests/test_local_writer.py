@@ -95,6 +95,41 @@ class LocalWriterTests(unittest.TestCase):
             result = runner.run(self.packet, "Return 42")
         self.assertEqual((result.status, result.failure_detail), ("writer_failed", "packet_process_timeout"))
 
+    def test_packet_requires_assertion_failure_on_base_and_success_on_candidate(self):
+        from getzilla_factory import packet_scope
+        from types import SimpleNamespace
+
+        test = self.repo / 'test_answer.py'
+        test.write_text('import unittest\n', encoding='utf-8')
+        self.git('add', 'test_answer.py')
+        self.git('commit', '-qm', 'test source')
+        head = self.git('rev-parse', 'HEAD').strip()
+        data = valid_packet()
+        data['authority'].update(exact_base_sha=head, exact_head_sha=head)
+        data['capability_policy']['allowed_paths'] = ['answer.py', 'test_answer.py']
+        data['provider']['adapter_id'] = 'getzilla-packet'
+        packet = TaskPacketV1.from_dict(data)
+        command = 'python3 -m unittest test_answer'
+        plan = SimpleNamespace(files=packet.capability_policy.allowed_paths, red_check=command, green_check=command)
+        original = self.writer.read_text(encoding="utf-8")
+        for case, assertion, status, codes in (
+                ('passes', 'self.assertEqual(answer(), 42)', 'checks_passed', [1, 0]),
+                ('false-red', 'self.assertTrue(True)', 'checks_failed', [0]),
+                ('error', 'raise ImportError()', 'checks_failed', [1]),
+                ('fails-green', 'self.assertEqual(answer(), 41)', 'checks_failed', [1, 1])):
+            with self.subTest(case=case):
+                source = ('import unittest\nfrom answer import answer\nclass Test(unittest.TestCase):\n'
+                          '    def test_value(self):\n        ' + assertion + '\n')
+                self.writer.write_text(original + f'Path("test_answer.py").write_text({source!r})\n', encoding="utf-8")
+                runner = self.packet_runner()
+                runner.runtime /= case
+                runner.checks = packet_scope.checks(plan)
+                result = runner.run(packet, "Return 42")
+                self.assertEqual(result.status, status)
+                self.assertEqual([r["returncode"] for r in json.loads(result.report.read_bytes())["checks"]], codes)
+                self.assertIn(b'+    return 42', result.patch.read_bytes())
+                self.assertIn('return 0', (self.repo / 'answer.py').read_text(encoding="utf-8"))
+
     def test_packet_diagnostic_excludes_success_and_ordinary_writers(self):
         self.assertIsNone(self.packet_runner().run(self.packet, "Return 42").failure_detail)
         self.writer.write_text('raise SystemExit("answer_not_json")\n', encoding="utf-8")

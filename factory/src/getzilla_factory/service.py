@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from datetime import datetime, timezone
+import hashlib
 from typing import Iterable
 
 from .brokers import ProposalBroker
@@ -647,9 +648,9 @@ class FactoryService:
         packet_writer = selected.provider.adapter_id == packet_client.CLIENT
         if packet_writer and type(getattr(self.store, "workflow_boundary", None)) is not packet_scope.PacketBoundary:
             raise packet_scope.WorkflowRejected("packet-workflow-required")
-        if packet_writer and (workflow_candidate is None or workflow_candidate.node_key != packet_scope.NODE.node_key
+        if packet_writer and (workflow_candidate is None or not packet_scope.NODE_KEY.fullmatch(workflow_candidate.node_key)
                               or selected.capability_policy.allowed_paths or role is not RunRole.WRITER
-                              or selected.prompt_template_digest != packet_scope.PROMPT_DIGEST
+                              or selected.prompt_template_digest != packet_scope.TEMPLATE_DIGEST
                               or selected.provider.model_id != packet_client.MODEL
                               or repositories != ("Dimkox/Getzilla",)):
             raise ExecutionContractError("packet_workflow_required")
@@ -680,8 +681,9 @@ class FactoryService:
             selected_data = selected.to_dict()
             if packet_writer:
                 context = self.workflow_context(grant, actor=actor)
-                selected_data["capability_policy"]["allowed_paths"] = packet_scope.bind(
-                    material, workflow_candidate, grant, context)
+                issue = packet_scope.bind(material, workflow_candidate, grant, context)
+                selected_data["capability_policy"]["allowed_paths"] = sorted(issue.plan.files)
+                selected_data["prompt_template_digest"] = hashlib.sha256(packet_scope.prompt(issue).encode()).hexdigest()
             packet = TaskPacketV1.from_dict(
                 {
                     "contract_version": 1,
@@ -702,7 +704,7 @@ class FactoryService:
                         "architecture_digest": material["architecture_digest"],
                         "governance_digest": material["governance_digest"],
                         "policy_digest": material["policy_digest"],
-                        "prompt_template_digest": selected.prompt_template_digest,
+                        "prompt_template_digest": selected_data["prompt_template_digest"],
                         "role_definition_digest": selected.role_definition_digest,
                         "tool_policy_digest": selected.tool_policy_digest,
                         "output_schema_digest": selected.output_schema_digest,

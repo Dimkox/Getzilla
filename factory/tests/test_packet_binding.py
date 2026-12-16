@@ -10,6 +10,7 @@ from threading import Barrier
 from types import SimpleNamespace
 from unittest.mock import patch
 
+from factory.tests import packet_fixture as fixture_issue
 from factory.tests.test_contracts import NOW
 from factory.tests.test_github_intake_context import BASE
 from factory.tests.test_workflow_claim import ClaimCursor
@@ -43,7 +44,7 @@ class LabCursor(ClaimCursor):
                        body,repository_id,source_id,source_type,source_digest,exact_base_sha,spec_digest,
                        policy_digest,governance_digest,architecture_digest)""")
             for generation, (task, state, _, body) in enumerate(self.rows):
-                source = REPO, "dimkox/getzilla/issues/857", "github_issue_projection"
+                source = REPO, body["source_id"], "github_issue_projection"
                 deadline = self.now.timestamp() + (0 if self.expired else 60)
                 db.execute("INSERT INTO factory.tasks VALUES(?,?,?,?,?,?,?,?,?,?,?)",
                            (task, state, self.issuer, body["intent_digest"], generation, self.kind,
@@ -59,6 +60,7 @@ class LabCursor(ClaimCursor):
 
     def execute(self, sql, params=()):
         super().execute(sql, params)
+        self.params = params
         if "SELECT current_database()" in sql:
             self.one = (self.database,)
         elif "pg_try_advisory_xact_lock" in sql:
@@ -84,14 +86,17 @@ class LabCursor(ClaimCursor):
         elif "FROM factory.tasks t WHERE" in sql and self.one:
             self.one = (self.one[0], REPO, *self.one[2:])
         elif "WHERE t.task_id=%s AND t.current_run_id" in sql:
-            self.one = (REPO, self.body["intent_digest"], self.deadline, self.body)
+            body = next(row[3] for row in self.rows if row[0] == params[0])
+            self.one = (REPO, body["intent_digest"], self.deadline, body)
         elif "WHERE t.task_id=%s" in sql:
-            self.one = (params[0], REPO, "leased", 1, self.body["intent_digest"], self.body["intent_digest"],
+            body = next(row[3] for row in self.rows if row[0] == params[0])
+            self.one = (params[0], REPO, "leased", 1, body["intent_digest"], body["intent_digest"],
                         self.deadline)
 
     def fetchall(self):
         if "SELECT task_id FROM factory.tasks WHERE" in self.last_sql and "state NOT IN" in self.last_sql:
-            return [(row[0],) for row in self.rows if row[1] in {"queued", "needs_human"}]
+            return [(row[0],) for row in self.rows if row[1] in {"queued", "needs_human"}
+                    and row[3]["source_id"] == self.params[2]]
         if "capacity_eligible_repositories" in self.last_sql:
             return [(REPO,)]
         return super().fetchall()
@@ -114,7 +119,11 @@ class PacketBindingTests(unittest.TestCase):
         self.store = fixture.store
         self.store.execution_material = PostgresFactoryStore.execution_material.__get__(self.store)
         runner.store = self.store
-        runner.issues = [feed.issue(number=857, title=packet_scope.TITLE, body=packet_scope.BODY)]
+        runner.issues = [feed.issue(number=857, title=fixture_issue.TITLE, body=fixture_issue.BODY)]
+        runner.environment["FACTORY_PACKET_BASE"] = BASE
+        runner.event = feed.event(fixture_issue.LABEL[0], at=fixture_issue.LABEL[1])
+        self.enterContext(patch.object(packet_scope, "LEDGER", runner.state))
+        self.enterContext(patch("scripts.getzilla_factory_intake.schedule_guard", return_value="stable"))
         profile = model_worker_profile_data(runner.root)
         profile["model"].update(model_id=packet_client.MODEL, proxy_socket=packet_client.PROXY)
         profile["selection"]["provider"]["model_id"] = packet_client.MODEL
@@ -189,8 +198,8 @@ class PacketBindingTests(unittest.TestCase):
             server.main()
         boundary = build.call_args.kwargs["packet_boundary"]
         self.assertIs(type(boundary), packet_scope.PacketBoundary)
-        self.runner.invoke(0)
-        candidate = boundary.candidate(self.sql, packet_scope.NODE.node_key)
+        self.runner.invoke(0, scheduled=True)
+        candidate = boundary.candidate(self.sql, fixture_issue.NODE.node_key)
         self.assertEqual(candidate.factory_task_id, self.sql.rows[0][0])
 
     def test_restored_empty_ledger_cannot_reissue_packet_on_new_base(self):
@@ -253,7 +262,7 @@ class PacketBindingTests(unittest.TestCase):
         worker = self.launched_worker()
         self.assertEqual(worker.step(NOW).transition, "idle")
         for _ in range(2):
-            self.assertEqual(self.runner.invoke(0)[1]["submitted"], 1)
+            self.assertEqual(self.runner.invoke(0, scheduled=True)[1]["submitted"], 1)
         self.assertEqual(len(self.sql.rows), 1)
         result = worker.step(NOW)
         self.assertEqual(result.transition, "prepared", result)
@@ -270,9 +279,9 @@ class PacketBindingTests(unittest.TestCase):
                      if "SELECT t.repository_id,t.packet_digest,t.deadline_at,i.body" in q]
         # workflow_context and start_execution must each check current authority.
         self.assertEqual(sum("factory.m0_exception_valid" in q for q, _ in self.sql.calls[material:start]), 2)
-        packet_scope.verify_packet(packet, packet_scope.PROMPT.decode())
+        packet_scope.verify_packet(packet, fixture_issue.PROMPT.decode())
         self.assertEqual(packet.authority.exact_base_sha, BASE)
-        self.assertEqual(packet.capability_policy.allowed_paths, tuple(sorted(packet_scope.NODE.files)))
+        self.assertEqual(packet.capability_policy.allowed_paths, tuple(sorted(fixture_issue.NODE.files)))
         key, = [p for q, p in self.sql.calls if "SELECT pg_advisory_xact_lock" in q]
         self.assertEqual(key, (REPO + "\x1fgithub_issue_projection\x1fdimkox/getzilla/issues/857",))
         self.assertIn(key, [p for q, p in self.sql.calls if "pg_try_advisory_xact_lock" in q])
@@ -281,9 +290,57 @@ class PacketBindingTests(unittest.TestCase):
                  if "FOR UPDATE SKIP LOCKED" in q and p[1] == result.task_id]
         self.assertTrue(any("WITH latest AS" in q for q, _ in self.sql.calls[lock + 1:grant]))
 
+    def test_two_issues_do_not_exchange_their_files_prompt_or_lease(self):
+        from factory.tests.test_github_intake_runner import feed
+        worker = self.compose()
+        self.runner.issues.append(feed.issue(number=963, title="Another issue", body=fixture_issue.OTHER_BODY))
+        self.runner.events = {963: feed.event(42)}
+        self.runner.invoke(0, scheduled=True)
+        first, second = self.sql.rows
+        self.assertNotEqual(first[0], second[0])
+        self.assertEqual(worker.step(NOW).task_id, first[0])
+        task, _, _, body = self.sql.rows[0]
+        self.sql.rows[0] = task, "ready_for_human", None, body
+        second_run = worker.step(NOW)
+        self.assertEqual(second_run.transition, "prepared", second_run)
+        self.assertEqual(second_run.task_id, second[0])
+        packets = [row[2] for row in self.store.calls if row[0] == "start"]
+        self.assertEqual(len(packets), 2)
+        for packet, expected in zip(packets, self.runner.issues, strict=True):
+            text = expected["title"] + "\n\n" + expected["body"]
+            issue = packet_scope.verify_packet(packet, text)
+            self.assertEqual(issue.number, expected["number"])
+            self.assertEqual(packet.capability_policy.allowed_paths, tuple(sorted(issue.plan.files)))
+        with self.assertRaises(WorkflowRejected):
+            packet_scope.verify_packet(packets[1], fixture_issue.PROMPT.decode())
+        self.assertEqual(self.profile.selection.capability_policy.allowed_paths, ())
+        self.assertEqual(self.profile.checks, ())
+        # A previously unavailable older pin cannot displace an active lease.
+        self.sql.rows[0] = first
+        lease = second_run.grant.lease
+        self.assertEqual(self.store.workflow_context(lease)["number"], 963)
+
+    def test_private_context_substitution_blocks_a_verified_task(self):
+        worker = self.compose()
+        self.runner.invoke(0, scheduled=True)
+        with closing(sqlite3.connect(self.runner.state)) as db:
+            row = db.execute("SELECT event_id, digest, context FROM issue_admission").fetchone()
+            for change in ({"event_id": 12}, {"digest": "a" * 64}, {"body": fixture_issue.OTHER_BODY},
+                           {"governance_evidence_digest": "0" * 64}):
+                with self.subTest(change=tuple(change)), db:
+                    data = json.loads(row[2])
+                    if "body" in change:
+                        data["body"] = change["body"]
+                    if "governance_evidence_digest" in change:
+                        data["context"]["governance"].update(change)
+                    db.execute("UPDATE issue_admission SET event_id=?,digest=?,context=?",
+                               (change.get("event_id", row[0]), change.get("digest", row[1]), json.dumps(data)))
+                self.assertEqual(worker.step(NOW).transition, "idle")
+        self.assertEqual(self.sql.lease_count, 0)
+
     def test_recheck_actor_after_task_lock_and_before_grant(self):
         worker = self.compose()
-        self.runner.invoke(0)
+        self.runner.invoke(0, scheduled=True)
         execute = self.sql.execute
 
         def lock(sql, params=()):
@@ -297,7 +354,7 @@ class PacketBindingTests(unittest.TestCase):
 
     def test_operator_access_and_packet_claim_required(self):
         worker = self.compose()
-        self.runner.invoke(0)
+        self.runner.invoke(0, scheduled=True)
         with patch.object(self.store, "claim", return_value=None) as select:
             self.assertIsNone(worker.service.claim(owner=worker.actor.actor_id, role=RunRole.WRITER,
                                                    repositories=(REPO,), lease_seconds=300,
@@ -314,7 +371,7 @@ class PacketBindingTests(unittest.TestCase):
         from getzilla_factory.state import classify_retry
 
         worker = self.compose()
-        self.runner.invoke(0)
+        self.runner.invoke(0, scheduled=True)
         execute = self.sql.execute
 
         def busy(sql, params=()):
@@ -329,7 +386,7 @@ class PacketBindingTests(unittest.TestCase):
 
     def test_competing_steps_cannot_prepare_twice(self):
         workers = self.compose(), self.compose()
-        self.runner.invoke(0)
+        self.runner.invoke(0, scheduled=True)
         together = Barrier(2)
         def claim(worker):
             together.wait(timeout=10)
@@ -353,7 +410,7 @@ class PacketBindingTests(unittest.TestCase):
 
     def test_superseded_request_fails_before_lease_or_capacity(self):
         worker = self.compose()
-        self.runner.invoke(0)
+        self.runner.invoke(0, scheduled=True)
         original = self.store.claim
 
         def supersede(*args, **kwargs):
@@ -368,9 +425,9 @@ class PacketBindingTests(unittest.TestCase):
 
     def test_revalidate_on_claim_and_never_fall_back_to_old_generation(self):
         worker = self.compose()
-        self.runner.invoke(0)
+        self.runner.invoke(0, scheduled=True)
         boundary = self.store.workflow_boundary
-        candidate = boundary.candidate(self.sql, packet_scope.NODE.node_key)
+        candidate = boundary.candidate(self.sql, fixture_issue.NODE.node_key)
         for key, value in (("allowed", False), ("available", False), ("issuer", "other"),
                            ("kind", "worker"), ("kind", None), ("expired", True), ("now", NOW + timedelta(days=500))):
             with patch.object(self.sql, key, value), self.assertRaises(WorkflowRejected):
@@ -382,5 +439,5 @@ class PacketBindingTests(unittest.TestCase):
             self.assertEqual(self.compose().step(NOW).transition, "idle")
         self.compose()
         self.sql.rows.append((candidate.factory_task_id, "cancelled", None, self.sql.body))
-        self.assertEqual(worker.step(NOW).reason, "packet-inactive")
+        self.assertEqual(worker.step(NOW).reason, "packet-unavailable")
         self.assertEqual(self.sql.lease_count, 0)

@@ -30,6 +30,14 @@ _ORIGIN = re.compile(r'(?:https://github\.com/|git@github\.com:)Dimkox/Getzilla(
 MAX_CHECKOUT_ENTRIES = 250000
 
 
+def planning_digest(projection, base):
+    facts = dict(planning=PLANNING_MARKER, exact_base_sha=base, source_digest=projection.source_digest,
+                 plan=asdict(projection.plan))
+    if projection.owner_label is not None:
+        facts.update(packet_version=2, owner_label=projection.owner_label)
+    return canonical_digest(facts)
+
+
 def _refused(message: str) -> IssueRejected:
     return IssueRejected(message)
 
@@ -229,9 +237,7 @@ class RepositoryIntakeContextSource:
                 architecture_digest=evidence_document['architecture_digest'],
                 architecture_evidence_digest=evidence_document['architecture_evidence_digest'],
                 exact_base_sha=exact_base_sha, exact_head_sha=exact_base_sha)
-            spec_digest = canonical_digest({
-                'planning': PLANNING_MARKER, 'exact_base_sha': exact_base_sha,
-                'source_digest': projection.source_digest, 'plan': asdict(projection.plan)})
+            spec_digest = planning_digest(projection, exact_base_sha)
         except IssueRejected:
             raise
         except Exception as exc:  # any failure of a trusted component is a refusal, never a partial context

@@ -321,6 +321,9 @@ class ApiTests(unittest.TestCase):
         self.assertEqual(self.client.post("/v1/tasks", headers=self.auth, json=body).status_code, 403)
         self.assertEqual(self.service.calls, [])
         body["source_id"] = "dimkox/getzilla/issues/858"
+        self.assertEqual(self.client.post("/v1/tasks", headers=self.auth, json=body).status_code, 403)
+        self.assertEqual(self.service.calls, [])
+        body["source_type"] = "api"
         self.assertEqual(self.client.post("/v1/tasks", headers=self.auth, json=body).status_code, 201)
 
     def test_malformed_acceptance_ids_return_422_before_admission(self):

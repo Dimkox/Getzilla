@@ -40,12 +40,10 @@ def install_profile(source, destination):
                     native_version="1.0.0", native_digest=digest)
     # A template cannot grant files. Only a separate approved task can supply them.
     selection["capability_policy"]["allowed_paths"] = []
-    prompt = packet_scope.PROMPT
+    prompt = packet_scope.TEMPLATE
     selection["prompt_template_digest"] = hashlib.sha256(prompt).hexdigest()
     prompt_file = destination.with_suffix(".prompt")
-    data.update(prompt_file=str(prompt_file), checks=[
-        ["/usr/bin/env", "PYTHONPATH=factory/src", "/usr/bin/python3", "-B", "-m", "unittest",
-         "factory.tests.test_landing_renderer"]])
+    data.update(prompt_file=str(prompt_file), checks=[])
     with tempfile.TemporaryDirectory(dir=destination.parent) as stage:
         candidate = Path(stage) / "candidate.json"
         trial_prompt = Path(stage) / "candidate.prompt"
@@ -65,4 +63,4 @@ def install_profile(source, destination):
 
 if __name__ == "__main__":
     root = Path("/etc/getzilla-factory")
-    install_profile(root / "worker-profile.json", root / "worker-profile-packet-v1.json")
+    install_profile(root / "worker-profile.json", root / "worker-profile-packet-v2.json")

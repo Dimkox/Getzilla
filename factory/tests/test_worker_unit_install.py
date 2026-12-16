@@ -205,14 +205,16 @@ class WorkerUnitInstallTests(unittest.TestCase):
         self.assertEqual(next(tool.iterdir()).read_bytes(), client.read_bytes())
         selector = self.boundary.parent / "99-packet-worker.conf"
         self.assertIn("EnvironmentFile=\n", selector.read_text())
-        self.assertIn("worker-profile-packet-v1.json", (self.units / "getzilla-packet.conf").read_text())
+        self.assertIn("worker-profile-packet-v2.json", (self.units / "getzilla-packet.conf").read_text())
         settings = (self.units / "getzilla-packet.conf").read_text().splitlines()
         self.assertIn("FACTORY_WORKER_REPOSITORY=Dimkox/Getzilla", settings)
         self.assertIn("FACTORY_PACKET_BASE=" + self.sha, settings)
         self.assertEqual(before, prototype.read_bytes())
         profile = selectors[-1]
         current = profile.read_bytes()
-        for previous in (current.splitlines(keepends=True)[0], current.replace(self.sha.encode(), b"b" * 40)):
+        legacy = current.replace(b"packet-v2", b"packet-v1")
+        for previous in (legacy.splitlines(keepends=True)[0], legacy.replace(self.sha.encode(), b"b" * 40),
+                         current.replace(self.sha.encode(), b"b" * 40)):
             profile.write_bytes(previous)
             systemctl.write_text("#!/bin/sh\nexit 1\n")
             self.assertNotEqual(stage("packet-worker").returncode, 0)

@@ -2323,7 +2323,7 @@ class PostgresFactoryStore:
             # A new base can replace failed packets only. Check every generation
             # under the source lock before the usual audited supersession.
             identity = (intake.repository_id, intake.source_type, intake.source_id)
-            if identity == ("Dimkox/Getzilla", "github_issue_projection", "dimkox/getzilla/issues/857"):
+            if identity[:2] == ("Dimkox/Getzilla", "github_issue_projection"):
                 cursor.execute(
                     """SELECT 1 FROM factory.tasks WHERE repository_id=%s AND source_type=%s AND source_id=%s
                        AND state NOT IN ('needs_human','dead','cancelled','superseded') LIMIT 1""",
@@ -2977,8 +2977,7 @@ class PostgresFactoryStore:
                 AND (%s::uuid IS NULL OR t.task_id=%s::uuid)
                 AND (%s OR NOT EXISTS (SELECT 1 FROM factory.accepted_intents wi
                     WHERE wi.intent_id=t.intent_id AND wi.source_id LIKE 'workflow:v1:%%'))
-                AND (%s OR (t.repository_id,t.source_type,t.source_id) <>
-                    ('Dimkox/Getzilla','github_issue_projection','dimkox/getzilla/issues/857'))
+                AND (%s OR (t.repository_id,t.source_type) <> ('Dimkox/Getzilla','github_issue_projection'))
                 AND t.deadline_at>clock_timestamp() AND NOT t.accounting_blocked
                 AND t.cost_reserved_micros=0 AND t.tokens_reserved=0 AND t.wall_reserved_seconds=0
                 AND NOT EXISTS (SELECT 1 FROM factory.budget_reservations b

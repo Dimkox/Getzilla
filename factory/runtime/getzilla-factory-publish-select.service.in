@@ -1,5 +1,5 @@
 [Unit]
-Description=Read the completed Factory packet for issue 857
+Description=Select completed Factory issue packets
 RefuseManualStart=yes
 
 [Service]
