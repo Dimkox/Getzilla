@@ -1,1 +1,1 @@
-2026-12-16T08:22Z docker-cleanup 0 8f035d34 Removed 0. Both 11584 test prefixes empty. Inventory GZDEV-258 11617
+2026-12-16T08:25Z scope 0 8f035d34 11615 package scoped, checked intake, worker and publication bindings
