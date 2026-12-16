@@ -1,1 +1,1 @@
-2026-12-16T08:41Z candidate 0 8533fe2f 370 offline tests passed. Round 1 for code, data and security in progress
+2026-12-16T08:45Z review-1 1 8533fe2f Queue can stall on a large issue or failed export. Tracking fixes in #900
