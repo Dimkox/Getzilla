@@ -401,6 +401,25 @@ else:
                 with self.subTest(field=field, bad=bad), self.assertRaises(ValueError):
                     packet_scope.checks(replace(fixture.NODE, **{field: bad}))
 
+    def test_protected_files_refuse_the_whole_packet_even_without_forbid(self):
+        from dataclasses import replace
+        from getzilla_factory import packet_scope
+        from getzilla_factory.workflow import WorkflowRejected
+
+        plan = replace(fixture.NODE, forbidden_files=())
+        paths = (
+            ".github/workflows/build.yml", "architecture/system.yaml", "trust-ci/src/policy.py",
+            ".getzilla/hooks/check.py", "factory/runtime/service.in", "scripts/gz_publish.py",
+            "factory/src/getzilla_factory/packet_client.py", "factory/src/getzilla_factory/packet_scope.py",
+            "factory/src/getzilla_factory/workspace.py", "factory/src/getzilla_factory/local_writer.py",
+            "factory/src/getzilla_factory/model_proxy.py", "src/security_policy.py", "src/m0_authority.py",
+        )
+        for path in paths:
+            with self.subTest(path=path), self.assertRaisesRegex(WorkflowRejected, "^packet-path-protected$"):
+                packet_scope.checks(replace(plan, files=(*plan.files, path)))
+        safe = ("architecture_notes.md", "factory/runtime_notes.py", "scripts/gzip.py", "tests/test_workspace.py")
+        self.assertEqual(packet_scope.checks(replace(plan, files=(*plan.files, *safe))), packet_scope.checks(plan))
+
     def test_only_a_verified_packet_can_bind_the_installed_template(self):
         from dataclasses import replace
         from contextlib import nullcontext

@@ -143,6 +143,8 @@ def identity(meta):
 def validate(repo, meta, issue):
     """Check objects without checking out or executing any part of the change."""
     identity(meta)
+    # Recheck the full grant at both offline export and operator bundle verification.
+    packet_scope.checks(issue.plan)
     base, head = meta["base"], meta["head"]
     require(all(meta[k] == v for k, v in binding(issue, base).items()), "issue mismatch")
     require(git(repo, "rev-list", "--parents", "-1", head).split() == [head.encode(), base.encode()],

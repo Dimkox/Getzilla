@@ -164,6 +164,36 @@ class PublicationTests(unittest.TestCase):
                 self.publish()
         self.remote.stage_objects.assert_not_called()
 
+    def test_export_and_operator_reject_protected_files_even_when_unchanged(self):
+        from dataclasses import replace
+        from factory.tests.test_github_intake import issue, event
+        from getzilla_factory.github_intake import _project
+
+        body = self.issue.body.replace("## FILES\n", "## FILES\nfactory/runtime/service.in\n")
+        source = issue(number=963, title=self.issue.plan.title, body=body)
+        owner = event(42, at=self.issue.owner_label[1])
+        protected = replace(_project("dimkox/getzilla", source), owner_label=self.issue.owner_label)
+        meta = dict(self.metadata, **export.binding(protected, self.base))
+        admission = protected, dict(exact_base_sha=self.base)
+        with patch.object(export.packet_scope, "read_admissions", return_value=(admission,)):
+            with self.assertRaisesRegex(ValueError, "^packet-path-protected$"):
+                export.export_result(self.repo, self.outbox, meta)
+        self.assertFalse(self.outbox.exists())
+        with patch.object(publish.api, "gh_api", side_effect=[[owner], source, [owner]]):
+            with self.assertRaisesRegex(ValueError, "^packet-path-protected$"):
+                publish.Operator().issue(963)
+
+        # A bundle created by an earlier release still needs the operator's check.
+        path = self.export() / "manifest.json"
+        path.write_bytes(json.dumps(dict(meta, files=self.files[:1])).encode())
+        self.remote.issue.return_value = protected
+        with self.assertRaisesRegex(ValueError, "^packet-path-protected$"):
+            self.publish()
+        self.remote.stage_objects.assert_not_called()
+        self.remote.create_ref.assert_not_called()
+        self.remote.open_pr.assert_not_called()
+        self.remote.request.assert_not_called()
+
     def test_issue_edited_after_stable_owner_label_refuses_before_writes(self):
         from factory.tests.test_github_intake import issue, event
         source = issue(number=963, title=self.issue.plan.title, body=self.issue.body,

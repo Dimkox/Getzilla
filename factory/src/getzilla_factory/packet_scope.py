@@ -17,6 +17,9 @@ LEDGER = Path("/var/lib/getzilla-factory-intake/admission.sqlite")
 TEMPLATE = b"Factory verified owner issue packet v2"
 TEMPLATE_DIGEST = hashlib.sha256(TEMPLATE).hexdigest()
 NODE_KEY = re.compile(r"factory-issue-([1-9][0-9]{0,18})")
+_PROTECTED_PREFIXES = (".github/", "architecture/", "trust-ci/", ".getzilla/", "factory/runtime/", "scripts/gz_")
+_PROTECTED_MODULES = frozenset({"packet_client.py", "packet_scope.py", "workspace.py", "local_writer.py",
+                               "model_proxy.py"})
 # A check is one literal unittest selector. Descriptive text can surround the
 # backticks as in #857. No issue-provided program, flags, or environment.
 _COMMAND = re.compile(
@@ -26,6 +29,13 @@ _COMMAND = re.compile(
 
 
 def checks(plan):
+    # FILES grants model access even when a file never appears in the diff.
+    for path in plan.files:
+        normalized = path.casefold()
+        name = normalized.rsplit("/", 1)[-1]
+        if (normalized.startswith(_PROTECTED_PREFIXES) or name in _PROTECTED_MODULES
+                or name.startswith(("security_", "m0_"))):
+            raise WorkflowRejected("packet-path-protected")
     packet_client.validate_names(_path_list(sorted(plan.files)))
     commands = []
     for section in (plan.red_check, plan.green_check):
