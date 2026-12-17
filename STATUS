@@ -70,3 +70,4 @@
 2026-12-17T22:54Z issue 0 #918 Planner ignores a FORBID path without a directory (2)
 2026-12-17T22:55Z refused 913 invalid_edits attempt 1, second issue #918
 2026-12-17T22:55Z label 0 #918 factory second generation of 913
+2026-12-17T22:58Z merged 0 PR#917 5851546 Claude GZDEV-265 11690 approved on 8aa88173, automerge 22:52Z
