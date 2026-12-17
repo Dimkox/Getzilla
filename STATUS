@@ -20,3 +20,4 @@
 2026-12-17T16:00Z ask 0 42e9eddead8d6ae97245dc29405673954b528820 linux красный: test_economics_protected_reader, не T21. перезапуск задания?
 2026-12-17T16:17Z rerun 0 PR#904 42e9eddead8d6ae97245dc29405673954b528820 перезапуск только linux-core-tests (2), attempt 2, по GZDEV-400 11651 (1 из 2)
 2026-12-17T16:40Z deploy 0 5d6567432e93f8c17f4cfaa97149e328dd48ba59 выкладка 11552 п. 1–4 по GZDEV-400 11646: ready 200, NRestarts 0, п. 6 ждёт
+2026-12-17T16:54Z stable 0 5d6567432e93f8c17f4cfaa97149e328dd48ba59 воркер 834 с без перезапуска, NRestarts 0; intake и export: код 0
