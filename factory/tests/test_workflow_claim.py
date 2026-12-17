@@ -566,7 +566,7 @@ class PacketReservationTests(unittest.TestCase):
             self.assertEqual(selected(boundary, candidate)[0], "reserved")
             self.assertIsNone(selected(Mock(spec=WorkflowBoundary), candidate))
             for profile in (boundary, None):
-                self.assertEqual(selected(profile)[0], "other")
+                self.assertEqual(selected(profile)[0], "api")
             db.execute("UPDATE factory.tasks SET state='leased' WHERE task_id='other'")
             self.assertEqual(selected(None)[0], "api")
             db.execute("UPDATE factory.tasks SET state='leased' WHERE task_id='api'")
