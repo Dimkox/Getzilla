@@ -135,7 +135,11 @@ def apply(task, names, *, root):
             or packet["capability_policy"]["allowed_paths"] != names):
         raise Refusal("scope_mismatch")
     paths = files(root, names)
-    if sum(path.stat().st_size for path in paths.values()) > LIMIT:
+    try:
+        too_large = sum(path.stat().st_size for path in paths.values()) > LIMIT
+    except OSError:
+        raise Refusal("packet_file_unavailable") from None
+    if too_large:
         raise Refusal("packet_too_large")
     try:
         sources = {key: path.read_bytes().decode("utf-8") for key, path in paths.items()}

@@ -173,6 +173,27 @@ class PacketClientTests(unittest.TestCase):
         self.assertEqual(stderr.getvalue(), "request_too_large\n")
         self.assertEqual((self.tree / "answer.py").read_bytes(), b"value = 1\n")
 
+    def test_file_lost_after_validation_is_packet_file_unavailable(self):
+        import io
+        import sys
+        real_stat = Path.stat
+
+        def lost_after_check(path, *args, **kwargs):
+            # files() checks the file through lstat(); the size sum of apply() uses stat().
+            if kwargs.get("follow_symlinks") is False:
+                return real_stat(path, *args, **kwargs)
+            raise FileNotFoundError("gone")
+
+        with patch.object(Path, "stat", lost_after_check), \
+                patch.object(sys, "argv", ["client", packet_client.PROXY, *self.paths]), \
+                patch.object(Path, "cwd", return_value=self.tree), \
+                patch.object(sys, "stdin", io.StringIO(json.dumps(self.task))), \
+                patch.object(sys, "stderr", io.StringIO()) as stderr, \
+                patch.object(packet_client, "request") as request:
+            self.assertEqual(packet_client.main(), 1)
+            request.assert_not_called()
+        self.assertEqual(stderr.getvalue(), "packet_file_unavailable\n")
+
     def test_every_refusal_code_crosses_the_writer_boundary(self):
         from getzilla_factory import local_writer
         self.assertEqual(set(local_writer._PACKET_REFUSALS.values()), set(packet_client.REFUSAL_CODES))
