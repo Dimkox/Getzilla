@@ -166,7 +166,7 @@ def load_worker_profile(path: Path) -> WorkerProfile:
         if (model is None or model.client_id != packet_client.CLIENT or provider.adapter_id != packet_client.CLIENT
                 or model.model_id != packet_client.MODEL or provider.model_id != packet_client.MODEL
                 or provider.adapter_digest != digest or provider.native_digest != digest
-                or selection.prompt_template_digest != packet_scope.PROMPT_DIGEST
+                or selection.prompt_template_digest != packet_scope.TEMPLATE_DIGEST or data["checks"] != []
                 or selection.capability_policy.allowed_paths or roles != ("writer",)):
             raise LauncherError("worker_packet_template_invalid")
     # The conformance states exactly the profile that the operator holds; nothing is observed at run time.
@@ -192,7 +192,7 @@ def load_worker_profile(path: Path) -> WorkerProfile:
         raise LauncherError("worker_checks_invalid")
     checks = tuple(_argv(check, "worker_checks_invalid") for check in checks_raw)
     if "writer" in roles:
-        if not checks:
+        if not checks and provider.adapter_id != packet_client.CLIENT:
             raise LauncherError("worker_checks_required")
         if model is not None:
             # The client command of the model replaces the writer command: a profile that holds both
@@ -723,7 +723,10 @@ class LocalWriterDispatch:
         try:
             with _Pulse(renew, renewal_seconds(lease, self.pulse_seconds), stop=stop) as pulse:
                 writer = self.writer_port(self.profile, self.confine)
-                result = writer.run(packet, self.profile.prompt, stop=stop, parent_results=parents)
+                prompt = self.profile.prompt
+                if packet.provider.adapter_id == packet_client.CLIENT:
+                    prompt = packet_scope.prompt(packet_scope.verify_packet(packet))
+                result = writer.run(packet, prompt, stop=stop, parent_results=parents)
         except Exception:
             if stop.triggered:
                 # A stopped writer keeps its worktree: the janitor moves the run to quarantine, and

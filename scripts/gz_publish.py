@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
-"""Publish a verified Factory #857 bundle using the operator's GitHub and Jira access."""
+"""Publish a verified Factory issue bundle using the operator's GitHub and Jira access."""
 
 import base64
+from dataclasses import replace
 from datetime import datetime
 import json
 import os
@@ -39,7 +40,7 @@ def read_file(directory, name, maximum):
         return data
 
 
-def verify(repo, bundle, manifest):
+def verify(repo, bundle, manifest, issue):
     ref = export.identity(manifest)
     base, head = manifest["base"], manifest["head"]
     git(repo, "merge-base", "--is-ancestor", base, "refs/remotes/origin/main")
@@ -48,7 +49,7 @@ def verify(repo, bundle, manifest):
             "unexpected bundle ref")
     git(repo, "fetch", "--no-tags", "--no-auto-maintenance", "--no-write-fetch-head",
         "--no-recurse-submodules", str(bundle), ref)
-    require(export.validate(repo, manifest) == manifest["files"], "manifest mismatch")
+    require(export.validate(repo, manifest, issue) == manifest["files"], "manifest mismatch")
 
 
 def _commit(repo, manifest):
@@ -72,6 +73,30 @@ def _commit(repo, manifest):
 
 class Operator:
     """Never update a ref. The GitHub create-ref API also rejects a concurrent creator."""
+
+    def issue(self, number):
+        """Check the owner, live issue and label independently of the worker outbox."""
+        from getzilla_factory.github_intake import _project, owner_label, _github_time
+
+        path = GITHUB + f"issues/{number}"
+
+        def events():
+            for page in range(1, 11):
+                records = api.gh_api(path + f"/events?per_page=100&page={page}")
+                require(isinstance(records, list) and len(records) <= 100, "bad event page")
+                yield from records
+                if len(records) < 100:
+                    return
+            raise ValueError("incomplete event history")
+
+        label = owner_label(events())
+        raw = api.gh_api(path)
+        issue = _project(REPOSITORY.lower(), raw)
+        require(issue and issue.number == number and _github_time(raw["updated_at"]) <= label.created_at,
+                "issue unavailable or changed")
+        require(owner_label(events()) == label, "owner label changed")
+        export.packet_scope.checks(issue.plan)
+        return replace(issue, owner_label=(label.id, label.created_at))
 
     def clone(self, path):
         git(path.parent, "clone", "--no-checkout", "--no-tags", "--single-branch", "--branch", "main",
@@ -141,15 +166,24 @@ def deliver(repo, manifest, journal, entry, remote):
         entry.update(stage=stage, number=number)
         export.save(journal, entry)
 
+    def unchanged():
+        # The request and its owner label are read again before each write: an issue edited,
+        # or a label removed and set again, after the work started is not published.
+        current = remote.issue(manifest["issue"])
+        require(all(manifest[key] == value for key, value in export.binding(current, manifest["base"]).items()),
+                "issue-changed")
+
     run, head = manifest["run_id"], manifest["head"]
-    branch = "factory/857-" + run[:8]
-    title = f"Factory #857 task {manifest['task_id']} run {run} base {manifest['base']} model {manifest['model']}"
-    body = title + "\n\nReview the generated landing section names."
+    issue = manifest["issue"]
+    branch = f"factory/{issue}-" + run[:8]
+    title = f"Factory #{issue} task {manifest['task_id']} run {run} base {manifest['base']} model {manifest['model']}"
+    body = title + f"\n\nReview the changes for #{issue} at {head}."
     if entry["stage"] in ("new", "staging"):
         require(remote.branch(branch) is None and remote.pr(branch) is None, "branch or pull already exists")
         record("staging")
         remote.stage_objects(repo, manifest)
         require(remote.branch(branch) is None, "branch already exists")
+        unchanged()
         record("creating_ref")
         remote.create_ref(branch, head)
         record("ref_created")
@@ -158,6 +192,7 @@ def deliver(repo, manifest, journal, entry, remote):
         record("ref_created")
     if entry["stage"] == "ref_created":
         require(remote.branch(branch) == head, "branch changed")
+        unchanged()
         record("opening_pr")
         record("pr_open", remote.open_pr(branch, title, body))
     if entry["stage"] == "opening_pr":
@@ -189,28 +224,40 @@ def publish(outbox, state, remote):
     try:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         require(outbox.resolve() == outbox and outbox.stat().st_uid == WORKER_UID, "unexpected outbox")
+        refused = False
         for folder in sorted(outbox.iterdir()):
             directory = os.open(folder, os.O_DIRECTORY | os.O_NOFOLLOW)
             try:
-                meta = json.loads(read_file(directory, "manifest.json", 4096), object_pairs_hook=api.unique_object)
-                export.identity(meta)
+                meta = json.loads(read_file(directory, "manifest.json", export.MAX_MANIFEST),
+                                  object_pairs_hook=api.unique_object)
                 require(meta["run_id"] == folder.name, "wrong run directory")
                 journal = state / (folder.name + ".json")
                 entry = json.loads(journal.read_bytes()) if journal.exists() else dict(stage="new", manifest=meta)
-                require(entry["manifest"] == meta, "manifest changed")
+                require(json.dumps(entry["manifest"], sort_keys=True) == json.dumps(meta, sort_keys=True),
+                        "manifest changed")
                 if entry["stage"] == "reviewed":
                     continue
+                export.identity(meta)
                 data = read_file(directory, "change.bundle", 4 * export.MAX_OUTPUT)
             finally:
                 os.close(directory)
+            # Revocation of one issue must not stall unrelated runs. Only
+            # isolate read-side refusals. Uncertain writes still stop here.
+            try:
+                issue = remote.issue(meta["issue"])
+                require(all(meta[k] == v for k, v in export.binding(issue, meta["base"]).items()), "issue changed")
+            except (ValueError, RuntimeError):
+                refused = True
+                continue
             with tempfile.TemporaryDirectory(dir=state) as temp:
                 root = Path(temp)
                 bundle, repo = root / "change.bundle", root / "repo"
                 bundle.write_bytes(data)
                 bundle.chmod(0o400)
                 remote.clone(repo)
-                verify(repo, bundle, meta)
+                verify(repo, bundle, meta, issue)
                 deliver(repo, meta, journal, entry, remote)
+        require(not refused, "one or more issues refused")
     finally:
         os.close(lock)
 
@@ -219,5 +266,5 @@ if __name__ == "__main__":
     try:
         publish(export.OUTBOX, Path.home() / ".local/state/gz-publish", Operator())
     except Exception as exc:
-        print("Factory #857 publication failed", type(exc).__name__, file=sys.stderr)
+        print("Factory publication failed", type(exc).__name__, file=sys.stderr)
         raise SystemExit(1) from None

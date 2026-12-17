@@ -22,7 +22,7 @@ from typing import TYPE_CHECKING
 from ._payload_engine import PayloadError, redact
 from .contracts import canonical_digest
 from .execution_contracts import TaskPacketV1
-from .packet_client import REFUSAL_CODES
+from .packet_client import CLIENT as PACKET_CLIENT, REFUSAL_CODES
 from .workspace import WorkspaceSnapshotV1
 
 if TYPE_CHECKING:
@@ -246,6 +246,36 @@ class LocalWriter:
             result['stop_reason'] = stop_reason
         return result
 
+    def _check(self, index, command, workspace, run, packet, deadline, stop):
+        phase = "check-" + str(index)
+        if packet.provider.adapter_id != PACKET_CLIENT:
+            result = self._process(command, workspace, run, phase, packet, deadline, stop)
+            return result, result["status"] == "completed" and result["returncode"] == 0
+
+        # The sandbox can edit only individual regular files. Keep the candidate
+        # implementation in the detached index while RED sees the exact base
+        # implementation and the candidate tests. Restore it even on timeout.
+        implementation = [name for name in packet.capability_policy.allowed_paths
+                          if not (Path(name).name.startswith("test_") and name.endswith(".py"))]
+        red = index == 0
+        if red and implementation:
+            self._git(workspace, "--literal-pathspecs", "add", "--", *implementation)
+            self._git(workspace, "--literal-pathspecs", "restore", "--source=" + packet.authority.exact_base_sha,
+                      "--worktree", "--", *implementation)
+        try:
+            result = self._process(command, workspace, run, phase, packet, deadline, stop)
+        finally:
+            if red and implementation:
+                self._git(workspace, "--literal-pathspecs", "restore", "--worktree", "--", *implementation)
+        result["expectation"] = "assertion_failure" if red else "pass"
+        if result["status"] != "completed" or result["returncode"] != (1 if red else 0):
+            return result, False
+        # A loader error, empty suite or process failure cannot count as RED.
+        log = (run / result["log"]).read_bytes()
+        summary = rb"FAILED \(failures=[1-9][0-9]*\)" if red else rb"OK"
+        observed = re.search(rb"\nRan [1-9][0-9]* tests? in [0-9.]+s\n\n" + summary + rb"\n?\Z", log)
+        return result, observed is not None and (not red or b"\nFAIL: " in log)
+
     @staticmethod
     def _check_failure(run: Path, index: int, command: tuple, invocation: dict) -> dict:
         """The exact failure of one check: the command, its return code and a masked tail of its log.
@@ -347,12 +377,12 @@ class LocalWriter:
             elif invocation['returncode'] == 0 and invocation['status'] == 'completed':
                 status = 'checks_passed'
                 for index, command in enumerate(self.checks):
-                    result = self._process(command, workspace, run, 'check-' + str(index), packet, deadline, stop)
+                    result, passed = self._check(index, command, workspace, run, packet, deadline, stop)
                     checks.append(result)
                     if result['status'] == 'stopped':
                         status = 'stopped'
                         break
-                    if result['returncode'] != 0 or result['status'] != 'completed':
+                    if not passed:
                         status = 'checks_failed'
                         failure = self._check_failure(run, index, command, result)
                         result['failure'] = failure

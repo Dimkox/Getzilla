@@ -22,18 +22,23 @@ class Refusal(ValueError):
     """A fixed reason that can cross the packet sandbox boundary."""
 
 
-def files(root, paths):
+def validate_names(paths):
     if not paths or len(paths) > 64 or list(paths) != sorted(set(paths)):
         raise ValueError("invalid packet paths")
-    result = {}
     for name in paths:
-        path = root / name
         if (not name or Path(name).is_absolute() or str(Path(name)) != name
-                or path.suffix.lower() in {".pem", ".key", ".p12", ".pfx", ".env"}
+                or Path(name).suffix.lower() in {".pem", ".key", ".p12", ".pfx", ".env"}
                 or any(part in {"..", ".git", ".env", ".ssh", ".gnupg", ".aws", ".netrc", ".kube",
                                 "credentials", "secrets", "id_rsa", "id_ed25519", "id_ecdsa"}
                        or part.startswith(".env.") for part in Path(name.lower()).parts)):
             raise ValueError("invalid packet path")
+
+
+def files(root, paths):
+    validate_names(paths)
+    result = {}
+    for name in paths:
+        path = root / name
         try:
             info = path.lstat()
             if (not stat.S_ISREG(info.st_mode) or info.st_nlink != 1

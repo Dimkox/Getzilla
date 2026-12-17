@@ -15,12 +15,13 @@ from unittest.mock import Mock, patch
 ROOT = Path(__file__).resolve().parents[1]
 if sys.platform == "linux":
     sys.path.insert(0, str(ROOT / "factory" / "src"))
+    from factory.tests import packet_fixture as fixture
     from scripts import getzilla_factory_publish as export, gz_publish as publish
 
 TASK = "a0000000-0000-4000-8000-000000000001"
 RUN = "b1111111-0000-4000-8000-000000000002"
 MODEL = "nvidia/nemotron-3.5-super-vl:free"
-BRANCH = "factory/857-b1111111"
+BRANCH = "factory/963-b1111111"
 
 
 @unittest.skipUnless(sys.platform == "linux", "The publisher runs on Linux")
@@ -36,7 +37,9 @@ class PublicationTests(unittest.TestCase):
         self.git("init", "--initial-branch=main", "-q")
         self.git("config", "user.name", "Getzilla local writer")
         self.git("config", "user.email", "local-writer@example.invalid")
-        self.files = sorted(export.packet_scope.NODE.files)
+        self.issue = export.packet_scope.projection_for(963, "Another issue", fixture.OTHER_BODY, 42,
+                                                       "2026-12-10T17:43:20Z")
+        self.files = sorted(self.issue.plan.files)
         self.path = self.repo / self.files[0]
         for name in self.files + ["other.txt"]:
             path = self.repo / name
@@ -48,7 +51,13 @@ class PublicationTests(unittest.TestCase):
         self.metadata = dict(task_id=TASK, run_id=RUN, model=MODEL, base=self.base, head=self.commit(),
                              max_output_bytes=100000)
         self.metadata["diff_sha256"] = self.digest()
+        self.metadata.update(issue=963, event_id=42, labeled_at=self.issue.owner_label[1],
+                             source_digest=self.issue.source_digest,
+                             spec_digest=export.packet_scope.expected(self.base, self.issue)["spec_digest"])
+        self.admission = self.issue, dict(exact_base_sha=self.base, spec_digest=self.metadata["spec_digest"])
+        self.enterContext(patch.object(export.packet_scope, "read_admissions", return_value=(self.admission,)))
         self.remote = Mock(spec=publish.Operator)
+        self.remote.issue.return_value = self.issue
         self.remote.clone.side_effect = self.clone
         self.remote.branch.return_value = None
         self.remote.create_ref.side_effect = self.create_ref
@@ -106,11 +115,160 @@ class PublicationTests(unittest.TestCase):
         self.remote.open_pr.assert_called_once()
         self.assertIn(BRANCH, self.remote.open_pr.call_args.args)
         for text in self.remote.open_pr.call_args.args[-2:]:
-            for value in ("#857", TASK, RUN, self.base, MODEL):
+            for value in ("#963", TASK, RUN, self.base, MODEL):
                 self.assertIn(value, text)
             self.assertNotIn("closes", text.lower())
         self.remote.request.assert_called_once_with("Готово к ревью Claude: PR #31, SHA: " + self.metadata["head"])
         self.assertEqual(self.state.stat().st_mode & 0o777, 0o700)
+
+    def test_reviewed_historical_manifest_skipped_before_loading_new_format(self):
+        old = "c1111111-0000-4000-8000-000000000003"
+        folder = self.outbox / old
+        folder.mkdir(parents=True)
+        self.state.mkdir(mode=0o700)
+        meta = {k: v for k, v in self.metadata.items()
+                if k not in {"issue", "event_id", "labeled_at", "spec_digest", "source_digest"}}
+        meta.update(run_id=old, files=sorted(fixture.NODE.files))
+        path = folder / "manifest.json"
+        path.write_bytes(json.dumps(meta).encode())
+        path.chmod(0o644)
+        journal = self.state / (old + ".json")
+        before = json.dumps(dict(stage="reviewed", number=29, manifest=meta)).encode()
+        journal.write_bytes(before)
+        self.export()
+        self.publish()
+        self.remote.open_pr.assert_called_once()
+        self.assertEqual(journal.read_bytes(), before)
+        path.write_bytes(json.dumps(dict(meta, model="other/test:free")).encode())
+        with self.assertRaisesRegex(ValueError, "manifest changed"):
+            self.publish()
+        self.remote.open_pr.assert_called_once()
+
+    def test_operator_rechecks_owner_event_and_issue_source_before_upload(self):
+        from dataclasses import replace
+        from factory.tests.test_github_intake import issue, event
+        source = issue(number=963, title=self.issue.plan.title, body=self.issue.body)
+        owner = event(42, at=self.issue.owner_label[1])
+        operator = publish.Operator()
+        with patch.object(publish.api, "gh_api", side_effect=[[owner], source, [owner]]):
+            self.assertEqual(operator.issue(963), self.issue)
+        for invalid in ([[owner], dict(source, state="closed")], [[event(login="other")]],
+                        [[owner], source, [event(43)]], [[owner], dict(source, number=12)]):
+            with patch.object(publish.api, "gh_api", side_effect=invalid), self.assertRaises((ValueError, RuntimeError)):
+                operator.issue(963)
+        self.export()
+        for other in (replace(self.issue, owner_label=(43, self.issue.owner_label[1])),
+                      replace(self.issue, source_digest="0" * 64)):
+            self.remote.issue.return_value = other
+            with self.assertRaises(ValueError):
+                self.publish()
+        self.remote.stage_objects.assert_not_called()
+
+    def test_export_and_operator_reject_protected_files_even_when_unchanged(self):
+        from dataclasses import replace
+        from factory.tests.test_github_intake import issue, event
+        from getzilla_factory.github_intake import _project
+
+        body = self.issue.body.replace("## FILES\n", "## FILES\nfactory/runtime/service.in\n")
+        source = issue(number=963, title=self.issue.plan.title, body=body)
+        owner = event(42, at=self.issue.owner_label[1])
+        protected = replace(_project("dimkox/getzilla", source), owner_label=self.issue.owner_label)
+        meta = dict(self.metadata, **export.binding(protected, self.base))
+        admission = protected, dict(exact_base_sha=self.base)
+        with patch.object(export.packet_scope, "read_admissions", return_value=(admission,)):
+            with self.assertRaisesRegex(ValueError, "^packet-path-protected$"):
+                export.export_result(self.repo, self.outbox, meta)
+        self.assertFalse(self.outbox.exists())
+        with patch.object(publish.api, "gh_api", side_effect=[[owner], source, [owner]]):
+            with self.assertRaisesRegex(ValueError, "^packet-path-protected$"):
+                publish.Operator().issue(963)
+
+        # A bundle created by an earlier release still needs the operator's check.
+        path = self.export() / "manifest.json"
+        path.write_bytes(json.dumps(dict(meta, files=self.files[:1])).encode())
+        self.remote.issue.return_value = protected
+        with self.assertRaisesRegex(ValueError, "^packet-path-protected$"):
+            self.publish()
+        self.remote.stage_objects.assert_not_called()
+        self.remote.create_ref.assert_not_called()
+        self.remote.open_pr.assert_not_called()
+        self.remote.request.assert_not_called()
+
+    def test_issue_edited_after_stable_owner_label_refuses_before_writes(self):
+        from factory.tests.test_github_intake import issue, event
+        source = issue(number=963, title=self.issue.plan.title, body=self.issue.body,
+                       updated_at="2026-12-10T17:43:21Z")
+        owner = event(42, at=self.issue.owner_label[1])
+        self.export()
+        self.remote.issue.side_effect = publish.Operator().issue
+        with patch.object(publish.api, "gh_api", side_effect=[[owner], source, [owner]]):
+            with self.assertRaisesRegex(ValueError, "issues refused"):
+                self.publish()
+        self.remote.stage_objects.assert_not_called()
+        self.remote.create_ref.assert_not_called()
+        self.remote.open_pr.assert_not_called()
+        self.remote.request.assert_not_called()
+
+    def test_issue_edited_after_the_first_check_is_not_published(self):
+        from dataclasses import replace
+        self.export()
+        edited = replace(self.issue, source_digest="0" * 64)
+        self.remote.issue.side_effect = [self.issue, edited]
+        with self.assertRaisesRegex(ValueError, "^issue-changed$"):
+            self.publish()
+        self.remote.create_ref.assert_not_called()
+        self.remote.open_pr.assert_not_called()
+        self.remote.request.assert_not_called()
+        # The ref exists already when the second read refuses: the pull request is not opened.
+        self.remote.issue.side_effect = [self.issue, self.issue, edited]
+        with self.assertRaisesRegex(ValueError, "^issue-changed$"):
+            self.publish()
+        self.remote.create_ref.assert_called_once()
+        self.remote.open_pr.assert_not_called()
+        self.remote.request.assert_not_called()
+        # A removed and set again owner label keeps the text: it is refused the same way.
+        relabeled = replace(self.issue, owner_label=(43, self.issue.owner_label[1]))
+        self.remote.issue.side_effect = [self.issue, relabeled]
+        with self.assertRaisesRegex(ValueError, "^issue-changed$"):
+            self.publish()
+        self.remote.create_ref.assert_called_once()
+        self.remote.issue.side_effect = [self.issue, relabeled]
+        with self.assertRaisesRegex(ValueError, "^issue-changed$"):
+            self.publish()
+        self.remote.request.assert_not_called()
+        # A repeated run with the same issue does not write anything twice.
+        self.remote.issue.side_effect = None
+        self.remote.issue.return_value = edited
+        with self.assertRaisesRegex(ValueError, "issues refused"):
+            self.publish()
+        self.remote.create_ref.assert_called_once()
+        self.remote.open_pr.assert_not_called()
+
+    def test_revoked_entry_does_not_block_an_independent_valid_entry(self):
+        stale = "a0000000-0000-4000-8000-000000000003"
+        folder = self.export()
+        stale_folder = self.outbox / stale
+        stale_folder.mkdir()
+        meta = json.loads((folder / "manifest.json").read_bytes())
+        meta.update(run_id=stale, issue=857)
+        path = stale_folder / "manifest.json"
+        path.write_bytes(json.dumps(meta).encode())
+        path.chmod(0o644)
+        bundle = stale_folder / "change.bundle"
+        bundle.write_bytes((folder / "change.bundle").read_bytes())
+        bundle.chmod(0o644)
+        self.remote.issue.side_effect = [ValueError("revoked"), self.issue, self.issue, self.issue]
+        with self.assertRaisesRegex(ValueError, "issue"):
+            self.publish()
+        self.remote.open_pr.assert_called_once()
+        self.assertIn(BRANCH, self.remote.open_pr.call_args.args)
+        self.assertFalse((self.state / (stale + ".json")).exists())
+
+    def test_oversized_manifest_fails_before_creating_an_outbox(self):
+        with patch.object(export, "validate", return_value=["x" * 100 for _ in range(64)]):
+            with self.assertRaisesRegex(ValueError, "manifest"):
+                self.export()
+        self.assertFalse(self.outbox.exists())
 
     def test_create_ref_reproduces_writer_commit_and_never_updates_a_ref(self):
         manifest = json.loads((self.export() / "manifest.json").read_bytes())
@@ -172,12 +330,12 @@ class PublicationTests(unittest.TestCase):
         db.create_function("current_setting", 1, lambda key: "on" if key == "transaction_read_only" else "off")
         db.create_function("execution_result_for_run", 2, lambda task, run: run)
         db.execute("""CREATE TABLE tasks AS SELECT ? task_id, 1 intent_id, 'Dimkox/Getzilla' repository_id,
-                   'github_issue_projection' source_type, 'dimkox/getzilla/issues/857' source_id,
+                   'github_issue_projection' source_type, 'dimkox/getzilla/issues/963' source_id,
                    2 generation, 'ready_for_human' state, 0 accounting_blocked, NULL current_run_id,
-                   'digest' packet_digest, 100000 output_limit_bytes""", (TASK,))
+                   'operator' intake_actor_kind, 'claw-operator' intake_actor_id, 'digest' packet_digest, 100000 output_limit_bytes""", (TASK,))
         db.execute("""CREATE TABLE accepted_intents AS SELECT intent_id, repository_id, source_id, source_type,
-                   ? source_digest, packet_digest intent_digest, ? exact_base_sha FROM tasks""",
-                   (export.packet_scope.SOURCE, self.base))
+                   ? source_digest, packet_digest intent_digest, ? exact_base_sha, ? spec_digest FROM tasks""",
+                   (self.issue.source_digest, self.base, self.metadata["spec_digest"]))
         db.execute("CREATE TABLE runs(task_id, run_id, role, state, released_at)")
         for role, state, released, eligible in (("writer", "completed", 1, True),
                                                 ("reviewer", "completed", 1, False),
@@ -191,35 +349,106 @@ class PublicationTests(unittest.TestCase):
     def test_select_requires_completed_packet_and_actual_free_model(self):
         cursor = Mock()
         cursor.fetchall.return_value = []
-        self.assertIsNone(export.selected(cursor))
+        self.assertEqual(export.selected(cursor), {"ready": [], "refused": False})
         sql, params = cursor.execute.call_args.args
         self.assertIn("current_setting('transaction_read_only')='on'", sql)
         self.assertIn("current_database()='factory_lab'", sql)
         self.assertIn("t.state='ready_for_human'", sql)
-        self.assertIn("dimkox/getzilla/issues/857", sql)
-        self.assertEqual(params, (export.packet_scope.SOURCE,))
-        row = (TASK, RUN, self.base, 100000, {})
+        self.assertEqual(params, ("dimkox/getzilla/issues/963", self.issue.source_digest,
+                                  self.base, self.metadata["spec_digest"]))
+        row = (TASK, RUN, self.base, 100000, "digest", {})
         cursor.fetchall.return_value = [row, row]
         with self.assertRaisesRegex(ValueError, "ambiguous"):
-            export.selected(cursor)
+            export._completed(cursor, *self.admission)
         cursor.fetchall.return_value = [row]
         result = Mock(task_id=TASK, run_id=RUN, m4_status="ready_for_human", terminal_stage="completed",
                       exact_head_sha=self.metadata["head"], terminal_proposal_digest="e" * 64)
         snapshot = Mock(input_head_sha=self.base, diff_digest=self.metadata["diff_sha256"])
-        packet = Mock(authority=Mock(exact_base_sha=self.base), limits=Mock(max_output_bytes=100000))
+        packet = Mock(authority=Mock(exact_base_sha=self.base), limits=Mock(max_output_bytes=100000),
+                      legacy_intent_digest="digest", task_id=TASK, run_id=RUN)
         with patch.object(export.PostgresFactoryStore, "_workspace_bundle", return_value=(result, snapshot, packet, None)), \
-                patch.object(export.packet_scope, "verify_packet") as verify:
+                patch.object(export.packet_scope, "verify_packet", return_value=self.issue) as verify:
             cursor.fetchone.return_value = (f"local writer checks passed (model={MODEL})",)
-            self.assertEqual(export.selected(cursor), self.metadata)
-            verify.assert_called_once_with(packet, export.packet_scope.PROMPT.decode())
+            self.assertEqual(export.selected(cursor), {"ready": [self.metadata], "refused": False})
+            verify.assert_called_once_with(packet, number=self.issue.number)
             self.assertEqual(cursor.execute.call_args.args[1], (TASK, RUN, result.terminal_proposal_digest))
             for summary in ("local writer checks passed", "local writer checks passed (model=vendor/paid)"):
                 cursor.fetchone.return_value = (summary,)
                 with self.assertRaisesRegex(ValueError, "actual free model missing"):
-                    export.selected(cursor)
+                    export._completed(cursor, *self.admission)
             result.terminal_stage = "failed"
             with self.assertRaisesRegex(ValueError, "result binding"):
-                export.selected(cursor)
+                export._completed(cursor, *self.admission)
+
+    def test_select_considers_the_latest_generation_for_each_admission(self):
+        other = export.packet_scope.projection_for(857, fixture.TITLE, fixture.BODY, *fixture.LABEL)
+        older = other, export.packet_scope.expected(self.base, other)
+        cursor = Mock()
+        cursor.fetchall.return_value = []
+        with patch.object(export.packet_scope, "read_admissions", return_value=(older, self.admission)):
+            self.assertEqual(export.selected(cursor), {"ready": [], "refused": False})
+        self.assertEqual([call.args[1][0] for call in cursor.execute.call_args_list],
+                         ["dimkox/getzilla/issues/857", "dimkox/getzilla/issues/963"])
+
+    def test_selector_reports_an_invalid_pin_and_queries_only_the_valid_issue(self):
+        def admissions(*, on_invalid):
+            on_invalid()
+            return (self.admission,)
+
+        cursor = Mock()
+        cursor.fetchall.return_value = []
+        with patch.object(export.packet_scope, "read_admissions", side_effect=admissions):
+            self.assertEqual(export.selected(cursor), {"ready": [], "refused": True})
+        cursor.execute.assert_called_once()
+        self.assertEqual(cursor.execute.call_args.args[1][0], "dimkox/getzilla/issues/963")
+
+    def test_select_refuses_one_invalid_result_and_exports_the_rest_on_replay(self):
+        from contextlib import nullcontext
+        other = export.packet_scope.projection_for(857, fixture.TITLE, fixture.BODY, *fixture.LABEL)
+        bad = other, export.packet_scope.expected(self.base, other)
+        ready = self.root / "ready.json"
+
+        def result(cursor, issue, context):
+            if issue == other:
+                raise ValueError("ambiguous result")
+            return self.metadata
+
+        with (patch.object(export, "READY", ready), patch.object(export, "OUTBOX", self.outbox),
+              patch.object(export, "REPO", self.repo), patch.object(export, "_completed", side_effect=result),
+              patch("scripts.getzilla_factory_intake.lab_transaction", return_value=nullcontext(Mock()))):
+            for order in ((bad, self.admission), (self.admission, bad)):
+                with patch.object(export.packet_scope, "read_admissions", return_value=order):
+                    self.assertEqual(export.main(["select"]), 0)
+                    self.assertNotEqual(export.main(["export"]), 0)
+                    self.assertTrue((self.outbox / RUN / "change.bundle").is_file())
+                    self.publish()
+            self.remote.open_pr.assert_called_once()
+            self.remote.request.assert_called_once()
+            with patch("scripts.getzilla_factory_intake.lab_transaction", side_effect=ConnectionError):
+                with self.assertRaises(ConnectionError):
+                    export.main(["select"])
+            with patch.object(export, "export_result") as attempt:
+                self.assertNotEqual(export.main(["export"]), 0)
+                attempt.assert_not_called()
+
+    def test_executable_or_missing_anchor_does_not_block_export_in_either_order_or_on_replay(self):
+        ready = self.root / "ready.json"
+        bad = dict(self.metadata, run_id="c1111111-0000-4000-8000-000000000003")
+        self.git("switch", "-q", "--detach", self.base)
+        self.path.chmod(0o755)
+        executable = dict(bad, run_id="d1111111-0000-4000-8000-000000000004", head=self.commit(),
+                          diff_sha256=self.digest())
+        self.git("update-ref", export.result_ref(TASK, RUN), self.metadata["head"])
+        self.git("update-ref", export.result_ref(TASK, executable["run_id"]), executable["head"])
+        with (patch.object(export, "READY", ready), patch.object(export, "OUTBOX", self.outbox),
+              patch.object(export, "REPO", self.repo)):
+            for order in ([bad, executable, self.metadata], [self.metadata, executable, bad]):
+                export.save(ready, {"ready": order, "refused": False})
+                self.assertNotEqual(export.main(["export"]), 0)
+                self.assertEqual(list(self.outbox.iterdir()), [self.outbox / RUN])
+                self.publish()
+            self.remote.open_pr.assert_called_once()
+            self.remote.request.assert_called_once()
 
     def test_wrong_parent_and_limit_fail_before_export(self):
         self.path.write_bytes(b"another edit")

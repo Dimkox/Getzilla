@@ -16,6 +16,10 @@ from getzilla_factory.github_intake_preparer import run_installed
 from getzilla_factory.github_transport import PublicGitHubTransport, read_public
 
 RELEASE_ROOT = Path("/opt/getzilla-factory")
+# The root-supervised retry operation was authorized for this exact historical
+# admission only. Never use this fingerprint to select new issues.
+_RETRY_PIN = (38921588843, "2026-12-10T17:43:20Z",
+              "0121f2f8901adc75ae4275e3dbdf0aadb318200f4ebc71fd1a6fcc22d862ea1e")
 
 
 def trusted():
@@ -77,7 +81,7 @@ def schedule_guard(policy):
     invocation = facts["InvocationID"]
     if (facts["ActiveState"] != "active" or facts["SubState"] != "running" or int(facts["MainPID"]) <= 0
             or facts["NeedDaemonReload"] != "no" or not re.fullmatch("[a-f0-9]{32}", invocation)
-            or facts["StatusText"] != f"Factory packet 857 {base} {invocation}"
+            or facts["StatusText"] != f"Factory packet v2 {base} {invocation}"
             or selector not in facts["DropInPaths"].split() or start <= 0
             or time.monotonic() - start / 1_000_000 <= 600):
         raise ValueError("stable packet worker required")
@@ -105,7 +109,6 @@ def scan_lock(path):
 
 
 def failed_packet_base():
-    from getzilla_factory import packet_scope
     with lab_transaction(consistent_read=True, connect_timeout=5, statement_timeout="5s") as cursor:
         cursor.execute(
             """SELECT t.state,i.exact_base_sha,i.source_digest FROM factory.tasks t
@@ -116,7 +119,7 @@ def failed_packet_base():
             (REPOSITORY, "github_issue_projection", "dimkox/getzilla/issues/857"))
         row = cursor.fetchone()
         if (not row or row[0] not in ("needs_human", "dead", "cancelled", "superseded")
-                or row[2] != packet_scope.SOURCE):
+                or row[2] != _RETRY_PIN[2]):
             raise ValueError("no failed packet")
         return row[1]
 
@@ -143,15 +146,16 @@ def backup_packet(path, original):
 
 
 def retry_packet(path, check):
-    from getzilla_factory import packet_scope
-    from getzilla_factory.github_intake import PACKET_LABEL
 
     with scan_lock(path) as db, db:
         db.execute("BEGIN IMMEDIATE")
         row = packet_row(db)
-        if not row or row[:3] != (*PACKET_LABEL, packet_scope.SOURCE) or not row[3]:
+        if not row or row[:3] != _RETRY_PIN or not row[3]:
             raise ValueError("missing packet admission")
-        if json.loads(row[3])["exact_base_sha"] != check():
+        saved = json.loads(row[3])
+        if "packet_version" in saved:
+            saved = saved["context"]
+        if saved["exact_base_sha"] != check():
             raise ValueError("different packet generation")
         backup = backup_packet(path, row)
         if db.execute("DELETE FROM issue_admission WHERE repository=? AND number=857",
@@ -206,18 +210,14 @@ def check_ledger(db, source, base, policy):
     from dataclasses import asdict
     from getzilla_factory import packet_scope
     from getzilla_factory.contracts import canonical_digest
-    from getzilla_factory.github_intake import GitHubIssueProjection, PACKET_LABEL
 
-    rows = db.execute("SELECT repository,number,event_id,labeled_at,digest,context FROM issue_admission LIMIT 2").fetchall()
-    if not rows:
-        return
-    projection = GitHubIssueProjection(REPOSITORY.lower(), 857, packet_scope.SOURCE, packet_scope.NODE)
-    if len(rows) != 1 or rows[0][:5] != (projection.repository, 857, *PACKET_LABEL, projection.source_digest):
-        raise ValueError("unexpected ledger record")
-    local = source._local_context(projection, base)
-    expected = dict(asdict(local), contract_version=1, repository_id=REPOSITORY, exact_base_sha=base)
-    if local.policy_digest != policy or canonical_digest(json.loads(rows[0][5])) != canonical_digest(expected):
-        raise ValueError("unexpected ledger context")
+    for issue, context in packet_scope.admissions(db):
+        if context["exact_base_sha"] != base:
+            continue
+        local = source._local_context(issue, base)
+        expected = dict(asdict(local), contract_version=1, repository_id=REPOSITORY, exact_base_sha=base)
+        if local.policy_digest != policy or canonical_digest(context) != canonical_digest(expected):
+            raise ValueError("unexpected ledger context")
 
 
 def scheduled_actors():
@@ -304,10 +304,12 @@ def main(*, clock=utcnow, scheduled=False, policy=None, source=None, actors=None
                 from getzilla_factory.github_intake import IssueRejected
                 from getzilla_factory.github_intake_context import _checkout
 
-                def validate(intake):
+                poller.packet_base = os.environ["FACTORY_PACKET_BASE"]
+
+                def validate(intake, issue):
                     base = os.environ["FACTORY_PACKET_BASE"]
                     fields = dict(intake.to_dict(), exact_head_sha=intake.governance.exact_head_sha)
-                    if (any(fields.get(key) != value for key, value in packet_scope.expected(base).items())
+                    if (any(fields.get(key) != value for key, value in packet_scope.expected(base, issue).items())
                             or intake.policy_digest != policy or intake.governance.exact_base_sha != base
                             or source.verified_base(REPOSITORY) != base):
                         raise IssueRejected("stale packet")

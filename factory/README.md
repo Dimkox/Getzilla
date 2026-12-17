@@ -75,13 +75,49 @@ A trusted Factory launcher can pass `worker_factory` to `getzilla_factory.server
 
 The local `run-worker` command accepts a worker supplied by a trusted Python launcher through `worker_process`. It refuses to start without that composition. Worker identity and provider selection come from the launcher. The command accepts no model or credential options. SIGINT and SIGTERM request shutdown.
 
-## Enable the hourly intake for issue 857
+## Prepare a Factory issue
+
+Create an issue in `Dimkox/Getzilla` as `Dimkox`. Apply the `factory` label
+as the same account after the last edit. Keep the issue open. Use the format
+of [#857](https://github.com/Dimkox/Getzilla/issues/857).
+
+- Give each acceptance criterion an ID such as `AC-001` under `## AC`.
+  Use up to 64 IDs. The worker keeps one copy of the complete specification.
+  Intake checks the prompt and scope limits before recording an issue.
+- Under `## FILES`, list one existing regular text file per line. Include
+  the test file. Keep the list within the packet size and file limits.
+- Under `## RED` and `## GREEN`, give one `python3 -m unittest` command
+  with a dotted test selector. You can prefix it with `PYTHONPATH=factory/src`.
+  Put the command in backticks if the section also includes instructions.
+  The worker uses literal arguments. Shell syntax and extra options fail.
+
+The worker runs the candidate `test_*.py` files against the original
+implementation. RED must report an assertion failure. It then restores
+the candidate and requires the named regression and GREEN suite to pass.
+Checks run in a read-only sandbox without the model socket.
+
+The private ledger keeps the title, body, owner label event and exact
+intake context. The v2 profile grants no files or checks. The worker binds
+each prompt and file list to its accepted task and the installed base.
+Legacy pins and pins for an older base prevent duplicate submissions.
+Use a new issue for new scope.
+
+The offline exporter selects completed runs for each issue. It reports
+invalid results after processing other eligible runs. A database failure
+stops selection and leaves the previous batch unavailable. The operator
+checks the live issue and its label again before publishing `factory/<issue>-<run prefix>`.
+A stale issue causes a failure after the operator processes other valid runs.
+Keep the private publication journal. A reviewed entry skips only the
+identical manifest. Reconcile uncertain branch, PR and review requests before retry.
+
+## Enable hourly issue intake
 
 Use the approved main commit for the release, the worker clone and the intake
 clone. Back up the release link, units and private admission ledger.
 Keep the timer disabled during installation.
 
 1. Use `gf_deploy.sh` to install the release, units and `packet-worker` profile.
+   The v2 profile leaves the previous profile and prompt intact for rollback.
    Restart the server and worker. Verify bubblewrap and the approved free model.
 2. Run `gf_deploy.sh intake SHA` as root. The installer creates the
    `getzilla-intake-sync` system account without login if absent. The sync
@@ -123,6 +159,9 @@ and ledger before restoring any backup after an interrupted retry.
 
 On failure, disable and stop the timer. Stop the intake and sync services.
 Run `gf_deploy.sh intake-off SHA` before restoring the previous release.
+Keep the v2 ledger and publication journal. Leave older consumers disabled
+if their readers cannot handle the new records. Use a compatible release
+to resume without losing duplicate protection.
 Preserve the ledger, checkout and sync account for reuse. If reverting to a
 release with the old ledger path, move the latest stopped database back as
 UID 994 after checking that no sidecars or conflicting ledger exist.
