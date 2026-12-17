@@ -40,3 +40,5 @@
 2026-12-17T20:35Z runner 0 PAUSE set: the interactive session drives #907 to #909; lift after the final report of GZDEV-258-11653
 2026-12-17T20:41Z pr 0 PR#910 348db53f4b778942faa63f460b49250af34b8d70 Factory PR for issue #907: planner keeps only AC identifiers, +21 -1 in the two packet files
 2026-12-17T20:41Z review 0 PR#910 348db53f4b778942faa63f460b49250af34b8d70
+2026-12-17T20:45Z fix 0 348db53f4b778942faa63f460b49250af34b8d70 #907: intake reject (updated_at>label 1s), метка переставлена, submitted 1
+2026-12-17T20:45Z review 0 PR#910 348db53f4b778942faa63f460b49250af34b8d70 Factory #907 planner AC-фильтр
