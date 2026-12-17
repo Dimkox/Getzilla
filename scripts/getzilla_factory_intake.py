@@ -20,6 +20,12 @@ RELEASE_ROOT = Path("/opt/getzilla-factory")
 # admission only. Never use this fingerprint to select new issues.
 _RETRY_PIN = (38921588843, "2026-12-10T17:43:20Z",
               "0121f2f8901adc75ae4275e3dbdf0aadb318200f4ebc71fd1a6fcc22d862ea1e")
+# The stage that refused a scheduled scan. The journal gets one code of this closed list and never data.
+SCHEDULE_STAGES = frozenset({
+    "settings_rejected", "ledger_unavailable", "checkout_unavailable", "base_invalid", "release_mismatch",
+    "sync_uid_rejected", "actors_unavailable", "context_unavailable", "governance_unavailable",
+    "main_changed", "ledger_context_mismatch", "scan_unavailable",
+})
 
 
 def trusted():
@@ -237,44 +243,63 @@ def scheduled_actors():
     return snapshot
 
 
+def schedule_refused(stage):
+    # A fixed code of the stage and nothing else: no exception text, path, connection string or GitHub body.
+    print(json.dumps({"error": "intake_schedule_unavailable",
+                      "stage": stage if stage in SCHEDULE_STAGES else "unknown"}))
+    return 2
+
+
 def scheduled(*, check=False):
     from getzilla_factory.contracts import HEX40
     from getzilla_factory.intake_clone import STATE, sync_uid
     from getzilla.governance import governance_digests, load_governance
+    stage = "settings_rejected"
     try:
         allowed = {"FACTORY_INTAKE_OWNER_UID", "FACTORY_INTAKE_LEDGER", "FACTORY_PACKET_BASE",
                    "FACTORY_ACTORS_FILE", "FACTORY_SOCKET_PATH", "FACTORY_DATABASE_URL"}
         if any(key.startswith("FACTORY_") and key not in allowed for key in os.environ):
             raise ValueError("unexpected Factory setting")
-        with scan_lock(Path(os.environ["FACTORY_INTAKE_LEDGER"])) as db, locked_clone(STATE) as checkout:
-            base = os.environ["FACTORY_PACKET_BASE"]
-            if not HEX40.fullmatch(base):
-                raise ValueError("invalid base")
-            root = RELEASE_ROOT
-            release = root / "releases" / base
-            if ((root / "current").resolve(strict=True) != release or release.resolve() != release
-                    or (release / "RELEASE_SHA").read_text(encoding='utf-8').strip() != base
-                    or not os.statvfs(checkout).f_flag & os.ST_RDONLY or checkout.resolve() != checkout):
-                raise ValueError("release or checkout mismatch")
-            owner = int(os.environ["FACTORY_INTAKE_OWNER_UID"])
-            if owner != sync_uid() or owner == os.geteuid():
-                raise ValueError("untrusted sync uid")
-            actors = scheduled_actors()
-            source = RepositoryIntakeContextSource(checkout, owner_uid=owner, fetch=read_main,
-                                                   read_git=read_git, trusted=trusted, clock=utcnow)
-            policy = governance_digests(load_governance(release / "repository"))["governance_digest"]
-            if source.verified_base(REPOSITORY) != base:
-                raise ValueError("main changed")
-            check_ledger(db, source, base, policy)
-            if check:
-                from getzilla_factory.github_intake_context import _checkout
-                _checkout(checkout, base, owner, read_git)
-                schedule_guard(policy)
-                return 0
-            return main(scheduled=True, policy=policy, source=source, actors=actors)
+        stage = "ledger_unavailable"
+        with scan_lock(Path(os.environ["FACTORY_INTAKE_LEDGER"])) as db:
+            stage = "checkout_unavailable"
+            with locked_clone(STATE) as checkout:
+                stage = "base_invalid"
+                base = os.environ["FACTORY_PACKET_BASE"]
+                if not HEX40.fullmatch(base):
+                    raise ValueError("invalid base")
+                stage = "release_mismatch"
+                root = RELEASE_ROOT
+                release = root / "releases" / base
+                if ((root / "current").resolve(strict=True) != release or release.resolve() != release
+                        or (release / "RELEASE_SHA").read_text(encoding='utf-8').strip() != base
+                        or not os.statvfs(checkout).f_flag & os.ST_RDONLY or checkout.resolve() != checkout):
+                    raise ValueError("release or checkout mismatch")
+                stage = "sync_uid_rejected"
+                owner = int(os.environ["FACTORY_INTAKE_OWNER_UID"])
+                if owner != sync_uid() or owner == os.geteuid():
+                    raise ValueError("untrusted sync uid")
+                stage = "actors_unavailable"
+                actors = scheduled_actors()
+                stage = "context_unavailable"
+                source = RepositoryIntakeContextSource(checkout, owner_uid=owner, fetch=read_main,
+                                                       read_git=read_git, trusted=trusted, clock=utcnow)
+                stage = "governance_unavailable"
+                policy = governance_digests(load_governance(release / "repository"))["governance_digest"]
+                stage = "main_changed"
+                if source.verified_base(REPOSITORY) != base:
+                    raise ValueError("main changed")
+                stage = "ledger_context_mismatch"
+                check_ledger(db, source, base, policy)
+                stage = "scan_unavailable"
+                if check:
+                    from getzilla_factory.github_intake_context import _checkout
+                    _checkout(checkout, base, owner, read_git)
+                    schedule_guard(policy)
+                    return 0
+                return main(scheduled=True, policy=policy, source=source, actors=actors)
     except Exception:
-        print('{"error":"intake_schedule_unavailable"}')
-        return 2
+        return schedule_refused(stage)
 
 
 def main(*, clock=utcnow, scheduled=False, policy=None, source=None, actors=None):

@@ -14,7 +14,8 @@ LIMIT = 1024 * 1024
 REFUSAL_CODES = frozenset({
     "model_response_unavailable", "model_id_mismatch", "finish_reason_not_stop",
     "answer_not_json", "invalid_edits", "edit_target_invalid", "non_unique_edit",
-    "output_too_large", "scope_mismatch",
+    "output_too_large", "scope_mismatch", "packet_file_unavailable", "packet_too_large",
+    "request_too_large",
 })
 
 
@@ -42,10 +43,12 @@ def files(root, paths):
         try:
             info = path.lstat()
             if (not stat.S_ISREG(info.st_mode) or info.st_nlink != 1
-                    or path.resolve(strict=True) != path or info.st_size > LIMIT):
-                raise ValueError("not a single regular packet file")
+                    or path.resolve(strict=True) != path):
+                raise Refusal("packet_file_unavailable")
+            if info.st_size > LIMIT:
+                raise Refusal("packet_too_large")
         except (OSError, RuntimeError) as exc:
-            raise ValueError("packet file unavailable") from exc
+            raise Refusal("packet_file_unavailable") from exc
         result[name] = path
     return result
 
@@ -60,7 +63,7 @@ def request(prompt, sources):
         {"role": "user", "content": json.dumps({"task": prompt, "files": sources})},
     ]}).encode()
     if len(body) > 4 * LIMIT:
-        raise ValueError("request too large")
+        raise Refusal("request_too_large")
     # The local proxy sends one response with explicit length and closes the socket.
     head = ("POST /chat/completions HTTP/1.1\r\nHost: 127.0.0.1:18791\r\n"
             "Content-Type: application/json\r\nAccept-Encoding: identity\r\nConnection: close\r\n"
@@ -132,11 +135,20 @@ def apply(task, names, *, root):
             or packet["capability_policy"]["allowed_paths"] != names):
         raise Refusal("scope_mismatch")
     paths = files(root, names)
-    if sum(path.stat().st_size for path in paths.values()) > LIMIT:
-        raise ValueError("packet too large")
-    sources = {key: path.read_bytes().decode("utf-8") for key, path in paths.items()}
+    try:
+        too_large = sum(path.stat().st_size for path in paths.values()) > LIMIT
+    except OSError:
+        raise Refusal("packet_file_unavailable") from None
+    if too_large:
+        raise Refusal("packet_too_large")
+    try:
+        sources = {key: path.read_bytes().decode("utf-8") for key, path in paths.items()}
+    except (OSError, UnicodeError):
+        raise Refusal("packet_file_unavailable") from None
     try:
         reply = request(task["prompt"], sources)
+    except Refusal:
+        raise
     except (OSError, ValueError, RecursionError):
         raise Refusal("model_response_unavailable") from None
     changed = {}
