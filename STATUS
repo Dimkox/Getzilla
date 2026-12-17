@@ -27,3 +27,5 @@
 2026-12-17T18:42Z review 0 PR#906 5b2deab40195e6a9cdf100b36ae79fdf47495583 GigaChat OAuth stub for Factory issue 905
 2026-12-17T19:49Z runner 0 zcode CLI on claw: API-key access of the Personal Coding Plan, model GLM-5.4, prompt test ok
 2026-12-17T19:52Z verify 0 PR#906 CI: undeclared_source gigachat_oauth.py; ремонт 1df41a5e у другой сессии
+2026-12-17T19:53Z close 0 PR#906 GZDEV-388 postponed (GZDEV-400 11656): PR closed, #905 closed, label removed
+2026-12-17T19:53Z task 0 GZDEV-258-11653 three small Factory issues in the format of #857, label one at a time (GZDEV-388 postponed)
