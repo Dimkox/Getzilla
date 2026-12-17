@@ -54,3 +54,4 @@
 2026-12-17T22:02Z deploy 0 9998e38520d392ae546b6bae9e9ed33ef85f928b claw released on main after PR #911 (11552 items 1-4); worker restarted 22:01:31Z 
 2026-12-17T22:02Z label 0 #909 factory set after the release of 9998e385; next Factory issue
 2026-12-17T22:12Z intake 0 #909 hand start 22:12Z {"rejected": 0, "skipped": 4, "submitted": 1}
+2026-12-17T22:21Z refused 909 terminal_text worker 22:15:21Z: RED ended with FAILED (errors=1); the packet writer counts only assertion failures; issue closed, second generation as a new issue
