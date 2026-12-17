@@ -72,8 +72,11 @@ def build_dag(issue: dict) -> list[PlanNode]:
         raise PlannerError("FORBID contains an empty path")
     overlap = {
         path for path in files
-        if any(path == forbidden_path or path.startswith(forbidden_path.rstrip("/") + "/")
-               for forbidden_path in forbidden_files)
+        if any(
+            path.rstrip("/") == forbidden_path.rstrip("/")
+            or path.startswith(forbidden_path.rstrip("/") + "/")
+            for forbidden_path in forbidden_files
+        )
     }
     if overlap:
         raise PlannerError(f"Paths in both FILES and FORBID: {', '.join(sorted(overlap))}")
