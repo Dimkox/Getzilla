@@ -167,9 +167,11 @@ def deliver(repo, manifest, journal, entry, remote):
         export.save(journal, entry)
 
     def unchanged():
-        # The request is read again before each write: an issue edited after the work
-        # started is not published, even when the label check still passes.
-        require(remote.issue(manifest["issue"]).source_digest == manifest["source_digest"], "issue-changed")
+        # The request and its owner label are read again before each write: an issue edited,
+        # or a label removed and set again, after the work started is not published.
+        current = remote.issue(manifest["issue"])
+        require(all(manifest[key] == value for key, value in export.binding(current, manifest["base"]).items()),
+                "issue-changed")
 
     run, head = manifest["run_id"], manifest["head"]
     issue = manifest["issue"]

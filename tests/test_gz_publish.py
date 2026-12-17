@@ -226,6 +226,16 @@ class PublicationTests(unittest.TestCase):
         self.remote.create_ref.assert_called_once()
         self.remote.open_pr.assert_not_called()
         self.remote.request.assert_not_called()
+        # A removed and set again owner label keeps the text: it is refused the same way.
+        relabeled = replace(self.issue, owner_label=(43, self.issue.owner_label[1]))
+        self.remote.issue.side_effect = [self.issue, relabeled]
+        with self.assertRaisesRegex(ValueError, "^issue-changed$"):
+            self.publish()
+        self.remote.create_ref.assert_called_once()
+        self.remote.issue.side_effect = [self.issue, relabeled]
+        with self.assertRaisesRegex(ValueError, "^issue-changed$"):
+            self.publish()
+        self.remote.request.assert_not_called()
         # A repeated run with the same issue does not write anything twice.
         self.remote.issue.side_effect = None
         self.remote.issue.return_value = edited
