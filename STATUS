@@ -56,3 +56,4 @@
 2026-12-17T22:12Z intake 0 #909 hand start 22:12Z {"rejected": 0, "skipped": 4, "submitted": 1}
 2026-12-17T22:21Z refused 909 terminal_text worker 22:15:21Z: RED ended with FAILED (errors=1); the packet writer counts only assertion failures; issue closed, second generation as a new issue
 2026-12-17T22:21Z issue 0 #912 risk-terms languages reports a broken pack without a traceback (second generation)
+2026-12-17T22:22Z label 0 #912 factory second generation of the risk-terms issue after terminal_text on #909
