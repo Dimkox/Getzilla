@@ -31,3 +31,4 @@
 2026-12-17T19:53Z task 0 GZDEV-258-11653 three small Factory issues in the format of #857, label one at a time (GZDEV-388 postponed)
 2026-12-17T20:12Z issue 0 #907 Planner keeps only AC identifiers from the AC section
 2026-12-17T20:12Z label 0 #907 factory set
+2026-12-17T20:14Z task 0 GZDEV-258-11653 #907 labelled 20:12Z; wait for its Factory PR; do not create issues or set labels (2 and 3: interactive session)
