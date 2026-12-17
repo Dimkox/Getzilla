@@ -410,6 +410,7 @@ else:
         paths = (
             ".github/workflows/build.yml", "architecture/system.yaml", "trust-ci/src/policy.py",
             ".getzilla/hooks/check.py", "factory/runtime/service.in", "scripts/gz_publish.py",
+            "scripts/getzilla_factory_publish.py", "scripts/getzilla_factory_intake.py",
             "factory/src/getzilla_factory/packet_client.py", "factory/src/getzilla_factory/packet_scope.py",
             "factory/src/getzilla_factory/workspace.py", "factory/src/getzilla_factory/local_writer.py",
             "factory/src/getzilla_factory/model_proxy.py", "src/security_policy.py", "src/m0_authority.py",
@@ -417,7 +418,8 @@ else:
         for path in paths:
             with self.subTest(path=path), self.assertRaisesRegex(WorkflowRejected, "^packet-path-protected$"):
                 packet_scope.checks(replace(plan, files=(*plan.files, path)))
-        safe = ("architecture_notes.md", "factory/runtime_notes.py", "scripts/gzip.py", "tests/test_workspace.py")
+        safe = ("architecture_notes.md", "factory/runtime_notes.py", "scripts/gzip.py", "tests/test_workspace.py",
+                "scripts/getzilla-factory-notes.py")
         self.assertEqual(packet_scope.checks(replace(plan, files=(*plan.files, *safe))), packet_scope.checks(plan))
 
     def test_only_a_verified_packet_can_bind_the_installed_template(self):

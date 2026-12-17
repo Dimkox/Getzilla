@@ -17,7 +17,8 @@ LEDGER = Path("/var/lib/getzilla-factory-intake/admission.sqlite")
 TEMPLATE = b"Factory verified owner issue packet v2"
 TEMPLATE_DIGEST = hashlib.sha256(TEMPLATE).hexdigest()
 NODE_KEY = re.compile(r"factory-issue-([1-9][0-9]{0,18})")
-_PROTECTED_PREFIXES = (".github/", "architecture/", "trust-ci/", ".getzilla/", "factory/runtime/", "scripts/gz_")
+_PROTECTED_PREFIXES = (".github/", "architecture/", "trust-ci/", ".getzilla/", "factory/runtime/", "scripts/gz_",
+                       "scripts/getzilla_factory_")
 _PROTECTED_MODULES = frozenset({"packet_client.py", "packet_scope.py", "workspace.py", "local_writer.py",
                                "model_proxy.py"})
 # A check is one literal unittest selector. Descriptive text can surround the
