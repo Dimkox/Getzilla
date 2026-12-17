@@ -203,11 +203,10 @@ class IntakeTimerTests(unittest.TestCase):
             main.assert_not_called()
 
     def seed_retry(self):
-        from getzilla_factory import packet_scope
-        from getzilla_factory.github_intake import PACKET_LABEL
+        from factory.tests import packet_fixture as fixture
 
         self.install()
-        row = ("dimkox/getzilla", 857, *PACKET_LABEL, packet_scope.SOURCE,
+        row = ("dimkox/getzilla", 857, *fixture.LABEL, fixture.SOURCE,
                json.dumps({"exact_base_sha": "b" * 40}))
         rows = [row, (row[0], 858, *row[2:])]
         with runner.scan_lock(self.ledger) as db, db:
@@ -261,13 +260,13 @@ class IntakeTimerTests(unittest.TestCase):
         self.assertEqual(self.admissions(self.ledger), rows)
 
     def test_retry_packet_requires_latest_failed_lab_generation_read_only(self):
-        from getzilla_factory import packet_scope
+        from factory.tests import packet_fixture as fixture
         with closing(sqlite3.connect(":memory:")) as db:
             db.execute("ATTACH ':memory:' AS factory")
             db.create_function("current_database", 0, lambda: "factory_lab")
             db.execute("CREATE TABLE factory.tasks(repository_id,source_type,source_id,generation,state,intent_id)")
             db.execute("CREATE TABLE factory.accepted_intents(intent_id,exact_base_sha,source_digest)")
-            db.execute("INSERT INTO factory.accepted_intents VALUES(1,?,?)", ("b" * 40, packet_scope.SOURCE))
+            db.execute("INSERT INTO factory.accepted_intents VALUES(1,?,?)", ("b" * 40, fixture.SOURCE))
 
             @contextmanager
             def lab(**options):
@@ -478,10 +477,10 @@ class IntakeTimerTests(unittest.TestCase):
                 self.assertEqual(runner.scheduled(), 2)
             from contextlib import closing
             import sqlite3
-            from getzilla_factory import packet_scope
+            from factory.tests import packet_fixture as fixture
             with closing(sqlite3.connect(self.ledger)) as db, db:
                 db.execute("INSERT INTO issue_admission VALUES (?,?,?,?,?,?)",
-                           ("dimkox/getzilla", 857, 38921588843, "2026-12-10T17:43:20Z", packet_scope.SOURCE, "{}"))
+                           ("dimkox/getzilla", 857, 38921588843, "2026-12-10T17:43:20Z", fixture.SOURCE, "{}"))
             with patch.object(runner, "schedule_guard"), patch("getzilla_factory.github_intake_context._checkout"):
                 self.assertEqual(runner.scheduled(check=True), 2)
             self.assertEqual(main.call_count, 1)
@@ -516,13 +515,13 @@ class IntakeTimerTests(unittest.TestCase):
             stamp.write_text("a" * 40)
             process.run.assert_not_called()
             worker.run_worker_foreground(process)
-            expected = "STATUS=Factory packet 857 " + "a" * 40 + " " + "b" * 32
+            expected = "STATUS=Factory packet v2 " + "a" * 40 + " " + "b" * 32
             self.assertEqual(receiver.recv(512), expected.encode())
 
     def test_guard_rechecks_worker_and_registered_exception(self):
         self.enterContext(patch.dict(os.environ, FACTORY_PACKET_BASE="a" * 40))
         info = {"ActiveState": "active", "SubState": "running", "MainPID": "130",
-                "StatusText": "Factory packet 857 " + "a" * 40 + " " + "a" * 32, "NeedDaemonReload": "no",
+                "StatusText": "Factory packet v2 " + "a" * 40 + " " + "a" * 32, "NeedDaemonReload": "no",
                 "ExecMainStartTimestampMonotonic": "1000000", "InvocationID": "a" * 32,
                 "DropInPaths": "/etc/systemd/system/getzilla-factory-worker.service.d/99-packet-worker.conf"}
         cursor = Mock()

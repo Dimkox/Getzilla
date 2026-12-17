@@ -1,5 +1,5 @@
 [Unit]
-Description=Export the verified Factory result for issue 857 offline
+Description=Export verified Factory issue results offline
 Requires=getzilla-factory-publish-select.service
 After=getzilla-factory-publish-select.service
 

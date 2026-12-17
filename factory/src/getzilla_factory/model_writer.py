@@ -324,7 +324,7 @@ class LocalModelWriter:
         self.model = model
         self.proxy_socket = socket_path
         self._writer = LocalWriter(
-            repository, runtime, command, checks,
+            repository, runtime, command, (("/usr/bin/false",),) if packet_only else checks,
             confine=_ProxySocketConfine(confine, socket_path, ro_paths, packet_only=packet_only),
             # The proof of the run keeps the client, the model, the tooling and the operating
             # system: the client command and the checks are hashed beside them, and the OS is
@@ -345,15 +345,21 @@ class LocalModelWriter:
         files = tuple(packet.capability_policy.allowed_paths)
         if not files:
             raise ModelWriterError("model_writer_files_empty")
-        if self.model.identity.client_id == CLIENT:
-            from .packet_scope import verify_packet
-            verify_packet(packet, prompt)
         writer = self._writer
         if self._files_index is not None:
+            checks = writer.checks
+            if self.model.identity.client_id == CLIENT:
+                from . import packet_scope
+                checks = packet_scope.checks(packet_scope.verify_packet(packet, prompt).plan)
+                red, green = checks
+                if red != green:
+                    # The complete GREEN suite may omit the named regression.
+                    # Require its success on the candidate as well.
+                    checks = red, red, green
             # One argument per path, without a shell; the files sit at the tail of the command.
             command = self._command[:self._files_index] + files + self._command[self._files_index + 1:]
             writer = LocalWriter(
-                writer.repository, writer.runtime, command, writer.checks,
+                writer.repository, writer.runtime, command, checks,
                 confine=writer.confine, identity_extra=writer.identity_extra,
             )
         # The model writer starts on the same verified parents as the writer without a model.

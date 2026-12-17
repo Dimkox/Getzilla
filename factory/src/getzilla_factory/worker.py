@@ -73,9 +73,9 @@ class FactoryWorker:
         try:
             readiness = self.service.workflow_ready(actor=self.actor)
             if selected.provider.adapter_id == packet_client.CLIENT:
-                if selected.capability_policy.allowed_paths or packet_scope.NODE.node_key not in readiness['ready']:
+                if (selected.capability_policy.allowed_paths or len(readiness['ready']) != 1
+                        or not packet_scope.NODE_KEY.fullmatch(readiness['ready'][0])):
                     return WorkerStep('idle', next_due_at=due, reason='packet-files-required')
-                readiness = dict(readiness, ready=[packet_scope.NODE.node_key])
             for node_key in readiness['ready']:
                 candidate = self.service.workflow_ready(node_key=node_key, actor=self.actor)
                 task_id = candidate.factory_task_id
@@ -223,7 +223,7 @@ def run_worker_foreground(process: WorkerProcess) -> int:
         with socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM) as notify:
             notify.settimeout(2)
             endpoint = "\0" + address[1:] if address.startswith("@") else address
-            notify.sendto(f"STATUS=Factory packet 857 {base} {invocation}".encode(), endpoint)
+            notify.sendto(f"STATUS=Factory packet v2 {base} {invocation}".encode(), endpoint)
     stop_event = Event()
 
     def request_stop(_signum, _frame):

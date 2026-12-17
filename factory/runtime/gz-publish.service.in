@@ -1,5 +1,5 @@
 [Unit]
-Description=Publish the verified Factory bundle for issue 857 as the repository operator
+Description=Publish verified Factory issue bundles as the repository operator
 
 [Service]
 Type=oneshot

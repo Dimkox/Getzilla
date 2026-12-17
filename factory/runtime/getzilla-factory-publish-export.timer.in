@@ -1,5 +1,5 @@
 [Unit]
-Description=Check for a completed Factory #857 result every ten minutes
+Description=Check for completed Factory issue results every ten minutes
 
 [Timer]
 OnActiveSec=10min
