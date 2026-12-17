@@ -76,3 +76,4 @@
 2026-12-17T23:26Z pr 0 PR#919 l5/GZDEV-258-packet-red-error 266aab21 RED by a unittest error of the candidate test; 20 tests, 4/4 mutants, fitness pass
 2026-12-17T23:26Z review 0 PR#919 266aab215a6990b69f4554e4b95590f78fb6dfb7
 2026-12-17T23:33Z intake 1 #918 hand start 23:33Z {"error": "intake_schedule_unavailable", "stage": "scan_unavailable"}
+2026-12-17T23:37Z intake 0 #918 hand start 23:37Z {"rejected": 0, "skipped": 4, "submitted": 1}
