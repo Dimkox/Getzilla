@@ -34,3 +34,5 @@
 2026-12-17T20:14Z task 0 GZDEV-258-11653 #907 labelled 20:12Z; wait for its Factory PR; do not create issues or set labels (2 and 3: interactive session)
 2026-12-17T20:25Z issue 0 #908 Planner rejects a forbidden directory listed in FILES without its trailing slash
 2026-12-17T20:25Z issue 0 #909 risk-terms languages reports a broken pack without a traceback
+2026-12-17T20:29Z intake 1 #907 rejected: issue updated after owner label (updated_at 20:12:04Z is 1 s after the label event 20:12:03Z)
+2026-12-17T20:31Z label 0 #907 factory set again after the refusal of the intake (GitHub updated_at 1 s after the label event)
