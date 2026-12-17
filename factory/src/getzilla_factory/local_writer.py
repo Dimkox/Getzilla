@@ -72,6 +72,11 @@ def _mask_secrets(value: str) -> str:
     return _PATH_CANDIDATE.sub(replace_path, _POSTGRES_URI.sub("[REDACTED]", value))
 
 
+# Fixtures of unittest that run around a test: their failure or error is not the result of a test method.
+_FIXTURE = (b"setUpModule", b"tearDownModule", b"setUpClass", b"tearDownClass")
+_LOADER = b"(unittest.loader._FailedTest."
+
+
 def _mask_text(value: str) -> str:
     """Apply the mask of the paths and the established payload redaction, or give nothing up."""
     try:
@@ -282,8 +287,11 @@ class LocalWriter:
             return result, False
         if not red:
             return result, True
-        failed = re.findall(rb"\n(?:FAIL|ERROR): [^\n]+", log)
-        return result, bool(failed) and not any(b"(unittest.loader._FailedTest." in line for line in failed)
+        results = re.findall(rb"\n(FAIL|ERROR): ([^\n]+)", log)
+        # A failed test method is RED. The placeholder of a module that did not import and the error of a
+        # module or class fixture are not: no test method showed that the base lacks the behavior.
+        counted = [name for _, name in results if _LOADER not in name and not name.startswith(_FIXTURE)]
+        return result, bool(counted) and not any(_LOADER in name for _, name in results)
 
     @staticmethod
     def _check_failure(run: Path, index: int, command: tuple, invocation: dict) -> dict:

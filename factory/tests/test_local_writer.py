@@ -181,12 +181,18 @@ class LocalWriterTests(unittest.TestCase):
         fail = b"\nFAIL: test_value (test_answer.Test.test_value)\n"
         error = b"\nERROR: test_value (test_answer.Test.test_value)\n"
         loader = b"\nERROR: test_answer (unittest.loader._FailedTest.test_answer)\n"
+        fixture = b"\nERROR: setUpClass (test_answer.Test)\n"
         runner = self.packet_runner()
         for case, log, expected in (
                 ('assertion', fail + ran + b"FAILED (failures=1)\n", True),
                 ('error', error + ran + b"FAILED (errors=1)\n", True),
                 ('assertion and error', fail + error + ran + b"FAILED (failures=1, errors=1)\n", True),
                 ('loader', loader + ran + b"FAILED (errors=1)\n", False),
+                ('class fixture', fixture + ran + b"FAILED (errors=1)\n", False),
+                ('module fixture', b"\nERROR: tearDownModule (test_answer)\n" + ran + b"FAILED (errors=1)\n", False),
+                ('fixture reported as a failure', b"\nFAIL: setUpClass (test_answer.Test)\n" + ran
+                 + b"FAILED (failures=1)\n", False),
+                ('assertion and class fixture', fail + fixture + ran + b"FAILED (failures=1, errors=1)\n", True),
                 ('assertion and loader', fail + loader + ran + b"FAILED (failures=1, errors=1)\n", False),
                 ('summary without a failure', ran + b"FAILED (errors=1)\n", False),
                 ('skips counted', fail + ran + b"FAILED (failures=1, skipped=1)\n", False),
