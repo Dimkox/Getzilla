@@ -270,11 +270,20 @@ class LocalWriter:
         result["expectation"] = "assertion_failure" if red else "pass"
         if result["status"] != "completed" or result["returncode"] != (1 if red else 0):
             return result, False
-        # A loader error, empty suite or process failure cannot count as RED.
+        # A loader error, empty suite or process failure cannot count as RED. An exception raised by
+        # a test method of the candidate counts as RED like a failed assertion: the method ran against
+        # the base implementation and the base does not support it. Only the placeholder that
+        # unittest makes for a test module that it cannot import stays excluded.
         log = (run / result["log"]).read_bytes()
-        summary = rb"FAILED \(failures=[1-9][0-9]*\)" if red else rb"OK"
+        summary = (rb"FAILED \((?:failures|errors)=[1-9][0-9]*(?:, errors=[1-9][0-9]*)?\)"
+                   if red else rb"OK")
         observed = re.search(rb"\nRan [1-9][0-9]* tests? in [0-9.]+s\n\n" + summary + rb"\n?\Z", log)
-        return result, observed is not None and (not red or b"\nFAIL: " in log)
+        if observed is None:
+            return result, False
+        if not red:
+            return result, True
+        failed = re.findall(rb"\n(?:FAIL|ERROR): [^\n]+", log)
+        return result, bool(failed) and not any(b"(unittest.loader._FailedTest." in line for line in failed)
 
     @staticmethod
     def _check_failure(run: Path, index: int, command: tuple, invocation: dict) -> dict:
