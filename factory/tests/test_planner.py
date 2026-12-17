@@ -53,6 +53,24 @@ class PlannerTests(unittest.TestCase):
         [node] = build_dag(issue())
         self.assertEqual(node.acceptance, ("AC-001",))
 
+    def test_ac_section_keeps_only_ac_identifiers(self):
+        body = (
+            "## ac\n"
+            "AC-001 Implement the change. Context: GZDEV-388. Keep INV-001.\n"
+            "## INV\n"
+            "INV-002 Keep the interface.\n"
+            "## FORBID\n"
+            "AC-999 FORBID-003 Leave `.github/workflows/ci.yml` alone.\n"
+            "## FILES\n"
+            "- `src/module.py`\n"
+            "## RED\n"
+            "pytest -q --collect-only\n"
+            "## GREEN\n"
+            "pytest -q\n"
+        )
+        [node] = build_dag(issue(body))
+        self.assertEqual(node.acceptance, ("AC-001",))
+
     def test_rejects_path_in_both_lists(self):
         with self.assertRaises(PlannerError):
             build_dag(issue(BODY.replace("src/module.py", ".github/workflows/ci.yml")))

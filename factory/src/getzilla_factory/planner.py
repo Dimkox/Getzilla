@@ -43,7 +43,9 @@ def build_dag(issue: dict) -> list[PlanNode]:
         if section in sections:
             raise PlannerError(f"Repeated section: {heading.strip()}")
         sections[section] = content.strip()
-    acceptance = _requirement_ids(sections.get("ac", ""))
+    acceptance = tuple(
+        req_id for req_id in _requirement_ids(sections.get("ac", "")) if req_id.startswith("AC-")
+    )
     if not acceptance:
         raise PlannerError("AC must contain at least one requirement ID")
 
