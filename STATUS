@@ -1,1 +1,2 @@
 2026-12-16T09:57Z linux 1 #901 26683fda job 153315411979 failed optional MCP test T21. No retry
+2026-12-17T11:45Z cleanup 0 PR#901 codex timer off, sys factory timers on, no leftovers; other session closed by owner
