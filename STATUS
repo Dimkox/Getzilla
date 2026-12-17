@@ -48,3 +48,5 @@
 2026-12-17T21:14Z label 0 #908 factory set after the release of e7eb3e60 (second issue of GZDEV-258-11653)
 2026-12-17T21:25Z task 0 GZDEV-258-11673 continuous Factory cycle per GZDEV-258 11673; #908 labelled 21:14Z, intake by hand 21:24Z; wait for PR factory/908-*; interactive session runs the cycle, runne
 2026-12-17T21:25Z intake 0 #908 hand start 21:24:22Z exit 0 {"rejected": 0, "skipped": 3, "submitted": 1} on e7eb3e60
+2026-12-17T21:31Z pr 0 PR#911 factory/908-bbd30073 fdac630f for #908: planner.py +5/-2, test_planner.py +9; bare 15 OK, RED on main, ruff clean, fitness pass green
+2026-12-17T21:31Z review 0 PR#911 fdac630f94a31b09b812ad3fdaf46b481002f200
