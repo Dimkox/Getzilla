@@ -45,3 +45,4 @@
 2026-12-17T20:56Z automerge 0 PR#910 348db53f4b778942faa63f460b49250af34b8d70 merged, linux and windows green; main e7eb3e601eaa8a1daba7fc6853f796bbe3643f1d
 2026-12-17T20:56Z wait 0 main CI of e7eb3e601eaa8a1daba7fc6853f796bbe3643f1d before the claw release (GZDEV-258 11552)
 2026-12-17T21:14Z deploy 0 e7eb3e601eaa8a1daba7fc6853f796bbe3643f1d claw released on main with #910 (11552 items 1-4); worker restarted 21:14:06Z, StatusText Factory packet v2 e7eb3e60
+2026-12-17T21:14Z label 0 #908 factory set after the release of e7eb3e60 (second issue of GZDEV-258-11653)
