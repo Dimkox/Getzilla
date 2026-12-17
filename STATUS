@@ -58,3 +58,4 @@
 2026-12-17T22:21Z issue 0 #912 risk-terms languages reports a broken pack without a traceback (second generation)
 2026-12-17T22:22Z label 0 #912 factory second generation of the risk-terms issue after terminal_text on #909
 2026-12-17T22:23Z intake 0 #912 hand start 22:23Z {"rejected": 0, "skipped": 4, "submitted": 1}
+2026-12-17T22:28Z issue 0 #913 Planner ignores a FORBID path without a directory
