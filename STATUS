@@ -68,3 +68,4 @@
 2026-12-17T22:37Z label 0 #913 factory next Factory issue after answer_not_json on #912
 2026-12-17T22:39Z intake 0 #913 hand start 22:39Z {"rejected": 0, "skipped": 4, "submitted": 1}
 2026-12-17T22:54Z issue 0 #918 Planner ignores a FORBID path without a directory (2)
+2026-12-17T22:55Z refused 913 invalid_edits attempt 1, second issue #918
