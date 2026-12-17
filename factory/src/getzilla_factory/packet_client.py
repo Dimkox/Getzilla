@@ -43,8 +43,10 @@ def files(root, paths):
         try:
             info = path.lstat()
             if (not stat.S_ISREG(info.st_mode) or info.st_nlink != 1
-                    or path.resolve(strict=True) != path or info.st_size > LIMIT):
+                    or path.resolve(strict=True) != path):
                 raise Refusal("packet_file_unavailable")
+            if info.st_size > LIMIT:
+                raise Refusal("packet_too_large")
         except (OSError, RuntimeError) as exc:
             raise Refusal("packet_file_unavailable") from exc
         result[name] = path

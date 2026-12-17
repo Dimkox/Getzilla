@@ -138,6 +138,7 @@ class PacketClientTests(unittest.TestCase):
 
         (self.tree / "second.py").write_text("x" * packet_client.LIMIT)
         (self.tree / "third.py").write_text("x" * packet_client.LIMIT)
+        (self.tree / "big.py").write_text("x" * (packet_client.LIMIT + 1))
         (self.tree / "binary.py").write_bytes(b"\xff\xfe\x00")
         (self.tree / "dir").mkdir()
         (self.tree / "link.py").symlink_to("answer.py")
@@ -148,6 +149,7 @@ class PacketClientTests(unittest.TestCase):
             (["link.py"], "packet_file_unavailable"),
             (["alias.py"], "packet_file_unavailable"),
             (["binary.py"], "packet_file_unavailable"),
+            (["big.py"], "packet_too_large"),
             (["second.py", "third.py"], "packet_too_large"),
         ):
             with self.subTest(paths=paths):
