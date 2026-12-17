@@ -29,3 +29,7 @@
 2026-12-17T19:52Z verify 0 PR#906 CI: undeclared_source gigachat_oauth.py; ремонт 1df41a5e у другой сессии
 2026-12-17T19:53Z close 0 PR#906 GZDEV-388 postponed (GZDEV-400 11656): PR closed, #905 closed, label removed
 2026-12-17T19:53Z task 0 GZDEV-258-11653 three small Factory issues in the format of #857, label one at a time (GZDEV-388 postponed)
+2026-12-17T20:12Z issue 0 #907 Planner keeps only AC identifiers from the AC section
+2026-12-17T20:12Z label 0 #907 factory set
+2026-12-1720:11Z issue 0 #907 Planner keeps only AC identifiers from the AC section
+2026-12-1720:12Z label 0 #907 factory
