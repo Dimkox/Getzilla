@@ -38,3 +38,5 @@
 2026-12-17T20:31Z label 0 #907 factory set again after the refusal of the intake (GitHub updated_at 1 s after the label event)
 2026-12-17T20:33Z intake 0 #907 submitted to the Factory after the second label (manual start; runner started the unit twice in parallel, both refused at the dependency)
 2026-12-17T20:35Z runner 0 PAUSE set: the interactive session drives #907 to #909; lift after the final report of GZDEV-258-11653
+2026-12-17T20:41Z pr 0 PR#910 348db53f4b778942faa63f460b49250af34b8d70 Factory PR for issue #907: planner keeps only AC identifiers, +21 -1 in the two packet files
+2026-12-17T20:41Z review 0 PR#910 348db53f4b778942faa63f460b49250af34b8d70
