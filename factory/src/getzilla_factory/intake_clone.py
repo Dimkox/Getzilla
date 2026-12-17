@@ -1,5 +1,6 @@
 """Prepare one anonymous GitHub checkout before the read-only poll."""
 import fcntl
+import json
 import os
 from pathlib import Path
 import stat
@@ -15,6 +16,9 @@ STATE = Path("/var/lib/getzilla-intake-sync")
 URL = "https://github.com/Dimkox/Getzilla.git"
 _CONFIG = ('[core]\n\trepositoryformatversion = 0\n\tfilemode = true\n\tbare = false\n'
            '[remote "origin"]\n\turl = ' + URL + '\n').encode()
+# The stage that refused the checkout. stderr gets one code of this closed list and never data.
+CHECKOUT_STAGES = frozenset({"state_rejected", "state_invalid", "busy", "release_mismatch", "main_changed",
+                             "clone_unavailable"})
 
 
 def sync_uid():
@@ -121,22 +125,31 @@ def prepare(state, base):
 
 
 def main():
+    stage = "state_rejected"
     try:
         if os.geteuid() != sync_uid() or os.environ.get("STATE_DIRECTORY") != str(STATE):
             raise ValueError("unexpected state directory")
+        stage = "state_invalid"
         check_state(STATE)
         fd = os.open(STATE, os.O_DIRECTORY | os.O_NOFOLLOW)
         try:
+            stage = "busy"
             fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            stage = "release_mismatch"
             release = Path(sys.prefix).resolve().parent
             sha = (release / "RELEASE_SHA").read_text(encoding="ascii").strip()
-            if release.name != sha or main_sha(read_public("/repos/Dimkox/Getzilla/git/ref/heads/main")) != sha:
+            if release.name != sha:
+                raise ValueError("release differs from its stamp")
+            stage = "main_changed"
+            if main_sha(read_public("/repos/Dimkox/Getzilla/git/ref/heads/main")) != sha:
                 raise ValueError("release differs from public main")
+            stage = "clone_unavailable"
             prepare(STATE, sha)
         finally:
             os.close(fd)
     except Exception:
-        print("checkout unavailable", file=sys.stderr)
+        print(json.dumps({"error": "checkout_unavailable",
+                          "stage": stage if stage in CHECKOUT_STAGES else "unknown"}), file=sys.stderr)
         return 2
     return 0
 

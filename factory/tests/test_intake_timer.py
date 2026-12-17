@@ -405,6 +405,16 @@ class IntakeTimerTests(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     intake_clone.check_state(root)
 
+    def sync_refused(self):
+        from contextlib import redirect_stderr
+        import io
+        from getzilla_factory import intake_clone
+        output = io.StringIO()
+        with redirect_stderr(output):
+            status = intake_clone.main()
+        self.assertEqual(status, 2, output.getvalue())
+        return json.loads(output.getvalue())
+
     def test_prepare_requires_exact_release_and_exclusive_access(self):
         from getzilla_factory import intake_clone
         from factory.tests.test_github_intake_context import answer
@@ -419,16 +429,23 @@ class IntakeTimerTests(unittest.TestCase):
               patch.object(intake_clone, "check_state"),
               patch.object(intake_clone, "read_public", return_value=answer("c" * 40)) as ref,
               patch.object(intake_clone, "prepare") as refresh):
-            self.assertEqual(intake_clone.main(), 2)
+            refused = {"error": "checkout_unavailable"}
+            with patch.dict(os.environ, STATE_DIRECTORY="/elsewhere"):
+                self.assertEqual(self.sync_refused(), dict(refused, stage="state_rejected"))
+            with patch.object(intake_clone, "check_state", side_effect=ValueError("test-only-operator-token")):
+                self.assertEqual(self.sync_refused(), dict(refused, stage="state_invalid"))
+            self.assertEqual(self.sync_refused(), dict(refused, stage="main_changed"))
             refresh.assert_not_called()
             ref.return_value = answer(base)
+            with patch.object(sys, "prefix", str(self.root / ("c" * 40) / "venv")):
+                self.assertEqual(self.sync_refused(), dict(refused, stage="release_mismatch"))
             with runner.locked_clone(self.root):
-                self.assertEqual(intake_clone.main(), 2)
+                self.assertEqual(self.sync_refused(), dict(refused, stage="busy"))
             refresh.assert_not_called()
             self.assertEqual(intake_clone.main(), 0)
             refresh.assert_called_once_with(self.root, base)
             refresh.side_effect = OSError("offline")
-            self.assertEqual(intake_clone.main(), 2)
+            self.assertEqual(self.sync_refused(), dict(refused, stage="clone_unavailable"))
 
     def test_only_read_only_checkout_for_current_release_can_run(self):
         self.install()
@@ -484,6 +501,100 @@ class IntakeTimerTests(unittest.TestCase):
             with patch.object(runner, "schedule_guard"), patch("getzilla_factory.github_intake_context._checkout"):
                 self.assertEqual(runner.scheduled(check=True), 2)
             self.assertEqual(main.call_count, 1)
+
+    def test_scheduled_refusal_prints_one_fixed_stage_and_no_data(self):
+        import fcntl
+        import io
+        import sqlite3
+        from contextlib import closing, redirect_stdout
+        from factory.tests import packet_fixture as fixture
+        self.install()
+        base = "b" * 40
+        release = self.root / "releases" / base
+        release.mkdir(parents=True)
+        (release / "RELEASE_SHA").write_text(base)
+        (self.root / "current").symlink_to(release)
+        checkout = self.root / "private" / "clone"
+        checkout.mkdir(parents=True, mode=0o700)
+        head = {"ref": "refs/heads/main", "object": {"type": "commit", "sha": base}}
+
+        def refused():
+            output = io.StringIO()
+            with redirect_stdout(output):
+                self.assertEqual(runner.scheduled(), 2)
+            return json.loads(output.getvalue())
+
+        with (patch.object(runner, "RELEASE_ROOT", self.root),
+              patch.dict(os.environ, FACTORY_INTAKE_LEDGER=str(self.ledger), FACTORY_PACKET_BASE=base,
+                         FACTORY_INTAKE_OWNER_UID=str(os.geteuid()+1), clear=True),
+              patch("getzilla_factory.intake_clone.sync_uid", return_value=os.geteuid()+1) as sync_uid,
+              patch.object(runner, "scheduled_actors", return_value=b"snapshot"),
+              patch("getzilla_factory.intake_clone.STATE", checkout.parent),
+              patch("getzilla_factory.intake_clone.check_state") as check_state,
+              patch.object(runner, "read_main", return_value=json.dumps(head).encode()),
+              patch("getzilla.governance.load_governance") as load_governance,
+              patch("getzilla.governance.governance_digests", return_value={"governance_digest": "a" * 64}),
+              patch.object(runner, "main", return_value=0) as main, patch.object(os, "statvfs") as vfs):
+            vfs.return_value.f_flag = os.ST_RDONLY
+            output = io.StringIO()
+            with redirect_stdout(output):
+                self.assertEqual(runner.scheduled(), 0)
+            self.assertEqual(output.getvalue(), "")
+
+            def expect(stage):
+                # The whole line is the fixed pair: no exception text, path or credential can ride along.
+                self.assertEqual(refused(), {"error": "intake_schedule_unavailable", "stage": stage})
+
+            vfs.return_value.f_flag = 0
+            expect("release_mismatch")
+            vfs.return_value.f_flag = os.ST_RDONLY
+            (release / "RELEASE_SHA").write_text("a" * 40)
+            expect("release_mismatch")
+            (release / "RELEASE_SHA").write_text(base)
+            with patch.dict(os.environ, FACTORY_PRIVATE_TOKEN="test-only-operator-token"):
+                expect("settings_rejected")
+            with patch.dict(os.environ, FACTORY_PACKET_BASE="invalid"):
+                expect("base_invalid")
+            sync_uid.return_value = os.geteuid() + 2
+            expect("sync_uid_rejected")
+            sync_uid.return_value = os.geteuid() + 1
+            with patch.object(runner, "scheduled_actors", side_effect=ValueError("test-only-operator-token")):
+                expect("actors_unavailable")
+            check_state.side_effect = ValueError("test-only-operator-token")
+            expect("checkout_unavailable")
+            check_state.side_effect = None
+            fd = os.open(checkout.parent, os.O_DIRECTORY | os.O_NOFOLLOW)
+            try:
+                # The sync service holds this lock exclusively while it prepares the clone.
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                expect("checkout_unavailable")
+            finally:
+                os.close(fd)
+            with patch.object(runner, "RepositoryIntakeContextSource",
+                              side_effect=ValueError("test-only-operator-token")):
+                expect("context_unavailable")
+            load_governance.side_effect = OSError("test-only-operator-token")
+            expect("governance_unavailable")
+            load_governance.side_effect = None
+            with patch.object(runner, "read_main", return_value=json.dumps(
+                    {"ref": "refs/heads/main", "object": {"type": "commit", "sha": "c" * 40}}).encode()):
+                expect("main_changed")
+            with patch.object(runner, "read_main", return_value=b"{}"):
+                expect("main_changed")
+            with closing(sqlite3.connect(self.ledger)) as db, db:
+                db.execute("INSERT INTO issue_admission VALUES (?,?,?,?,?,?)",
+                           ("dimkox/getzilla", 857, 38921588843, "2026-12-10T17:43:20Z", fixture.SOURCE, "{}"))
+            expect("ledger_context_mismatch")
+            with runner.scan_lock(self.ledger):
+                expect("ledger_unavailable")
+            self.ledger.unlink()
+            expect("ledger_unavailable")
+            # Only the accepted scan at the start reached main().
+            self.assertEqual(main.call_count, 1)
+            output = io.StringIO()
+            with redirect_stdout(output):
+                self.assertEqual(runner.schedule_refused("test-only-operator-token"), 2)
+            self.assertEqual(output.getvalue(), '{"error": "intake_schedule_unavailable", "stage": "unknown"}\n')
 
     def test_packet_worker_reports_running_release_to_its_manager(self):
         from getzilla_factory import worker, packet_client, packet_scope

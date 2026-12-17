@@ -119,6 +119,62 @@ class PacketClientTests(unittest.TestCase):
                 self.assertEqual(request.call_count, int(reason != "scope_mismatch"))
                 self.assertEqual((self.tree / "answer.py").read_bytes(), b"value = 1\n")
 
+    def test_cli_names_packet_read_and_size_errors_with_their_own_codes(self):
+        import io
+        import sys
+
+        def refuse(paths):
+            self.task["packet"]["capability_policy"]["allowed_paths"] = paths
+            with patch.object(sys, "argv", ["client", packet_client.PROXY, *paths]), \
+                    patch.object(Path, "cwd", return_value=self.tree), \
+                    patch.object(sys, "stdin", io.StringIO(json.dumps(self.task))), \
+                    patch.object(sys, "stderr", io.StringIO()) as stderr, \
+                    patch.object(packet_client, "request") as request:
+                self.assertEqual(packet_client.main(), 1)
+                request.assert_not_called()
+            # One line: the code alone reaches the writer log.
+            self.assertEqual(stderr.getvalue().count("\n"), 1)
+            return stderr.getvalue().removesuffix("\n")
+
+        (self.tree / "second.py").write_text("x" * packet_client.LIMIT)
+        (self.tree / "third.py").write_text("x" * packet_client.LIMIT)
+        (self.tree / "binary.py").write_bytes(b"\xff\xfe\x00")
+        (self.tree / "dir").mkdir()
+        (self.tree / "link.py").symlink_to("answer.py")
+        (self.tree / "alias.py").hardlink_to(self.tree / "answer.py")
+        for paths, code in (
+            (["absent"], "packet_file_unavailable"),
+            (["dir"], "packet_file_unavailable"),
+            (["link.py"], "packet_file_unavailable"),
+            (["alias.py"], "packet_file_unavailable"),
+            (["binary.py"], "packet_file_unavailable"),
+            (["second.py", "third.py"], "packet_too_large"),
+        ):
+            with self.subTest(paths=paths):
+                self.assertEqual(refuse(paths), code)
+        (self.tree / "alias.py").unlink()
+        self.assertEqual((self.tree / "answer.py").read_bytes(), b"value = 1\n")
+
+    def test_oversized_request_is_refused_before_the_socket_opens(self):
+        import io
+        import socket
+        import sys
+        task = dict(self.task, prompt="x" * (4 * packet_client.LIMIT + 1))
+        with patch.object(socket, "socket", side_effect=AssertionError("socket opened")) as connect, \
+                patch.object(sys, "argv", ["client", packet_client.PROXY, *self.paths]), \
+                patch.object(Path, "cwd", return_value=self.tree), \
+                patch.object(sys, "stdin", io.StringIO(json.dumps(task))), \
+                patch.object(sys, "stderr", io.StringIO()) as stderr:
+            self.assertEqual(packet_client.main(), 1)
+        # The size check comes first: nothing is sent, and the fixed code alone reaches the writer log.
+        connect.assert_not_called()
+        self.assertEqual(stderr.getvalue(), "request_too_large\n")
+        self.assertEqual((self.tree / "answer.py").read_bytes(), b"value = 1\n")
+
+    def test_every_refusal_code_crosses_the_writer_boundary(self):
+        from getzilla_factory import local_writer
+        self.assertEqual(set(local_writer._PACKET_REFUSALS.values()), set(packet_client.REFUSAL_CODES))
+
     def test_broken_reply_or_second_unauthorized_change_leaves_files_untouched(self):
         edits = json.loads(self.reply["choices"][0]["message"]["content"])["edits"]
         for bad in (edits + [dict(edits[0], path="private")], [dict(edits[0], old="missing")], [], edits * 2):
