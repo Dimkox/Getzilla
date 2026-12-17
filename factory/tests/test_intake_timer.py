@@ -551,7 +551,7 @@ class IntakeTimerTests(unittest.TestCase):
             (release / "RELEASE_SHA").write_text("a" * 40)
             expect("release_mismatch")
             (release / "RELEASE_SHA").write_text(base)
-            with patch.dict(os.environ, FACTORY_PRIVATE_TOKEN="test-only-operator-token"):
+            with patch.dict(os.environ, FACTORY_UNLISTED_SETTING="unlisted"):
                 expect("settings_rejected")
             with patch.dict(os.environ, FACTORY_PACKET_BASE="invalid"):
                 expect("base_invalid")
