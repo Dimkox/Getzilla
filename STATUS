@@ -15,3 +15,4 @@
 2026-12-17T15:16Z ask 0 faddbbc399e5f56a5270e14365f0a80d16b59e22 code review High: packet_scope lacks scripts/getzilla_factory_* (Low 11623). fix or accept?
 2026-12-17T15:40Z pr 0 PR#904 42e9eddead8d6ae97245dc29405673954b528820 part 2 of #901 split pushed, #901 closed without merge
 2026-12-17T15:40Z review 0 PR#904 42e9eddead8d6ae97245dc29405673954b528820 part 2 of #901 split, request in GZDEV-265
+2026-12-17T15:43Z runner 0 zcode-runner.timer enabled, every 10 min, flock, limit 45 min, logs ~/.local/state/zcode-runner
