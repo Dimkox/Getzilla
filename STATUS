@@ -23,3 +23,5 @@
 2026-12-17T16:54Z stable 0 5d6567432e93f8c17f4cfaa97149e328dd48ba59 воркер 834 с без перезапуска, NRestarts 0; intake и export: код 0
 2026-12-17T17:01Z task 0 GZDEV-388 GigaChat REST stage A: adapter behind provider boundary, no paid calls; steps in GZDEV-388
 2026-12-17T18:28Z factory 0 #905 GigaChat OAuth slice submitted to Factory 18:26:48Z (GZDEV-388, Jira GZDEV-258 11658)
+2026-12-17T18:42Z pr 0 PR#906 5b2deab40195e6a9cdf100b36ae79fdf47495583 stub for Factory issue 905 (GZDEV-388), fitness pass
+2026-12-17T18:42Z review 0 PR#906 5b2deab40195e6a9cdf100b36ae79fdf47495583 GigaChat OAuth stub for Factory issue 905
