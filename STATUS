@@ -25,3 +25,4 @@
 2026-12-17T18:28Z factory 0 #905 GigaChat OAuth slice submitted to Factory 18:26:48Z (GZDEV-388, Jira GZDEV-258 11658)
 2026-12-17T18:42Z pr 0 PR#906 5b2deab40195e6a9cdf100b36ae79fdf47495583 stub for Factory issue 905 (GZDEV-388), fitness pass
 2026-12-17T18:42Z review 0 PR#906 5b2deab40195e6a9cdf100b36ae79fdf47495583 GigaChat OAuth stub for Factory issue 905
+2026-12-17T19:49Z runner 0 zcode CLI on claw: API-key access of the Personal Coding Plan, model GLM-5.4, prompt test ok
