@@ -42,3 +42,5 @@
 2026-12-17T20:41Z review 0 PR#910 348db53f4b778942faa63f460b49250af34b8d70
 2026-12-17T20:45Z fix 0 348db53f4b778942faa63f460b49250af34b8d70 #907: intake reject (updated_at>label 1s), метка переставлена, submitted 1
 2026-12-17T20:45Z review 0 PR#910 348db53f4b778942faa63f460b49250af34b8d70 Factory #907 planner AC-фильтр
+2026-12-17T20:56Z automerge 0 PR#910 348db53f4b778942faa63f460b49250af34b8d70 merged, linux and windows green; main e7eb3e601eaa8a1daba7fc6853f796bbe3643f1d
+2026-12-17T20:56Z wait 0 main CI of e7eb3e601eaa8a1daba7fc6853f796bbe3643f1d before the claw release (GZDEV-258 11552)
