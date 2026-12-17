@@ -77,3 +77,5 @@
 2026-12-17T23:26Z review 0 PR#919 266aab215a6990b69f4554e4b95590f78fb6dfb7
 2026-12-17T23:33Z intake 1 #918 hand start 23:33Z {"error": "intake_schedule_unavailable", "stage": "scan_unavailable"}
 2026-12-17T23:37Z intake 0 #918 hand start 23:37Z {"rejected": 0, "skipped": 4, "submitted": 1}
+2026-12-17T23:56Z pr 0 PR#920 factory/918 d9742eb5 planner FORBID path without directory; +7/-1, RED by assertion on main, GREEN 16 tests in the bare worker environment
+2026-12-17T23:56Z review 0 PR#920 d9742eb54561e2933dec6e41dfd261278a7ffbbc
