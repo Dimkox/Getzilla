@@ -17,3 +17,4 @@
 2026-12-17T15:40Z review 0 PR#904 42e9eddead8d6ae97245dc29405673954b528820 part 2 of #901 split, request in GZDEV-265
 2026-12-17T15:43Z runner 0 zcode-runner.timer enabled, every 10 min, flock, limit 45 min, logs ~/.local/state/zcode-runner
 2026-12-17T15:46Z wait 0 PR#904 42e9eddead8d6ae97245dc29405673954b528820 CI идёт, linux и windows не готовы, отказов нет, #901 закрыт без слияния
+2026-12-17T16:00Z ask 0 42e9eddead8d6ae97245dc29405673954b528820 linux красный: test_economics_protected_reader, не T21. перезапуск задания?
