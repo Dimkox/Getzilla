@@ -99,13 +99,20 @@ def install_profile(source, destination):
     raw = _installed(data, digest, prompt_file)
     if len(raw) > MAX_PROFILE_BYTES:
         raise ValueError("oversized packet profile")
+    earlier = False
     if destination.exists() or destination.is_symlink():
         previous = read_private_file(destination, MAX_PROFILE_BYTES, single_link=True)
         if previous != raw:
             # A new release of the packet client replaces its own earlier profile. Nothing else does.
             if not _earlier(data, digest, destination, previous):
                 raise ValueError("conflicting packet profile")
-            _replace(destination, raw)
+            earlier = True
+    # Both files are proven before either is written: a conflicting prompt must not stay beside a new profile.
+    if ((prompt_file.exists() or prompt_file.is_symlink())
+            and read_private_file(prompt_file, MAX_PROFILE_BYTES, single_link=True) != packet_scope.TEMPLATE):
+        raise ValueError("conflicting packet profile")
+    if earlier:
+        _replace(destination, raw)
     _create(prompt_file, packet_scope.TEMPLATE)
     _create(destination, raw)
     load_worker_profile(destination)

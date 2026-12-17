@@ -686,17 +686,17 @@ else:
                 ("other source", other_source, earlier, False),
                 ("tool missing", old_raw, None, False),
                 ("tool replaced", old_raw, b"# another file under the name of the tool\n", False),
+                ("not utf-8", old_raw[:-2] + b"\xff\n", earlier, False),
                 ("tool symlink", old_raw, "symlink", False),
                 ("unrelated", b"unrelated", earlier, False)):
             with self.subTest(case=case), patch.object(packet_install, "TOOLS", tools):
-                if tool_bytes is None:
-                    tool.unlink(missing_ok=True)
-                elif tool_bytes == "symlink":
+                # The link of one case must not carry over: a write through it leaves the next case a link.
+                tool.unlink(missing_ok=True)
+                if tool_bytes == "symlink":
                     other = tools / "other.py"
                     other.write_bytes(earlier)
-                    tool.unlink(missing_ok=True)
                     tool.symlink_to(other)
-                else:
+                elif tool_bytes is not None:
                     tool.write_bytes(tool_bytes)
                 destination.write_bytes(raw)
                 destination.chmod(0o600)
@@ -712,6 +712,18 @@ else:
                         install_profile(source, destination)
                     self.assertEqual(destination.read_bytes(), raw)
                     self.assertEqual(destination.stat().st_ino, inode)
+
+        # A prompt that is not the template refuses the migration before the profile is touched.
+        with patch.object(packet_install, "TOOLS", tools), self.subTest(case="conflicting prompt"):
+            tool.write_bytes(earlier)
+            destination.write_bytes(old_raw)
+            destination.chmod(0o600)
+            prompt_file.write_bytes(b"another prompt")
+            prompt_file.chmod(0o600)
+            with self.assertRaisesRegex(ValueError, "^conflicting packet profile$"):
+                install_profile(source, destination)
+            self.assertEqual(destination.read_bytes(), old_raw)
+            self.assertEqual(prompt_file.read_bytes(), b"another prompt")
 
     def _compose(self, profile):
         from getzilla_factory.launcher import LauncherError, default_writer_port
