@@ -60,3 +60,4 @@
 2026-12-17T22:23Z intake 0 #912 hand start 22:23Z {"rejected": 0, "skipped": 4, "submitted": 1}
 2026-12-17T22:28Z issue 0 #913 Planner ignores a FORBID path without a directory
 2026-12-17T22:28Z issue 0 #914 Planner keeps quotes of a FILES path and removes only backticks
+2026-12-17T22:28Z issue 0 #915 observe_job reports a missing job as an unavailable store
