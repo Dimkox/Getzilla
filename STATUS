@@ -11,3 +11,5 @@
 2026-12-17T14:24Z ask 0 2b6d1470fb73f19a30736622bd9c01228b8759e0 part 2 security review FAIL Medium gz_publish.py:95 TOCTOU; fix or accept?
 2026-12-17T14:57Z merge 0 PR#903 7b412b5d0347537ad50526f1abadf140c01ffd68 merged by automerge after thread resolved
 2026-12-17T14:59Z fitness 0 e97dd16fb9b517bba3b36facea1f2dc9cb523df1 base 7b412b5d pass, risk green; part 2 + fix 3fa3633e
+2026-12-17T15:16Z fitness 0 faddbbc399e5f56a5270e14365f0a80d16b59e22 base 7b412b5d pass; fix 3fa3633e+faddbbc3 re-read issue and binding
+2026-12-17T15:16Z ask 0 faddbbc399e5f56a5270e14365f0a80d16b59e22 code review High: packet_scope lacks scripts/getzilla_factory_* (Low 11623). fix or accept?
