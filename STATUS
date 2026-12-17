@@ -66,3 +66,4 @@
 2026-12-17T22:33Z review 0 PR#917 8aa8817316c7d683583e1b0a8b58c57c142f5b36
 2026-12-17T22:37Z refused 912 answer_not_json
 2026-12-17T22:37Z label 0 #913 factory next Factory issue after answer_not_json on #912
+2026-12-17T22:39Z intake 0 #913 hand start 22:39Z {"rejected": 0, "skipped": 4, "submitted": 1}
