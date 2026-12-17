@@ -50,3 +50,4 @@
 2026-12-17T21:25Z intake 0 #908 hand start 21:24:22Z exit 0 {"rejected": 0, "skipped": 3, "submitted": 1} on e7eb3e60
 2026-12-17T21:31Z pr 0 PR#911 factory/908-bbd30073 fdac630f for #908: planner.py +5/-2, test_planner.py +9; bare 15 OK, RED on main, ruff clean, fitness pass green
 2026-12-17T21:31Z review 0 PR#911 fdac630f94a31b09b812ad3fdaf46b481002f200
+2026-12-17T21:50Z merged 908 PR#911 fdac630f automerge 21:43:57Z main 9998e38520d392ae546b6bae9e9ed33ef85f928b; main CI runs 50164857716 50164857866
