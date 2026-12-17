@@ -2,3 +2,6 @@
 2026-12-17T11:45Z cleanup 0 PR#901 codex timer off, sys factory timers on, no leftovers; other session closed by owner
 2026-12-17T11:45Z plan 0 a4e8bde7 PR1 4 files store/api+tests; PR2 other 28 from 26683fda
 2026-12-17T11:45Z fitness 0 a4e8bde7 base 8f035d34 pass, risk green
+2026-12-17T12:01Z push 0 a4e8bde7 branch l5/GZDEV-258-issue-projection-guard pushed, receipts 3 of 3, gate pass
+2026-12-17T12:21Z prep 0 2b6d1470 PR2 local on a4e8bde7, 28 files, fitness pass, factory 211 + scripts 84 tests passed, not pushed until #903 merges
+2026-12-17T13:43Z review 0 PR#903 a4e8bde782d57126f73b8f9dfc19e6eac6a237e3 part 1 of #901 split, request GZDEV-265 11630
