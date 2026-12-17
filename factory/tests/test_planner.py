@@ -116,6 +116,15 @@ class PlannerTests(unittest.TestCase):
         [node] = build_dag(issue(body.replace("src/config/child.py", "src/config_extra.py")))
         self.assertEqual(node.files, ("src/config_extra.py",))
 
+    def test_rejects_forbidden_directory_listed_without_trailing_slash(self):
+        body = BODY.replace("`src/module.py`", "`src/other`")
+        body = body.replace(
+            "`.github/workflows/ci.yml`",
+            "`.github/workflows/ci.yml` and `src/other/`",
+        )
+        with self.assertRaisesRegex(PlannerError, "both FILES and FORBID"):
+            build_dag(issue(body))
+
     def test_normalizes_dot_slash_in_files_and_forbid(self):
         body = BODY.replace("src/module.py", "./src/module.py")
         body = body.replace(".github/workflows/ci.yml", "./.github")
