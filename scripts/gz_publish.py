@@ -166,6 +166,11 @@ def deliver(repo, manifest, journal, entry, remote):
         entry.update(stage=stage, number=number)
         export.save(journal, entry)
 
+    def unchanged():
+        # The request is read again before each write: an issue edited after the work
+        # started is not published, even when the label check still passes.
+        require(remote.issue(manifest["issue"]).source_digest == manifest["source_digest"], "issue-changed")
+
     run, head = manifest["run_id"], manifest["head"]
     issue = manifest["issue"]
     branch = f"factory/{issue}-" + run[:8]
@@ -176,6 +181,7 @@ def deliver(repo, manifest, journal, entry, remote):
         record("staging")
         remote.stage_objects(repo, manifest)
         require(remote.branch(branch) is None, "branch already exists")
+        unchanged()
         record("creating_ref")
         remote.create_ref(branch, head)
         record("ref_created")
@@ -184,6 +190,7 @@ def deliver(repo, manifest, journal, entry, remote):
         record("ref_created")
     if entry["stage"] == "ref_created":
         require(remote.branch(branch) == head, "branch changed")
+        unchanged()
         record("opening_pr")
         record("pr_open", remote.open_pr(branch, title, body))
     if entry["stage"] == "opening_pr":

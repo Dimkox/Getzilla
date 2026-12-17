@@ -209,6 +209,31 @@ class PublicationTests(unittest.TestCase):
         self.remote.open_pr.assert_not_called()
         self.remote.request.assert_not_called()
 
+    def test_issue_edited_after_the_first_check_is_not_published(self):
+        from dataclasses import replace
+        self.export()
+        edited = replace(self.issue, source_digest="0" * 64)
+        self.remote.issue.side_effect = [self.issue, edited]
+        with self.assertRaisesRegex(ValueError, "^issue-changed$"):
+            self.publish()
+        self.remote.create_ref.assert_not_called()
+        self.remote.open_pr.assert_not_called()
+        self.remote.request.assert_not_called()
+        # The ref exists already when the second read refuses: the pull request is not opened.
+        self.remote.issue.side_effect = [self.issue, self.issue, edited]
+        with self.assertRaisesRegex(ValueError, "^issue-changed$"):
+            self.publish()
+        self.remote.create_ref.assert_called_once()
+        self.remote.open_pr.assert_not_called()
+        self.remote.request.assert_not_called()
+        # A repeated run with the same issue does not write anything twice.
+        self.remote.issue.side_effect = None
+        self.remote.issue.return_value = edited
+        with self.assertRaisesRegex(ValueError, "issues refused"):
+            self.publish()
+        self.remote.create_ref.assert_called_once()
+        self.remote.open_pr.assert_not_called()
+
     def test_revoked_entry_does_not_block_an_independent_valid_entry(self):
         stale = "a0000000-0000-4000-8000-000000000003"
         folder = self.export()
@@ -222,7 +247,7 @@ class PublicationTests(unittest.TestCase):
         bundle = stale_folder / "change.bundle"
         bundle.write_bytes((folder / "change.bundle").read_bytes())
         bundle.chmod(0o644)
-        self.remote.issue.side_effect = [ValueError("revoked"), self.issue]
+        self.remote.issue.side_effect = [ValueError("revoked"), self.issue, self.issue, self.issue]
         with self.assertRaisesRegex(ValueError, "issue"):
             self.publish()
         self.remote.open_pr.assert_called_once()
