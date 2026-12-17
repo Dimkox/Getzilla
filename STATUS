@@ -73,3 +73,5 @@
 2026-12-17T22:58Z merged 0 PR#917 5851546 Claude GZDEV-265 11690 approved on 8aa88173, automerge 22:52Z
 2026-12-17T23:13Z ci 1 5851546 linux red on main: native installer clean scenario command 010 on x64 and arm64 (green on the PR head 8aa88173); rerun of the failed jobs 23:13Z, attempt 3
 2026-12-17T23:23Z deploy 0 585154660ae00c6bde0375b7e9fd41318c766678 claw released on main after PR #917 (GZDEV-258 11552 items 1-4) worker restarted after the packet profile was rebuilt for the new pa
+2026-12-17T23:26Z pr 0 PR#919 l5/GZDEV-258-packet-red-error 266aab21 RED by a unittest error of the candidate test; 20 tests, 4/4 mutants, fitness pass
+2026-12-17T23:26Z review 0 PR#919 266aab215a6990b69f4554e4b95590f78fb6dfb7
