@@ -64,3 +64,4 @@
 2026-12-17T22:28Z issue 0 #916 strict_json_object lets an oversized JSON number escape as a bare ValueError
 2026-12-17T22:33Z pr 0 PR#917 l5/GZDEV-258-refusal-codes 8aa88173 GZDEV-258 11673 item 1: reason codes for mute refusals; 44 tests, 14/14 mutants, fitness pass
 2026-12-17T22:33Z review 0 PR#917 8aa8817316c7d683583e1b0a8b58c57c142f5b36
+2026-12-17T22:37Z refused 912 answer_not_json
