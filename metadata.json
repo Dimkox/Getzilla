@@ -1,0 +1,49 @@
+{
+  "cli_version": "0.13.5",
+  "checkpoint_id": "01MA5GEEC8H3F6H1QFK06VM7VP",
+  "strategy": "manual-commit",
+  "branch": "fix/791-bubblewrap-sysctl",
+  "checkpoints_count": 2,
+  "files_touched": [
+    ".codex-attachments/8cb0be96-ccec-4948-9896-087a631ea5d3/3ef6ed01-c670-4b21-aaf4-5187ffb1fa69/56903.jpg",
+    "STOP"
+  ],
+  "sessions": [
+    {
+      "metadata": "/0/metadata.json",
+      "transcript": "/0/full.jsonl",
+      "compact_transcript": "/0/transcript.jsonl",
+      "content_hash": "/0/content_hash.txt",
+      "prompt": "/0/prompt.txt"
+    }
+  ],
+  "token_usage": {
+    "input_tokens": 24161,
+    "cache_creation_tokens": 0,
+    "cache_read_tokens": 2306914,
+    "output_tokens": 6178,
+    "api_call_count": 34,
+    "subagent_tokens": {
+      "input_tokens": 911,
+      "cache_creation_tokens": 0,
+      "cache_read_tokens": 112925,
+      "output_tokens": 674,
+      "api_call_count": 4
+    },
+    "subagent_tokens_complete": true
+  },
+  "redaction": {
+    "replacements": 237,
+    "layers": {
+      "betterleaks": 24,
+      "connection_string": 0,
+      "credential_key": 0,
+      "credential_value": 6,
+      "credentialed_uri": 0,
+      "entropy": 207,
+      "key_context": 0,
+      "provider_token": 0,
+      "shell_stdin": 0
+    }
+  }
+}
