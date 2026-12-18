@@ -244,6 +244,107 @@ class IntakeTimerTests(unittest.TestCase):
             runner.retry_packet(self.ledger, lambda: "b" * 40)
         self.assertEqual(self.admissions(self.ledger), rows)
 
+    def test_prepare_ledger_refuses_a_damaged_ledger_and_keeps_the_legacy_ledger(self):
+        from getzilla_factory import github_intake
+        from getzilla_factory.github_intake import initialize_admission_state
+
+        class StubCursor:
+            def __init__(self, rows):
+                self.rows = rows
+
+            def fetchall(self):
+                return self.rows
+
+        class Damaged:
+            # Delegate to the real connection; only quick_check reports damage.
+            def __init__(self, db):
+                self.db = db
+
+            def execute(self, sql, *args):
+                cursor = self.db.execute(sql, *args)
+                if "quick_check" in sql:
+                    return StubCursor([("damaged",)])
+                return cursor
+
+            def __getattr__(self, name):
+                return getattr(self.db, name)
+
+            def __enter__(self):
+                self.db.__enter__()
+                return self
+
+            def __exit__(self, *args):
+                return self.db.__exit__(*args)
+
+        real_open = github_intake._open_admission_state
+
+        def opened(path, **kwargs):
+            return Damaged(real_open(path, **kwargs))
+
+        self.legacy.parent.mkdir(mode=0o700)
+        initialize_admission_state(self.legacy)
+        with patch("getzilla_factory.github_intake._open_admission_state", opened):
+            with self.assertRaises(ValueError):
+                self.install()
+        self.assertTrue(self.legacy.exists())
+        self.assertFalse(self.ledger.exists())
+        self.assertFalse(self.state.exists())
+
+    def test_retry_packet_verifies_the_backup_copy_before_removing_the_pin(self):
+        from getzilla_factory import github_intake
+
+        class StubCursor:
+            def __init__(self, rows):
+                self.rows = rows
+
+            def fetchall(self):
+                return self.rows
+
+            def fetchone(self):
+                return self.rows[0]
+
+        class FaultyBackup:
+            # Delegate to the real copy connection and fault one statement.
+            def __init__(self, db, fault, original):
+                self.db, self.fault, self.original = db, fault, original
+
+            def execute(self, sql, *args):
+                cursor = self.db.execute(sql, *args)
+                if self.fault == "quick_check" and "quick_check" in sql:
+                    return StubCursor([("damaged",)])
+                if self.fault == "packet_row" and "FROM issue_admission" in sql:
+                    return StubCursor([("tampered",) + self.original[1:]])
+                return cursor
+
+            def __getattr__(self, name):
+                return getattr(self.db, name)
+
+            def __enter__(self):
+                self.db.__enter__()
+                return self
+
+            def __exit__(self, *args):
+                return self.db.__exit__(*args)
+
+        rows = self.seed_retry()
+        original = rows[0][2:]
+        real_open = github_intake._open_admission_state
+
+        def opened(fault):
+            def _open(path, **kwargs):
+                db = real_open(path, **kwargs)
+                if Path(path).name.startswith("admission-857-"):
+                    return FaultyBackup(db, fault, original)
+                return db
+            return _open
+
+        for fault in ("quick_check", "packet_row"):
+            with self.subTest(fault=fault):
+                with patch("getzilla_factory.github_intake._open_admission_state", opened(fault)):
+                    with self.assertRaises(ValueError):
+                        runner.retry_packet(self.ledger, lambda: "b" * 40)
+        self.assertEqual(self.admissions(self.ledger), rows)
+
     def test_retry_packet_rolls_back_if_delete_fails(self):
         rows = self.seed_retry()
         scan = runner.scan_lock
