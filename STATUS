@@ -143,3 +143,4 @@
 2026-12-18T05:36Z intake 0 #931 hand start 05:36Z {"rejected": 0, "skipped": 3, "submitted": 1}
 2026-12-18T05:38Z pr 0 PR#935 0bafb82e the oversized JSON number test asserts the refusal (Low of #924); 1 file
 2026-12-18T05:38Z review 0 PR#935 0bafb82eca613d2665463401ed443d61ccba5fc2
+2026-12-18T05:53Z merged 0 PR#935 65cf4358 the oversized JSON number test asserts the refusal (Low of #924, GZDEV-265 11746); executor PR, no issue
