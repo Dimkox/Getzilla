@@ -81,3 +81,5 @@
 2026-12-17T23:56Z review 0 PR#920 d9742eb54561e2933dec6e41dfd261278a7ffbbc
 2026-12-18T00:09Z merged 918 PR#920 d9742eb5 слит автослиянием 00:08:51Z, main 73cf2d36
 2026-12-18T00:30Z deploy 0 73cf2d3609e6bf2451b3cad82acd3e0f535fdd14 claw released on main after PR #920 (GZDEV-258 11552 items 1-4) GZDEV-258 11673: issue 918, planner path with a dot
+2026-12-18T00:32Z pr 0 PR#921 79b38fe2 tests for the surviving mutants (11673 item 2); 115 tests, 16/16 mutants, fitness pass
+2026-12-18T00:32Z review 0 PR#921 79b38fe269956ccb0ac63b645e10c4bfeba76224
