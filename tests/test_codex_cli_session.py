@@ -176,6 +176,31 @@ class CodexCliSessionTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(json.loads(result.stdout)['status'], 'cancelled')
 
+    def approve(self, *arguments, environment=None):
+        return self.invoke(PROJECT / 'scripts/getzilla_approve.py', arguments, environment=environment)
+
+    def test_approve_cli_selects_the_session_like_the_route_cli(self):
+        self.acquire_plain()
+        command = ('protected-path', '--reason', 'Thread of the owner', '--source', 'explicit-user-consent',
+                   '--action', 'protected-path-write', '--resource', 'README.md')
+        refused = [
+            {},
+            {'CODEX_SESSION_ID': 'invalid owner', 'CODEX_THREAD_ID': self.owner},
+            {'CODEX_SESSION_ID': '', 'CODEX_THREAD_ID': self.owner},
+            {'CODEX_SESSION_ID': 'foreign', 'CODEX_THREAD_ID': self.owner},
+            {'CLAUDE_CODE_SESSION_ID': 'foreign', 'CODEX_THREAD_ID': self.owner},
+            {'GETZILLA_SESSION_ID': 'foreign', 'CODEX_THREAD_ID': self.owner},
+        ]
+        before = self.authority()
+        for environment in refused:
+            with self.subTest(environment=environment):
+                result = self.approve(*command, environment=environment)
+                self.assertNotEqual(result.returncode, 0, result.stdout)
+        self.assertEqual(self.authority(), before)
+        result = self.approve(*command, environment={'CODEX_THREAD_ID': self.owner})
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(json.loads(result.stdout)['route_id'], self.route_id)
+
     def test_hook_payload_keeps_precedence_over_cli_environment(self):
         self.acquire_plain()
         before = self.authority()
