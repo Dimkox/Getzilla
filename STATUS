@@ -210,3 +210,4 @@
 2026-12-18T22:49Z label 0 #947 factory settings read_private_file: NUL byte in a path gives SettingsError
 2026-12-18T22:52Z issue 0 #953 TaskPacketV1.from_dict lets a bare TypeError escape when limits is null
 2026-12-18T22:52Z issue 0 #954 TaskIntakeV1.from_dict lets a bare TypeError escape for a nested handoff that is null
+2026-12-18T22:56Z issue 0 #955 TaskPacketV1.from_dict lets a bare TypeError escape when role is a list or an object
