@@ -216,3 +216,4 @@
 2026-12-18T22:59Z intake 0 #947 hand start 22:59Z {"rejected": 0, "skipped": 3, "submitted": 1}
 2026-12-18T23:11Z pr 0 PR#958 aa9958bc Factory by issue #947: settings read_private_file: NUL byte in a path gives SettingsError
 2026-12-18T23:11Z review 0 PR#958 aa9958bc0c8a98aa787c9e0478e2af4ad7d3f9b2
+2026-12-18T23:12Z label 0 #948 factory landing_artifact _private_output_directory: NUL byte in an output path gives LandingArtifactError
