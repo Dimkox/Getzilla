@@ -142,7 +142,7 @@ def strict_json_object(raw: bytes) -> dict[str, Any]:
         )
     except ProtocolError:
         raise
-    except ValueError as exc:
+    except (ValueError, RecursionError) as exc:
         raise ProtocolError("invalid_json") from exc
     if not isinstance(value, dict):
         raise ProtocolError("invalid_event")
