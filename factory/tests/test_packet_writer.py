@@ -493,6 +493,9 @@ else:
             "factory/src/getzilla_factory/packet_client.py", "factory/src/getzilla_factory/packet_scope.py",
             "factory/src/getzilla_factory/workspace.py", "factory/src/getzilla_factory/local_writer.py",
             "factory/src/getzilla_factory/model_proxy.py", "src/security_policy.py", "src/m0_authority.py",
+            ".GITHUB/workflows/build.yml", "Architecture/System.yaml", "Trust-CI/policy.py",
+            "Factory/Runtime/service.in", "factory/src/getzilla_factory/PACKET_CLIENT.py",
+            "src/Security_Policy.py", "src/M0_Authority.py",
         )
         for path in paths:
             with self.subTest(path=path), self.assertRaisesRegex(WorkflowRejected, "^packet-path-protected$"):
@@ -598,6 +601,32 @@ else:
             packet_scope.bind(material, candidate, GRANT, dict(context, head_sha="different"))
         with self.assertRaises(WorkflowRejected):
             packet_scope.bind(material, candidate, replace(GRANT, packet_digest="different"), context)
+        with patch.dict(context, verification=["other"]):
+            with self.assertRaises(WorkflowRejected):
+                packet_scope._verified(context, GRANT.task_id)
+            with self.assertRaisesRegex(WorkflowRejected, "^packet-scope-mismatch$"):
+                store.workflow_boundary.candidate(None, key)
+
+    def test_execution_claim_refuses_packet_boundary_subclasses(self):
+        from dataclasses import replace
+        from types import SimpleNamespace
+        from factory.tests.test_execution_service import NOW, WORKER, selection, trusted_registry
+        from getzilla_factory import packet_scope
+        from getzilla_factory.service import FactoryService
+        from getzilla_factory.models import RunRole
+        from getzilla_factory.workflow import WorkflowRejected
+
+        class Loose(packet_scope.PacketBoundary):
+            pass
+
+        template = selection()
+        template["provider"].update(adapter_id=packet_client.CLIENT, model_id=packet_client.MODEL)
+        service = FactoryService(SimpleNamespace(workflow_boundary=Loose(lambda cursor: None)),
+                                 execution_registry=trusted_registry(template))
+        actor = replace(WORKER, repositories=frozenset({"Dimkox/Getzilla"}))
+        with self.assertRaisesRegex(WorkflowRejected, "^packet-workflow-required$"):
+            service.claim_execution(owner=actor.actor_id, role=RunRole.WRITER, repositories=("Dimkox/Getzilla",),
+                                    lease_seconds=300, selection=template, actor=actor, now=NOW)
 
     def test_install_separate_empty_profile_and_retain_original(self):
         from factory.tests.test_launcher import model_worker_profile_data, write_profile

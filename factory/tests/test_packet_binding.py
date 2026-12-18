@@ -502,3 +502,75 @@ class PacketBindingTests(unittest.TestCase):
         self.sql.rows.append((candidate.factory_task_id, "cancelled", None, self.sql.body))
         self.assertEqual(worker.step(NOW).reason, "packet-unavailable")
         self.assertEqual(self.sql.lease_count, 0)
+
+
+    def reseal(self, body):
+        # Recompute the identity the way packet_scope._accepted does for a changed body.
+        # request_id covers the reserialized authority; intent_digest covers request_id.
+        from getzilla_factory.contracts import TaskIntakeV1, canonical_digest
+        raw = {key: value for key, value in body.items() if key not in {"intent_digest", "idempotency_key"}}
+        raw["m0_authority"] = {key: value for key, value in raw["m0_authority"].items() if value is not None}
+        expiry = TaskIntakeV1.from_dict(raw, now=NOW).m0_authority.expires_at.isoformat()
+        raw["m0_authority"]["expires_at"] = expiry
+        raw.pop("request_id")
+        request_id = "github-" + canonical_digest(raw)
+        intake = TaskIntakeV1.from_dict(dict(raw, request_id=request_id), now=NOW)
+        return dict(body, request_id=request_id, intent_digest=intake.intent_digest,
+                    idempotency_key=intake.idempotency_key)
+
+    def accepted_revision(self):
+        issue, context = packet_scope.read_admissions()[0]
+        return packet_scope.expected(BASE, issue), context
+
+    def test_accepted_intent_refuses_a_body_missing_the_optional_m0_fields(self):
+        self.runner.invoke(0, scheduled=True)
+        revision, context = self.accepted_revision()
+        task, state, _, body = self.sql.rows[0]
+        self.assertIsNotNone(packet_scope._accepted(self.sql, revision, context))
+        altered = json.loads(json.dumps(body))
+        for field in ("observed_at", "check_name", "exact_head_sha"):
+            del altered["m0_authority"][field]
+        self.sql.rows[0] = (task, state, None, self.reseal(altered))
+        with self.assertRaises(WorkflowRejected):
+            packet_scope._accepted(self.sql, revision, context)
+
+    def test_accepted_intent_refuses_limits_below_the_contract_defaults(self):
+        self.runner.invoke(0, scheduled=True)
+        revision, context = self.accepted_revision()
+        task, state, _, body = self.sql.rows[0]
+        altered = json.loads(json.dumps(body))
+        altered["limits"]["wall_seconds"] = 7200
+        self.sql.rows[0] = (task, state, None, self.reseal(altered))
+        altered_context = json.loads(json.dumps(context))
+        altered_context["limits"]["wall_seconds"] = 7200
+        with self.assertRaises(WorkflowRejected):
+            packet_scope._accepted(self.sql, revision, altered_context)
+
+    def test_lab_boundary_never_selects_a_pin_from_another_base(self):
+        from dataclasses import asdict
+        from getzilla_factory.contracts import TaskLimitsV1
+        from getzilla_factory.github_intake import packet_envelope
+
+        self.runner.invoke(0, scheduled=True)
+        issue, _ = packet_scope.read_admissions()[0]
+        task, _, _, body = self.sql.rows[0]
+        self.sql.rows[0] = (task, "leased", None, body)
+        old = "c" * 40
+        revision = packet_scope.expected(old, issue)
+        architecture = dict(architecture_contract_version=1, architecture_digest="4" * 64,
+                            architecture_evidence_digest="4" * 64, exact_base_sha=old, exact_head_sha=old)
+        governance = dict(governance_contract_version=1, governance_digest="5" * 64,
+                          governance_evidence_digest="5" * 64, architecture_digest="4" * 64,
+                          exact_base_sha=old, exact_head_sha=old)
+        from getzilla_factory.service import _GITHUB_ADMISSION_CONTEXT
+        saved = {key: revision[key] for key in revision.keys() & _GITHUB_ADMISSION_CONTEXT}
+        saved.update(architecture=architecture, governance=governance, policy_digest="5" * 64,
+                     limits=asdict(TaskLimitsV1()), contract_version=1)
+        envelope = json.dumps(packet_envelope(issue, saved))
+        with closing(sqlite3.connect(self.runner.state)) as db, db:
+            db.execute("DELETE FROM issue_admission")
+            db.execute("INSERT INTO issue_admission VALUES(?,?,?,?,?,?)",
+                       ("dimkox/getzilla", 857, *fixture_issue.LABEL, issue.source_digest, envelope))
+        boundary = packet_scope.lab_boundary(BASE, lambda cursor: True, "unused")
+        with self.assertRaisesRegex(WorkflowRejected, "^packet-unavailable$"):
+            boundary._load_current(self.sql)
