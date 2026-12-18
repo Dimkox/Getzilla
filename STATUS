@@ -164,3 +164,4 @@
 2026-12-18T11:52Z merged 0 #937 Factory PR #939 MERGED 4ab5ee74 2026-12-18T11:51:21Z; issue closed, label factory removed
 2026-12-18T11:55Z issue 0 #940 protocol strict_json_object lets a RecursionError escape on deep JSON
 2026-12-18T11:55Z issue 0 #941 landing strict_json_object misses RecursionError and huge integers
+2026-12-18T12:06Z fitness 0 476eeb73f1d08a6783ffe9eba9c3418bf981c5ca traceback starts at the block or after a chain sentence (#938); 10 mutants killed
