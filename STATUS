@@ -184,3 +184,4 @@
 2026-12-18T12:47Z label 0 #941 factory landing strict_json_object: RecursionError and huge integers as invalid_json
 2026-12-18T12:48Z intake 1 #941 hand start 12:48Z {"rejected": 0, "skipped": 3, "submitted": 2}
 2026-12-18T21:18Z merged 0 #944 Factory PR #945 MERGED fc5bc907 2026-12-18T21:17:54Z; issue closed, label factory removed
+2026-12-18T21:18Z merged 0 PR#942 9187874be560d3212941163834c8a5432c1789d7 RED check reads the last traceback of a unittest block (issue #938); 2 files
