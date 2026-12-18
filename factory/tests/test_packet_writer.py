@@ -686,6 +686,101 @@ else:
             install_profile(source, destination)
         self.assertEqual(destination.read_text(), "unrelated")
 
+    def test_install_replaces_only_the_profile_of_an_earlier_packet_client(self):
+        import hashlib
+        from factory.tests.test_launcher import model_worker_profile_data, write_profile
+        from getzilla_factory import packet_install, packet_scope
+        from getzilla_factory.packet_install import install_profile
+
+        profile = model_worker_profile_data(self.root)
+        profile["model"].update(model_id=packet_client.MODEL, proxy_socket=packet_client.PROXY)
+        profile["selection"]["provider"]["model_id"] = packet_client.MODEL
+        source = write_profile(self.root, profile)
+        destination = self.root / "ordinary.json"
+        prompt_file = destination.with_suffix(".prompt")
+        tools = self.root / "libexec"
+        tools.mkdir()
+        data = json.loads(source.read_bytes())
+        digest = hashlib.sha256(Path(packet_client.__file__).read_bytes()).hexdigest()
+        earlier = b"# the packet client of the earlier release\n"
+        old_digest = hashlib.sha256(earlier).hexdigest()
+        tool = tools / f"getzilla-packet-{old_digest}.py"
+        with patch.object(packet_install, "TOOLS", tools):
+            current = packet_install._installed(data, digest, prompt_file)
+            old_raw = packet_install._installed(data, old_digest, prompt_file)
+            other_source = packet_install._installed(dict(data, policy_version="earlier"), old_digest, prompt_file)
+        for case, raw, tool_bytes, replaced in (
+                ("earlier client", old_raw, earlier, True),
+                ("edited", json.dumps(json.loads(old_raw), sort_keys=True).encode(), earlier, False),
+                ("other source", other_source, earlier, False),
+                ("tool missing", old_raw, None, False),
+                ("tool replaced", old_raw, b"# another file under the name of the tool\n", False),
+                ("not utf-8", old_raw[:-2] + b"\xff\n", earlier, False),
+                ("tool symlink", old_raw, "symlink", False),
+                ("unrelated", b"unrelated", earlier, False)):
+            with self.subTest(case=case), patch.object(packet_install, "TOOLS", tools):
+                # The link of one case must not carry over: a write through it leaves the next case a link.
+                tool.unlink(missing_ok=True)
+                if tool_bytes == "symlink":
+                    other = tools / "other.py"
+                    other.write_bytes(earlier)
+                    tool.symlink_to(other)
+                elif tool_bytes is not None:
+                    tool.write_bytes(tool_bytes)
+                destination.write_bytes(raw)
+                destination.chmod(0o600)
+                prompt_file.write_bytes(packet_scope.TEMPLATE)
+                prompt_file.chmod(0o600)
+                inode = destination.stat().st_ino
+                if replaced:
+                    install_profile(source, destination)
+                    self.assertEqual(destination.read_bytes(), current)
+                    self.assertNotEqual(destination.stat().st_ino, inode)
+                else:
+                    with self.assertRaisesRegex(ValueError, "^conflicting packet profile$"):
+                        install_profile(source, destination)
+                    self.assertEqual(destination.read_bytes(), raw)
+                    self.assertEqual(destination.stat().st_ino, inode)
+
+        # A prompt that is not the template refuses the migration before the profile is touched.
+        with patch.object(packet_install, "TOOLS", tools), self.subTest(case="conflicting prompt"):
+            tool.write_bytes(earlier)
+            destination.write_bytes(old_raw)
+            destination.chmod(0o600)
+            prompt_file.write_bytes(b"another prompt")
+            prompt_file.chmod(0o600)
+            with self.assertRaisesRegex(ValueError, "^conflicting packet profile$"):
+                install_profile(source, destination)
+            self.assertEqual(destination.read_bytes(), old_raw)
+            self.assertEqual(prompt_file.read_bytes(), b"another prompt")
+
+        # A prompt that cannot be written leaves the earlier profile complete; a missing prompt is written.
+        with patch.object(packet_install, "TOOLS", tools):
+            tool.write_bytes(earlier)
+            for case in ("prompt cannot be written", "prompt missing"):
+                with self.subTest(case=case):
+                    destination.write_bytes(old_raw)
+                    destination.chmod(0o600)
+                    if case == "prompt missing":
+                        prompt_file.unlink()
+                        install_profile(source, destination)
+                        self.assertEqual(destination.read_bytes(), current)
+                        self.assertEqual(prompt_file.read_bytes(), packet_scope.TEMPLATE)
+                        continue
+                    prompt_file.write_bytes(packet_scope.TEMPLATE)
+                    prompt_file.chmod(0o600)
+                    create = packet_install._create
+
+                    def failing(path, raw):
+                        if path == prompt_file:
+                            raise OSError("disk full")
+                        return create(path, raw)
+
+                    with patch.object(packet_install, "_create", failing), self.assertRaises(OSError):
+                        install_profile(source, destination)
+                    self.assertEqual(destination.read_bytes(), old_raw)
+                    self.assertEqual(prompt_file.read_bytes(), packet_scope.TEMPLATE)
+
     def _compose(self, profile):
         from getzilla_factory.launcher import LauncherError, default_writer_port
         from getzilla_factory.local_writer import LocalWriter
