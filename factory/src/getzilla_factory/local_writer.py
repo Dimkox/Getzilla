@@ -105,8 +105,13 @@ def _mask_text(value: str) -> str:
 
 
 def _one_line(value: str) -> str:
-    """NFC text without control characters on one line: the result broker refuses other text as terminal_text."""
-    flat = ''.join(' ' if ord(char) < 32 else char for char in unicodedata.normalize('NFC', value))
+    """NFC text on one line without the control characters of Unicode (C0, DEL, C1).
+
+    The result broker refuses a text with a character below 32 as terminal_text; the other control
+    characters would mislead the reader of the diagnostic.
+    """
+    flat = ''.join(' ' if ord(char) < 32 or 127 <= ord(char) <= 159 else char
+                   for char in unicodedata.normalize('NFC', value))
     return ' '.join(flat.split())
 
 
@@ -211,7 +216,8 @@ class LocalWriter:
             os.fsync(stream.fileno())
         os.replace(temporary, path)
 
-    def _process(self, command, workspace, run, phase, packet, deadline, stop=None, input_file=None):
+    def _process(self, command, workspace, run, phase, packet, deadline, stop=None, input_file=None,
+                 separate_errors=False):
         if (not all(hasattr(os, name) for name in ('waitid', 'WNOWAIT', 'WEXITED', 'WNOHANG'))
                 or signal.getsignal(signal.SIGCHLD) != signal.SIG_DFL):
             raise ValueError('owned child wait identity is unavailable')
@@ -242,12 +248,20 @@ class LocalWriter:
             resource.setrlimit(resource.RLIMIT_FSIZE, (limit, limit))
         log = run / (phase + '.log')
         fd = os.open(log, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        # A check keeps stderr apart from stdout: unittest reports its results on stderr, and the test
+        # can print anything to stdout.
+        error_log = run / (phase + '.err') if separate_errors else None
         with os.fdopen(fd, 'wb') as output:
+            errors = (os.fdopen(os.open(error_log, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), 'wb')
+                      if error_log is not None else subprocess.STDOUT)
             child = subprocess.Popen(command, cwd=workspace, env=environment,
                                      stdin=input_file or subprocess.DEVNULL,
-                                     stdout=output, stderr=subprocess.STDOUT,
+                                     stdout=output, stderr=errors,
                                      start_new_session=True, close_fds=True, pass_fds=(),
                                      preexec_fn=child_limits)
+            if error_log is not None:
+                # The child holds its own copy of the descriptor: the parent closes its copy at once.
+                errors.close()
             status = 'completed'
             stop_reason = None
             while True:
@@ -287,6 +301,8 @@ class LocalWriter:
                 code = child.wait()
         result = {'phase': phase, 'returncode': code, 'status': status,
                   'log': log.name, 'log_sha256': hashlib.sha256(log.read_bytes()).hexdigest()}
+        if error_log is not None:
+            result['error_log'] = error_log.name
         if stop_reason is not None:
             result['stop_reason'] = stop_reason
         return result
@@ -308,7 +324,8 @@ class LocalWriter:
             self._git(workspace, "--literal-pathspecs", "restore", "--source=" + packet.authority.exact_base_sha,
                       "--worktree", "--", *implementation)
         try:
-            result = self._process(command, workspace, run, phase, packet, deadline, stop)
+            result = self._process(command, workspace, run, phase, packet, deadline, stop,
+                                  separate_errors=True)
         finally:
             if red and implementation:
                 self._git(workspace, "--literal-pathspecs", "restore", "--worktree", "--", *implementation)
@@ -319,11 +336,12 @@ class LocalWriter:
         # a test method of the candidate counts as RED like a failed assertion: the method ran against
         # the base implementation and the base does not support it. Only the placeholder that
         # unittest makes for a test module that it cannot import stays excluded.
-        log = (run / result["log"]).read_bytes()
+        # unittest reports the results and the summary on stderr. The test can print anything to stdout,
+        # also a forged result or a forged summary: stdout does not decide the check.
+        log = (run / result["error_log"]).read_bytes()
         summary = (rb"FAILED \((?:failures|errors)=[1-9][0-9]*(?:, errors=[1-9][0-9]*)?\)"
                    if red else rb"OK")
-        # The summary stands in the log before the stdout of the process, which is flushed at the exit.
-        observed = re.search(rb"\nRan [1-9][0-9]* tests? in [0-9.]+s\n\n" + summary + rb"\n", log)
+        observed = re.search(rb"\nRan [1-9][0-9]* tests? in [0-9.]+s\n\n" + summary + rb"\n?\Z", log)
         if observed is None:
             return result, False
         if not red:
@@ -339,7 +357,7 @@ class LocalWriter:
 
     @staticmethod
     def _check_failure(run: Path, index: int, command: tuple, invocation: dict) -> dict:
-        """The exact failure of one check: the command, its return code and a masked tail of its log.
+        """The exact failure of one check: the command, its return code and a masked tail of its logs.
 
         The report keeps a bounded tail; the full output stays in the log of the phase until the run
         directory is released. A database URI and a secret-bearing path are masked before anything
@@ -352,11 +370,21 @@ class LocalWriter:
             return record
         try:
             raw = (run / invocation['log']).read_bytes()
+            errors = (run / invocation['error_log']).read_bytes() if 'error_log' in invocation else None
         except (OSError, KeyError):
             record['tail'] = ''
             return record
-        tail = raw[-MAX_CHECK_TAIL_BYTES:].decode('utf-8', 'replace')
-        record['tail'] = _mask_text(tail)
+        if errors is not None:
+            # The output of the test comes first and the report of unittest last: the end of the tail
+            # names the failure. Each stream keeps half of the bound.
+            half = MAX_CHECK_TAIL_BYTES // 2
+            tail = raw[-half:] + b'\n' + errors[-half:]
+        else:
+            tail = raw
+        # The bound holds on characters. The replacement of a half character at the start of a stream
+        # can lengthen the text.
+        text = _last_bytes(tail.decode('utf-8', 'replace'), MAX_CHECK_TAIL_BYTES)
+        record['tail'] = _mask_text(text)
         return record
 
     def _result_detail(self, status: str, writer: dict, detail: str | None) -> str | None:
