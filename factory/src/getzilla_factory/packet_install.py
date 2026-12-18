@@ -107,13 +107,11 @@ def install_profile(source, destination):
             if not _earlier(data, digest, destination, previous):
                 raise ValueError("conflicting packet profile")
             earlier = True
-    # Both files are proven before either is written: a conflicting prompt must not stay beside a new profile.
-    if ((prompt_file.exists() or prompt_file.is_symlink())
-            and read_private_file(prompt_file, MAX_PROFILE_BYTES, single_link=True) != packet_scope.TEMPLATE):
-        raise ValueError("conflicting packet profile")
+    # The prompt is written first, and its creation refuses a prompt that is not the template: if that
+    # fails, the earlier profile is still complete, and a new profile is never left without its prompt.
+    _create(prompt_file, packet_scope.TEMPLATE)
     if earlier:
         _replace(destination, raw)
-    _create(prompt_file, packet_scope.TEMPLATE)
     _create(destination, raw)
     load_worker_profile(destination)
 

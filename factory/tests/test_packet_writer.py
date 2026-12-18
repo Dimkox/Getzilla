@@ -725,6 +725,33 @@ else:
             self.assertEqual(destination.read_bytes(), old_raw)
             self.assertEqual(prompt_file.read_bytes(), b"another prompt")
 
+        # A prompt that cannot be written leaves the earlier profile complete; a missing prompt is written.
+        with patch.object(packet_install, "TOOLS", tools):
+            tool.write_bytes(earlier)
+            for case in ("prompt cannot be written", "prompt missing"):
+                with self.subTest(case=case):
+                    destination.write_bytes(old_raw)
+                    destination.chmod(0o600)
+                    if case == "prompt missing":
+                        prompt_file.unlink()
+                        install_profile(source, destination)
+                        self.assertEqual(destination.read_bytes(), current)
+                        self.assertEqual(prompt_file.read_bytes(), packet_scope.TEMPLATE)
+                        continue
+                    prompt_file.write_bytes(packet_scope.TEMPLATE)
+                    prompt_file.chmod(0o600)
+                    create = packet_install._create
+
+                    def failing(path, raw):
+                        if path == prompt_file:
+                            raise OSError("disk full")
+                        return create(path, raw)
+
+                    with patch.object(packet_install, "_create", failing), self.assertRaises(OSError):
+                        install_profile(source, destination)
+                    self.assertEqual(destination.read_bytes(), old_raw)
+                    self.assertEqual(prompt_file.read_bytes(), packet_scope.TEMPLATE)
+
     def _compose(self, profile):
         from getzilla_factory.launcher import LauncherError, default_writer_port
         from getzilla_factory.local_writer import LocalWriter
