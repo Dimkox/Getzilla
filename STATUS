@@ -86,3 +86,5 @@
 2026-12-18T00:39Z label 0 #915 factory observe_job reports a missing job as an unavailable store
 2026-12-18T00:45Z intake 0 #915 {"rejected": 0, "skipped": 3, "submitted": 1}
 2026-12-18T00:51Z merged 0 PR#921 68185df6 tests for surviving mutants (11673 item 2) merged by the automerge 00:50:42Z
+2026-12-18T00:59Z pr 0 PR#923 475afb72 packet profile migration of the installer; 48 tests, 8/8 mutants, fitness pass
+2026-12-18T00:59Z review 0 PR#923 475afb72f59ac1a4a3fd18bdcd42e56115c259ad
