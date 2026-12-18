@@ -170,7 +170,7 @@ def strict_json_object(raw: str | bytes | bytearray, *, maximum: int = MAX_JSON_
         decoded = json.loads(text, object_pairs_hook=pairs, parse_constant=reject_constant)
     except LandingContractError:
         raise
-    except json.JSONDecodeError as exc:
+    except (RecursionError, ValueError) as exc:
         raise LandingContractError("invalid_json") from exc
     if not isinstance(decoded, dict):
         raise LandingContractError("invalid_json_object")
