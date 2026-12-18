@@ -148,3 +148,4 @@
 2026-12-18T06:04Z review 0 PR#936 2263cd6003b71a32d5c79f3cb4130dacfdb1356d
 2026-12-18T06:10Z deploy 0 65cf4358df1f7a48df0e30d4bd216339533795c5 claw released on main after PR #935 (GZDEV-258 11552 items 1-4) oversized JSON number test asserts the refusal (PR 935); base for th
 2026-12-18T06:12Z label 0 #931 factory second form of the RED test; RED and GREEN proved with the parser of the worker on main 65cf4358
+2026-12-18T06:21Z intake 1 #931 hand start 06:21Z {"rejected": 1, "skipped": 4, "submitted": 0}
