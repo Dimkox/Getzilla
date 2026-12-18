@@ -123,3 +123,4 @@
 2026-12-18T03:30Z review 0 PR#929 d5f576ebc952f551d925c4031be6de0b47c46847
 2026-12-18T03:42Z pr 0 PR#930 b1589481 negative number in a v1 usage.reported payload is refused (issue #928); 11 tests, 7/7 mutants
 2026-12-18T03:42Z review 0 PR#930 b1589481f83aeda23b9e9dd96d4164419c94c472
+2026-12-18T03:45Z issue 0 #931 extract_pdf_text lets a bare LandingContractError escape on corrupt PDF worker output
