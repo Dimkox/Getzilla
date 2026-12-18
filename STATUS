@@ -132,3 +132,5 @@
 2026-12-18T04:22Z intake 0 #927 hand start 04:22Z {"rejected": 0, "skipped": 3, "submitted": 1}
 2026-12-18T04:32Z pr 0 PR#932 528735a8 Factory by issue #927: adapter.ready without capabilities fails closed
 2026-12-18T04:32Z review 0 PR#932 528735a8b87b7e07d63b5efa44dba685fdd86c92
+2026-12-18T04:41Z pr 0 PR#933 f44f65e5 the change CLI binds the session of the route CLI (issue #834); 2 files
+2026-12-18T04:41Z review 0 PR#933 f44f65e574dc49930965f41b851c7487b78dffe6
