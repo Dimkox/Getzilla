@@ -115,3 +115,4 @@
 2026-12-18T02:57Z release 0 07d2be06 tag 920-p4xq7mn staged; waits for linux and windows of run 50213080815
 2026-12-18T02:58Z sudo 0 claw read wheels.sha256 of 919-k7w3nqx-BYSPEpS into the staging of 920-p4xq7mn (read only; GZDEV-258 11755)
 2026-12-18T03:06Z deploy 0 07d2be0649e3f6cb3b38ac4c86aa2d4c3d90f98f claw released on main after PR #925 (GZDEV-258 11552 items 1-4) main 07d2be06 after PR 924 925
+2026-12-18T03:08Z label 0 #914 factory planner keeps quotes of a FILES path
