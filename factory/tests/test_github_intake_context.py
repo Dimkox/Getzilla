@@ -172,6 +172,35 @@ class RepositoryIntakeContextSourceTests(unittest.TestCase):
                     clone.prepare(state, self.base)
                 self.assertEqual(len(calls), before)
 
+    def test_prepare_refuses_forbidden_git_metadata_files(self):
+        from getzilla_factory import intake_clone as clone
+        from pathlib import Path
+        from tempfile import TemporaryDirectory
+        self.addCleanup(os.umask, os.umask(0o022))
+        with TemporaryDirectory() as folder, patch.object(os, "geteuid", return_value=self.owner):
+            state = Path(folder)
+            out = state / "clone"
+
+            def offline(root, *args):
+                if "fetch" in args:
+                    args = tuple(str(self.root) if arg == clone.URL else arg for arg in args)
+                return git(root, *args)
+
+            with patch.object(clone, "_git", offline):
+                clone.prepare(state, self.base)
+            # Each name would let a previous scan steer configuration, objects or history.
+            forbidden = ("commondir", "config.worktree", "objects/info/alternates",
+                         "objects/info/http-alternates", "info/grafts", "shallow", "refs/replace")
+            for name in forbidden:
+                marker = out / ".git" / name
+                marker.parent.mkdir(parents=True, exist_ok=True)
+                marker.write_bytes(b"")
+                with self.subTest(name=name):
+                    with self.assertRaises(ValueError):
+                        clone.prepare(state, self.base)
+                marker.unlink()
+
+
     @unittest.skipUnless(sys.platform == "linux", "systemd intake")
     def test_fetch_sandbox_has_no_credentials_or_host_home(self):
         from getzilla_factory import intake_clone as clone
