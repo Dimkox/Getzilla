@@ -195,3 +195,4 @@
 2026-12-18T21:35Z rerun 0 main fc5bc907 attempt 2 of the failed shard 0 (test_retrieval_trace, unstable)
 2026-12-18T21:45Z deploy 0 fc5bc9072cbef5cb087e16f6c8bbd0469d3b90d5 claw released on main after PR #945 (GZDEV-258 11552 items 1-4) base for the intake of 943
 2026-12-18T21:45Z label 0 #943 factory semantic from_json: RecursionError and huge integers as invalid_json
+2026-12-18T21:56Z intake 0 #943 hand start 21:56Z {"rejected": 0, "skipped": 4, "submitted": 1}
