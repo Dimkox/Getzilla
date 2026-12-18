@@ -136,7 +136,10 @@ def _run_pdf_worker(payload: bytes, worker: Path, worker_digest: str,
 
 def extract_pdf_text(payload: bytes) -> str:
     output = _run_pdf_worker(payload, PDF_WORKER, PDF_DECODER_DIGEST)
-    document = strict_json_object(output, maximum=131_072)
+    try:
+        document = strict_json_object(output, maximum=131_072)
+    except (ValueError, RecursionError):
+        raise LandingMediaError("pdf_decoder_protocol") from None
     if set(document) == {"schema_version", "error"} and document["schema_version"] == 1:
         reason = document["error"]
         if reason in _PDF_WORKER_ERRORS:
