@@ -121,3 +121,5 @@
 2026-12-18T03:18Z intake 0 #914 hand start 03:18Z {"rejected": 0, "skipped": 3, "submitted": 1}
 2026-12-18T03:30Z pr 0 PR#929 d5f576eb Factory by issue #914: planner keeps quotes of a FILES path; +9/-1, 2 files
 2026-12-18T03:30Z review 0 PR#929 d5f576ebc952f551d925c4031be6de0b47c46847
+2026-12-18T03:42Z pr 0 PR#930 b1589481 negative number in a v1 usage.reported payload is refused (issue #928); 11 tests, 7/7 mutants
+2026-12-18T03:42Z review 0 PR#930 b1589481f83aeda23b9e9dd96d4164419c94c472
