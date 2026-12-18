@@ -180,3 +180,4 @@
 2026-12-18T12:37Z review 0 PR#945 cd3bdd01bb958e3d828e4d4b9d62501b56aa9e50
 2026-12-18T12:39Z status 0 PR#945 correction: six wrong lines of the first call removed (the numbers of the PR and the issue were swapped)
 2026-12-18T12:39Z status 0 PR#945 correction: the last wrong line removed too (a PR 944 does not exist)
+2026-12-18T12:43Z rerun 0 PR#942 476eeb73 second rerun of the failed job: test_economics_protected_reader again (unstable, #699)
