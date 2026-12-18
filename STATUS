@@ -193,3 +193,4 @@
 2026-12-18T21:35Z issue 0 #948 _private_output_directory lets a bare ValueError escape for an output path with a NUL byte
 2026-12-18T21:35Z issue 0 #949 _read_regular lets a bare ValueError escape for a workspace path with a NUL byte
 2026-12-18T21:35Z rerun 0 main fc5bc907 attempt 2 of the failed shard 0 (test_retrieval_trace, unstable)
+2026-12-18T21:45Z deploy 0 fc5bc9072cbef5cb087e16f6c8bbd0469d3b90d5 claw released on main after PR #945 (GZDEV-258 11552 items 1-4) base for the intake of 943
