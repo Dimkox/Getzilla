@@ -185,3 +185,5 @@
 2026-12-18T12:48Z intake 1 #941 hand start 12:48Z {"rejected": 0, "skipped": 3, "submitted": 2}
 2026-12-18T21:18Z merged 0 #944 Factory PR #945 MERGED fc5bc907 2026-12-18T21:17:54Z; issue closed, label factory removed
 2026-12-18T21:18Z merged 0 PR#942 9187874be560d3212941163834c8a5432c1789d7 RED check reads the last traceback of a unittest block (issue #938); 2 files
+2026-12-18T21:18Z pr 0 PR#946 f7318a17 Factory by issue #941: landing strict_json_object rejects deep JSON and huge integers as invalid_json
+2026-12-18T21:18Z review 0 PR#946 f7318a17a2a5afee38193a7f891b0516208de9fa
