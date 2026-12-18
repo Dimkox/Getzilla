@@ -209,3 +209,4 @@
 2026-12-18T22:49Z deploy 0 bc2b402e13f13b44cb4a5cd3b4bbb11c0e63af81 claw released on main after PR #950 (GZDEV-258 11552 items 1-4) base for the intake of 947
 2026-12-18T22:49Z label 0 #947 factory settings read_private_file: NUL byte in a path gives SettingsError
 2026-12-18T22:52Z issue 0 #953 TaskPacketV1.from_dict lets a bare TypeError escape when limits is null
+2026-12-18T22:52Z issue 0 #954 TaskIntakeV1.from_dict lets a bare TypeError escape for a nested handoff that is null
