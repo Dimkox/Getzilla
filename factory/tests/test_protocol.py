@@ -132,6 +132,23 @@ class ProtocolTests(unittest.TestCase):
                     line(event(1, event_type, payload))
                 )
 
+    def test_v1_usage_reported_rejects_a_negative_number_in_every_numeric_field(self):
+        payload = {
+            "provider_call_id": "call-1", "price_table_digest": "b" * 64,
+            "input_tokens": 10, "output_tokens": 4, "reasoning_tokens": 2,
+            "cost_usd_micros": 30, "output_bytes": 20,
+        }
+        fields = ("input_tokens", "output_tokens", "reasoning_tokens", "cost_usd_micros", "output_bytes")
+        for name in fields:
+            with self.subTest(field=name, value=-1), self.assertRaisesRegex(ProtocolError, "payload_fields"):
+                parser().feed(line(event(1, "usage.reported", {**payload, name: -1})))
+            # Zero is a valid count: only a negative number is refused.
+            stream = parser()
+            stream.feed(line(event(1, "usage.reported", {**payload, name: 0})))
+            stream.feed(line(event(2, "run.completed", {"summary": "done"})))
+            usage = [item.payload[name] for item in stream.finish() if item.event_type == "usage.reported"]
+            self.assertEqual(usage, [0])
+
     def test_event_type_is_a_known_scalar_before_membership_or_payload_lookup(self):
         for event_type in ({}, []):
             with self.subTest(event_type=event_type), self.assertRaisesRegex(
