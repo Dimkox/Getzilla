@@ -160,3 +160,4 @@
 2026-12-18T07:01Z intake 0 #937 hand start 07:01Z {"rejected": 0, "skipped": 3, "submitted": 1}
 2026-12-18T11:41Z pr 0 PR#939 425a30ef Factory by issue #937: extract_pdf_text raises LandingMediaError on corrupt worker output
 2026-12-18T11:41Z review 0 PR#939 425a30ef039f63045d62cf0ff94bc801f7df618b
+2026-12-18T11:43Z rerun 0 PR#939 425a30ef linux-core-tests (2): unstable test_economics_protected_reader (does not touch the PR files)
