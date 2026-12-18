@@ -170,3 +170,4 @@
 2026-12-18T12:11Z review 0 PR#942 476eeb73f1d08a6783ffe9eba9c3418bf981c5ca
 2026-12-18T12:13Z label 0 #940 factory protocol strict_json_object and RecursionError; intake after the release 939
 2026-12-18T12:16Z issue 0 #943 semantic from_json misses RecursionError and huge integers
+2026-12-18T12:20Z intake 0 #940 hand start 12:20Z {"rejected": 0, "skipped": 3, "submitted": 1}
