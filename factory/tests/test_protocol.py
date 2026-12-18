@@ -197,5 +197,20 @@ class ProtocolTests(unittest.TestCase):
             self.fail("adapter.ready accepted without the required provider_id and capabilities")
 
 
+class StrictJsonDepthTests(unittest.TestCase):
+    def test_deeply_nested_json_is_rejected_as_invalid_json(self):
+        from getzilla_factory.protocol import strict_json_object
+
+        try:
+            strict_json_object(b"[" * 100000 + b"]" * 100000)
+        except ProtocolError as exc:
+            self.assertEqual(exc.code, "invalid_json")
+        except Exception:
+            # No chained context: the printed failure starts with the frame of this method.
+            raise AssertionError("strict_json_object did not raise ProtocolError") from None
+        else:
+            raise AssertionError("strict_json_object did not raise")
+
+
 if __name__ == "__main__":
     unittest.main()
