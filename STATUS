@@ -197,3 +197,4 @@
 2026-12-18T21:45Z label 0 #943 factory semantic from_json: RecursionError and huge integers as invalid_json
 2026-12-18T21:56Z intake 0 #943 hand start 21:56Z {"rejected": 0, "skipped": 4, "submitted": 1}
 2026-12-18T21:57Z closed 859 already-fixed verify summary states the effective budget; disposable exit test restores it
+2026-12-18T21:57Z merged 0 #941 Factory PR #946 MERGED 3ea7a081 2026-12-18T21:57:20Z; issue closed, label factory removed
