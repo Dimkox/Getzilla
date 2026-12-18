@@ -125,3 +125,4 @@
 2026-12-18T03:42Z review 0 PR#930 b1589481f83aeda23b9e9dd96d4164419c94c472
 2026-12-18T03:45Z issue 0 #931 extract_pdf_text lets a bare LandingContractError escape on corrupt PDF worker output
 2026-12-18T03:49Z merged 0 #914 Factory PR #929 MERGED 398cc80b 2026-12-18T03:47:11Z; issue closed, label factory removed
+2026-12-18T04:03Z merged 0 #928 Factory PR #930 MERGED 213b6a22 2026-12-18T03:57:47Z; issue closed, label factory removed
