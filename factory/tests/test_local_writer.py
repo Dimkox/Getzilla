@@ -112,11 +112,21 @@ class LocalWriterTests(unittest.TestCase):
         command = 'python3 -m unittest test_answer'
         plan = SimpleNamespace(files=packet.capability_policy.allowed_paths, red_check=command, green_check=command)
         original = self.writer.read_text(encoding="utf-8")
+        # The caught exception has its own cause: the printed failure starts with the frame of a helper.
+        inside_except = ('    def value(self):\n        try:\n            return 42 // answer()\n'
+                         '        except ZeroDivisionError as error:\n'
+                         '            raise ValueError("no value") from error\n')
         for case, setup, assertion, status, codes in (
                 ('passes', '', 'self.assertEqual(answer(), 42)', 'checks_passed', [1, 0]),
                 ('false-red', '', 'self.assertTrue(True)', 'checks_failed', [0]),
                 ('prints', '', 'print("done"); self.assertEqual(answer(), 42)', 'checks_passed', [1, 0]),
                 ('error', '', 'self.assertEqual(42 // answer(), 1)', 'checks_passed', [1, 0]),
+                ('fails inside except', inside_except,
+                 'try:\n            self.value()\n        except Exception:\n'
+                 '            self.fail("answer() returned 0")', 'checks_passed', [1, 0]),
+                ('fails inside except, header in the failing line', inside_except,
+                 'try:\n            self.value()\n        except Exception:\n'
+                 '            self.fail("Traceback (most recent call last):")', 'checks_passed', [1, 0]),
                 # The method passes on the base too: only its setUp fails there, and that is not RED.
                 ('setUp error', '    def setUp(self):\n        self.value = 42 // answer()\n',
                  'self.assertEqual(self.value, 1)', 'checks_failed', [1]),
@@ -184,10 +194,21 @@ class LocalWriterTests(unittest.TestCase):
         ran = b"\nRan 1 test in 0.001s\n\n"
         test = b"test_value (test_answer.Test.test_value)\n"
 
+        trace_header = b"Traceback (most recent call last):\n"
+        handling = b"\nDuring handling of the above exception, another exception occurred:\n\n"
+        cause = b"\nThe above exception was the direct cause of the following exception:\n\n"
+
+        def frame(function, source=None):
+            return (b'  File "test_answer.py", line 1, in ' + function + b"\n"
+                    + (b"    " + source + b"\n" if source else b""))
+
+        def chain(kind, header, *parts):
+            # One printed result of unittest with chained exceptions: the header, the rule, the parts oldest first.
+            return b"\n" + kind + b": " + header + b"-" * 70 + b"\n" + b"".join(parts)
+
         def shown(kind, header, *frames):
             # One printed result of unittest: the header, the rule, the frames of its traceback.
-            return (b"\n" + kind + b": " + header + b"-" * 70 + b"\n"
-                    + b"".join(b'  File "test_answer.py", line 1, in ' + frame + b"\n" for frame in frames))
+            return chain(kind, header, b"".join(frame(function) for function in frames))
 
         fail = shown(b"FAIL", test, b"test_value")
         error = shown(b"ERROR", test, b"test_value", b"helper")
@@ -200,6 +221,33 @@ class LocalWriterTests(unittest.TestCase):
                 ('assertion', fail + ran + b"FAILED (failures=1)\n", True),
                 ('error through a helper', error + ran + b"FAILED (errors=1)\n", True),
                 ('assertion and error', fail + error + ran + b"FAILED (failures=1, errors=1)\n", True),
+                ('assertion inside an except block after an error of a helper',
+                 chain(b"FAIL", test, trace_header + frame(b"test_value") + frame(b"helper") + b"ValueError: x\n"
+                       + handling, trace_header + frame(b"test_value")) + ran + b"FAILED (failures=1)\n", True),
+                ('assertion inside an except block after a caught exception with its own cause',
+                 chain(b"FAIL", test, trace_header + frame(b"parse") + b"JSONDecodeError: x\n" + cause,
+                       trace_header + frame(b"decode") + b"ContractError: invalid_json\n" + handling,
+                       trace_header + frame(b"test_value")) + ran + b"FAILED (failures=1)\n", True),
+                ('assertion with a cause from a helper',
+                 chain(b"FAIL", test, trace_header + frame(b"test_value") + frame(b"helper") + b"ValueError: x\n"
+                       + cause, trace_header + frame(b"test_value")) + ran + b"FAILED (failures=1)\n", True),
+                ('setUp failure inside an except block',
+                 chain(b"FAIL", test, trace_header + frame(b"setUp") + frame(b"helper") + b"OSError: x\n"
+                       + handling, trace_header + frame(b"setUp")) + ran + b"FAILED (failures=1)\n", False),
+                ('setUp failure with a cause from a helper named like the test',
+                 chain(b"FAIL", test, trace_header + frame(b"test_value") + b"OSError: x\n" + cause,
+                       trace_header + frame(b"setUp")) + ran + b"FAILED (failures=1)\n", False),
+                ('fixture error that names the test in its message',
+                 shown(b"ERROR", test, b"setUp") + b"OSError: fixture of test_value\n" + ran
+                 + b"FAILED (errors=1)\n", False),
+                ('assertion whose source line and message contain the traceback header',
+                 chain(b"FAIL", test, trace_header + frame(b"test_value", b"self.fail(trace_header_text)")
+                       + b"AssertionError: Traceback (most recent call last):\n") + ran
+                 + b"FAILED (failures=1)\n", True),
+                ('message that repeats the traceback header without a frame',
+                 chain(b"FAIL", test, trace_header + frame(b"test_value")
+                       + b"AssertionError: output differs:\nTraceback (most recent call last):\nnothing else\n")
+                 + ran + b"FAILED (failures=1)\n", True),
                 ('setUp error', setup + ran + b"FAILED (errors=1)\n", False),
                 ('helper named like the test called from setUp',
                  setup + b'  File "test_answer.py", line 1, in test_value\n' + ran + b"FAILED (errors=1)\n", False),
