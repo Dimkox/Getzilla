@@ -83,16 +83,24 @@ _LOADER = b"(unittest.loader._FailedTest."
 
 
 _FRAME = re.compile(rb'^  File "([^"\n]*)", line [0-9]+, in ([^\n]+)$', re.M)
+_TRACEBACK = re.compile(
+    rb"(?:\A|\n\n(?:During handling of the above exception, another exception occurred:"
+    rb"|The above exception was the direct cause of the following exception:)\n\n)"
+    rb"Traceback \(most recent call last\):\n(?=  File \")")
 
 
 def _in_frame(name, trace):
-    """True when the first frame of the traceback is the function with this name.
+    """True when the first frame of the last traceback is the function with this name.
 
     unittest hides its own frames, so a failure of the test method starts with the method, also when a
     helper of the method raised. The traceback of setUp, tearDown or a cleanup starts with the fixture or
-    the cleanup, whatever helper it calls.
+    the cleanup, whatever helper it calls. unittest prints a chained exception before the failure that it
+    led to, and the caught exception can come from any function: the last traceback decides. A traceback
+    starts at the first line of the block or after the sentence that unittest prints between two chained
+    exceptions, with its header line and a frame: traceback text inside a message does not count.
     """
-    first = _FRAME.search(trace)
+    starts = [match.end() for match in _TRACEBACK.finditer(trace)]
+    first = _FRAME.search(trace[starts[-1]:] if starts else trace)
     return first is not None and first[2] == name
 
 
