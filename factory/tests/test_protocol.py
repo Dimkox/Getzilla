@@ -190,6 +190,17 @@ class ProtocolTests(unittest.TestCase):
         with self.assertRaisesRegex(ProtocolError, "partial_line"):
             partial.finish()
 
+    def test_adapter_ready_without_capabilities_with_other_fields_fails_closed(self):
+        stream = parser()
+        try:
+            stream.feed(line(event(1, "adapter.ready", {"provider_id": "codex", "adapter_id": "cli"})))
+        except ProtocolError as exc:
+            self.assertEqual(exc.code, "payload_fields")
+        except KeyError as exc:
+            self.fail(f"KeyError escaped as {exc}")
+        else:
+            self.fail("adapter.ready accepted without the required provider_id and capabilities")
+
 
 if __name__ == "__main__":
     unittest.main()
