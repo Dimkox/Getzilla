@@ -166,3 +166,5 @@
 2026-12-18T11:55Z issue 0 #941 landing strict_json_object misses RecursionError and huge integers
 2026-12-18T12:06Z fitness 0 476eeb73f1d08a6783ffe9eba9c3418bf981c5ca traceback starts at the block or after a chain sentence (#938); 10 mutants killed
 2026-12-18T12:08Z deploy 0 4ab5ee74ac4639be3a08fa5d964c48f2c03f4571 claw released on main after PR #939 (GZDEV-258 11552 items 1-4) base for the intake of 940
+2026-12-18T12:11Z pr 0 PR#942 476eeb73 RED check reads the last traceback of a block (issue #938); 2 files
+2026-12-18T12:11Z review 0 PR#942 476eeb73f1d08a6783ffe9eba9c3418bf981c5ca
