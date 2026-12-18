@@ -156,3 +156,4 @@
 2026-12-18T06:29Z label 0 #937 factory corrected RED of 931; intake by hand after the release of main 898a17cf
 2026-12-18T06:49Z deploy 0 898a17cf9e4fef620fb7832986a5ae4a75829331 claw released on main after PR #936 (GZDEV-258 11552 items 1-4) PR 936 on claw (Codex session variables); base for the intake of 937
 2026-12-18T06:56Z issue 0 #938 RED check does not count a failure raised inside an except block
+2026-12-18T07:01Z fitness 0 ce7e724039dfd0e1d68afa3fa5db5b820cfc18e1 RED check reads the last traceback of a block (#938); 6 mutants killed
