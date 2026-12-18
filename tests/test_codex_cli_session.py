@@ -144,6 +144,38 @@ class CodexCliSessionTests(unittest.TestCase):
         self.assert_refused(self.cli('--continue', self.route_id))
         self.assertEqual(self.authority(), before)
 
+    def change(self, *arguments, environment=None):
+        return self.invoke(PROJECT / 'scripts/getzilla_change.py', arguments, environment=environment)
+
+    def test_change_cli_selects_the_session_like_the_route_cli(self):
+        self.acquire_plain()
+        refused = [
+            {},
+            {'CODEX_SESSION_ID': 'invalid owner', 'CODEX_THREAD_ID': self.owner},
+            {'CODEX_SESSION_ID': '', 'CODEX_THREAD_ID': self.owner},
+            {'CODEX_SESSION_ID': 'foreign', 'CODEX_THREAD_ID': self.owner},
+            {'CLAUDE_CODE_SESSION_ID': 'foreign', 'CODEX_THREAD_ID': self.owner},
+            {'GETZILLA_SESSION_ID': 'foreign', 'CODEX_THREAD_ID': self.owner},
+        ]
+        before = self.authority()
+        for environment in refused:
+            with self.subTest(environment=environment):
+                result = self.change('start', '--title', 'Thread of the owner', environment=environment)
+                self.assertNotEqual(result.returncode, 0, result.stdout)
+        refused = self.change('--session', 'foreign', 'start', '--title', 'Thread of the owner',
+                              environment={'CODEX_THREAD_ID': self.owner})
+        self.assertNotEqual(refused.returncode, 0, refused.stdout)
+        self.assertEqual(self.authority(), before)
+        environment = {'CODEX_THREAD_ID': self.owner}
+        result = self.change('start', '--title', 'Thread of the owner', environment=environment)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        started = json.loads(result.stdout)
+        self.assertEqual(started['route_id'], self.route_id)
+        result = self.change('transition', started['change_id'], 'cancelled', '--reason', 'session test',
+                             environment=environment)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(json.loads(result.stdout)['status'], 'cancelled')
+
     def test_hook_payload_keeps_precedence_over_cli_environment(self):
         self.acquire_plain()
         before = self.authority()
