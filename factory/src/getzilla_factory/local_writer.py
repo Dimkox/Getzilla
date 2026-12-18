@@ -72,6 +72,27 @@ def _mask_secrets(value: str) -> str:
     return _PATH_CANDIDATE.sub(replace_path, _POSTGRES_URI.sub("[REDACTED]", value))
 
 
+# One printed result of unittest: the header, a rule, then the traceback up to the next result or the summary.
+_RESULT = re.compile(rb"(?ms)^(FAIL|ERROR): (\S+)([^\n]*)\n-+\n(.*?)(?=^(?:FAIL|ERROR): |^-+\nRan |\Z)")
+# Fixtures of unittest that run around a test: their failure or error is not the result of a test method.
+_FIXTURE = (b"setUpModule", b"tearDownModule", b"setUpClass", b"tearDownClass")
+_LOADER = b"(unittest.loader._FailedTest."
+
+
+_FRAME = re.compile(rb'^  File "([^"\n]*)", line [0-9]+, in ([^\n]+)$', re.M)
+
+
+def _in_frame(name, trace):
+    """True when the first frame of the traceback is the function with this name.
+
+    unittest hides its own frames, so a failure of the test method starts with the method, also when a
+    helper of the method raised. The traceback of setUp, tearDown or a cleanup starts with the fixture or
+    the cleanup, whatever helper it calls.
+    """
+    first = _FRAME.search(trace)
+    return first is not None and first[2] == name
+
+
 def _mask_text(value: str) -> str:
     """Apply the mask of the paths and the established payload redaction, or give nothing up."""
     try:
@@ -270,11 +291,26 @@ class LocalWriter:
         result["expectation"] = "assertion_failure" if red else "pass"
         if result["status"] != "completed" or result["returncode"] != (1 if red else 0):
             return result, False
-        # A loader error, empty suite or process failure cannot count as RED.
+        # A loader error, empty suite or process failure cannot count as RED. An exception raised by
+        # a test method of the candidate counts as RED like a failed assertion: the method ran against
+        # the base implementation and the base does not support it. Only the placeholder that
+        # unittest makes for a test module that it cannot import stays excluded.
         log = (run / result["log"]).read_bytes()
-        summary = rb"FAILED \(failures=[1-9][0-9]*\)" if red else rb"OK"
+        summary = (rb"FAILED \((?:failures|errors)=[1-9][0-9]*(?:, errors=[1-9][0-9]*)?\)"
+                   if red else rb"OK")
         observed = re.search(rb"\nRan [1-9][0-9]* tests? in [0-9.]+s\n\n" + summary + rb"\n?\Z", log)
-        return result, observed is not None and (not red or b"\nFAIL: " in log)
+        if observed is None:
+            return result, False
+        if not red:
+            return result, True
+        results = _RESULT.findall(log)
+        # A failed test method is RED: its traceback holds the frame of the method, also when a helper of the
+        # method raised. The placeholder of a module that did not import and the failure of a fixture (of the
+        # module, the class, setUp, tearDown or a cleanup) are not: no test method showed that the base
+        # lacks the behavior.
+        counted = [name for _, name, rest, trace in results
+                   if _LOADER not in rest and not name.startswith(_FIXTURE) and _in_frame(name, trace)]
+        return result, bool(counted) and not any(_LOADER in rest for _, _, rest, _ in results)
 
     @staticmethod
     def _check_failure(run: Path, index: int, command: tuple, invocation: dict) -> dict:

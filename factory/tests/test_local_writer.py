@@ -95,7 +95,7 @@ class LocalWriterTests(unittest.TestCase):
             result = runner.run(self.packet, "Return 42")
         self.assertEqual((result.status, result.failure_detail), ("writer_failed", "packet_process_timeout"))
 
-    def test_packet_requires_assertion_failure_on_base_and_success_on_candidate(self):
+    def test_packet_requires_a_failing_test_on_base_and_success_on_candidate(self):
         from getzilla_factory import packet_scope
         from types import SimpleNamespace
 
@@ -112,14 +112,17 @@ class LocalWriterTests(unittest.TestCase):
         command = 'python3 -m unittest test_answer'
         plan = SimpleNamespace(files=packet.capability_policy.allowed_paths, red_check=command, green_check=command)
         original = self.writer.read_text(encoding="utf-8")
-        for case, assertion, status, codes in (
-                ('passes', 'self.assertEqual(answer(), 42)', 'checks_passed', [1, 0]),
-                ('false-red', 'self.assertTrue(True)', 'checks_failed', [0]),
-                ('error', 'raise ImportError()', 'checks_failed', [1]),
-                ('fails-green', 'self.assertEqual(answer(), 41)', 'checks_failed', [1, 1])):
+        for case, setup, assertion, status, codes in (
+                ('passes', '', 'self.assertEqual(answer(), 42)', 'checks_passed', [1, 0]),
+                ('false-red', '', 'self.assertTrue(True)', 'checks_failed', [0]),
+                ('error', '', 'self.assertEqual(42 // answer(), 1)', 'checks_passed', [1, 0]),
+                # The method passes on the base too: only its setUp fails there, and that is not RED.
+                ('setUp error', '    def setUp(self):\n        self.value = 42 // answer()\n',
+                 'self.assertEqual(self.value, 1)', 'checks_failed', [1]),
+                ('fails-green', '', 'self.assertEqual(answer(), 41)', 'checks_failed', [1, 1])):
             with self.subTest(case=case):
-                source = ('import unittest\nfrom answer import answer\nclass Test(unittest.TestCase):\n'
-                          '    def test_value(self):\n        ' + assertion + '\n')
+                source = ('import unittest\nfrom answer import answer\nclass Test(unittest.TestCase):\n' + setup
+                          + '    def test_value(self):\n        ' + assertion + '\n')
                 self.writer.write_text(original + f'Path("test_answer.py").write_text({source!r})\n', encoding="utf-8")
                 runner = self.packet_runner()
                 runner.runtime /= case
@@ -129,6 +132,98 @@ class LocalWriterTests(unittest.TestCase):
                 self.assertEqual([r["returncode"] for r in json.loads(result.report.read_bytes())["checks"]], codes)
                 self.assertIn(b'+    return 42', result.patch.read_bytes())
                 self.assertIn('return 0', (self.repo / 'answer.py').read_text(encoding="utf-8"))
+
+    def test_packet_does_not_count_a_test_module_that_cannot_be_imported_as_red(self):
+        from getzilla_factory import packet_scope
+        from types import SimpleNamespace
+
+        test = self.repo / 'test_answer.py'
+        test.write_text('import unittest\n', encoding='utf-8')
+        self.git('add', 'test_answer.py')
+        self.git('commit', '-qm', 'test source')
+        head = self.git('rev-parse', 'HEAD').strip()
+        data = valid_packet()
+        data['authority'].update(exact_base_sha=head, exact_head_sha=head)
+        data['capability_policy']['allowed_paths'] = ['answer.py', 'test_answer.py']
+        data['provider']['adapter_id'] = 'getzilla-packet'
+        packet = TaskPacketV1.from_dict(data)
+        command = 'python3 -m unittest test_answer'
+        plan = SimpleNamespace(files=packet.capability_policy.allowed_paths, red_check=command, green_check=command)
+        # The candidate test imports a name that only the candidate implementation has: the module
+        # does not load on the base, so no test runs there.
+        source = ('import unittest\nfrom answer import answer, LIMIT\nclass Test(unittest.TestCase):\n'
+                  '    def test_value(self):\n        self.assertEqual((answer(), LIMIT), (42, 7))\n')
+        self.writer.write_text(
+            'import json,sys\nfrom pathlib import Path\n'
+            'task=json.load(sys.stdin)\nassert task["packet"]["task_id"] == "task-001"\n'
+            'assert task["prompt"] == "Return 42"\n'
+            'Path("answer.py").write_text("LIMIT = 7\\ndef answer():\\n    return 42\\n")\n'
+            f'Path("test_answer.py").write_text({source!r})\n', encoding="utf-8")
+        runner = self.packet_runner()
+        runner.checks = packet_scope.checks(plan)
+        result = runner.run(packet, "Return 42")
+        self.assertEqual(result.status, "checks_failed")
+        self.assertEqual([r["returncode"] for r in json.loads(result.report.read_bytes())["checks"]], [1])
+
+    def test_packet_red_needs_a_failure_marker_and_no_loader_error(self):
+        from unittest.mock import patch
+
+        test = self.repo / 'test_answer.py'
+        test.write_text('import unittest\n', encoding='utf-8')
+        self.git('add', 'test_answer.py')
+        self.git('commit', '-qm', 'test source')
+        head = self.git('rev-parse', 'HEAD').strip()
+        data = valid_packet()
+        data['authority'].update(exact_base_sha=head, exact_head_sha=head)
+        data['capability_policy']['allowed_paths'] = ['answer.py', 'test_answer.py']
+        data['provider']['adapter_id'] = 'getzilla-packet'
+        packet = TaskPacketV1.from_dict(data)
+        run = self.root / 'run'
+        run.mkdir()
+        ran = b"\nRan 1 test in 0.001s\n\n"
+        test = b"test_value (test_answer.Test.test_value)\n"
+
+        def shown(kind, header, *frames):
+            # One printed result of unittest: the header, the rule, the frames of its traceback.
+            return (b"\n" + kind + b": " + header + b"-" * 70 + b"\n"
+                    + b"".join(b'  File "test_answer.py", line 1, in ' + frame + b"\n" for frame in frames))
+
+        fail = shown(b"FAIL", test, b"test_value")
+        error = shown(b"ERROR", test, b"test_value", b"helper")
+        setup = shown(b"ERROR", test, b"setUp")
+        teardown = shown(b"ERROR", test, b"tearDown")
+        loader = shown(b"ERROR", b"test_answer (unittest.loader._FailedTest.test_answer)\n", b"_get_module_from_name")
+        fixture = shown(b"ERROR", b"setUpClass (test_answer.Test)\n", b"setUpClass")
+        runner = self.packet_runner()
+        for case, log, expected in (
+                ('assertion', fail + ran + b"FAILED (failures=1)\n", True),
+                ('error through a helper', error + ran + b"FAILED (errors=1)\n", True),
+                ('assertion and error', fail + error + ran + b"FAILED (failures=1, errors=1)\n", True),
+                ('setUp error', setup + ran + b"FAILED (errors=1)\n", False),
+                ('helper named like the test called from setUp',
+                 setup + b'  File "test_answer.py", line 1, in test_value\n' + ran + b"FAILED (errors=1)\n", False),
+                ('tearDown error', teardown + ran + b"FAILED (errors=1)\n", False),
+                ('cleanup error', shown(b"ERROR", test, b"clean") + ran + b"FAILED (errors=1)\n", False),
+                ('assertion and tearDown error', fail + teardown + ran + b"FAILED (failures=1, errors=1)\n", True),
+                ('loader', loader + ran + b"FAILED (errors=1)\n", False),
+                ('class fixture', fixture + ran + b"FAILED (errors=1)\n", False),
+                ('module fixture', shown(b"ERROR", b"tearDownModule (test_answer)\n", b"tearDownModule")
+                 + ran + b"FAILED (errors=1)\n", False),
+                ('fixture reported as a failure', shown(b"FAIL", b"setUpClass (test_answer.Test)\n", b"setUpClass")
+                 + ran + b"FAILED (failures=1)\n", False),
+                ('assertion and class fixture', fail + fixture + ran + b"FAILED (failures=1, errors=1)\n", True),
+                ('assertion and loader', fail + loader + ran + b"FAILED (failures=1, errors=1)\n", False),
+                ('frame of another function', shown(b"ERROR", test, b"test_value_other")
+                 + ran + b"FAILED (errors=1)\n", False),
+                ('summary without a failure', ran + b"FAILED (errors=1)\n", False),
+                ('skips counted', fail + ran + b"FAILED (failures=1, skipped=1)\n", False),
+                ('empty suite', error + b"\nRan 0 tests in 0.000s\n\nFAILED (errors=1)\n", False)):
+            with self.subTest(case=case):
+                (run / 'check-0.log').write_bytes(log)
+                done = {'phase': 'check-0', 'returncode': 1, 'status': 'completed', 'log': 'check-0.log'}
+                with patch.object(runner, '_process', return_value=done), patch.object(runner, '_git'):
+                    passed = runner._check(0, ('python3',), self.repo, run, packet, None, None)[1]
+                self.assertEqual(passed, expected)
 
     def test_packet_diagnostic_excludes_success_and_ordinary_writers(self):
         self.assertIsNone(self.packet_runner().run(self.packet, "Return 42").failure_detail)
