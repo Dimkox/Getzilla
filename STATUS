@@ -119,3 +119,5 @@
 2026-12-18T03:16Z issue 0 #927 validate_event_payload lets an adapter.ready payload without capabilities escape as a bare KeyError
 2026-12-18T03:16Z issue 0 #928 validate_event_payload lets a v1 usage.reported event with a negative cost pass
 2026-12-18T03:18Z intake 0 #914 hand start 03:18Z {"rejected": 0, "skipped": 3, "submitted": 1}
+2026-12-18T03:30Z pr 0 PR#929 d5f576eb Factory by issue #914: planner keeps quotes of a FILES path; +9/-1, 2 files
+2026-12-18T03:30Z review 0 PR#929 d5f576ebc952f551d925c4031be6de0b47c46847
