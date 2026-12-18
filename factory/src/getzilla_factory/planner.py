@@ -66,7 +66,7 @@ def build_dag(issue: dict) -> list[PlanNode]:
     forbidden_files = tuple(dict.fromkeys(
         word.lstrip(_PATH_WRAPPING).rstrip(_PATH_WRAPPING + ".,;:").removeprefix("./")
         for word in forbid.split()
-        if "/" in word
+        if "/" in word or "." in word.rstrip(_PATH_WRAPPING + ".,;:")
     ))
     if "" in forbidden_files:
         raise PlannerError("FORBID contains an empty path")

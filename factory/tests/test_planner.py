@@ -98,6 +98,12 @@ class PlannerTests(unittest.TestCase):
         with self.assertRaisesRegex(PlannerError, "both FILES and FORBID"):
             build_dag(issue(body))
 
+    def test_rejects_forbidden_file_without_directory_listed_in_files(self):
+        body = BODY.replace("Leave ", "Leave AGENTS.md and ")
+        body = body.replace("src/module.py", "AGENTS.md")
+        with self.assertRaisesRegex(PlannerError, "both FILES and FORBID"):
+            build_dag(issue(body))
+
     def test_rejects_file_inside_a_forbidden_directory(self):
         body = BODY.replace("`.github/workflows/ci.yml`", ".github/")
         body = body.replace("src/module.py", ".github/workflows/ci.yml")
