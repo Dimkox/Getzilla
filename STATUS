@@ -213,3 +213,4 @@
 2026-12-18T22:56Z issue 0 #955 TaskPacketV1.from_dict lets a bare TypeError escape when role is a list or an object
 2026-12-18T22:56Z issue 0 #956 TaskIntakeV1.from_dict lets a bare TypeError escape when source_type is a list or an object
 2026-12-18T22:56Z issue 0 #957 StaticLandingSpecV1 and LandingAttemptV1 let a bare TypeError escape for a direction or an outcome that is a list
+2026-12-18T22:59Z intake 0 #947 hand start 22:59Z {"rejected": 0, "skipped": 3, "submitted": 1}
