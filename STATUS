@@ -152,3 +152,4 @@
 2026-12-18T06:23Z merged 0 PR#936 898a17cf9e4fef620fb7832986a5ae4a75829331 approve and protected_write read the Codex session variables (issue #934 part 1; issue stays open for skill_preflight)
 2026-12-18T06:28Z merged 0 PR#936 898a17cf9e4fef620fb7832986a5ae4a75829331 correction: the note of the previous line was longer than 80 characters
 2026-12-18T06:28Z issue 0 #937 extract_pdf_text: corrupt PDF worker output raises a bare LandingContractError
+2026-12-18T06:29Z refused 931 validation
