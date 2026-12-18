@@ -16,10 +16,11 @@
 #   start|stop|status|restart
 #                      the server and the worker: a restart covers both, so the worker never stays
 #                      on the previous code; after start and restart each unit must be active and
-#                      running, or the stage fails with the name and the state of the unit and a
-#                      redacted tail of its journal (GF_RUN_DIR names the runtime directory that is
-#                      listed for diagnosis only); the units of the T03 graph (getzilla-factory-t03*)
-#                      are never touched here - the operator stops and starts them
+#                      running, or the stage fails with the name, the state and the exit status of
+#                      the unit and the latest messages of the service manager about it (the lines
+#                      of the service itself stay in the journal); GF_RUN_DIR names the runtime
+#                      directory that is listed for diagnosis only; the units of the T03 graph
+#                      (getzilla-factory-t03*) are never touched here - the operator stops and starts them
 #
 # The host identity is parameterized through the environment: GF_SOURCE (the local checkout that
 # release and clone fetch from), GF_CONSTRAINTS (the pip constraints of the release venv),
@@ -51,19 +52,19 @@ docker_locked() { flock -w 900 "$lock" docker "$@"; }
 
 # After start or restart every unit of the release must be active and running. A start that the
 # service manager accepted is not a service that runs: a unit that is not running is named with
-# its state and a bounded tail of its journal, and the stage fails (#812). The tail is redacted
-# and prints no credential.
+# its state, and the stage fails (#812). The tail holds only the messages of the service manager
+# about the unit (the exit status, the restart count): they carry no value of the service. The
+# lines of the service itself stay in the journal, where the operator reads them on the host.
 check_units_active() {
-  local unit state failed=0
+  local unit state facts failed=0
   for unit in getzilla-factory.service getzilla-factory-worker.service; do
     state=$({ systemctl show "$unit" --property=ActiveState,SubState --value 2>/dev/null || true; } | paste -sd' ' -)
     if [ "$state" != "active running" ]; then
-      echo "unit $unit is not active and running: ${state:-unknown}" >&2
-      journalctl --unit "$unit" --lines 8 --no-pager --output cat 2>/dev/null \
-        | sed -E 's#(://[^:/@ ]+):[^@ ]+#\1:<redacted>#g
-                s/(authorization)([a-z_]*[=: ]+)(basic|bearer) +[^ ]+/\1\2<redacted>/Ig
-                s/(token|secret|password|api[_-]?key|authorization)([a-z_]*[=: ]+)[^ ]+/\1\2<redacted>/Ig' \
-        | cut -c1-200 >&2 || true
+      facts=$({ systemctl show "$unit" --property=Result,ExecMainStatus,NRestarts --value 2>/dev/null || true; } \
+        | paste -sd' ' -)
+      echo "unit $unit is not active and running: ${state:-unknown}; result, exit status, restarts: ${facts:-unknown}" >&2
+      { journalctl --unit "$unit" _PID=1 --lines 8 --no-pager --output cat 2>/dev/null || true; } | cut -c1-200 >&2
+      echo "the lines of the service itself are in the journal of the host: journalctl --unit $unit --lines 20" >&2
       failed=1
     fi
   done
