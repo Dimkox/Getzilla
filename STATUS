@@ -154,3 +154,4 @@
 2026-12-18T06:28Z issue 0 #937 extract_pdf_text: corrupt PDF worker output raises a bare LandingContractError
 2026-12-18T06:29Z refused 931 validation
 2026-12-18T06:29Z label 0 #937 factory corrected RED of 931; intake by hand after the release of main 898a17cf
+2026-12-18T06:49Z deploy 0 898a17cf9e4fef620fb7832986a5ae4a75829331 claw released on main after PR #936 (GZDEV-258 11552 items 1-4) PR 936 on claw (Codex session variables); base for the intake of 937
