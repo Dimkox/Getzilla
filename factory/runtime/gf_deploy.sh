@@ -15,8 +15,11 @@
 #   packet-worker SHA | packet-worker-off SHA   select the ordinary packet writer or restore prior unit settings
 #   start|stop|status|restart
 #                      the server and the worker: a restart covers both, so the worker never stays
-#                      on the previous code; the units of the T03 graph (getzilla-factory-t03*) are
-#                      never touched here - the operator stops and starts them
+#                      on the previous code; after start and restart each unit must be active and
+#                      running, or the stage fails with the name and the state of the unit and a
+#                      redacted tail of its journal (GF_RUN_DIR names the runtime directory that is
+#                      listed for diagnosis only); the units of the T03 graph (getzilla-factory-t03*)
+#                      are never touched here - the operator stops and starts them
 #
 # The host identity is parameterized through the environment: GF_SOURCE (the local checkout that
 # release and clone fetch from), GF_CONSTRAINTS (the pip constraints of the release venv),
@@ -38,11 +41,34 @@ source=${GF_SOURCE:-}
 tool_dir=${GF_TOOL_DIR:-$(cd "$(dirname "$(readlink -f "$0")")" && pwd)}
 lock=${GF_DOCKER_LOCK:-$state/docker-deploy.lock}
 repository=Dimkox/Getzilla
+# The directory that the server creates at start: a diagnostic of the stage only.
+run_dir=${GF_RUN_DIR:-/run/getzilla-factory}
 workflow_root=$state/workflow/lab
 # The test graph has the repository identity of the tests.
 [ "${2:-}" = factory_lab ] && repository=owner/repository
 
 docker_locked() { flock -w 900 "$lock" docker "$@"; }
+
+# After start or restart every unit of the release must be active and running. A start that the
+# service manager accepted is not a service that runs: a unit that is not running is named with
+# its state and a bounded tail of its journal, and the stage fails (#812). The tail is redacted
+# and prints no credential.
+check_units_active() {
+  local unit state failed=0
+  for unit in getzilla-factory.service getzilla-factory-worker.service; do
+    state=$({ systemctl show "$unit" --property=ActiveState,SubState --value 2>/dev/null || true; } | paste -sd' ' -)
+    if [ "$state" != "active running" ]; then
+      echo "unit $unit is not active and running: ${state:-unknown}" >&2
+      journalctl --unit "$unit" --lines 8 --no-pager --output cat 2>/dev/null \
+        | sed -E 's#(://[^:/@ ]+):[^@ ]+#\1:<redacted>#g
+                s/(authorization)([a-z_]*[=: ]+)(basic|bearer) +[^ ]+/\1\2<redacted>/Ig
+                s/(token|secret|password|api[_-]?key|authorization)([a-z_]*[=: ]+)[^ ]+/\1\2<redacted>/Ig' \
+        | cut -c1-200 >&2 || true
+      failed=1
+    fi
+  done
+  return "$failed"
+}
 hex32() { openssl rand -hex 32; }
 # A file that the service user reads: mode 0600, owner getzilla-factory, written by a rename.
 service_file() { local path=$1; printf '%s\n' "$2" > "$path.new"; chmod 0600 "$path.new"; chown "$service_user:$service_user" "$path.new"; mv -f "$path.new" "$path"; }
@@ -387,7 +413,9 @@ FACTORY_SEMANTIC_ADJUDICATOR_PASSWORD=$(cat "$etc/adjudicator.password")"
     sleep 4
     systemctl --no-pager --lines=0 status getzilla-factory.service getzilla-factory-worker.service 2>&1 \
       | grep -E "^(●|     Active)| Process" | cut -c1-120 || true
-    ls -l /run/getzilla-factory 2>&1 | tail -n +2
+    # A diagnostic only: an absent directory must not hide the state of the units or end the stage.
+    ls -l "$run_dir" 2>&1 | tail -n +2 || true
+    case "$1" in start|restart) check_units_active ;; esac
     ;;
   *)
     sed -n '2,19p' "$0"
