@@ -248,6 +248,19 @@ class LocalWriterTests(unittest.TestCase):
                  chain(b"FAIL", test, trace_header + frame(b"test_value")
                        + b"AssertionError: output differs:\nTraceback (most recent call last):\nnothing else\n")
                  + ran + b"FAILED (failures=1)\n", True),
+                ('setUp failure whose message holds a traceback header and a frame of the test',
+                 chain(b"FAIL", test, trace_header + frame(b"setUp") + b"OSError: fixture\n"
+                       + trace_header + frame(b"test_value")) + ran + b"FAILED (failures=1)\n", False),
+                ('setUp failure whose message holds a traceback after a blank line',
+                 chain(b"FAIL", test, trace_header + frame(b"setUp") + b"OSError: fixture\n\n"
+                       + trace_header + frame(b"test_value")) + ran + b"FAILED (failures=1)\n", False),
+                ('setUp failure whose message holds a traceback after a titled section',
+                 chain(b"FAIL", test, trace_header + frame(b"setUp")
+                       + b"OSError: fixture\n\nCaptured output:\n\n" + trace_header + frame(b"test_value"))
+                 + ran + b"FAILED (failures=1)\n", False),
+                ('assertion whose message holds a traceback header and a frame',
+                 chain(b"FAIL", test, trace_header + frame(b"test_value") + b"AssertionError: output differs:\n"
+                       + trace_header + frame(b"setUp")) + ran + b"FAILED (failures=1)\n", True),
                 ('setUp error', setup + ran + b"FAILED (errors=1)\n", False),
                 ('helper named like the test called from setUp',
                  setup + b'  File "test_answer.py", line 1, in test_value\n' + ran + b"FAILED (errors=1)\n", False),
