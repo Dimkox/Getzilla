@@ -51,7 +51,7 @@ def build_dag(issue: dict) -> list[PlanNode]:
 
     files = []
     for line in sections.get("files", "").splitlines():
-        path = line.strip().removeprefix("- ").strip().strip("`").strip().removeprefix("./")
+        path = line.strip().removeprefix("- ").strip().strip(_PATH_WRAPPING).strip().removeprefix("./")
         if path:
             files.append(path)
     if not files:

@@ -45,6 +45,14 @@ class PlannerTests(unittest.TestCase):
         self.assertEqual(node.files, ("src/module.py",))
         self.assertEqual(node.forbidden_files, (".github/workflows/ci.yml",))
 
+    def test_unwraps_quotes_around_a_file_path_like_forbid(self):
+        body = BODY.replace("`src/module.py`", "'src/module.py'")
+        [node] = build_dag(issue(body))
+        self.assertEqual(node.files, ("src/module.py",))
+        body = BODY.replace("`src/module.py`", '"src/module.py"')
+        [node] = build_dag(issue(body))
+        self.assertEqual(node.files, ("src/module.py",))
+
     def test_requires_green_section(self):
         with self.assertRaises(PlannerError):
             build_dag(issue(BODY.replace("## GREEN", "## Other")))
