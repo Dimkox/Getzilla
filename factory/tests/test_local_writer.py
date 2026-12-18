@@ -112,14 +112,17 @@ class LocalWriterTests(unittest.TestCase):
         command = 'python3 -m unittest test_answer'
         plan = SimpleNamespace(files=packet.capability_policy.allowed_paths, red_check=command, green_check=command)
         original = self.writer.read_text(encoding="utf-8")
-        for case, assertion, status, codes in (
-                ('passes', 'self.assertEqual(answer(), 42)', 'checks_passed', [1, 0]),
-                ('false-red', 'self.assertTrue(True)', 'checks_failed', [0]),
-                ('error', 'self.assertEqual(42 // answer(), 1)', 'checks_passed', [1, 0]),
-                ('fails-green', 'self.assertEqual(answer(), 41)', 'checks_failed', [1, 1])):
+        for case, setup, assertion, status, codes in (
+                ('passes', '', 'self.assertEqual(answer(), 42)', 'checks_passed', [1, 0]),
+                ('false-red', '', 'self.assertTrue(True)', 'checks_failed', [0]),
+                ('error', '', 'self.assertEqual(42 // answer(), 1)', 'checks_passed', [1, 0]),
+                # The method passes on the base too: only its setUp fails there, and that is not RED.
+                ('setUp error', '    def setUp(self):\n        self.value = 42 // answer()\n',
+                 'self.assertEqual(self.value, 1)', 'checks_failed', [1]),
+                ('fails-green', '', 'self.assertEqual(answer(), 41)', 'checks_failed', [1, 1])):
             with self.subTest(case=case):
-                source = ('import unittest\nfrom answer import answer\nclass Test(unittest.TestCase):\n'
-                          '    def test_value(self):\n        ' + assertion + '\n')
+                source = ('import unittest\nfrom answer import answer\nclass Test(unittest.TestCase):\n' + setup
+                          + '    def test_value(self):\n        ' + assertion + '\n')
                 self.writer.write_text(original + f'Path("test_answer.py").write_text({source!r})\n', encoding="utf-8")
                 runner = self.packet_runner()
                 runner.runtime /= case
@@ -178,22 +181,40 @@ class LocalWriterTests(unittest.TestCase):
         run = self.root / 'run'
         run.mkdir()
         ran = b"\nRan 1 test in 0.001s\n\n"
-        fail = b"\nFAIL: test_value (test_answer.Test.test_value)\n"
-        error = b"\nERROR: test_value (test_answer.Test.test_value)\n"
-        loader = b"\nERROR: test_answer (unittest.loader._FailedTest.test_answer)\n"
-        fixture = b"\nERROR: setUpClass (test_answer.Test)\n"
+        test = b"test_value (test_answer.Test.test_value)\n"
+
+        def shown(kind, header, *frames):
+            # One printed result of unittest: the header, the rule, the frames of its traceback.
+            return (b"\n" + kind + b": " + header + b"-" * 70 + b"\n"
+                    + b"".join(b'  File "test_answer.py", line 1, in ' + frame + b"\n" for frame in frames))
+
+        fail = shown(b"FAIL", test, b"test_value")
+        error = shown(b"ERROR", test, b"test_value", b"helper")
+        setup = shown(b"ERROR", test, b"setUp")
+        teardown = shown(b"ERROR", test, b"tearDown")
+        loader = shown(b"ERROR", b"test_answer (unittest.loader._FailedTest.test_answer)\n", b"_get_module_from_name")
+        fixture = shown(b"ERROR", b"setUpClass (test_answer.Test)\n", b"setUpClass")
         runner = self.packet_runner()
         for case, log, expected in (
                 ('assertion', fail + ran + b"FAILED (failures=1)\n", True),
-                ('error', error + ran + b"FAILED (errors=1)\n", True),
+                ('error through a helper', error + ran + b"FAILED (errors=1)\n", True),
                 ('assertion and error', fail + error + ran + b"FAILED (failures=1, errors=1)\n", True),
+                ('setUp error', setup + ran + b"FAILED (errors=1)\n", False),
+                ('helper named like the test called from setUp',
+                 setup + b'  File "test_answer.py", line 1, in test_value\n' + ran + b"FAILED (errors=1)\n", False),
+                ('tearDown error', teardown + ran + b"FAILED (errors=1)\n", False),
+                ('cleanup error', shown(b"ERROR", test, b"clean") + ran + b"FAILED (errors=1)\n", False),
+                ('assertion and tearDown error', fail + teardown + ran + b"FAILED (failures=1, errors=1)\n", True),
                 ('loader', loader + ran + b"FAILED (errors=1)\n", False),
                 ('class fixture', fixture + ran + b"FAILED (errors=1)\n", False),
-                ('module fixture', b"\nERROR: tearDownModule (test_answer)\n" + ran + b"FAILED (errors=1)\n", False),
-                ('fixture reported as a failure', b"\nFAIL: setUpClass (test_answer.Test)\n" + ran
-                 + b"FAILED (failures=1)\n", False),
+                ('module fixture', shown(b"ERROR", b"tearDownModule (test_answer)\n", b"tearDownModule")
+                 + ran + b"FAILED (errors=1)\n", False),
+                ('fixture reported as a failure', shown(b"FAIL", b"setUpClass (test_answer.Test)\n", b"setUpClass")
+                 + ran + b"FAILED (failures=1)\n", False),
                 ('assertion and class fixture', fail + fixture + ran + b"FAILED (failures=1, errors=1)\n", True),
                 ('assertion and loader', fail + loader + ran + b"FAILED (failures=1, errors=1)\n", False),
+                ('frame of another function', shown(b"ERROR", test, b"test_value_other")
+                 + ran + b"FAILED (errors=1)\n", False),
                 ('summary without a failure', ran + b"FAILED (errors=1)\n", False),
                 ('skips counted', fail + ran + b"FAILED (failures=1, skipped=1)\n", False),
                 ('empty suite', error + b"\nRan 0 tests in 0.000s\n\nFAILED (errors=1)\n", False)):

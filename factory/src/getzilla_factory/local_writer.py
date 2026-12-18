@@ -72,9 +72,25 @@ def _mask_secrets(value: str) -> str:
     return _PATH_CANDIDATE.sub(replace_path, _POSTGRES_URI.sub("[REDACTED]", value))
 
 
+# One printed result of unittest: the header, a rule, then the traceback up to the next result or the summary.
+_RESULT = re.compile(rb"(?ms)^(FAIL|ERROR): (\S+)([^\n]*)\n-+\n(.*?)(?=^(?:FAIL|ERROR): |^-+\nRan |\Z)")
 # Fixtures of unittest that run around a test: their failure or error is not the result of a test method.
 _FIXTURE = (b"setUpModule", b"tearDownModule", b"setUpClass", b"tearDownClass")
 _LOADER = b"(unittest.loader._FailedTest."
+
+
+_FRAME = re.compile(rb'^  File "([^"\n]*)", line [0-9]+, in ([^\n]+)$', re.M)
+
+
+def _in_frame(name, trace):
+    """True when the first frame of the traceback is the function with this name.
+
+    unittest hides its own frames, so a failure of the test method starts with the method, also when a
+    helper of the method raised. The traceback of setUp, tearDown or a cleanup starts with the fixture or
+    the cleanup, whatever helper it calls.
+    """
+    first = _FRAME.search(trace)
+    return first is not None and first[2] == name
 
 
 def _mask_text(value: str) -> str:
@@ -287,11 +303,14 @@ class LocalWriter:
             return result, False
         if not red:
             return result, True
-        results = re.findall(rb"\n(FAIL|ERROR): ([^\n]+)", log)
-        # A failed test method is RED. The placeholder of a module that did not import and the error of a
-        # module or class fixture are not: no test method showed that the base lacks the behavior.
-        counted = [name for _, name in results if _LOADER not in name and not name.startswith(_FIXTURE)]
-        return result, bool(counted) and not any(_LOADER in name for _, name in results)
+        results = _RESULT.findall(log)
+        # A failed test method is RED: its traceback holds the frame of the method, also when a helper of the
+        # method raised. The placeholder of a module that did not import and the failure of a fixture (of the
+        # module, the class, setUp, tearDown or a cleanup) are not: no test method showed that the base
+        # lacks the behavior.
+        counted = [name for _, name, rest, trace in results
+                   if _LOADER not in rest and not name.startswith(_FIXTURE) and _in_frame(name, trace)]
+        return result, bool(counted) and not any(_LOADER in rest for _, _, rest, _ in results)
 
     @staticmethod
     def _check_failure(run: Path, index: int, command: tuple, invocation: dict) -> dict:
