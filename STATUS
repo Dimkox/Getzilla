@@ -203,3 +203,4 @@
 2026-12-18T22:09Z pr 0 PR#951 d7b32c05 Factory by issue #943: semantic from_json rejects deep JSON and huge integers as invalid_json
 2026-12-18T22:09Z review 0 PR#951 d7b32c05d212580bd8496bacbbe6ae4d8f17481c
 2026-12-18T22:22Z rerun 0 PR#950 a017243f rerun of the failed job: test_economics_protected_reader (unstable, #699), not a PR file
+2026-12-18T22:29Z merged 0 #943 Factory PR #951 MERGED e4c9b592 2026-12-18T22:29:48Z; issue closed, label factory removed
