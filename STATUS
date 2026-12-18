@@ -100,3 +100,4 @@
 2026-12-18T01:33Z merged 0 PR#922 7f700e25 Factory: LandingServiceError passes through observe_job (issue 915)
 2026-12-18T01:46Z merged 0 PR#919 e2747a90 a unittest error of the candidate test counts as RED
 2026-12-18T01:48Z release 0 e2747a90 tag 919-k7w3nqx staged; waits for linux and windows of run 50203403348
+2026-12-18T01:49Z sudo 0 claw read wheels.sha256 of 918-q633epo into the staging of 919-k7w3nqx (read only; GZDEV-258 11740)
