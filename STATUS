@@ -140,3 +140,4 @@
 2026-12-18T05:19Z issue 0 #934 approve, protected_write and skill_preflight miss the Codex session variables (follow-up of #834; executor PR, no factory label)
 2026-12-18T05:25Z deploy 0 36f9cebf01d7a5ad6e174c3c7a29aaf6b8f7b8eb claw released on main after PR #933 (GZDEV-258 11552 items 1-4) the change CLI binds the session of the route CLI (executor PR 933)
 2026-12-18T05:26Z label 0 #931 factory extract_pdf_text lets a bare LandingContractError escape; RED and GREEN proved on main 07d2be06
+2026-12-18T05:36Z intake 0 #931 hand start 05:36Z {"rejected": 0, "skipped": 3, "submitted": 1}
