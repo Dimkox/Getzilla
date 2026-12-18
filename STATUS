@@ -111,3 +111,4 @@
 2026-12-18T02:36Z issue 0 #926 follow-up: verdict of a check from a result the candidate cannot print (from PR#925)
 2026-12-18T02:44Z issue 0 #898 #902 closed as already fixed (#897, #903/#904) after a review of open issues
 2026-12-18T02:45Z merged 0 PR#924 d9c333f5 Factory: strict_json_object catches ValueError as invalid_json (issue 916)
+2026-12-18T02:56Z merged 0 PR#925 07d2be06 diagnostic of a failed check reaches the task; verdict of a check from stderr
