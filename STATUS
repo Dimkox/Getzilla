@@ -191,3 +191,4 @@
 2026-12-18T21:24Z issue 0 #947 read_private_file lets a bare ValueError escape for a path with a NUL byte
 2026-12-18T21:31Z rerun 0 main fc5bc907 rerun of the failed shard 0: test_retrieval_trace (unstable), not a file of 942 or 945
 2026-12-18T21:35Z issue 0 #948 _private_output_directory lets a bare ValueError escape for an output path with a NUL byte
+2026-12-18T21:35Z issue 0 #949 _read_regular lets a bare ValueError escape for a workspace path with a NUL byte
