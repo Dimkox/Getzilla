@@ -101,3 +101,4 @@
 2026-12-18T01:46Z merged 0 PR#919 e2747a90 a unittest error of the candidate test counts as RED
 2026-12-18T01:48Z release 0 e2747a90 tag 919-k7w3nqx staged; waits for linux and windows of run 50203403348
 2026-12-18T01:49Z sudo 0 claw read wheels.sha256 of 918-q633epo into the staging of 919-k7w3nqx (read only; GZDEV-258 11740)
+2026-12-18T01:56Z deploy 0 e2747a900753db308c410e132ffcf3787fc6dcbd claw released on main after PR #919 (GZDEV-258 11552 items 1-4) main e2747a90 after PR 921 923 922 919
