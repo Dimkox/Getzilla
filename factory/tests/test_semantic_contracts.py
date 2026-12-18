@@ -328,5 +328,29 @@ class SemanticContractTests(unittest.TestCase):
             SemanticSubjectV1.from_json(" " * 1_000_001)
 
 
+class JsonLimitTests(unittest.TestCase):
+    def test_deeply_nested_json_is_rejected_as_invalid_json(self):
+        try:
+            RequirementRefV1.from_json(b"[" * 100000 + b"]" * 100000)
+        except ContractError as exc:
+            self.assertEqual(exc.code, "invalid_json")
+        except Exception:
+            # No chained context: the printed failure starts with the frame of this method.
+            raise AssertionError("from_json did not raise ContractError") from None
+        else:
+            raise AssertionError("from_json did not raise")
+
+    def test_integer_above_the_digit_limit_is_rejected_as_invalid_json(self):
+        try:
+            RequirementRefV1.from_json(b'{"n":' + b"9" * 5000 + b"}")
+        except ContractError as exc:
+            self.assertEqual(exc.code, "invalid_json")
+        except Exception:
+            # No chained context: the printed failure starts with the frame of this method.
+            raise AssertionError("from_json did not raise ContractError") from None
+        else:
+            raise AssertionError("from_json did not raise")
+
+
 if __name__ == "__main__":
     unittest.main()

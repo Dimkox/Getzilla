@@ -112,7 +112,7 @@ def _parse_json(raw: str | bytes | bytearray, name: str) -> Mapping[str, Any]:
         decoded = json.loads(payload, object_pairs_hook=pairs)
     except ContractError:
         raise
-    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+    except (UnicodeDecodeError, json.JSONDecodeError, RecursionError, ValueError) as exc:
         raise ContractError("invalid_json", name) from exc
     if not isinstance(decoded, dict):
         raise ContractError("invalid_json_object", name)
