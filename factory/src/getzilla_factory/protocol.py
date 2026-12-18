@@ -255,7 +255,7 @@ def validate_event_payload(
             not isinstance(payload["provider_call_id"], str)
             or not isinstance(payload["price_table_digest"], str)
             or any(
-                type(payload[name]) is not int
+                type(payload[name]) is not int or payload[name] < 0
                 for name in (
                     "input_tokens", "output_tokens", "reasoning_tokens",
                     "cost_usd_micros", "output_bytes",
