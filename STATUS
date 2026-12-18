@@ -90,3 +90,5 @@
 2026-12-18T00:59Z review 0 PR#923 475afb72f59ac1a4a3fd18bdcd42e56115c259ad
 2026-12-18T00:59Z pr 0 PR#919 a0b285cf round 3: RED must start with the frame of the test method; 20 tests, 9/9 mutants
 2026-12-18T00:59Z review 0 PR#919 a0b285cf9dde7cea0ba4819ea3634e6155e391ed
+2026-12-18T01:00Z pr 0 PR#922 7a4135e7 Factory PR for issue 915 (observe_job not_found), publisher request GZDEV-265 11722
+2026-12-18T01:00Z review 0 PR#922 7a4135e76d2183cabe79ca11455ec6f808fe2a70
