@@ -60,14 +60,9 @@ class ProtocolTests(unittest.TestCase):
                 parser().feed(raw)
 
     def test_oversized_json_number_is_rejected_as_invalid_json(self):
-        stream = parser()
-        raw = b'{"n":' + b"9" * 5000 + b"}\n"
-        try:
-            stream.feed(raw)
-        except ProtocolError as exc:
-            self.assertEqual(exc.code, "invalid_json")
-        except ValueError as exc:
-            self.fail(str(exc))
+        # The refusal is asserted, so the test also fails when the parser accepts the number (review of #924).
+        with self.assertRaisesRegex(ProtocolError, "invalid_json"):
+            parser().feed(b'{"n":' + b"9" * 5000 + b"}\n")
 
     def test_identity_sequence_terminal_and_capability_violations_fail(self):
         cases = []
