@@ -168,3 +168,4 @@
 2026-12-18T12:08Z deploy 0 4ab5ee74ac4639be3a08fa5d964c48f2c03f4571 claw released on main after PR #939 (GZDEV-258 11552 items 1-4) base for the intake of 940
 2026-12-18T12:11Z pr 0 PR#942 476eeb73 RED check reads the last traceback of a block (issue #938); 2 files
 2026-12-18T12:11Z review 0 PR#942 476eeb73f1d08a6783ffe9eba9c3418bf981c5ca
+2026-12-18T12:13Z label 0 #940 factory protocol strict_json_object and RecursionError; intake after the release 939
