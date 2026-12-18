@@ -96,3 +96,4 @@
 2026-12-18T01:23Z ci 0 PR#922 7a4135e7 linux red: unstable test economics_protected_reader, failed job rerun 1/2
 2026-12-18T01:28Z merged 0 PR#923 aa26d38d installer migrates the profile of an earlier packet client
 2026-12-18T01:30Z ci 0 PR#919 a0b285cf shard 0 green after rerun 1/2; shard 2 rerun 1/2 started
+2026-12-18T01:31Z ci 0 PR#919 a0b285cf correction: a single job cannot be rerun twice; attempt 3 started with --failed (shard 2)
