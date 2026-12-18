@@ -80,3 +80,4 @@
 2026-12-17T23:56Z pr 0 PR#920 factory/918 d9742eb5 planner FORBID path without directory; +7/-1, RED by assertion on main, GREEN 16 tests in the bare worker environment
 2026-12-17T23:56Z review 0 PR#920 d9742eb54561e2933dec6e41dfd261278a7ffbbc
 2026-12-18T00:09Z merged 918 PR#920 d9742eb5 слит автослиянием 00:08:51Z, main 73cf2d36
+2026-12-18T00:30Z deploy 0 73cf2d3609e6bf2451b3cad82acd3e0f535fdd14 claw released on main after PR #920 (GZDEV-258 11552 items 1-4) GZDEV-258 11673: issue 918, planner path with a dot
