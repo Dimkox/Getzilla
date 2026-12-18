@@ -117,3 +117,4 @@
 2026-12-18T03:06Z deploy 0 07d2be0649e3f6cb3b38ac4c86aa2d4c3d90f98f claw released on main after PR #925 (GZDEV-258 11552 items 1-4) main 07d2be06 after PR 924 925
 2026-12-18T03:08Z label 0 #914 factory planner keeps quotes of a FILES path
 2026-12-18T03:16Z issue 0 #927 validate_event_payload lets an adapter.ready payload without capabilities escape as a bare KeyError
+2026-12-18T03:16Z issue 0 #928 validate_event_payload lets a v1 usage.reported event with a negative cost pass
