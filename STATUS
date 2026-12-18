@@ -138,3 +138,4 @@
 2026-12-18T05:11Z merged 0 #834 Factory PR #933 MERGED 36f9cebf 2026-12-18T05:11:22Z; issue closed, label factory removed
 2026-12-18T05:11Z merged 0 #834 correction: PR #933 is an executor PR; the change CLI binds the session of the route CLI
 2026-12-18T05:19Z issue 0 #934 approve, protected_write and skill_preflight miss the Codex session variables (follow-up of #834; executor PR, no factory label)
+2026-12-18T05:25Z deploy 0 36f9cebf01d7a5ad6e174c3c7a29aaf6b8f7b8eb claw released on main after PR #933 (GZDEV-258 11552 items 1-4) the change CLI binds the session of the route CLI (executor PR 933)
