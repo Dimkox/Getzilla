@@ -178,3 +178,7 @@
 2026-12-18T12:29Z intake 0 #944 hand start 12:29Z {"rejected": 0, "skipped": 3, "submitted": 1}
 2026-12-18T12:37Z pr 0 PR#944  Factory by issue #945: protocol strict_json_object lets a RecursionError escape on deep JSON
 2026-12-18T12:37Z review 0 PR#944 
+pr
+0
+PR#945
+correction: the two previous lines have the numbers swapped (PR is 945, issue 944)
