@@ -397,5 +397,29 @@ class LandingContractTests(unittest.TestCase):
         self.assertFalse(error["additionalProperties"])
 
 
+class StrictJsonLimitTests(unittest.TestCase):
+    def test_deeply_nested_json_is_rejected_as_invalid_json(self):
+        try:
+            landing_contracts.strict_json_object(b"[" * 100000 + b"]" * 100000, maximum=262144)
+        except LandingContractError as exc:
+            self.assertEqual(exc.code, "invalid_json")
+        except Exception:
+            # No chained context: the printed failure starts with the frame of this method.
+            raise AssertionError("strict_json_object did not raise LandingContractError") from None
+        else:
+            raise AssertionError("strict_json_object did not raise")
+
+    def test_integer_above_the_digit_limit_is_rejected_as_invalid_json(self):
+        try:
+            landing_contracts.strict_json_object(b'{"n":' + b"9" * 5000 + b"}")
+        except LandingContractError as exc:
+            self.assertEqual(exc.code, "invalid_json")
+        except Exception:
+            # No chained context: the printed failure starts with the frame of this method.
+            raise AssertionError("strict_json_object did not raise LandingContractError") from None
+        else:
+            raise AssertionError("strict_json_object did not raise")
+
+
 if __name__ == "__main__":
     unittest.main()
