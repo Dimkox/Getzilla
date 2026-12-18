@@ -158,3 +158,5 @@
 2026-12-18T06:56Z issue 0 #938 RED check does not count a failure raised inside an except block
 2026-12-18T07:01Z fitness 0 ce7e724039dfd0e1d68afa3fa5db5b820cfc18e1 RED check reads the last traceback of a block (#938); 6 mutants killed
 2026-12-18T07:01Z intake 0 #937 hand start 07:01Z {"rejected": 0, "skipped": 3, "submitted": 1}
+2026-12-18T11:41Z pr 0 PR#939 425a30ef Factory by issue #937: extract_pdf_text raises LandingMediaError on corrupt worker output
+2026-12-18T11:41Z review 0 PR#939 425a30ef039f63045d62cf0ff94bc801f7df618b
