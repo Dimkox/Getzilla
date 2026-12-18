@@ -17,6 +17,7 @@ import stat
 import subprocess
 import threading
 import time
+import unicodedata
 from typing import TYPE_CHECKING
 
 from ._payload_engine import PayloadError, redact
@@ -48,7 +49,9 @@ class LocalWriterResult:
 # worker and the report of the run, and the full output stays in the log of the phase until the
 # release of the run directory.
 MAX_CHECK_TAIL_BYTES = 8192
-MAX_FAILURE_DETAIL_CHARS = 2000
+# The result broker takes the diagnostic of a failed run with its prefix in at most 4096 bytes, and it
+# refuses a longer one: the task then ends without the reason of the checks.
+MAX_FAILURE_DETAIL_BYTES = 2000
 _PACKET_REFUSALS = {hashlib.sha256((code + '\n').encode()).hexdigest(): code
                     for code in REFUSAL_CODES if re.fullmatch('[a-z_]{1,64}', code)}
 _POSTGRES_URI = re.compile(r"(?i)\bpostgres(?:ql)?://[^\s'\"<>]+")
@@ -101,14 +104,35 @@ def _mask_text(value: str) -> str:
         return "[REDACTED]"
 
 
+def _one_line(value: str) -> str:
+    """NFC text without control characters on one line: the result broker refuses other text as terminal_text."""
+    flat = ''.join(' ' if ord(char) < 32 else char for char in unicodedata.normalize('NFC', value))
+    return ' '.join(flat.split())
+
+
+def _first_bytes(value: str, limit: int) -> str:
+    """The start of the text up to the limit of UTF-8 bytes, without a partial character."""
+    return value.encode('utf-8')[:limit].decode('utf-8', 'ignore')
+
+
+def _last_bytes(value: str, limit: int) -> str:
+    """The end of the text up to the limit of UTF-8 bytes, without a partial character."""
+    return value.encode('utf-8')[-limit:].decode('utf-8', 'ignore')
+
+
 def _failure_detail(index: int, failure: dict) -> str:
-    """One bounded line for the journal and the report: which command failed and what it printed."""
-    detail = f"check {index} ({' '.join(failure['command'])}) returned {failure['returncode']}"
-    tail = failure.get('tail') or ''
-    remaining = MAX_FAILURE_DETAIL_CHARS - len(detail) - len('; output:\n')
+    """One bounded line for the journal and the report: which command failed and what it printed.
+
+    The output of the check is folded into that line and its end is kept; the full output stays in the
+    log of the phase. The result broker refuses a diagnostic with a control character or a decomposed
+    letter, and a diagnostic longer than its limit: the task then ends without the reason of the checks.
+    """
+    detail = _one_line(f"check {index} ({' '.join(failure['command'])}) returned {failure['returncode']}")
+    tail = _one_line(failure.get('tail') or '')
+    remaining = MAX_FAILURE_DETAIL_BYTES - len(detail.encode('utf-8')) - len('; output: ')
     if tail and remaining > 0:
-        detail += '; output:\n' + tail[-remaining:]
-    return detail[:MAX_FAILURE_DETAIL_CHARS]
+        detail += '; output: ' + _last_bytes(tail, remaining)
+    return _first_bytes(detail, MAX_FAILURE_DETAIL_BYTES)
 
 
 class WriterStop:
@@ -298,7 +322,8 @@ class LocalWriter:
         log = (run / result["log"]).read_bytes()
         summary = (rb"FAILED \((?:failures|errors)=[1-9][0-9]*(?:, errors=[1-9][0-9]*)?\)"
                    if red else rb"OK")
-        observed = re.search(rb"\nRan [1-9][0-9]* tests? in [0-9.]+s\n\n" + summary + rb"\n?\Z", log)
+        # The summary stands in the log before the stdout of the process, which is flushed at the exit.
+        observed = re.search(rb"\nRan [1-9][0-9]* tests? in [0-9.]+s\n\n" + summary + rb"\n", log)
         if observed is None:
             return result, False
         if not red:

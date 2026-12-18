@@ -115,6 +115,7 @@ class LocalWriterTests(unittest.TestCase):
         for case, setup, assertion, status, codes in (
                 ('passes', '', 'self.assertEqual(answer(), 42)', 'checks_passed', [1, 0]),
                 ('false-red', '', 'self.assertTrue(True)', 'checks_failed', [0]),
+                ('prints', '', 'print("done"); self.assertEqual(answer(), 42)', 'checks_passed', [1, 0]),
                 ('error', '', 'self.assertEqual(42 // answer(), 1)', 'checks_passed', [1, 0]),
                 # The method passes on the base too: only its setUp fails there, and that is not RED.
                 ('setUp error', '    def setUp(self):\n        self.value = 42 // answer()\n',
@@ -216,6 +217,7 @@ class LocalWriterTests(unittest.TestCase):
                 ('frame of another function', shown(b"ERROR", test, b"test_value_other")
                  + ran + b"FAILED (errors=1)\n", False),
                 ('summary without a failure', ran + b"FAILED (errors=1)\n", False),
+                ('output after the summary', fail + ran + b"FAILED (failures=1)\nprinted by the test\n", True),
                 ('skips counted', fail + ran + b"FAILED (failures=1, skipped=1)\n", False),
                 ('empty suite', error + b"\nRan 0 tests in 0.000s\n\nFAILED (errors=1)\n", False)):
             with self.subTest(case=case):
@@ -224,6 +226,68 @@ class LocalWriterTests(unittest.TestCase):
                 with patch.object(runner, '_process', return_value=done), patch.object(runner, '_git'):
                     passed = runner._check(0, ('python3',), self.repo, run, packet, None, None)[1]
                 self.assertEqual(passed, expected)
+
+    def test_packet_failure_detail_is_one_bounded_line_in_bytes(self):
+        from getzilla_factory.local_writer import _failure_detail
+
+        # The command and the output are folded into the line: the result broker refuses other text.
+        folded = _failure_detail(0, {'command': ['python3\t-m', 'unittest', 'test_\u0438\u0306'],
+                                     'returncode': 1, 'tail': 'out\n'})
+        self.assertEqual(folded, 'check 0 (python3 -m unittest test_\u0439) returned 1; output: out')
+        # A command alone longer than the bound leaves no room for the output: the start is kept, and the
+        # line does not end inside a character.
+        long = _failure_detail(0, {'command': ['\u0416' * 1500], 'returncode': 1, 'tail': 'out'})
+        self.assertTrue(long.startswith('check 0 (\u0416\u0416\u0416'), long[:40])
+        self.assertNotIn('; output:', long)
+        self.assertLessEqual(len(long.encode('utf-8')), 2000)
+
+    def test_packet_failed_check_detail_is_one_line_that_the_result_broker_accepts(self):
+        import unicodedata
+        from types import SimpleNamespace
+        from getzilla_factory import packet_scope
+        from getzilla_factory.brokers import _result_text
+
+        test = self.repo / 'test_answer.py'
+        test.write_text('import unittest\n', encoding='utf-8')
+        self.git('add', 'test_answer.py')
+        self.git('commit', '-qm', 'test source')
+        head = self.git('rev-parse', 'HEAD').strip()
+        data = valid_packet()
+        data['authority'].update(exact_base_sha=head, exact_head_sha=head)
+        data['capability_policy']['allowed_paths'] = ['answer.py', 'test_answer.py']
+        data['provider']['adapter_id'] = 'getzilla-packet'
+        packet = TaskPacketV1.from_dict(data)
+        command = 'python3 -m unittest test_answer'
+        plan = SimpleNamespace(files=packet.capability_policy.allowed_paths, red_check=command, green_check=command)
+        # The test of the candidate prints to stdout. That output is flushed at the exit, after the summary
+        # of unittest, and holds noise, two-byte letters, a return, an escape sequence, a tab and a
+        # decomposed letter. The result broker refuses such a diagnostic as terminal_text or
+        # terminal_too_large, and the task then ends without the reason of the checks.
+        source = ('import unittest\nfrom answer import answer\nclass Test(unittest.TestCase):\n'
+                  '    def test_value(self):\n'
+                  '        print("BEGIN" + "x" * 2500)\n'
+                  '        print("\\u0416" * 1500 + "!")\n'
+                  '        print("answer != \\u0438\\u0306\\x1b[0m\\t42\\r\\nsecond line")\n'
+                  '        self.assertEqual(answer(), 43)\n')
+        original = self.writer.read_text(encoding="utf-8")
+        self.writer.write_text(original + f'Path("test_answer.py").write_text({source!r})\n', encoding="utf-8")
+        runner = self.packet_runner()
+        runner.checks = packet_scope.checks(plan)
+        result = runner.run(packet, "Return 42")
+        self.assertEqual(result.status, "checks_failed")
+        detail = result.failure_detail
+        self.assertTrue(detail.startswith("check 1 ("), detail)
+        # The end of the output is kept, on one line of at most 2000 bytes; the noise before it is cut.
+        self.assertTrue(detail.endswith("answer != \u0439 [0m 42 second line"), detail[-80:])
+        self.assertNotIn("BEGIN", detail)
+        self.assertLessEqual(len(detail.encode("utf-8")), 2000)
+        self.assertNotRegex(detail, r"[\x00-\x1f]")
+        self.assertEqual(unicodedata.normalize("NFC", detail), detail)
+        _result_text("local writer result checks_failed: " + detail, 4096)
+        # The full output stays in the log of the phase.
+        logs = list(runner.runtime.rglob("check-1.log"))
+        self.assertEqual(len(logs), 1)
+        self.assertIn("answer != \u0438\u0306\x1b[0m\t42\r\nsecond line".encode("utf-8"), logs[0].read_bytes())
 
     def test_packet_diagnostic_excludes_success_and_ordinary_writers(self):
         self.assertIsNone(self.packet_runner().run(self.packet, "Return 42").failure_detail)
