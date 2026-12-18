@@ -108,6 +108,13 @@ class SQLiteLandingJobStoreTests(unittest.TestCase):
                     if store._connection.in_transaction:
                         store._connection.rollback()  # Fixture cleanup on the expected RED path.
 
+    def test_observe_job_reports_not_found_for_a_missing_job(self):
+        store = self.store()
+        with self.assertRaises(LandingServiceError) as caught:
+            store.observe_job("tenant-1", REPOSITORY_ID, "missing-job")
+        self.assertEqual("not_found", caught.exception.code)
+        self.assertEqual(404, caught.exception.status_code)
+
     def test_initializes_private_wal_full_schema_and_rejects_unsafe_or_unknown_root(self):
         store = self.store()
         self.assertEqual(0o700, os.stat(self.root).st_mode & 0o777)
