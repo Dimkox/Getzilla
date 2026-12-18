@@ -129,3 +129,4 @@
 2026-12-18T04:04Z merged 0 #928 correction: PR #930 is an executor PR (issue #928, cost accounting per GZDEV-400 11758), not a Factory PR
 2026-12-18T04:11Z deploy 0 213b6a2207830aeb488c9ddc33a646733ef5b248 claw released on main after PR #930 (GZDEV-258 11552 items 1-4) planner strips quotes of a FILES path; negative v1 usage.reported re
 2026-12-18T04:14Z label 0 #927 factory adapter.ready without capabilities escapes as KeyError; after release 930-a1z4jue
+2026-12-18T04:22Z intake 0 #927 hand start 04:22Z {"rejected": 0, "skipped": 3, "submitted": 1}
