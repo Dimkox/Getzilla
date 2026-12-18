@@ -206,3 +206,4 @@
 2026-12-18T22:29Z merged 0 #943 Factory PR #951 MERGED e4c9b592 2026-12-18T22:29:48Z; issue closed, label factory removed
 2026-12-18T22:37Z merged 0 PR#950 bc2b402e13f13b44cb4a5cd3b4bbb11c0e63af81 gf_deploy.sh names a unit that is not running after start or restart (issue #812); 2 files
 2026-12-18T22:46Z issue 0 #952 VibeVMStore lets a bare ValueError escape for a root with a NUL byte
+2026-12-18T22:49Z deploy 0 bc2b402e13f13b44cb4a5cd3b4bbb11c0e63af81 claw released on main after PR #950 (GZDEV-258 11552 items 1-4) base for the intake of 947
