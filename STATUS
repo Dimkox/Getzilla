@@ -198,3 +198,5 @@
 2026-12-18T21:56Z intake 0 #943 hand start 21:56Z {"rejected": 0, "skipped": 4, "submitted": 1}
 2026-12-18T21:57Z closed 859 already-fixed verify summary states the effective budget; disposable exit test restores it
 2026-12-18T21:57Z merged 0 #941 Factory PR #946 MERGED 3ea7a081 2026-12-18T21:57:20Z; issue closed, label factory removed
+2026-12-18T22:03Z pr 0 PR#950 a017243f gf_deploy.sh names a unit that is not running (issue #812); 2 files
+2026-12-18T22:03Z review 0 PR#950 a017243f7fc163fd7d7d94202bd0da08b41e4be0
