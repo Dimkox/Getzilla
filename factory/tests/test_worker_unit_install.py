@@ -119,6 +119,106 @@ class WorkerUnitInstallTests(unittest.TestCase):
         self.assertEqual(self.install_units().returncode, 0)
         self.assertEqual(self.boundary.stat().st_ino, before)
 
+    def install_restart_tools(self, states, journal="", messages=""):
+        """A service manager with the given state and facts of each unit; the journal of the service holds the
+        given lines and the journal of the manager the given messages; no wait."""
+        for unit, (state, facts) in states.items():
+            (self.root / f"{unit}-state").write_text(state)
+            (self.root / f"{unit}-facts").write_text(facts)
+        tools = {
+            "systemctl": '#!/bin/sh\necho "$@" >> actions\n'
+                         'if [ "$1" = show ]; then\n'
+                         '  name=$(printf %s "$2" | cut -d. -f1)\n'
+                         '  case "$*" in *Result*) cat "$name-facts" ;; *) cat "$name-state" ;; esac\n'
+                         '  exit 0\nfi\n',
+            # The journal of the manager is another query than the journal of the service.
+            "journalctl": '#!/bin/sh\necho "$@" >> actions\n'
+                          'case " $* " in *" _PID=1 "*) cat journal-manager ;; *) cat journal-service ;; esac\n',
+            "sleep": '#!/bin/sh\n',
+        }
+        for name, body in tools.items():
+            script = self.root / name
+            script.write_text(body)
+            script.chmod(0o700)
+        (self.root / "journal-service").write_text(journal)
+        (self.root / "journal-manager").write_text(messages)
+
+    def service_stage(self, stage):
+        return subprocess.run(
+            ["bash", str(self.script), stage], cwd=self.root, capture_output=True,
+            env={"PATH": f"{self.root}:/usr/bin:/bin", "GF_RUN_DIR": str(self.root / "absent-run")}, timeout=15,
+        )
+
+    # Lines of the service with credentials in several shapes: none of them may leave the stage.
+    SERVICE_JOURNAL = (
+        "postgres://factory:S3CRET-PASS@127.0.0.1:55432/factory_lab refused\n"
+        "FACTORY_WORKER_TOKEN=abcd1234abcd1234abcd1234\n"
+        "Authorization: Bearer ef5678ef5678ef5678\n"
+        "config={\"password\":\"LEAK-PASS\",\"token\":\"LEAK-TOKEN\",\"api_key\":\"LEAK-KEY\"}\n"
+        "password=LEAK PASS\n"
+        "secret phrase = my secret phrase\n")
+    MANAGER_MESSAGES = (
+        "getzilla-factory.service: Main process exited, code=exited, status=1/FAILURE\n"
+        "getzilla-factory.service: Failed with result 'exit-code'.\n")
+
+    def assert_no_credential(self, output):
+        for secret in ("S3CRET-PASS", "abcd1234abcd1234abcd1234", "ef5678ef5678ef5678", "LEAK-PASS",
+                       "LEAK-TOKEN", "LEAK-KEY", "LEAK PASS", "my secret phrase"):
+            self.assertNotIn(secret, output)
+
+    def test_restart_names_a_unit_that_is_not_running_and_prints_the_manager_only(self):
+        self.install_restart_tools(
+            {"getzilla-factory": ("failed\nfailed\n", "exit-code\n1\n0\n"),
+             "getzilla-factory-worker": ("active\nrunning\n", "success\n0\n0\n")},
+            journal=self.SERVICE_JOURNAL, messages=self.MANAGER_MESSAGES)
+        result = self.service_stage("restart")
+        output = (result.stdout + result.stderr).decode("utf-8", "replace")
+        actions = (self.root / "actions").read_text()
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("unit getzilla-factory.service is not active and running: failed failed; "
+                      "result, exit status, restarts: exit-code 1 0", output)
+        self.assertIn(self.MANAGER_MESSAGES, output)
+        self.assertIn("journalctl --unit getzilla-factory.service --lines 20", output)
+        self.assert_no_credential(output)
+        self.assertIn("--unit getzilla-factory.service _PID=1 --lines 8 --no-pager --output cat", actions)
+        self.assertIn("restart getzilla-factory.service", actions)
+        self.assertIn("restart getzilla-factory-worker.service", actions)
+        # The worker runs: its journal is not read and it is not named.
+        self.assertNotIn("--unit getzilla-factory-worker.service _PID=1", actions)
+        self.assertNotIn("unit getzilla-factory-worker.service is not", output)
+
+    def test_restart_names_the_worker_when_it_is_not_running(self):
+        self.install_restart_tools(
+            {"getzilla-factory": ("active\nrunning\n", "success\n0\n0\n"),
+             "getzilla-factory-worker": ("failed\nfailed\n", "exit-code\n1\n3\n")},
+            journal="WorkerError: model profile is unreadable\n",
+            messages="getzilla-factory-worker.service: Start request repeated too quickly.\n")
+        result = self.service_stage("restart")
+        output = (result.stdout + result.stderr).decode("utf-8", "replace")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("unit getzilla-factory-worker.service is not active and running: failed failed; "
+                      "result, exit status, restarts: exit-code 1 3", output)
+        self.assertIn("Start request repeated too quickly.", output)
+        self.assertNotIn("model profile is unreadable", output)
+        self.assertNotIn("unit getzilla-factory.service is not", output)
+        self.assertNotIn("--unit getzilla-factory.service _PID=1", (self.root / "actions").read_text())
+
+    def test_restart_passes_when_the_units_run_and_the_runtime_directory_is_absent(self):
+        self.install_restart_tools(
+            {"getzilla-factory": ("active\nrunning\n", "success\n0\n0\n"),
+             "getzilla-factory-worker": ("active\nrunning\n", "success\n0\n0\n")})
+        result = self.service_stage("restart")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertFalse((self.root / "absent-run").exists())
+
+    def test_stop_does_not_demand_running_units(self):
+        self.install_restart_tools(
+            {"getzilla-factory": ("inactive\ndead\n", "success\n0\n0\n"),
+             "getzilla-factory-worker": ("inactive\ndead\n", "success\n0\n0\n")})
+        result = self.service_stage("stop")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertNotIn("--unit", (self.root / "actions").read_text())
+
     def test_installs_missing_worker_boundary(self):
         self.check_installed()
 
