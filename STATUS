@@ -182,3 +182,5 @@ pr
 0
 PR#945
 correction: the two previous lines have the numbers swapped (PR is 945, issue 944)
+2026-12-18T12:37Z pr 0 PR#945 cd3bdd01 Factory by issue #944: protocol strict_json_object lets a RecursionError escape on deep JSON
+2026-12-18T12:37Z review 0 PR#945 cd3bdd01bb958e3d828e4d4b9d62501b56aa9e50
