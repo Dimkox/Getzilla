@@ -174,3 +174,4 @@
 2026-12-18T12:25Z rerun 0 PR#942 476eeb73 linux-core-tests (2): unstable test_economics_protected_reader (does not touch the PR files)
 2026-12-18T12:27Z issue 0 #944 protocol strict_json_object lets a RecursionError escape on deep JSON (retry)
 2026-12-18T12:27Z refused 940 validation
+2026-12-18T12:28Z label 0 #944 factory retry of 940 (model nested the test class); body names the first column
