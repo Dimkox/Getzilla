@@ -106,3 +106,5 @@
 2026-12-18T02:08Z intake 0 #916 hand start 02:08Z {"rejected": 0, "skipped": 3, "submitted": 1}
 2026-12-18T02:29Z pr 0 PR#924 cd0102c9 Factory #916: strict_json_object catches ValueError as invalid_json; RED by assertion on e2747a90, GREEN 10 tests
 2026-12-18T02:29Z review 0 PR#924 cd0102c9622b6340a1b430dca6aee5674f6b695a
+2026-12-18T02:36Z pr 0 PR#925 f5a316d1 diagnostic of a failed check reaches the task; verdict of a check from stderr only; 24 tests, 30/30 mutants
+2026-12-18T02:36Z review 0 PR#925 f5a316d183c2d53dd9cfb4163f87edfad6660ca4
