@@ -161,3 +161,4 @@
 2026-12-18T11:41Z pr 0 PR#939 425a30ef Factory by issue #937: extract_pdf_text raises LandingMediaError on corrupt worker output
 2026-12-18T11:41Z review 0 PR#939 425a30ef039f63045d62cf0ff94bc801f7df618b
 2026-12-18T11:43Z rerun 0 PR#939 425a30ef linux-core-tests (2): unstable test_economics_protected_reader (does not touch the PR files)
+2026-12-18T11:52Z merged 0 #937 Factory PR #939 MERGED 4ab5ee74 2026-12-18T11:51:21Z; issue closed, label factory removed
