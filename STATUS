@@ -175,3 +175,4 @@
 2026-12-18T12:27Z issue 0 #944 protocol strict_json_object lets a RecursionError escape on deep JSON (retry)
 2026-12-18T12:27Z refused 940 validation
 2026-12-18T12:28Z label 0 #944 factory retry of 940 (model nested the test class); body names the first column
+2026-12-18T12:29Z intake 0 #944 hand start 12:29Z {"rejected": 0, "skipped": 3, "submitted": 1}
