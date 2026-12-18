@@ -172,6 +172,8 @@ class SQLiteLandingJobStore:
                 self._connection.execute('ROLLBACK')
             if not isinstance(error, Exception):
                 raise
+            if isinstance(error, LandingServiceError):
+                raise
             raise LandingServiceError('store_observation_unavailable', 503, 'landing observation unavailable') from None
         finally:
             try:
