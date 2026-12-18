@@ -104,3 +104,5 @@
 2026-12-18T01:56Z deploy 0 e2747a900753db308c410e132ffcf3787fc6dcbd claw released on main after PR #919 (GZDEV-258 11552 items 1-4) main e2747a90 after PR 921 923 922 919
 2026-12-18T02:00Z label 0 #916 factory strict_json_object oversized number
 2026-12-18T02:08Z intake 0 #916 hand start 02:08Z {"rejected": 0, "skipped": 3, "submitted": 1}
+2026-12-18T02:29Z pr 0 PR#924 cd0102c9 Factory #916: strict_json_object catches ValueError as invalid_json; RED by assertion on e2747a90, GREEN 10 tests
+2026-12-18T02:29Z review 0 PR#924 cd0102c9622b6340a1b430dca6aee5674f6b695a
