@@ -146,3 +146,4 @@
 2026-12-18T05:53Z merged 0 PR#935 65cf4358 the oversized JSON number test asserts the refusal (Low of #924, GZDEV-265 11746); executor PR, no issue
 2026-12-18T06:04Z pr 0 PR#936 2263cd60 approve and protected_write read the Codex session variables (issue #934); 4 files
 2026-12-18T06:04Z review 0 PR#936 2263cd6003b71a32d5c79f3cb4130dacfdb1356d
+2026-12-18T06:10Z deploy 0 65cf4358df1f7a48df0e30d4bd216339533795c5 claw released on main after PR #935 (GZDEV-258 11552 items 1-4) oversized JSON number test asserts the refusal (PR 935); base for th
