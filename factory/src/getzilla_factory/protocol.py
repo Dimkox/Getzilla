@@ -199,7 +199,7 @@ def validate_event_payload(
     if allowed is None or not isinstance(payload, dict) or not set(payload).issubset(allowed):
         raise ProtocolError("payload_fields")
     if event_type == "adapter.ready":
-        if set(payload) < {"provider_id", "capabilities"}:
+        if {"provider_id", "capabilities"} - set(payload):
             raise ProtocolError("payload_fields")
         if any(
             name in payload and not isinstance(payload[name], str)
