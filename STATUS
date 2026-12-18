@@ -183,3 +183,4 @@
 2026-12-18T12:43Z rerun 0 PR#942 476eeb73 second rerun of the failed job: test_economics_protected_reader again (unstable, #699)
 2026-12-18T12:47Z label 0 #941 factory landing strict_json_object: RecursionError and huge integers as invalid_json
 2026-12-18T12:48Z intake 1 #941 hand start 12:48Z {"rejected": 0, "skipped": 3, "submitted": 2}
+2026-12-18T21:18Z merged 0 #944 Factory PR #945 MERGED fc5bc907 2026-12-18T21:17:54Z; issue closed, label factory removed
