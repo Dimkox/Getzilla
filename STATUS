@@ -365,3 +365,4 @@
 2026-12-19T21:54Z reject 0 #983 worker validation answer_not_json; closed; retry #987; next row 987+984
 2026-12-19T22:01Z row 0 954c27ec530f6ba952be134a12f379c4ee8cc1f6 zc-row3: PR#985 merged; row waits #983 PR timeout ~23:49Z then release; next row 987+984
 2026-12-19T22:12Z row 0 954c27ec530f6ba952be134a12f379c4ee8cc1f6 zc-row4 armed: waits row3 done ~23:49Z, then row 987+984; sudo line GZDEV-258 11881
+2026-12-19T22:19Z merged 0 #981 Factory PR #985 MERGED 954c27ec 2026-12-19T21:45:22Z; issue closed, label factory removed
