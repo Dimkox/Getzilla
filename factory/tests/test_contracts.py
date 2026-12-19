@@ -289,5 +289,20 @@ class ContractTests(unittest.TestCase):
         self.assertEqual(canonical_digest({"b": 2, "a": 1}), canonical_digest({"a": 1, "b": 2}))
 
 
+class NestedObjectTypeTests(unittest.TestCase):
+    def test_null_handoff_is_refused_with_contract_error(self):
+        document = valid_intake()
+        document["architecture"] = None
+        try:
+            TaskIntakeV1.from_dict(document, now=NOW)
+        except ContractError:
+            pass
+        except Exception:
+            # No chained context: the printed failure starts with the frame of this method.
+            raise AssertionError("from_dict did not raise ContractError") from None
+        else:
+            raise AssertionError("from_dict did not raise")
+
+
 if __name__ == "__main__":
     unittest.main()
