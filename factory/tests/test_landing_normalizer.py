@@ -435,5 +435,47 @@ class CodexLandingNormalizerTests(unittest.TestCase):
                 self.assertRegex(outcome.evidence.provider_evidence_digest, r"^[0-9a-f]{64}$")
 
 
+class NullExecutableProfileTests(unittest.TestCase):
+    def test_null_byte_in_profile_executable_is_refused_as_drift(self):
+        payload = b"local brief"
+        configured = CodexLandingProfile.from_facts(
+            {
+                "schema_version": 1,
+                "profile_id": "codex-landing-offline-fixture",
+                "provider_id": "codex-offline-fixture",
+                "model_id": "fixture-model-v1",
+                "cli_version": "0.153.4",
+                "executable": "/opt/codex\0sealed-codex-fixture",
+                "executable_sha256": hashlib.sha256(b"sealed-codex-fixture").hexdigest(),
+                "prompt_template_digest": LANDING_NORMALIZER_PROMPT_SHA256,
+                "tool_policy_digest": "3" * 64,
+                "output_schema_digest": LANDING_NORMALIZATION_DRAFT_SCHEMA_SHA256,
+                "decoder_digest": "5" * 64,
+                "timeout_seconds": 30,
+                "max_stdout_bytes": 262_144,
+                "max_stderr_bytes": 65_536,
+                "available": True,
+            }
+        )
+        reads = []
+        runner = RecordingExecutor()
+        try:
+            outcome = CodexLandingNormalizer(
+                configured, runner, clock=lambda: NOW
+            ).normalize(
+                LandingNormalizationRequest(
+                    source(payload, kind="text", media_type="text/plain", job_id="null-executable"),
+                    configured.profile_digest,
+                ),
+                lambda: reads.append(True),
+            )
+        except Exception:
+            # No chained context: the printed failure starts with the frame of this method.
+            raise AssertionError("normalize did not refuse a NUL profile executable as drift") from None
+        self.assertEqual(("provider_unavailable", "profile_drift"), (outcome.state, outcome.reason_code))
+        self.assertEqual([], reads)
+        self.assertEqual([], runner.requests)
+
+
 if __name__ == "__main__":
     unittest.main()

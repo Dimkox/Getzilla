@@ -314,7 +314,7 @@ class CodexLandingNormalizer:
                 hashlib.sha256(Path(executable).read_bytes()).hexdigest()
                 == self._profile.executable_sha256
             )
-        except OSError:
+        except (OSError, ValueError):
             return False
 
     def _argv(self) -> tuple[str, ...]:
