@@ -334,3 +334,5 @@
 2026-12-19T20:06Z intake 0 #978 hand start 20:06Z {"rejected": 0, "skipped": 3, "submitted": 2}
 2026-12-19T20:14Z merged 0 PR#977 f17e07b9a4f440772e857db1ac84e8de162e2505 OpenRouter attribution of the Factory (GZDEV-401) merged by the L5 rule; release of main follows
 2026-12-19T20:17Z backlog 0 f17e07b9a4f440772e857db1ac84e8de162e2505 ready/980-contracts-surrogate-request-id: surrogate in request_id -> invalid_text, RED/GREEN+projection OK
+2026-12-19T20:19Z pr 0 PR#980 52078bf3 Factory by issue #979: Factory by issue #979: NUL byte in the profile executable escapes _profile_is_current as ValueError
+2026-12-19T20:19Z review 0 PR#980 52078bf3378835e28988f87743bfe85bcc09226a
