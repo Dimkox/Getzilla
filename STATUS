@@ -246,3 +246,5 @@
 2026-12-19T01:57Z refused 956 validation
 2026-12-19T02:06Z pr 0 PR#963 a361bcfd Factory by issue #957: landing_contracts: direction or outcome as a list gives ContractError
 2026-12-19T02:06Z review 0 PR#963 a361bcfd66bd3dc3df7762fd90c9cd563b9b6f16
+2026-12-19T02:07Z pr 0 PR#964 508a8d41 Factory by issue #955: execution_contracts: role as a list gives invalid_role
+2026-12-19T02:07Z review 0 PR#964 508a8d41730c306bc8fb7465dc959f0629769772
