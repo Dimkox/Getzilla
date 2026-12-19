@@ -316,3 +316,5 @@
 2026-12-19T19:11Z pr 0 PR#974 34676e3a Factory by issue #972: owner_autonomy: broken route JSON gives ContractError
 2026-12-19T19:11Z review 0 PR#974 34676e3a80eb320c636a332fca70ea5861d72cd7
 2026-12-19T19:11Z fix 0 34676e3a80eb320c636a332fca70ea5861d72cd7 PR#974 code FAIL Low repaired: exact RED test restored; chain round 3 in unit zc-my974b
+2026-12-19T19:14Z pr 0 PR#977 abd2dc33 OpenRouter attribution headers on the Factory transport paths (GZDEV-401); 5 files
+2026-12-19T19:14Z review 0 PR#977 abd2dc334f9ca4de258a58de02d57f6e7dd658d8
