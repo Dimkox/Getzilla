@@ -345,3 +345,4 @@
 2026-12-19T20:34Z backlog 0 f17e07b9a4f440772e857db1ac84e8de162e2505 ready/983-media-surrogate: pdf text -> pdf_decoder_protocol, RED/GREEN OK
 2026-12-19T20:39Z issue 0 #983 landing_media: a lone surrogate in the pdf worker text escapes extract_pdf_text as a bare UnicodeEncodeError
 2026-12-19T20:41Z merged 0 #979 Factory PR #980 MERGED e0fe2b94 2026-12-19T20:38:11Z; issue closed, label factory removed
+2026-12-19T20:41Z merged 0 #978 Factory PR #982 MERGED 109db47d 2026-12-19T20:41:04Z; issue closed, label factory removed
