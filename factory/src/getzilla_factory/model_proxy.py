@@ -35,7 +35,7 @@ from urllib.parse import urlsplit
 
 import httpx
 
-from .settings import SettingsError, read_private_file
+from .settings import SettingsError, read_private_file, with_openrouter_attribution
 
 MAX_KEY_BYTES = 4096
 MAX_REQUEST_HEAD_BYTES = 32 * 1024
@@ -602,6 +602,9 @@ class ModelProxy:
         forwarded = {name: value for name, value in headers.items() if name not in _FORBIDDEN_REQUEST_HEADERS}
         # The key of the model enters the request here and nowhere else: the writer holds none.
         forwarded["authorization"] = self._authorization
+        # Getzilla is named on OpenRouter only, and the writer does not choose that name: a header
+        # of the same name from the writer is replaced.
+        forwarded = with_openrouter_attribution(forwarded, self._upstream_url)
         payload = bytearray()
         with client.stream(method, target, content=body or None, headers=forwarded) as response:
             for block in response.iter_bytes():

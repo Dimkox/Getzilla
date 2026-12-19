@@ -43,7 +43,7 @@ from .landing_runtime import (
     LandingLiveBindingV1,
     create_landing_artifact_builder,
 )
-from .settings import SettingsError, read_private_file
+from .settings import SettingsError, read_private_file, with_openrouter_attribution
 
 
 CURRENT_PYTHON_EXECUTABLE = "/usr/bin/python3.12"
@@ -302,12 +302,14 @@ class OpenAICompatibleLandingExecutor:
         return value.strip()
 
     def _request_headers(self, api_key):
-        return {
+        headers = {
             "Authorization": f"Bearer {api_key}",
             "Content-Type": "application/json",
             "Accept": "text/event-stream" if self._profile.streaming else "application/json",
             "Accept-Encoding": "identity",
         }
+        # Getzilla is named on OpenRouter only; every other provider gets the request it got before.
+        return with_openrouter_attribution(headers, self.base_url)
 
     def run(self, request: HttpLandingExecutionRequest) -> HttpLandingExecutionResult:
         if not self._profile.available:
