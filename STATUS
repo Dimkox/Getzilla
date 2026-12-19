@@ -271,3 +271,4 @@
 2026-12-19T03:31Z review 0 PR#971 3f15517db2d9596de2389a2cbd9e916eebe25fdb
 2026-12-19T03:48Z merged 0 #968 Factory PR #970 MERGED 0572cedb 2026-12-19T03:44:17Z; issue closed, label factory removed
 2026-12-19T03:57Z rerun 0 main 0572cedb attempt 2 of the failed jobs:tests/test_economics_protected_reader.py (unstable)
+2026-12-19T04:09Z deploy 0 0572cedbe76deee9b1a72e4a7092e63d20bff3df claw released on main after PR #970 (GZDEV-258 11552 items 1-4) release of main after 970
