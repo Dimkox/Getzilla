@@ -267,3 +267,5 @@
 2026-12-19T03:23Z intake 0 #969 hand start 03:23Z {"rejected": 0, "skipped": 5, "submitted": 2}
 2026-12-19T03:30Z pr 0 PR#970 a597a802 Factory by issue #968: contracts _closed: a nested null gives ContractError (retry of 954)
 2026-12-19T03:30Z review 0 PR#970 a597a802498adafd2b990dd8c4d208c5b9b46422
+2026-12-19T03:31Z pr 0 PR#971 3f15517d Factory by issue #969: contracts: source_type as a list gives ContractError (retry of 956)
+2026-12-19T03:31Z review 0 PR#971 3f15517db2d9596de2389a2cbd9e916eebe25fdb
