@@ -352,3 +352,4 @@
 2026-12-19T21:08Z deploy 0 109db47de229d3a4d530aa474f08a2ecc4d7265e claw released on main after PR #980 (GZDEV-258 11552 items 1-4) release of main after 980 982
 2026-12-19T21:14Z backlog 0 109db47de229d3a4d530aa474f08a2ecc4d7265e green-module lens scan: loaders all guarded; no new backlog candidate
 2026-12-19T21:19Z label 0 #981 factory issue from backlog (surrogate in request_id)
+2026-12-19T21:19Z label 0 #983 factory issue from backlog (surrogate in pdf worker text)
