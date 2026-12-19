@@ -318,7 +318,7 @@ class TaskPacketV1:
             raise ExecutionContractError("invalid_workspace")
         try:
             limits = TaskLimitsV1.from_dict(data["limits"])
-        except ValueError as exc:
+        except (ValueError, TypeError) as exc:
             raise ExecutionContractError(getattr(exc, "code", "invalid_limits"), str(exc)) from exc
         values = {
             "contract_version": 1,
