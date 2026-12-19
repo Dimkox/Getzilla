@@ -242,3 +242,4 @@
 2026-12-19T01:44Z label 0 #959 factory landing_artifact: NUL byte in an output path gives output_path (retry of 948)
 2026-12-19T01:45Z label 0 #961 factory vibevm_store: root with a NUL byte gives store_root_missing (retry of 952)
 2026-12-19T01:48Z intake 0 #961 hand start 01:48Z {"rejected": 0, "skipped": 3, "submitted": 7}
+2026-12-19T01:57Z refused 954 validation
