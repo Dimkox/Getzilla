@@ -327,3 +327,4 @@
 2026-12-19T19:47Z row 0 55c8684d82409ea04c5604e78a19cbce547d674c zc-row2 for #979+#978 launched (one intake); release c1938 waits CI
 2026-12-19T19:47Z label 0 #978 factory issue from backlog (surrogate in command key)
 2026-12-19T19:48Z intake 1 #978 hand start 19:48Z no result line in the journal
+2026-12-19T19:54Z deploy 0 55c8684d82409ea04c5604e78a19cbce547d674c claw released on main after PR #974 (GZDEV-258 11552 items 1-4) release of main after PR 974
