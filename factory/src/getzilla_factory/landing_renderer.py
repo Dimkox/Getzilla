@@ -729,7 +729,7 @@ def _read_regular(path: Path) -> bytes:
             value = os.read(descriptor, MAX_LANDING_FILE_BYTES + 1)
         finally:
             os.close(descriptor)
-    except OSError as exc:
+    except (OSError, ValueError) as exc:
         raise LandingRenderError("workspace_read") from exc
     if len(value) != metadata.st_size:
         raise LandingRenderError("workspace_read")
