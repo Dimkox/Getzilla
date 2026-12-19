@@ -230,3 +230,4 @@
 2026-12-19T00:55Z label 0 #952 factory vibevm_store: root with a NUL byte gives store_root_missing
 2026-12-19T00:57Z intake 0 #952 hand start 00:57Z {"rejected": 0, "skipped": 3, "submitted": 2}
 2026-12-19T00:58Z refused 952 validation
+2026-12-19T01:10Z rerun 0 PR#960 e4a5fb92 attempt 2 of the failed jobs: Linux native installer (linux-x64), upgrade scenario (not a PR file)
