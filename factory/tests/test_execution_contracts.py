@@ -229,5 +229,20 @@ class RoleTypeTests(unittest.TestCase):
             raise AssertionError("from_dict did not raise")
 
 
+class NestedLimitsTypeTests(unittest.TestCase):
+    def test_null_limits_is_refused_with_execution_contract_error(self):
+        document = valid_packet()
+        document["limits"] = None
+        try:
+            TaskPacketV1.from_dict(document)
+        except ExecutionContractError:
+            pass
+        except Exception:
+            # No chained context: the printed failure starts with the frame of this method.
+            raise AssertionError("from_dict did not raise ExecutionContractError") from None
+        else:
+            raise AssertionError("from_dict did not raise")
+
+
 if __name__ == "__main__":
     unittest.main()
