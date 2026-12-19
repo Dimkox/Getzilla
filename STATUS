@@ -337,3 +337,5 @@
 2026-12-19T20:19Z pr 0 PR#980 52078bf3 Factory by issue #979: Factory by issue #979: NUL byte in the profile executable escapes _profile_is_current as ValueError
 2026-12-19T20:19Z review 0 PR#980 52078bf3378835e28988f87743bfe85bcc09226a
 2026-12-19T20:19Z issue 0 #981 contracts: a lone surrogate in request_id escapes from_dict as a bare UnicodeEncodeError
+2026-12-19T20:20Z pr 0 PR#982 36ea7852 Factory by issue #978: Factory by issue #978: unpaired surrogate in the command key escapes _validate_command as UnicodeEncodeError
+2026-12-19T20:20Z review 0 PR#982 36ea785286ff86114e05485a9a934be48a911548
