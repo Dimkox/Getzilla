@@ -371,3 +371,4 @@
 2026-12-19T22:30Z label 0 #987 factory issue from backlog (surrogate in pdf worker text, retry of 983)
 2026-12-19T22:31Z label 0 #984 factory issue from backlog (bytes field value in canonical_json)
 2026-12-19T22:32Z intake 0 #984 hand start 22:32Z {"rejected": 0, "skipped": 3, "submitted": 2}
+2026-12-19T22:33Z issue 0 #988 landing_backup: a NUL byte in the snapshot destination escapes as a bare ValueError
