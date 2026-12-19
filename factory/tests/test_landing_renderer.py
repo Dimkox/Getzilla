@@ -389,5 +389,24 @@ class LandingRendererTests(unittest.TestCase):
         self.assertNotIn("allowed_paths", parameters)
 
 
+class WorkspaceReadTests(unittest.TestCase):
+    def test_null_byte_in_a_workspace_path_is_refused_with_the_render_error(self):
+        import tempfile
+        from getzilla_factory import landing_renderer
+        from getzilla_factory.landing_renderer import LandingRenderError
+
+        root = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, root, ignore_errors=True)
+        try:
+            landing_renderer._read_regular(root / "a\0b")
+        except LandingRenderError as exc:
+            self.assertEqual(str(exc), "workspace_read")
+        except Exception:
+            # No chained context: the printed failure starts with the frame of this method.
+            raise AssertionError("_read_regular did not raise LandingRenderError") from None
+        else:
+            raise AssertionError("_read_regular did not raise")
+
+
 if __name__ == "__main__":
     unittest.main()
