@@ -291,3 +291,4 @@
 2026-12-19T18:00Z issue 0 #972 _route_profile lets a bare JSONDecodeError escape when active-route.json is not a JSON document
 2026-12-19T18:01Z row 0 #972 row1 started: label+intake+chain+release by zc_row3, log /tmp/zc_loop_row1.log
 2026-12-19T18:01Z label 0 #972 factory owner_autonomy: broken route JSON gives ContractError
+2026-12-19T18:09Z row 0 #972 row 1 relaunched in the user unit zc-row1 (the row of the runner died with its cycle 18:01:53Z: KillMode=control-group; use systemd-run, HANDOVER 2.4)
