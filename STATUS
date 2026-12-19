@@ -356,3 +356,5 @@
 2026-12-19T21:20Z intake 0 #983 hand start 21:20Z {"rejected": 0, "skipped": 3, "submitted": 2}
 2026-12-19T21:25Z issue 0 #984 contracts: a bytes field value escapes canonical_json as a bare TypeError
 2026-12-19T21:25Z backlog 0 109db47de229d3a4d530aa474f08a2ecc4d7265e issue #984 created: bytes in canonical_json -> ContractError invalid_value; lens nan/inf/bytes/NUL; RED/GREEN+projection OK
+2026-12-19T21:31Z pr 0 PR#985 b530ac4d Factory by issue #981: Factory by issue #981: lone surrogate in request_id escapes from_dict as UnicodeEncodeError
+2026-12-19T21:31Z review 0 PR#985 b530ac4d2d548e335603873e5fdab2742074f029
