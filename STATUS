@@ -297,3 +297,5 @@
 2026-12-19T18:13Z row 0 #972 row1 ok in zc-row1: label+intake done, chain waits PR, no .done yet
 2026-12-19T18:16Z issue 0 #973 vibevm_store: a deeply nested manifest.json gives a bare RecursionError or ValueError instead of VibeVMStoreError
 2026-12-19T18:17Z label 0 #973 factory vibevm_store: deep manifest gives VibeVMStoreError
+2026-12-19T18:17Z pr 0 PR#974 b58cd176 Factory by issue #972: owner_autonomy: broken route JSON gives ContractError
+2026-12-19T18:17Z review 0 PR#974 b58cd1765012e1af0c0000bb96110ae8ac4e619d
