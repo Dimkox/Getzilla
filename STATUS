@@ -252,3 +252,5 @@
 2026-12-19T02:07Z review 0 PR#965 939078faed3a85cd78903f09f43735f8b9f99f8f
 2026-12-19T02:08Z pr 0 PR#966 08e26c36 Factory by issue #959: landing_artifact: NUL byte in an output path gives output_path (retry of 948)
 2026-12-19T02:08Z review 0 PR#966 08e26c36151c76f09dd88e85c25e5950497fa8dd
+2026-12-19T02:08Z pr 0 PR#967 931c754d Factory by issue #953: execution_contracts: limits null gives invalid_limits
+2026-12-19T02:08Z review 0 PR#967 931c754d5eb445d85f417cd7577f2ccf0d124c7d
