@@ -319,5 +319,20 @@ class SourceTypeTests(unittest.TestCase):
             raise AssertionError("from_dict did not raise")
 
 
+class SurrogateIdentifierTests(unittest.TestCase):
+    def test_lone_surrogate_in_request_id_is_refused_with_contract_error(self):
+        document = valid_intake()
+        document["request_id"] = "request-\ud800"
+        try:
+            TaskIntakeV1.from_dict(document, now=NOW)
+        except ContractError:
+            pass
+        except Exception:
+            # No chained context: the printed failure starts with the frame of this method.
+            raise AssertionError("from_dict did not raise ContractError") from None
+        else:
+            raise AssertionError("from_dict did not raise")
+
+
 if __name__ == "__main__":
     unittest.main()
