@@ -506,5 +506,19 @@ class VibeVMStoreTests(unittest.TestCase):
         self.assertEqual(self.store.reconcile(), 1)
 
 
+class StoreRootPathTests(unittest.TestCase):
+    def test_null_byte_in_the_root_is_refused_with_store_error(self):
+        try:
+            VibeVMStore(Path(tempfile.gettempdir()) / "a\0b", tenant_id="tenant", repository_id="repo",
+                        registry=StaticPackageRegistry())
+        except VibeVMStoreError:
+            pass
+        except Exception:
+            # No chained context: the printed failure starts with the frame of this method.
+            raise AssertionError("VibeVMStore did not raise VibeVMStoreError") from None
+        else:
+            raise AssertionError("VibeVMStore did not raise")
+
+
 if __name__ == "__main__":
     unittest.main()
