@@ -384,7 +384,10 @@ def _source_bytes(root: Path, name: str, limit: int) -> tuple[bytes, int]:
 
 def _route_profile(root: Path) -> dict[str, Any]:
     raw, _ = _source_bytes(root, ".getzilla/runtime/active-route.json", 262144)
-    route = json.loads(raw)
+    try:
+        route = json.loads(raw)
+    except json.JSONDecodeError:
+        raise ContractError("profile_unavailable")
     if not isinstance(route, dict) or type(route.get("schema_version")) is not int or route["schema_version"] != 1:
         raise ContractError("profile_unavailable")
     _id(route.get("route_id"), "route_id")
