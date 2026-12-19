@@ -539,7 +539,7 @@ class VibeVMStore:
                 raise VibeVMStoreError("generation_manifest_mismatch")
             try:
                 manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
-            except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+            except (OSError, UnicodeDecodeError, json.JSONDecodeError, ValueError, RecursionError):
                 raise VibeVMStoreError("generation_manifest_mismatch") from None
             entries = self._tree_entries(directory, exclude={"manifest.json"})
             if manifest != {"schema_version": 1, "generation_id": identity, "entries": entries}:
