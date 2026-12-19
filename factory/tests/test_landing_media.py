@@ -107,6 +107,19 @@ class ExtractPdfTextProtocolFailureTests(unittest.TestCase):
                 raise AssertionError("extract_pdf_text did not raise LandingMediaError") from None
             else:
                 raise AssertionError("extract_pdf_text did not raise")
+class SurrogatePdfTextTests(unittest.TestCase):
+    def test_lone_surrogate_in_pdf_text_is_refused_with_protocol_error(self):
+        output = b'{"schema_version": 1, "text": "line-\\ud800"}'
+        with patch.object(landing_media, "_run_pdf_worker", return_value=output):
+            try:
+                landing_media.extract_pdf_text(b"%PDF-1.7")
+            except landing_media.LandingMediaError as exc:
+                self.assertEqual(exc.code, "pdf_decoder_protocol")
+            except Exception:
+                # No chained context: the printed failure starts with the frame of this method.
+                raise AssertionError("extract_pdf_text did not raise LandingMediaError") from None
+            else:
+                raise AssertionError("extract_pdf_text did not raise")
 
 
 if __name__ == "__main__":
