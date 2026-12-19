@@ -353,3 +353,4 @@
 2026-12-19T21:14Z backlog 0 109db47de229d3a4d530aa474f08a2ecc4d7265e green-module lens scan: loaders all guarded; no new backlog candidate
 2026-12-19T21:19Z label 0 #981 factory issue from backlog (surrogate in request_id)
 2026-12-19T21:19Z label 0 #983 factory issue from backlog (surrogate in pdf worker text)
+2026-12-19T21:20Z intake 0 #983 hand start 21:20Z {"rejected": 0, "skipped": 3, "submitted": 2}
