@@ -402,6 +402,47 @@ class ProxyServeTests(TemporaryRoot):
         self.assertEqual(["content-type", "authorization", "HTTP-Referer", "X-OpenRouter-Title",
                           "X-OpenRouter-Categories"], list(client.stream.call_args.kwargs["headers"]))
 
+    def test_a_local_upstream_in_front_of_openrouter_is_named_by_the_unit(self):
+        # The upstream of the proxy on the stand is the free-model rotator on the loopback, and that
+        # rotator hands the headers on to OpenRouter: the unit names the provider with --attribution.
+        from unittest.mock import MagicMock
+
+        def forwarded_headers(**changes):
+            client = MagicMock(spec=["stream"])
+            response = client.stream.return_value.__enter__.return_value
+            response.status_code, response.reason_phrase = 200, "OK"
+            response.iter_bytes.return_value = [b"{}"]
+            response.headers.multi_items.return_value = [("content-type", "application/json")]
+            proxy = self.proxy(socket_path=self.socket_path, upstream="http://127.0.0.1:18791",
+                              client=client, **changes)
+            proxy._forward(client, "POST", "/chat/completions", {"content-type": "application/json"}, b"{}")
+            return {name.lower(): value for name, value in client.stream.call_args.kwargs["headers"].items()}
+
+        named = forwarded_headers(attribution="openrouter")
+        self.assertEqual(("https://getzilla.app", "Getzilla", "agent-framework,workflow-automation"),
+                         (named["http-referer"], named["x-openrouter-title"], named["x-openrouter-categories"]))
+        unnamed = forwarded_headers()
+        self.assertEqual(["content-type", "authorization"], list(unnamed))
+
+    def test_an_unknown_attribution_of_the_unit_refuses_to_start(self):
+        with self.assertRaisesRegex(ModelProxyError, "^model_proxy_attribution_invalid$"):
+            self.proxy(socket_path=self.socket_path, upstream="http://127.0.0.1:18791", attribution="example")
+
+    def test_the_attribution_option_of_the_unit_names_openrouter_only(self):
+        from getzilla_factory import model_proxy
+
+        base = ["--socket-path", str(self.socket_path), "--key-file", str(self.key_file()),
+                "--upstream-url", "http://127.0.0.1:18791", "--allow", "POST /chat/completions"]
+        with mock_patch.object(model_proxy, "ModelProxy") as constructor, contextlib.redirect_stderr(io.StringIO()):
+            self.assertEqual(0, model_proxy.main([*base, "--attribution", "openrouter"]))
+            self.assertEqual("openrouter", constructor.call_args.kwargs["attribution"])
+            constructor.reset_mock()
+            self.assertEqual(0, model_proxy.main(base))
+            self.assertIsNone(constructor.call_args.kwargs["attribution"])
+            with self.assertRaises(SystemExit) as stopped:
+                model_proxy.main([*base, "--attribution", "example"])
+        self.assertEqual(2, stopped.exception.code)
+
     def test_an_upstream_that_is_not_openrouter_gets_no_attribution_header(self):
         self.start_proxy(self.proxy(socket_path=self.socket_path, upstream=f"http://{self.upstream.authority}"))
         raw = unix_request(self.socket_path, "/v1/chat/completions", body=b'{"q":1}',

@@ -36,6 +36,9 @@ IPAddressDeny=any
 # Name that exact value once with --client-host <host:port> (a repeated option is a refusal to
 # start); the Host of the upstream stays acceptable, and every other Host is refused before any
 # upstream byte. For example: --client-host 127.0.0.1:8123
+# When the upstream is a local proxy in front of OpenRouter (the free-model rotator), name that
+# provider once with --attribution openrouter: the attribution of Getzilla is bound to the provider,
+# and the local proxy hands the headers on.
 LimitNOFILE=4096
 TasksMax=64
 MemoryMax=512M

@@ -35,7 +35,7 @@ from urllib.parse import urlsplit
 
 import httpx
 
-from .settings import SettingsError, read_private_file, with_openrouter_attribution
+from .settings import OPENROUTER_HOST, SettingsError, read_private_file, with_openrouter_attribution
 
 MAX_KEY_BYTES = 4096
 MAX_REQUEST_HEAD_BYTES = 32 * 1024
@@ -285,7 +285,7 @@ class ModelProxy:
                  client: httpx.Client | None = None,
                  max_request_body_bytes: int = DEFAULT_MAX_REQUEST_BODY_BYTES,
                  max_response_bytes: int = DEFAULT_MAX_RESPONSE_BYTES,
-                 client_host: str | None = None):
+                 client_host: str | None = None, attribution: str | None = None):
         self.socket_path = Path(socket_path)
         if max_request_body_bytes < 1 or max_response_bytes < 1:
             raise ModelProxyError("model_proxy_limit_invalid")
@@ -314,6 +314,12 @@ class ModelProxy:
         # The unit may name the one Host of the client itself (the loopback redirector of the
         # sandbox); the match against it is exact, and without it the behavior is unchanged.
         self._client_host = None if client_host is None else parse_client_host(client_host)
+        # The unit names the provider behind the upstream when the upstream is a local proxy in
+        # front of it (the free-model rotator in front of OpenRouter): the attribution of Getzilla is
+        # bound to the provider, and the local proxy hands the headers on.
+        if attribution not in (None, "openrouter"):
+            raise ModelProxyError("model_proxy_attribution_invalid")
+        self._attribution_url = None if attribution is None else "https://" + OPENROUTER_HOST
         self._client = client
 
     def serve(self, stop: threading.Event | None = None) -> None:
@@ -602,9 +608,10 @@ class ModelProxy:
         forwarded = {name: value for name, value in headers.items() if name not in _FORBIDDEN_REQUEST_HEADERS}
         # The key of the model enters the request here and nowhere else: the writer holds none.
         forwarded["authorization"] = self._authorization
-        # Getzilla is named on OpenRouter only, and the writer does not choose that name: a header
-        # of the same name from the writer is replaced.
-        forwarded = with_openrouter_attribution(forwarded, self._upstream_url)
+        # Getzilla is named on OpenRouter only (the host of the upstream, or the provider that the
+        # unit names behind a local upstream), and the writer does not choose that name: a header
+        # of the same name from the writer is dropped.
+        forwarded = with_openrouter_attribution(forwarded, self._attribution_url or self._upstream_url)
         payload = bytearray()
         with client.stream(method, target, content=body or None, headers=forwarded) as response:
             for block in response.iter_bytes():
@@ -642,6 +649,10 @@ def main(argv: list[str] | None = None) -> int:
                         help="The exact Host of the client, for example '127.0.0.1:8123', when the "
                              "client reaches the proxy through its own redirector. Give it at most "
                              "once; the Host of the upstream stays acceptable beside it.")
+    parser.add_argument("--attribution", choices=["openrouter"],
+                        help="Name the provider behind the upstream when the upstream is a local proxy "
+                             "in front of it, for example the free-model rotator in front of OpenRouter: "
+                             "the attribution of Getzilla goes to that upstream.")
     arguments = parser.parse_args(argv)
     stop = threading.Event()
 
@@ -660,7 +671,7 @@ def main(argv: list[str] | None = None) -> int:
             client_host = arguments.client_host[0]
         ModelProxy(socket_path=arguments.socket_path, key_file=arguments.key_file,
                    upstream_url=arguments.upstream_url, allowed=arguments.allow,
-                   client_host=client_host).serve(stop)
+                   client_host=client_host, attribution=arguments.attribution).serve(stop)
     except ModelProxyError as exc:
         print(f"model proxy: {exc}", file=sys.stderr)
         return 2
