@@ -287,3 +287,4 @@
 2026-12-19T05:04Z deploy 0 ed97762333a001a303350bce1146a63c787d73c7 claw released on main after PR #964967 (GZDEV-258 11552 items 1-4) release of main after 964967 971
 2026-12-19T17:45Z task 0 GZDEV-258 цикл фабрики без человека по ~/zc_scratch/backlog/HANDOVER.md: следи за fin3, бэклог issue, ряды issue-PR-слияние-р�
 2026-12-19T17:49Z task 0 GZDEV-258 цикл фабрики без человека по ~/zc_scratch/backlog/HANDOVER.md (исправление строки 17:45Z: её текст пришёл в н
+2026-12-19T17:58Z backlog 0 ed97762333a001a303350bce1146a63c787d73c7 ready/972-owner-autonomy-route-json: _route_profile JSONDecodeError -> ContractError, RED/GREEN+projection OK
