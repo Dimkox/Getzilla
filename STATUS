@@ -279,3 +279,5 @@
 2026-12-19T04:19Z merged 0 #955 Factory PR #964 MERGED 5aa682eb 2026-12-19T04:18:55Z; issue closed, label factory removed
 2026-12-19T04:24Z pr 0 PR#967 bc401f01 Factory by issue #953: execution_contracts: limits null gives invalid_limits
 2026-12-19T04:24Z review 0 PR#967 bc401f017258988b5e6cbd76c2f25fbea692b5c0
+2026-12-19T04:25Z pr 0 PR#971 98b84be7 Factory by issue #969: contracts: source_type as a list gives ContractError (retry of 956)
+2026-12-19T04:25Z review 0 PR#971 98b84be7c2463a131af39b89c2810d12d1e83539
