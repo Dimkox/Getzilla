@@ -288,3 +288,4 @@
 2026-12-19T17:45Z task 0 GZDEV-258 цикл фабрики без человека по ~/zc_scratch/backlog/HANDOVER.md: следи за fin3, бэклог issue, ряды issue-PR-слияние-р�
 2026-12-19T17:49Z task 0 GZDEV-258 цикл фабрики без человека по ~/zc_scratch/backlog/HANDOVER.md (исправление строки 17:45Z: её текст пришёл в н
 2026-12-19T17:58Z backlog 0 ed97762333a001a303350bce1146a63c787d73c7 ready/972-owner-autonomy-route-json: _route_profile JSONDecodeError -> ContractError, RED/GREEN+projection OK
+2026-12-19T18:00Z issue 0 #972 _route_profile lets a bare JSONDecodeError escape when active-route.json is not a JSON document
