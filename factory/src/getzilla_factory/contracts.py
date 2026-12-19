@@ -247,7 +247,7 @@ class TaskIntakeV1:
         ):
             raise ContractError("acceptance_ids")
         source_type = data["source_type"]
-        if source_type not in {"manual", "api", "github_issue_projection"}:
+        if not isinstance(source_type, str) or source_type not in {"manual", "api", "github_issue_projection"}:
             raise ContractError("source_type")
         normalized = {
             "contract_version": 1,
