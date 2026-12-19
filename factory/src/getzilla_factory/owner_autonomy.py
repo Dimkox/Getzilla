@@ -386,7 +386,7 @@ def _route_profile(root: Path) -> dict[str, Any]:
     raw, _ = _source_bytes(root, ".getzilla/runtime/active-route.json", 262144)
     try:
         route = json.loads(raw)
-    except json.JSONDecodeError:
+    except (json.JSONDecodeError, UnicodeDecodeError):
         raise ContractError("profile_unavailable")
     if not isinstance(route, dict) or type(route.get("schema_version")) is not int or route["schema_version"] != 1:
         raise ContractError("profile_unavailable")

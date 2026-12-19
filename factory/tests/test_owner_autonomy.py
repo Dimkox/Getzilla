@@ -319,19 +319,21 @@ class OwnerAutonomyTests(unittest.TestCase):
 
 class MalformedRouteProfileTests(unittest.TestCase):
     def test_malformed_route_profile_bytes_are_refused_with_contract_error(self):
-        with tempfile.TemporaryDirectory(prefix="getzilla-owner-route-") as directory:
-            route_path = Path(directory) / ".getzilla" / "runtime" / "active-route.json"
-            route_path.parent.mkdir(parents=True)
-            route_path.write_text("{", encoding="utf-8")
-            try:
-                owner._route_profile(Path(directory))
-            except owner.ContractError:
-                pass
-            except Exception:
-                # No chained context: the printed failure starts with the frame of this method.
-                raise AssertionError("_route_profile did not raise ContractError") from None
-            else:
-                raise AssertionError("_route_profile did not raise")
+        payloads = [b"{", b"\xff\xfe\xfa"]
+        for payload in payloads:
+            with tempfile.TemporaryDirectory(prefix="getzilla-owner-route-") as directory:
+                route_path = Path(directory) / ".getzilla" / "runtime" / "active-route.json"
+                route_path.parent.mkdir(parents=True)
+                route_path.write_bytes(payload)
+                try:
+                    owner._route_profile(Path(directory))
+                except owner.ContractError:
+                    pass
+                except Exception:
+                    # No chained context: the printed failure starts with the frame of this method.
+                    raise AssertionError("_route_profile did not raise ContractError") from None
+                else:
+                    raise AssertionError("_route_profile did not raise")
 
 if __name__ == "__main__":
     unittest.main()
