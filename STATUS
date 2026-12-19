@@ -305,3 +305,4 @@
 2026-12-19T18:29Z backlog 0 ed97762333a001a303350bce1146a63c787d73c7 ready/975-normalizer-nul-executable: NUL in profile executable -> profile_drift, RED/GREEN+projection OK
 2026-12-19T18:34Z fix 0 51c9f05e650f6cd54012f53622de7497ee95301a PR#974 security FAIL repaired: UnicodeDecodeError caught; chain after row 973
 2026-12-19T18:43Z issue 0 #976 landing_normalizer: a NUL byte in the profile executable escapes _profile_is_current as a bare ValueError
+2026-12-19T18:44Z cycle 0 #976 issue from backlog, ready/ cleared; row after zc-my973; chains 974/975 wait CI
