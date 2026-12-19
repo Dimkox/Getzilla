@@ -296,3 +296,4 @@
 2026-12-19T18:10Z intake 0 #972 hand start 18:10Z {"rejected": 0, "skipped": 3, "submitted": 1}
 2026-12-19T18:13Z row 0 #972 row1 ok in zc-row1: label+intake done, chain waits PR, no .done yet
 2026-12-19T18:16Z issue 0 #973 vibevm_store: a deeply nested manifest.json gives a bare RecursionError or ValueError instead of VibeVMStoreError
+2026-12-19T18:17Z label 0 #973 factory vibevm_store: deep manifest gives VibeVMStoreError
