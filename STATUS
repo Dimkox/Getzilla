@@ -324,3 +324,4 @@
 2026-12-19T19:42Z issue 0 #979 landing_normalizer: a NUL byte in the profile executable escapes _profile_is_current as a bare ValueError
 2026-12-19T19:43Z reject 0 #976 worker validation invalid_edits; closed; retry #979; zc-row2 stopped
 2026-12-19T19:47Z label 0 #979 factory retry of refused #976, same test
+2026-12-19T19:47Z row 0 55c8684d82409ea04c5604e78a19cbce547d674c zc-row2 for #979+#978 launched (one intake); release c1938 waits CI
