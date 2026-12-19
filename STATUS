@@ -377,3 +377,4 @@
 2026-12-19T22:51Z pr 0 PR#989 02e4ce82 Factory by issue #987: Factory by issue #987: lone surrogate in the pdf worker text escapes extract_pdf_text as a bare UnicodeEncodeError
 2026-12-19T22:51Z review 0 PR#989 02e4ce829d932f30085dae31b9facc68c7c6c3d3
 2026-12-19T22:56Z issue 0 #990 landing_normalizer: an unsupported compression method in word/document.xml escapes DOCX extraction as a bare NotImplementedError
+2026-12-19T22:56Z backlog 0 954c27ec530f6ba952be134a12f379c4ee8cc1f6 issue #990 unsupported compression method in docx; RED/GREEN+projection OK
