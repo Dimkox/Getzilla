@@ -262,3 +262,4 @@
 2026-12-19T02:59Z merged 0 #961 Factory PR #965 MERGED 2e2662bf 2026-12-19T02:37:31Z; issue closed, label factory removed
 2026-12-19T03:00Z merged 0 #959 Factory PR #966 MERGED c7aa6fc1 2026-12-19T02:59:26Z; issue closed, label factory removed
 2026-12-19T03:11Z deploy 0 c7aa6fc17993eb440ec7547f54e62cada5ae6656 claw released on main after PR #963 (GZDEV-258 11552 items 1-4) release of main after 963 965 966
+2026-12-19T03:21Z label 0 #968 factory contracts _closed: a nested null gives ContractError (retry of 954)
