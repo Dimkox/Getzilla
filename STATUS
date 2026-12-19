@@ -224,3 +224,4 @@
 2026-12-19T00:18Z issue 0 #959 _private_output_directory lets a bare ValueError escape for an output path with a NUL byte (retry)
 2026-12-19T00:27Z deploy 0 9db0cef119998e687bc85d21aad9bd46acbb76b3 claw released on main after PR #958 (GZDEV-258 11552 items 1-4) base for the intake of 949
 2026-12-19T00:38Z label 0 #949 factory landing_renderer _read_regular: NUL byte in a path gives LandingRenderError
+2026-12-19T00:38Z intake 0 #949 hand start 00:38Z {"rejected": 0, "skipped": 3, "submitted": 1}
