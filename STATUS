@@ -281,3 +281,4 @@
 2026-12-19T04:24Z review 0 PR#967 bc401f017258988b5e6cbd76c2f25fbea692b5c0
 2026-12-19T04:25Z pr 0 PR#971 98b84be7 Factory by issue #969: contracts: source_type as a list gives ContractError (retry of 956)
 2026-12-19T04:25Z review 0 PR#971 98b84be7c2463a131af39b89c2810d12d1e83539
+2026-12-19T04:35Z deploy 0 5aa682eb7d432b9551f147a9992e0c97e81e3df1 claw released on main after PR #964 (GZDEV-258 11552 items 1-4) release of main after 964
