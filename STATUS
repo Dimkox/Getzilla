@@ -358,3 +358,4 @@
 2026-12-19T21:25Z backlog 0 109db47de229d3a4d530aa474f08a2ecc4d7265e issue #984 created: bytes in canonical_json -> ContractError invalid_value; lens nan/inf/bytes/NUL; RED/GREEN+projection OK
 2026-12-19T21:31Z pr 0 PR#985 b530ac4d Factory by issue #981: Factory by issue #981: lone surrogate in request_id escapes from_dict as UnicodeEncodeError
 2026-12-19T21:31Z review 0 PR#985 b530ac4d2d548e335603873e5fdab2742074f029
+2026-12-19T21:35Z issue 0 #986 contracts: a deeply nested value escapes canonical_json as a bare RecursionError
