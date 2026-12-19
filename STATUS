@@ -235,3 +235,4 @@
 2026-12-19T01:18Z merged 0 #949 Factory PR #960 MERGED 01628cb7 2026-12-19T01:18:07Z; issue closed, label factory removed
 2026-12-19T01:32Z deploy 0 01628cb7e3bf456301c424e8be17d5c84f45af49 claw released on main after PR #960 (GZDEV-258 11552 items 1-4) base for the intake of 953
 2026-12-19T01:43Z label 0 #953 factory execution_contracts: limits null gives invalid_limits
+2026-12-19T01:43Z label 0 #954 factory contracts _closed: a nested null gives ContractError
