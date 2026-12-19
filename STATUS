@@ -218,3 +218,4 @@
 2026-12-18T23:11Z review 0 PR#958 aa9958bc0c8a98aa787c9e0478e2af4ad7d3f9b2
 2026-12-18T23:12Z label 0 #948 factory landing_artifact _private_output_directory: NUL byte in an output path gives LandingArtifactError
 2026-12-18T23:13Z intake 1 #948 hand start 23:13Z {"rejected": 0, "skipped": 3, "submitted": 2}
+2026-12-19T00:17Z merged 0 #947 Factory PR #958 MERGED 9db0cef1 2026-12-19T00:15:41Z; issue closed, label factory removed
