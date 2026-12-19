@@ -57,7 +57,13 @@ def _object(value: Any, name: str) -> Mapping[str, Any]:
 
 
 def _text(value: Any, name: str, maximum: int = 128) -> str:
-    if not isinstance(value, str) or not value or len(value.encode("utf-8")) > maximum:
+    if not isinstance(value, str) or not value:
+        raise ContractError("invalid_text", name)
+    try:
+        encoded = value.encode("utf-8")
+    except UnicodeEncodeError:
+        raise ContractError("invalid_text", name) from None
+    if len(encoded) > maximum:
         raise ContractError("invalid_text", name)
     if unicodedata.normalize("NFC", value) != value or any(ord(char) < 32 for char in value):
         raise ContractError("invalid_text", name)
