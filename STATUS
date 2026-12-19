@@ -270,3 +270,4 @@
 2026-12-19T03:31Z pr 0 PR#971 3f15517d Factory by issue #969: contracts: source_type as a list gives ContractError (retry of 956)
 2026-12-19T03:31Z review 0 PR#971 3f15517db2d9596de2389a2cbd9e916eebe25fdb
 2026-12-19T03:48Z merged 0 #968 Factory PR #970 MERGED 0572cedb 2026-12-19T03:44:17Z; issue closed, label factory removed
+2026-12-19T03:57Z rerun 0 main 0572cedb attempt 2 of the failed jobs:tests/test_economics_protected_reader.py (unstable)
