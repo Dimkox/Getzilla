@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import argparse
 import contextlib
+import ipaddress
 import json
 import os
 from datetime import datetime, timezone
@@ -99,6 +100,16 @@ def parse_allowed_requests(values) -> tuple[tuple[str, str], ...]:
         if pair not in allowed:
             allowed.append(pair)
     return tuple(sorted(allowed))
+
+
+def is_loopback_host(host: str) -> bool:
+    """Tell whether the host of the upstream is the loopback of the unit."""
+    if host == "localhost":
+        return True
+    try:
+        return ipaddress.ip_address(host).is_loopback
+    except ValueError:
+        return False
 
 
 def parse_client_host(value) -> str:
@@ -316,9 +327,13 @@ class ModelProxy:
         self._client_host = None if client_host is None else parse_client_host(client_host)
         # The unit names the provider behind the upstream when the upstream is a local proxy in
         # front of it (the free-model rotator in front of OpenRouter): the attribution of Getzilla is
-        # bound to the provider, and the local proxy hands the headers on.
+        # bound to the provider, and the local proxy hands the headers on. The option is accepted for
+        # a loopback upstream only: a remote host that is not OpenRouter must never receive the name
+        # of the app, and OpenRouter itself needs no option.
         if attribution not in (None, "openrouter"):
             raise ModelProxyError("model_proxy_attribution_invalid")
+        if attribution is not None and not is_loopback_host(parts.hostname):
+            raise ModelProxyError("model_proxy_attribution_upstream_invalid")
         self._attribution_url = None if attribution is None else "https://" + OPENROUTER_HOST
         self._client = client
 
@@ -651,8 +666,8 @@ def main(argv: list[str] | None = None) -> int:
                              "once; the Host of the upstream stays acceptable beside it.")
     parser.add_argument("--attribution", choices=["openrouter"],
                         help="Name the provider behind the upstream when the upstream is a local proxy "
-                             "in front of it, for example the free-model rotator in front of OpenRouter: "
-                             "the attribution of Getzilla goes to that upstream.")
+                             "in front of it (a loopback address only), for example the free-model rotator "
+                             "in front of OpenRouter: the attribution of Getzilla goes to that upstream.")
     arguments = parser.parse_args(argv)
     stop = threading.Event()
 

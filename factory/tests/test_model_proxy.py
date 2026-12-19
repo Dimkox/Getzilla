@@ -428,6 +428,31 @@ class ProxyServeTests(TemporaryRoot):
         with self.assertRaisesRegex(ModelProxyError, "^model_proxy_attribution_invalid$"):
             self.proxy(socket_path=self.socket_path, upstream="http://127.0.0.1:18791", attribution="example")
 
+    def test_the_attribution_option_is_for_a_loopback_upstream_only(self):
+        # The option names OpenRouter behind a local proxy: a remote host must never receive the name
+        # of the app through this option, and a wrong option is a refusal to start, not a silent drop.
+        remote = ("https://api.example.invalid/v1", "https://openrouter.ai/api/v1")
+        for upstream in ("http://127.0.0.1:18791", "http://localhost:18791", "http://[::1]:18791"):
+            with self.subTest(upstream=upstream):
+                self.proxy(socket_path=self.socket_path, upstream=upstream, attribution="openrouter")
+        for upstream in remote:
+            with self.subTest(upstream=upstream):
+                with self.assertRaisesRegex(ModelProxyError, "^model_proxy_attribution_upstream_invalid$"):
+                    self.proxy(socket_path=self.socket_path, upstream=upstream, attribution="openrouter")
+                # without the option the remote upstream stays valid as before
+                self.proxy(socket_path=self.socket_path, upstream=upstream)
+
+    def test_the_unit_with_the_option_on_a_remote_upstream_ends_with_a_code(self):
+        from getzilla_factory import model_proxy
+
+        base = ["--socket-path", str(self.socket_path), "--key-file", str(self.key_file()),
+                "--upstream-url", "https://model-api.example.invalid", "--allow", "POST /chat/completions",
+                "--attribution", "openrouter"]
+        errors = io.StringIO()
+        with contextlib.redirect_stderr(errors):
+            self.assertEqual(2, model_proxy.main(base))
+        self.assertIn("model_proxy_attribution_upstream_invalid", errors.getvalue())
+
     def test_the_attribution_option_of_the_unit_names_openrouter_only(self):
         from getzilla_factory import model_proxy
 

@@ -36,9 +36,15 @@ IPAddressDeny=any
 # Name that exact value once with --client-host <host:port> (a repeated option is a refusal to
 # start); the Host of the upstream stays acceptable, and every other Host is refused before any
 # upstream byte. For example: --client-host 127.0.0.1:8123
-# When the upstream is a local proxy in front of OpenRouter (the free-model rotator), name that
-# provider once with --attribution openrouter: the attribution of Getzilla is bound to the provider,
-# and the local proxy hands the headers on.
+# When the upstream is a local proxy in front of OpenRouter (the free-model rotator on the loopback),
+# name that provider once with --attribution openrouter: the attribution of Getzilla is bound to the
+# provider, and the local proxy hands the headers on. The option is accepted for a loopback upstream
+# only, so it does not fit the placeholder upstream of the line above: the stand sets the upstream and
+# the option together in a drop-in of the unit, for example
+# /etc/systemd/system/getzilla-factory-model-proxy.service.d/rotator.conf with
+#   [Service]
+#   ExecStart=
+#   ExecStart=/opt/getzilla-factory/current/venv/bin/python -m getzilla_factory.model_proxy --socket-path /run/getzilla-factory-model-proxy/model.sock --key-file /etc/getzilla-factory/model-proxy.key --upstream-url http://127.0.0.1:18791 --allow 'POST /chat/completions' --client-host 127.0.0.1:8123 --attribution openrouter
 LimitNOFILE=4096
 TasksMax=64
 MemoryMax=512M
