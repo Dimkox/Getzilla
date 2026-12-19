@@ -332,3 +332,4 @@
 2026-12-19T19:59Z review 0 PR#977 48ecf0b5b1a5c2c52935e78a0c28fd3e0ac7c7f6
 2026-12-19T19:59Z rerun 0 PR#977 48ecf0b5b1a5c2c52935e78a0c28fd3e0ac7c7f6 round 2 of the internal review: two Medium fixed (loopback-only --attribution, drop-in example in the unit template), three re
 2026-12-19T20:06Z intake 0 #978 hand start 20:06Z {"rejected": 0, "skipped": 3, "submitted": 2}
+2026-12-19T20:14Z merged 0 PR#977 f17e07b9a4f440772e857db1ac84e8de162e2505 OpenRouter attribution of the Factory (GZDEV-401) merged by the L5 rule; release of main follows
