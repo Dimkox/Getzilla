@@ -361,3 +361,4 @@
 2026-12-19T21:35Z issue 0 #986 contracts: a deeply nested value escapes canonical_json as a bare RecursionError
 2026-12-19T21:35Z backlog 0 109db47de229d3a4d530aa474f08a2ecc4d7265e issue #986 created: deep nesting in canonical_json -> ContractError invalid_value; lens deep_list/deep_dict 3000; RED/GREEN+project
 2026-12-19T21:42Z row 0 PR#985 b530ac4d2d548e335603873e5fdab2742074f029 zc-row3 ok: 3 reviews PASS, windows green, linux runs; wait row end
+2026-12-19T21:54Z issue 0 #987 landing_media: a lone surrogate in the pdf worker text escapes extract_pdf_text as a bare UnicodeEncodeError
