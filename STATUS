@@ -315,3 +315,4 @@
 2026-12-19T19:11Z intake 0 #976 hand start 19:11Z {"rejected": 0, "skipped": 4, "submitted": 1}
 2026-12-19T19:11Z pr 0 PR#974 34676e3a Factory by issue #972: owner_autonomy: broken route JSON gives ContractError
 2026-12-19T19:11Z review 0 PR#974 34676e3a80eb320c636a332fca70ea5861d72cd7
+2026-12-19T19:11Z fix 0 34676e3a80eb320c636a332fca70ea5861d72cd7 PR#974 code FAIL Low repaired: exact RED test restored; chain round 3 in unit zc-my974b
