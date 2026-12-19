@@ -20,6 +20,11 @@ from getzilla_factory.model_proxy import (
     trusted_proxy_socket,
     usage_journal_path,
 )
+from getzilla_factory.settings import (
+    OPENROUTER_ATTRIBUTION_HEADERS,
+    openrouter_attribution_headers,
+    with_openrouter_attribution,
+)
 
 
 def unix_request(socket_path, target, body=b"", headers=None, authority=None, method="POST"):
@@ -369,6 +374,108 @@ class ProxyServeTests(TemporaryRoot):
         self.assertEqual(call["headers"]["authorization"], "Bearer test-key-123")
         self.assertNotIn("writer-key-must-not-travel", call["headers"]["authorization"])
         self.assertEqual(call["body"], b'{"q":1}')
+
+    def test_the_attribution_of_getzilla_reaches_the_upstream_of_openrouter(self):
+        # The fake upstream listens on the loopback and the attribution is bound to the host of the
+        # upstream URL: the test reads the headers that _forward hands to the client of the proxy.
+        from unittest.mock import MagicMock
+
+        client = MagicMock(spec=["stream"])
+        response = client.stream.return_value.__enter__.return_value
+        response.status_code, response.reason_phrase = 200, "OK"
+        response.iter_bytes.return_value = [b'{"usage":{"prompt_tokens":2,"completion_tokens":1}}']
+        response.headers.multi_items.return_value = [("content-type", "application/json")]
+        proxy = self.proxy(socket_path=self.socket_path, upstream="https://openrouter.ai/api/v1", client=client)
+        proxy._forward(client, "POST", "/v1/chat/completions",
+                       {"content-type": "application/json", "http-referer": "https://writer.example",
+                        "X-OpenRouter-Title": "writer-name", "x-openrouter-categories": "roleplay",
+                        "x-openrouter-app-visibility": "hidden", "x-title": "writer-name"},
+                       b'{"q":1}')
+        self.assertEqual(("POST", "/v1/chat/completions"), client.stream.call_args.args)
+        sent = {name.lower(): value for name, value in client.stream.call_args.kwargs["headers"].items()}
+        self.assertEqual("Bearer test-key-123", sent["authorization"])
+        self.assertEqual("application/json", sent["content-type"])
+        self.assertEqual("https://getzilla.app", sent["http-referer"])
+        self.assertEqual("Getzilla", sent["x-openrouter-title"])
+        self.assertEqual("agent-framework,workflow-automation", sent["x-openrouter-categories"])
+        # The writer does not name the app: each agreed name travels once, and nothing else names one.
+        self.assertEqual(["content-type", "authorization", "HTTP-Referer", "X-OpenRouter-Title",
+                          "X-OpenRouter-Categories"], list(client.stream.call_args.kwargs["headers"]))
+
+    def test_a_local_upstream_in_front_of_openrouter_is_named_by_the_unit(self):
+        # The upstream of the proxy on the stand is the free-model rotator on the loopback, and that
+        # rotator hands the headers on to OpenRouter: the unit names the provider with --attribution.
+        from unittest.mock import MagicMock
+
+        def forwarded_headers(**changes):
+            client = MagicMock(spec=["stream"])
+            response = client.stream.return_value.__enter__.return_value
+            response.status_code, response.reason_phrase = 200, "OK"
+            response.iter_bytes.return_value = [b"{}"]
+            response.headers.multi_items.return_value = [("content-type", "application/json")]
+            proxy = self.proxy(socket_path=self.socket_path, upstream="http://127.0.0.1:18791",
+                              client=client, **changes)
+            proxy._forward(client, "POST", "/chat/completions", {"content-type": "application/json"}, b"{}")
+            return {name.lower(): value for name, value in client.stream.call_args.kwargs["headers"].items()}
+
+        named = forwarded_headers(attribution="openrouter")
+        self.assertEqual(("https://getzilla.app", "Getzilla", "agent-framework,workflow-automation"),
+                         (named["http-referer"], named["x-openrouter-title"], named["x-openrouter-categories"]))
+        unnamed = forwarded_headers()
+        self.assertEqual(["content-type", "authorization"], list(unnamed))
+
+    def test_an_unknown_attribution_of_the_unit_refuses_to_start(self):
+        with self.assertRaisesRegex(ModelProxyError, "^model_proxy_attribution_invalid$"):
+            self.proxy(socket_path=self.socket_path, upstream="http://127.0.0.1:18791", attribution="example")
+
+    def test_the_attribution_option_is_for_a_loopback_upstream_only(self):
+        # The option names OpenRouter behind a local proxy: a remote host must never receive the name
+        # of the app through this option, and a wrong option is a refusal to start, not a silent drop.
+        remote = ("https://api.example.invalid/v1", "https://openrouter.ai/api/v1")
+        for upstream in ("http://127.0.0.1:18791", "http://localhost:18791", "http://[::1]:18791"):
+            with self.subTest(upstream=upstream):
+                self.proxy(socket_path=self.socket_path, upstream=upstream, attribution="openrouter")
+        for upstream in remote:
+            with self.subTest(upstream=upstream):
+                with self.assertRaisesRegex(ModelProxyError, "^model_proxy_attribution_upstream_invalid$"):
+                    self.proxy(socket_path=self.socket_path, upstream=upstream, attribution="openrouter")
+                # without the option the remote upstream stays valid as before
+                self.proxy(socket_path=self.socket_path, upstream=upstream)
+
+    def test_the_unit_with_the_option_on_a_remote_upstream_ends_with_a_code(self):
+        from getzilla_factory import model_proxy
+
+        base = ["--socket-path", str(self.socket_path), "--key-file", str(self.key_file()),
+                "--upstream-url", "https://model-api.example.invalid", "--allow", "POST /chat/completions",
+                "--attribution", "openrouter"]
+        errors = io.StringIO()
+        with contextlib.redirect_stderr(errors):
+            self.assertEqual(2, model_proxy.main(base))
+        self.assertIn("model_proxy_attribution_upstream_invalid", errors.getvalue())
+
+    def test_the_attribution_option_of_the_unit_names_openrouter_only(self):
+        from getzilla_factory import model_proxy
+
+        base = ["--socket-path", str(self.socket_path), "--key-file", str(self.key_file()),
+                "--upstream-url", "http://127.0.0.1:18791", "--allow", "POST /chat/completions"]
+        with mock_patch.object(model_proxy, "ModelProxy") as constructor, contextlib.redirect_stderr(io.StringIO()):
+            self.assertEqual(0, model_proxy.main([*base, "--attribution", "openrouter"]))
+            self.assertEqual("openrouter", constructor.call_args.kwargs["attribution"])
+            constructor.reset_mock()
+            self.assertEqual(0, model_proxy.main(base))
+            self.assertIsNone(constructor.call_args.kwargs["attribution"])
+            with self.assertRaises(SystemExit) as stopped:
+                model_proxy.main([*base, "--attribution", "example"])
+        self.assertEqual(2, stopped.exception.code)
+
+    def test_an_upstream_that_is_not_openrouter_gets_no_attribution_header(self):
+        self.start_proxy(self.proxy(socket_path=self.socket_path, upstream=f"http://{self.upstream.authority}"))
+        raw = unix_request(self.socket_path, "/v1/chat/completions", body=b'{"q":1}',
+                           headers={"Content-Type": "application/json"}, authority=self.upstream.authority)
+        self.assertEqual(split_response(raw)[0], 200)
+        (call,) = self.upstream.calls
+        self.assertEqual([], [name for name in call["headers"]
+                              if name == "http-referer" or name.startswith("x-openrouter")])
 
     def test_a_foreign_host_is_refused_without_an_upstream_call(self):
         self.start_proxy(self.proxy(socket_path=self.socket_path, upstream=f"http://{self.upstream.authority}"))
@@ -770,6 +877,47 @@ class ProxyServeTests(TemporaryRoot):
         self.assertIsNone(records[0]["usage"])
         self.assertIs(records[0]["complete"], False)
         self.assertGreater(offset, 0)
+
+
+class OpenRouterAttributionTests(unittest.TestCase):
+    def test_the_headers_are_the_agreed_app_of_getzilla(self):
+        self.assertEqual({"HTTP-Referer": "https://getzilla.app", "X-OpenRouter-Title": "Getzilla",
+                          "X-OpenRouter-Categories": "agent-framework,workflow-automation"},
+                         OPENROUTER_ATTRIBUTION_HEADERS)
+
+    def test_the_host_of_openrouter_gets_the_headers_and_a_new_dict_every_time(self):
+        for url in ("https://openrouter.ai/api/v1", "https://OPENROUTER.ai/api", "https://openrouter.ai:443/v1"):
+            with self.subTest(url=url):
+                headers = openrouter_attribution_headers(url)
+                self.assertEqual(OPENROUTER_ATTRIBUTION_HEADERS, headers)
+                headers["HTTP-Referer"] = "changed"
+                self.assertEqual("https://getzilla.app", openrouter_attribution_headers(url)["HTTP-Referer"])
+
+    def test_the_attribution_drops_every_header_that_names_another_app(self):
+        given = {"Authorization": "Bearer k", "http-referer": "https://writer.example",
+                 "X-OPENROUTER-TITLE": "writer-name", "X-OpenRouter-Categories": "roleplay",
+                 "X-OpenRouter-App-Visibility": "hidden", "X-Title": "writer-name",
+                 "Content-Type": "application/json"}
+        original = dict(given)
+        sent = with_openrouter_attribution(given, "https://openrouter.ai/api/v1")
+        self.assertEqual(["Authorization", "Content-Type", "HTTP-Referer", "X-OpenRouter-Title",
+                          "X-OpenRouter-Categories"], list(sent))
+        self.assertEqual(["Bearer k", "application/json", "https://getzilla.app", "Getzilla",
+                          "agent-framework,workflow-automation"], list(sent.values()))
+        self.assertEqual(original, given)
+
+    def test_the_headers_of_another_host_come_back_as_they_are(self):
+        given = {"Authorization": "Bearer k", "HTTP-Referer": "https://writer.example"}
+        for url in ("https://api.openai.com/v1", "https://www.openrouter.ai/api/v1"):
+            with self.subTest(url=url):
+                self.assertIs(given, with_openrouter_attribution(given, url))
+
+    def test_every_other_host_and_an_undescribable_url_get_no_header(self):
+        for url in ("https://api.openai.com/v1", "https://www.openrouter.ai/api/v1",
+                    "https://openrouter.ai.example/v1", "https://notopenrouter.ai/api/v1",
+                    "http://openrouter.ai.evil.example/v1", "openrouter.ai", "", "https://[::1]:bad"):
+            with self.subTest(url=url):
+                self.assertEqual({}, openrouter_attribution_headers(url))
 
 
 if __name__ == "__main__":
