@@ -322,3 +322,4 @@
 2026-12-19T19:26Z issue 0 #978 landing_sqlite_store: an unpaired surrogate in the command key escapes _validate_command as a bare UnicodeEncodeError
 2026-12-19T19:37Z merged 0 #972 Factory PR #974 MERGED 55c8684d 2026-12-19T19:37:20Z; issue closed, label factory removed
 2026-12-19T19:42Z issue 0 #979 landing_normalizer: a NUL byte in the profile executable escapes _profile_is_current as a bare ValueError
+2026-12-19T19:43Z reject 0 #976 worker validation invalid_edits; closed; retry #979; zc-row2 stopped
