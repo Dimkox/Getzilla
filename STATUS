@@ -320,3 +320,4 @@
 2026-12-19T19:14Z review 0 PR#977 abd2dc334f9ca4de258a58de02d57f6e7dd658d8
 2026-12-19T19:23Z rerun 0 PR#974 34676e3a attempt 2 of the failed jobs:tests/test_economics_protected_reader.py (unstable)
 2026-12-19T19:26Z issue 0 #978 landing_sqlite_store: an unpaired surrogate in the command key escapes _validate_command as a bare UnicodeEncodeError
+2026-12-19T19:37Z merged 0 #972 Factory PR #974 MERGED 55c8684d 2026-12-19T19:37:20Z; issue closed, label factory removed
