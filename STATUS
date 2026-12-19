@@ -340,3 +340,4 @@
 2026-12-19T20:20Z pr 0 PR#982 36ea7852 Factory by issue #978: Factory by issue #978: unpaired surrogate in the command key escapes _validate_command as UnicodeEncodeError
 2026-12-19T20:20Z review 0 PR#982 36ea785286ff86114e05485a9a934be48a911548
 2026-12-19T20:29Z deploy 0 f17e07b9a4f440772e857db1ac84e8de162e2505 claw released on main after PR ##977 (GZDEV-258 11552 items 1-4) release of main after PR #977 (GZDEV-401 OpenRouter attribution)
+2026-12-19T20:30Z deploy 0 GZDEV-401 release c2014-2joebpb on main f17e07b9; the drop-in of the model proxy got --attribution openrouter, proxy restarted; controlled request exit 0
