@@ -254,3 +254,4 @@
 2026-12-19T02:08Z review 0 PR#966 08e26c36151c76f09dd88e85c25e5950497fa8dd
 2026-12-19T02:08Z pr 0 PR#967 931c754d Factory by issue #953: execution_contracts: limits null gives invalid_limits
 2026-12-19T02:08Z review 0 PR#967 931c754d5eb445d85f417cd7577f2ccf0d124c7d
+2026-12-19T02:23Z issue 0 #968 TaskIntakeV1.from_dict lets a bare TypeError escape for a nested handoff that is null (retry)
