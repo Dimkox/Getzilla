@@ -385,3 +385,4 @@
 2026-12-19T23:25Z issue 0 #992 contracts: a lone surrogate in a string value escapes canonical_json as a bare UnicodeEncodeError
 2026-12-19T23:26Z backlog 0 74e3e0996743a22510919551a395d4a5dc74fbba issue #992 surrogate in canonical_json; RED/GREEN OK; not in row with 984/986
 2026-12-19T23:32Z ci 0 PR#989 74e3e0996743a22510919551a395d4a5dc74fbba linux+windows green, security-expanded red = #881 persistent; comment added
+2026-12-19T23:41Z row 0 74e3e0996743a22510919551a395d4a5dc74fbba zc-row7 armed: waits row6 done, then row 992 (single, contracts); sudo line GZDEV-258 11886
