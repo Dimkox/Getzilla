@@ -383,3 +383,4 @@
 2026-12-19T23:05Z rerun 0 PR#989 02e4ce82 attempt 2 of the failed jobs:tests/test_economics_protected_reader.py (unstable)
 2026-12-19T23:10Z row 0 954c27ec530f6ba952be134a12f379c4ee8cc1f6 zc-row6 armed: waits row5 done, then row 990+991; sudo line GZDEV-258 11885
 2026-12-19T23:25Z issue 0 #992 contracts: a lone surrogate in a string value escapes canonical_json as a bare UnicodeEncodeError
+2026-12-19T23:26Z backlog 0 74e3e0996743a22510919551a395d4a5dc74fbba issue #992 surrogate in canonical_json; RED/GREEN OK; not in row with 984/986
