@@ -300,3 +300,5 @@
 2026-12-19T18:17Z pr 0 PR#974 b58cd176 Factory by issue #972: owner_autonomy: broken route JSON gives ContractError
 2026-12-19T18:17Z review 0 PR#974 b58cd1765012e1af0c0000bb96110ae8ac4e619d
 2026-12-19T18:19Z intake 0 #973 hand start 18:19Z {"rejected": 0, "skipped": 3, "submitted": 2}
+2026-12-19T18:28Z pr 0 PR#975 6bfcb175 Factory by issue #973: vibevm_store: deep manifest gives VibeVMStoreError
+2026-12-19T18:28Z review 0 PR#975 6bfcb1751d2db2ed7480cfbbbafdb1d084cc244c
