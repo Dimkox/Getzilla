@@ -197,7 +197,7 @@ class VibeVMStore:
         try:
             try:
                 value = path.lstat()
-            except FileNotFoundError:
+            except (FileNotFoundError, ValueError):
                 raise VibeVMStoreError(f"{code}_missing") from None
             if (not stat.S_ISDIR(value.st_mode) or stat.S_ISLNK(value.st_mode)
                     or value.st_uid != os.geteuid() or value.st_mode & 0o022):

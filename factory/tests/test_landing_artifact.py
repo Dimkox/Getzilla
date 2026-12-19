@@ -311,5 +311,18 @@ class LandingArtifactTests(unittest.TestCase):
             self.assertIn(f"prohibited_deploy_member:{injected_name}", str(current.exception))
 
 
+class OutputPathTests(unittest.TestCase):
+    def test_null_byte_in_the_output_path_is_refused_with_the_artifact_error(self):
+        try:
+            landing_artifact._private_output_directory(Path("/tmp/out\0put"))
+        except landing_artifact.LandingArtifactError as exc:
+            self.assertEqual(str(exc), "output_path")
+        except Exception:
+            # No chained context: the printed failure starts with the frame of this method.
+            raise AssertionError("_private_output_directory did not raise LandingArtifactError") from None
+        else:
+            raise AssertionError("_private_output_directory did not raise")
+
+
 if __name__ == "__main__":
     unittest.main()

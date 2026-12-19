@@ -369,7 +369,7 @@ class StaticLandingSpecV1(_LandingRecord):
         locale = data["locale"]
         if not isinstance(locale, str) or not _LOCALE.fullmatch(locale):
             raise LandingContractError("locale")
-        if data["direction"] not in {"ltr", "rtl"}:
+        if not isinstance(data["direction"], str) or data["direction"] not in {"ltr", "rtl"}:
             raise LandingContractError("direction")
         if data["robots_policy"] != "preserve_source":
             raise LandingContractError("robots_policy")
@@ -544,7 +544,7 @@ class LandingAttemptV1(_LandingRecord):
                 raise LandingContractError("prior_attempt_digest")
         else:
             prior = _hex(prior, "prior_attempt_digest", HEX64)
-        if data["outcome"] not in {"candidate", "repair", "needs_human"}:
+        if not isinstance(data["outcome"], str) or data["outcome"] not in {"candidate", "repair", "needs_human"}:
             raise LandingContractError("attempt_outcome")
         started = _time(data["started_at"], "started_at")
         completed = _time(data["completed_at"], "completed_at")

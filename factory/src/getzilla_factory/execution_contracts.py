@@ -311,7 +311,7 @@ class TaskPacketV1:
         if type(fence) is not int or fence < 1:
             raise ExecutionContractError("invalid_fence")
         role = data["role"]
-        if role not in {"reader", "writer"}:
+        if not isinstance(role, str) or role not in {"reader", "writer"}:
             raise ExecutionContractError("invalid_role")
         workspace = data["workspace_handle"]
         if not isinstance(workspace, str) or not _WORKSPACE.fullmatch(workspace):
