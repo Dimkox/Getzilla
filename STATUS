@@ -388,3 +388,4 @@
 2026-12-19T23:41Z row 0 74e3e0996743a22510919551a395d4a5dc74fbba zc-row7 armed: waits row6 done, then row 992 (single, contracts); sudo line GZDEV-258 11886
 2026-12-19T23:55Z issue 0 #993 contracts: a bytes field value escapes canonical_json as a bare TypeError
 2026-12-19T23:55Z reject 0 #984 validation: writer invalid_edits (nemotron:free), run 49643af4 22:33Z; retry #993 unrowed (contracts, after row7 #992)
+2026-12-19T23:56Z merged 0 #987 Factory PR #989 MERGED 74e3e099 2026-12-19T23:14:00Z; issue closed, label factory removed
