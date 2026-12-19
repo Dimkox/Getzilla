@@ -237,3 +237,4 @@
 2026-12-19T01:43Z label 0 #953 factory execution_contracts: limits null gives invalid_limits
 2026-12-19T01:43Z label 0 #954 factory contracts _closed: a nested null gives ContractError
 2026-12-19T01:44Z label 0 #955 factory execution_contracts: role as a list gives invalid_role
+2026-12-19T01:44Z label 0 #956 factory contracts: source_type as a list gives ContractError
