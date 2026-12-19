@@ -306,3 +306,4 @@
 2026-12-19T18:34Z fix 0 51c9f05e650f6cd54012f53622de7497ee95301a PR#974 security FAIL repaired: UnicodeDecodeError caught; chain after row 973
 2026-12-19T18:43Z issue 0 #976 landing_normalizer: a NUL byte in the profile executable escapes _profile_is_current as a bare ValueError
 2026-12-19T18:44Z cycle 0 #976 issue from backlog, ready/ cleared; row after zc-my973; chains 974/975 wait CI
+2026-12-19T18:44Z merged 0 #973 Factory PR #975 MERGED a0464352 2026-12-19T18:44:36Z; issue closed, label factory removed
