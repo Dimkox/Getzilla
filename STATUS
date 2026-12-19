@@ -310,3 +310,4 @@
 2026-12-19T18:59Z deploy 0 a0464352e70b1e2eabc852dabaaec9c752f98568 claw released on main after PR #975 (GZDEV-258 11552 items 1-4) release of main after PR 975
 2026-12-19T18:59Z pr 0 PR#974 51c9f05e Factory by issue #972: owner_autonomy: broken route JSON gives ContractError
 2026-12-19T18:59Z review 0 PR#974 51c9f05e650f6cd54012f53622de7497ee95301a
+2026-12-19T19:02Z row 0 a0464352e70b1e2eabc852dabaaec9c752f98568 zc-row2 for #976 launched after my973 done (c1845-dnauunr)
