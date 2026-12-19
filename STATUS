@@ -336,3 +336,4 @@
 2026-12-19T20:17Z backlog 0 f17e07b9a4f440772e857db1ac84e8de162e2505 ready/980-contracts-surrogate-request-id: surrogate in request_id -> invalid_text, RED/GREEN+projection OK
 2026-12-19T20:19Z pr 0 PR#980 52078bf3 Factory by issue #979: Factory by issue #979: NUL byte in the profile executable escapes _profile_is_current as ValueError
 2026-12-19T20:19Z review 0 PR#980 52078bf3378835e28988f87743bfe85bcc09226a
+2026-12-19T20:19Z issue 0 #981 contracts: a lone surrogate in request_id escapes from_dict as a bare UnicodeEncodeError
