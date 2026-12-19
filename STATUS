@@ -302,3 +302,4 @@
 2026-12-19T18:19Z intake 0 #973 hand start 18:19Z {"rejected": 0, "skipped": 3, "submitted": 2}
 2026-12-19T18:28Z pr 0 PR#975 6bfcb175 Factory by issue #973: vibevm_store: deep manifest gives VibeVMStoreError
 2026-12-19T18:28Z review 0 PR#975 6bfcb1751d2db2ed7480cfbbbafdb1d084cc244c
+2026-12-19T18:29Z backlog 0 ed97762333a001a303350bce1146a63c787d73c7 ready/975-normalizer-nul-executable: NUL in profile executable -> profile_drift, RED/GREEN+projection OK
