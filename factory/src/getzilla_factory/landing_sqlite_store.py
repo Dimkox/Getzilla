@@ -836,10 +836,15 @@ def _validate_command(command_key: str, request_digest: str) -> None:
     if (
         not isinstance(command_key, str)
         or not command_key
-        or len(command_key.encode("utf-8")) > 128
         or not isinstance(request_digest, str)
         or not HEX64.fullmatch(request_digest)
     ):
+        raise LandingServiceError("idempotency", 422, "landing idempotency invalid")
+    try:
+        encoded_key = command_key.encode("utf-8")
+    except UnicodeEncodeError:
+        raise LandingServiceError("idempotency", 422, "landing idempotency invalid") from None
+    if len(encoded_key) > 128:
         raise LandingServiceError("idempotency", 422, "landing idempotency invalid")
 
 
