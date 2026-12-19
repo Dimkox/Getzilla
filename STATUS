@@ -239,3 +239,4 @@
 2026-12-19T01:44Z label 0 #955 factory execution_contracts: role as a list gives invalid_role
 2026-12-19T01:44Z label 0 #956 factory contracts: source_type as a list gives ContractError
 2026-12-19T01:44Z label 0 #957 factory landing_contracts: direction or outcome as a list gives ContractError
+2026-12-19T01:44Z label 0 #959 factory landing_artifact: NUL byte in an output path gives output_path (retry of 948)
