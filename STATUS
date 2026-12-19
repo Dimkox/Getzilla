@@ -244,3 +244,5 @@
 2026-12-19T01:48Z intake 0 #961 hand start 01:48Z {"rejected": 0, "skipped": 3, "submitted": 7}
 2026-12-19T01:57Z refused 954 validation
 2026-12-19T01:57Z refused 956 validation
+2026-12-19T02:06Z pr 0 PR#963 a361bcfd Factory by issue #957: landing_contracts: direction or outcome as a list gives ContractError
+2026-12-19T02:06Z review 0 PR#963 a361bcfd66bd3dc3df7762fd90c9cd563b9b6f16
