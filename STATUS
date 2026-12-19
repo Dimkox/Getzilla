@@ -256,3 +256,4 @@
 2026-12-19T02:08Z review 0 PR#967 931c754d5eb445d85f417cd7577f2ccf0d124c7d
 2026-12-19T02:23Z issue 0 #968 TaskIntakeV1.from_dict lets a bare TypeError escape for a nested handoff that is null (retry)
 2026-12-19T02:23Z issue 0 #969 TaskIntakeV1.from_dict lets a bare TypeError escape when source_type is a list or an object (retry)
+2026-12-19T02:43Z rerun 0 PR#964 508a8d41 attempt 2 of the failed jobs:tests/test_retrieval_trace.py (unstable)
