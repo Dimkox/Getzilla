@@ -772,7 +772,7 @@ def _write_regular(path: Path, value: bytes) -> None:
 
 
 def _private_output_directory(path: Path) -> Path:
-    if not path.is_absolute():
+    if not path.is_absolute() or "\0" in str(path):
         raise LandingArtifactError("output_path")
     previous = os.umask(0o077)
     try:
