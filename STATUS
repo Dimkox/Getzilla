@@ -229,3 +229,4 @@
 2026-12-19T00:55Z review 0 PR#960 e4a5fb922808080fed4cc6c82313bde251fd9f83
 2026-12-19T00:55Z label 0 #952 factory vibevm_store: root with a NUL byte gives store_root_missing
 2026-12-19T00:57Z intake 0 #952 hand start 00:57Z {"rejected": 0, "skipped": 3, "submitted": 2}
+2026-12-19T00:58Z refused 952 validation
