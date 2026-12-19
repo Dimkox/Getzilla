@@ -47,7 +47,7 @@ def read_private_file(path: Path, maximum: int, *, single_link: bool = False) ->
                     raise SettingsError("private file parent must be owned and non-writable by others")
             descriptor = os.open(path.name, os.O_RDONLY | nofollow | close_on_exec, dir_fd=parent_descriptor)
             descriptors.append(descriptor)
-        except OSError as exc:
+        except (OSError, ValueError) as exc:
             raise SettingsError("private file cannot be opened safely") from exc
         metadata = os.fstat(descriptor)
         if (

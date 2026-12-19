@@ -376,5 +376,24 @@ class LandingBackupTests(HostFixture):
                 self.artifact.unlink()
 
 
+class PrivateFilePathTests(unittest.TestCase):
+    def test_null_byte_in_a_path_component_is_refused_with_settings_error(self):
+        import shutil
+        import tempfile
+        from getzilla_factory.settings import read_private_file
+
+        root = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, root, ignore_errors=True)
+        try:
+            read_private_file(Path(root) / "a\0b" / "file", 16)
+        except SettingsError:
+            pass
+        except Exception:
+            # No chained context: the printed failure starts with the frame of this method.
+            raise AssertionError("read_private_file did not raise SettingsError") from None
+        else:
+            raise AssertionError("read_private_file did not raise")
+
+
 if __name__ == "__main__":
     unittest.main()
