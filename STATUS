@@ -343,3 +343,4 @@
 2026-12-19T20:30Z deploy 0 GZDEV-401 release c2014-2joebpb on main f17e07b9; the drop-in of the model proxy got --attribution openrouter, proxy restarted; controlled request exit 0
 2026-12-19T20:30Z deploy 0 GZDEV-401 OpenRouter attribution switched on for the stand at 20:29Z: the rotator adds the three headers (host-local, temporary, backup failover_proxy.py.20261219T202917Z); 
 2026-12-19T20:34Z backlog 0 f17e07b9a4f440772e857db1ac84e8de162e2505 ready/983-media-surrogate: pdf text -> pdf_decoder_protocol, RED/GREEN OK
+2026-12-19T20:39Z issue 0 #983 landing_media: a lone surrogate in the pdf worker text escapes extract_pdf_text as a bare UnicodeEncodeError
