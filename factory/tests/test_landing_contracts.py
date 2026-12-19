@@ -421,5 +421,23 @@ class StrictJsonLimitTests(unittest.TestCase):
             raise AssertionError("strict_json_object did not raise")
 
 
+class NamedValueTests(unittest.TestCase):
+    def test_a_list_where_a_name_is_expected_is_refused_with_contract_error(self):
+        documents = (
+            (StaticLandingSpecV1, spec_facts(direction=[])),
+            (LandingAttemptV1, attempt_facts(outcome={})),
+        )
+        for contract, document in documents:
+            try:
+                contract.from_facts(document)
+            except LandingContractError:
+                pass
+            except Exception:
+                # No chained context: the printed failure starts with the frame of this method.
+                raise AssertionError("from_facts did not raise LandingContractError") from None
+            else:
+                raise AssertionError("from_facts did not raise")
+
+
 if __name__ == "__main__":
     unittest.main()
