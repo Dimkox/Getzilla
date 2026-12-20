@@ -599,3 +599,4 @@
 2026-12-20T14:25Z intake 1 #1019 hand start 14:25Z {"rejected": 0, "skipped": 3, "submitted": 2}
 2026-12-20T14:35Z pr 0 PR#1028 91817e57 Factory by issue #1018: repair round 2 for issue #1018
 2026-12-20T14:35Z review 0 PR#1028 91817e57bb68b32656bce63bdfe1c14f82b4a269
+2026-12-20T14:35Z fix 0 91817e57bb68b32656bce63bdfe1c14f82b4a269 PR#1028 r2: guard and test checked the literal \x00 text, not the NUL byte (High); chain 14:35Z
