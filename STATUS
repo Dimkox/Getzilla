@@ -403,3 +403,4 @@
 2026-12-20T00:52Z issue 0 #996 contracts: deeply nested value in canonical_json (retry of 986, same test verbatim)
 2026-12-20T00:52Z row 0 74e3e0996743a22510919551a395d4a5dc74fbba zc-row9 armed: waits row8 done, then row 996 (retry 986, single, contracts); sudo line GZDEV-258 11890
 2026-12-20T00:55Z label 0 #990 factory issue from backlog (unsupported compression method in docx normalizer)
+2026-12-20T00:55Z label 0 #991 factory issue from backlog (non-string state root in publication config)
