@@ -728,3 +728,4 @@
 2026-12-20T23:03Z review 0 PR#1049 15896fb416eb44cf9709c4b1054561a4983305be
 2026-12-20T23:13Z backlog 0 4be6f63b033914a49b38c4f1a927050b8bea2445 state: unhashable actor_kind in authorize_transition; RED+GREEN+PROJECTION OK on main; item in ready/
 2026-12-20T23:17Z merged 0 #1043 Factory PR #1049 MERGED 10a59c36 2026-12-20T23:17:15Z; issue closed, label factory removed
+2026-12-20T23:19Z issue 0 #1050 state: an unhashable actor_kind value escapes authorize_transition as a bare TypeError
