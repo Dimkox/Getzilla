@@ -477,5 +477,35 @@ class NullExecutableProfileTests(unittest.TestCase):
         self.assertEqual([], runner.requests)
 
 
+class UnsupportedMethodDocxTests(unittest.TestCase):
+    def test_unsupported_compression_method_in_docx_is_refused_with_contract_error(self):
+        payload = bytearray(docx("Safe partner brief"))
+        for signature, method_offset, name_length_offset, name_offset in (
+            (b"PK\x01\x02", 10, 28, 46),
+            (b"PK\x03\x04", 8, 26, 30),
+        ):
+            position = 0
+            while True:
+                position = payload.find(signature, position)
+                if position < 0:
+                    break
+                name_length = int.from_bytes(
+                    payload[position + name_length_offset:position + name_length_offset + 2], "little"
+                )
+                name = bytes(payload[position + name_offset:position + name_offset + name_length])
+                if name == b"word/document.xml":
+                    payload[position + method_offset:position + method_offset + 2] = (9).to_bytes(2, "little")
+                position += 4
+        try:
+            normalize_landing_text("docx", bytes(payload))
+        except LandingContractError:
+            pass
+        except Exception:
+            # No chained context: the printed failure starts with the frame of this method.
+            raise AssertionError("an unsupported compression method did not raise LandingContractError") from None
+        else:
+            raise AssertionError("an unsupported compression method was accepted")
+
+
 if __name__ == "__main__":
     unittest.main()
