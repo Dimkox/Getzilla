@@ -455,3 +455,4 @@
 2026-12-20T03:54Z pr 0 PR#1004 ba39b676 Factory by issue #993: repair round 2 for issue #993
 2026-12-20T03:54Z review 0 PR#1004 ba39b676c192a2d4b2808f302f735b27425cbd95
 2026-12-20T03:55Z intake 1 #997 hand start 03:55Z {"rejected": 0, "skipped": 3, "submitted": 3}
+2026-12-20T03:55Z fix 0 ba39b676c192a2d4b2808f302f735b27425cbd95 PR#1004 r2: TypeError caught only from json.dumps (Med); chain 03:54Z
