@@ -720,3 +720,4 @@
 2026-12-20T22:30Z check 0 4be6f63b033914a49b38c4f1a927050b8bea2445 ряд 31 релиз после PR#1046; ряды 32-34 вооружены; ready/1047 -> created
 2026-12-20T22:39Z deploy 0 4be6f63b033914a49b38c4f1a927050b8bea2445 claw released on main after PR #1046 (GZDEV-258 11552 items 1-4) release of main after 1046
 2026-12-20T22:44Z backlog 0 4be6f63b033914a49b38c4f1a927050b8bea2445 tree-digest ENOENT: RED+GREEN+PROJECTION OK on main; item in ready/ for #1027
+2026-12-20T22:50Z arm 0 #1048 row35 armed (zc-row35 waits row34 marker); issue #1048 no label, queue 5/6
