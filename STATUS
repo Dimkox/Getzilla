@@ -405,3 +405,4 @@
 2026-12-20T00:55Z label 0 #990 factory issue from backlog (unsupported compression method in docx normalizer)
 2026-12-20T00:55Z label 0 #991 factory issue from backlog (non-string state root in publication config)
 2026-12-20T00:57Z issue 0 #997 landing_backup: a NUL byte in the snapshot destination escapes as a bare ValueError
+2026-12-20T00:57Z intake 1 #991 hand start 00:57Z {"rejected": 0, "skipped": 3, "submitted": 3}
