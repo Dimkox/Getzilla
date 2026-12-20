@@ -418,5 +418,22 @@ class NullDestinationSnapshotTests(HostFixture):
         else:
             raise AssertionError("a NUL byte in the destination was accepted")
 
+class HostConfigPathNulTests(HostFixture):
+    def test_nul_in_host_config_path_is_refused_with_settings_error(self):
+        for field in ("state_path", "publication_state_path", "output_path"):
+            changed = dict(self.data)
+            changed[field] = str(self.data[field]) + "\x00root"
+            self.write_config(changed)
+            try:
+                load_host_config(self.config_path)
+            except SettingsError:
+                pass
+            except Exception:
+                # No chained context: the printed failure starts with the frame of this test method.
+                raise AssertionError("a NUL byte in " + field + " did not raise SettingsError") from None
+            else:
+                raise AssertionError("a NUL byte in " + field + " was accepted")
+
+
 if __name__ == "__main__":
     unittest.main()
