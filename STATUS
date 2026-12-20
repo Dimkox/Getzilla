@@ -668,3 +668,4 @@
 2026-12-20T19:12Z deploy 0 d2fc6bd31411f47265f5445eff525173358c61c4 claw released on main after PR #1040 (GZDEV-258 11552 items 1-4) release of main after 1040
 2026-12-20T19:14Z cycle 0 d2fc6bd31411f47265f5445eff525173358c61c4 c1849 release report filed in GZDEV-258 (11953); row27 #1033 auto-start; rows 28-31 queued; queue 6/6
 2026-12-20T19:16Z cycle 0 d2fc6bd31411f47265f5445eff525173358c61c4 monitoring: row27 #1033 runs since 19:13Z, rows 28-31 armed, no chains/PR, queue 6/6
+2026-12-20T19:22Z label 0 #1033 factory issue from backlog (unhashable decision at the semantic verdict boundary)
