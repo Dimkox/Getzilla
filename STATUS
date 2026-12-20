@@ -565,3 +565,5 @@
 2026-12-20T11:45Z label 0 #1014 factory issue from backlog (unhashable error value of the pdf worker protocol)
 2026-12-20T11:45Z intake 1 #1014 hand start 11:45Z no result line in the journal
 2026-12-20T11:47Z intake 0 #1014 hand start 11:45Z result at 11:46:05Z {"rejected": 0, "skipped": 3, "submitted": 1}
+2026-12-20T11:56Z pr 0 PR#1024 dafbd90e Factory by issue #1014: Factory by issue #1014: an unhashable error value of the pdf worker escapes extract_pdf_text as a bare TypeError
+2026-12-20T11:56Z review 0 PR#1024 dafbd90e8afe78763f6fb7c7ff6bc1110910b76d
