@@ -394,3 +394,4 @@
 2026-12-20T00:07Z label 0 #986 factory issue from backlog (deep nesting in canonical_json)
 2026-12-20T00:07Z label 0 #988 factory issue from backlog (NUL in landing_backup snapshot destination)
 2026-12-20T00:08Z intake 0 #988 hand start 00:08Z {"rejected": 0, "skipped": 3, "submitted": 2}
+2026-12-20T00:16Z backlog 0 74e3e0996743a22510919551a395d4a5dc74fbba landing-intake NUL-root body+proof+projection ready; issue when slot frees
