@@ -672,3 +672,4 @@
 2026-12-20T19:23Z intake 0 #1033 hand start 19:23Z {"rejected": 0, "skipped": 3, "submitted": 1}
 2026-12-20T19:27Z pr 0 PR#1041 70374c9c Factory by issue #1033: Factory by issue #1033: an unhashable decision escapes SemanticVerdictV1.from_dict as a bare TypeError
 2026-12-20T19:27Z review 0 PR#1041 70374c9c8e12a388109bb0e866fa22d096b69e94
+2026-12-20T19:29Z cycle 0 PR#1041 row27 #1033 head 70374c9c; Claude asked 11954; chain: internal reviews; rows 28-31 armed; queue 6/6
