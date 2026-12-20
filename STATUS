@@ -614,3 +614,4 @@
 2026-12-20T15:17Z fix 0 81f359bd6a44450fe1273fbddba0cb10bb0f36c7 row22: v1 exit 6 false (early windows break), zc-row22fix2 release+intake #1022 (GZDEV-258 11937)
 2026-12-20T15:27Z pr 0 PR#1030 cbae12d5 Factory by issue #1019: Factory by issue #1019: a NUL byte in the state root escapes SQLiteLandingJobStore as a bare ValueError
 2026-12-20T15:27Z review 0 PR#1030 cbae12d5ae2d3027e51a1f206fb5af6f6af1508d
+2026-12-20T15:27Z rerun 0 PR#1030 cbae12d5ae2d3027e51a1f206fb5af6f6af1508d attempt 2 of failed jobs (git 443 flake, security-expanded informational); chain zc-chain1030
