@@ -360,7 +360,10 @@ class ExactGitLandingWorkspace:
         if not source.is_absolute() or "\x00" in str(source):
             raise LandingRenderError("source_path")
         self._source = source.resolve()
-        self._scratch_root = Path(scratch_root).resolve() if scratch_root else None
+        scratch = Path(scratch_root) if scratch_root else None
+        if scratch is not None and "\x00" in str(scratch):
+            raise LandingRenderError("scratch_root")
+        self._scratch_root = scratch.resolve() if scratch else None
         self._observer = workspace_observer
         git = shutil.which("git")
         upload_pack = shutil.which("git-upload-pack")
