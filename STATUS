@@ -476,3 +476,4 @@
 2026-12-20T04:50Z cycle 0 PR#1007 row11 #999 PR open CI pending; rows12/13 armed; factory cycle autonomous
 2026-12-20T04:55Z label 0 #999 factory issue from backlog (unsupported compression method in docx normalizer, retry of 990)
 2026-12-20T04:56Z intake 1 #999 hand start 04:56Z no result line in the journal
+2026-12-20T05:08Z deploy 0 c7948b6fa38f56342a287c1e5cd42b2808cfada8 claw released on main after PR #1005 (GZDEV-258 11552 items 1-4) release of main after 1005
