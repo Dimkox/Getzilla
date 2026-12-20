@@ -732,3 +732,4 @@
 2026-12-20T23:20Z arm 0 #1050 row36 armed (zc-row36 waits row35 marker); issue #1050 no label, queue 5/6
 2026-12-20T23:29Z rerun 0 main 10a59c36 attempt 2 of the failed jobs:tests/test_economics_protected_reader.py (unstable)
 2026-12-20T23:37Z backlog 0 10a59c362d9c51a565dc74fe00aa9e9dd8bb244e brokers: unhashable context role in _note; RED+GREEN+PROJECTION OK on main; item in ready/
+2026-12-20T23:40Z rerun 0 main 10a59c36 attempt 3 of the failed jobs:tests/test_economics_protected_reader.py tests/tes (unstable)
