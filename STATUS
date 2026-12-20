@@ -603,3 +603,4 @@
 2026-12-20T14:40Z pr 0 PR#1030 cbae12d5 Factory by issue #1019: Factory by issue #1019: a NUL byte in the state root escapes SQLiteLandingJobStore as a bare ValueError
 2026-12-20T14:40Z review 0 PR#1030 cbae12d5ae2d3027e51a1f206fb5af6f6af1508d
 2026-12-20T14:45Z cycle 0 7391b24357b1cddbb01ff537ad0f4525a9a4a8c5 row25 #1029 armed (zc-row25, GZDEV-258 11934, waits row24); chains 1028r2,1030
+2026-12-20T14:57Z issue 0 #1031 landing_sse: an unhashable finish_reason value escapes QwenOmniStreamDecoder as a bare TypeError
