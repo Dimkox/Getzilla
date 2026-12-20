@@ -568,3 +568,4 @@
 2026-12-20T11:56Z pr 0 PR#1024 dafbd90e Factory by issue #1014: Factory by issue #1014: an unhashable error value of the pdf worker escapes extract_pdf_text as a bare TypeError
 2026-12-20T11:56Z review 0 PR#1024 dafbd90e8afe78763f6fb7c7ff6bc1110910b76d
 2026-12-20T12:00Z cycle 0 PR#1024 row18 #1014: worker passed checks, gz-publish created PR, chain started: 3 reviews PASS, CI running
+2026-12-20T12:10Z cycle 0 3e4cfa950fdf16fb76f88656b2659ac627a97652 rows16-17 reports sent GZDEV-258; PR#1024 CI+review wait; rows 19-23 armed 6/6
