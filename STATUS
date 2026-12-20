@@ -528,3 +528,4 @@
 2026-12-20T08:51Z issue 0 #1017 landing_contracts: an unhashable media_kind or media_type escapes LandingInputV1.from_facts as a bare TypeError
 2026-12-20T08:54Z release 0 a98734387529403a8de6c8b57c8d5729261e2a51 c0833-agst7rt exit 0 08:50:28Z; row14 done; row15 #1010 auto-start
 2026-12-20T08:54Z backlog 0 #1017 landing_contracts unhashable media value; row19 armed waits row18; 6/6 issues
+2026-12-20T09:00Z label 0 #1010 factory issue from backlog (NUL byte in the state root of the landing sqlite store)
