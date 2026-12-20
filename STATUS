@@ -617,3 +617,5 @@
 2026-12-20T15:27Z rerun 0 PR#1030 cbae12d5ae2d3027e51a1f206fb5af6f6af1508d attempt 2 of failed jobs (git 443 flake, security-expanded informational); chain zc-chain1030
 2026-12-20T15:28Z intake 0 #1022 hand start 15:28Z {"rejected": 0, "skipped": 5, "submitted": 1}
 2026-12-20T15:37Z close 0 #1018 PR#1028 merged 14:47Z; rows 22-26 alive, chain 1030 waits CI
+2026-12-20T15:41Z pr 0 PR#1032 d729491d Factory by issue #1022: Factory by issue #1022: an unhashable media_kind or media_type escapes PrivateLandingBlobStore.accept as a bare TypeError
+2026-12-20T15:41Z review 0 PR#1032 d729491d2ebace71ee31c412c6cb655f3d709b5e
