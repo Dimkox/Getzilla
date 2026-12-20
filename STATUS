@@ -519,3 +519,4 @@
 2026-12-20T08:02Z review 0 PR#1016 6ef8601f4466ed14484b886853acdb994fc99387
 2026-12-20T08:02Z rerun 0 PR#1015 12d109df9529fca5f98ad25efd86343038ffc8a2 attempt 2 of failed jobs: tests/test_installer.py (unstable per #799)
 2026-12-20T08:07Z ci 0 PR#1015 12d109df9529fca5f98ad25efd86343038ffc8a2 linux+windows green after rerun 2; waits Claude (automerge+rows alive)
+2026-12-20T08:16Z rerun 0 PR#1016 6ef8601f attempt 2 of the failed jobs:tests/test_economics_protected_reader.py tests/tes (unstable)
