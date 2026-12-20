@@ -722,3 +722,4 @@
 2026-12-20T22:44Z backlog 0 4be6f63b033914a49b38c4f1a927050b8bea2445 tree-digest ENOENT: RED+GREEN+PROJECTION OK on main; item in ready/ for #1027
 2026-12-20T22:50Z arm 0 #1048 row35 armed (zc-row35 waits row34 marker); issue #1048 no label, queue 5/6
 2026-12-20T22:50Z label 0 #1043 factory issue from backlog (unhashable risk_level value at the semantic subject contract boundary)
+2026-12-20T22:51Z intake 0 #1043 hand start 22:51Z {"rejected": 0, "skipped": 3, "submitted": 1}
