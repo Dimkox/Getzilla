@@ -546,3 +546,4 @@
 2026-12-20T10:19Z merged 0 #1011 Factory PR #1020 MERGED e1bb20cc 2026-12-20T10:19:05Z; issue closed, label factory removed
 2026-12-20T10:20Z checks 0 PR#1020 sec-exp known #881/#1002 not required; Entire Gates = no approvals; non-blocking
 2026-12-20T10:28Z cycle 0 e1bb20cc6e2bf358cef5263f61b01e72f2faae54 row16 release c1019-2d6r0lb waits green CI 50612533212; rows 17-21 armed
+2026-12-20T10:34Z deploy 0 e1bb20cc6e2bf358cef5263f61b01e72f2faae54 claw released on main after PR #1020 (GZDEV-258 11552 items 1-4) release of main after 1020
