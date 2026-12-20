@@ -542,3 +542,4 @@
 2026-12-20T10:04Z pr 0 PR#1020 565353a5 Factory by issue #1011: Factory by issue #1011: a NUL byte in a state root of the publication config escapes as a bare ValueError
 2026-12-20T10:04Z review 0 PR#1020 565353a559507afd6a4cd3263a2f6f1fed1d76fd
 2026-12-20T10:05Z run 0 565353a559507afd6a4cd3263a2f6f1fed1d76fd #1011 writer run 9fa26187 passed; row16 chain on PR#1020 (reviews, CI)
+2026-12-20T10:07Z cycle 0 565353a559507afd6a4cd3263a2f6f1fed1d76fd row16 #1011 chain on PR#1020, 3 reviews running; rows 17-21 wait; 6/6 issues
