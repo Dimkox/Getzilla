@@ -564,3 +564,4 @@
 2026-12-20T11:36Z cycle 0 3e4cfa950fdf16fb76f88656b2659ac627a97652 row17 done deploy c1110; row18 #1014 started; rows 19-23 armed 6/6
 2026-12-20T11:45Z label 0 #1014 factory issue from backlog (unhashable error value of the pdf worker protocol)
 2026-12-20T11:45Z intake 1 #1014 hand start 11:45Z no result line in the journal
+2026-12-20T11:47Z intake 0 #1014 hand start 11:45Z result at 11:46:05Z {"rejected": 0, "skipped": 3, "submitted": 1}
