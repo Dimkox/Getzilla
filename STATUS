@@ -655,3 +655,4 @@
 2026-12-20T18:12Z label 0 #1029 factory issue from backlog (unhashable human_decision value at the shadow outcome contract boundary)
 2026-12-20T18:12Z cycle 0 18d7525d15c1fd28270c80dd875fca410cee9f93f row30 armed for #1038; row25 runs, rows 26-29 queued
 2026-12-20T18:13Z intake 0 #1029 hand start 18:13Z {"rejected": 0, "skipped": 3, "submitted": 1}
+2026-12-20T18:28Z cycle 0 18d7525d15c1fd28270c80dd875fca410cee9f93 #1029 refused (writer nested RED class); closed, retry #1039; rows 26-30 go on
