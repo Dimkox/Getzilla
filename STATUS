@@ -674,3 +674,4 @@
 2026-12-20T19:27Z review 0 PR#1041 70374c9c8e12a388109bb0e866fa22d096b69e94
 2026-12-20T19:29Z cycle 0 PR#1041 row27 #1033 head 70374c9c; Claude asked 11954; chain: internal reviews; rows 28-31 armed; queue 6/6
 2026-12-20T19:32Z label 0 #1034 factory issue from backlog (unhashable terminal_stage value at the workspace result contract boundary)
+2026-12-20T19:34Z intake 1 #1034 hand start 19:34Z {"rejected": 0, "skipped": 3, "submitted": 2}
