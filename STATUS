@@ -611,3 +611,4 @@
 2026-12-20T15:08Z fix 0 81f359bd6a44450fe1273fbddba0cb10bb0f36c7 row22 deadlock: zc-row22fix rerun+release+intake #1022 (GZDEV-258 11936)
 2026-12-20T15:08Z cycle 1 81f359bd6a44450fe1273fbddba0cb10bb0f36c7 row22 deadlock: push run did not go green (linux  windows completed:success)
 2026-12-20T15:17Z deploy 0 81f359bd6a44450fe1273fbddba0cb10bb0f36c7 claw released on main after PR ##1028 (GZDEV-258 11552 items 1-4) release of main after the row-22 deadlock (#1022 intake, GZDEV-258
+2026-12-20T15:17Z fix 0 81f359bd6a44450fe1273fbddba0cb10bb0f36c7 row22: v1 exit 6 false (early windows break), zc-row22fix2 release+intake #1022 (GZDEV-258 11937)
