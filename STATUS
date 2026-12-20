@@ -536,3 +536,4 @@
 2026-12-20T09:18Z backlog 0 #1018 landing_renderer scratch-root NUL; row20 armed waits row19; 6/6 issues
 2026-12-20T09:31Z refused 0 #1019 #1010 worker invalid_edits run 44df3bc1; retry #1019 same test; row21 armed
 2026-12-20T09:33Z label 0 #1011 factory issue from backlog (NUL byte in a state root of the publication config)
+2026-12-20T09:33Z intake 1 #1011 hand start 09:33Z no result line in the journal
