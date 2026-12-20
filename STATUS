@@ -609,3 +609,4 @@
 2026-12-20T15:01Z intake 1 #1022 hand start 15:01Z no result line in the journal
 2026-12-20T15:07Z rerun 0 main 81f359bd attempt 2 of the failed jobs: tests/test_economics_protected_reader.py (unstable)
 2026-12-20T15:08Z fix 0 81f359bd6a44450fe1273fbddba0cb10bb0f36c7 row22 deadlock: zc-row22fix rerun+release+intake #1022 (GZDEV-258 11936)
+2026-12-20T15:08Z cycle 1 81f359bd6a44450fe1273fbddba0cb10bb0f36c7 row22 deadlock: push run did not go green (linux  windows completed:success)
