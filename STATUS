@@ -659,3 +659,5 @@
 2026-12-20T18:30Z label 0 #1031 factory issue from backlog (unhashable finish_reason value at the SSE decoder boundary)
 2026-12-20T18:31Z intake 0 #1031 hand start 18:31Z {"rejected": 0, "skipped": 3, "submitted": 1}
 2026-12-20T18:35Z cycle 0 18d7525d15c1fd28270c80dd875fca410cee9f93 row31 armed for #1039 (retry of #1029); row26 runs, rows 27-30 queued
+2026-12-20T18:36Z pr 0 PR#1040 7f958395 Factory by issue #1031: Factory by issue #1031: an unhashable finish_reason value escapes QwenOmniStreamDecoder as a bare TypeError
+2026-12-20T18:36Z review 0 PR#1040 7f958395675b24adefb12225dfc0b263f0a01f1b
