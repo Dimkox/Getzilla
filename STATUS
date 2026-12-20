@@ -662,3 +662,4 @@
 2026-12-20T18:36Z pr 0 PR#1040 7f958395 Factory by issue #1031: Factory by issue #1031: an unhashable finish_reason value escapes QwenOmniStreamDecoder as a bare TypeError
 2026-12-20T18:36Z review 0 PR#1040 7f958395675b24adefb12225dfc0b263f0a01f1b
 2026-12-20T18:46Z cycle 0 18d7525d15c1fd28270c80dd875fca410cee9f93f c1736 release report filed in GZDEV-258 (11952); PR#1040 waits CI+Claude; queue 6/6
+2026-12-20T18:49Z merged 0 #1031 Factory PR #1040 MERGED d2fc6bd3 2026-12-20T18:49:05Z; issue closed, label factory removed
