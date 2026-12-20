@@ -464,3 +464,4 @@
 2026-12-20T04:11Z pr 0 PR#1005 41abb026 Factory by issue #996: repair round 3: sha-line check accepts backticked commit; reviews re-run
 2026-12-20T04:11Z review 0 PR#1005 41abb026f9ef6753d9d0b6d007164342906c402c
 2026-12-20T04:12Z fix 0 41abb026f9ef6753d9d0b6d007164342906c402c PR#1005 exit6 false alarm: backticked SHA; zcrev_fact.sh grep fixed (bak saved)
+2026-12-20T04:18Z rerun 0 PR#1006 ca66d02c attempt 2 of the failed jobs:tests/test_optional_mcp.py (unstable)
