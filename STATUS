@@ -508,3 +508,4 @@
 2026-12-20T07:12Z backlog 0 #1014 media-worker-error-unhashable; row18 armed waits row17; 6/6 issues
 2026-12-20T07:17Z cycle 0 a3771ec95e01582371362d671a471914b6e3d520 row13 #1003 runs (worker-age wait); rows14-18 armed; 6/6 issues; factory DB clean
 2026-12-20T07:17Z label 0 #1003 factory issue from backlog (NUL byte in the source repository path of the landing artifact source)
+2026-12-20T07:18Z intake 0 #1003 hand start 07:18Z {"rejected": 0, "skipped": 3, "submitted": 1}
