@@ -499,3 +499,5 @@
 2026-12-20T06:35Z intake 0 #1000 hand start 06:35Z {"rejected": 0, "skipped": 3, "submitted": 1}
 2026-12-20T06:35Z cycle 0 ffb4742b35267bece622292092279ad9d7f4db7d row12 #1000 intake submitted 1; rows13-17 armed; 6/6 issues; ready/ empty
 2026-12-20T06:40Z ci 0 ffb4742b35267bece622292092279ad9d7f4db7d main rerun att2: linux+windows green; security-expanded red = #881 #1002 known
+2026-12-20T06:40Z pr 0 PR#1013 c1686880 Factory by issue #1000: Factory by issue #1000: a NUL byte in the quarantine root escapes PrivateLandingBlobStore as a bare ValueError
+2026-12-20T06:40Z review 0 PR#1013 c1686880e29a1b7725c1d27beb056da8dcf451c4
