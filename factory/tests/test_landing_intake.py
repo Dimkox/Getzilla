@@ -371,5 +371,21 @@ class LandingIntakeTests(unittest.TestCase):
             PrivateLandingBlobStore(link, repository_root=Path(__file__).resolve().parents[2])
 
 
+class QuarantineRootNulTests(unittest.TestCase):
+    def test_nul_in_quarantine_root_is_refused_with_contract_error(self):
+        try:
+            PrivateLandingBlobStore(
+                Path("quarantine\x00root"),
+                repository_root=Path(__file__).resolve().parents[2],
+            )
+        except LandingContractError:
+            pass
+        except Exception:
+            # No chained context: the printed failure starts with the frame of this test method.
+            raise AssertionError("PrivateLandingBlobStore did not raise LandingContractError") from None
+        else:
+            raise AssertionError("PrivateLandingBlobStore did not raise")
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -85,6 +85,8 @@ class PrivateLandingBlobStore:
         clock: Callable[[], datetime] | None = None,
     ) -> None:
         root = Path(root)
+        if "\x00" in str(root):
+            raise LandingContractError("quarantine_null_byte")
         repository = Path(repository_root).resolve(strict=True)
         if root.is_symlink():
             raise LandingContractError("quarantine_symlink")
