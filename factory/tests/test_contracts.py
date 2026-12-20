@@ -334,5 +334,20 @@ class SurrogateIdentifierTests(unittest.TestCase):
             raise AssertionError("from_dict did not raise")
 
 
+class SurrogateValueTests(unittest.TestCase):
+    def test_lone_surrogate_in_string_value_is_refused_with_contract_error(self):
+        document = valid_intake()
+        document["request_id"] = "request-\ud800"
+        try:
+            canonical_digest(document)
+        except ContractError:
+            pass
+        except Exception:
+            # No chained context: the printed failure starts with the frame of this test method.
+            raise AssertionError("canonical_digest did not raise ContractError") from None
+        else:
+            raise AssertionError("canonical_digest did not raise")
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -34,7 +34,10 @@ def _canonical(value: Any) -> Any:
 
 
 def canonical_json(value: Any) -> bytes:
-    return json.dumps(_canonical(value), sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+    try:
+        return json.dumps(_canonical(value), sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+    except UnicodeEncodeError:
+        raise ContractError("invalid_value", "document contains a string that cannot be encoded as UTF-8") from None
 
 
 def canonical_digest(value: Any) -> str:
