@@ -641,3 +641,4 @@
 2026-12-20T17:08Z deploy 0 041414995d674672166df0d081d71d08564b6e17 claw released on main after PR #1035 (GZDEV-258 11552 items 1-4) release of main after 1035
 2026-12-20T17:11Z cycle 0 041414995d674672166df0d081d71d08564b6e17 row23 complete: release c1657 exit 0, worker active, row24 running; queue 6/6
 2026-12-20T17:19Z label 0 #1026 factory issue from backlog (unhashable decision value at the landing evaluation contract boundary)
+2026-12-20T17:20Z intake 0 #1026 hand start 17:20Z {"rejected": 0, "skipped": 3, "submitted": 1}
