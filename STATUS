@@ -677,3 +677,5 @@
 2026-12-20T19:34Z intake 1 #1034 hand start 19:34Z {"rejected": 0, "skipped": 3, "submitted": 2}
 2026-12-20T19:39Z pr 0 PR#1041 70374c9c Factory by issue #1033: an unhashable decision escapes SemanticVerdictV1.from_dict as a bare TypeError (restart: security review report had a one-character typo
 2026-12-20T19:39Z review 0 PR#1041 70374c9c8e12a388109bb0e866fa22d096b69e94
+2026-12-20T19:45Z pr 0 PR#1041 70374c9c Factory by issue #1033: an unhashable decision escapes SemanticVerdictV1.from_dict as a bare TypeError (round 3: review launcher now binds the report to the sna
+2026-12-20T19:45Z review 0 PR#1041 70374c9c8e12a388109bb0e866fa22d096b69e94
