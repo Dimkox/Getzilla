@@ -652,3 +652,4 @@
 2026-12-20T17:51Z cycle 0 18d7525d15c1fd28270c80dd875fca410cee9f93 row29 armed for #1037; row24 release c1736 waits CI, unstable seo auto-rerun
 2026-12-20T18:01Z deploy 0 18d7525d15c1fd28270c80dd875fca410cee9f93 claw released on main after PR #1036 (GZDEV-258 11552 items 1-4) release of main after 1036
 2026-12-20T18:08Z issue 0 #1038 landing_contracts: an unhashable kind escapes LandingSectionV1.from_dict as a bare TypeError
+2026-12-20T18:12Z label 0 #1029 factory issue from backlog (unhashable human_decision value at the shadow outcome contract boundary)
