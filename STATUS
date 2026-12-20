@@ -491,3 +491,4 @@
 2026-12-20T06:06Z backlog 0 ffb4742b35267bece622292092279ad9d7f4db7d publication-config-state-root-nul into ready/; RED+GREEN proof, PROJECTION OK
 2026-12-20T06:08Z issue 0 #1011 landing_publication_cli: a NUL byte in a state root of the publication config escapes as a bare ValueError
 2026-12-20T06:09Z rerun 0 main ffb4742b attempt 2 of the failed jobs:tests/test_optional_mcp.py (unstable)
+2026-12-20T06:10Z backlog 0 #1011 publication-config-state-root-nul from ready/; row16 (zc-row16) armed waits row15; rows12-15 armed, row11 finishing
