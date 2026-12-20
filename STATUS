@@ -423,3 +423,4 @@
 2026-12-20T02:01Z issue 0 #999 landing_normalizer: an unsupported compression method in word/document.xml escapes DOCX extraction as a bare NotImplementedError
 2026-12-20T02:03Z backlog 0 #999 retry #999 of refused #990; row6 unblocked -> release; zc-row11 armed
 2026-12-20T02:03Z merged 0 #991 Factory PR #998 MERGED c0263ce8 2026-12-20T01:51:54Z; issue closed, label factory removed
+2026-12-20T02:06Z deploy 0 c0263ce8010d46bd59057089523d274b54fe3d30 claw released on main after PR #998 (GZDEV-258 11552 items 1-4) release of main after 998
