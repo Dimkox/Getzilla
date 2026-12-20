@@ -460,3 +460,4 @@
 2026-12-20T03:59Z review 0 PR#1006 ca66d02c19cfafddb96ddb77935c5a01793a53b2
 2026-12-20T04:01Z pr 0 PR#1005 41abb026 Factory by issue #996: repair round 2 for issue #996
 2026-12-20T04:01Z review 0 PR#1005 41abb026f9ef6753d9d0b6d007164342906c402c
+2026-12-20T04:01Z fix 0 41abb026f9ef6753d9d0b6d007164342906c402c PR#1005 r2: RecursionError caught in canonical_json instead of depth limit 100 (Med); chain 04:01Z
