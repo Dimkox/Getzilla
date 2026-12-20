@@ -489,3 +489,4 @@
 2026-12-20T05:50Z backlog 0 #1010 sqlite-state-root-nul from ready/; projection OK on main c7948b6f; row15 (zc-row15) armed waits row14; row11 chain reruns CI (unstable)
 2026-12-20T05:56Z merged 0 #999 Factory PR #1008 MERGED ffb4742b 2026-12-20T05:56:01Z; issue closed, label factory removed
 2026-12-20T06:06Z backlog 0 ffb4742b35267bece622292092279ad9d7f4db7d publication-config-state-root-nul into ready/; RED+GREEN proof, PROJECTION OK
+2026-12-20T06:08Z issue 0 #1011 landing_publication_cli: a NUL byte in a state root of the publication config escapes as a bare ValueError
