@@ -627,3 +627,4 @@
 2026-12-20T16:10Z rerun 0 main 178996fb attempt 2 of the failed jobs:tests/test_economics_protected_reader.py (unstable)
 2026-12-20T16:16Z issue 0 #1034 execution_contracts: an unhashable terminal_stage escapes WorkspaceResultV1.from_facts as a bare TypeError
 2026-12-20T16:17Z cycle 0 178996fb7d0fd163a3bf2431b79d21f6e0024a98 row28 #1034 armed (zc-row28, GZDEV-258 11941, waits row27); queue 1023,1026,1029,1031,1033,1034
+2026-12-20T16:19Z deploy 0 178996fb7d0fd163a3bf2431b79d21f6e0024a98 claw released on main after PR #1032 (GZDEV-258 11552 items 1-4) release of main after 1032
