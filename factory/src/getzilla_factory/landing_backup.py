@@ -59,7 +59,7 @@ def _sync(path):
 
 
 def _snapshot_path(path):
-    if not path.is_absolute() or path.anchor == "//" or ".." in path.parts:
+    if not path.is_absolute() or path.anchor == "//" or ".." in path.parts or "\0" in str(path):
         raise BackupError("snapshot_path")
 
 
