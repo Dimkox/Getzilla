@@ -451,3 +451,4 @@
 2026-12-20T03:43Z intake 1 #996 hand start 03:43Z {"rejected": 0, "skipped": 3, "submitted": 2}
 2026-12-20T03:48Z pr 0 PR#1005 80f994d6 Factory by issue #996: Factory by issue #996: a deeply nested value escapes canonical_json as a bare RecursionError
 2026-12-20T03:48Z review 0 PR#1005 80f994d6939fb7a0d617a188a385610e8655095e
+2026-12-20T03:53Z label 0 #997 factory issue from backlog (NUL in landing_backup snapshot destination, retry of 988)
