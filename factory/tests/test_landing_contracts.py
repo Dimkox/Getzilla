@@ -439,5 +439,18 @@ class NamedValueTests(unittest.TestCase):
                 raise AssertionError("from_facts did not raise")
 
 
+class MediaTypeValueTests(unittest.TestCase):
+    def test_unhashable_media_values_are_refused_with_contract_error(self):
+        for changes in ({"media_kind": []}, {"media_kind": {}}, {"media_type": []}, {"media_type": {}}):
+            try:
+                LandingInputV1.from_facts(input_facts(**changes))
+            except LandingContractError as exc:
+                self.assertEqual(exc.code, "media_type")
+            except Exception:
+                # No chained context: the printed failure starts with the frame of this method.
+                raise AssertionError("from_facts did not raise LandingContractError") from None
+            else:
+                raise AssertionError("from_facts did not raise")
+
 if __name__ == "__main__":
     unittest.main()

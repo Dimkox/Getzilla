@@ -238,6 +238,8 @@ class LandingInputV1(_LandingRecord):
             raise LandingContractError("unsupported_version", "landing_input")
         kind = data["media_kind"]
         media_type = data["media_type"]
+        if not isinstance(kind, str) or not isinstance(media_type, str):
+            raise LandingContractError("media_type")
         if kind not in MEDIA_TYPES or media_type not in MEDIA_TYPES[kind]:
             raise LandingContractError("media_type")
         length = _integer(data["byte_length"], "byte_length", 1, MAX_INPUT_BYTES[kind])
