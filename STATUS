@@ -478,3 +478,4 @@
 2026-12-20T04:56Z intake 1 #999 hand start 04:56Z no result line in the journal
 2026-12-20T05:08Z deploy 0 c7948b6fa38f56342a287c1e5cd42b2808cfada8 claw released on main after PR #1005 (GZDEV-258 11552 items 1-4) release of main after 1005
 2026-12-20T05:09Z rel 0 c7948b6fa38f56342a287c1e5cd42b2808cfada8 after #1005; stale deploy blocked intake; /tmp/zc_wait_intake999.sh will retry
+2026-12-20T05:19Z intake 0 #999 hand start 05:19Z {"rejected": 0, "skipped": 3, "submitted": 1}
