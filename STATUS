@@ -679,3 +679,5 @@
 2026-12-20T19:39Z review 0 PR#1041 70374c9c8e12a388109bb0e866fa22d096b69e94
 2026-12-20T19:45Z pr 0 PR#1041 70374c9c Factory by issue #1033: an unhashable decision escapes SemanticVerdictV1.from_dict as a bare TypeError (round 3: review launcher now binds the report to the sna
 2026-12-20T19:45Z review 0 PR#1041 70374c9c8e12a388109bb0e866fa22d096b69e94
+2026-12-20T19:48Z pr 0 PR#1042 39f14a96 Factory by issue #1034: Factory by issue #1034: an unhashable terminal_stage escapes WorkspaceResultV1.from_facts as a bare TypeError
+2026-12-20T19:48Z review 0 PR#1042 39f14a96db1112f443842ec2beaae0049f11580c
