@@ -421,5 +421,18 @@ class SourceRepositoryNulTests(unittest.TestCase):
             raise AssertionError("ExactGitLandingWorkspace did not raise")
 
 
+class ScratchRootNulTests(unittest.TestCase):
+    def test_nul_in_scratch_root_is_refused_with_contract_error(self):
+        try:
+            ExactGitLandingWorkspace(Path("/source"), scratch_root=Path("/scratch\\x00root"))
+        except LandingRenderError:
+            pass
+        except Exception:
+            # No chained context: the printed failure starts with the frame of this test method.
+            raise AssertionError("ExactGitLandingWorkspace did not raise LandingRenderError") from None
+        else:
+            raise AssertionError("ExactGitLandingWorkspace did not raise")
+
+
 if __name__ == "__main__":
     unittest.main()
