@@ -505,3 +505,4 @@
 2026-12-20T06:54Z merged 0 #1000 Factory PR #1013 MERGED a3771ec9 2026-12-20T06:54:10Z; issue closed, label factory removed
 2026-12-20T07:06Z deploy 0 a3771ec95e01582371362d671a471914b6e3d520 claw released on main after PR #1013 (GZDEV-258 11552 items 1-4) release of main after 1013
 2026-12-20T07:11Z issue 0 #1014 landing_media: an unhashable error value of the pdf worker escapes extract_pdf_text as a bare TypeError
+2026-12-20T07:12Z backlog 0 #1014 media-worker-error-unhashable; row18 armed waits row17; 6/6 issues
