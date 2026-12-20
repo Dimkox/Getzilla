@@ -724,3 +724,5 @@
 2026-12-20T22:50Z label 0 #1043 factory issue from backlog (unhashable risk_level value at the semantic subject contract boundary)
 2026-12-20T22:51Z intake 0 #1043 hand start 22:51Z {"rejected": 0, "skipped": 3, "submitted": 1}
 2026-12-20T23:03Z check 0 4be6f63b033914a49b38c4f1a927050b8bea2445 worker ok; row32 waits PR 1043; rows 33-35 queued; sec-exp red = #1002
+2026-12-20T23:03Z pr 0 PR#1049 15896fb4 Factory by issue #1043: Factory by issue #1043: an unhashable risk_level escapes SemanticSubjectV1.from_dict as a bare TypeError
+2026-12-20T23:03Z review 0 PR#1049 15896fb416eb44cf9709c4b1054561a4983305be
