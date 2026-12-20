@@ -504,3 +504,4 @@
 2026-12-20T06:51Z cleanup 0 PR#1007 closed dup PR#1007 of merged #1008 issue #999 (fix on main ffb4742b); rows13-17 armed, row12 PR#1013 CI+Claude pending
 2026-12-20T06:54Z merged 0 #1000 Factory PR #1013 MERGED a3771ec9 2026-12-20T06:54:10Z; issue closed, label factory removed
 2026-12-20T07:06Z deploy 0 a3771ec95e01582371362d671a471914b6e3d520 claw released on main after PR #1013 (GZDEV-258 11552 items 1-4) release of main after 1013
+2026-12-20T07:11Z issue 0 #1014 landing_media: an unhashable error value of the pdf worker escapes extract_pdf_text as a bare TypeError
