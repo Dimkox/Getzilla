@@ -737,3 +737,4 @@
 2026-12-20T23:42Z arm 0 #1051 row37 armed (zc-row37 waits row36 marker); issue #1051 no label, queue 6/6
 2026-12-20T23:50Z check 0 10a59c362d9c51a565dc74fe00aa9e9dd8bb244e rerun3 linux-tests(2) running; sec-exp red #881 known; rows 33-37 wait markers
 2026-12-20T23:55Z label 0 #1045 factory factory retry of closed 1038 (unhashable kind value at the landing section contract boundary, worker refusal invalid_edits)
+2026-12-20T23:56Z intake 1 #1045 hand start 23:56Z no result line in the journal
