@@ -435,3 +435,4 @@
 2026-12-20T02:41Z backlog 0 c0263ce8010d46bd59057089523d274b54fe3d30 sqlite-state-nul ready body proved; 3 bodies wait slot; rows 7-12 armed
 2026-12-20T02:47Z ci 0 PR#1001 rerun linux-core-tests(2) 1/2: known unstable test_economics_protected_reader
 2026-12-20T02:59Z rerun 0 PR#1001 d8be98e9 attempt 2 of the failed jobs:tests/test_economics_protected_reader.py (unstable)
+2026-12-20T02:59Z wait 0 PR#1001 chain waits CI: 3 reviews PASS, windows pass, linux-core-tests(2) rerun; slots full
