@@ -437,3 +437,4 @@
 2026-12-20T02:59Z rerun 0 PR#1001 d8be98e9 attempt 2 of the failed jobs:tests/test_economics_protected_reader.py (unstable)
 2026-12-20T02:59Z wait 0 PR#1001 chain waits CI: 3 reviews PASS, windows pass, linux-core-tests(2) rerun; slots full
 2026-12-20T03:08Z merged 0 #992 Factory PR #1001 MERGED fd24f266 2026-12-20T03:07:56Z; issue closed, label factory removed
+2026-12-20T03:13Z issue 0 #1002 security-expanded registry-connect refusal on every main; run 50571181439
