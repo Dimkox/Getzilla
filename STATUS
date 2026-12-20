@@ -545,3 +545,4 @@
 2026-12-20T10:07Z cycle 0 565353a559507afd6a4cd3263a2f6f1fed1d76fd row16 #1011 chain on PR#1020, 3 reviews running; rows 17-21 wait; 6/6 issues
 2026-12-20T10:19Z merged 0 #1011 Factory PR #1020 MERGED e1bb20cc 2026-12-20T10:19:05Z; issue closed, label factory removed
 2026-12-20T10:20Z checks 0 PR#1020 sec-exp known #881/#1002 not required; Entire Gates = no approvals; non-blocking
+2026-12-20T10:28Z cycle 0 e1bb20cc6e2bf358cef5263f61b01e72f2faae54 row16 release c1019-2d6r0lb waits green CI 50612533212; rows 17-21 armed
