@@ -698,3 +698,5 @@
 2026-12-20T21:01Z intake 0 #1037 hand start 21:01Z {"rejected": 0, "skipped": 3, "submitted": 1}
 2026-12-20T21:01Z verify 0 94d26ddf4e9cbdf7583a34292f31276c28ebb02e relfix29 done: intake 1037 ok, task leased; row29 waits PR factory/1037-*
 2026-12-20T21:07Z check 0 94d26ddf4e9cbdf7583a34292f31276c28ebb02e row29 alive; worker active; 1037 done; PR factory/1037-* ~21:15Z
+2026-12-20T21:10Z pr 0 PR#1044 26efd20f Factory by issue #1037: Factory by issue #1037: an unhashable decision escapes RepairLifecycleResult.from_dict as a bare TypeError
+2026-12-20T21:10Z review 0 PR#1044 26efd20fcf2cc280c106236d3e2b9c6dba197f39
