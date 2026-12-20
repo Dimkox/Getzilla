@@ -380,5 +380,18 @@ class VerdictDecisionValueTests(unittest.TestCase):
             else:
                 raise AssertionError("from_dict did not raise")
 
+class SubjectRiskLevelValueTests(unittest.TestCase):
+    def test_unhashable_risk_level_is_refused_with_contract_error(self):
+        for value in ([], {}):
+            try:
+                SemanticSubjectV1.from_dict(subject(risk_level=value))
+            except ContractError as exc:
+                self.assertEqual(exc.code, "risk_level")
+            except Exception:
+                # No chained context: the printed failure starts with the frame of this test method.
+                raise AssertionError("from_dict did not raise ContractError") from None
+            else:
+                raise AssertionError("from_dict did not raise")
+
 if __name__ == "__main__":
     unittest.main()
