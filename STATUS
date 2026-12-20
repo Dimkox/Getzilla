@@ -711,3 +711,5 @@
 2026-12-20T21:59Z refused 0 #1045 #1038 worker invalid_edits run 00441198; retry #1045 same test; row33 armed
 2026-12-20T22:01Z label 0 #1039 factory issue from backlog (unhashable human_decision value at the shadow outcome contract boundary)
 2026-12-20T22:02Z intake 0 #1039 hand start 22:02Z {"rejected": 0, "skipped": 3, "submitted": 1}
+2026-12-20T22:12Z pr 0 PR#1046 abf494f6 Factory by issue #1039: Factory by issue #1039: an unhashable human_decision value escapes ShadowOutcomeV1.from_dict as a bare TypeError
+2026-12-20T22:12Z review 0 PR#1046 abf494f67818bb62dd20cc39417fe857d3179b5f
