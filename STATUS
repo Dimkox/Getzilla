@@ -670,3 +670,5 @@
 2026-12-20T19:16Z cycle 0 d2fc6bd31411f47265f5445eff525173358c61c4 monitoring: row27 #1033 runs since 19:13Z, rows 28-31 armed, no chains/PR, queue 6/6
 2026-12-20T19:22Z label 0 #1033 factory issue from backlog (unhashable decision at the semantic verdict boundary)
 2026-12-20T19:23Z intake 0 #1033 hand start 19:23Z {"rejected": 0, "skipped": 3, "submitted": 1}
+2026-12-20T19:27Z pr 0 PR#1041 70374c9c Factory by issue #1033: Factory by issue #1033: an unhashable decision escapes SemanticVerdictV1.from_dict as a bare TypeError
+2026-12-20T19:27Z review 0 PR#1041 70374c9c8e12a388109bb0e866fa22d096b69e94
