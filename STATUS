@@ -409,3 +409,5 @@
 2026-12-20T00:57Z reject 0 #988 closed-suite CI refuses PR#994 (class inherits tests, defect #995); closed, retry #997
 2026-12-20T00:57Z row 0 74e3e0996743a22510919551a395d4a5dc74fbba zc-row10 armed: waits row9 done, then row 997 (retry 988, single, landing_backup); sudo GZDEV-258 11891
 2026-12-20T01:07Z check 0 74e3e0996743a22510919551a395d4a5dc74fbba cycle waits worker: row6 990+991 intake 00:57Z; rows 7-10 armed; slots 6/6
+2026-12-20T01:14Z pr 0 PR#998 633b6d3c Factory by issue #991: Factory by issue #991: a non-string state root in the publication config escapes _config as a bare TypeError
+2026-12-20T01:14Z review 0 PR#998 633b6d3c31b1f23e5804f13f82275ad1ad8412f8
