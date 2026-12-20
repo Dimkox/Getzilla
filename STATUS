@@ -580,3 +580,4 @@
 2026-12-20T12:58Z cycle 0 PR#1025 row19 #1017: worker passed, PR#1025 published, chain started, CI running
 2026-12-20T13:01Z cycle 0 PR#1025 row19 waits linux+windows and internal reviews; security-expanded=#881 known
 2026-12-20T13:14Z cycle 0 PR#1025 backlog consumed: 8 ready items = issues #1011-#1023, archived; row19 waits CI
+2026-12-20T13:16Z merged 0 #1017 Factory PR #1025 MERGED 7391b243 2026-12-20T13:15:37Z; issue closed, label factory removed
