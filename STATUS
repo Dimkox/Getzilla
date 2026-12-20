@@ -553,3 +553,4 @@
 2026-12-20T10:56Z pr 0 PR#1021 0a300d66 Factory by issue #1012: Factory by issue #1012: a NUL byte in a landing host path escapes as a bare ValueError
 2026-12-20T10:56Z review 0 PR#1021 0a300d664713723405406924794626cec439da37
 2026-12-20T10:57Z cycle 0 0a300d664713723405406924794626cec439da37 row17 #1012 chain on PR#1021, reviews+CI running; rows 18-21 wait
+2026-12-20T11:04Z issue 0 #1022 landing_intake: an unhashable media_kind or media_type escapes PrivateLandingBlobStore.accept as a bare TypeError
