@@ -357,7 +357,7 @@ class ExactGitLandingWorkspace:
         workspace_observer: Callable[[Path], None] | None = None,
     ) -> None:
         source = Path(source_repository)
-        if not source.is_absolute():
+        if not source.is_absolute() or "\x00" in str(source):
             raise LandingRenderError("source_path")
         self._source = source.resolve()
         self._scratch_root = Path(scratch_root).resolve() if scratch_root else None
