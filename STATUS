@@ -496,3 +496,4 @@
 2026-12-20T06:22Z backlog 0 #1012 landing-host-config-path-nul from ready/; row17 (zc-row17) armed waits row16; rows12-16 armed, row11 releasing
 2026-12-20T06:23Z deploy 0 ffb4742b35267bece622292092279ad9d7f4db7d claw released on main after PR #1008 (GZDEV-258 11552 items 1-4) release of main after 1008
 2026-12-20T06:34Z label 0 #1000 factory issue from backlog (NUL byte in the landing intake quarantine root)
+2026-12-20T06:35Z intake 0 #1000 hand start 06:35Z {"rejected": 0, "skipped": 3, "submitted": 1}
