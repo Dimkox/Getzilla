@@ -440,3 +440,4 @@
 2026-12-20T03:13Z issue 0 #1002 security-expanded registry-connect refusal on every main; run 50571181439
 2026-12-20T03:22Z deploy 0 fd24f266d62d012debebe3804220f01e22930513 claw released on main after PR #1001 (GZDEV-258 11552 items 1-4) release of main after 1001
 2026-12-20T03:23Z issue 0 #1003 landing_artifact: a NUL byte in the source repository path escapes ExactGitLandingArtifactSource as a bare ValueError
+2026-12-20T03:23Z backlog 0 #1003 artifact-source-nul from ready/; 6 pipeline issues open rows 8-13; row7 release c0308 waits CI
