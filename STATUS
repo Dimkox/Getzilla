@@ -407,3 +407,4 @@
 2026-12-20T00:57Z issue 0 #997 landing_backup: a NUL byte in the snapshot destination escapes as a bare ValueError
 2026-12-20T00:57Z intake 1 #991 hand start 00:57Z {"rejected": 0, "skipped": 3, "submitted": 3}
 2026-12-20T00:57Z reject 0 #988 closed-suite CI refuses PR#994 (class inherits tests, defect #995); closed, retry #997
+2026-12-20T00:57Z row 0 74e3e0996743a22510919551a395d4a5dc74fbba zc-row10 armed: waits row9 done, then row 997 (retry 988, single, landing_backup); sudo GZDEV-258 11891
