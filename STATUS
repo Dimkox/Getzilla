@@ -562,3 +562,4 @@
 2026-12-20T11:32Z cycle 0 3e4cfa950fdf16fb76f88656b2659ac627a97652 row23 #1023 armed (sudo 11924), pipeline 6/6; PR#1021 chain waits linux-core-tests
 2026-12-20T11:34Z deploy 0 3e4cfa950fdf16fb76f88656b2659ac627a97652 claw released on main after PR #1021 (GZDEV-258 11552 items 1-4) release of main after 1021
 2026-12-20T11:36Z cycle 0 3e4cfa950fdf16fb76f88656b2659ac627a97652 row17 done deploy c1110; row18 #1014 started; rows 19-23 armed 6/6
+2026-12-20T11:45Z label 0 #1014 factory issue from backlog (unhashable error value of the pdf worker protocol)
