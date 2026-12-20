@@ -412,3 +412,5 @@
 2026-12-20T01:14Z pr 0 PR#998 633b6d3c Factory by issue #991: Factory by issue #991: a non-string state root in the publication config escapes _config as a bare TypeError
 2026-12-20T01:14Z review 0 PR#998 633b6d3c31b1f23e5804f13f82275ad1ad8412f8
 2026-12-20T01:15Z check 0 PR#998 row6: PR998(991) chain started 01:14Z; 990 waits worker; rows 7-12 armed; slots 6/6
+2026-12-20T01:28Z pr 0 PR#998 07894a35 Factory by issue #991: repair round 2 for issue #991
+2026-12-20T01:28Z review 0 PR#998 07894a35cb39bb6c0d471721a82b934b142f8ba4
