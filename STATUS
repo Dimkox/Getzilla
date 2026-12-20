@@ -428,3 +428,4 @@
 2026-12-20T02:09Z backlog 0 #1000 landing-intake-quarantine-root-nul from ready/; 6 pipeline issues open; release c0203 linux+windows green; zc-row12 armed waits row11
 2026-12-20T02:16Z label 0 #992 factory issue from backlog (surrogate in canonical_json value)
 2026-12-20T02:17Z intake 0 #992 hand start 02:17Z {"rejected": 0, "skipped": 3, "submitted": 1}
+2026-12-20T02:17Z backlog 0 c0263ce8010d46bd59057089523d274b54fe3d30 renderer-nul ready body re-proved on main after #998; 6 issues armed rows 7-12
