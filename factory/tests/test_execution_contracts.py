@@ -244,5 +244,19 @@ class NestedLimitsTypeTests(unittest.TestCase):
             raise AssertionError("from_dict did not raise")
 
 
+class TerminalStageValueTests(unittest.TestCase):
+    def test_unhashable_terminal_stage_is_refused_with_contract_error(self):
+        for value in ([], {}):
+            try:
+                WorkspaceResultV1.from_facts(dict(valid_workspace_result(), terminal_stage=value))
+            except ExecutionContractError as exc:
+                self.assertEqual(exc.code, "invalid_terminal")
+            except Exception:
+                # No chained context: the printed failure starts with the frame of this test method.
+                raise AssertionError("from_facts did not raise ExecutionContractError") from None
+            else:
+                raise AssertionError("from_facts did not raise")
+
+
 if __name__ == "__main__":
     unittest.main()

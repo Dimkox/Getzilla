@@ -424,7 +424,7 @@ class WorkspaceResultV1:
         if data["contract_version"] != 1:
             raise ExecutionContractError("unsupported_version")
         terminal = data["terminal_stage"]
-        if terminal not in {"completed", "failed", "needs_human"}:
+        if not isinstance(terminal, str) or terminal not in {"completed", "failed", "needs_human"}:
             raise ExecutionContractError("invalid_terminal")
         terminal_digest = data["terminal_proposal_digest"]
         terminal_digest = _hex(terminal_digest, "terminal_proposal_digest", HEX64)
