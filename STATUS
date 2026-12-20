@@ -420,3 +420,4 @@
 2026-12-20T01:48Z review 0 PR#998 07894a35cb39bb6c0d471721a82b934b142f8ba4
 2026-12-20T01:49Z check 0 PR#998 chain r2 dead (runner cgroup kill); restarted in unit zc-chain998; reviews run
 2026-12-20T02:01Z refused 0 #990 run aa729727 validation checks_failed; retry from ready/ (row6 unblocked)
+2026-12-20T02:01Z issue 0 #999 landing_normalizer: an unsupported compression method in word/document.xml escapes DOCX extraction as a bare NotImplementedError
