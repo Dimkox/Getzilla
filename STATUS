@@ -693,3 +693,4 @@
 2026-12-20T20:33Z label 0 #1037 factory issue from backlog (unhashable decision value at the semantic repair lifecycle contract boundary)
 2026-12-20T20:33Z intake 1 #1037 hand start 20:33Z no result line in the journal
 2026-12-20T20:38Z rerun 0 main 94d26ddf4e9cbdf7583a34292f31276c28ebb02e x64 clean-install flake, attempt 2; if green: release main + retry intake #1037
+2026-12-20T20:49Z deploy 0 94d26ddf4e9cbdf7583a34292f31276c28ebb02e claw released on main after PR #1041 (GZDEV-258 11552 items 1-4) retry of the row-28 release after the x64 flake rerun
