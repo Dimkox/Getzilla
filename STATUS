@@ -637,3 +637,4 @@
 2026-12-20T16:46Z cycle 0 1bc5c28f3e230df887b8a66050dcf70d30a05
 2026-12-20T16:46Z cycle 0 1bc5c28f3e230df887b8a66050dcf70cd5d30a05 row23 PR#1035: reviews+CI running, Claude asked; queue 6/6, rows 24-28 armed
 2026-12-20T16:56Z cycle 0 PR#1035 CI linux0+Claude pending; sec-expanded red=known #881 non-required; rows 24-28 armed
+2026-12-20T16:57Z merged 0 #1023 Factory PR #1035 MERGED 04141499 2026-12-20T16:56:48Z; issue closed, label factory removed
