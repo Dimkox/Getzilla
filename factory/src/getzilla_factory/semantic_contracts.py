@@ -226,7 +226,7 @@ class SemanticSubjectV1(JsonContract):
             data["requirements"], "requirements", RequirementRefV1.from_dict, allow_empty=False
         )
         risk = data["risk_level"]
-        if risk not in RISK_LEVELS - {"none"}:
+        if not isinstance(risk, str) or risk not in RISK_LEVELS - {"none"}:
             raise ContractError("risk_level")
         diff_lines = _integer(data["diff_lines"], "diff_lines", 0, 1_000_000)
         diff_limit = _integer(data["diff_limit"], "diff_limit", 1, 1_000_000)
