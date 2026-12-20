@@ -507,3 +507,4 @@
 2026-12-20T07:11Z issue 0 #1014 landing_media: an unhashable error value of the pdf worker escapes extract_pdf_text as a bare TypeError
 2026-12-20T07:12Z backlog 0 #1014 media-worker-error-unhashable; row18 armed waits row17; 6/6 issues
 2026-12-20T07:17Z cycle 0 a3771ec95e01582371362d671a471914b6e3d520 row13 #1003 runs (worker-age wait); rows14-18 armed; 6/6 issues; factory DB clean
+2026-12-20T07:17Z label 0 #1003 factory issue from backlog (NUL byte in the source repository path of the landing artifact source)
