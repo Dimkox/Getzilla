@@ -414,3 +414,4 @@
 2026-12-20T01:15Z check 0 PR#998 row6: PR998(991) chain started 01:14Z; 990 waits worker; rows 7-12 armed; slots 6/6
 2026-12-20T01:28Z pr 0 PR#998 07894a35 Factory by issue #991: repair round 2 for issue #991
 2026-12-20T01:28Z review 0 PR#998 07894a35cb39bb6c0d471721a82b934b142f8ba4
+2026-12-20T01:29Z fix 0 07894a35cb39bb6c0d471721a82b934b142f8ba4 PR#998 r2: roots before target (Med), indent (Low); chain 01:28Z
