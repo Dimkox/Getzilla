@@ -513,3 +513,4 @@
 2026-12-20T07:31Z pr 0 PR#1015 12d109df Factory by issue #1003: Factory by issue #1003: a NUL byte in the source repository path escapes ExactGitLandingArtifactSource as a bare ValueError
 2026-12-20T07:31Z review 0 PR#1015 12d109df9529fca5f98ad25efd86343038ffc8a2
 2026-12-20T07:39Z backlog 0 a3771ec95e01582371362d671a471914b6e3d520 ready/ clean: dups #999/#1000 to done/; provider-nul rejected (module RED)
+2026-12-20T07:47Z label 0 #1009 factory issue from backlog (NUL byte in the source repository path of the landing renderer workspace)
