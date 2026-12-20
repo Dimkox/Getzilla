@@ -559,3 +559,4 @@
 2026-12-20T11:10Z checks 0 PR#1021 sec-exp same known #881/#1002 fail (checker exit 1, no output) as PR#1020; non-blocking; chain waits linux-core-tests(3)
 2026-12-20T11:23Z rerun 0 main 3e4cfa95 attempt 2 of the failed jobs:tests/test_economics_protected_reader.py (unstable)
 2026-12-20T11:31Z issue 0 #1023 semantic_repair: an unhashable expected_risk_level escapes SemanticRepairRequestV1.from_dict as a bare TypeError
+2026-12-20T11:32Z cycle 0 3e4cfa950fdf16fb76f88656b2659ac627a97652 row23 #1023 armed (sudo 11924), pipeline 6/6; PR#1021 chain waits linux-core-tests
