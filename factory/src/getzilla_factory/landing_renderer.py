@@ -361,7 +361,7 @@ class ExactGitLandingWorkspace:
             raise LandingRenderError("source_path")
         self._source = source.resolve()
         scratch = Path(scratch_root) if scratch_root else None
-        if scratch is not None and "\\x00" in str(scratch):
+        if scratch is not None and "\x00" in str(scratch):
             raise LandingRenderError("scratch_root")
         self._scratch_root = scratch.resolve() if scratch else None
         self._observer = workspace_observer

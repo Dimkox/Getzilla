@@ -424,7 +424,7 @@ class SourceRepositoryNulTests(unittest.TestCase):
 class ScratchRootNulTests(unittest.TestCase):
     def test_nul_in_scratch_root_is_refused_with_contract_error(self):
         try:
-            ExactGitLandingWorkspace(Path("/source"), scratch_root=Path("/scratch\\x00root"))
+            ExactGitLandingWorkspace(Path("/source"), scratch_root=Path("/scratch\x00root"))
         except LandingRenderError:
             pass
         except Exception:
