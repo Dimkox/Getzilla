@@ -482,3 +482,5 @@
 2026-12-20T05:30Z pr 0 PR#1008 b977cf5d Factory by issue #999: Factory by issue #999: an unsupported compression method in word/document.xml escapes DOCX extraction as a bare NotImplementedError
 2026-12-20T05:30Z review 0 PR#1008 b977cf5d497bea49d3a5cfdd824ee8fd4d53a9e6
 2026-12-20T05:32Z cycle 0 PR#1008 row11: worker took #999 after retry, PR#1008 open, chain running
+2026-12-20T05:38Z issue 0 #1009 landing_renderer: a NUL byte in the source repository path escapes ExactGitLandingWorkspace as a bare ValueError
+2026-12-20T05:38Z backlog 0 #1009 renderer-source-nul from ready/; projection OK on main c7948b6f; row14 (zc-row14) armed waits row13; row11 chain reviews PR#1008
