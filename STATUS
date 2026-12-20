@@ -619,3 +619,4 @@
 2026-12-20T15:37Z close 0 #1018 PR#1028 merged 14:47Z; rows 22-26 alive, chain 1030 waits CI
 2026-12-20T15:41Z pr 0 PR#1032 d729491d Factory by issue #1022: Factory by issue #1022: an unhashable media_kind or media_type escapes PrivateLandingBlobStore.accept as a bare TypeError
 2026-12-20T15:41Z review 0 PR#1032 d729491d2ebace71ee31c412c6cb655f3d709b5e
+2026-12-20T15:44Z close 0 PR#1030 #1019 closed, merged 15:34Z, main 91175ad8; row22 PR#1032 in review
