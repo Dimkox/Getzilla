@@ -21,23 +21,15 @@ class ContractError(ValueError):
         self.code = code
 
 
-_MAX_CANONICAL_DEPTH = 100
-
-
-def _canonical(value: Any, depth: int = 0) -> Any:
-    if depth > _MAX_CANONICAL_DEPTH:
-        raise ContractError("invalid_value", "value is nested too deeply")
+def _canonical(value: Any) -> Any:
     if isinstance(value, datetime):
         return value.astimezone(timezone.utc).isoformat().replace("+00:00", "Z")
     if hasattr(value, "__dataclass_fields__"):
-        return _canonical(
-            {field: getattr(value, field) for field in value.__dataclass_fields__},
-            depth + 1,
-        )
+        return _canonical(asdict(value))
     if isinstance(value, dict):
-        return {key: _canonical(item, depth + 1) for key, item in sorted(value.items())}
+        return {key: _canonical(item) for key, item in sorted(value.items())}
     if isinstance(value, (list, tuple)):
-        return [_canonical(item, depth + 1) for item in value]
+        return [_canonical(item) for item in value]
     return value
 
 
@@ -46,6 +38,8 @@ def canonical_json(value: Any) -> bytes:
         return json.dumps(_canonical(value), sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
     except UnicodeEncodeError:
         raise ContractError("invalid_value", "document contains a string that cannot be encoded as UTF-8") from None
+    except RecursionError:
+        raise ContractError("invalid_value", "value is nested too deeply") from None
 
 
 def canonical_digest(value: Any) -> str:
