@@ -586,3 +586,4 @@
 2026-12-20T13:29Z intake 1 #1018 hand start 13:29Z no result line in the journal
 2026-12-20T13:39Z cycle 1 7391b24357b1cddbb01ff537ad0f4525a9a4a8c5 row20 deadlock: push-run shard failed again after one rerun (completed:failure)
 2026-12-20T13:39Z issue 0 #1026 landing_contracts: an unhashable decision value escapes LandingEvaluationV1.from_facts as a bare TypeError
+2026-12-20T13:40Z issue 0 #1027 defect record (no label): flaky tree_digest ENOENT race, blocks release path
