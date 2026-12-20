@@ -658,3 +658,4 @@
 2026-12-20T18:28Z cycle 0 18d7525d15c1fd28270c80dd875fca410cee9f93 #1029 refused (writer nested RED class); closed, retry #1039; rows 26-30 go on
 2026-12-20T18:30Z label 0 #1031 factory issue from backlog (unhashable finish_reason value at the SSE decoder boundary)
 2026-12-20T18:31Z intake 0 #1031 hand start 18:31Z {"rejected": 0, "skipped": 3, "submitted": 1}
+2026-12-20T18:35Z cycle 0 18d7525d15c1fd28270c80dd875fca410cee9f93 row31 armed for #1039 (retry of #1029); row26 runs, rows 27-30 queued
