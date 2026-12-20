@@ -415,3 +415,4 @@
 2026-12-20T01:28Z pr 0 PR#998 07894a35 Factory by issue #991: repair round 2 for issue #991
 2026-12-20T01:28Z review 0 PR#998 07894a35cb39bb6c0d471721a82b934b142f8ba4
 2026-12-20T01:29Z fix 0 07894a35cb39bb6c0d471721a82b934b142f8ba4 PR#998 r2: roots before target (Med), indent (Low); chain 01:28Z
+2026-12-20T01:40Z backlog 0 74e3e0996743a22510919551a395d4a5dc74fbba retry of #990 ready: worker accepted entry; body+proof+projection OK
