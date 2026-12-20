@@ -709,3 +709,4 @@
 2026-12-20T21:53Z label 0 #1038 factory issue from backlog (unhashable kind value at the landing section contract boundary)
 2026-12-20T21:54Z intake 0 #1038 hand start 21:54Z {"rejected": 0, "skipped": 3, "submitted": 1}
 2026-12-20T21:59Z refused 0 #1045 #1038 worker invalid_edits run 00441198; retry #1045 same test; row33 armed
+2026-12-20T22:01Z label 0 #1039 factory issue from backlog (unhashable human_decision value at the shadow outcome contract boundary)
