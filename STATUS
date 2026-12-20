@@ -399,3 +399,6 @@
 2026-12-20T00:22Z review 0 PR#994 01205e3de4c401e74efa3ca0d46660ee54b3ce95
 2026-12-20T00:27Z backlog 0 74e3e0996743a22510919551a395d4a5dc74fbba landing-renderer source NUL body+proof+projection ready; issue when slot frees
 2026-12-20T00:42Z backlog 0 PR#994 retry of #988 ready: standalone class, proof+projection OK; PR#994 unmergeable (closed suite), defect #995
+2026-12-20T00:52Z reject 0 #986 worker model_writer_usage_unavailable: no completed model call, run 5da3a367 00:11Z; retry #996
+2026-12-20T00:52Z issue 0 #996 contracts: deeply nested value in canonical_json (retry of 986, same test verbatim)
+2026-12-20T00:52Z row 0 74e3e0996743a22510919551a395d4a5dc74fbba zc-row9 armed: waits row8 done, then row 996 (retry 986, single, contracts); sudo line GZDEV-258 11890
