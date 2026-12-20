@@ -669,3 +669,4 @@
 2026-12-20T19:14Z cycle 0 d2fc6bd31411f47265f5445eff525173358c61c4 c1849 release report filed in GZDEV-258 (11953); row27 #1033 auto-start; rows 28-31 queued; queue 6/6
 2026-12-20T19:16Z cycle 0 d2fc6bd31411f47265f5445eff525173358c61c4 monitoring: row27 #1033 runs since 19:13Z, rows 28-31 armed, no chains/PR, queue 6/6
 2026-12-20T19:22Z label 0 #1033 factory issue from backlog (unhashable decision at the semantic verdict boundary)
+2026-12-20T19:23Z intake 0 #1033 hand start 19:23Z {"rejected": 0, "skipped": 3, "submitted": 1}
