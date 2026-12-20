@@ -142,7 +142,7 @@ def extract_pdf_text(payload: bytes) -> str:
         raise LandingMediaError("pdf_decoder_protocol") from None
     if set(document) == {"schema_version", "error"} and document["schema_version"] == 1:
         reason = document["error"]
-        if reason in _PDF_WORKER_ERRORS:
+        if type(reason) is str and reason in _PDF_WORKER_ERRORS:
             raise LandingMediaError(reason)
     if set(document) != {"schema_version", "text"} or document["schema_version"] != 1:
         raise LandingMediaError("pdf_decoder_protocol")
