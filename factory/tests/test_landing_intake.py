@@ -387,5 +387,42 @@ class QuarantineRootNulTests(unittest.TestCase):
             raise AssertionError("PrivateLandingBlobStore did not raise")
 
 
+class MediaTypeValueTests(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.store = PrivateLandingBlobStore(
+            Path(self.temp.name) / "quarantine",
+            repository_root=Path(__file__).resolve().parents[2],
+            clock=lambda: NOW,
+        )
+
+    def tearDown(self):
+        self.temp.cleanup()
+
+    def test_unhashable_media_values_are_refused_with_contract_error(self):
+        for kind, media_type in (([], "text/plain"), ({}, "text/plain"), ("text", []), ("text", {})):
+            try:
+                self.store.accept(
+                    job_id="job-1",
+                    tenant_id="tenant-1",
+                    repository_id=REPOSITORY_ID,
+                    exact_base_sha=BASE_SHA,
+                    exact_base_tree=BASE_TREE,
+                    site_id="therealaidarkfactory.online",
+                    media_kind=kind,
+                    media_type=media_type,
+                    chunks=[b"Build with evidence"],
+                    received_at=NOW,
+                    expires_at=NOW + timedelta(hours=24),
+                )
+            except LandingContractError as exc:
+                self.assertEqual(exc.code, "media_type")
+            except Exception:
+                # No chained context: the printed failure starts with the frame of this test method.
+                raise AssertionError("accept did not raise LandingContractError") from None
+            else:
+                raise AssertionError("accept did not raise")
+
+
 if __name__ == "__main__":
     unittest.main()

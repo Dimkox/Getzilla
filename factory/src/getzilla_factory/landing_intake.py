@@ -138,7 +138,12 @@ class PrivateLandingBlobStore:
         expires_at: datetime,
         expected_source: LandingInputV1 | None = None,
     ) -> tuple[LandingInputV1, bool]:
-        if media_kind not in MEDIA_TYPES or media_type not in MEDIA_TYPES[media_kind]:
+        if (
+            not isinstance(media_kind, str)
+            or not isinstance(media_type, str)
+            or media_kind not in MEDIA_TYPES
+            or media_type not in MEDIA_TYPES[media_kind]
+        ):
             raise LandingContractError("media_type")
         self._sweep_expired(self._now())
         key = (tenant_id, repository_id, job_id)
