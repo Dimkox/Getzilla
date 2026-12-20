@@ -452,5 +452,18 @@ class MediaTypeValueTests(unittest.TestCase):
             else:
                 raise AssertionError("from_facts did not raise")
 
+class EvaluationDecisionValueTests(unittest.TestCase):
+    def test_unhashable_decision_is_refused_with_contract_error(self):
+        for changes in ({"decision": []}, {"decision": {}}):
+            try:
+                LandingEvaluationV1.from_facts(evaluation_facts(**changes))
+            except LandingContractError as exc:
+                self.assertEqual(exc.code, "evaluation_decision")
+            except Exception:
+                # No chained context: the printed failure starts with the frame of this method.
+                raise AssertionError("from_facts did not raise LandingContractError") from None
+            else:
+                raise AssertionError("from_facts did not raise")
+
 if __name__ == "__main__":
     unittest.main()
