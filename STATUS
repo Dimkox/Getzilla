@@ -700,3 +700,4 @@
 2026-12-20T21:07Z check 0 94d26ddf4e9cbdf7583a34292f31276c28ebb02e row29 alive; worker active; 1037 done; PR factory/1037-* ~21:15Z
 2026-12-20T21:10Z pr 0 PR#1044 26efd20f Factory by issue #1037: Factory by issue #1037: an unhashable decision escapes RepairLifecycleResult.from_dict as a bare TypeError
 2026-12-20T21:10Z review 0 PR#1044 26efd20fcf2cc280c106236d3e2b9c6dba197f39
+2026-12-20T21:16Z check 0 26efd20fcf2cc280c106236d3e2b9c6dba197f39 row29: reviews PASS, CI running, no failures; chain+green watchers alive
