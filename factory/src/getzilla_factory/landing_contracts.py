@@ -609,7 +609,7 @@ class LandingEvaluationV1(_LandingRecord):
         if data["schema_version"] != 1:
             raise LandingContractError("unsupported_version", "landing_evaluation")
         decision = data["decision"]
-        if decision not in {"pass", "repair", "needs_human"}:
+        if not isinstance(decision, str) or decision not in {"pass", "repair", "needs_human"}:
             raise LandingContractError("evaluation_decision")
         reasons = _sorted_unique(data["reason_codes"], "reason_codes", lambda item: _identifier(item, "reason_code"), maximum=32)
         requirements = _sorted_unique(data["requirement_digests"], "requirement_digests", lambda item: _hex(item, "requirement_digest", HEX64), maximum=32)
