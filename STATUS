@@ -402,3 +402,4 @@
 2026-12-20T00:52Z reject 0 #986 worker model_writer_usage_unavailable: no completed model call, run 5da3a367 00:11Z; retry #996
 2026-12-20T00:52Z issue 0 #996 contracts: deeply nested value in canonical_json (retry of 986, same test verbatim)
 2026-12-20T00:52Z row 0 74e3e0996743a22510919551a395d4a5dc74fbba zc-row9 armed: waits row8 done, then row 996 (retry 986, single, contracts); sudo line GZDEV-258 11890
+2026-12-20T00:55Z label 0 #990 factory issue from backlog (unsupported compression method in docx normalizer)
