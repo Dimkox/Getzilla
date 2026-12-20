@@ -349,7 +349,6 @@ class SurrogateValueTests(unittest.TestCase):
             raise AssertionError("canonical_digest did not raise")
 
 
-
 class DeepNestingTests(unittest.TestCase):
     def test_deeply_nested_value_is_refused_with_contract_error(self):
         document = valid_intake()
@@ -357,6 +356,21 @@ class DeepNestingTests(unittest.TestCase):
         for _ in range(3000):
             deep = [deep]
         document["request_id"] = deep
+        try:
+            canonical_digest(document)
+        except ContractError:
+            pass
+        except Exception:
+            # No chained context: the printed failure starts with the frame of this method.
+            raise AssertionError("canonical_digest did not raise ContractError") from None
+        else:
+            raise AssertionError("canonical_digest did not raise")
+
+
+class BytesValueTests(unittest.TestCase):
+    def test_bytes_field_value_is_refused_with_contract_error(self):
+        document = valid_intake()
+        document["request_id"] = b"v"
         try:
             canonical_digest(document)
         except ContractError:

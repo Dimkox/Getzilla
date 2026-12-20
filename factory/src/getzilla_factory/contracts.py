@@ -40,6 +40,8 @@ def canonical_json(value: Any) -> bytes:
         raise ContractError("invalid_value", "document contains a string that cannot be encoded as UTF-8") from None
     except RecursionError:
         raise ContractError("invalid_value", "value is nested too deeply") from None
+    except TypeError:
+        raise ContractError("invalid_value", "document contains a value that is not JSON serializable") from None
 
 
 def canonical_digest(value: Any) -> str:
