@@ -494,3 +494,4 @@
 2026-12-20T06:10Z backlog 0 #1011 publication-config-state-root-nul from ready/; row16 (zc-row16) armed waits row15; rows12-15 armed, row11 finishing
 2026-12-20T06:22Z issue 0 #1012 landing_host_config: a NUL byte in a landing host path escapes as a bare ValueError
 2026-12-20T06:22Z backlog 0 #1012 landing-host-config-path-nul from ready/; row17 (zc-row17) armed waits row16; rows12-16 armed, row11 releasing
+2026-12-20T06:23Z deploy 0 ffb4742b35267bece622292092279ad9d7f4db7d claw released on main after PR #1008 (GZDEV-258 11552 items 1-4) release of main after 1008
