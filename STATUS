@@ -689,3 +689,4 @@
 2026-12-20T20:14Z issue 0 #1043 semantic_contracts: an unhashable risk_level value escapes SemanticSubjectV1.from_dict as a bare TypeError
 2026-12-20T20:15Z arm 0 #1043 row32 armed (zc-row32 waits row31 marker); issue #1043 no label, queue 6/6
 2026-12-20T20:18Z merged 0 #1034 Factory PR #1042 MERGED 94d26ddf 2026-12-20T20:17:40Z; issue closed, label factory removed
+2026-12-20T20:27Z backlog 0 94d26ddf4e9cbdf7583a34292f31276c28ebb02e 2 ready candidates stale on main (PR#1040, PR#1036) -> rejected; ready/ empty
