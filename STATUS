@@ -575,3 +575,5 @@
 2026-12-20T12:33Z cycle 0 591ce9622491e2c2d57bb88992e97376c78148ab row19 #1017 waits worker age then label+intake; rows 20-23 armed
 2026-12-20T12:41Z label 0 #1017 factory issue from backlog (unhashable media value of the landing input contract)
 2026-12-20T12:42Z intake 0 #1017 hand start 12:42Z {"rejected": 0, "skipped": 3, "submitted": 1}
+2026-12-20T12:58Z pr 0 PR#1025 8d436b29 Factory by issue #1017: Factory by issue #1017: an unhashable media_kind or media_type escapes LandingInputV1.from_facts as a bare TypeError
+2026-12-20T12:58Z review 0 PR#1025 8d436b299a616ebf23251c7f643d11a7a96ff5ea
