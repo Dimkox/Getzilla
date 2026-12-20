@@ -592,3 +592,5 @@
 2026-12-20T14:07Z intake 0 #1018 hand start 14:07Z {"rejected": 0, "skipped": 3, "submitted": 1}
 2026-12-20T14:08Z cycle 0 7391b24357b1cddbb01ff537ad0f4525a9a4a8c5 row20 deadlock broken: flake rerun, release c1356-mkom7eu, intake #1018 submitted 1
 2026-12-20T14:13Z cycle 0 7391b24357b1cddbb01ff537ad0f4525a9a4a8c5 row24 #1026 armed (unit zc-row24, GZDEV-258 11931, waits row23); row20 #1018: worker passed 14:08Z, gz-publish PR next
+2026-12-20T14:19Z pr 0 PR#1028 8199f126 Factory by issue #1018: Factory by issue #1018: a NUL byte in the scratch root path escapes ExactGitLandingWorkspace as a bare ValueError
+2026-12-20T14:19Z review 0 PR#1028 8199f12652fa46e3fb68a689e99eca71b6e22f38
