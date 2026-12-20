@@ -484,3 +484,4 @@
 2026-12-20T05:32Z cycle 0 PR#1008 row11: worker took #999 after retry, PR#1008 open, chain running
 2026-12-20T05:38Z issue 0 #1009 landing_renderer: a NUL byte in the source repository path escapes ExactGitLandingWorkspace as a bare ValueError
 2026-12-20T05:38Z backlog 0 #1009 renderer-source-nul from ready/; projection OK on main c7948b6f; row14 (zc-row14) armed waits row13; row11 chain reviews PR#1008
+2026-12-20T05:44Z rerun 0 PR#1008 b977cf5d attempt 2 of the failed jobs:tests/test_economics_protected_reader.py (unstable)
