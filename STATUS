@@ -449,3 +449,5 @@
 2026-12-20T03:40Z check 0 PR#1004 row8 chain+rev alive, CI runs; sec-exp red=#1002 known; rows 9-13 armed; ready x2
 2026-12-20T03:41Z label 0 #996 factory issue from backlog (deep nesting in canonical_json, retry of 986)
 2026-12-20T03:43Z intake 1 #996 hand start 03:43Z {"rejected": 0, "skipped": 3, "submitted": 2}
+2026-12-20T03:48Z pr 0 PR#1005 80f994d6 Factory by issue #996: Factory by issue #996: a deeply nested value escapes canonical_json as a bare RecursionError
+2026-12-20T03:48Z review 0 PR#1005 80f994d6939fb7a0d617a188a385610e8655095e
