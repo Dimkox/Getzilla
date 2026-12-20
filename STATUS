@@ -432,3 +432,4 @@
 2026-12-20T02:28Z backlog 0 c0263ce8010d46bd59057089523d274b54fe3d30 artifact-source-nul ready body proved; 2 bodies wait slot; rows 7-12 armed
 2026-12-20T02:36Z pr 0 PR#1001 d8be98e9 Factory by issue #992: Factory by issue #992: a lone surrogate in a string value escapes canonical_json as a bare UnicodeEncodeError
 2026-12-20T02:36Z review 0 PR#1001 d8be98e9d6f531634f644cfc4ffca02e18c79d32
+2026-12-20T02:41Z backlog 0 c0263ce8010d46bd59057089523d274b54fe3d30 sqlite-state-nul ready body proved; 3 bodies wait slot; rows 7-12 armed
