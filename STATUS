@@ -442,3 +442,4 @@
 2026-12-20T03:23Z issue 0 #1003 landing_artifact: a NUL byte in the source repository path escapes ExactGitLandingArtifactSource as a bare ValueError
 2026-12-20T03:23Z backlog 0 #1003 artifact-source-nul from ready/; 6 pipeline issues open rows 8-13; row7 release c0308 waits CI
 2026-12-20T03:29Z check 0 fd24f266d62d012debebe3804220f01e22930513 row8(993) running 03:22Z; row7 release c0308 exit 0; rows 9-13 armed; slots 6/6
+2026-12-20T03:32Z label 0 #993 factory issue from backlog (bytes field value in canonical_json, retry of 984)
