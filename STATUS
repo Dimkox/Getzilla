@@ -458,3 +458,5 @@
 2026-12-20T03:55Z fix 0 ba39b676c192a2d4b2808f302f735b27425cbd95 PR#1004 r2: TypeError caught only from json.dumps (Med); chain 03:54Z
 2026-12-20T03:59Z pr 0 PR#1006 ca66d02c Factory by issue #997: Factory by issue #997: a NUL byte in the snapshot destination escapes as a bare ValueError
 2026-12-20T03:59Z review 0 PR#1006 ca66d02c19cfafddb96ddb77935c5a01793a53b2
+2026-12-20T04:01Z pr 0 PR#1005 41abb026 Factory by issue #996: repair round 2 for issue #996
+2026-12-20T04:01Z review 0 PR#1005 41abb026f9ef6753d9d0b6d007164342906c402c
