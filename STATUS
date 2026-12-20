@@ -686,3 +686,4 @@
 2026-12-20T19:52Z cycle 0 39f14a96db1112f443842ec2beaae0049f11580c row28 alive: PR#1042 chain at internal review, CI running; rows 29-31 armed
 2026-12-20T20:06Z backlog 0 5c74bc38cbae87a8fbd4ad8e88248dbebeb3be6f ready/semantic-risk-level-unhashable: RED+GREEN proof, PROJECTION OK (module free)
 2026-12-20T20:06Z rerun 0 PR#1042 39f14a96 attempt 2 of the failed jobs:tests/test_optional_mcp.py (unstable)
+2026-12-20T20:14Z issue 0 #1043 semantic_contracts: an unhashable risk_level value escapes SemanticSubjectV1.from_dict as a bare TypeError
