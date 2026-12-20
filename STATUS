@@ -469,3 +469,4 @@
 2026-12-20T04:25Z review 0 PR#1005 083deb25f208c50359876ca0ca2660084a1bc948
 2026-12-20T04:25Z fix 0 083deb25f208c50359876ca0ca2660084a1bc948 PR#1005 r4: merged main into branch (conflict with #1004), chain restarted
 2026-12-20T04:31Z merged 0 #997 Factory PR #1006 MERGED 1ac33061 2026-12-20T04:30:40Z; issue closed, label factory removed
+2026-12-20T04:31Z merged 0 #993 Factory PR #1004 MERGED f6bffcf0 2026-12-20T04:09:06Z; issue closed, label factory removed
