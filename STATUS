@@ -404,3 +404,4 @@
 2026-12-20T00:52Z row 0 74e3e0996743a22510919551a395d4a5dc74fbba zc-row9 armed: waits row8 done, then row 996 (retry 986, single, contracts); sudo line GZDEV-258 11890
 2026-12-20T00:55Z label 0 #990 factory issue from backlog (unsupported compression method in docx normalizer)
 2026-12-20T00:55Z label 0 #991 factory issue from backlog (non-string state root in publication config)
+2026-12-20T00:57Z issue 0 #997 landing_backup: a NUL byte in the snapshot destination escapes as a bare ValueError
