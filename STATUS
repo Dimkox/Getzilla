@@ -487,3 +487,4 @@
 2026-12-20T05:44Z rerun 0 PR#1008 b977cf5d attempt 2 of the failed jobs:tests/test_economics_protected_reader.py (unstable)
 2026-12-20T05:49Z issue 0 #1010 landing_sqlite_store: a NUL byte in the state root escapes SQLiteLandingJobStore as a bare ValueError
 2026-12-20T05:50Z backlog 0 #1010 sqlite-state-root-nul from ready/; projection OK on main c7948b6f; row15 (zc-row15) armed waits row14; row11 chain reruns CI (unstable)
+2026-12-20T05:56Z merged 0 #999 Factory PR #1008 MERGED ffb4742b 2026-12-20T05:56:01Z; issue closed, label factory removed
