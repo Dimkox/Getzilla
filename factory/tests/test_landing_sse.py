@@ -334,5 +334,19 @@ class QwenOmniStreamDecoderTests(unittest.TestCase):
                 self.assertEqual(b"split stream", chunked.finish().stdout)
 
 
+class FinishReasonValueTests(unittest.TestCase):
+    def test_unhashable_finish_reason_is_refused_with_provider_error(self):
+        for bad in ([], {}):
+            decoder = QwenOmniStreamDecoder(profile())
+            try:
+                decoder.feed(frame(finish=bad) + b"\n\n")
+            except LandingProviderError as exc:
+                self.assertEqual(str(exc), "executor_sse_delta")
+            except Exception:
+                # No chained context: the printed failure starts with the frame of this method.
+                raise AssertionError("feed did not raise LandingProviderError") from None
+            else:
+                raise AssertionError("feed did not raise")
+
 if __name__ == "__main__":
     unittest.main()
