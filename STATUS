@@ -631,3 +631,5 @@
 2026-12-20T16:24Z cycle 0 178996fb7d0fd163a3bf2431b79d21f6e0024a98 row22 done: release c1557 exit 0 (GZDEV-258 11942); row23 #1023 auto, queue 6/6
 2026-12-20T16:29Z label 0 #1023 factory issue from backlog (unhashable expected_risk_level at the semantic repair request contract boundary)
 2026-12-20T16:30Z intake 0 #1023 hand start 16:30Z {"rejected": 0, "skipped": 3, "submitted": 1}
+2026-12-20T16:43Z pr 0 PR#1035 1bc5c28f Factory by issue #1023: Factory by issue #1023: an unhashable expected_risk_level escapes SemanticRepairRequestV1.from_dict as a bare TypeError
+2026-12-20T16:43Z review 0 PR#1035 1bc5c28f3e230df887b8a66050dcf70cd5d30a05
