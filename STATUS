@@ -579,3 +579,4 @@
 2026-12-20T12:58Z review 0 PR#1025 8d436b299a616ebf23251c7f643d11a7a96ff5ea
 2026-12-20T12:58Z cycle 0 PR#1025 row19 #1017: worker passed, PR#1025 published, chain started, CI running
 2026-12-20T13:01Z cycle 0 PR#1025 row19 waits linux+windows and internal reviews; security-expanded=#881 known
+2026-12-20T13:14Z cycle 0 PR#1025 backlog consumed: 8 ready items = issues #1011-#1023, archived; row19 waits CI
