@@ -421,5 +421,18 @@ class SurrogateCommandKeyTests(unittest.TestCase):
             finally:
                 store.close()
 
+class StateRootNulTests(unittest.TestCase):
+    def test_nul_in_state_root_is_refused_with_service_error(self):
+        try:
+            SQLiteLandingJobStore(Path("/state\x00root"), repository_root=Path(__file__).resolve().parents[2])
+        except LandingServiceError:
+            pass
+        except Exception:
+            # No chained context: the printed failure starts with the frame of this test method.
+            raise AssertionError("SQLiteLandingJobStore did not raise LandingServiceError") from None
+        else:
+            raise AssertionError("SQLiteLandingJobStore did not raise")
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -605,6 +605,8 @@ def _acquire_writer(root: Path) -> int:
 
 
 def _private_root(root: Path, repository_root: Path) -> Path:
+    if "\x00" in str(root):
+        raise LandingServiceError("store_path", 500, "landing store path must not contain a NUL byte")
     if not root.is_absolute():
         raise LandingServiceError("store_path", 500, "landing store path must be absolute")
     repository = repository_root.resolve(strict=True)
