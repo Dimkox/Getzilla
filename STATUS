@@ -606,3 +606,4 @@
 2026-12-20T14:57Z issue 0 #1031 landing_sse: an unhashable finish_reason value escapes QwenOmniStreamDecoder as a bare TypeError
 2026-12-20T14:57Z cycle 0 81f359bd6a44450fe1273fbddba0cb10bb0f36c7 row26 #1031 armed (zc-row26, GZDEV-258 11935, waits row25); queue 1022,1023,1026,1029,1031
 2026-12-20T15:01Z label 0 #1022 factory issue from backlog (unhashable media_kind or media_type at the landing intake quarantine boundary)
+2026-12-20T15:01Z intake 1 #1022 hand start 15:01Z no result line in the journal
