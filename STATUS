@@ -735,3 +735,4 @@
 2026-12-20T23:40Z rerun 0 main 10a59c36 attempt 3 of the failed jobs:tests/test_economics_protected_reader.py tests/tes (unstable)
 2026-12-20T23:42Z issue 0 #1051 brokers: an unhashable role value escapes ProposalBroker note acceptance as a bare TypeError
 2026-12-20T23:42Z arm 0 #1051 row37 armed (zc-row37 waits row36 marker); issue #1051 no label, queue 6/6
+2026-12-20T23:50Z check 0 10a59c362d9c51a565dc74fe00aa9e9dd8bb244e rerun3 linux-tests(2) running; sec-exp red #881 known; rows 33-37 wait markers
