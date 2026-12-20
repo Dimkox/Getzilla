@@ -473,3 +473,4 @@
 2026-12-20T04:32Z fix 0 f6bffcf0d5d0b6a37a61c62ff4ba70271b196e58 #993: row8 died pre-merge; issue closed+label removed (zc_merged)
 2026-12-20T04:41Z merged 0 #996 Factory PR #1005 MERGED c7948b6f 2026-12-20T04:36:59Z; issue closed, label factory removed
 2026-12-20T04:45Z deploy 0 1ac33061e72608a309b66cf7ad67255ab5706e78 claw released on main after PR #1006 (GZDEV-258 11552 items 1-4) release of main after 1006
+2026-12-20T04:50Z cycle 0 PR#1007 row11 #999 PR open CI pending; rows12/13 armed; factory cycle autonomous
