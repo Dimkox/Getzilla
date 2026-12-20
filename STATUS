@@ -497,3 +497,4 @@
 2026-12-20T06:23Z deploy 0 ffb4742b35267bece622292092279ad9d7f4db7d claw released on main after PR #1008 (GZDEV-258 11552 items 1-4) release of main after 1008
 2026-12-20T06:34Z label 0 #1000 factory issue from backlog (NUL byte in the landing intake quarantine root)
 2026-12-20T06:35Z intake 0 #1000 hand start 06:35Z {"rejected": 0, "skipped": 3, "submitted": 1}
+2026-12-20T06:35Z cycle 0 ffb4742b35267bece622292092279ad9d7f4db7d row12 #1000 intake submitted 1; rows13-17 armed; 6/6 issues; ready/ empty
