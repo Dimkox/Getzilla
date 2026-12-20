@@ -582,3 +582,4 @@
 2026-12-20T13:14Z cycle 0 PR#1025 backlog consumed: 8 ready items = issues #1011-#1023, archived; row19 waits CI
 2026-12-20T13:16Z merged 0 #1017 Factory PR #1025 MERGED 7391b243 2026-12-20T13:15:37Z; issue closed, label factory removed
 2026-12-20T13:26Z backlog 0 7391b24357b1cddbb01ff537ad0f4525a9a4a8c5 ready: landing-evaluation-decision-unhashable, RED+GREEN proven on main
+2026-12-20T13:29Z label 0 #1018 factory issue from backlog (NUL byte in the scratch root of the exact landing workspace)
