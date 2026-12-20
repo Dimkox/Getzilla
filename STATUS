@@ -481,3 +481,4 @@
 2026-12-20T05:19Z intake 0 #999 hand start 05:19Z {"rejected": 0, "skipped": 3, "submitted": 1}
 2026-12-20T05:30Z pr 0 PR#1008 b977cf5d Factory by issue #999: Factory by issue #999: an unsupported compression method in word/document.xml escapes DOCX extraction as a bare NotImplementedError
 2026-12-20T05:30Z review 0 PR#1008 b977cf5d497bea49d3a5cfdd824ee8fd4d53a9e6
+2026-12-20T05:32Z cycle 0 PR#1008 row11: worker took #999 after retry, PR#1008 open, chain running
