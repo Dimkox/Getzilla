@@ -633,3 +633,4 @@
 2026-12-20T16:30Z intake 0 #1023 hand start 16:30Z {"rejected": 0, "skipped": 3, "submitted": 1}
 2026-12-20T16:43Z pr 0 PR#1035 1bc5c28f Factory by issue #1023: Factory by issue #1023: an unhashable expected_risk_level escapes SemanticRepairRequestV1.from_dict as a bare TypeError
 2026-12-20T16:43Z review 0 PR#1035 1bc5c28f3e230df887b8a66050dcf70cd5d30a05
+2026-12-20T16:43Z cycle 0 1bc5c28f3e230df887b8a66050dcf70cd5d30a05 row23: worker made PR#1035 for #1023 after intake; chain+release auto
