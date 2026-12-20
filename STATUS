@@ -574,3 +574,4 @@
 2026-12-20T12:31Z cycle 0 591ce9622491e2c2d57bb88992e97376c78148ab row18 done deploy c1213-fg59zvm; report sent GZDEV-258; row19 #1017 started; rows 20-23 armed
 2026-12-20T12:33Z cycle 0 591ce9622491e2c2d57bb88992e97376c78148ab row19 #1017 waits worker age then label+intake; rows 20-23 armed
 2026-12-20T12:41Z label 0 #1017 factory issue from backlog (unhashable media value of the landing input contract)
+2026-12-20T12:42Z intake 0 #1017 hand start 12:42Z {"rejected": 0, "skipped": 3, "submitted": 1}
