@@ -647,3 +647,4 @@
 2026-12-20T17:24Z review 0 PR#1036 6606df97f6f63402db4dfa2320e7f7d7fefca408
 2026-12-20T17:26Z cycle 0 6606df97f6f63402db4dfa2320e7f7d7fefca408 row24 PR#1036: chain alive, internal reviews + CI running, rows 25-30 armed
 2026-12-20T17:36Z merged 0 #1026 Factory PR #1036 MERGED 18d7525d 2026-12-20T17:36:11Z; issue closed, label factory removed
+2026-12-20T17:40Z issue 0 #1037 semantic_repair: an unhashable decision escapes RepairLifecycleResult.from_dict as a bare TypeError
