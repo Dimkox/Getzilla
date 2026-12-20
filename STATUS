@@ -444,3 +444,5 @@
 2026-12-20T03:29Z check 0 fd24f266d62d012debebe3804220f01e22930513 row8(993) running 03:22Z; row7 release c0308 exit 0; rows 9-13 armed; slots 6/6
 2026-12-20T03:32Z label 0 #993 factory issue from backlog (bytes field value in canonical_json, retry of 984)
 2026-12-20T03:33Z intake 0 #993 hand start 03:33Z {"rejected": 0, "skipped": 3, "submitted": 1}
+2026-12-20T03:37Z pr 0 PR#1004 12328821 Factory by issue #993: Factory by issue #993: a bytes field value escapes canonical_json as a bare TypeError
+2026-12-20T03:37Z review 0 PR#1004 12328821fd19841713d2c86e7c5794b604abeac0
