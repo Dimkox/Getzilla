@@ -620,3 +620,4 @@
 2026-12-20T15:41Z pr 0 PR#1032 d729491d Factory by issue #1022: Factory by issue #1022: an unhashable media_kind or media_type escapes PrivateLandingBlobStore.accept as a bare TypeError
 2026-12-20T15:41Z review 0 PR#1032 d729491d2ebace71ee31c412c6cb655f3d709b5e
 2026-12-20T15:44Z close 0 PR#1030 #1019 closed, merged 15:34Z, main 91175ad8; row22 PR#1032 in review
+2026-12-20T15:56Z issue 0 #1033 semantic_contracts: an unhashable decision escapes SemanticVerdictV1.from_dict as a bare TypeError
