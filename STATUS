@@ -544,3 +544,4 @@
 2026-12-20T10:05Z run 0 565353a559507afd6a4cd3263a2f6f1fed1d76fd #1011 writer run 9fa26187 passed; row16 chain on PR#1020 (reviews, CI)
 2026-12-20T10:07Z cycle 0 565353a559507afd6a4cd3263a2f6f1fed1d76fd row16 #1011 chain on PR#1020, 3 reviews running; rows 17-21 wait; 6/6 issues
 2026-12-20T10:19Z merged 0 #1011 Factory PR #1020 MERGED e1bb20cc 2026-12-20T10:19:05Z; issue closed, label factory removed
+2026-12-20T10:20Z checks 0 PR#1020 sec-exp known #881/#1002 not required; Entire Gates = no approvals; non-blocking
