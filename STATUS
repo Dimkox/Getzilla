@@ -392,3 +392,4 @@
 2026-12-19T23:56Z deploy 0 74e3e0996743a22510919551a395d4a5dc74fbba claw released on main after PR #989 (GZDEV-258 11552 items 1-4) release of main after 989
 2026-12-20T00:02Z row 0 74e3e0996743a22510919551a395d4a5dc74fbba zc-row8 armed: waits row7 done, then row 993 (retry 984, single, contracts); sudo line GZDEV-258 11887
 2026-12-20T00:07Z label 0 #986 factory issue from backlog (deep nesting in canonical_json)
+2026-12-20T00:07Z label 0 #988 factory issue from backlog (NUL in landing_backup snapshot destination)
