@@ -515,3 +515,5 @@
 2026-12-20T07:39Z backlog 0 a3771ec95e01582371362d671a471914b6e3d520 ready/ clean: dups #999/#1000 to done/; provider-nul rejected (module RED)
 2026-12-20T07:47Z label 0 #1009 factory issue from backlog (NUL byte in the source repository path of the landing renderer workspace)
 2026-12-20T07:49Z intake 1 #1009 hand start 07:49Z {"rejected": 0, "skipped": 3, "submitted": 2}
+2026-12-20T08:02Z pr 0 PR#1016 6ef8601f Factory by issue #1009: Factory by issue #1009: a NUL byte in the source repository path escapes ExactGitLandingWorkspace as a bare ValueError
+2026-12-20T08:02Z review 0 PR#1016 6ef8601f4466ed14484b886853acdb994fc99387
