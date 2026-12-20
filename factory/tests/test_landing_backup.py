@@ -395,5 +395,28 @@ class PrivateFilePathTests(unittest.TestCase):
             raise AssertionError("read_private_file did not raise")
 
 
+class NullDestinationSnapshotTests(HostFixture):
+    def setUp(self):
+        super().setUp()
+        control = tempfile.TemporaryDirectory(prefix="landing-backup-control-")
+        self.addCleanup(control.cleanup)
+        self.data["control_repository"] = control.name
+        self.write_config()
+        self.reopen_store().close()
+        self.config = load_host_config(self.config_path)
+        self.snapshot = self.root / "snapshot"
+
+    def test_null_byte_in_destination_is_refused_with_backup_error(self):
+        destination = Path(str(self.snapshot) + "\0suffix")
+        try:
+            landing_backup.create_snapshot(self.config, destination)
+        except landing_backup.BackupError:
+            pass
+        except Exception:
+            # No chained context: the printed failure starts with the frame of this test method.
+            raise AssertionError("a NUL byte in the destination did not raise BackupError") from None
+        else:
+            raise AssertionError("a NUL byte in the destination was accepted")
+
 if __name__ == "__main__":
     unittest.main()
