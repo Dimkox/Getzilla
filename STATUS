@@ -717,3 +717,4 @@
 2026-12-20T22:19Z issue 0 #1047 protocol: an unhashable protocol_version value escapes EventStreamParser as a bare TypeError
 2026-12-20T22:20Z arm 0 #1047 row34 armed (zc-row34 waits row33 marker); issue #1047 no label, queue 5/6
 2026-12-20T22:25Z merged 0 #1039 Factory PR #1046 MERGED 4be6f63b 2026-12-20T22:25:37Z; issue closed, label factory removed
+2026-12-20T22:30Z check 0 4be6f63b033914a49b38c4f1a927050b8bea2445 ряд 31 релиз после PR#1046; ряды 32-34 вооружены; ready/1047 -> created
