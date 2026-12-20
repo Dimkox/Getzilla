@@ -716,3 +716,4 @@
 2026-12-20T22:16Z backlog 0 770b27cffd823301ec230d87937f358060617da7 protocol_version lens: RED+GREEN+PROJECTION OK on main, one item in ready/
 2026-12-20T22:19Z issue 0 #1047 protocol: an unhashable protocol_version value escapes EventStreamParser as a bare TypeError
 2026-12-20T22:20Z arm 0 #1047 row34 armed (zc-row34 waits row33 marker); issue #1047 no label, queue 5/6
+2026-12-20T22:25Z merged 0 #1039 Factory PR #1046 MERGED 4be6f63b 2026-12-20T22:25:37Z; issue closed, label factory removed
