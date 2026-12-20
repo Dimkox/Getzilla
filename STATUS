@@ -550,3 +550,5 @@
 2026-12-20T10:41Z backlog 0 e1bb20cc6e2bf358cef5263f61b01e72f2faae54 stale ready renderer+artifact NUL fixed by PR#1015/1016; moved to rejected
 2026-12-20T10:44Z label 0 #1012 factory issue from backlog (NUL byte in a landing host config path)
 2026-12-20T10:45Z intake 0 #1012 hand start 10:45Z {"rejected": 0, "skipped": 3, "submitted": 1}
+2026-12-20T10:56Z pr 0 PR#1021 0a300d66 Factory by issue #1012: Factory by issue #1012: a NUL byte in a landing host path escapes as a bare ValueError
+2026-12-20T10:56Z review 0 PR#1021 0a300d664713723405406924794626cec439da37
