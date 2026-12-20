@@ -523,3 +523,4 @@
 2026-12-20T08:19Z ci 0 PR#1015 12d109df9529fca5f98ad25efd86343038ffc8a2 waits Claude; linux+windows green; sec-exp=#1002 sig; Entire Gates not required
 2026-12-20T08:28Z ci 0 PR#1016 6ef8601f4466ed14484b886853acdb994fc99387 sec-exp=#881 sig prepare/package-artifacts; not required; waits linux+Claude
 2026-12-20T08:33Z merged 0 #1009 Factory PR #1016 MERGED a9873438 2026-12-20T08:32:55Z; issue closed, label factory removed
+2026-12-20T08:37Z report 0 a98734387529403a8de6c8b57c8d5729261e2a51 GZDEV-258 c11912: row14 #1009 merged PR#1016; release c0654 runs; rows 15-20 queued
