@@ -595,3 +595,4 @@
 2026-12-20T14:19Z pr 0 PR#1028 8199f126 Factory by issue #1018: Factory by issue #1018: a NUL byte in the scratch root path escapes ExactGitLandingWorkspace as a bare ValueError
 2026-12-20T14:19Z review 0 PR#1028 8199f12652fa46e3fb68a689e99eca71b6e22f38
 2026-12-20T14:24Z issue 0 #1029 shadow_contracts: an unhashable human_decision value escapes ShadowOutcomeV1.from_dict as a bare TypeError
+2026-12-20T14:24Z label 0 #1019 factory retry of closed 1010 (NUL byte in the state root of the landing sqlite store, worker refusal invalid_edits)
