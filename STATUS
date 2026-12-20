@@ -467,3 +467,4 @@
 2026-12-20T04:18Z rerun 0 PR#1006 ca66d02c attempt 2 of the failed jobs:tests/test_optional_mcp.py (unstable)
 2026-12-20T04:25Z pr 0 PR#1005 083deb25 Factory by issue #996: repair round 4: merged main into the branch after #1004 touched the same files; canonical_json keeps both RecursionError and TypeError cl
 2026-12-20T04:25Z review 0 PR#1005 083deb25f208c50359876ca0ca2660084a1bc948
+2026-12-20T04:25Z fix 0 083deb25f208c50359876ca0ca2660084a1bc948 PR#1005 r4: merged main into branch (conflict with #1004), chain restarted
