@@ -539,3 +539,5 @@
 2026-12-20T09:33Z intake 1 #1011 hand start 09:33Z no result line in the journal
 2026-12-20T09:40Z deploy 0 519a156ae4518d9c70398372e94f240aae799fc0 claw released on main after PR #1015 (GZDEV-258 11552 items 1-4) release of main after PR #1015 (hand: row15 refused, no release)
 2026-12-20T09:51Z intake 0 #1011 retry after main release 519a156ae4518d9c70398372e94f240aae799fc0 submitted 1; row16 waits its PR
+2026-12-20T10:04Z pr 0 PR#1020 565353a5 Factory by issue #1011: Factory by issue #1011: a NUL byte in a state root of the publication config escapes as a bare ValueError
+2026-12-20T10:04Z review 0 PR#1020 565353a559507afd6a4cd3263a2f6f1fed1d76fd
