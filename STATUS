@@ -706,3 +706,4 @@
 2026-12-20T21:36Z check 0 770b27cffd823301ec230d87937f358060617da7 row29: release c2126-2n162d8 CI in_progress no failures; rows 30-32 armed, markers waited
 2026-12-20T21:43Z deploy 0 770b27cffd823301ec230d87937f358060617da7 claw released on main after PR #1044 (GZDEV-258 11552 items 1-4) release of main after 1044
 2026-12-20T21:48Z check 0 770b27cffd823301ec230d87937f358060617da7 row30 active on #1038 after release; rows 31-32 wait markers; backlog empty
+2026-12-20T21:53Z label 0 #1038 factory issue from backlog (unhashable kind value at the landing section contract boundary)
