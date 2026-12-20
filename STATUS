@@ -588,3 +588,4 @@
 2026-12-20T13:39Z issue 0 #1026 landing_contracts: an unhashable decision value escapes LandingEvaluationV1.from_facts as a bare TypeError
 2026-12-20T13:40Z issue 0 #1027 defect record (no label): flaky tree_digest ENOENT race, blocks release path
 2026-12-20T13:44Z cycle 0 7391b24357b1cddbb01ff537ad0f4525a9a4a8c5 correction of 13:39Z: rerun WAS accepted (attempt 2), the poll read a stale state; zc-row20fix v2 waits for green
+2026-12-20T13:56Z deploy 0 7391b24357b1cddbb01ff537ad0f4525a9a4a8c5 claw released on main after PR ##1025 (GZDEV-258 11552 items 1-4) release of main after the flake rerun (row 20 / #1018 deadlock, co
