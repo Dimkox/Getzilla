@@ -139,7 +139,7 @@ class ExactGitLandingArtifactSource:
 
     def __init__(self, source_repository: Path) -> None:
         source = Path(source_repository)
-        if not source.is_absolute():
+        if not source.is_absolute() or "\x00" in str(source):
             raise LandingArtifactError("source_path")
         self._source = source.resolve()
         git = shutil.which("git")

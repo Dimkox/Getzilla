@@ -324,5 +324,18 @@ class OutputPathTests(unittest.TestCase):
             raise AssertionError("_private_output_directory did not raise")
 
 
+class SourceRepositoryNulTests(unittest.TestCase):
+    def test_nul_in_source_repository_is_refused_with_contract_error(self):
+        try:
+            ExactGitLandingArtifactSource(Path("/src\x00repository"))
+        except LandingArtifactError:
+            pass
+        except Exception:
+            # No chained context: the printed failure starts with the frame of this test method.
+            raise AssertionError("ExactGitLandingArtifactSource did not raise LandingArtifactError") from None
+        else:
+            raise AssertionError("ExactGitLandingArtifactSource did not raise")
+
+
 if __name__ == "__main__":
     unittest.main()
