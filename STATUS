@@ -713,3 +713,4 @@
 2026-12-20T22:02Z intake 0 #1039 hand start 22:02Z {"rejected": 0, "skipped": 3, "submitted": 1}
 2026-12-20T22:12Z pr 0 PR#1046 abf494f6 Factory by issue #1039: Factory by issue #1039: an unhashable human_decision value escapes ShadowOutcomeV1.from_dict as a bare TypeError
 2026-12-20T22:12Z review 0 PR#1046 abf494f67818bb62dd20cc39417fe857d3179b5f
+2026-12-20T22:16Z backlog 0 770b27cffd823301ec230d87937f358060617da7 protocol_version lens: RED+GREEN+PROJECTION OK on main, one item in ready/
