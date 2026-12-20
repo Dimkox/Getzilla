@@ -179,5 +179,34 @@ class RequestRiskValueTests(unittest.TestCase):
             else:
                 raise AssertionError("from_dict did not raise")
 
+class LifecycleDecisionValueTests(unittest.TestCase):
+    def test_unhashable_lifecycle_decision_is_refused_with_contract_error(self):
+        from getzilla_factory.contracts import ContractError
+        from getzilla_factory.semantic_repair import RepairLifecycleResult
+
+        result = {
+            "decision": "needs_human",
+            "reason": None,
+            "subject_digest": None,
+            "verdict_digest": None,
+            "cycle": 1,
+            "directive_digest": None,
+            "directive": None,
+            "child_proposal_digest": None,
+            "child_proposal": None,
+            "escalation_digest": None,
+            "escalation": None,
+        }
+        for value in ([], {}):
+            try:
+                RepairLifecycleResult.from_dict(dict(result, decision=value))
+            except ContractError as exc:
+                self.assertEqual(exc.code, "repair_lifecycle_decision")
+            except Exception:
+                # No chained context: the printed failure starts with the frame of this test method.
+                raise AssertionError("from_dict did not raise ContractError") from None
+            else:
+                raise AssertionError("from_dict did not raise")
+
 if __name__ == "__main__":
     unittest.main()
