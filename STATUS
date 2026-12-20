@@ -696,3 +696,4 @@
 2026-12-20T20:49Z deploy 0 94d26ddf4e9cbdf7583a34292f31276c28ebb02e claw released on main after PR #1041 (GZDEV-258 11552 items 1-4) retry of the row-28 release after the x64 flake rerun
 2026-12-20T20:50Z arm 0 94d26ddf4e9cbdf7583a34292f31276c28ebb02e zc-relfix29 unit: release main (PR 1041 1042) after green linux+windows, then intake retry 1037; row29 waits its PR
 2026-12-20T21:01Z intake 0 #1037 hand start 21:01Z {"rejected": 0, "skipped": 3, "submitted": 1}
+2026-12-20T21:01Z verify 0 94d26ddf4e9cbdf7583a34292f31276c28ebb02e relfix29 done: intake 1037 ok, task leased; row29 waits PR factory/1037-*
