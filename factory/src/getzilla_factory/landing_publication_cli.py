@@ -33,6 +33,9 @@ def _config(path, control_root):
         target = PublicationTargetV1(**data["target"])
     except (TypeError, ValueError):
         raise PublicationError("publication_target") from None
+    for key in ("publication_state_root", "landing_state_root"):
+        if not isinstance(data[key], str):
+            raise PublicationError("publication_config")
     roots = [Path(data[key]) for key in ("publication_state_root", "landing_state_root")]
     roots.extend((Path(target.root), control_root))
     if any(not path.is_absolute() or path.anchor == "//" or ".." in path.parts for path in roots):
