@@ -548,3 +548,4 @@
 2026-12-20T10:28Z cycle 0 e1bb20cc6e2bf358cef5263f61b01e72f2faae54 row16 release c1019-2d6r0lb waits green CI 50612533212; rows 17-21 armed
 2026-12-20T10:34Z deploy 0 e1bb20cc6e2bf358cef5263f61b01e72f2faae54 claw released on main after PR #1020 (GZDEV-258 11552 items 1-4) release of main after 1020
 2026-12-20T10:41Z backlog 0 e1bb20cc6e2bf358cef5263f61b01e72f2faae54 stale ready renderer+artifact NUL fixed by PR#1015/1016; moved to rejected
+2026-12-20T10:44Z label 0 #1012 factory issue from backlog (NUL byte in a landing host config path)
