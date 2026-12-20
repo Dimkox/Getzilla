@@ -526,3 +526,5 @@
 2026-12-20T08:37Z report 0 a98734387529403a8de6c8b57c8d5729261e2a51 GZDEV-258 c11912: row14 #1009 merged PR#1016; release c0654 runs; rows 15-20 queued
 2026-12-20T08:50Z deploy 0 a98734387529403a8de6c8b57c8d5729261e2a51 claw released on main after PR #1016 (GZDEV-258 11552 items 1-4) release of main after 1016
 2026-12-20T08:51Z issue 0 #1017 landing_contracts: an unhashable media_kind or media_type escapes LandingInputV1.from_facts as a bare TypeError
+2026-12-20T08:54Z release 0 a98734387529403a8de6c8b57c8d5729261e2a51 c0833-agst7rt exit 0 08:50:28Z; row14 done; row15 #1010 auto-start
+2026-12-20T08:54Z backlog 0 #1017 landing_contracts unhashable media value; row19 armed waits row18; 6/6 issues
