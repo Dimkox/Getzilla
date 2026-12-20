@@ -415,7 +415,8 @@ class SemanticVerdictV1(JsonContract):
         _closed(data, fields)
         if data["schema_version"] != 1:
             raise ContractError("unsupported_version", "semantic_verdict")
-        if data["decision"] not in {"pass", "repair", "needs_human"}:
+        decision = data["decision"]
+        if not isinstance(decision, str) or decision not in {"pass", "repair", "needs_human"}:
             raise ContractError("semantic_decision")
         if data["decision_source"] != "deterministic_adjudicator":
             raise ContractError("decision_source")
