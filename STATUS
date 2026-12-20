@@ -447,3 +447,4 @@
 2026-12-20T03:37Z pr 0 PR#1004 12328821 Factory by issue #993: Factory by issue #993: a bytes field value escapes canonical_json as a bare TypeError
 2026-12-20T03:37Z review 0 PR#1004 12328821fd19841713d2c86e7c5794b604abeac0
 2026-12-20T03:40Z check 0 PR#1004 row8 chain+rev alive, CI runs; sec-exp red=#1002 known; rows 9-13 armed; ready x2
+2026-12-20T03:41Z label 0 #996 factory issue from backlog (deep nesting in canonical_json, retry of 986)
