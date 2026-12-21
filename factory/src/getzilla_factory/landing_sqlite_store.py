@@ -172,6 +172,8 @@ class SQLiteLandingJobStore:
                 self._connection.execute('ROLLBACK')
             if not isinstance(error, Exception):
                 raise
+            if isinstance(error, LandingServiceError):
+                raise
             raise LandingServiceError('store_observation_unavailable', 503, 'landing observation unavailable') from None
         finally:
             try:
@@ -603,6 +605,8 @@ def _acquire_writer(root: Path) -> int:
 
 
 def _private_root(root: Path, repository_root: Path) -> Path:
+    if "\x00" in str(root):
+        raise LandingServiceError("store_path", 500, "landing store path must not contain a NUL byte")
     if not root.is_absolute():
         raise LandingServiceError("store_path", 500, "landing store path must be absolute")
     repository = repository_root.resolve(strict=True)
@@ -834,10 +838,15 @@ def _validate_command(command_key: str, request_digest: str) -> None:
     if (
         not isinstance(command_key, str)
         or not command_key
-        or len(command_key.encode("utf-8")) > 128
         or not isinstance(request_digest, str)
         or not HEX64.fullmatch(request_digest)
     ):
+        raise LandingServiceError("idempotency", 422, "landing idempotency invalid")
+    try:
+        encoded_key = command_key.encode("utf-8")
+    except UnicodeEncodeError:
+        raise LandingServiceError("idempotency", 422, "landing idempotency invalid") from None
+    if len(encoded_key) > 128:
         raise LandingServiceError("idempotency", 422, "landing idempotency invalid")
 
 

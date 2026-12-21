@@ -23,10 +23,13 @@ flowchart LR
   node_23f89cd7152cc030["NODE-FACTORY-WORKSPACE-BROKER | local_component | local factory operators"]
   node_8b8a8cd21b180532["NODE-GITHUB | external_system | GitHub"]
   node_23677f8757246623["NODE-GOVERNANCE-VALIDATOR | local_component | repository engineering"]
+  node_dec25250781a0dbc["NODE-GZ-AUTOMERGE | local_component | repository engineering"]
+  node_6dfe9a9327a8f8c0["NODE-GZ-PUBLISH | local_component | repository engineering"]
   node_e4e37173e410ad23["NODE-HUMAN-APPROVAL | actor | human security approvers"]
   node_a02e5f5306abe637["NODE-ISOLATED-ACCEPTANCE | local_component | repository engineering"]
   node_29363a281e26c870["NODE-ISOLATED-DOCKER | local_component | ephemeral local or GitHub Actions runner; never production"]
   node_1c3a10ba26a8e80d["NODE-ISOLATED-RUNNER | runner | Trust CI operators"]
+  node_35089d2976855ec9["NODE-JIRA | external_system | Atlassian"]
   node_81fcab772d947882["NODE-LIVE-COMPONENT-OBSERVER | local_component | local component test operators"]
   node_15647433e781e546["NODE-LIVE-DISPOSABLE-POSTGRES | datastore | local component test operators"]
   node_052b9b5f7c4415eb["NODE-LOCAL-CI-ADMISSION | local_component | repository engineering"]
@@ -34,6 +37,7 @@ flowchart LR
   node_3703dbb382efdb0f["NODE-LOCAL-DEMO-TEST-CLIENT | local_component | repository engineering"]
   node_9f1df3a916fb955a["NODE-LOCAL-DEMO-UI | local_component | repository engineering"]
   node_fdafbab352587936["NODE-LOCAL-ENTIRE-ADAPTER | local_component | repository engineering"]
+  node_ba2277142f2a83ea["NODE-LOCAL-FACTORY-INTAKE | local_component | local factory operators"]
   node_770cf3a1783e8525["NODE-LOCAL-ROUTE-POLICY | local_component | repository engineering"]
   node_d3130d35cc27975a["NODE-LOCAL-SECURITY-BUNDLE | local_component | repository engineering; local validation only, no App, DB or mandatory observer"]
   node_99bef979b5a89963["NODE-LOCAL-SUPPLY-CHAIN-UPDATER | local_component | repository engineering"]
@@ -90,6 +94,9 @@ flowchart LR
   node_93915052ae8a2e67 -->|"EDGE-FACTORY-API-LANDING-DOGFOOD | control | python_import"| node_340c6123d4df34df
   node_379217d10ea012c3 -->|"EDGE-FACTORY-AUTONOMY-SHADOW-HANDOFF | dependency | python_import"| node_c3bf47ff1c652923
   node_a6c166e55f8e1784 -->|"EDGE-FACTORY-CONTROL-EXECUTION-CORE | dependency | python_import"| node_0a087cfaed95a8ad
+  node_a6c166e55f8e1784 -->|"EDGE-FACTORY-CONTROL-GZ-PUBLISH | data_flow | filesystem"| node_6dfe9a9327a8f8c0
+  node_a6c166e55f8e1784 -->|"EDGE-FACTORY-CONTROL-LOCAL-INTAKE | dependency | local_subprocess"| node_ba2277142f2a83ea
+  node_a6c166e55f8e1784 -->|"EDGE-FACTORY-CONTROL-MODEL-PROXY-UDS | control | unix_http"| node_a6c166e55f8e1784
   node_a6c166e55f8e1784 -->|"EDGE-FACTORY-CONTROL-POSTGRES | data_flow | postgresql"| node_a77de286f8308fd4
   node_a6c166e55f8e1784 -->|"EDGE-FACTORY-CONTROL-PROPOSAL-BROKER | control | python_call"| node_21b552fdfa11f1c2
   node_a6c166e55f8e1784 -->|"EDGE-FACTORY-CONTROL-WORKSPACE | control | filesystem"| node_23f89cd7152cc030
@@ -104,6 +111,12 @@ flowchart LR
   node_23f89cd7152cc030 -->|"EDGE-FACTORY-WORKSPACE-CONTROL | data_flow | filesystem"| node_a6c166e55f8e1784
   node_8b8a8cd21b180532 -->|"EDGE-GITHUB-TRUST-CI-API | data_flow | https"| node_d0e570b2fbe52f98
   node_23677f8757246623 -->|"EDGE-GOVERNANCE-VALIDATOR-LOCAL-VERIFIER | data_flow | filesystem"| node_23bed8fcbfc79861
+  node_dec25250781a0dbc -->|"EDGE-GZ-AUTOMERGE-GITHUB | data_flow | https"| node_8b8a8cd21b180532
+  node_dec25250781a0dbc -->|"EDGE-GZ-AUTOMERGE-JIRA | data_flow | https"| node_35089d2976855ec9
+  node_6dfe9a9327a8f8c0 -->|"EDGE-GZ-PUBLISH-FACTORY-CONTROL | dependency | python_import"| node_a6c166e55f8e1784
+  node_6dfe9a9327a8f8c0 -->|"EDGE-GZ-PUBLISH-GITHUB | data_flow | https"| node_8b8a8cd21b180532
+  node_6dfe9a9327a8f8c0 -->|"EDGE-GZ-PUBLISH-GZ-AUTOMERGE | dependency | python_import"| node_dec25250781a0dbc
+  node_6dfe9a9327a8f8c0 -->|"EDGE-GZ-PUBLISH-JIRA | data_flow | https"| node_35089d2976855ec9
   node_e4e37173e410ad23 -->|"EDGE-HUMAN-TRUST-CI-API | data_flow | https"| node_d0e570b2fbe52f98
   node_c34615bfcff3f67f -->|"EDGE-IMAGE-BUILD-HTTP-INPUTS | dependency | http"| node_ff513e24cb7ef2d8
   node_c34615bfcff3f67f -->|"EDGE-IMAGE-BUILD-HTTPS-INPUTS | dependency | https"| node_ff513e24cb7ef2d8
@@ -115,6 +128,7 @@ flowchart LR
   node_47745d4c55496199 -->|"EDGE-LOCAL-CI-GITHUB-VISIBILITY | dependency | https"| node_8b8a8cd21b180532
   node_770cf3a1783e8525 -->|"EDGE-LOCAL-CURRENT-ARTIFACT-REVALIDATION | dependency | python_call"| node_99bef979b5a89963
   node_23bed8fcbfc79861 -->|"EDGE-LOCAL-EXPLICIT-DESIGN-PREVIEW | dependency | python_call"| node_11778b266a5a56fd
+  node_ba2277142f2a83ea -->|"EDGE-LOCAL-FACTORY-INTAKE-GITHUB | dependency | https"| node_8b8a8cd21b180532
   node_99bef979b5a89963 -->|"EDGE-LOCAL-SUPPLY-CHAIN-FETCH | dependency | https"| node_ff513e24cb7ef2d8
   node_23bed8fcbfc79861 -->|"EDGE-LOCAL-VERIFIER-SEO-LAB | control | tcp"| node_d4421144c1dd4abe
   node_99c8497c4eb3c986 -->|"EDGE-OPTIONAL-GET-GITHUB | data_flow | https"| node_8b8a8cd21b180532

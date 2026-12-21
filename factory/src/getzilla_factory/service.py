@@ -1,7 +1,8 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import datetime, timezone
+import hashlib
 from typing import Iterable
 
 from .brokers import ProposalBroker
@@ -64,6 +65,13 @@ class ResultAdmissionNotFound(LookupError):
 
 REPAIR_CHILD_BROKER_ACTOR_KIND = "repair_broker"
 REPAIR_CHILD_BROKER_ACTOR_ID = "semantic-repair-child-broker"
+
+_CLAW_LAB_REPOSITORY = "dimkox/getzilla"
+_CLAW_LAB_EXCEPTION_EXPIRY = datetime(2026, 12, 22, 20, 54, tzinfo=timezone.utc)
+_GITHUB_ADMISSION_CONTEXT = frozenset({
+    "contract_version", "repository_id", "route_id", "change_id", "exact_base_sha",
+    "spec_digest", "architecture", "governance", "policy_digest", "limits",
+})
 
 
 @dataclass(frozen=True)
@@ -215,6 +223,57 @@ class FactoryService:
             intake, actor, now, correlation_id=correlation_id
         )
 
+    def run_claw_lab_github_intake(
+        self, poller, *, actor: Actor, prepare, observe, clock, stop, interval_seconds: int,
+        authorize=None,
+    ) -> None:
+        """Compose owner-intake on Factory. The store still verifies the registered exception."""
+        from .github_intake import GitHubIssuePoller
+
+        if type(poller) is not GitHubIssuePoller or poller.repository != _CLAW_LAB_REPOSITORY:
+            raise AuthorizationError("claw lab intake requires the owner repository feed")
+        if not poller.anonymous_public:
+            raise AuthorizationError("claw lab intake requires anonymous sandbox transport")
+        self._require(actor, "task:submit")
+        if not any(repository.lower() == _CLAW_LAB_REPOSITORY for repository in actor.repositories):
+            raise AuthorizationError("claw lab intake actor lacks repository access")
+        self.store.require_claw_lab_database()
+
+        def checked_clock():
+            at = clock()
+            if at.utcoffset() is None or at >= _CLAW_LAB_EXCEPTION_EXPIRY:
+                raise AuthorizationError("claw lab intake exception unavailable")
+            return at
+
+        def complete_context(context):
+            if authorize is not None:
+                authorize()
+            payload = dict(context)
+            if payload.keys() != _GITHUB_ADMISSION_CONTEXT:
+                raise ContractError("github_intake_context", "trusted context does not match the closed contract")
+            repository = payload["repository_id"]
+            if not isinstance(repository, str) or repository.lower() != _CLAW_LAB_REPOSITORY:
+                raise AuthorizationError("claw lab intake context must target the owner repository")
+            self._require(actor, "task:submit", repository)
+            payload["m0_authority"] = {
+                "bootstrap_exception": "claw-lab-dev",
+                "issuer": "Dimkox",
+                "scope": "Dimkox/Getzilla:claw-lab",
+                "expires_at": _CLAW_LAB_EXCEPTION_EXPIRY.isoformat(),
+            }
+            return payload
+
+        class Delivery:
+            # The poller calls only this capability under the admission lock, after checking the pin.
+            def intake(_, intake, *, actor, now):
+                if authorize is not None and authorize() != actor:
+                    raise AuthorizationError("claw lab operator changed")
+                self.intake(intake, actor=actor, now=checked_clock())
+
+        poller.run(Delivery(), actor=actor, prepare=prepare, observe=observe,
+                   clock=checked_clock, stop=stop, interval_seconds=interval_seconds,
+                   complete_context=complete_context)
+
     def get_task(self, task_id: str, *, actor: Actor):
         self._require(actor, "task:read")
         task = self.store.get_task(task_id)
@@ -260,6 +319,27 @@ class FactoryService:
         record = build_semantic_subject(**material, validation_inputs=inputs)
         return self.semantic_store.publish_subject(
             material, record, idempotency_key=idempotency_key
+        )
+
+    def semantic_candidate(
+        self, task_id: str, workspace_result_digest: str, *, actor: Actor
+    ):
+        """Read the finalized execution material with coordinator authority.
+
+        The stale-revision decision of the verification runner precedes
+        publication, so the read carries the same authorization as the
+        publication it precedes: the semantic:publish scope, a coordinator
+        operator actor and the task repository binding. Nothing is written.
+        """
+        self._require(actor, "semantic:publish")
+        if actor.kind != "operator":
+            raise AuthorizationError("semantic publication requires coordinator actor")
+        task = self.store.get_task(task_id)
+        self._require(actor, "semantic:publish", task.repository_id)
+        if self.semantic_store is None:
+            raise AuthorizationError("semantic coordinator capability unavailable")
+        return self.semantic_store.execution_material(
+            task_id, workspace_result_digest
         )
 
     def get_semantic_subject(
@@ -564,6 +644,16 @@ class FactoryService:
         if self.execution_registry is None:
             raise ExecutionContractError("provider_ineligible")
         selected = self.execution_registry.resolve(selected, role=role.value)
+        from . import packet_client, packet_scope
+        packet_writer = selected.provider.adapter_id == packet_client.CLIENT
+        if packet_writer and type(getattr(self.store, "workflow_boundary", None)) is not packet_scope.PacketBoundary:
+            raise packet_scope.WorkflowRejected("packet-workflow-required")
+        if packet_writer and (workflow_candidate is None or not packet_scope.NODE_KEY.fullmatch(workflow_candidate.node_key)
+                              or selected.capability_policy.allowed_paths or role is not RunRole.WRITER
+                              or selected.prompt_template_digest != packet_scope.TEMPLATE_DIGEST
+                              or selected.provider.model_id != packet_client.MODEL
+                              or repositories != ("Dimkox/Getzilla",)):
+            raise ExecutionContractError("packet_workflow_required")
         lease_key = (
             canonical_digest({"command": idempotency_key, "phase": "execution_lease"})
             if idempotency_key is not None
@@ -589,6 +679,11 @@ class FactoryService:
                 {"workflow_candidate": workflow_candidate} if workflow_candidate is not None else {}
             ))
             selected_data = selected.to_dict()
+            if packet_writer:
+                context = self.workflow_context(grant, actor=actor)
+                issue = packet_scope.bind(material, workflow_candidate, grant, context)
+                selected_data["capability_policy"]["allowed_paths"] = sorted(issue.plan.files)
+                selected_data["prompt_template_digest"] = hashlib.sha256(packet_scope.prompt(issue).encode()).hexdigest()
             packet = TaskPacketV1.from_dict(
                 {
                     "contract_version": 1,
@@ -609,7 +704,7 @@ class FactoryService:
                         "architecture_digest": material["architecture_digest"],
                         "governance_digest": material["governance_digest"],
                         "policy_digest": material["policy_digest"],
-                        "prompt_template_digest": selected.prompt_template_digest,
+                        "prompt_template_digest": selected_data["prompt_template_digest"],
                         "role_definition_digest": selected.role_definition_digest,
                         "tool_policy_digest": selected.tool_policy_digest,
                         "output_schema_digest": selected.output_schema_digest,
@@ -645,6 +740,7 @@ class FactoryService:
             failure = (
                 FailureClass.VALIDATION
                 if isinstance(exc, (ExecutionContractError, KeyError, TypeError, ValueError))
+                and not isinstance(exc, packet_scope.PacketBusy)
                 else FailureClass.DATABASE_UNAVAILABLE
             )
             cleanup_key = canonical_digest({

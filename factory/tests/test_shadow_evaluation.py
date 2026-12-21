@@ -328,5 +328,20 @@ class ShadowEvaluationTests(unittest.TestCase):
                 ShadowOutcomeV1.from_dict(payload)
 
 
+class HumanDecisionValueTests(unittest.TestCase):
+    def test_unhashable_human_decision_is_refused_with_contract_error(self):
+        for changes in ({"human_decision": []}, {"human_decision": {}}):
+            payload = outcome_payload("outcome-01")
+            payload.update(changes)
+            try:
+                ShadowOutcomeV1.from_dict(payload)
+            except ContractError as exc:
+                self.assertEqual(str(exc), "invalid_contract: human_decision")
+            except Exception:
+                # No chained context: the printed failure starts with the frame of this method.
+                raise AssertionError("from_dict did not raise ContractError") from None
+            else:
+                raise AssertionError("from_dict did not raise")
+
 if __name__ == "__main__":
     unittest.main()

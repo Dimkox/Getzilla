@@ -920,6 +920,29 @@ class CoreWorkerAllocationTests(unittest.TestCase):
             self.assertEqual([item.status for item in checks], ['fail', 'fail'])
             runner.assert_not_called()
 
+    def _assert_timeout_report(self, setting, expected_seconds, expected_text):
+        with fixture(workers=0) as root, patch.dict(os.environ, {'GETZILLA_TEST_TIMEOUT': setting}):
+            (root / '.coveragerc').write_text('[run]\nbranch = True\nsource = subject\n')
+            budgets = []
+
+            def controlled_execute(command, _root, environment, **kwargs):
+                if command[3] == 'run':
+                    budgets.append(kwargs.get('timeout'))
+                return python_test_runner.ProcessResult(command, 0)
+
+            with patch.object(python_test_runner, 'execute', side_effect=controlled_execute):
+                checks = {check.name: check for check in verification._core_python_checks(
+                    root, 'pr', False, keep_going=False)}
+            self.assertEqual(budgets, [expected_seconds])
+            self.assertEqual(checks['python-unittest'].details[0].get('test_timeout_seconds'), expected_seconds)
+            self.assertIn(f'test_timeout={expected_text}', checks['python-unittest'].summary)
+
+    def test_report_states_the_effective_budget_from_the_environment(self):
+        self._assert_timeout_report('3600', 3600, '3600s')
+
+    def test_report_states_an_unlimited_budget(self):
+        self._assert_timeout_report('unlimited', None, 'unlimited')
+
     def test_timeout_reports_budget_and_fresh_full_gate_without_retry(self):
         with fixture(workers=0) as root:
             (root / '.coveragerc').write_text('[run]\nbranch = True\nsource = subject\n')
@@ -947,6 +970,7 @@ class CoreWorkerAllocationTests(unittest.TestCase):
             self.assertEqual(checks['python-unittest'].details[0].get('test_timeout_seconds'), 900)
             self.assertEqual(checks['python-unittest'].details[0].get('terminal_state'), 'timeout')
             self.assertIn('GETZILLA_TEST_WORKERS=', checks['python-unittest'].stderr)
+            self.assertIn('test_timeout=900s', checks['python-unittest'].summary)
             self.assertIn('--mode pr', checks['python-unittest'].stderr)
             self.assertIn('fresh', checks['python-unittest'].stderr)
 
@@ -1381,6 +1405,8 @@ class CoverageLayout(unittest.TestCase):
                 self.assertEqual('--confcutdir=.' in command, os.name == 'nt')
 
     def test_measured_core_uses_parallel_coverage_without_xdist_pins(self) -> None:
+        self.enterContext(patch.dict(os.environ))
+        os.environ.pop('GETZILLA_TEST_TIMEOUT', None)  # this test pins the default budget
         with fixture() as root:
             (root / 'subject.py').write_text('value = 42\n')
             sample = root / 'tests/test_sample.py'
@@ -1395,7 +1421,8 @@ class CoverageLayout(unittest.TestCase):
                     raise AssertionError(f'unexpected dependency pin check: {name}')
                 return real_version(name)
 
-            def fake_parallel(_root, _config, data_file, workers, _environment, *, test_files):
+            def fake_parallel(_root, _config, data_file, workers, _environment, *, test_files, timeout):
+                self.assertEqual(timeout, python_test_runner.TIMEOUT)
                 self.assertEqual(workers, 1)
                 self.assertEqual(test_files, ['test_sample.py'])
                 data_file.write_bytes(b'current-run-coverage')

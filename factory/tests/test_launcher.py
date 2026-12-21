@@ -1,3 +1,4 @@
+from contextlib import contextmanager
 from dataclasses import replace
 import hashlib
 import json
@@ -9,11 +10,14 @@ import stat
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import unittest
 from unittest import mock
 from unittest.mock import Mock, call, patch
 from uuid import uuid4
+
+import httpx
 
 from getzilla_factory.contracts import canonical_digest
 from getzilla_factory.execution_contracts import ExecutionSelectionV1, TaskPacketV1
@@ -33,6 +37,7 @@ from getzilla_factory.launcher import (
     validate_writer_boundary,
 )
 from getzilla_factory.local_writer import LocalWriter, LocalWriterResult
+from getzilla_factory.model_proxy import ModelProxy, proxy_lock_path, usage_journal_path
 from getzilla_factory.models import Actor, ExecutionGrant, ExecutionStage
 from getzilla_factory.pricing import PriceTableV1, price_table_digest
 from getzilla_factory.store import StoreError
@@ -41,6 +46,7 @@ from getzilla_factory.workspace import WorkspaceError, WorkspaceHandle, Workspac
 
 from factory.tests.test_execution_contracts import valid_packet
 from factory.tests.test_execution_service import GRANT, selection
+from factory.tests.test_model_proxy import split_response, unix_request
 
 PROMPT = "Add one file below factory/src.\n"
 TASK, RUN = str(uuid4()), str(uuid4())
@@ -135,6 +141,37 @@ class ProfileTests(TemporaryRoot):
             profile.registry.resolve(profile.selection, role="reader")
         reader = profile_data(self.root, allowed_roles=["reader"], writer=None, checks=[])
         self.assertEqual(load_worker_profile(write_profile(self.root, reader)).writer, ())
+
+    def test_loads_a_legacy_v1_local_writer_profile_without_rewriting_it(self):
+        data = profile_data(self.root)
+        path = write_profile(self.root, data)
+        expected = load_worker_profile(path)
+        del data["model"]
+        path = write_profile(self.root, data)
+        original = path.read_bytes()
+
+        profile = load_worker_profile(path)
+
+        self.assertIsNone(profile.model)
+        self.assertEqual(profile.selection.to_dict(), expected.selection.to_dict())
+        self.assertEqual(profile.writer, expected.writer)
+        self.assertEqual(profile.checks, expected.checks)
+        self.assertEqual(path.read_bytes(), original)
+
+    def test_legacy_v1_profile_still_requires_exact_keys_and_the_local_writer_identity(self):
+        data = profile_data(self.root)
+        del data["model"]
+        base = data["selection"]
+        nonlocal_provider = {**base, "provider": {**base["provider"], "provider_id": "codex"}}
+        wrong_adapter = {**base, "provider": {**base["provider"], "adapter_id": "adaptive-factory.codex"}}
+        for candidate, code in (
+            ({**data, "extra": 1}, "worker_profile_invalid"),
+            ({key: value for key, value in data.items() if key != "writer"}, "worker_profile_invalid"),
+            ({**data, "selection": nonlocal_provider}, "model_profile_required"),
+            ({**data, "selection": wrong_adapter}, "provider_not_local_writer"),
+        ):
+            with self.subTest(code=code), self.assertRaisesRegex(LauncherError, f"^{code}$"):
+                load_worker_profile(write_profile(self.root, candidate))
 
     def test_refuses_a_profile_that_is_not_under_custody_or_contradicts_itself(self):
         def refuse(change, code, *, mode=0o600):
@@ -749,9 +786,13 @@ class UnitTemplateTests(unittest.TestCase):
         proxy = (runtime / "getzilla-factory-model-proxy.service.in").read_text(encoding="utf-8")
         worker = (runtime / "getzilla-factory-worker.service.in").read_text(encoding="utf-8")
         self.assertIn("RuntimeDirectory=getzilla-factory-model-proxy\n", proxy)
+        self.assertIn("RuntimeDirectoryPreserve=yes\n", proxy)
         self.assertIn("RuntimeDirectoryMode=0700", proxy)
         self.assertIn("getzilla_factory.model_proxy", proxy)
         self.assertIn("ProtectHome=true", proxy)
+        # The proxy refuses to start without an allow list: the template carries a sample rule,
+        # the operator replaces it with the endpoints of the profile.
+        self.assertIn("--allow 'POST /chat/completions'", proxy)
         # The isolated worker runs bwrap, and bwrap needs NETLINK_ROUTE to set up its sandbox:
         # without AF_NETLINK the worker unit cannot start any confined writer.
         self.assertIn("AF_NETLINK", worker)
@@ -778,6 +819,15 @@ def model_worker_profile_data(root, **changes):
         "model_id": "probe-model",
         "client_command": ["/usr/bin/probe-cli", "--socket", "{model_proxy_socket}"],
         "proxy_socket": str(root / "model-proxy" / "model.sock"),
+        "sandbox_ro_paths": [],
+        "price_table": {
+            "schema_version": 1,
+            "input_usd_micros_per_million": 4_000_000,
+            "output_usd_micros_per_million": 16_000_000,
+            "reasoning_usd_micros_per_million": 8_000_000,
+            "cached_input_usd_micros_per_million": 400_000,
+            "cache_write_usd_micros_per_million": 1_000_000,
+        },
     }
     data.update(changes)
     return data
@@ -831,12 +881,22 @@ class WriterPortTests(TemporaryRoot):
         with self.assertRaisesRegex(LauncherError, "^model_writer_requires_boundary$"):
             launcher.default_writer_port(profile, None)
 
-    def test_the_default_port_refuses_a_model_provider_until_its_usage_has_a_source(self):
+    def test_a_second_worker_on_the_same_proxy_refuses_at_composition(self):
+        # The lock of the proxy is held for the lifetime of the worker: two workers on one proxy
+        # would mix the usage facts of their runs in one window.
         profile = load_worker_profile(write_profile(self.root, model_worker_profile_data(self.root)))
-        # The usage fact of a model run has no source yet (the next PR of T06-3 records it from the
-        # answer of the model): the composition refuses, so the unit of the worker never comes up
-        # and no task is claimed for such a provider.
-        with self.assertRaisesRegex(LauncherError, "^model_writer_usage_unavailable$"):
+        directory = self.root / "model-proxy"
+        directory.mkdir(mode=0o700)
+        listener = socket.socket(socket.AF_UNIX)
+        listener.bind(str(profile.model.proxy_socket))
+        listener.close()
+        # A started proxy also creates its lock file (0600) beside the socket.
+        lock = profile.model.proxy_socket.parent / (profile.model.proxy_socket.name + ".lock")
+        lock.write_bytes(b"")
+        lock.chmod(0o600)
+        held = launcher.default_writer_port(profile, FakeConfine())
+        self.assertIsNotNone(held)
+        with self.assertRaisesRegex(LauncherError, "^model_proxy_in_use$"):
             launcher.default_writer_port(profile, FakeConfine())
 
 
@@ -1123,6 +1183,456 @@ class DispatchPortTests(DispatchFixture, unittest.TestCase):
         self.assertEqual(envelope.outcome, "allow")
 
 
+class ModelUsageTests(TemporaryRoot):
+    """The dispatch prices a model run from the usage journal of the proxy, never with zeros."""
+
+    def setUp(self):
+        super().setUp()
+        init_repository(self.root / "repo")
+        self.profile = load_worker_profile(write_profile(self.root, model_worker_profile_data(self.root)))
+        directory = self.root / "model-proxy"
+        directory.mkdir(mode=0o700)
+        listener = socket.socket(socket.AF_UNIX)
+        listener.bind(str(self.profile.model.proxy_socket))
+        listener.close()
+        # A started proxy also creates its lock file (0600) beside the socket.
+        lock = self.profile.model.proxy_socket.parent / (self.profile.model.proxy_socket.name + ".lock")
+        lock.write_bytes(b"")
+        lock.chmod(0o600)
+        self.runtime = compose_trusted_runtime()
+        self.janitor = WorkspaceJanitor(self.profile.runtime_root, self.runtime.workspace,
+                                        repository=self.profile.repository_root)
+        self.service = Mock()
+        self.service.execution_attempt = Mock(return_value=ATTEMPT)
+        self.service.execution_parent_results = lambda *arguments, **keywords: ()
+        self.admit = Mock()
+        self.renew = Mock(return_value=LEASE)
+        self.journal = usage_journal_path(self.profile.model.proxy_socket)
+        self.journal.write_text('{"kind":"proxy_start"}\n', encoding="utf-8")
+
+    def dispatch(self, *, journal_records=(), during_run=None, verify_live_proxy=False, **changes):
+        # The proxy of the real run appends its usage facts while the writer of this run is its
+        # only caller: the stub of the port records them at the same moment.
+        journal = self.journal
+        fake = FakeWriter(self.profile.repository_root, self.profile.runtime_root, (), ())
+
+        def run(packet, prompt, stop=None, parent_results=()):
+            if during_run is not None:
+                during_run()
+            if journal_records:
+                journal.parent.mkdir(mode=0o700, exist_ok=True)
+                with journal.open("a", encoding="utf-8") as stream:
+                    for record in journal_records:
+                        stream.write(json.dumps(record, sort_keys=True) + "\n")
+            return FakeWriter.run(fake, packet, prompt, stop, parent_results=parent_results)
+
+        fake.run = run
+        port = Mock(return_value=fake)
+        writer = patch("getzilla_factory.launcher.LocalWriter", FakeWriter)
+        writer.start()
+        self.addCleanup(writer.stop)
+        if not verify_live_proxy:
+            live_check = patch.object(launcher, "require_healthy_usage_journal")
+            live_check.start()
+            self.addCleanup(live_check.stop)
+        options = dict(service=self.service, actor=ACTOR, profile=self.profile, runtime=self.runtime,
+                       admit=self.admit, pulse_seconds=60, janitor=self.janitor, confine=FakeConfine(),
+                       writer_port=port)
+        options.update(changes)
+        return LocalWriterDispatch(**options)
+
+    @staticmethod
+    def record(**usage):
+        fact = {"input_tokens": 0, "output_tokens": 0, "reasoning_tokens": 0,
+                "cached_input_tokens": 0, "cache_write_tokens": 0}
+        fact.update(usage)
+        return {"received_at": "2026-12-07T00:00:00+00:00", "method": "POST", "status": 200,
+                "path": "/v1/chat/completions", "usage": fact, "complete": True}
+
+    def usage_commits(self):
+        return [item for item in self.service.method_calls
+                if item[0] == "commit_execution_proposal" and item[2]["event_type"] == "usage.reported"]
+
+    def test_the_usage_proposal_comes_from_the_journal_of_the_proxy(self):
+        from getzilla_factory.pricing import UsageTokens, calculate_cost_usd_micros
+        from getzilla_factory.protocol import PROTOCOL_VERSION_V2
+
+        dispatch = self.dispatch(journal_records=[self.record(
+            input_tokens=11, output_tokens=7, reasoning_tokens=3, cached_input_tokens=5)])
+        dispatch(EXECUTION, PACKET, self.renew)
+        self.assertIsNone(dispatch.last_error)
+        commits = self.usage_commits()
+        self.assertEqual(len(commits), 1)
+        payload = commits[0][2]["payload"]
+        table = self.profile.model.price_table
+        # The tokens are the fact of the proxy; the price table is the one of the operator profile;
+        # the cost itself is derived by the store from the same table.
+        self.assertEqual(payload["provider_call_id"], f"model:{ATTEMPT}")
+        self.assertEqual(payload["price_table_digest"], price_table_digest(table))
+        self.assertEqual(payload["price_table"], table.to_dict())
+        self.assertEqual((payload["input_tokens"], payload["output_tokens"], payload["reasoning_tokens"],
+                          payload["cached_input_tokens"], payload["cache_write_tokens"]), (11, 7, 3, 5, 0))
+        self.assertNotIn("cost_usd_micros", payload)
+        self.assertEqual(commits[0][2]["protocol_version"], PROTOCOL_VERSION_V2)
+        usage_tokens = UsageTokens(11, 7, 3, 5, 0)
+        expected = calculate_cost_usd_micros(usage_tokens, PriceTableV1.from_dict(table.to_dict()),
+                                             price_table_digest(table))
+        self.assertEqual(expected, (11 * 4_000_000 + 7 * 16_000_000 + 3 * 8_000_000
+                                    + 5 * 400_000) // 1_000_000)
+        self.assertGreater(expected, 0)
+        # The proposal and the fact commit in one store transaction: no separate observation call.
+        self.assertNotIn("observe_usage", [item[0] for item in self.service.method_calls])
+        # A repeated run of the same attempt derives the same command key: the store replays it.
+        dispatch(EXECUTION, PACKET, self.renew)
+        commits = self.usage_commits()
+        self.assertEqual(len(commits), 2)
+        self.assertEqual(commits[1][2]["idempotency_key"], commits[0][2]["idempotency_key"])
+        self.assertEqual(commits[1][2]["payload"]["provider_call_id"], f"model:{ATTEMPT}")
+
+    def test_a_run_whose_model_answers_without_usage_is_refused(self):
+        dispatch = self.dispatch()
+        dispatch(EXECUTION, PACKET, self.renew)
+        self.assertEqual(dispatch.last_error, "LauncherError: model_writer_usage_unavailable")
+        self.assertEqual(self.admit.call_args_list, [])
+        self.assertEqual(self.usage_commits(), [])
+        self.assertNotIn("observe_usage", [item[0] for item in self.service.method_calls])
+
+    def test_a_window_with_an_incomplete_record_refuses_the_run(self):
+        complete = self.record(input_tokens=11, output_tokens=7)
+        incomplete = self.record(output_tokens=5)
+        incomplete["complete"] = False
+        dispatch = self.dispatch(journal_records=[complete, incomplete])
+        dispatch(EXECUTION, PACKET, self.renew)
+        # An answer whose usage named no input tokens is an unknown spend: the window refuses as a
+        # whole instead of recording a fabricated zero beside the known tokens.
+        self.assertEqual(dispatch.last_error, "LauncherError: model_writer_usage_unavailable")
+        self.assertEqual(self.usage_commits(), [])
+        self.assertEqual(self.admit.call_args_list, [])
+
+    def test_a_complete_answer_and_an_answer_without_usage_refuse_the_run(self):
+        complete = self.record(input_tokens=11, output_tokens=7)
+        unknown = {**complete, "usage": None, "complete": False}
+        dispatch = self.dispatch(journal_records=[complete, unknown])
+        dispatch(EXECUTION, PACKET, self.renew)
+        self.assertEqual(dispatch.last_error, "LauncherError: model_writer_usage_unavailable")
+        self.admit.assert_not_called()
+        self.assertFalse(any(call[0] == "commit_execution_proposal" for call in self.service.method_calls))
+
+    def test_a_socket_alias_shares_the_writers_trusted_journal(self):
+        socket_path = self.profile.model.proxy_socket
+        alias = socket_path.with_name("alias.sock")
+        alias.symlink_to(socket_path.name)
+        self.profile = replace(self.profile, model=replace(self.profile.model, proxy_socket=alias))
+        dispatch = self.dispatch(journal_records=[self.record(input_tokens=11, output_tokens=7)])
+        writer = launcher.default_writer_port(self.profile, dispatch.confine, proxy_lock=dispatch.proxy_lock)
+        self.assertEqual(writer.proxy_socket, socket_path)
+        dispatch(EXECUTION, PACKET, self.renew)
+        self.assertIsNone(dispatch.last_error)
+        self.admit.assert_called_once()
+        self.assertEqual(len(self.usage_commits()), 1)
+        self.assertFalse(usage_journal_path(alias).exists())
+
+    def start_model_proxy(self, upstream, **changes):
+        socket_path = self.profile.model.proxy_socket
+        socket_path.unlink()
+        key_file = self.root / "proxy-fixture.key"
+        key_file.write_text("model-proxy-fixture\n", encoding="utf-8")
+        key_file.chmod(0o600)
+        client = httpx.Client(base_url="http://upstream.invalid", transport=httpx.MockTransport(upstream))
+        self.addCleanup(client.close)
+        proxy = ModelProxy(socket_path=socket_path, key_file=key_file, upstream_url="http://upstream.invalid",
+                           allowed=("POST /v1/chat/completions",), client=client, **changes)
+        stop = threading.Event()
+        thread = threading.Thread(target=proxy.serve, args=(stop,), daemon=True)
+        thread.start()
+        self.addCleanup(thread.join, 5)
+        self.addCleanup(stop.set)
+        deadline = time.monotonic() + 5
+        while not socket_path.exists() and time.monotonic() < deadline:
+            time.sleep(0.01)
+        self.assertTrue(socket_path.exists(), "proxy did not start")
+        return socket_path
+
+    def test_a_lost_append_after_valid_usage_never_reaches_a_proposal(self):
+        calls = []
+
+        def upstream(request):
+            calls.append(request.url.path)
+            return httpx.Response(200, json={"usage": {"prompt_tokens": 11, "completion_tokens": 7}})
+
+        socket_path = self.start_model_proxy(upstream)
+
+        real_open = os.open
+
+        def fail_append(path, flags, *args, **kwargs):
+            if path == self.journal and flags & os.O_APPEND:
+                raise OSError("fixture journal write failed")
+            return real_open(path, flags, *args, **kwargs)
+
+        replies = []
+
+        def request():
+            raw = unix_request(socket_path, "/v1/chat/completions", authority="upstream.invalid")
+            status, _, payload = split_response(raw)
+            replies.append((status, json.loads(payload).get("error", {}).get("code")))
+
+        def writer_ignores_failed_requests():
+            request()
+            with patch.object(os, "open", side_effect=fail_append):
+                request()
+            request()
+
+        dispatch = self.dispatch(during_run=writer_ignores_failed_requests, verify_live_proxy=True)
+        dispatch(EXECUTION, PACKET, self.renew)
+        self.assertEqual(dispatch.last_error, "LauncherError: model_proxy_usage_journal_failed")
+        self.admit.assert_not_called()
+        self.assert_usage_failure_released("model_proxy_usage_journal_failed")
+        self.assertFalse(any(call[0] == "commit_execution_proposal" for call in self.service.method_calls))
+        self.assertEqual(replies, [(200, None), (502, "model_proxy_usage_unrecorded"),
+                                   (503, "model_proxy_usage_journal_failed")])
+        self.assertEqual(calls, ["/v1/chat/completions"] * 2)
+
+    def assert_ambiguous_upstream_refuses_the_run(self, failed_response, error_code):
+        responses = iter((httpx.Response(200, json={"usage": {"prompt_tokens": 11, "completion_tokens": 7}}),
+                          failed_response))
+        socket_path = self.start_model_proxy(lambda request: next(responses), max_response_bytes=256)
+        replies = []
+
+        def writer_ignores_failed_response():
+            for _ in range(2):
+                raw = unix_request(socket_path, "/v1/chat/completions", authority="upstream.invalid")
+                status, _, payload = split_response(raw)
+                replies.append((status, json.loads(payload).get("error", {}).get("code")))
+
+        dispatch = self.dispatch(during_run=writer_ignores_failed_response, verify_live_proxy=True)
+        dispatch(EXECUTION, PACKET, self.renew)
+        self.assertEqual(replies, [(200, None), (502, error_code)])
+        self.assertEqual(dispatch.last_error, "LauncherError: model_writer_usage_unavailable")
+        self.admit.assert_not_called()
+        self.assertFalse(any(call[0] == "commit_execution_proposal" for call in self.service.method_calls))
+
+    def test_an_interrupted_upstream_answer_after_valid_usage_refuses_the_run(self):
+        class InterruptedBody(httpx.SyncByteStream):
+            def __iter__(self):
+                yield b'{"usage":'
+                raise httpx.ReadError("fixture interrupted after response start")
+
+        self.assert_ambiguous_upstream_refuses_the_run(
+            httpx.Response(200, stream=InterruptedBody()), "model_proxy_upstream_unavailable",
+        )
+
+    def test_an_oversized_upstream_answer_after_valid_usage_refuses_the_run(self):
+        self.assert_ambiguous_upstream_refuses_the_run(
+            httpx.Response(200, content=b"x" * 1024), "model_proxy_response_too_large",
+        )
+
+    def test_a_proxy_restart_marker_in_the_run_window_refuses_the_run(self):
+        complete = self.record(input_tokens=11, output_tokens=7)
+        dispatch = self.dispatch(journal_records=[complete, {"kind": "proxy_start"}])
+        dispatch(EXECUTION, PACKET, self.renew)
+        self.assertEqual(dispatch.last_error, "LauncherError: model_writer_usage_unavailable")
+        self.admit.assert_not_called()
+        self.assertFalse(any(call[0] == "commit_execution_proposal" for call in self.service.method_calls))
+
+    def test_an_unreadable_initial_journal_refuses_before_building_the_writer(self):
+        self.journal.unlink()
+        dispatch = self.dispatch()
+        dispatch(EXECUTION, PACKET, self.renew)
+        self.assertEqual(dispatch.last_error, "LauncherError: model_usage_journal_unreadable")
+        dispatch.writer_port.assert_not_called()
+        self.admit.assert_not_called()
+
+    def test_an_unreadable_final_journal_refuses_even_with_valid_usage(self):
+        complete = self.record(input_tokens=11, output_tokens=7)
+
+        def corrupt_window():
+            with self.journal.open("ab") as stream:
+                stream.write(b'{"kind":\n')
+
+        dispatch = self.dispatch(journal_records=[complete], during_run=corrupt_window)
+        dispatch(EXECUTION, PACKET, self.renew)
+        self.assertEqual(dispatch.last_error, "LauncherError: model_usage_journal_unreadable")
+        self.admit.assert_not_called()
+        self.assert_usage_failure_released("model_usage_journal_unreadable")
+        self.assertFalse(any(call[0] == "commit_execution_proposal" for call in self.service.method_calls))
+
+    def test_a_replaced_journal_is_refused_even_when_its_records_are_valid(self):
+        def replace_journal():
+            old = self.journal.with_suffix(".old")
+            self.journal.rename(old)
+            self.journal.write_bytes(old.read_bytes())
+
+        writer_head = orphan_commit(self.root / "repo")
+        dispatch = self.dispatch(journal_records=[self.record(input_tokens=11, output_tokens=7)],
+                                 during_run=replace_journal)
+        with patch.object(FakeWriter, "commit", writer_head):
+            dispatch(EXECUTION, PACKET, self.renew)
+
+        self.assertEqual(dispatch.last_error, "LauncherError: model_usage_journal_replaced")
+        self.assert_usage_refusal_quarantined(writer_head)
+        self.assert_usage_failure_released("model_usage_journal_replaced")
+        self.admit.assert_not_called()
+
+    def test_a_missing_final_journal_quarantines_the_result(self):
+        writer_head = orphan_commit(self.root / "repo")
+        dispatch = self.dispatch(during_run=self.journal.unlink)
+        with patch.object(FakeWriter, "commit", writer_head):
+            dispatch(EXECUTION, PACKET, self.renew)
+
+        self.assertEqual(dispatch.last_error, "LauncherError: model_usage_journal_unreadable")
+        self.assert_usage_refusal_quarantined(writer_head)
+        self.assert_usage_failure_released("model_usage_journal_unreadable")
+        self.admit.assert_not_called()
+
+    def test_a_replaced_lock_is_refused_before_admitting_the_result(self):
+        def replace_lock():
+            lock = proxy_lock_path(self.profile.model.proxy_socket)
+            lock.rename(lock.with_suffix(".old"))
+            lock.touch(mode=0o600)
+
+        writer_head = orphan_commit(self.root / "repo")
+        dispatch = self.dispatch(journal_records=[self.record(input_tokens=11, output_tokens=7)],
+                                 during_run=replace_lock)
+        with patch.object(FakeWriter, "commit", writer_head):
+            dispatch(EXECUTION, PACKET, self.renew)
+
+        self.assertEqual(dispatch.last_error, "LauncherError: model_proxy_lock_replaced")
+        self.assert_usage_refusal_quarantined(writer_head)
+        self.assert_usage_failure_released("model_proxy_lock_replaced")
+        self.admit.assert_not_called()
+
+    def assert_usage_failure_released(self, diagnostic):
+        from getzilla_factory.models import FailureClass
+
+        self.service.release.assert_called_once()
+        arguments, keywords = self.service.release.call_args
+        self.assertEqual((arguments[0], keywords["outcome"], keywords["diagnostic"]),
+                         (LEASE, FailureClass.PROTOCOL, diagnostic))
+
+    def test_an_incomplete_usage_record_terminates_the_run_with_a_protocol_failure(self):
+        from getzilla_factory.models import FailureClass
+
+        complete = self.record(input_tokens=11, output_tokens=7)
+        incomplete = self.record(output_tokens=5)
+        incomplete["complete"] = False
+        writer_head = orphan_commit(self.root / "repo")
+        dispatch = self.dispatch(journal_records=[complete, incomplete])
+        with patch.object(FakeWriter, "commit", writer_head):
+            dispatch(EXECUTION, PACKET, self.renew)
+        self.assertEqual(dispatch.last_error, "LauncherError: model_writer_usage_unavailable")
+        # Refuse the unknown spend without allowing an automatic new attempt.
+        self.assertEqual(self.service.release.call_count, 1)
+        arguments, keywords = self.service.release.call_args
+        self.assertEqual((arguments[0], keywords["outcome"]),
+                         (LEASE, FailureClass.PROTOCOL))
+        self.assertEqual(keywords["diagnostic"],
+                         "model_writer_usage_unavailable: no completed model call")
+        self.assertEqual([item[0] for item in self.service.method_calls],
+                         ["advance_execution", "release"])
+        # The result of the run is not offered: nothing is admitted, and the result ref of this
+        # run does not exist yet.
+        self.assertEqual(self.admit.call_args_list, [])
+        self.assert_usage_refusal_quarantined(writer_head)
+
+    def test_a_run_without_usage_records_terminates_the_run_with_a_protocol_failure(self):
+        from getzilla_factory.models import FailureClass
+
+        writer_head = orphan_commit(self.root / "repo")
+        dispatch = self.dispatch()
+        with patch.object(FakeWriter, "commit", writer_head):
+            dispatch(EXECUTION, PACKET, self.renew)
+        self.assertEqual(dispatch.last_error, "LauncherError: model_writer_usage_unavailable")
+        # Refuse the unknown spend without allowing an automatic new attempt.
+        self.assertEqual(self.service.release.call_count, 1)
+        arguments, keywords = self.service.release.call_args
+        self.assertEqual((arguments[0], keywords["outcome"]),
+                         (LEASE, FailureClass.PROTOCOL))
+        self.assertEqual(keywords["diagnostic"],
+                         "model_writer_usage_unavailable: no completed model call")
+        self.assertEqual([item[0] for item in self.service.method_calls],
+                         ["advance_execution", "release"])
+        # The result of the run is not offered: nothing is admitted, and the result ref of this
+        # run does not exist yet.
+        self.assertEqual(self.admit.call_args_list, [])
+        self.assert_usage_refusal_quarantined(writer_head)
+
+    def assert_usage_refusal_quarantined(self, writer_head):
+        self.assertNotEqual(writer_head, PACKET.authority.exact_head_sha)
+        self.assertEqual(git(self.root / "repo", "rev-parse", "-q", "--verify", REF), "")
+        run = self.janitor.run_directory(HANDLE)
+        self.assertFalse(run.exists())
+        destination = run.parent / "quarantine" / run.name
+        self.assertTrue((destination / "workspace").is_dir())
+        report = json.loads((destination / "result.json").read_text())
+        self.assertEqual(report["result_head_sha"], writer_head)
+        quarantine = json.loads((destination / "quarantine.json").read_text())
+        self.assertEqual((quarantine["reason"], quarantine["task_id"], quarantine["run_id"]),
+                         ("model_writer_usage_unavailable", TASK, RUN))
+
+    def test_usage_refusal_quarantine_survives_a_db_release_error(self):
+        writer_head = orphan_commit(self.root / "repo")
+        dispatch = self.dispatch()
+        self.service.release.side_effect = StoreError("fixture refusal database unavailable")
+        with patch.object(FakeWriter, "commit", writer_head):
+            dispatch(EXECUTION, PACKET, self.renew)
+        self.assertEqual(dispatch.last_error, "StoreError: fixture refusal database unavailable")
+        self.assert_usage_refusal_quarantined(writer_head)
+        recovery = WorkspaceJanitor(self.profile.runtime_root, self.runtime.workspace,
+                                    repository=self.profile.repository_root)
+        self.assertEqual(recovery.release(HANDLE, 5), WorkspaceReleaseOutcome("already_absent"))
+        self.assert_usage_refusal_quarantined(writer_head)
+        self.admit.assert_not_called()
+
+    def test_usage_refusal_marker_fences_recovery_after_quarantine_rename_fails(self):
+        writer_head = orphan_commit(self.root / "repo")
+        dispatch = self.dispatch()
+        run = self.janitor.run_directory(HANDLE)
+        real_rename = os.rename
+
+        def fail_quarantine(source, destination, *args, **kwargs):
+            if source == run:
+                raise OSError("fixture quarantine rename failed")
+            return real_rename(source, destination, *args, **kwargs)
+
+        with patch.object(os, "rename", side_effect=fail_quarantine), patch.object(FakeWriter, "commit", writer_head):
+            dispatch(EXECUTION, PACKET, self.renew)
+        self.assertEqual(dispatch.last_error, "WorkspaceError: workspace_quarantine_failed")
+        marker = run / "usage_refused.json"
+        self.assertTrue(marker.is_file())
+        self.assertEqual(stat.S_IMODE(marker.stat().st_mode), 0o600)
+        self.assertEqual(json.loads(marker.read_text()),
+                         {"reason": "model_writer_usage_unavailable", "task_id": TASK, "run_id": RUN})
+        self.service.release.assert_not_called()
+        self.admit.assert_not_called()
+        recovery = WorkspaceJanitor(self.profile.runtime_root, self.runtime.workspace,
+                                    repository=self.profile.repository_root)
+        self.assertEqual(recovery.release(HANDLE, 5), WorkspaceReleaseOutcome("quarantined"))
+        self.assert_usage_refusal_quarantined(writer_head)
+
+    def test_partial_usage_refusal_marker_still_fences_recovery(self):
+        run = self.janitor.run_directory(HANDLE)
+        run.mkdir(mode=0o700, parents=True)
+        marker = run / "usage_refused.json"
+        marker.touch(mode=0o600)
+        marker.write_text('{"reason":', encoding="utf-8")
+        with patch.object(self.janitor, "_anchor") as anchor:
+            self.assertEqual(self.janitor.release(HANDLE, 5), WorkspaceReleaseOutcome("quarantined"))
+        anchor.assert_not_called()
+        destination = run.parent / "quarantine" / run.name
+        self.assertEqual((destination / marker.name).read_text(), '{"reason":')
+        quarantine = json.loads((destination / "quarantine.json").read_text())
+        self.assertEqual(quarantine["reason"], "workspace_usage_refusal_marker_unreadable")
+
+    def test_the_journal_of_the_proxy_holds_no_key_of_the_writer(self):
+        dispatch = self.dispatch(journal_records=[self.record(input_tokens=2, output_tokens=1)])
+        dispatch(EXECUTION, PACKET, self.renew)
+        self.assertIsNone(dispatch.last_error)
+        # The journal carries only the fact: no header of the writer, no key, no token assignment.
+        text = self.journal.read_text(encoding="utf-8")
+        for secret in ("Bearer", "TOKEN=", "api_key", "Authorization"):
+            self.assertNotIn(secret, text)
+
+
 class WorkerEnvironmentTests(TemporaryRoot):
     """A model provider refuses at the composition of the worker: no unit, no store, no claim."""
 
@@ -1155,6 +1665,16 @@ class WorkerEnvironmentTests(TemporaryRoot):
 
         from getzilla_factory.launcher import worker_from_environment
 
+        # The proxy of the profile is bound but does not serve: its lock file is missing, so the
+        # composition of the model writer refuses the unit before the store and before any claim.
+        # (Main refused here with model_writer_usage_unavailable; the composition of the model
+        # writer on this branch replaces that refusal, and the usage check runs per run instead.)
+        proxy_directory = self.root / "model-proxy"
+        proxy_directory.mkdir(mode=0o700)
+        listener = socket.socket(socket.AF_UNIX)
+        listener.bind(str(proxy_directory / "model.sock"))
+        listener.close()
+
         environment = {
             "FACTORY_DATABASE_URL": "postgresql://factory_runtime@localhost/factory",
             "FACTORY_ACTORS_FILE": str(self.actors),
@@ -1172,8 +1692,169 @@ class WorkerEnvironmentTests(TemporaryRoot):
                 patch("getzilla_factory.launcher.configured_writer_confine", return_value=confine), \
                 patch("getzilla_factory.store.PostgresFactoryStore",
                       side_effect=AssertionError("the store must not be composed")):
-            with self.assertRaisesRegex(LauncherError, "^model_writer_usage_unavailable$"):
+            with self.assertRaisesRegex(LauncherError, "^model_proxy_lock_unavailable$"):
                 worker_from_environment()
+
+
+    @contextmanager
+    def composed_model_worker(self):
+        model_profile = load_worker_profile(write_profile(self.root, model_worker_profile_data(self.root)))
+        socket_path = model_profile.model.proxy_socket
+        socket_path.parent.mkdir(mode=0o700)
+        with socket.socket(socket.AF_UNIX) as listener:
+            listener.bind(str(socket_path))
+        lock_path = socket_path.with_name(socket_path.name + ".lock")
+        lock_path.touch(mode=0o600)
+        environment = {
+            "FACTORY_DATABASE_URL": "postgresql://factory_runtime@localhost/factory",
+            "FACTORY_ARTIFACT_ATTESTOR_DATABASE_URL": "postgresql://factory_attestor@localhost/factory_attestor",
+            "FACTORY_ACTORS_FILE": str(self.actors),
+            "FACTORY_WORKER_ID": "writer-01",
+            "FACTORY_WORKER_REPOSITORY": "owner/repository",
+            "FACTORY_WORKER_RECOVERY_ACTOR": "reconcile-01",
+            "FACTORY_WORKER_PROFILE_FILE": str(write_profile(self.root, model_worker_profile_data(self.root))),
+            "FACTORY_WORKER_TOKEN_FILE": str(self.token),
+            "FACTORY_WORKER_WORKFLOW_ROOT": str(self.root / "graph"),
+            "FACTORY_SOCKET_PATH": str(self.root / "control" / "control.sock"),
+            "FACTORY_EXECUTION_ENABLED": "true",
+        }
+        attestor = Mock()
+        attestor.readiness.return_value = {
+            "database_role": "factory_artifact_attestor", "session_user": "attestor-session",
+        }
+        with patch.dict(os.environ, environment), \
+                patch.object(launcher, "configured_writer_confine", return_value=FakeConfine()), \
+                patch.object(launcher, "compose_worker_from_environment", side_effect=lambda *a, **kw: kw["dispatch"]), \
+                patch("getzilla_factory.store.PostgresFactoryStore"), \
+                patch("getzilla_factory.store.PostgresArtifactAttestationStore", return_value=attestor), \
+                patch("getzilla_factory.server._runtime_readiness", return_value={"session_user": "runtime-session"}):
+            yield launcher.worker_from_environment(), socket_path, lock_path
+
+    def test_the_composed_model_worker_keeps_the_lock_before_reading_the_journal(self):
+        import fcntl
+
+        with self.composed_model_worker() as (dispatch, socket_path, lock_path):
+            with self.assertRaisesRegex(LauncherError, "^model_proxy_in_use$"):
+                launcher.worker_from_environment()
+        dispatch.service = Mock()
+        dispatch.service.execution_parent_results.return_value = ()
+        observed = []
+
+        def read_locked(path, offset=0):
+            # A different open-file description must fail while the worker holds its lock.
+            with lock_path.open("rb") as contender, self.assertRaises(BlockingIOError):
+                fcntl.flock(contender, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            observed.append((path, offset))
+            return (), offset, (0, 0)
+
+        with patch.object(launcher, "snapshot_usage_journal", side_effect=read_locked):
+            # Build a fresh writer twice. Neither construction may contend for the worker's lock.
+            first = dispatch.writer_port(dispatch.profile, dispatch.confine)
+            second = dispatch.writer_port(dispatch.profile, dispatch.confine)
+            self.assertIsNot(first, second)
+            sentinel = RuntimeError("journal probe stops before running the writer")
+            dispatch.service.advance_execution.side_effect = sentinel
+            with self.assertRaisesRegex(RuntimeError, str(sentinel)):
+                dispatch._dispatch(EXECUTION, PACKET, Mock(return_value=LEASE))
+        self.assertEqual(observed, [(socket_path, 0)])
+
+    def test_the_worker_refuses_a_mismatched_proxy_lock_before_the_writer(self):
+        with self.composed_model_worker() as (dispatch, _, lock_path):
+            dispatch.service = Mock()
+            dispatch.service.execution_parent_results.return_value = ()
+            real_stat = os.stat
+
+            def stat_with_new_inode(path, *args, **kwargs):
+                result = real_stat(path, *args, **kwargs)
+                if path == lock_path:
+                    result = os.stat_result((result.st_mode, result.st_ino + 1, *result[2:]))
+                return result
+
+            with patch.object(os, "stat", side_effect=stat_with_new_inode), \
+                    patch.object(launcher, "snapshot_usage_journal", return_value=((), 0, (0, 0))) as read_usage, \
+                    patch.object(dispatch, "writer_port") as writer_port:
+                dispatch(EXECUTION, PACKET, Mock(return_value=LEASE))
+            read_usage.assert_not_called()
+            writer_port.assert_not_called()
+            self.assertEqual(dispatch.last_error, "LauncherError: model_proxy_lock_replaced")
+
+    def test_the_composed_unit_runs_one_node_to_the_end_through_the_writer_factory(self):
+        """The worker from the environment holds the port factory of the dispatch: one run builds
+        its own writer at claim time and reaches admissions and every completing call."""
+        from getzilla_factory.launcher import worker_from_environment
+
+        environment = {
+            "FACTORY_DATABASE_URL": "postgresql://factory_runtime@localhost/factory",
+            "FACTORY_ARTIFACT_ATTESTOR_DATABASE_URL": "postgresql://factory_attestor@localhost/factory_attestor",
+            "FACTORY_ACTORS_FILE": str(self.actors),
+            "FACTORY_WORKER_ID": "writer-01",
+            "FACTORY_WORKER_REPOSITORY": "owner/repository",
+            "FACTORY_WORKER_RECOVERY_ACTOR": "reconcile-01",
+            "FACTORY_WORKER_PROFILE_FILE": str(write_profile(self.root, profile_data(self.root))),
+            "FACTORY_WORKER_TOKEN_FILE": str(self.token),
+            "FACTORY_WORKER_WORKFLOW_ROOT": str(self.root / "graph"),
+            "FACTORY_SOCKET_PATH": str(self.root / "control" / "control.sock"),
+            "FACTORY_EXECUTION_ENABLED": "true",
+        }
+        made = []
+
+        class RecordingWriter(FakeWriter):
+            def __init__(self, *arguments, **keywords):
+                super().__init__(*arguments, **keywords)
+                made.append(self)
+
+        assembled = []
+
+        class SpyDispatch(launcher.LocalWriterDispatch):
+            def __init__(self, *arguments, **keywords):
+                super().__init__(*arguments, **keywords)
+                assembled.append(self)
+
+        attestor = Mock()
+        attestor.readiness.return_value = {
+            "database_role": "factory_artifact_attestor", "session_user": "attestor-session",
+        }
+        # The port factory resolves the writer class when the run claims: the fake stays in place
+        # for the whole test, so the run builds its own writer instead of a real one.
+        writer = patch("getzilla_factory.launcher.LocalWriter", RecordingWriter)
+        writer.start()
+        self.addCleanup(writer.stop)
+        with patch.dict(os.environ, environment), \
+                patch("getzilla_factory.launcher.LocalWriterDispatch", SpyDispatch), \
+                patch("getzilla_factory.launcher.ResultPoster", Mock()), \
+                patch("getzilla_factory.store.PostgresFactoryStore", Mock()), \
+                patch("getzilla_factory.store.PostgresArtifactAttestationStore", return_value=attestor), \
+                patch("getzilla_factory.server._runtime_readiness",
+                      return_value={"session_user": "runtime-session"}):
+            worker_from_environment()
+        # The composition holds exactly one writer instance of the early refusal check; the run of
+        # the packet below builds its own writer through the port factory instead of calling it.
+        self.assertEqual(len(made), 1)
+        dispatch = assembled[-1]
+        # The store-backed service of the unit is a stand-in, as in the dispatch tests above: the
+        # packet runs through the assembled dispatch itself, with its runtime, janitor and port.
+        dispatch.service = Mock()
+        dispatch.service.execution_parent_results = lambda *arguments, **keywords: ()
+        dispatch.service.execution_attempt = Mock(return_value=ATTEMPT)
+        renew = Mock(return_value=LEASE)
+        dispatch(EXECUTION, PACKET, renew)
+        self.assertIsNone(dispatch.last_error)
+        self.assertEqual(len(made), 2)
+        self.assertIsNot(made[0], made[1])
+        # The run reached admissions and the completing calls of the store, in the order of the
+        # dispatch: running, attempt, usage, usage fact, collecting, proposal, finalization.
+        dispatch.admit.assert_called_once()
+        ((lease, envelope), _) = dispatch.admit.call_args
+        self.assertEqual((lease, envelope.outcome, envelope.attempt_id), (LEASE, "allow", ATTEMPT))
+        running, attempt, usage, fact, collecting, proposal, finalization = dispatch.service.method_calls
+        self.assertEqual([item[0] for item in dispatch.service.method_calls], [
+            "advance_execution", "execution_attempt", "commit_execution_proposal", "observe_usage",
+            "advance_execution", "commit_execution_proposal", "finalize_execution"])
+        self.assertEqual((running[2]["stage"], collecting[2]["stage"]),
+                         (ExecutionStage.RUNNING, ExecutionStage.COLLECTING))
+        self.assertEqual((usage[2]["event_type"], proposal[2]["event_type"]),
+                         ("usage.reported", "run.completed"))
+        self.assertEqual(dispatch.outcome.status, "completed")
 
 
 class DeployToolkitTests(unittest.TestCase):

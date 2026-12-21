@@ -2210,6 +2210,13 @@ class PostgresFactoryStore:
         cursor.execute("UPDATE factory.audit_heads SET last_digest=%s WHERE task_id=%s", (digest, task_id))
         return received_at
 
+    def require_claw_lab_database(self) -> None:
+        """Fence the local GitHub runner to the owner's approved database."""
+        with self._transaction() as cursor:
+            cursor.execute("SELECT current_database()")
+            if cursor.fetchone() != ("factory_lab",):
+                raise AuthorityError("claw lab intake is limited to factory_lab")
+
     def intake(
         self,
         intake: TaskIntakeV1,
@@ -2313,6 +2320,17 @@ class PostgresFactoryStore:
                 return result
             if repair_intake_status == "bound":
                 raise StoreError("bound repair proposal source cannot be superseded")
+            # A new base can replace failed packets only. Check every generation
+            # under the source lock before the usual audited supersession.
+            identity = (intake.repository_id, intake.source_type, intake.source_id)
+            if identity[:2] == ("Dimkox/Getzilla", "github_issue_projection"):
+                cursor.execute(
+                    """SELECT 1 FROM factory.tasks WHERE repository_id=%s AND source_type=%s AND source_id=%s
+                       AND state NOT IN ('needs_human','dead','cancelled','superseded') LIMIT 1""",
+                    identity,
+                )
+                if cursor.fetchone() is not None:
+                    raise StoreError("packet already admitted with another identity")
             cursor.execute(
                 "SELECT task_id FROM factory.tasks WHERE repository_id=%s AND source_type=%s AND source_id=%s AND state NOT IN ('ready_for_human','dead','cancelled','superseded')",
                 (intake.repository_id, intake.source_type, intake.source_id),
@@ -2951,12 +2969,15 @@ class PostgresFactoryStore:
             eligible_repositories = tuple(row[0] for row in cursor.fetchall())
             if not eligible_repositories:
                 return no_grant()
+            # Keep the approved projection reserved even after a worker profile rollback.
+            from .packet_scope import PacketBoundary
             cursor.execute(
                 """SELECT t.task_id,t.repository_id,t.packet_digest,t.deadline_at,t.infrastructure_retries,t.state
                 FROM factory.tasks t WHERE t.state IN ('queued','retry') AND t.repository_id=ANY(%s)
                 AND (%s::uuid IS NULL OR t.task_id=%s::uuid)
                 AND (%s OR NOT EXISTS (SELECT 1 FROM factory.accepted_intents wi
                     WHERE wi.intent_id=t.intent_id AND wi.source_id LIKE 'workflow:v1:%%'))
+                AND (%s OR (t.repository_id,t.source_type) <> ('Dimkox/Getzilla','github_issue_projection'))
                 AND t.deadline_at>clock_timestamp() AND NOT t.accounting_blocked
                 AND t.cost_reserved_micros=0 AND t.tokens_reserved=0 AND t.wall_reserved_seconds=0
                 AND NOT EXISTS (SELECT 1 FROM factory.budget_reservations b
@@ -2970,6 +2991,7 @@ class PostgresFactoryStore:
                  workflow_candidate.factory_task_id if workflow_candidate else None,
                  workflow_candidate.factory_task_id if workflow_candidate else None,
                  workflow_candidate is not None,
+                 workflow_candidate is not None and type(self.workflow_boundary) is PacketBoundary,
                  request.owner, request.role.value),
             )
             row = cursor.fetchone()

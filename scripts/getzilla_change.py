@@ -9,13 +9,21 @@ sys.path.insert(0, str(ROOT / '.getzilla'))
 
 import argparse
 import json
+import os
 
 from getzilla.change import TRANSITIONS, start_change, transition
-from getzilla.state import get_active_change
+from getzilla.state import bind_session, get_active_change
 from getzilla.util import find_root
 from getzilla.workflow_storage import change_directory
 
+# The same order as getzilla_route.py (#834): Codex hooks use the shared root session, older clients
+# expose only the thread, and a root identity that is present and invalid does not fall through to a
+# different thread. An unbound command found no session in a Codex shell and lost the route of its owner.
+SESSION_DEFAULT = (os.environ.get('GETZILLA_SESSION_ID')
+                   or os.environ.get('CLAUDE_CODE_SESSION_ID')
+                   or os.environ.get('CODEX_SESSION_ID', os.environ.get('CODEX_THREAD_ID', 'manual')))
 parser = argparse.ArgumentParser(description='Manage durable engineering change packages.')
+parser.add_argument('--session', default=SESSION_DEFAULT)
 sub = parser.add_subparsers(dest='command', required=True)
 start = sub.add_parser('start')
 start.add_argument('--title')
@@ -27,6 +35,7 @@ move.add_argument('--requirement', action='append', help='Stable typed ID of the
 sub.add_parser('show')
 args = parser.parse_args()
 root = find_root()
+bind_session(args.session)
 if args.command == 'start':
     result = start_change(root, args.title)
 elif args.command == 'transition':

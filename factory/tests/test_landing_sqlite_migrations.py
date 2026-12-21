@@ -42,7 +42,7 @@ class LandingSQLiteMigrationTests(unittest.TestCase):
         self.assertEqual([item.version for item in migrations], [1, 2, 3, 4])
         self.assertEqual(SCHEMA_VERSION, migrations[-1].version)
         postgres = postgres_migrations()
-        self.assertEqual([item.version for item in postgres], list(range(1, 34)))
+        self.assertEqual([item.version for item in postgres], list(range(1, 35)))
         self.assertEqual(sorted(p.name for p in (ROOT / 'factory/src/getzilla_factory/resources').glob('*.sql')),
                          [item.name for item in postgres])
 

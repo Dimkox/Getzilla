@@ -21,7 +21,8 @@ class CommitMetadataBounds(unittest.TestCase):
             root = Path(tmp)
             content = b'bounded skill'
             oid = hashlib.sha1(b'blob ' + str(len(content)).encode() + b'\0' + content, usedforsecurity=False).hexdigest()
-            commit = b'tree ' + b'c' * 40 + b'\n\n' + b'm' * 103000
+            # Upstream release commits carry long bodies: superpowers v7.1.0 is 139773 bytes.
+            commit = b'tree ' + b'c' * 40 + b'\n\n' + b'm' * 200000
             pin = hashlib.sha1(b'commit ' + str(len(commit)).encode() + b'\0' + commit, usedforsecurity=False).hexdigest()
 
             def transport(root, command, **kwargs):
@@ -58,6 +59,19 @@ class PinnedSourceTests(unittest.TestCase):
 
     def git(self, *args):
         return subprocess.run(['git', *args], cwd=self.root, check=True, capture_output=True).stdout
+
+    def test_real_commit_above_128_kib_is_read_and_commit_above_limit_refuses(self):
+        message = self.root / 'message.txt'
+        message.write_bytes(b'release notes\n\n' + b'n' * 200000)
+        self.git('commit', '--allow-empty', '-F', str(message))
+        large = self.git('rev-parse', 'HEAD').decode().strip()
+        self.assertGreater(len(self.git('cat-file', 'commit', large)), 131072)
+        self.assertEqual(pinned.read_pinned_tree(self.root, large).files[0][0], 'LICENSE')
+        message.write_bytes(b'release notes\n\n' + b'n' * pinned.MAX_COMMIT_BYTES)
+        self.git('commit', '--allow-empty', '-F', str(message))
+        oversized = self.git('rev-parse', 'HEAD').decode().strip()
+        with self.assertRaisesRegex(ValueError, 'PINNED_SOURCE_UNAVAILABLE'):
+            pinned.read_pinned_tree(self.root, oversized)
 
     def test_real_pin_snapshot_preserves_exact_bytes_and_does_not_follow_mutated_worktree(self):
         result = pinned.read_pinned_tree(self.root, self.commit)

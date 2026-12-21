@@ -177,6 +177,8 @@ def runner_fixture():
     return SimpleNamespace(
         service=service,
         coordinator=coordinator,
+        packet=packet,
+        snapshot=snapshot,
         validator_store=validator_store,
         adjudicator_store=adjudicator_store,
         result=result,
@@ -317,6 +319,88 @@ class VerificationRunnerTests(unittest.TestCase):
         self.assertIsNone(getattr(fixture.validator_store, "recorded_evidence", None))
         self.assertIsNone(fixture.adjudicator_store.verdict_call)
 
+    def test_stale_revision_is_refused_before_publication(self):
+        fixture = runner_fixture()
+        runner = VerificationRunner(
+            fixture.service,
+            verifier=fixture.verifier,
+            validator_actor=fixture.validator_actor,
+            check_provider=lambda subject: verifier_checks(fixture.verifier, subject),
+            adjudicator_actor=fixture.adjudicator_actor,
+        )
+        # The candidate head moved on while the caller still presents the old
+        # revision. The refusal must be decided before anything is written:
+        # the runner reads the candidate head read-only and never publishes a
+        # subject for a stale request (review 10940, owner task 07.12.2026).
+        old_result = replace(fixture.result, exact_head_sha="f" * 40)
+
+        with self.assertRaises(VerificationStaleError) as stale:
+            runner.verify(old_result, fixture.specification, actor=fixture.coordinator_actor)
+        self.assertEqual(stale.exception.code, "verification_head_sha_stale")
+        self.assertIsNone(fixture.coordinator.published)
+        self.assertEqual(fixture.coordinator.publish_keys, [])
+        self.assertEqual(fixture.coordinator.assignment_keys, [])
+        self.assertIsNone(getattr(fixture.validator_store, "recorded_evidence", None))
+        self.assertIsNone(fixture.adjudicator_store.verdict_call)
+
+    def test_stale_refusal_names_exact_revisions(self):
+        fixture = runner_fixture()
+        runner = VerificationRunner(
+            fixture.service,
+            verifier=fixture.verifier,
+            validator_actor=fixture.validator_actor,
+            check_provider=lambda subject: verifier_checks(fixture.verifier, subject),
+            adjudicator_actor=fixture.adjudicator_actor,
+        )
+        old_result = replace(fixture.result, exact_head_sha="f" * 40)
+
+        with self.assertRaises(VerificationStaleError) as stale:
+            runner.verify(old_result, fixture.specification, actor=fixture.coordinator_actor)
+
+        # The refusal names every revision it decided on: the head the caller
+        # presented, the candidate head it refused to publish, and the
+        # candidate's bound base and input (graph) heads.
+        self.assertEqual(stale.exception.presented_head_sha, "f" * 40)
+        self.assertEqual(stale.exception.candidate_head_sha, fixture.result.exact_head_sha)
+        self.assertEqual(
+            stale.exception.candidate_base_sha, fixture.packet.authority.exact_base_sha
+        )
+        self.assertEqual(
+            stale.exception.candidate_input_head_sha, fixture.snapshot.input_head_sha
+        )
+        self.assertIn("f" * 40, str(stale.exception))
+        self.assertIn(fixture.result.exact_head_sha, str(stale.exception))
+
+    def test_unauthorized_actor_is_refused_before_stale_revisions(self):
+        fixture = runner_fixture()
+        runner = VerificationRunner(
+            fixture.service,
+            verifier=fixture.verifier,
+            validator_actor=fixture.validator_actor,
+            check_provider=lambda subject: verifier_checks(fixture.verifier, subject),
+            adjudicator_actor=fixture.adjudicator_actor,
+        )
+        # A coordinator actor without the publication authority: the
+        # authorization refusal must precede the stale-revision decision,
+        # so no candidate revision is named and no material is read
+        # (review 10996: least privilege orders the checks).
+        unauthorized = Actor(
+            "verification-coordinator",
+            "operator",
+            frozenset({"semantic:read"}),
+            frozenset({REPOSITORY_ID}),
+        )
+        old_result = replace(fixture.result, exact_head_sha="f" * 40)
+
+        with self.assertRaises(AuthorizationError) as denied:
+            runner.verify(old_result, fixture.specification, actor=unauthorized)
+
+        self.assertNotIn("f" * 40, str(denied.exception))
+        self.assertNotIn(fixture.result.exact_head_sha, str(denied.exception))
+        # The refusal precedes the read: the coordinator store was never asked.
+        self.assertIsNone(getattr(fixture.coordinator, "material_read", None))
+        self.assertIsNone(fixture.coordinator.published)
+
     def test_reviewer_cannot_mutate_candidate(self):
         fixture = runner_fixture()
 
@@ -393,6 +477,25 @@ class VerifierCompositionTests(unittest.TestCase):
             )
 
         self.assertEqual(capability.exception.code, "verification_validator_actor_capability")
+        self.assertIsNone(fixture.coordinator.published)
+
+    def test_verifier_actor_holds_only_the_validation_capability(self):
+        # Review 10948: the contract says the actor holds ONLY the validation
+        # capability, so an actor that carries an extra authority is refused.
+        fixture = runner_fixture()
+
+        with self.assertRaises(ContractError) as least_privilege:
+            self.composed(
+                fixture,
+                Actor(
+                    "verifier-1",
+                    "validator",
+                    frozenset({"semantic:validate", "semantic:publish"}),
+                    frozenset({REPOSITORY_ID}),
+                ),
+            )
+
+        self.assertEqual(least_privilege.exception.code, "verification_validator_actor_capability")
         self.assertIsNone(fixture.coordinator.published)
 
     def test_verifier_actor_is_not_coordinator_or_adjudicator(self):

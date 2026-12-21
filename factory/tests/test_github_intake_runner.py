@@ -1,0 +1,451 @@
+"""One invocation of the installed Factory poll command."""
+import io
+import json
+import os
+import unittest
+from contextlib import redirect_stdout
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from unittest.mock import Mock, patch
+
+import subprocess
+
+from factory.tests import test_github_intake as feed
+from factory.tests import test_github_intake_context as context
+from factory.tests.test_contracts import NOW
+from getzilla_factory import github_intake_context, github_intake_preparer, github_reader, github_transport
+from getzilla_factory.github_intake import initialize_admission_state
+from scripts import getzilla_factory_intake as runner
+
+
+class FactoryIntakeRunnerTests(unittest.TestCase):
+    def setUp(self):
+        temporary = TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.root = Path(temporary.name).resolve()
+        self.state = self.root / "ledger.sqlite"
+        initialize_admission_state(self.state)
+        self.config = self.root / "actors.json"
+        self.config.touch(mode=0o600)
+        tokens = self.root / "tokens"
+        tokens.mkdir(mode=0o700)
+        key = tokens / "operator.token"
+        key.touch(mode=0o600)
+        key.write_text("test-only-operator-token\n")
+        self.operator = dict(actor_id="claw-operator", kind="operator", scopes=["task:read", "task:submit"],
+                             repositories=["Dimkox/Getzilla", "owner/repository"], token_file=str(key))
+        self.save_actor()
+        self.now = NOW
+        self.store = Mock()
+        self.requests = []
+        self.issues = [feed.issue()]
+        self.status = 200
+        self.encoding = 'identity'
+        self.revoke_on_scan = False
+        self.reply = lambda: context.answer(context.BASE)
+        self.environment = {
+            "FACTORY_ACTORS_FILE": str(self.config), "FACTORY_DATABASE_URL": "local-test",
+            "FACTORY_INTAKE_CHECKOUT": str(self.root / "checkout"),
+            "FACTORY_INTAKE_OWNER_UID": str(os.geteuid() + 1),
+            "FACTORY_INTAKE_LEDGER": str(self.state),
+        }
+
+    def save_actor(self):
+        self.config.write_text(json.dumps({"actors": [self.operator]}))
+
+    def respond(self, argv, **kwargs):
+        self.assertEqual(argv[0], "/usr/bin/bwrap")
+        self.assertEqual(argv[-3:-1], ["-IB", "/reader.py"])
+        self.assertIn("--clearenv", argv)
+        self.assertIn("--disable-userns", argv)
+        self.assertEqual(kwargs["env"], {})
+        self.assertEqual(kwargs["stdin"], subprocess.DEVNULL)
+        self.assertTrue(kwargs["close_fds"])
+        self.assertNotIn(str(self.config.parent), str(argv))
+        path = argv[-1].split("?")[0]
+        self.requests.append(path)
+        # Drive the actual allowlist and HTTP checks with a local stub.
+        with patch.object(github_reader, "HTTPSConnection") as make:
+            client = make.return_value
+            response = client.getresponse.return_value
+            response.status = 200
+            response.length = 0
+            response.getheader.return_value = "identity"
+            if path.endswith("/main"):
+                response.read.return_value = self.reply()
+                response.status = self.status
+                response.getheader.return_value = self.encoding
+            elif path.endswith("/events"):
+                number = int(path.split("/")[-2])
+                event = getattr(self, "events", {}).get(number, getattr(self, "event", feed.event()))
+                response.read.return_value = json.dumps([event]).encode()
+            elif path.rsplit("/", 1)[-1].isdigit():
+                number = int(path.rsplit("/", 1)[1])
+                response.read.return_value = json.dumps(next(i for i in self.issues if i["number"] == number)).encode()
+            else:
+                self.assertEqual(path, "/repos/dimkox/getzilla/issues")
+                if self.revoke_on_scan:
+                    self.operator["scopes"] = ["task:read"]
+                    self.save_actor()
+                response.read.return_value = json.dumps(self.issues).encode()
+            try:
+                data = github_reader.fetch(argv[-1])
+            except ValueError:
+                raise subprocess.CalledProcessError(1, argv) from None
+            make.assert_called_once_with("api.github.com", timeout=10)
+            self.assertEqual(client.request.call_args.args, ("GET", argv[-1]))
+            self.assertNotIn("Authorization", client.request.call_args.kwargs["headers"])
+            return subprocess.CompletedProcess(argv, 0, stdout=data)
+
+    def invoke(self, expected, *, checkout_error=None, scheduled=False):
+        output = io.StringIO()
+        with (
+            patch.dict(os.environ, self.environment, clear=True),
+            patch.object(github_intake_preparer, "PostgresFactoryStore", return_value=self.store),
+            patch.object(runner, "trusted", context.trusted),
+            patch.object(github_intake_context, "_checkout", side_effect=checkout_error) as checkout,
+            patch.object(github_transport.subprocess, 'run', side_effect=self.respond),
+            redirect_stdout(output),
+        ):
+            status = runner.main(clock=lambda: self.now, scheduled=scheduled, policy=context.GOVERNANCE_DIGEST)
+        self.assertEqual(status, expected, output.getvalue())
+        self.assertNotIn("test-only-operator-token", output.getvalue())
+        return checkout, json.loads(output.getvalue())
+
+    def test_scheduled_scan_pins_two_distinct_verified_issues(self):
+        from factory.tests import packet_fixture as fixture
+        self.environment["FACTORY_PACKET_BASE"] = context.BASE
+        self.events = {857: feed.event(38921588843, at="2026-12-10T17:43:20Z"), 963: feed.event(42)}
+        self.issues = [
+            feed.issue(number=857, title=fixture.TITLE, body=fixture.BODY),
+            feed.issue(number=963, title="Another issue", body=fixture.OTHER_BODY),
+        ]
+        with patch.object(runner, "schedule_guard"):
+            for _ in range(2):
+                _, result = self.invoke(0, scheduled=True)
+                self.assertEqual(result["submitted"], 2)
+        first, second, again, replay = (call.args[0] for call in self.store.intake.call_args_list)
+        self.assertEqual(first, again)
+        self.assertEqual(second, replay)
+        self.assertNotEqual(first.spec_digest, second.spec_digest)
+        self.assertEqual(second.source_id, "dimkox/getzilla/issues/963")
+
+    def test_historical_issue_stays_skipped_beside_new_admission(self):
+        import sqlite3
+        from contextlib import closing
+        from factory.tests import packet_fixture as fixture
+
+        self.environment["FACTORY_PACKET_BASE"] = context.BASE
+        self.events = {857: feed.event(fixture.LABEL[0], at=fixture.LABEL[1]), 963: feed.event(42)}
+        self.issues = [feed.issue(number=857, title=fixture.TITLE, body=fixture.BODY)]
+        self.invoke(0)  # Old releases stored only the verified context.
+        self.store.reset_mock()
+        self.issues.append(feed.issue(number=963, title="Another issue", body=fixture.OTHER_BODY))
+        self.reply = lambda: context.answer("a" * 40)
+        self.environment["FACTORY_PACKET_BASE"] = "a" * 40
+        with patch.object(runner, "schedule_guard"), closing(sqlite3.connect(self.state)) as db:
+            _, result = self.invoke(0, scheduled=True)
+            self.assertEqual(result, dict(submitted=1, skipped=1, rejected=0))
+            self.assertEqual(self.store.intake.call_args.args[0].source_id, "dimkox/getzilla/issues/963")
+            self.assertEqual(db.execute("SELECT COUNT(*) FROM issue_admission").fetchone(), (2,))
+            with db:
+                db.execute("UPDATE issue_admission SET context=json_set(context,'$.spec_digest','bad') WHERE number=857")
+            self.assertEqual(self.invoke(1, scheduled=True)[1]["rejected"], 1)
+
+    def test_scheduled_scan_checks_scope_and_authority_on_replay(self):
+        from factory.tests import packet_fixture as fixture
+        self.issues.append(feed.issue(number=857, title=fixture.TITLE, body=fixture.BODY))
+        self.event = feed.event(event_id=38921588843, at="2026-12-10T17:43:20Z")
+        self.environment["FACTORY_PACKET_BASE"] = context.BASE
+        with patch.object(runner, "schedule_guard") as guard:
+            for _ in range(2):
+                _, result = self.invoke(0, scheduled=True)
+                self.assertEqual((result["submitted"], result["skipped"]), (1, 1))
+            self.assertEqual(self.store.intake.call_count, 2)
+            self.assertEqual(len({call.args[0].intent_digest for call in self.store.intake.call_args_list}), 1)
+            self.assertEqual(self.store.intake.call_args.args[0].source_id, "dimkox/getzilla/issues/857")
+            self.assertTrue(all("/857" in path or path.endswith(("/issues", "/main")) for path in self.requests))
+            self.assertGreaterEqual(guard.call_count, 4)
+            guard.side_effect = [None, RuntimeError("private operator failure")]
+            self.invoke(2, scheduled=True)
+            guard.side_effect = None
+            with patch.dict(self.environment, FACTORY_PACKET_BASE="a" * 40):
+                self.assertEqual(self.invoke(0, scheduled=True)[1]["submitted"], 0)
+            for other in (feed.event(38921588843, login="foreign", at="2026-12-10T17:43:20Z"),
+                          feed.event(38921588844, at="2026-12-11T17:43:20Z")):
+                self.event = other
+                self.invoke(1, scheduled=True)
+            self.event = feed.event(event_id=38921588843, at="2026-12-10T17:43:20Z")
+            self.issues[1]["title"] = "changed"
+            self.assertEqual(self.invoke(1, scheduled=True)[1]["submitted"], 0)
+            self.assertEqual(self.store.intake.call_count, 2)
+
+    def test_invalid_packet_cannot_block_a_valid_issue_or_acquire_a_pin(self):
+        from contextlib import closing
+        import sqlite3
+        from factory.tests import packet_fixture as fixture
+        self.environment["FACTORY_PACKET_BASE"] = context.BASE
+        self.issues = [
+            feed.issue(number=963, body=fixture.BODY.replace("python3 -m unittest", "other")),
+            feed.issue(number=964, body=fixture.BODY.replace("landing_renderer.py", "private.key")),
+            feed.issue(number=965, body=fixture.BODY.replace("## GREEN", "## RED")),
+            feed.issue(number=966, body=fixture.BODY, user={"login": "Dimkox", "id": 13}),
+            feed.issue(number=967, body=fixture.BODY),
+            feed.issue(number=968, body=fixture.OTHER_BODY),
+        ]
+        self.events = {967: feed.event(login="other")}
+        with patch.object(runner, "schedule_guard"), closing(sqlite3.connect(self.state)) as db:
+            _, result = self.invoke(1, scheduled=True)
+            self.assertEqual(result, dict(submitted=1, skipped=5, rejected=1))
+            self.assertEqual(db.execute("SELECT number FROM issue_admission").fetchall(), [(968,)])
+        self.store.intake.assert_called_once()
+
+    def test_scheduled_replay_rejects_modified_context_old_pin_or_worker_change(self):
+        import sqlite3
+        from contextlib import closing
+        from factory.tests import packet_fixture as fixture
+
+        self.issues = [feed.issue(number=857, title=fixture.TITLE, body=fixture.BODY)]
+        self.event = feed.event(event_id=38921588843, at="2026-12-10T17:43:20Z")
+        self.environment["FACTORY_PACKET_BASE"] = context.BASE
+        with patch.object(runner, "schedule_guard", return_value="one") as guard, \
+                closing(sqlite3.connect(self.state)) as db:
+            self.invoke(0, scheduled=True)
+            saved, = db.execute("SELECT context FROM issue_admission").fetchone()
+            source = github_intake_context.RepositoryIntakeContextSource(
+                self.root, owner_uid=os.geteuid() + 1, fetch=self.fail, read_git=self.fail,
+                trusted=context.trusted, clock=lambda: self.now)
+            with patch.object(github_intake_context, "_checkout"):
+                runner.check_ledger(db, source, context.BASE, context.GOVERNANCE_DIGEST)
+                with db:
+                    db.execute("UPDATE issue_admission SET number=858")
+                with self.assertRaises(ValueError):
+                    runner.check_ledger(db, source, context.BASE, context.GOVERNANCE_DIGEST)
+                with db:
+                    db.execute("UPDATE issue_admission SET number=857")
+            for section, key in (("governance", "governance_evidence_digest"),
+                                 ("architecture", "architecture_evidence_digest"), ("limits", "max_events")):
+                body = json.loads(saved)
+                body["context"][section][key] = body["context"][section][key] - 1 if section == "limits" else "0" * 64
+                with db:
+                    db.execute("UPDATE issue_admission SET context=?", (json.dumps(body),))
+                self.invoke(1, scheduled=True)
+            with db:
+                db.execute("UPDATE issue_admission SET context=?", (saved,))
+            guard.side_effect = ["one", "two"]
+            self.invoke(1, scheduled=True)
+            guard.side_effect = None
+            with db:
+                db.execute("UPDATE issue_admission SET event_id=1,labeled_at='2026-12-09T12:00:00Z'")
+            self.invoke(1, scheduled=True)
+            self.assertEqual(db.execute("SELECT event_id FROM issue_admission").fetchone(), (1,))
+            self.store.intake.assert_called_once()
+
+    def test_scheduled_delivery_rechecks_pin_under_lock(self):
+        import sqlite3
+        from contextlib import closing
+        from factory.tests import packet_fixture as fixture
+
+        self.issues = [feed.issue(number=857, title=fixture.TITLE, body=fixture.BODY)]
+        self.event = feed.event(event_id=38921588843, at="2026-12-10T17:43:20Z")
+        self.environment["FACTORY_PACKET_BASE"] = context.BASE
+        pin = runner.GitHubIssuePoller._pin
+
+        def changed(poller, *args, **kwargs):
+            intake = pin(poller, *args, **kwargs)
+            with closing(sqlite3.connect(self.state)) as db, db:
+                db.execute("UPDATE issue_admission SET context='{}'")
+            return intake
+
+        with patch.object(runner, "schedule_guard"), patch.object(runner.GitHubIssuePoller, "_pin", changed):
+            self.invoke(1, scheduled=True)
+        self.store.intake.assert_not_called()
+
+    def test_submit_with_exact_main_and_replay_with_the_same_identity(self):
+        check, result = self.invoke(0)
+        self.assertEqual((result["submitted"], result["skipped"]), (1, 0))
+        self.store.require_claw_lab_database.assert_called_once_with()
+        self.assertEqual(len(self.requests), 6)
+        self.assertEqual(self.requests[-2:], ["/repos/Dimkox/Getzilla/git/ref/heads/main"] * 2)
+        self.assertEqual(check.call_count, 2)
+        check.assert_called_with(self.root / "checkout", context.BASE, os.geteuid() + 1, runner.read_git)
+        self.store.intake.assert_called_once()
+        intake, actor, _ = self.store.intake.call_args.args
+        self.assertEqual(actor.scopes, {"task:submit"})
+        self.assertEqual(actor.repositories, {"Dimkox/Getzilla"})
+        self.assertEqual(intake.exact_base_sha, context.BASE)
+        self.assertEqual(intake.source_type, "github_issue_projection")
+        self.assertEqual(intake.m0_authority.bootstrap_exception, "claw-lab-dev")
+        self.requests.clear()
+        check, _ = self.invoke(0)
+        check.assert_not_called()
+        self.assertEqual(len(self.requests), 4)
+        self.assertEqual(self.store.intake.call_args.args[0].idempotency_key, intake.idempotency_key)
+        self.revoke_on_scan = True
+        self.invoke(2)
+        self.assertEqual(self.store.intake.call_count, 2)
+
+    def test_no_submission_on_bad_github_response_or_checkout(self):
+        good = context.answer(context.BASE)
+        for status, encoding, data in (
+            (302, "identity", good), (200, "gzip", good), (200, "identity", good.ljust(65537)),
+            (200, "identity", good.replace(b"/main", b"/next")),
+            (200, "identity", good.replace(b'"ref"', b'"missing"')), (200, "identity", b"{}"),
+        ):
+            with self.subTest(status=status, encoding=encoding, data=data[:120]):
+                self.status, self.encoding = status, encoding
+                self.reply = lambda: data
+                check, _ = self.invoke(1)
+                check.assert_not_called()
+        self.reply = lambda: good
+        self.invoke(1, checkout_error=feed.IssueRejected("checkout rejected"))
+        self.store.intake.assert_not_called()
+
+    def test_poll_transport_failure_is_visible_and_stops_the_scan(self):
+        def offline(argv, **kwargs):
+            self.requests.append(argv[0])
+            raise OSError("test-only-operator-token")
+        self.respond = offline
+        _, counts = self.invoke(1)
+        self.assertEqual(counts["rejected"], 1)
+        self.assertEqual(self.requests, ["/usr/bin/bwrap"])
+        self.store.intake.assert_not_called()
+
+    def test_provisioned_operator_has_no_other_capabilities(self):
+        toolkit = Path(__file__).resolve().parents[1] / "runtime/gf_deploy.sh"
+        definition = next(line.strip() for line in toolkit.read_text().splitlines()
+                          if line.strip().startswith('actor("claw-operator"'))
+        self.assertEqual(definition, 'actor("claw-operator", "operator", ["task:submit"], ["Dimkox/Getzilla"]),')
+
+    def test_missing_ledger_and_database_refusal_fail_before_poll(self):
+        self.store.require_claw_lab_database.side_effect = feed.AuthorityError("test-only-operator-token")
+        self.invoke(2)
+        self.store.require_claw_lab_database.side_effect = None
+        self.state.unlink()
+        self.invoke(2)
+        self.assertFalse(self.state.exists())
+        self.assertEqual(self.requests, [])
+        self.store.intake.assert_not_called()
+
+    def test_revocation_after_pin_prevents_first_delivery_and_replay(self):
+        original = runner.GitHubIssuePoller._deliver
+
+        def revoke(poller, *args):
+            self.operator["scopes"] = ["task:read"]
+            self.save_actor()
+            return original(poller, *args)
+
+        with patch.object(runner.GitHubIssuePoller, "_deliver", revoke):
+            for expected_builds in (2, 0):
+                self.operator["scopes"] = ["task:submit"]
+                self.save_actor()
+                checkout, _ = self.invoke(2)
+                self.assertEqual(checkout.call_count, expected_builds)
+        self.store.intake.assert_not_called()
+
+    def test_expiry_after_pin_prevents_first_delivery_and_replay(self):
+        original = runner.GitHubIssuePoller._deliver
+
+        def expire(poller, *args):
+            self.now = NOW.replace(year=2027)
+            return original(poller, *args)
+
+        with patch.object(runner.GitHubIssuePoller, "_deliver", expire):
+            for expected_builds in (2, 0):
+                self.now = NOW
+                checkout, _ = self.invoke(2)
+                self.assertEqual(checkout.call_count, expected_builds)
+        self.store.intake.assert_not_called()
+
+    def test_partial_submission_count_survives_second_store_error(self):
+        self.issues.extend([feed.issue(number=43), feed.issue(number=44, user={"login": "other"})])
+        self.store.intake.side_effect = [None, RuntimeError("test-only-operator-token")]
+        _, counts = self.invoke(2)
+        self.assertEqual(counts["submitted"], 1)
+        self.assertEqual(counts["skipped"], 1)
+        self.assertEqual(self.store.intake.call_count, 2)
+
+    def test_ledger_must_be_private(self):
+        self.state.chmod(0o644)
+        self.invoke(2)
+        self.assertEqual(self.requests, [])
+        self.store.intake.assert_not_called()
+
+    def test_trusted_builder_order(self):
+        from getzilla.architecture_fitness import architecture_evidence
+        from getzilla.governance import build_governance_handoff, load_governance
+        self.assertEqual(runner.trusted(), (architecture_evidence, build_governance_handoff, load_governance))
+
+    def test_reader_refuses_other_endpoints_before_connecting(self):
+        with patch.object(github_reader, "HTTPSConnection") as make:
+            for path in ("/repos/other/repo/issues/42", "/repos/dimkox/getzilla/issues/1?token=x",
+                         "/repos/Dimkox/Getzilla/git/ref/heads/dev", "//other.invalid/", "/issues\r\n"):
+                with self.assertRaises(ValueError):
+                    github_reader.fetch(path)
+            make.assert_not_called()
+
+    def test_poller_never_constructs_an_implicit_http_client(self):
+        with patch.object(github_transport.httpx, "Client") as client:
+            with self.assertRaises(TypeError):
+                runner.GitHubIssuePoller("Dimkox/Getzilla", admission_state=self.state)
+            with self.assertRaises(ValueError):
+                runner.GitHubIssuePoller("Dimkox/Getzilla", admission_state=self.state, transport=None)
+            with self.assertRaises(ValueError):
+                github_transport.IssueReader({}, None)
+            with self.assertRaises(ValueError):
+                runner.GitHubIssuePoller("Dimkox/Getzilla", admission_state=self.state, transport=Mock())
+            with self.assertRaises(ValueError):
+                github_transport.IssueReader({}, object())
+            client.assert_not_called()
+
+    def test_lab_requires_an_exact_anonymous_transport_before_access(self):
+        from threading import Event
+        from getzilla_factory.models import Actor
+        from getzilla_factory.service import AuthorizationError, FactoryService
+
+        actor = Actor("claw-operator", "operator", frozenset({"task:submit"}), frozenset({"Dimkox/Getzilla"}))
+        for transport, token in ((github_transport.PublicGitHubTransport(), "test-only"),
+                                 (github_transport.httpx.MockTransport(Mock()), None)):
+            with self.subTest(kind=type(transport)), runner.GitHubIssuePoller(
+                    "Dimkox/Getzilla", token, admission_state=self.state, transport=transport) as poller:
+                with patch.object(poller, "run") as run, self.assertRaises(AuthorizationError):
+                    FactoryService(self.store).run_claw_lab_github_intake(
+                        poller, actor=actor, prepare=Mock(), observe=Mock(), clock=lambda: NOW,
+                        stop=Event(), interval_seconds=60)
+                run.assert_not_called()
+        self.assertEqual(self.store.method_calls, [])
+
+    def test_subclass_cannot_override_the_sandbox(self):
+        class Other(github_transport.PublicGitHubTransport):
+            pass
+
+        with self.assertRaises(ValueError):
+            runner.GitHubIssuePoller("Dimkox/Getzilla", admission_state=self.state, transport=Other())
+
+    def test_public_transport_rejects_non_get_authorization_and_foreign_hosts(self):
+        with patch.object(github_transport, "read_public") as read:
+            for method, authority, headers in (("GET", "api.github.com", {"Authorization": "test"}),
+                                               ("POST", "api.github.com", {}), ("GET", "other.invalid", {}),
+                                               ("GET", "api.github.com:8443", {})):
+                request = github_transport.httpx.Request(method, f"https://{authority}/repos/dimkox/getzilla/issues",
+                                                        headers=headers)
+                with self.subTest(method=method, host=authority), self.assertRaises(github_transport.httpx.TransportError):
+                    github_transport.PublicGitHubTransport().handle_request(request)
+            read.assert_not_called()
+
+    def test_reader_bounds_each_resource_and_refuses_truncation(self):
+        with patch.object(github_reader, "HTTPSConnection") as make:
+            response = make.return_value.getresponse.return_value
+            response.status = 200
+            response.getheader.return_value = "identity"
+            for path, limit in (("/repos/Dimkox/Getzilla/git/ref/heads/main", 65536),
+                                ("/repos/dimkox/getzilla/issues/857", 16 * 1024 * 1024)):
+                response.length = 0
+                response.read.return_value = b"x" * limit
+                self.assertEqual(len(github_reader.fetch(path)), limit)
+                response.read.assert_called_with(limit + 1)
+                for length, size in ((1, 3), (0, limit + 1)):
+                    response.length = length
+                    response.read.return_value = b"x" * size
+                    with self.assertRaisesRegex(ValueError, "response size"):
+                        github_reader.fetch(path)

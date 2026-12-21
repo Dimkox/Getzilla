@@ -1257,6 +1257,29 @@
     },
     {
       "allowed_data": [
+        "DATA-FACTORY-STATE"
+      ],
+      "authentication": "local_os",
+      "direction": "from_to",
+      "failure_behavior": {
+        "correlation_id": "required",
+        "idempotency": "not_required",
+        "max_retries": 0,
+        "mode": "fail_closed",
+        "observable_signal": "SIG-FACTORY-CONTROL-FAILURE",
+        "terminal_action": "reject",
+        "timeout_ms": 30000
+      },
+      "from": "NODE-FACTORY-CONTROL",
+      "id": "EDGE-FACTORY-CONTROL-MODEL-PROXY-UDS",
+      "network_policy": "no_network",
+      "protocol": "unix_http",
+      "sync_or_async": "synchronous",
+      "to": "NODE-FACTORY-CONTROL",
+      "type": "control"
+    },
+    {
+      "allowed_data": [
         "DATA-FACTORY-INTENT",
         "DATA-FACTORY-STATE"
       ],
@@ -1700,6 +1723,54 @@
     },
     {
       "allowed_data": [
+        "DATA-REPOSITORY-SOURCE",
+        "DATA-PR-PROJECTION"
+      ],
+      "authentication": "none",
+      "direction": "from_to",
+      "failure_behavior": {
+        "correlation_id": "not_required",
+        "idempotency": "not_required",
+        "max_retries": 0,
+        "mode": "fail_closed",
+        "observable_signal": "SIG-LOCAL-VALIDATION-FAILURE",
+        "terminal_action": "reject",
+        "timeout_ms": 10000
+      },
+      "from": "NODE-LOCAL-FACTORY-INTAKE",
+      "id": "EDGE-LOCAL-FACTORY-INTAKE-GITHUB",
+      "network_policy": "allowlisted_egress",
+      "protocol": "https",
+      "sync_or_async": "synchronous",
+      "to": "NODE-GITHUB",
+      "type": "dependency"
+    },
+    {
+      "allowed_data": [
+        "DATA-REPOSITORY-SOURCE",
+        "DATA-PR-PROJECTION"
+      ],
+      "authentication": "local_os",
+      "direction": "from_to",
+      "failure_behavior": {
+        "correlation_id": "not_required",
+        "idempotency": "not_required",
+        "max_retries": 0,
+        "mode": "fail_closed",
+        "observable_signal": "SIG-FACTORY-CONTROL-FAILURE",
+        "terminal_action": "reject",
+        "timeout_ms": 15000
+      },
+      "from": "NODE-FACTORY-CONTROL",
+      "id": "EDGE-FACTORY-CONTROL-LOCAL-INTAKE",
+      "network_policy": "no_network",
+      "protocol": "local_subprocess",
+      "sync_or_async": "synchronous",
+      "to": "NODE-LOCAL-FACTORY-INTAKE",
+      "type": "dependency"
+    },
+    {
+      "allowed_data": [
         "DATA-CHECK-STATUS"
       ],
       "authentication": "none",
@@ -1815,6 +1886,170 @@
       "sync_or_async": "synchronous",
       "to": "NODE-GITHUB",
       "type": "data_flow"
+    },
+    {
+      "allowed_data": [
+        "DATA-CHECK-STATUS",
+        "DATA-PR-PROJECTION"
+      ],
+      "authentication": "external_managed",
+      "direction": "from_to",
+      "failure_behavior": {
+        "correlation_id": "not_required",
+        "idempotency": "required",
+        "max_retries": 0,
+        "mode": "fail_closed",
+        "observable_signal": "SIG-LOCAL-VALIDATION-FAILURE",
+        "terminal_action": "reject",
+        "timeout_ms": 30000
+      },
+      "from": "NODE-GZ-AUTOMERGE",
+      "id": "EDGE-GZ-AUTOMERGE-GITHUB",
+      "network_policy": "allowlisted_egress",
+      "protocol": "https",
+      "sync_or_async": "synchronous",
+      "to": "NODE-GITHUB",
+      "type": "data_flow"
+    },
+    {
+      "allowed_data": [
+        "DATA-GOVERNANCE-EVIDENCE"
+      ],
+      "authentication": "external_managed",
+      "direction": "from_to",
+      "failure_behavior": {
+        "correlation_id": "not_required",
+        "idempotency": "not_required",
+        "max_retries": 0,
+        "mode": "fail_closed",
+        "observable_signal": "SIG-LOCAL-VALIDATION-FAILURE",
+        "terminal_action": "reject",
+        "timeout_ms": 20000
+      },
+      "from": "NODE-GZ-AUTOMERGE",
+      "id": "EDGE-GZ-AUTOMERGE-JIRA",
+      "network_policy": "allowlisted_egress",
+      "protocol": "https",
+      "sync_or_async": "synchronous",
+      "to": "NODE-JIRA",
+      "type": "data_flow"
+    },
+    {
+      "allowed_data": [
+        "DATA-PR-PROJECTION",
+        "DATA-REPOSITORY-SOURCE"
+      ],
+      "authentication": "external_managed",
+      "direction": "from_to",
+      "failure_behavior": {
+        "correlation_id": "not_required",
+        "idempotency": "required",
+        "max_retries": 0,
+        "mode": "fail_closed",
+        "observable_signal": "SIG-LOCAL-VALIDATION-FAILURE",
+        "terminal_action": "reject",
+        "timeout_ms": 120000
+      },
+      "from": "NODE-GZ-PUBLISH",
+      "id": "EDGE-GZ-PUBLISH-GITHUB",
+      "network_policy": "allowlisted_egress",
+      "protocol": "https",
+      "sync_or_async": "synchronous",
+      "to": "NODE-GITHUB",
+      "type": "data_flow"
+    },
+    {
+      "allowed_data": [
+        "DATA-GOVERNANCE-EVIDENCE"
+      ],
+      "authentication": "external_managed",
+      "direction": "from_to",
+      "failure_behavior": {
+        "correlation_id": "not_required",
+        "idempotency": "required",
+        "max_retries": 0,
+        "mode": "fail_closed",
+        "observable_signal": "SIG-LOCAL-VALIDATION-FAILURE",
+        "terminal_action": "reject",
+        "timeout_ms": 20000
+      },
+      "from": "NODE-GZ-PUBLISH",
+      "id": "EDGE-GZ-PUBLISH-JIRA",
+      "network_policy": "allowlisted_egress",
+      "protocol": "https",
+      "sync_or_async": "synchronous",
+      "to": "NODE-JIRA",
+      "type": "data_flow"
+    },
+    {
+      "allowed_data": [
+        "DATA-PR-PROJECTION",
+        "DATA-REPOSITORY-SOURCE"
+      ],
+      "authentication": "local_os",
+      "direction": "from_to",
+      "failure_behavior": {
+        "correlation_id": "not_required",
+        "idempotency": "required",
+        "max_retries": 0,
+        "mode": "fail_closed",
+        "observable_signal": "SIG-LOCAL-VALIDATION-FAILURE",
+        "terminal_action": "reject",
+        "timeout_ms": 120000
+      },
+      "from": "NODE-FACTORY-CONTROL",
+      "id": "EDGE-FACTORY-CONTROL-GZ-PUBLISH",
+      "network_policy": "no_network",
+      "protocol": "filesystem",
+      "sync_or_async": "batch",
+      "to": "NODE-GZ-PUBLISH",
+      "type": "data_flow"
+    },
+    {
+      "allowed_data": [
+        "DATA-GOVERNANCE-EVIDENCE"
+      ],
+      "authentication": "local_os",
+      "direction": "from_to",
+      "failure_behavior": {
+        "correlation_id": "not_required",
+        "idempotency": "not_required",
+        "max_retries": 0,
+        "mode": "fail_closed",
+        "observable_signal": "SIG-LOCAL-VALIDATION-FAILURE",
+        "terminal_action": "reject",
+        "timeout_ms": 5000
+      },
+      "from": "NODE-GZ-PUBLISH",
+      "id": "EDGE-GZ-PUBLISH-GZ-AUTOMERGE",
+      "network_policy": "no_network",
+      "protocol": "python_import",
+      "sync_or_async": "synchronous",
+      "to": "NODE-GZ-AUTOMERGE",
+      "type": "dependency"
+    },
+    {
+      "allowed_data": [
+        "DATA-PR-PROJECTION"
+      ],
+      "authentication": "local_os",
+      "direction": "from_to",
+      "failure_behavior": {
+        "correlation_id": "not_required",
+        "idempotency": "not_required",
+        "max_retries": 0,
+        "mode": "fail_closed",
+        "observable_signal": "SIG-LOCAL-VALIDATION-FAILURE",
+        "terminal_action": "reject",
+        "timeout_ms": 5000
+      },
+      "from": "NODE-GZ-PUBLISH",
+      "id": "EDGE-GZ-PUBLISH-FACTORY-CONTROL",
+      "network_policy": "no_network",
+      "protocol": "python_import",
+      "sync_or_async": "synchronous",
+      "to": "NODE-FACTORY-CONTROL",
+      "type": "dependency"
     },
     {
       "allowed_data": [
@@ -3568,6 +3803,9 @@
         "factory/src/getzilla_factory/vibevm_store.py",
         "factory/src/getzilla_factory/service.py",
         "factory/src/getzilla_factory/verification_runner.py",
+        "factory/src/getzilla_factory/gz_reviewer.py",
+        "factory/src/getzilla_factory/gz_reviewer_execute.py",
+        "factory/src/getzilla_factory/gz_reviewer_runtime.py",
         "factory/src/getzilla_factory/state.py",
         "factory/src/getzilla_factory/store.py",
         "factory/src/getzilla_factory/v15_contracts.py",
@@ -3581,7 +3819,17 @@
         "factory/src/getzilla_factory/writer_confine.py",
         "factory/src/getzilla_factory/writer_port.py",
         "factory/src/getzilla_factory/model_writer.py",
-        "factory/src/getzilla_factory/model_proxy.py"
+        "factory/src/getzilla_factory/packet_client.py",
+        "factory/src/getzilla_factory/packet_install.py",
+        "factory/src/getzilla_factory/packet_scope.py",
+        "factory/src/getzilla_factory/model_proxy.py",
+        "factory/src/getzilla_factory/planner.py",
+        "factory/src/getzilla_factory/github_intake.py",
+        "scripts/getzilla_factory_intake.py",
+        "scripts/getzilla_factory_publish.py",
+        "factory/src/getzilla_factory/m0_actions.py",
+        "factory/src/getzilla_factory/github_intake_preparer.py",
+        "factory/src/getzilla_factory/github_intake_context.py"
       ],
       "runtime": {
         "evidence": "source_described",
@@ -3590,7 +3838,8 @@
         "network": "local_only"
       },
       "secrets": [
-        "SECRET-FACTORY-DATABASE"
+        "SECRET-FACTORY-DATABASE",
+        "SECRET-FACTORY-TOKEN"
       ],
       "trust_domain": "TD-FACTORY-CONTROL",
       "type": "local_component"
@@ -4032,6 +4281,64 @@
     },
     {
       "data_classification": "DATA-GOVERNANCE-EVIDENCE",
+      "id": "NODE-GZ-AUTOMERGE",
+      "owner": "repository engineering",
+      "public_contracts": [],
+      "repository_paths": [
+        "scripts/gz_automerge.py"
+      ],
+      "runtime": {
+        "evidence": "source_described",
+        "kind": "python_process",
+        "lifecycle": "on_demand",
+        "network": "declared_egress"
+      },
+      "secrets": [
+        "SECRET-GZ-AUTOMERGE-GITHUB",
+        "SECRET-GZ-AUTOMERGE-JIRA"
+      ],
+      "trust_domain": "TD-LOCAL-PREFLIGHT",
+      "type": "local_component"
+    },
+    {
+      "data_classification": "DATA-GOVERNANCE-EVIDENCE",
+      "id": "NODE-GZ-PUBLISH",
+      "owner": "repository engineering",
+      "public_contracts": [],
+      "repository_paths": [
+        "scripts/gz_publish.py"
+      ],
+      "runtime": {
+        "evidence": "source_described",
+        "kind": "python_process",
+        "lifecycle": "on_demand",
+        "network": "declared_egress"
+      },
+      "secrets": [
+        "SECRET-GZ-AUTOMERGE-GITHUB",
+        "SECRET-GZ-AUTOMERGE-JIRA"
+      ],
+      "trust_domain": "TD-LOCAL-PREFLIGHT",
+      "type": "local_component"
+    },
+    {
+      "data_classification": "DATA-GOVERNANCE-EVIDENCE",
+      "id": "NODE-JIRA",
+      "owner": "Atlassian",
+      "public_contracts": [],
+      "repository_paths": [],
+      "runtime": {
+        "evidence": "source_described",
+        "kind": "external_managed",
+        "lifecycle": "long_running",
+        "network": "external_managed"
+      },
+      "secrets": [],
+      "trust_domain": "TD-EXTERNAL-PLATFORM",
+      "type": "external_system"
+    },
+    {
+      "data_classification": "DATA-GOVERNANCE-EVIDENCE",
       "id": "NODE-GOVERNANCE-REGISTRIES",
       "owner": "repository engineering",
       "public_contracts": [],
@@ -4210,6 +4517,26 @@
         "kind": "python_process",
         "lifecycle": "on_demand",
         "network": "none"
+      },
+      "secrets": [],
+      "trust_domain": "TD-LOCAL-PREFLIGHT",
+      "type": "local_component"
+    },
+    {
+      "data_classification": "DATA-PR-PROJECTION",
+      "id": "NODE-LOCAL-FACTORY-INTAKE",
+      "owner": "local factory operators",
+      "public_contracts": [],
+      "repository_paths": [
+        "factory/src/getzilla_factory/github_reader.py",
+        "factory/src/getzilla_factory/github_transport.py",
+        "factory/src/getzilla_factory/intake_clone.py"
+      ],
+      "runtime": {
+        "evidence": "source_described",
+        "kind": "python_process",
+        "lifecycle": "on_demand",
+        "network": "declared_egress"
       },
       "secrets": [],
       "trust_domain": "TD-LOCAL-PREFLIGHT",
@@ -5232,6 +5559,14 @@
     {
       "classification": "trust_material",
       "id": "SECRET-GITHUB-APP"
+    },
+    {
+      "classification": "trust_material",
+      "id": "SECRET-GZ-AUTOMERGE-GITHUB"
+    },
+    {
+      "classification": "trust_material",
+      "id": "SECRET-GZ-AUTOMERGE-JIRA"
     },
     {
       "classification": "trust_material",

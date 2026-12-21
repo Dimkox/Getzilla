@@ -349,6 +349,25 @@ class ServerTests(unittest.TestCase):
             ):
                 build_app(settings, **dependencies)
 
+    def test_lab_packet_store_has_no_fallback_to_unbound_store(self):
+        from getzilla_factory.packet_scope import PacketBoundary
+
+        settings = FactorySettings("runtime", Path("/run/factory.sock"), Path("/run/actors.json"), "attest", True)
+        registry, artifact, snapshot = self.execution_dependencies()
+        boundary = PacketBoundary(lambda _: None)
+        options = dict(packet_boundary=boundary, execution_registry=registry, artifact_broker=artifact,
+                       snapshot_broker=snapshot)
+        with self.assertRaises(ServerError):
+            build_app(settings, **options, workflow_root=Path("/other"))
+        with (
+            patch("getzilla_factory.server.PostgresFactoryStore") as store,
+            patch("getzilla_factory.server._runtime_readiness", side_effect=RuntimeError),
+            self.assertRaises(ServerError),
+        ):
+            build_app(settings, **options)
+        store.assert_called_once_with("runtime", workflow_boundary=boundary)
+        store.return_value.require_claw_lab_database.assert_called_once_with()
+
     def test_main_accepts_explicit_composition_before_preparing_socket(self):
         from getzilla_factory import server
 

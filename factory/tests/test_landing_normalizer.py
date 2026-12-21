@@ -435,5 +435,77 @@ class CodexLandingNormalizerTests(unittest.TestCase):
                 self.assertRegex(outcome.evidence.provider_evidence_digest, r"^[0-9a-f]{64}$")
 
 
+class NullExecutableProfileTests(unittest.TestCase):
+    def test_null_byte_in_profile_executable_is_refused_as_drift(self):
+        payload = b"local brief"
+        configured = CodexLandingProfile.from_facts(
+            {
+                "schema_version": 1,
+                "profile_id": "codex-landing-offline-fixture",
+                "provider_id": "codex-offline-fixture",
+                "model_id": "fixture-model-v1",
+                "cli_version": "0.153.4",
+                "executable": "/opt/codex\0sealed-codex-fixture",
+                "executable_sha256": hashlib.sha256(b"sealed-codex-fixture").hexdigest(),
+                "prompt_template_digest": LANDING_NORMALIZER_PROMPT_SHA256,
+                "tool_policy_digest": "3" * 64,
+                "output_schema_digest": LANDING_NORMALIZATION_DRAFT_SCHEMA_SHA256,
+                "decoder_digest": "5" * 64,
+                "timeout_seconds": 30,
+                "max_stdout_bytes": 262_144,
+                "max_stderr_bytes": 65_536,
+                "available": True,
+            }
+        )
+        reads = []
+        runner = RecordingExecutor()
+        try:
+            outcome = CodexLandingNormalizer(
+                configured, runner, clock=lambda: NOW
+            ).normalize(
+                LandingNormalizationRequest(
+                    source(payload, kind="text", media_type="text/plain", job_id="null-executable"),
+                    configured.profile_digest,
+                ),
+                lambda: reads.append(True),
+            )
+        except Exception:
+            # No chained context: the printed failure starts with the frame of this method.
+            raise AssertionError("normalize did not refuse a NUL profile executable as drift") from None
+        self.assertEqual(("provider_unavailable", "profile_drift"), (outcome.state, outcome.reason_code))
+        self.assertEqual([], reads)
+        self.assertEqual([], runner.requests)
+
+
+class UnsupportedMethodDocxTests(unittest.TestCase):
+    def test_unsupported_compression_method_in_docx_is_refused_with_contract_error(self):
+        payload = bytearray(docx("Safe partner brief"))
+        for signature, method_offset, name_length_offset, name_offset in (
+            (b"PK\x01\x02", 10, 28, 46),
+            (b"PK\x03\x04", 8, 26, 30),
+        ):
+            position = 0
+            while True:
+                position = payload.find(signature, position)
+                if position < 0:
+                    break
+                name_length = int.from_bytes(
+                    payload[position + name_length_offset:position + name_length_offset + 2], "little"
+                )
+                name = bytes(payload[position + name_offset:position + name_offset + name_length])
+                if name == b"word/document.xml":
+                    payload[position + method_offset:position + method_offset + 2] = (9).to_bytes(2, "little")
+                position += 4
+        try:
+            normalize_landing_text("docx", bytes(payload))
+        except LandingContractError:
+            pass
+        except Exception:
+            # No chained context: the printed failure starts with the frame of this method.
+            raise AssertionError("an unsupported compression method did not raise LandingContractError") from None
+        else:
+            raise AssertionError("an unsupported compression method was accepted")
+
+
 if __name__ == "__main__":
     unittest.main()

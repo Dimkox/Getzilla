@@ -397,5 +397,73 @@ class LandingContractTests(unittest.TestCase):
         self.assertFalse(error["additionalProperties"])
 
 
+class StrictJsonLimitTests(unittest.TestCase):
+    def test_deeply_nested_json_is_rejected_as_invalid_json(self):
+        try:
+            landing_contracts.strict_json_object(b"[" * 100000 + b"]" * 100000, maximum=262144)
+        except LandingContractError as exc:
+            self.assertEqual(exc.code, "invalid_json")
+        except Exception:
+            # No chained context: the printed failure starts with the frame of this method.
+            raise AssertionError("strict_json_object did not raise LandingContractError") from None
+        else:
+            raise AssertionError("strict_json_object did not raise")
+
+    def test_integer_above_the_digit_limit_is_rejected_as_invalid_json(self):
+        try:
+            landing_contracts.strict_json_object(b'{"n":' + b"9" * 5000 + b"}")
+        except LandingContractError as exc:
+            self.assertEqual(exc.code, "invalid_json")
+        except Exception:
+            # No chained context: the printed failure starts with the frame of this method.
+            raise AssertionError("strict_json_object did not raise LandingContractError") from None
+        else:
+            raise AssertionError("strict_json_object did not raise")
+
+
+class NamedValueTests(unittest.TestCase):
+    def test_a_list_where_a_name_is_expected_is_refused_with_contract_error(self):
+        documents = (
+            (StaticLandingSpecV1, spec_facts(direction=[])),
+            (LandingAttemptV1, attempt_facts(outcome={})),
+        )
+        for contract, document in documents:
+            try:
+                contract.from_facts(document)
+            except LandingContractError:
+                pass
+            except Exception:
+                # No chained context: the printed failure starts with the frame of this method.
+                raise AssertionError("from_facts did not raise LandingContractError") from None
+            else:
+                raise AssertionError("from_facts did not raise")
+
+
+class MediaTypeValueTests(unittest.TestCase):
+    def test_unhashable_media_values_are_refused_with_contract_error(self):
+        for changes in ({"media_kind": []}, {"media_kind": {}}, {"media_type": []}, {"media_type": {}}):
+            try:
+                LandingInputV1.from_facts(input_facts(**changes))
+            except LandingContractError as exc:
+                self.assertEqual(exc.code, "media_type")
+            except Exception:
+                # No chained context: the printed failure starts with the frame of this method.
+                raise AssertionError("from_facts did not raise LandingContractError") from None
+            else:
+                raise AssertionError("from_facts did not raise")
+
+class EvaluationDecisionValueTests(unittest.TestCase):
+    def test_unhashable_decision_is_refused_with_contract_error(self):
+        for changes in ({"decision": []}, {"decision": {}}):
+            try:
+                LandingEvaluationV1.from_facts(evaluation_facts(**changes))
+            except LandingContractError as exc:
+                self.assertEqual(exc.code, "evaluation_decision")
+            except Exception:
+                # No chained context: the printed failure starts with the frame of this method.
+                raise AssertionError("from_facts did not raise LandingContractError") from None
+            else:
+                raise AssertionError("from_facts did not raise")
+
 if __name__ == "__main__":
     unittest.main()

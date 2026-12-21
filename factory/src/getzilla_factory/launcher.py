@@ -9,6 +9,7 @@ from __future__ import annotations
 
 from collections.abc import Callable
 from dataclasses import dataclass
+from functools import partial
 import hashlib
 import json
 import os
@@ -30,9 +31,12 @@ from .adapters import AdapterConformance, AdapterRegistry, TrustedExecutionProfi
 from .contracts import canonical_digest
 from .execution_contracts import ExecutionSelectionV1, TaskPacketV1
 from .local_writer import LocalWriter, WriterStop, local_result_envelope
-from .model_writer import ModelWriterProfile
+from .model_writer import ModelProxyLock, ModelWriterError, ModelWriterProfile, local_model_writer
+from . import packet_client, packet_scope
+from .model_proxy import ModelProxyError, require_healthy_usage_journal, snapshot_usage_journal
 from .models import Actor, ExecutionGrant, ExecutionStage, FailureClass, LeaseGrant
 from .pricing import PriceTableV1, price_table_digest
+from .protocol import PROTOCOL_VERSION_V2
 from .settings import FactorySettings, SettingsError, read_private_file, read_token_file
 from .store import StoreError
 from .workspace import (
@@ -47,10 +51,11 @@ from .worker import WorkerProcess, compose_worker_from_environment
 from .writer_confine import BubblewrapConfine, WriterConfine
 from .writer_port import WriterPort
 
-PROFILE_KEYS = frozenset({
+LEGACY_V1_PROFILE_KEYS = frozenset({
     "schema_version", "selection", "allowed_roles", "execution_eligible", "repository_root",
-    "runtime_root", "writer", "checks", "prompt_file", "policy_version", "model",
+    "runtime_root", "writer", "checks", "prompt_file", "policy_version",
 })
+PROFILE_KEYS = LEGACY_V1_PROFILE_KEYS | {"model"}
 MAX_PROFILE_BYTES = 65_536
 MAX_PROMPT_BYTES = 262_144
 ROLES = frozenset({"reader", "writer"})
@@ -123,7 +128,8 @@ def load_worker_profile(path: Path) -> WorkerProfile:
         data = json.loads(raw)
     except (UnicodeDecodeError, json.JSONDecodeError) as exc:
         raise LauncherError("worker_profile_invalid") from exc
-    if not isinstance(data, dict) or set(data) != PROFILE_KEYS or data["schema_version"] != 1:
+    if (not isinstance(data, dict) or set(data) not in (PROFILE_KEYS, LEGACY_V1_PROFILE_KEYS)
+            or data["schema_version"] != 1):
         raise LauncherError("worker_profile_invalid")
     if data["execution_eligible"] is not True:
         raise LauncherError("provider_ineligible")
@@ -142,18 +148,27 @@ def load_worker_profile(path: Path) -> WorkerProfile:
     local_writer_provider = provider.provider_id == LOCAL_WRITER_PROVIDER_ID
     if local_writer_provider and provider.adapter_id != LOCAL_WRITER_ADAPTER_ID:
         raise LauncherError("provider_not_local_writer")
+    model_data = data.get("model")
     model: ModelWriterProfile | None = None
     if local_writer_provider:
-        if data["model"] is not None:
+        if model_data is not None:
             # The no-model writer names no client: a model section would promise a call it cannot make.
             raise LauncherError("model_profile_unexpected")
     else:
-        if data["model"] is None:
+        if model_data is None:
             raise LauncherError("model_profile_required")
         try:
-            model = ModelWriterProfile.from_dict(data["model"])
+            model = ModelWriterProfile.from_dict(model_data)
         except (ValueError, TypeError, KeyError) as exc:
             raise LauncherError("worker_model_profile_invalid") from exc
+    if provider.adapter_id == packet_client.CLIENT or (model and model.client_id == packet_client.CLIENT):
+        digest = hashlib.sha256(Path(packet_client.__file__).read_bytes()).hexdigest()
+        if (model is None or model.client_id != packet_client.CLIENT or provider.adapter_id != packet_client.CLIENT
+                or model.model_id != packet_client.MODEL or provider.model_id != packet_client.MODEL
+                or provider.adapter_digest != digest or provider.native_digest != digest
+                or selection.prompt_template_digest != packet_scope.TEMPLATE_DIGEST or data["checks"] != []
+                or selection.capability_policy.allowed_paths or roles != ("writer",)):
+            raise LauncherError("worker_packet_template_invalid")
     # The conformance states exactly the profile that the operator holds; nothing is observed at run time.
     conformance = AdapterConformance(
         provider_id=provider.provider_id,
@@ -177,7 +192,7 @@ def load_worker_profile(path: Path) -> WorkerProfile:
         raise LauncherError("worker_checks_invalid")
     checks = tuple(_argv(check, "worker_checks_invalid") for check in checks_raw)
     if "writer" in roles:
-        if not checks:
+        if not checks and provider.adapter_id != packet_client.CLIENT:
             raise LauncherError("worker_checks_required")
         if model is not None:
             # The client command of the model replaces the writer command: a profile that holds both
@@ -318,6 +333,7 @@ class WorkspaceJanitor:
     passed result. A commit that cannot be anchored keeps its directory: the result is never dropped.
     A run that an outside stop ended (``lease_lost``, ``cancelled``) is never removed: it moves to
     ``<runtime root>/quarantine/<run identity>`` and stays there until an operator decides.
+    A run refused for unavailable model usage moves there without publishing a result ref.
     """
 
     def __init__(self, runtime_root: Path, broker: TrustedWorkspaceBroker, *, repository: Path | None = None):
@@ -348,6 +364,55 @@ class WorkspaceJanitor:
         return WorkspaceReleaseOutcome(status)
 
     @staticmethod
+    def _usage_refusal_record(handle: WorkspaceHandle) -> dict:
+        return {"reason": "model_writer_usage_unavailable", "task_id": handle.task_id, "run_id": handle.run_id}
+
+    def quarantine_usage_refusal(self, handle: WorkspaceHandle, timeout_seconds: float) -> WorkspaceReleaseOutcome:
+        run = self.run_directory(handle)
+        if not self._run_exists(run):
+            raise WorkspaceError("workspace_usage_refusal_marker_failed")
+        try:
+            directory = os.open(run, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+            try:
+                descriptor = os.open("usage_refused.json", os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600,
+                                     dir_fd=directory)
+                with os.fdopen(descriptor, "w", encoding="utf-8") as stream:
+                    json.dump(self._usage_refusal_record(handle), stream, sort_keys=True)
+                    stream.flush()
+                    os.fsync(stream.fileno())
+                os.fsync(directory)
+            finally:
+                os.close(directory)
+        except OSError as exc:
+            raise WorkspaceError("workspace_usage_refusal_marker_failed") from exc
+        return self.release(handle, timeout_seconds)
+
+    def _usage_refusal_reason(self, run: Path, handle: WorkspaceHandle) -> str | None:
+        marker = run / "usage_refused.json"
+        fallback = "workspace_usage_refusal_marker_unreadable"
+        try:
+            info = marker.lstat()
+        except FileNotFoundError:
+            return None
+        except OSError:
+            return fallback
+        if not stat.S_ISREG(info.st_mode) or info.st_uid != os.geteuid():
+            return fallback
+
+        def open_marker(path, flags):
+            return os.open(path, flags | os.O_NOFOLLOW | os.O_NONBLOCK)
+
+        try:
+            with open(marker, "rb", opener=open_marker) as stream:
+                current = os.fstat(stream.fileno())
+                if (current.st_dev, current.st_ino) != (info.st_dev, info.st_ino) or not 0 < current.st_size <= 4096:
+                    return fallback
+                record = json.loads(stream.read(4096))
+        except (OSError, ValueError, RecursionError):
+            return fallback
+        return record["reason"] if record == self._usage_refusal_record(handle) else fallback
+
+    @staticmethod
     def _report(run: Path) -> dict | None:
         """The result report of a run, or None when the run holds no readable report."""
         try:
@@ -358,8 +423,8 @@ class WorkspaceJanitor:
             raise WorkspaceError("workspace_result_unreadable") from exc
         return report if isinstance(report, dict) else None
 
-    def _quarantine(self, run: Path, handle: WorkspaceHandle, report: dict) -> None:
-        """Move a run that an outside stop ended to quarantine: the worktree is kept for the operator."""
+    def _quarantine(self, run: Path, handle: WorkspaceHandle, reason: str | None) -> None:
+        """Move the run and record why the worktree is kept for the operator."""
         target = self.runtime_root / "quarantine"
         destination = target / run.name
         if destination.exists():
@@ -371,7 +436,7 @@ class WorkspaceJanitor:
         except OSError as exc:
             raise WorkspaceError("workspace_quarantine_failed") from exc
         os.chmod(destination, 0o700)
-        record = {"reason": report.get("stop_reason"), "task_id": handle.task_id, "run_id": handle.run_id,
+        record = {"reason": reason, "task_id": handle.task_id, "run_id": handle.run_id,
                   "quarantined_at": datetime.now(timezone.utc).isoformat()}
         try:
             descriptor = os.open(destination / "quarantine.json", os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
@@ -398,18 +463,28 @@ class WorkspaceJanitor:
                 raise TimeoutError("workspace release margin exhausted")
             anchor_result(self.repository, handle.task_id, handle.run_id, head)
 
-    def _remove(self, run: Path, handle: WorkspaceHandle, deadline: float) -> str:
+    @staticmethod
+    def _run_exists(run: Path) -> bool:
         try:
             info = run.lstat()
         except FileNotFoundError:
-            return "absent"
+            return False
         except OSError as exc:
             raise WorkspaceError("workspace_root_unavailable") from exc
         if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.geteuid():
             raise WorkspaceError("workspace_root_changed")
+        return True
+
+    def _remove(self, run: Path, handle: WorkspaceHandle, deadline: float) -> str:
+        if not self._run_exists(run):
+            return "absent"
+        quarantine_reason = self._usage_refusal_reason(run, handle)
+        if quarantine_reason is not None:
+            self._quarantine(run, handle, quarantine_reason)
+            return "quarantined"
         report = self._report(run)
         if isinstance(report, dict) and report.get("status") == "stopped":
-            self._quarantine(run, handle, report)
+            self._quarantine(run, handle, report.get("stop_reason"))
             return "quarantined"
         self._anchor(report, handle, deadline)
         # A Git worktree is removed through Git first, so that the repository keeps no stale record.
@@ -484,24 +559,26 @@ class DispatchOutcome:
     anchored_ref: str | None
 
 
-def default_writer_port(profile: WorkerProfile, confine: WriterConfine | None) -> WriterPort:
+def default_writer_port(profile: WorkerProfile, confine: WriterConfine | None, *,
+                        proxy_lock: ModelProxyLock | None = None) -> WriterPort:
     """The writer of one composed profile: the no-model local writer, or the model writer behind its
     replaceable adapter. The dispatch calls the port and knows no implementation.
 
     The composition refuses a provider with a model that has no boundary: the boundary of the writer
-    is the acceptance condition of T06, and the isolation of the worker stays off by default. The
-    composition also refuses a provider with a model while the usage fact of a model run has no
-    source: the refusal here, at the composition of the worker, keeps the unit from coming up at
-    all, so such a provider never claims a task and never drops it after the claim.
+    is the acceptance condition of T06, and the isolation of the worker stays off by default.
     """
     if profile.selection.provider.provider_id != LOCAL_WRITER_PROVIDER_ID:
         if confine is None:
             raise LauncherError("model_writer_requires_boundary")
         if profile.model is None:
             raise LauncherError("worker_model_profile_invalid")
-        # The next PR of T06-3 records the usage from the answer of the model; until then no run of
-        # a model provider may exist, because it would put zero tokens on record.
-        raise LauncherError("model_writer_usage_unavailable")
+        try:
+            return local_model_writer(
+                repository=profile.repository_root, runtime=profile.runtime_root, checks=profile.checks,
+                model=profile.model, confine=confine, proxy_lock=proxy_lock,
+            )
+        except ModelWriterError as exc:
+            raise LauncherError(str(exc)) from exc
     try:
         return LocalWriter(
             profile.repository_root, profile.runtime_root, profile.writer, profile.checks, confine=confine,
@@ -525,6 +602,7 @@ class LocalWriterDispatch:
         janitor: WorkspaceJanitor,
         confine: WriterConfine | None = None,
         writer_port: Callable[[WorkerProfile, WriterConfine | None], WriterPort] | None = None,
+        proxy_lock: ModelProxyLock | None = None,
     ):
         self.service = service
         self.actor = actor
@@ -534,7 +612,14 @@ class LocalWriterDispatch:
         self.pulse_seconds = pulse_seconds
         self.janitor = janitor
         self.confine = confine
-        self.writer_port = writer_port if writer_port is not None else default_writer_port
+        if profile.model is not None and proxy_lock is None:
+            try:
+                proxy_lock = ModelProxyLock(profile.model.proxy_socket)
+            except ModelWriterError as exc:
+                raise LauncherError(str(exc)) from exc
+        self.proxy_lock = proxy_lock
+        self.writer_port = (writer_port if writer_port is not None
+                            else partial(default_writer_port, proxy_lock=proxy_lock))
         if "task:budget" not in actor.scopes:
             # The usage fact of a run is recorded under this scope; the store completes no run without it.
             raise LauncherError("worker_budget_scope_required")
@@ -590,6 +675,12 @@ class LocalWriterDispatch:
             lease, outcome=failure, actor=self.actor, now=datetime.now(timezone.utc), diagnostic=diagnostic,
         )
 
+    def _quarantine_unknown_usage(self, handle: WorkspaceHandle, lease: LeaseGrant, diagnostic: str) -> None:
+        # A repeat could spend more without accounting for this run. Preserve the refusal marker
+        # before releasing the lease so recovery cannot anchor the unadmitted result.
+        self.janitor.quarantine_usage_refusal(handle, timeout_seconds=RELEASE_TIMEOUT_SECONDS)
+        self._release_run_failed(lease, FailureClass.PROTOCOL, diagnostic)
+
     def _dispatch(self, grant: ExecutionGrant, packet: TaskPacketV1, renew: Callable[[], LeaseGrant],
                   stop_event: threading.Event | None = None):
         lease = grant.lease
@@ -605,6 +696,17 @@ class LocalWriterDispatch:
             self._release_run_failed(grant.lease, FailureClass.DATABASE_UNAVAILABLE, diagnostic)
             raise LauncherError(diagnostic) from exc
         self._require_parent_results(grant, parents)
+        model = self.profile.model
+        if model is not None:
+            if self.proxy_lock is None:
+                raise LauncherError("model_proxy_lock_unavailable")
+            proxy_socket = self.proxy_lock.socket_path
+            try:
+                self.proxy_lock.verify_current()
+                # The initial offset separates old journal records from this writer's usage.
+                _, usage_offset, usage_identity = snapshot_usage_journal(proxy_socket)
+            except (ModelWriterError, ModelProxyError) as exc:
+                raise LauncherError(str(exc)) from exc
         # The stages of the run follow the plan: the store completes a run only from the collecting stage.
         self.service.advance_execution(
             lease, packet_digest=packet.packet_digest, stage=ExecutionStage.RUNNING, actor=self.actor,
@@ -621,7 +723,10 @@ class LocalWriterDispatch:
         try:
             with _Pulse(renew, renewal_seconds(lease, self.pulse_seconds), stop=stop) as pulse:
                 writer = self.writer_port(self.profile, self.confine)
-                result = writer.run(packet, self.profile.prompt, stop=stop, parent_results=parents)
+                prompt = self.profile.prompt
+                if packet.provider.adapter_id == packet_client.CLIENT:
+                    prompt = packet_scope.prompt(packet_scope.verify_packet(packet))
+                result = writer.run(packet, prompt, stop=stop, parent_results=parents)
         except Exception:
             if stop.triggered:
                 # A stopped writer keeps its worktree: the janitor moves the run to quarantine, and
@@ -641,6 +746,43 @@ class LocalWriterDispatch:
             # below: the log of the phase does not survive the release of the run directory.
             print(f"factory worker: run {packet.run_id} failed checks: {result.failure_detail}",
                   file=sys.stderr)
+        model_usage = None
+        model_note = ""
+        if model is not None:
+            # The usage of a model run is the fact of the proxy: the buckets that the upstream
+            # answers carried while the writer of this run was the only caller of the proxy.
+            try:
+                self.proxy_lock.verify_current()
+                require_healthy_usage_journal(proxy_socket)
+                records, _, _ = snapshot_usage_journal(proxy_socket, usage_offset, expected_identity=usage_identity)
+                self.proxy_lock.verify_current()
+            except (ModelProxyError, ModelWriterError) as exc:
+                self._quarantine_unknown_usage(handle, pulse.lease or lease, str(exc))
+                raise LauncherError(str(exc)) from exc
+            model_usage = [0, 0, 0, 0, 0]
+            for record in records:
+                fact = record.get("usage") or {}
+                if record.get("complete") is not True:
+                    # An answer whose usage named no input or output tokens is an unknown spend:
+                    # the window refuses as a whole instead of a fabricated zero beside the known.
+                    self._quarantine_unknown_usage(handle, pulse.lease or lease,
+                                                   "model_writer_usage_unavailable: no completed model call")
+                    raise LauncherError("model_writer_usage_unavailable")
+                for index, name in enumerate(("input_tokens", "output_tokens", "reasoning_tokens",
+                                              "cached_input_tokens", "cache_write_tokens")):
+                    value = fact.get(name)
+                    model_usage[index] += value if type(value) is int and value >= 0 else 0
+            if not any(model_usage):
+                # The model answered, but no usage fact arrived from the proxy: the result of the
+                # run is not offered, and a provider that called a model never records zero tokens.
+                self._quarantine_unknown_usage(handle, pulse.lease or lease,
+                                               "model_writer_usage_unavailable: no completed model call")
+                raise LauncherError("model_writer_usage_unavailable")
+            # The packet client sends one request. Attribute only an unambiguous proxy record.
+            if model.client_id == packet_client.CLIENT and len(records) == 1:
+                actual = records[0].get("model")
+                if packet_client.valid_response_model(actual):
+                    model_note = f" (model={actual})"
         # The result commit gets its ref before anything else can fail or end this process.
         anchored = None
         if result.status == "checks_passed" and result.result_head_sha != result.input_head_sha:
@@ -668,35 +810,59 @@ class LocalWriterDispatch:
             )
             self.admit(lease, envelope)
             lease = renew()
-            # The local writer calls no model: zero rates, zero cost, zero tokens. The store completes a
-            # run only when the usage of the run is on record.
             output_bytes = result.patch.stat().st_size
-            self.service.commit_execution_proposal(
-                lease,
-                packet_digest=packet.packet_digest,
-                sequence=1,
-                event_type="usage.reported",
-                payload={
-                    "provider_call_id": f"local-writer:{attempt}", "price_table_digest": LOCAL_WRITER_PRICE_DIGEST,
-                    "input_tokens": 0, "output_tokens": 0, "reasoning_tokens": 0, "cost_usd_micros": 0,
-                    "output_bytes": output_bytes,
-                },
-                actor=self.actor,
-                idempotency_key=canonical_digest({"command": command, "phase": "usage"}),
-                correlation_id=command,
-            )
-            # The store holds two records of one usage: the proposal and the fact. They must agree.
-            self.service.observe_usage(
-                lease,
-                provider_call_id=f"local-writer:{attempt}",
-                price_table_digest=LOCAL_WRITER_PRICE_DIGEST,
-                cost_usd_micros=0,
-                token_units=0,
-                output_bytes=output_bytes,
-                actor=self.actor,
-                idempotency_key=canonical_digest({"command": command, "phase": "usage_fact"}),
-                correlation_id=command,
-            )
+            if model is None:
+                # The local writer calls no model: zero rates, zero cost, zero tokens. The store completes a
+                # run only when the usage of the run is on record.
+                self.service.commit_execution_proposal(
+                    lease,
+                    packet_digest=packet.packet_digest,
+                    sequence=1,
+                    event_type="usage.reported",
+                    payload={
+                        "provider_call_id": f"local-writer:{attempt}", "price_table_digest": LOCAL_WRITER_PRICE_DIGEST,
+                        "input_tokens": 0, "output_tokens": 0, "reasoning_tokens": 0, "cost_usd_micros": 0,
+                        "output_bytes": output_bytes,
+                    },
+                    actor=self.actor,
+                    idempotency_key=canonical_digest({"command": command, "phase": "usage"}),
+                    correlation_id=command,
+                )
+                # The store holds two records of one usage: the proposal and the fact. They must agree.
+                self.service.observe_usage(
+                    lease,
+                    provider_call_id=f"local-writer:{attempt}",
+                    price_table_digest=LOCAL_WRITER_PRICE_DIGEST,
+                    cost_usd_micros=0,
+                    token_units=0,
+                    output_bytes=output_bytes,
+                    actor=self.actor,
+                    idempotency_key=canonical_digest({"command": command, "phase": "usage_fact"}),
+                    correlation_id=command,
+                )
+            else:
+                # The proposal and its observation commit in one store transaction (the v2 protocol):
+                # the cost is derived by the store from the price table of the operator profile.
+                provider_call_id = f"model:{attempt}"
+                self.service.commit_execution_proposal(
+                    lease,
+                    packet_digest=packet.packet_digest,
+                    sequence=1,
+                    event_type="usage.reported",
+                    payload={
+                        "provider_call_id": provider_call_id,
+                        "price_table": model.price_table.to_dict(),
+                        "price_table_digest": price_table_digest(model.price_table),
+                        "input_tokens": model_usage[0], "output_tokens": model_usage[1],
+                        "reasoning_tokens": model_usage[2], "cached_input_tokens": model_usage[3],
+                        "cache_write_tokens": model_usage[4],
+                        "output_bytes": output_bytes,
+                    },
+                    actor=self.actor,
+                    idempotency_key=canonical_digest({"provider_call_id": provider_call_id, "phase": "usage"}),
+                    correlation_id=command,
+                    protocol_version=PROTOCOL_VERSION_V2,
+                )
             lease = renew()
             self.service.advance_execution(
                 lease, packet_digest=packet.packet_digest, stage=ExecutionStage.COLLECTING, actor=self.actor,
@@ -713,8 +879,8 @@ class LocalWriterDispatch:
                 packet_digest=packet.packet_digest,
                 sequence=2,
                 event_type="run.completed" if passed else "run.failed",
-                payload=({"summary": "local writer checks passed"} if passed else
-                         {"failure_class": "validation", "diagnostic": diagnostic}),
+                payload=({"summary": "local writer checks passed" + model_note} if passed else
+                         {"failure_class": "validation", "diagnostic": diagnostic + model_note}),
                 actor=self.actor,
                 idempotency_key=canonical_digest({"command": command, "phase": "proposal"}),
                 correlation_id=command,
@@ -792,6 +958,37 @@ def configured_writer_confine(value: str) -> WriterConfine | None:
         raise LauncherError('worker_isolation_unavailable') from exc
 
 
+def _packet_boundary(settings, profile):
+    from .store import PostgresFactoryStore
+
+    if profile.selection.provider.adapter_id != packet_client.CLIENT:
+        if os.environ.get("FACTORY_PACKET_BASE"):
+            raise ValueError("packet_profile_required")
+        return None
+    if (settings.worker_id != "claw-worker" or settings.worker_repository != "Dimkox/Getzilla"
+            or os.environ.get("FACTORY_WORKFLOW_ROOT_TASK")):
+        raise ValueError("packet_worker_configuration")
+    return packet_scope.lab_boundary(os.environ.get("FACTORY_PACKET_BASE"), PostgresFactoryStore._verify_m0_authority,
+                                     settings.actors_file)
+
+
+def _worker_store(settings, profile, workflow_root):
+    from .store import PostgresFactoryStore
+
+    boundary = _packet_boundary(settings, profile)
+    if boundary is None:
+        return PostgresFactoryStore(
+            settings.database_url, workflow_root=Path(workflow_root),
+            workflow_repository=settings.worker_repository,
+            workflow_product_root=os.environ.get("FACTORY_WORKFLOW_ROOT_TASK") or None,
+        )
+    if os.environ.get("FACTORY_WORKER_ISOLATION") != "bubblewrap":
+        raise ValueError("packet_worker_configuration")
+    store = PostgresFactoryStore(settings.database_url, workflow_boundary=boundary)
+    store.require_claw_lab_database()
+    return store
+
+
 def worker_from_environment() -> WorkerProcess:
     """Compose the regular worker from the environment, or refuse before a cycle runs.
 
@@ -802,7 +999,7 @@ def worker_from_environment() -> WorkerProcess:
     """
     from .server import _runtime_readiness
     from .service import FactoryService
-    from .store import PostgresArtifactAttestationStore, PostgresFactoryStore
+    from .store import PostgresArtifactAttestationStore
 
     settings = FactorySettings.from_environment()
     if not settings.worker_id:
@@ -826,13 +1023,17 @@ def worker_from_environment() -> WorkerProcess:
         profile.checks, profile.prompt, profile.policy_version, model=profile.model,
     )
     # The composition of the writer happens before the store and before any cycle: a provider with
-    # a model refuses here, so the unit never comes up and never claims a task it would drop.
-    writer_port = default_writer_port(profile, confine)
+    # a model refuses here, so the unit never comes up and never claims a task it would drop. The
+    # dispatch holds the factory itself: every run builds its own writer when it claims.
+    proxy_lock = None
+    if profile.model is not None and confine is not None:
+        try:
+            proxy_lock = ModelProxyLock(profile.model.proxy_socket)
+        except ModelWriterError as exc:
+            raise LauncherError(str(exc)) from exc
+    default_writer_port(profile, confine, proxy_lock=proxy_lock)
     try:
-        store = PostgresFactoryStore(
-            settings.database_url, workflow_root=Path(workflow_root), workflow_repository=settings.worker_repository,
-            workflow_product_root=os.environ.get("FACTORY_WORKFLOW_ROOT_TASK") or None,
-        )
+        store = _worker_store(settings, profile, workflow_root)
         runtime_session = _runtime_readiness(store).get("session_user")
     except Exception as exc:
         raise LauncherError("database_not_ready") from exc
@@ -858,7 +1059,7 @@ def worker_from_environment() -> WorkerProcess:
     dispatch = LocalWriterDispatch(
         service, actor=worker, profile=profile, runtime=runtime, admit=ResultPoster(client, token),
         pulse_seconds=max(1.0, settings.worker_lease_seconds / 3), janitor=janitor, confine=confine,
-        writer_port=writer_port,
+        proxy_lock=proxy_lock,
     )
     return compose_worker_from_environment(
         settings, service, actors=actors, dispatch=dispatch, workspace_releaser=janitor,
@@ -866,11 +1067,11 @@ def worker_from_environment() -> WorkerProcess:
     )
 
 
-def trusted_dependencies_from_environment():
+def trusted_dependencies_from_environment(*, server_settings=None):
     """The execution registry and the trusted brokers of the service, for a server that enables execution."""
     from .store import PostgresArtifactAttestationStore
 
-    settings = FactorySettings.from_environment()
+    settings = server_settings or FactorySettings.from_environment()
     profile_path = os.environ.get("FACTORY_WORKER_PROFILE_FILE", "")
     if not profile_path or not Path(profile_path).is_absolute():
         raise LauncherError("worker_profile_required")
@@ -880,7 +1081,13 @@ def trusted_dependencies_from_environment():
     except Exception as exc:
         raise LauncherError("database_not_ready") from exc
     runtime = compose_trusted_runtime(attestor=attestor)
-    return profile.registry, runtime.workspace, runtime.git
+    dependencies = profile.registry, runtime.workspace, runtime.git
+    if server_settings is None:
+        return dependencies
+    try:
+        return *dependencies, _packet_boundary(settings, profile)
+    except ValueError as exc:
+        raise LauncherError("packet_worker_configuration") from exc
 
 
 __all__ = [

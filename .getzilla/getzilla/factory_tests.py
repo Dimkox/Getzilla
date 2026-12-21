@@ -33,6 +33,7 @@ _INPUT_DIRECTORIES = ("factory/tests", "factory/src", "factory/runtime", "factor
 _INPUT_FILES = (
     "factory/pyproject.toml", "factory/uv.lock", "scripts/getzilla_m8.py",
     "scripts/getzilla_landing_publish.py", "engineering/contracts/openapi/factory-result-admission.v2.json",
+    "scripts/getzilla_factory_intake.py",
     "delivery/src/getzilla_delivery/landing_filesystem.py",
     "delivery/src/getzilla_delivery/landing_publication.py",
     "delivery/src/getzilla_delivery/landing_publication_contracts.py",
@@ -61,6 +62,7 @@ _DATABASE_CLASSES = {
     "test_factory_stop.FactoryStopAuthorityTests": "requires bound disposable PostgreSQL",
     "test_factory_stop_migration.FactoryStopMigrationTests": "requires explicitly bound disposable PostgreSQL",
     "test_result_grade_postgres.ResultGradePostgresTests": "owned disposable PostgreSQL required",
+    "test_verification_runner_postgres.VerificationRunnerPostgresTests": "FACTORY_TEST_DATABASE_URL must name a disposable database",
 }
 _DATABASE_CASES = {
     "test_landing_failover_cli.UnixCallerTests.test_absent_primary_real_unix_secondary_lost_post_recovers_existing_winner":

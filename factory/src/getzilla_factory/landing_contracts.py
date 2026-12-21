@@ -170,7 +170,7 @@ def strict_json_object(raw: str | bytes | bytearray, *, maximum: int = MAX_JSON_
         decoded = json.loads(text, object_pairs_hook=pairs, parse_constant=reject_constant)
     except LandingContractError:
         raise
-    except json.JSONDecodeError as exc:
+    except (RecursionError, ValueError) as exc:
         raise LandingContractError("invalid_json") from exc
     if not isinstance(decoded, dict):
         raise LandingContractError("invalid_json_object")
@@ -238,6 +238,8 @@ class LandingInputV1(_LandingRecord):
             raise LandingContractError("unsupported_version", "landing_input")
         kind = data["media_kind"]
         media_type = data["media_type"]
+        if not isinstance(kind, str) or not isinstance(media_type, str):
+            raise LandingContractError("media_type")
         if kind not in MEDIA_TYPES or media_type not in MEDIA_TYPES[kind]:
             raise LandingContractError("media_type")
         length = _integer(data["byte_length"], "byte_length", 1, MAX_INPUT_BYTES[kind])
@@ -369,7 +371,7 @@ class StaticLandingSpecV1(_LandingRecord):
         locale = data["locale"]
         if not isinstance(locale, str) or not _LOCALE.fullmatch(locale):
             raise LandingContractError("locale")
-        if data["direction"] not in {"ltr", "rtl"}:
+        if not isinstance(data["direction"], str) or data["direction"] not in {"ltr", "rtl"}:
             raise LandingContractError("direction")
         if data["robots_policy"] != "preserve_source":
             raise LandingContractError("robots_policy")
@@ -544,7 +546,7 @@ class LandingAttemptV1(_LandingRecord):
                 raise LandingContractError("prior_attempt_digest")
         else:
             prior = _hex(prior, "prior_attempt_digest", HEX64)
-        if data["outcome"] not in {"candidate", "repair", "needs_human"}:
+        if not isinstance(data["outcome"], str) or data["outcome"] not in {"candidate", "repair", "needs_human"}:
             raise LandingContractError("attempt_outcome")
         started = _time(data["started_at"], "started_at")
         completed = _time(data["completed_at"], "completed_at")
@@ -607,7 +609,7 @@ class LandingEvaluationV1(_LandingRecord):
         if data["schema_version"] != 1:
             raise LandingContractError("unsupported_version", "landing_evaluation")
         decision = data["decision"]
-        if decision not in {"pass", "repair", "needs_human"}:
+        if not isinstance(decision, str) or decision not in {"pass", "repair", "needs_human"}:
             raise LandingContractError("evaluation_decision")
         reasons = _sorted_unique(data["reason_codes"], "reason_codes", lambda item: _identifier(item, "reason_code"), maximum=32)
         requirements = _sorted_unique(data["requirement_digests"], "requirement_digests", lambda item: _hex(item, "requirement_digest", HEX64), maximum=32)

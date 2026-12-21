@@ -454,13 +454,14 @@ class MigrationTests(unittest.TestCase):
 
     def test_packaged_migrations_are_contiguous_and_factory_only(self):
         migrations = discover_migrations()
-        self.assertEqual([item.version for item in migrations], list(range(1, 34)))
-        self.assertEqual(len({item.sha256 for item in migrations}), 33)
+        self.assertEqual([item.version for item in migrations], list(range(1, 35)))
+        self.assertEqual(len({item.sha256 for item in migrations}), 34)
         self.assertEqual(tuple((item.version, item.name, item.sha256) for item in migrations),
                          BASELINE_001_025 + ACCESS_026_027 + WORKFLOW_028 + NATIVE_029 + RETENTION_030
                          + ((31, "031_product_lifecycle_history.sql", "8204c68c6aa692f6b8b32b6823816a08ed5cb6f249d8260e90a4ff7de8989f29"),
                             (32, "032_t03_pdf_bootstrap.sql", "382904a6e3ce9950998490e7b43d895687b1d4df95d0fa867a75d478a7297a46"),
-                            (33, "033_workflow_result_after_finalize.sql", "9a75f29b54497ab3be91ffda003b8b841e105295f68064063b98d37ace7ae2ae")))
+                            (33, "033_workflow_result_after_finalize.sql", "9a75f29b54497ab3be91ffda003b8b841e105295f68064063b98d37ace7ae2ae"),
+                            (34, "034_canonical_priced_usage.sql", "6017ba1bcc3ecf2af763b6b3844f158883e5b4b4f51bccd35d5cf3e6cd4fe89d")))
         for item in migrations:
             self.assertIn("factory.", item.sql)
             self.assertNotIn("trust_ci", item.sql.lower())

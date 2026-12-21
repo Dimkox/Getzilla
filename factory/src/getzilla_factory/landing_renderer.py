@@ -298,8 +298,8 @@ def _render_main(spec: StaticLandingSpecV1, repairs: tuple[str, ...]) -> str:
             raise LandingRenderError("cta_path") from exc
         lines.extend(
             [
-                f'    <section class="l5-section" id="section-{index}">',
-                f"      <h2>{html.escape(section.heading)}</h2>",
+                f'    <section class="l5-section" id="section-{index}" aria-labelledby="section-{index}-title">',
+                f'      <h2 id="section-{index}-title">{html.escape(section.heading)}</h2>',
             ]
         )
         if section.body:
@@ -357,10 +357,13 @@ class ExactGitLandingWorkspace:
         workspace_observer: Callable[[Path], None] | None = None,
     ) -> None:
         source = Path(source_repository)
-        if not source.is_absolute():
+        if not source.is_absolute() or "\x00" in str(source):
             raise LandingRenderError("source_path")
         self._source = source.resolve()
-        self._scratch_root = Path(scratch_root).resolve() if scratch_root else None
+        scratch = Path(scratch_root) if scratch_root else None
+        if scratch is not None and "\x00" in str(scratch):
+            raise LandingRenderError("scratch_root")
+        self._scratch_root = scratch.resolve() if scratch else None
         self._observer = workspace_observer
         git = shutil.which("git")
         upload_pack = shutil.which("git-upload-pack")
@@ -729,7 +732,7 @@ def _read_regular(path: Path) -> bytes:
             value = os.read(descriptor, MAX_LANDING_FILE_BYTES + 1)
         finally:
             os.close(descriptor)
-    except OSError as exc:
+    except (OSError, ValueError) as exc:
         raise LandingRenderError("workspace_read") from exc
     if len(value) != metadata.st_size:
         raise LandingRenderError("workspace_read")

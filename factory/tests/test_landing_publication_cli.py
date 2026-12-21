@@ -425,6 +425,39 @@ class LandingPublicationBoundaryTests(unittest.TestCase):
         self.assertEqual(request.to_dict(), reopened.get(request.request_digest)["request"])
 
 
+class PublicationConfigRootTypeTests(unittest.TestCase):
+    def test_non_string_state_root_is_refused_with_publication_error(self):
+        with tempfile.TemporaryDirectory(prefix="publication-config-type-") as temporary:
+            root = Path(temporary)
+            control = root / "control"
+            control.mkdir(mode=0o700)
+            config = {
+                "schema_version": 1, "control_repository": str(control), "route_id": "route", "change_id": "change",
+                "publication_state_root": str(root / "intent-state"), "landing_state_root": str(root / "landing-state"),
+                "tenant_id": "tenant", "repository_id": "repository",
+                "target": {
+                    "schema_version": 1, "target_id": "test-target", "root": "/publication-target",
+                    "public_origin": "https://therealaidarkfactory.online", "owner_uid": 0, "device": 0, "inode": 0,
+                },
+            }
+            path = root / "config.json"
+            path.write_bytes(canonical_json(config))
+            path.chmod(0o600)
+            for field in ("publication_state_root", "landing_state_root"):
+                changed = dict(config)
+                changed[field] = 17
+                path.write_bytes(canonical_json(changed))
+                try:
+                    landing_publication_cli._config(path, control)
+                except PublicationError:
+                    pass
+                except Exception:
+                    # No chained context: the printed failure starts with the frame of this method.
+                    raise AssertionError("a non-string " + field + " did not raise PublicationError") from None
+                else:
+                    raise AssertionError("a non-string " + field + " was accepted")
+
+
 class PublicationStoreSchemaTests(unittest.TestCase):
     SCHEMA = """CREATE TABLE publication_intents (
         request_digest TEXT PRIMARY KEY, request_id TEXT NOT NULL UNIQUE,
@@ -565,6 +598,39 @@ class PublicationStoreSchemaTests(unittest.TestCase):
                     connection.execute("PRAGMA application_id").fetchone()[0],
                     connection.execute("PRAGMA user_version").fetchone()[0],
                 ))
+
+
+class StateRootNulTests(unittest.TestCase):
+    def test_nul_in_state_root_is_refused_with_publication_error(self):
+        with tempfile.TemporaryDirectory(prefix="publication-config-nul-") as temporary:
+            root = Path(temporary)
+            control = root / "control"
+            control.mkdir(mode=0o700)
+            config = {
+                "schema_version": 1, "control_repository": str(control), "route_id": "route", "change_id": "change",
+                "publication_state_root": str(root / "intent-state"), "landing_state_root": str(root / "landing-state"),
+                "tenant_id": "tenant", "repository_id": "repository",
+                "target": {
+                    "schema_version": 1, "target_id": "test-target", "root": "/publication-target",
+                    "public_origin": "https://therealaidarkfactory.online", "owner_uid": 0, "device": 0, "inode": 0,
+                },
+            }
+            path = root / "config.json"
+            path.write_bytes(canonical_json(config))
+            path.chmod(0o600)
+            for field in ("publication_state_root", "landing_state_root"):
+                changed = dict(config)
+                changed[field] = str(root) + "/intent\x00-state"
+                path.write_bytes(canonical_json(changed))
+                try:
+                    landing_publication_cli._config(path, control)
+                except PublicationError:
+                    pass
+                except Exception:
+                    # No chained context: the printed failure starts with the frame of this method.
+                    raise AssertionError("a NUL byte in " + field + " did not raise PublicationError") from None
+                else:
+                    raise AssertionError("a NUL byte in " + field + " was accepted")
 
 
 if __name__ == "__main__":
