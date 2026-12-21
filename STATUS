@@ -800,3 +800,4 @@
 2026-12-21T08:32Z refused 0 #1054/#1055 retry of 1047/1048 worker flakes; 1045 dead 2nd refusal; rows 41-42 armed
 2026-12-21T08:34Z merged 0 #1050 Factory PR #1053 MERGED 2dc33783 2026-12-21T08:34:09Z; issue closed, label factory removed
 2026-12-21T08:34Z check 0 2dc33783f5b17e25845e558651317b9a50338929 PR1053 merged by chain; row36 release, rows38-44 wait; PR1052 waits Claude
+2026-12-21T08:46Z issue 0 #1056 adapters: an unhashable allowed role escapes TrustedExecutionProfile validation as a bare TypeError
