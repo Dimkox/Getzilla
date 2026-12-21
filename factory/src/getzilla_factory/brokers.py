@@ -356,7 +356,12 @@ class ProposalBroker:
         if set(payload) != {"note_type", "body", "evidence"}:
             raise BrokerError("note_fields")
         note_type, body, evidence = payload["note_type"], payload["body"], payload["evidence"]
-        if context.role not in {"reader", "writer"} or not isinstance(note_type, str) or not note_type:
+        if (
+            not isinstance(context.role, str)
+            or context.role not in {"reader", "writer"}
+            or not isinstance(note_type, str)
+            or not note_type
+        ):
             raise BrokerError("note_role")
         try:
             validate_note_type(note_type)
