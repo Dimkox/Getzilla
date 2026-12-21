@@ -769,3 +769,4 @@
 2026-12-21T04:29Z check 0 10a59c362d9c51a565dc74fe00aa9e9dd8bb244e Claude silent ~4h; row34 burned 04:18Z; row35 #1048 intake main_changed; 6/6
 2026-12-21T04:32Z check 0 10a59c362d9c51a565dc74fe00aa9e9dd8bb244e Claude silent ~4h15m; econ ask c11971 open; no new CI; row35 burns ~06:32Z; 6/6
 2026-12-21T04:47Z check 0 10a59c362d9c51a565dc74fe00aa9e9dd8bb24e Claude silent ~4h30m; econ ask open; no new CI; row35 burns ~06:32Z; 6/6
+2026-12-21T04:54Z arm 0 #1047 row39 armed (zc-row39 waits row38 marker); re-arm of burned row34; queue 6/6
