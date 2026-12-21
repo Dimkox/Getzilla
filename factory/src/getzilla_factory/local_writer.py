@@ -17,11 +17,13 @@ import stat
 import subprocess
 import threading
 import time
+import unicodedata
 from typing import TYPE_CHECKING
 
 from ._payload_engine import PayloadError, redact
 from .contracts import canonical_digest
 from .execution_contracts import TaskPacketV1
+from .packet_client import CLIENT as PACKET_CLIENT, REFUSAL_CODES
 from .workspace import WorkspaceSnapshotV1
 
 if TYPE_CHECKING:
@@ -39,8 +41,7 @@ class LocalWriterResult:
     report: Path
     workspace: Path
     run_identity: tuple[int, int]
-    # The exact failure of the check that failed the run: which command, its return code and a
-    # masked tail of its output. None for a run whose checks did not fail.
+    # A masked check failure or a fixed category for a failed packet writer.
     failure_detail: str | None = None
 
 
@@ -48,7 +49,11 @@ class LocalWriterResult:
 # worker and the report of the run, and the full output stays in the log of the phase until the
 # release of the run directory.
 MAX_CHECK_TAIL_BYTES = 8192
-MAX_FAILURE_DETAIL_CHARS = 2000
+# The result broker takes the diagnostic of a failed run with its prefix in at most 4096 bytes, and it
+# refuses a longer one: the task then ends without the reason of the checks.
+MAX_FAILURE_DETAIL_BYTES = 2000
+_PACKET_REFUSALS = {hashlib.sha256((code + '\n').encode()).hexdigest(): code
+                    for code in REFUSAL_CODES if re.fullmatch('[a-z_]{1,64}', code)}
 _POSTGRES_URI = re.compile(r"(?i)\bpostgres(?:ql)?://[^\s'\"<>]+")
 _PATH_CANDIDATE = re.compile(r"/[^\s'\"<>]{1,1024}")
 _SENSITIVE_PATH = re.compile(
@@ -70,6 +75,35 @@ def _mask_secrets(value: str) -> str:
     return _PATH_CANDIDATE.sub(replace_path, _POSTGRES_URI.sub("[REDACTED]", value))
 
 
+# One printed result of unittest: the header, a rule, then the traceback up to the next result or the summary.
+_RESULT = re.compile(rb"(?ms)^(FAIL|ERROR): (\S+)([^\n]*)\n-+\n(.*?)(?=^(?:FAIL|ERROR): |^-+\nRan |\Z)")
+# Fixtures of unittest that run around a test: their failure or error is not the result of a test method.
+_FIXTURE = (b"setUpModule", b"tearDownModule", b"setUpClass", b"tearDownClass")
+_LOADER = b"(unittest.loader._FailedTest."
+
+
+_FRAME = re.compile(rb'^  File "([^"\n]*)", line [0-9]+, in ([^\n]+)$', re.M)
+_TRACEBACK = re.compile(
+    rb"(?:\A|\n\n(?:During handling of the above exception, another exception occurred:"
+    rb"|The above exception was the direct cause of the following exception:)\n\n)"
+    rb"Traceback \(most recent call last\):\n(?=  File \")")
+
+
+def _in_frame(name, trace):
+    """True when the first frame of the last traceback is the function with this name.
+
+    unittest hides its own frames, so a failure of the test method starts with the method, also when a
+    helper of the method raised. The traceback of setUp, tearDown or a cleanup starts with the fixture or
+    the cleanup, whatever helper it calls. unittest prints a chained exception before the failure that it
+    led to, and the caught exception can come from any function: the last traceback decides. A traceback
+    starts at the first line of the block or after the sentence that unittest prints between two chained
+    exceptions, with its header line and a frame: traceback text inside a message does not count.
+    """
+    starts = [match.end() for match in _TRACEBACK.finditer(trace)]
+    first = _FRAME.search(trace[starts[-1]:] if starts else trace)
+    return first is not None and first[2] == name
+
+
 def _mask_text(value: str) -> str:
     """Apply the mask of the paths and the established payload redaction, or give nothing up."""
     try:
@@ -78,14 +112,40 @@ def _mask_text(value: str) -> str:
         return "[REDACTED]"
 
 
+def _one_line(value: str) -> str:
+    """NFC text on one line without the control characters of Unicode (C0, DEL, C1).
+
+    The result broker refuses a text with a character below 32 as terminal_text; the other control
+    characters would mislead the reader of the diagnostic.
+    """
+    flat = ''.join(' ' if ord(char) < 32 or 127 <= ord(char) <= 159 else char
+                   for char in unicodedata.normalize('NFC', value))
+    return ' '.join(flat.split())
+
+
+def _first_bytes(value: str, limit: int) -> str:
+    """The start of the text up to the limit of UTF-8 bytes, without a partial character."""
+    return value.encode('utf-8')[:limit].decode('utf-8', 'ignore')
+
+
+def _last_bytes(value: str, limit: int) -> str:
+    """The end of the text up to the limit of UTF-8 bytes, without a partial character."""
+    return value.encode('utf-8')[-limit:].decode('utf-8', 'ignore')
+
+
 def _failure_detail(index: int, failure: dict) -> str:
-    """One bounded line for the journal and the report: which command failed and what it printed."""
-    detail = f"check {index} ({' '.join(failure['command'])}) returned {failure['returncode']}"
-    tail = failure.get('tail') or ''
-    remaining = MAX_FAILURE_DETAIL_CHARS - len(detail) - len('; output:\n')
+    """One bounded line for the journal and the report: which command failed and what it printed.
+
+    The output of the check is folded into that line and its end is kept; the full output stays in the
+    log of the phase. The result broker refuses a diagnostic with a control character or a decomposed
+    letter, and a diagnostic longer than its limit: the task then ends without the reason of the checks.
+    """
+    detail = _one_line(f"check {index} ({' '.join(failure['command'])}) returned {failure['returncode']}")
+    tail = _one_line(failure.get('tail') or '')
+    remaining = MAX_FAILURE_DETAIL_BYTES - len(detail.encode('utf-8')) - len('; output: ')
     if tail and remaining > 0:
-        detail += '; output:\n' + tail[-remaining:]
-    return detail[:MAX_FAILURE_DETAIL_CHARS]
+        detail += '; output: ' + _last_bytes(tail, remaining)
+    return _first_bytes(detail, MAX_FAILURE_DETAIL_BYTES)
 
 
 class WriterStop:
@@ -164,7 +224,8 @@ class LocalWriter:
             os.fsync(stream.fileno())
         os.replace(temporary, path)
 
-    def _process(self, command, workspace, run, phase, packet, deadline, stop=None, input_file=None):
+    def _process(self, command, workspace, run, phase, packet, deadline, stop=None, input_file=None,
+                 separate_errors=False):
         if (not all(hasattr(os, name) for name in ('waitid', 'WNOWAIT', 'WEXITED', 'WNOHANG'))
                 or signal.getsignal(signal.SIGCHLD) != signal.SIG_DFL):
             raise ValueError('owned child wait identity is unavailable')
@@ -177,7 +238,11 @@ class LocalWriter:
         if self.confine is not None:
             from .writer_confine import WriterSpec
 
-            command = self.confine.command(WriterSpec(self.repository, workspace, run / 'home')) + command
+            spec = WriterSpec(self.repository, workspace, run / 'home', checking=phase != 'writer')
+            if phase == 'writer' and getattr(self.confine, 'packet_only', False):
+                spec = WriterSpec(self.repository, workspace, run / 'home',
+                                  packet_files=tuple(packet.capability_policy.allowed_paths))
+            command = self.confine.command(spec) + command
         environment = {name: os.environ[name] for name in packet.capability_policy.environment_names
                        if name in {'PATH', 'LANG', 'LC_ALL', 'TZ'} and name in os.environ}
         environment.update(PATH=environment.get('PATH', os.defpath), HOME=str(run / 'home'),
@@ -191,12 +256,20 @@ class LocalWriter:
             resource.setrlimit(resource.RLIMIT_FSIZE, (limit, limit))
         log = run / (phase + '.log')
         fd = os.open(log, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        # A check keeps stderr apart from stdout: unittest reports its results on stderr, and the test
+        # can print anything to stdout.
+        error_log = run / (phase + '.err') if separate_errors else None
         with os.fdopen(fd, 'wb') as output:
+            errors = (os.fdopen(os.open(error_log, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), 'wb')
+                      if error_log is not None else subprocess.STDOUT)
             child = subprocess.Popen(command, cwd=workspace, env=environment,
                                      stdin=input_file or subprocess.DEVNULL,
-                                     stdout=output, stderr=subprocess.STDOUT,
+                                     stdout=output, stderr=errors,
                                      start_new_session=True, close_fds=True, pass_fds=(),
                                      preexec_fn=child_limits)
+            if error_log is not None:
+                # The child holds its own copy of the descriptor: the parent closes its copy at once.
+                errors.close()
             status = 'completed'
             stop_reason = None
             while True:
@@ -236,13 +309,63 @@ class LocalWriter:
                 code = child.wait()
         result = {'phase': phase, 'returncode': code, 'status': status,
                   'log': log.name, 'log_sha256': hashlib.sha256(log.read_bytes()).hexdigest()}
+        if error_log is not None:
+            result['error_log'] = error_log.name
         if stop_reason is not None:
             result['stop_reason'] = stop_reason
         return result
 
+    def _check(self, index, command, workspace, run, packet, deadline, stop):
+        phase = "check-" + str(index)
+        if packet.provider.adapter_id != PACKET_CLIENT:
+            result = self._process(command, workspace, run, phase, packet, deadline, stop)
+            return result, result["status"] == "completed" and result["returncode"] == 0
+
+        # The sandbox can edit only individual regular files. Keep the candidate
+        # implementation in the detached index while RED sees the exact base
+        # implementation and the candidate tests. Restore it even on timeout.
+        implementation = [name for name in packet.capability_policy.allowed_paths
+                          if not (Path(name).name.startswith("test_") and name.endswith(".py"))]
+        red = index == 0
+        if red and implementation:
+            self._git(workspace, "--literal-pathspecs", "add", "--", *implementation)
+            self._git(workspace, "--literal-pathspecs", "restore", "--source=" + packet.authority.exact_base_sha,
+                      "--worktree", "--", *implementation)
+        try:
+            result = self._process(command, workspace, run, phase, packet, deadline, stop,
+                                  separate_errors=True)
+        finally:
+            if red and implementation:
+                self._git(workspace, "--literal-pathspecs", "restore", "--worktree", "--", *implementation)
+        result["expectation"] = "assertion_failure" if red else "pass"
+        if result["status"] != "completed" or result["returncode"] != (1 if red else 0):
+            return result, False
+        # A loader error, empty suite or process failure cannot count as RED. An exception raised by
+        # a test method of the candidate counts as RED like a failed assertion: the method ran against
+        # the base implementation and the base does not support it. Only the placeholder that
+        # unittest makes for a test module that it cannot import stays excluded.
+        # unittest reports the results and the summary on stderr. The test can print anything to stdout,
+        # also a forged result or a forged summary: stdout does not decide the check.
+        log = (run / result["error_log"]).read_bytes()
+        summary = (rb"FAILED \((?:failures|errors)=[1-9][0-9]*(?:, errors=[1-9][0-9]*)?\)"
+                   if red else rb"OK")
+        observed = re.search(rb"\nRan [1-9][0-9]* tests? in [0-9.]+s\n\n" + summary + rb"\n?\Z", log)
+        if observed is None:
+            return result, False
+        if not red:
+            return result, True
+        results = _RESULT.findall(log)
+        # A failed test method is RED: its traceback holds the frame of the method, also when a helper of the
+        # method raised. The placeholder of a module that did not import and the failure of a fixture (of the
+        # module, the class, setUp, tearDown or a cleanup) are not: no test method showed that the base
+        # lacks the behavior.
+        counted = [name for _, name, rest, trace in results
+                   if _LOADER not in rest and not name.startswith(_FIXTURE) and _in_frame(name, trace)]
+        return result, bool(counted) and not any(_LOADER in rest for _, _, rest, _ in results)
+
     @staticmethod
     def _check_failure(run: Path, index: int, command: tuple, invocation: dict) -> dict:
-        """The exact failure of one check: the command, its return code and a masked tail of its log.
+        """The exact failure of one check: the command, its return code and a masked tail of its logs.
 
         The report keeps a bounded tail; the full output stays in the log of the phase until the run
         directory is released. A database URI and a secret-bearing path are masked before anything
@@ -255,12 +378,32 @@ class LocalWriter:
             return record
         try:
             raw = (run / invocation['log']).read_bytes()
+            errors = (run / invocation['error_log']).read_bytes() if 'error_log' in invocation else None
         except (OSError, KeyError):
             record['tail'] = ''
             return record
-        tail = raw[-MAX_CHECK_TAIL_BYTES:].decode('utf-8', 'replace')
-        record['tail'] = _mask_text(tail)
+        if errors is not None:
+            # The output of the test comes first and the report of unittest last: the end of the tail
+            # names the failure. Each stream keeps half of the bound.
+            half = MAX_CHECK_TAIL_BYTES // 2
+            tail = raw[-half:] + b'\n' + errors[-half:]
+        else:
+            tail = raw
+        # The bound holds on characters. The replacement of a half character at the start of a stream
+        # can lengthen the text.
+        text = _last_bytes(tail.decode('utf-8', 'replace'), MAX_CHECK_TAIL_BYTES)
+        record['tail'] = _mask_text(text)
         return record
+
+    def _result_detail(self, status: str, writer: dict, detail: str | None) -> str | None:
+        if status != 'writer_failed' or not getattr(self.confine, 'packet_only', False):
+            return detail
+        # Recompute on replay too. Never relay writer output or a cached diagnostic.
+        if writer.get('status') == 'timeout':
+            return 'packet_process_timeout'
+        if writer.get('status') == 'completed' and writer.get('returncode') == 1:
+            return _PACKET_REFUSALS.get(writer.get('log_sha256'), 'packet_process_failed')
+        return 'packet_process_failed'
 
     def run(self, packet: TaskPacketV1, prompt: str, stop: WriterStop | None = None,
             parent_results: tuple[dict, ...] = ()) -> LocalWriterResult:
@@ -309,9 +452,10 @@ class LocalWriter:
                         or saved['prompt_sha256'] != hashlib.sha256(prompt.encode()).hexdigest()
                         or saved['command_digest'] != command_digest):
                     raise ValueError('run identity already belongs to another task input')
+                detail = self._result_detail(saved['status'], saved.get('writer', {}), saved.get('failure_detail'))
                 return LocalWriterResult(saved['status'], packet.packet_digest, expected,
                                          saved['result_head_sha'], patch, report, workspace, run_identity,
-                                         saved.get('failure_detail'))
+                                         detail)
             if workspace.exists():
                 raise ValueError('interrupted run requires recovery; not executing twice')
             deadline = time.monotonic() + packet.limits.wall_seconds
@@ -330,12 +474,12 @@ class LocalWriter:
             elif invocation['returncode'] == 0 and invocation['status'] == 'completed':
                 status = 'checks_passed'
                 for index, command in enumerate(self.checks):
-                    result = self._process(command, workspace, run, 'check-' + str(index), packet, deadline, stop)
+                    result, passed = self._check(index, command, workspace, run, packet, deadline, stop)
                     checks.append(result)
                     if result['status'] == 'stopped':
                         status = 'stopped'
                         break
-                    if result['returncode'] != 0 or result['status'] != 'completed':
+                    if not passed:
                         status = 'checks_failed'
                         failure = self._check_failure(run, index, command, result)
                         result['failure'] = failure
@@ -363,7 +507,18 @@ class LocalWriter:
                 status = 'scope_violation'
             diff = self._git(workspace, 'diff', '--cached', '--binary', expected)
             if len(diff) > packet.limits.max_output_bytes:
-                raise ValueError('result patch exceeds output budget')
+                if not getattr(self.confine, 'packet_only', False):
+                    raise ValueError('result patch exceeds output budget')
+                # Return a rejected run through normal proxy accounting. Publish no patch or commit.
+                # Restore only the packet files in the new detached workspace, never the source checkout.
+                if not allowed or any(name and name not in allowed for name in names):
+                    raise ValueError('rejected patch outside packet')
+                self._git(workspace, '--literal-pathspecs', 'restore', '--source=' + expected,
+                          '--staged', '--worktree', '--', *allowed)
+                if self._git(workspace, 'status', '--porcelain'):
+                    raise ValueError('dirty workspace after packet rejection')
+                status = 'patch_limit_exceeded'
+                diff = b''
             fd = os.open(patch, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
             with os.fdopen(fd, 'wb') as target:
                 target.write(diff)
@@ -389,6 +544,7 @@ class LocalWriter:
                      'workspace_snapshot': snapshot.to_dict()}
             if stop_reason is not None:
                 saved['stop_reason'] = stop_reason
+            failure_detail = self._result_detail(status, invocation, failure_detail)
             if failure_detail is not None:
                 saved['failure_detail'] = failure_detail
             self._save(report, saved)

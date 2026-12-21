@@ -19,6 +19,7 @@ from typing import Protocol
 
 from .local_writer import LocalWriter, LocalWriterResult, WriterStop
 from .model_proxy import ModelProxyError, proxy_lock_path, trusted_proxy_socket
+from .packet_client import CLIENT, MODEL, PROXY
 from .pricing import PriceTableV1, PricingContractError
 from .writer_confine import WriterConfine, WriterSpec
 
@@ -199,7 +200,9 @@ class ModelWriterProfile:
 class _ProxySocketConfine:
     """The boundary of a model writer: the base boundary plus the socket and the tooling mounts."""
 
-    def __init__(self, base: WriterConfine, socket_path: Path, ro_paths: tuple[Path, ...] = ()):
+    def __init__(self, base: WriterConfine, socket_path: Path, ro_paths: tuple[Path, ...] = (),
+                 *, packet_only: bool = False):
+        self.packet_only = packet_only
         self._base = base
         self._socket_path = socket_path
         self._ro_paths = ro_paths
@@ -211,6 +214,11 @@ class _ProxySocketConfine:
         self.identity = f"{base.identity}:model-proxy:{marker.hexdigest()[:32]}"
 
     def command(self, spec: WriterSpec) -> tuple[str, ...]:
+        if self.packet_only:
+            if spec.checking:
+                return self._base.command(replace(spec, read_only_check=True))
+            if not spec.packet_files:
+                raise ModelWriterError("model_writer_files_empty")
         return self._base.command(replace(spec, bind_paths=spec.bind_paths + (self._socket_path,),
                                           ro_paths=self._ro_paths))
 
@@ -302,12 +310,22 @@ class LocalModelWriter:
         # A custom adapter may carry the files placeholder too: the composition refuses a
         # misplaced one before any run can start.
         self._files_index = _files_marker(command)
+        packet_only = model.identity.client_id == CLIENT
+        if packet_only:
+            text = Path(__file__).with_name("packet_client.py").read_bytes()
+            digest = hashlib.sha256(text).hexdigest()
+            tool = Path("/usr/local/libexec/getzilla-packet-" + digest + ".py")
+            if (model.identity.model_id != MODEL or str(socket_path) != PROXY
+                    or ro_paths != (tool,) or tool.read_bytes() != text or tool.stat().st_uid != 0
+                    or tool.stat().st_mode & 0o022 or command != (
+                        "/usr/bin/python3", "-IBS", str(tool), PROXY, FILES_PLACEHOLDER)):
+                raise ModelWriterError("model_writer_packet_client_invalid")
         self._command = command
         self.model = model
         self.proxy_socket = socket_path
         self._writer = LocalWriter(
-            repository, runtime, command, checks,
-            confine=_ProxySocketConfine(confine, socket_path, ro_paths),
+            repository, runtime, command, (("/usr/bin/false",),) if packet_only else checks,
+            confine=_ProxySocketConfine(confine, socket_path, ro_paths, packet_only=packet_only),
             # The proof of the run keeps the client, the model, the tooling and the operating
             # system: the client command and the checks are hashed beside them, and the OS is
             # added here.
@@ -329,10 +347,19 @@ class LocalModelWriter:
             raise ModelWriterError("model_writer_files_empty")
         writer = self._writer
         if self._files_index is not None:
+            checks = writer.checks
+            if self.model.identity.client_id == CLIENT:
+                from . import packet_scope
+                checks = packet_scope.checks(packet_scope.verify_packet(packet, prompt).plan)
+                red, green = checks
+                if red != green:
+                    # The complete GREEN suite may omit the named regression.
+                    # Require its success on the candidate as well.
+                    checks = red, red, green
             # One argument per path, without a shell; the files sit at the tail of the command.
             command = self._command[:self._files_index] + files + self._command[self._files_index + 1:]
             writer = LocalWriter(
-                writer.repository, writer.runtime, command, writer.checks,
+                writer.repository, writer.runtime, command, checks,
                 confine=writer.confine, identity_extra=writer.identity_extra,
             )
         # The model writer starts on the same verified parents as the writer without a model.

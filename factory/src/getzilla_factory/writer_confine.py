@@ -21,6 +21,9 @@ class WriterSpec:
     # that the client of the model needs inside (a virtual environment, a redirector). The client
     # can read and run them, and no process of the run can change them.
     ro_paths: tuple[Path, ...] = ()
+    packet_files: tuple[str, ...] | None = None
+    checking: bool = False
+    read_only_check: bool = False
 
 
 class WriterConfine(Protocol):
@@ -86,6 +89,23 @@ class BubblewrapConfine:
         # The tooling mounts go first: they hold no mount root and never shadow the workspace.
         for path in ro_mounts:
             args.extend(('--ro-bind', str(path), str(path)))
+        if spec.read_only_check:
+            if not spec.checking or binds or ro_mounts or spec.packet_files is not None:
+                raise ValueError('unexpected packet check mount')
+            args.extend(('--dir', '/home/writer', '--ro-bind', str(workspace), '/work',
+                         '--remount-ro', '/', '--chdir', '/work', '--'))
+            return tuple(args)
+        if spec.packet_files is not None:
+            from .packet_client import files
+
+            # Never mount the repository, its Git data, the full worktree or persistent home.
+            args.extend(('--dir', '/home/writer', '--dir', '/work'))
+            for name, path in files(workspace, spec.packet_files).items():
+                args.extend(('--bind', str(path), '/work/' + name))
+            for path in binds:
+                args.extend(('--bind', str(path), str(path)))
+            args.extend(('--remount-ro', '/', '--chdir', '/work', '--'))
+            return tuple(args)
         args.extend(('--ro-bind', str(git_state), str(git_state),
                      '--bind', str(workspace), str(workspace),
                      '--ro-bind', str(worktree_link), str(worktree_link), '--bind', str(home), '/home/writer'))

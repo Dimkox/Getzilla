@@ -75,6 +75,99 @@ A trusted Factory launcher can pass `worker_factory` to `getzilla_factory.server
 
 The local `run-worker` command accepts a worker supplied by a trusted Python launcher through `worker_process`. It refuses to start without that composition. Worker identity and provider selection come from the launcher. The command accepts no model or credential options. SIGINT and SIGTERM request shutdown.
 
+## Prepare a Factory issue
+
+Create an issue in `Dimkox/Getzilla` as `Dimkox`. Apply the `factory` label
+as the same account after the last edit. Keep the issue open. Use the format
+of [#857](https://github.com/Dimkox/Getzilla/issues/857).
+
+- Give each acceptance criterion an ID such as `AC-001` under `## AC`.
+  Use up to 64 IDs. The worker keeps one copy of the complete specification.
+  Intake checks the prompt and scope limits before recording an issue.
+- Under `## FILES`, list one existing regular text file per line. Include
+  the test file. Keep the list within the packet size and file limits.
+- Under `## RED` and `## GREEN`, give one `python3 -m unittest` command
+  with a dotted test selector. You can prefix it with `PYTHONPATH=factory/src`.
+  Put the command in backticks if the section also includes instructions.
+  The worker uses literal arguments. Shell syntax and extra options fail.
+
+The worker runs the candidate `test_*.py` files against the original
+implementation. RED must report an assertion failure. It then restores
+the candidate and requires the named regression and GREEN suite to pass.
+Checks run in a read-only sandbox without the model socket.
+
+The private ledger keeps the title, body, owner label event and exact
+intake context. The v2 profile grants no files or checks. The worker binds
+each prompt and file list to its accepted task and the installed base.
+Legacy pins and pins for an older base prevent duplicate submissions.
+Use a new issue for new scope.
+
+The offline exporter selects completed runs for each issue. It reports
+invalid results after processing other eligible runs. A database failure
+stops selection and leaves the previous batch unavailable. The operator
+checks the live issue and its label again before publishing `factory/<issue>-<run prefix>`.
+A stale issue causes a failure after the operator processes other valid runs.
+Keep the private publication journal. A reviewed entry skips only the
+identical manifest. Reconcile uncertain branch, PR and review requests before retry.
+
+## Enable hourly issue intake
+
+Use the approved main commit for the release, the worker clone and the intake
+clone. Back up the release link, units and private admission ledger.
+Keep the timer disabled during installation.
+
+1. Use `gf_deploy.sh` to install the release, units and `packet-worker` profile.
+   The v2 profile leaves the previous profile and prompt intact for rollback.
+   Restart the server and worker. Verify bubblewrap and the approved free model.
+2. Run `gf_deploy.sh intake SHA` as root. The installer creates the
+   `getzilla-intake-sync` system account without login if absent. The sync
+   service fetches public main anonymously into `/var/lib/getzilla-intake-sync/clone`.
+   It checks the SHA against GitHub and the release and detaches HEAD.
+   The poller runs as `getzilla-factory` with the checkout mounted read-only.
+   Both services hide home directories.
+3. Check that the timer is disabled. The final sync step runs as root.
+   It checks the owner, mode and link count of `actors.json` and stages the
+   checked bytes under `/run` for systemd to load as a read-only credential.
+   The staging directory is root-owned (0700). Each successful sync atomically
+   replaces the previous snapshot. It stays there until replacement or reboot.
+   The poller runs all commands as `getzilla-factory`.
+   The poller rejects a changed configuration. The installer moves
+   `/var/lib/getzilla-factory/intake/admission.sqlite` to
+   `/var/lib/getzilla-factory-intake/admission.sqlite` as UID 994. On a fresh
+   installation it creates the ledger once. Restore missing state from backup.
+   Stop all intake processes before migration. Recover SQLite sidecars before
+   retrying an interrupted migration. Keep the ledger private (0600).
+4. Wait for the same worker to run for more than ten minutes. Verify the
+   current `claw-lab-dev` policy in `factory_lab`. After merge, run
+   `systemctl start getzilla-factory-intake.service` once. Require exit 0.
+   Check the reported JSON and the task in Factory before enabling the timer.
+5. Run `systemctl enable --now getzilla-factory-intake.timer`. Check the
+   first hourly result and the stored task count. A submission can be a replay.
+
+For an approved retry of #857, first install the new base and repeat the
+worker stability checks. Run `gf_deploy.sh retry-packet SHA` as root.
+The command runs the ledger change as UID 994 under the scan lock.
+It checks the latest generation in `factory_lab` in read-only mode.
+The old base must match the pin and differ from the installed base.
+It verifies a private `admission-857-*.sqlite` backup beside the ledger
+before removing only the #857 row. SQLite rolls back a failed transaction.
+The command exits silently on success. Use the exit status and check the
+new backup under `/var/lib/getzilla-factory-intake/`.
+The next scan can create one generation if all prior generations are
+`needs_human`, `dead`, `cancelled` or `superseded`. Check the task history
+and ledger before restoring any backup after an interrupted retry.
+
+On failure, disable and stop the timer. Stop the intake and sync services.
+Run `gf_deploy.sh intake-off SHA` before restoring the previous release.
+Keep the v2 ledger and publication journal. Leave older consumers disabled
+if their readers cannot handle the new records. Use a compatible release
+to resume without losing duplicate protection.
+Preserve the ledger, checkout and sync account for reuse. If reverting to a
+release with the old ledger path, move the latest stopped database back as
+UID 994 after checking that no sidecars or conflicting ledger exist.
+Restore the saved units and release. Reload the system manager and verify the previous services.
+Check existing work before resuming.
+
 ## Local API and CLI
 
 The supported composition command is `getzilla-factory-server`. It builds the store, service, authenticator and ASGI application, then pre-binds only an operator-owned Unix socket (default `/run/getzilla-factory/control.sock`) at mode `0660`; there is no TCP option. The socket parent must be owned by the process user and not group/world writable. Actor configuration and every referenced token file require an absolute, owner-pinned, no-follow descriptor walk and a mode-`0600` leaf; see `actors.example.json`. The service login must be a `NOINHERIT` member of `factory_runtime`: every store connection executes `SET ROLE factory_runtime`, while migrations use a separate owner connection.

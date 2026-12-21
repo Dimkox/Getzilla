@@ -112,7 +112,7 @@ def _parse_json(raw: str | bytes | bytearray, name: str) -> Mapping[str, Any]:
         decoded = json.loads(payload, object_pairs_hook=pairs)
     except ContractError:
         raise
-    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+    except (UnicodeDecodeError, json.JSONDecodeError, RecursionError, ValueError) as exc:
         raise ContractError("invalid_json", name) from exc
     if not isinstance(decoded, dict):
         raise ContractError("invalid_json_object", name)
@@ -226,7 +226,7 @@ class SemanticSubjectV1(JsonContract):
             data["requirements"], "requirements", RequirementRefV1.from_dict, allow_empty=False
         )
         risk = data["risk_level"]
-        if risk not in RISK_LEVELS - {"none"}:
+        if not isinstance(risk, str) or risk not in RISK_LEVELS - {"none"}:
             raise ContractError("risk_level")
         diff_lines = _integer(data["diff_lines"], "diff_lines", 0, 1_000_000)
         diff_limit = _integer(data["diff_limit"], "diff_limit", 1, 1_000_000)
@@ -415,7 +415,8 @@ class SemanticVerdictV1(JsonContract):
         _closed(data, fields)
         if data["schema_version"] != 1:
             raise ContractError("unsupported_version", "semantic_verdict")
-        if data["decision"] not in {"pass", "repair", "needs_human"}:
+        decision = data["decision"]
+        if not isinstance(decision, str) or decision not in {"pass", "repair", "needs_human"}:
             raise ContractError("semantic_decision")
         if data["decision_source"] != "deterministic_adjudicator":
             raise ContractError("decision_source")

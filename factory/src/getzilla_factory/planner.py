@@ -43,13 +43,15 @@ def build_dag(issue: dict) -> list[PlanNode]:
         if section in sections:
             raise PlannerError(f"Repeated section: {heading.strip()}")
         sections[section] = content.strip()
-    acceptance = _requirement_ids(sections.get("ac", ""))
+    acceptance = tuple(
+        req_id for req_id in _requirement_ids(sections.get("ac", "")) if req_id.startswith("AC-")
+    )
     if not acceptance:
         raise PlannerError("AC must contain at least one requirement ID")
 
     files = []
     for line in sections.get("files", "").splitlines():
-        path = line.strip().removeprefix("- ").strip().strip("`").strip().removeprefix("./")
+        path = line.strip().removeprefix("- ").strip().strip(_PATH_WRAPPING).strip().removeprefix("./")
         if path:
             files.append(path)
     if not files:
@@ -64,14 +66,17 @@ def build_dag(issue: dict) -> list[PlanNode]:
     forbidden_files = tuple(dict.fromkeys(
         word.lstrip(_PATH_WRAPPING).rstrip(_PATH_WRAPPING + ".,;:").removeprefix("./")
         for word in forbid.split()
-        if "/" in word
+        if "/" in word or "." in word.rstrip(_PATH_WRAPPING + ".,;:")
     ))
     if "" in forbidden_files:
         raise PlannerError("FORBID contains an empty path")
     overlap = {
         path for path in files
-        if any(path == forbidden_path or path.startswith(forbidden_path.rstrip("/") + "/")
-               for forbidden_path in forbidden_files)
+        if any(
+            path.rstrip("/") == forbidden_path.rstrip("/")
+            or path.startswith(forbidden_path.rstrip("/") + "/")
+            for forbidden_path in forbidden_files
+        )
     }
     if overlap:
         raise PlannerError(f"Paths in both FILES and FORBID: {', '.join(sorted(overlap))}")

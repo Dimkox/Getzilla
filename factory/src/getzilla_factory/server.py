@@ -158,10 +158,17 @@ def build_app(
     access_payload_profile=None,
     worker_factory=None,
     worker_store=None,
+    packet_boundary=None,
     t03_pdf_bytes: bytes | None = None,
     t03_session_id: UUID | None = None,
 ):
     settings.validate_landing()
+    if packet_boundary is not None:
+        from .packet_scope import PacketBoundary
+        if (type(packet_boundary) is not PacketBoundary or not settings.execution_enabled
+                or any(item is not None for item in (worker_factory, worker_store, product_profile, workflow_root,
+                                                     workflow_repository, workflow_product_root, t03_pdf_bytes))):
+            raise ServerError("invalid packet worker configuration")
     if (t03_pdf_bytes is None) != (t03_session_id is None) or (
         t03_pdf_bytes is not None and (worker_store is not None or not t03_pdf_bytes.startswith(b"%PDF-"))
     ):
@@ -197,9 +204,13 @@ def build_app(
         )
         if t03_session_id is not None:
             workflow_options.update(t03_pdf_bytes=t03_pdf_bytes, t03_session_id=t03_session_id)
+        if packet_boundary is not None:
+            workflow_options["workflow_boundary"] = packet_boundary
         store = worker_store if worker_store is not None else PostgresFactoryStore(
             settings.database_url, **workflow_options
         )
+        if packet_boundary is not None:
+            store.require_claw_lab_database()
         runtime_readiness = _runtime_readiness(store)
         if t03_session_id is not None and runtime_readiness["session_user"] != "t03_runtime":
             raise ServerError("T03 bootstrap requires the dedicated Claw runtime login")
@@ -334,12 +345,15 @@ def main(
     worker_store=None,
 ) -> int:
     settings = FactorySettings.from_environment()
+    packet_boundary = None
     if (settings.execution_enabled and worker_factory is None
             and execution_registry is None and artifact_broker is None and snapshot_broker is None):
         # A server that enables execution holds the trusted brokers. No fake broker serves a request.
         from .launcher import LauncherError, trusted_dependencies_from_environment
         try:
-            execution_registry, artifact_broker, snapshot_broker = trusted_dependencies_from_environment()
+            execution_registry, artifact_broker, snapshot_broker, packet_boundary = (
+                trusted_dependencies_from_environment(server_settings=settings)
+            )
         except LauncherError as exc:
             raise ServerError(f"trusted execution dependencies are unavailable: {exc}") from exc
     profile = tuple(os.environ.get(f"FACTORY_PRODUCT_{name}", "") for name in
@@ -366,6 +380,7 @@ def main(
         artifact_broker=artifact_broker,
         snapshot_broker=snapshot_broker,
         landing_service=landing_service,
+        **({"packet_boundary": packet_boundary} if packet_boundary is not None else {}),
         **({"workflow_root": Path(workflow[0]), "workflow_repository": workflow[1],
             "workflow_product_root": workflow[2]} if all(workflow) else {}),
         **({"worker_factory": worker_factory, "worker_store": worker_store}

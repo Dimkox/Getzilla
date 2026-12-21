@@ -15,17 +15,53 @@ sys.path.insert(0, str(ROOT / ".getzilla"))
 from tests import test_trace_observation as trace_fixtures
 from tests._native_public_fixture import project_copy
 from getzilla import state, task_budget, route_metrics
+from getzilla import economics_reader
 from getzilla.observation_privacy import local_identity, load_local
 from getzilla import sprint_lifecycle
 from getzilla.trace_contracts import validate_delivery
 
+_REAL_MONOTONIC = time.monotonic
+
+
+def _slow_monotonic():
+    # #699: a loaded CI runner spends more than the 2 s read budget on the
+    # first read's git calls and turns a timing flake into a spurious
+    # input_limit. One real second advances this module clock by 0.1 s.
+    return _REAL_MONOTONIC() / 10
+
 
 class EconomicsProtectedReaderTests(unittest.TestCase):
+    # Tests that verify a budget limit (the 2 s read deadline, the delivery
+    # deadline or the journal byte bound) keep the real clock; every other
+    # test runs with the tenfold-slowed module clock.
+    FAST_CLOCK_TESTS = frozenset(
+        {
+            "test_reader_time_budget_refuses_a_read_that_exceeds_two_seconds",
+            "test_expired_delivery_keeps_settled_child_and_partial_report",
+            "test_existing_journal_byte_bound_is_not_replaced_by_generic_metadata_limit",
+        }
+    )
+
     def setUp(self):
         self.fixture = trace_fixtures.TraceObservationTests()
         self.fixture.setUp()
         self.addCleanup(self.fixture.doCleanups)
         self.addCleanup(state.bind_session, None)
+        if self._testMethodName not in self.FAST_CLOCK_TESTS:
+            clock = mock.patch.object(economics_reader.time, "monotonic", side_effect=_slow_monotonic)
+            clock.start()
+            self.addCleanup(clock.stop)
+
+    def slowed_freeze(self, seconds=2.5):
+        # Deterministic stand-in for a loaded runner: the first snapshot
+        # freeze spends more than the 2 s product budget in real time.
+        real_freeze = economics_reader.freeze
+
+        def sleeping_freeze(*args, **kwargs):
+            time.sleep(seconds)
+            return real_freeze(*args, **kwargs)
+
+        return mock.patch.object(economics_reader, "freeze", side_effect=sleeping_freeze)
 
     def execute_delivered(self, root, route, operation):
         with mock.patch.object(sprint_lifecycle, "DELIVERY_SECONDS", 1.0):
@@ -100,6 +136,32 @@ class EconomicsProtectedReaderTests(unittest.TestCase):
             self.assertNotIn("--version", json.dumps(value))
             self.assertFalse(is_protected_report(result, handle=handle))
             self.assertEqual(route_metrics.read_report(query, handle=handle).as_dict()["status"], "unavailable")
+
+    def test_loaded_first_read_does_not_trip_the_reader_time_budget(self):
+        from getzilla.economics_reader import local_report_reader, is_protected_report
+
+        with project_copy(git=True, minimal_runtime=True) as root:
+            route = self.fixture.setup_native(root)
+            self.execute_delivered(root, route, "economic-loaded-read")
+            query = self.query(root, route)
+            with self.slowed_freeze():
+                with local_report_reader(root) as handle:
+                    result = route_metrics.read_report(query, handle=handle)
+                    self.assertTrue(is_protected_report(result, handle=handle))
+                    self.assertEqual(result.as_dict()["report"]["status"], "partial")
+
+    def test_reader_time_budget_refuses_a_read_that_exceeds_two_seconds(self):
+        from getzilla.economics_reader import local_report_reader
+
+        with project_copy(git=True, minimal_runtime=True) as root:
+            route = self.fixture.setup_native(root)
+            self.execute_delivered(root, route, "economic-slow-freeze")
+            query = self.query(root, route)
+            with self.slowed_freeze():
+                with local_report_reader(root) as handle:
+                    result = route_metrics.read_report(query, handle=handle)
+                    self.assertEqual(result.as_dict()["status"], "unavailable")
+                    self.assertEqual(result.as_dict()["reason"], "input_limit")
 
     def test_same_native_duplicate_does_not_double_charge_or_count_usage(self):
         from getzilla.economics_reader import local_report_reader

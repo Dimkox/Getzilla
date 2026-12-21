@@ -1,4 +1,5 @@
 """IntakeContextSource: verified base and handoffs on the exact base of `main`."""
+from functools import partial
 from dataclasses import asdict, dataclass, replace
 import json
 import os
@@ -12,9 +13,11 @@ from getzilla_factory.github_intake import GitHubIssueProjection, IssueRejected
 from getzilla_factory.planner import PlanNode
 from getzilla_factory.github_intake_preparer import IntakeContext, configure
 from getzilla_factory import github_intake_context as module
-from getzilla_factory.github_intake_context import HEADS_URL, PLANNING_MARKER, RepositoryIntakeContextSource
+from getzilla_factory.github_intake_context import HEADS_URL, PLANNING_MARKER
+from getzilla.architecture_diff import run_git_read
 from getzilla_factory.models import Actor
 
+RepositoryIntakeContextSource = partial(module.RepositoryIntakeContextSource, read_git=run_git_read)
 BASE = 'b' * 40
 DIGESTS = {'architecture_digest': 'c' * 64, 'architecture_evidence_digest': 'd' * 64}
 GOVERNANCE_DIGEST = 'e' * 64
@@ -105,10 +108,6 @@ class RepositoryIntakeContextSourceTests(unittest.TestCase):
         for patcher in self.patchers:
             patcher.start()
             self.addCleanup(patcher.stop)
-        # Git of the module sees a clone of another owner, as in real work.
-        environment = patch.dict(module._GIT_ENVIRONMENT, {'GIT_TEST_ASSUME_DIFFERENT_OWNER': '1'})
-        environment.start()
-        self.addCleanup(environment.stop)
         self.projection = GitHubIssueProjection('dimkox/getzilla', 850, 'a' * 64, PLAN)
         self.source = RepositoryIntakeContextSource(self.root, owner_uid=self.owner, fetch=lambda url: answer(self.base), trusted=trusted)
 
@@ -121,6 +120,118 @@ class RepositoryIntakeContextSourceTests(unittest.TestCase):
 
         self.assertEqual(RepositoryIntakeContextSource(self.root, owner_uid=self.owner, fetch=fetch, trusted=trusted).verified_base('Dimkox/Getzilla'), self.base)
         self.assertEqual(seen, [HEADS_URL])
+
+    @unittest.skipUnless(sys.platform == "linux", "systemd intake")
+    def test_even_readonly_clone_must_not_belong_to_worker(self):
+        with patch.object(os, "geteuid", return_value=self.owner), patch.object(os, "statvfs") as vfs:
+            vfs.return_value.f_flag = os.ST_RDONLY
+            with self.assertRaises(ValueError):
+                RepositoryIntakeContextSource(self.root, owner_uid=self.owner, fetch=Mock(), trusted=trusted)
+
+    @unittest.skipUnless(sys.platform == "linux", "systemd intake")
+    def test_fetch_public_main_and_reuse_sync_clone(self):
+        from getzilla_factory import intake_clone as clone
+        from pathlib import Path
+        from tempfile import TemporaryDirectory
+        self.addCleanup(os.umask, os.umask(0o022))
+        with TemporaryDirectory() as folder, patch.object(os, "geteuid", return_value=self.owner):
+            state = Path(folder)
+            out = state / "clone"
+            calls = []
+
+            def offline(root, *args):
+                calls.append(args)
+                if "fetch" in args:
+                    self.assertIn("https://github.com/Dimkox/Getzilla.git", args)
+                    self.assertIn("--no-tags", args)
+                    self.assertIn("--no-recurse-submodules", args)
+                    args = tuple(str(self.root) if arg == clone.URL else arg for arg in args)
+                return git(root, *args)
+
+            with patch.object(clone, "_git", offline):
+                clone.prepare(state, self.base)
+                first = (out / ".git/objects").stat().st_ino
+                self.assertEqual((out / ".git/HEAD").read_text().strip(), self.base)
+                self.assertEqual(out.stat().st_mode & 0o777, 0o755)
+                self.assertEqual(out.stat().st_uid, self.owner)
+                clone.prepare(state, self.base)
+                self.assertEqual((out / ".git/objects").stat().st_ino, first)
+                self.assertEqual(sum("fetch" in c for c in calls), 2)
+                with self.assertRaises(ValueError):
+                    clone.prepare(state, "0" * 40)
+                self.assertEqual((out / ".git/HEAD").read_text().strip(), self.base)
+                before = len(calls)
+                link = out / "foreign"
+                link.symlink_to(self.root)
+                with self.assertRaises(ValueError):
+                    clone.prepare(state, self.base)
+                link.unlink()
+                self.assertEqual(len(calls), before)
+                (out / ".git/config").write_text("[core]\\nrepositoryformatversion = 1\\n")
+                with self.assertRaises(ValueError):
+                    clone.prepare(state, self.base)
+                self.assertEqual(len(calls), before)
+
+    def test_prepare_refuses_forbidden_git_metadata_files(self):
+        from getzilla_factory import intake_clone as clone
+        from pathlib import Path
+        from tempfile import TemporaryDirectory
+        self.addCleanup(os.umask, os.umask(0o022))
+        with TemporaryDirectory() as folder, patch.object(os, "geteuid", return_value=self.owner):
+            state = Path(folder)
+            out = state / "clone"
+
+            def offline(root, *args):
+                if "fetch" in args:
+                    args = tuple(str(self.root) if arg == clone.URL else arg for arg in args)
+                return git(root, *args)
+
+            with patch.object(clone, "_git", offline):
+                clone.prepare(state, self.base)
+            # Each name would let a previous scan steer configuration, objects or history.
+            forbidden = ("commondir", "config.worktree", "objects/info/alternates",
+                         "objects/info/http-alternates", "info/grafts", "shallow", "refs/replace")
+            for name in forbidden:
+                marker = out / ".git" / name
+                marker.parent.mkdir(parents=True, exist_ok=True)
+                marker.write_bytes(b"")
+                with self.subTest(name=name):
+                    with self.assertRaises(ValueError):
+                        clone.prepare(state, self.base)
+                marker.unlink()
+
+
+    @unittest.skipUnless(sys.platform == "linux", "systemd intake")
+    def test_fetch_sandbox_has_no_credentials_or_host_home(self):
+        from getzilla_factory import intake_clone as clone
+        with patch.object(subprocess, "run") as run:
+            run.return_value.stdout = b""
+            for other in ("http://github.com/Dimkox/Getzilla", "https://example.invalid"):
+                with self.assertRaises(ValueError):
+                    clone._git(self.root, "fetch", other, "refs/heads/main")
+            run.assert_not_called()
+            clone._git(self.root, *clone._FETCH)
+        args, kwargs = run.call_args
+        command, = args
+        self.assertEqual(command[0], "/usr/bin/bwrap")
+        for item in ("--clearenv", "--disable-userns", "GIT_TERMINAL_PROMPT", "GIT_ALLOW_PROTOCOL", "https",
+                     "TMPDIR", "/scratch", "--tmpfs",
+                     "GIT_CONFIG_NOSYSTEM", "credential.helper=", "http.followRedirects=false",
+                     "core.hooksPath=/dev/null", "fetch.fsckObjects=true"):
+            self.assertIn(item, command)
+        self.assertEqual(kwargs["env"], {})
+        self.assertTrue(kwargs["check"])
+        self.assertNotIn("/home", command)
+        self.assertNotIn("/etc/getzilla-factory", command)
+        self.assertNotIn("/var/lib/getzilla-factory", command)
+
+    def test_multiple_origin_urls_refuse_the_checkout_even_if_last_is_trusted(self):
+        for first in ("https://other.invalid/repository", "https://github.com/Dimkox/Getzilla.git"):
+            git(self.root, "config", "--replace-all", "remote.origin.url", first)
+            git(self.root, "config", "--add", "remote.origin.url", "https://github.com/Dimkox/Getzilla.git")
+            self.source.verified_base("Dimkox/Getzilla")
+            with self.assertRaisesRegex(IssueRejected, "origin"):
+                self.source.build_context(self.projection, self.base)
 
     def test_unverified_base_is_refused_before_any_context_is_built(self):
         for name, reply in (('missing', None), ('malformed', b'{'), ('tag', json.dumps({'object': {'sha': 'c' * 40, 'type': 'tag'}}).encode()),
@@ -284,6 +395,16 @@ class RepositoryIntakeContextSourceTests(unittest.TestCase):
         for bad in ('abc', self.base[:-1], 12):
             with self.subTest(base=bad), self.assertRaises(IssueRejected):
                 source().build_context(self.projection, bad)
+
+    def test_checkout_uses_isolated_git_metadata(self):
+        # A required filter with no handler would break status if Git loaded the clone config.
+        (self.root / '.git/info/attributes').write_text('README.md filter=fixture\n')
+        git(self.root, 'config', 'filter.fixture.required', 'true')
+        os.utime(self.root / 'README.md', (1000000000, 1000000000))
+        self.source.build_context(self.projection, self.base)
+        (self.root / 'README.md').write_text('dirty\n')
+        with self.assertRaisesRegex(IssueRejected, '^trusted checkout is not clean$'):
+            self.source.build_context(self.projection, self.base)
 
     def test_a_change_of_the_clone_during_the_handoffs_is_a_refusal(self):
         def dirty(snapshot, **options):

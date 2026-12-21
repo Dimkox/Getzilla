@@ -4,6 +4,7 @@ from dataclasses import dataclass
 import os
 from pathlib import Path
 import stat
+from urllib.parse import urlsplit
 
 
 class SettingsError(RuntimeError):
@@ -16,6 +17,51 @@ LANDING_PROVIDERS = frozenset(
     {"unavailable", "grok", "qwen", "grok-vision", "qwen-omni", "qwen-omni-intl", "qwen-intl",
      "openai", "anthropic", "openrouter"}
 )
+
+# Attribution of Getzilla on OpenRouter (openrouter.ai/docs/app-attribution). The headers go only to a
+# request whose URL has the host openrouter.ai. HTTP-Referer is the identifier of the app: without it
+# OpenRouter makes no app page and the usage stays out of the rankings. At most two categories are counted.
+OPENROUTER_HOST = "openrouter.ai"
+OPENROUTER_ATTRIBUTION_HEADERS = {
+    "HTTP-Referer": "https://getzilla.app",
+    "X-OpenRouter-Title": "Getzilla",
+    "X-OpenRouter-Categories": "agent-framework,workflow-automation",
+}
+
+
+def openrouter_attribution_headers(url: str) -> dict[str, str]:
+    """A new dict with the attribution headers when the URL goes to OpenRouter, else a new empty dict.
+
+    The match is exact on the host: a subdomain or a look-alike domain is another provider.
+    """
+    try:
+        host = urlsplit(url).hostname
+    except ValueError:
+        host = None
+    return dict(OPENROUTER_ATTRIBUTION_HEADERS) if host == OPENROUTER_HOST else {}
+
+
+# The names by which OpenRouter attributes a request to an app: the current ones, the legacy X-Title
+# and every X-OpenRouter-* option (categories, visibility).
+_APP_NAMES = frozenset({"http-referer", "x-title"})
+_APP_PREFIX = "x-openrouter-"
+
+
+def with_openrouter_attribution(headers: dict[str, str], url: str) -> dict[str, str]:
+    """The headers with the agreed attribution of Getzilla when the URL goes to OpenRouter.
+
+    Every other URL returns the headers as they are. The attribution of the app is not chosen by the
+    caller: every header that names an app on OpenRouter is dropped, and the agreed ones are added.
+    """
+    attribution = openrouter_attribution_headers(url)
+    if not attribution:
+        return headers
+    kept = {}
+    for name, value in headers.items():
+        lowered = name.lower()
+        if lowered not in _APP_NAMES and not lowered.startswith(_APP_PREFIX):
+            kept[name] = value
+    return {**kept, **attribution}
 
 
 def read_private_file(path: Path, maximum: int, *, single_link: bool = False) -> bytes:
@@ -47,7 +93,7 @@ def read_private_file(path: Path, maximum: int, *, single_link: bool = False) ->
                     raise SettingsError("private file parent must be owned and non-writable by others")
             descriptor = os.open(path.name, os.O_RDONLY | nofollow | close_on_exec, dir_fd=parent_descriptor)
             descriptors.append(descriptor)
-        except OSError as exc:
+        except (OSError, ValueError) as exc:
             raise SettingsError("private file cannot be opened safely") from exc
         metadata = os.fstat(descriptor)
         if (

@@ -142,7 +142,7 @@ def strict_json_object(raw: bytes) -> dict[str, Any]:
         )
     except ProtocolError:
         raise
-    except json.JSONDecodeError as exc:
+    except (ValueError, RecursionError) as exc:
         raise ProtocolError("invalid_json") from exc
     if not isinstance(value, dict):
         raise ProtocolError("invalid_event")
@@ -199,7 +199,7 @@ def validate_event_payload(
     if allowed is None or not isinstance(payload, dict) or not set(payload).issubset(allowed):
         raise ProtocolError("payload_fields")
     if event_type == "adapter.ready":
-        if set(payload) < {"provider_id", "capabilities"}:
+        if {"provider_id", "capabilities"} - set(payload):
             raise ProtocolError("payload_fields")
         if any(
             name in payload and not isinstance(payload[name], str)
@@ -255,7 +255,7 @@ def validate_event_payload(
             not isinstance(payload["provider_call_id"], str)
             or not isinstance(payload["price_table_digest"], str)
             or any(
-                type(payload[name]) is not int
+                type(payload[name]) is not int or payload[name] < 0
                 for name in (
                     "input_tokens", "output_tokens", "reasoning_tokens",
                     "cost_usd_micros", "output_bytes",

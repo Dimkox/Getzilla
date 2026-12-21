@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from datetime import datetime, timezone
+import hashlib
 from typing import Iterable
 
 from .brokers import ProposalBroker
@@ -231,6 +232,8 @@ class FactoryService:
 
         if type(poller) is not GitHubIssuePoller or poller.repository != _CLAW_LAB_REPOSITORY:
             raise AuthorizationError("claw lab intake requires the owner repository feed")
+        if not poller.anonymous_public:
+            raise AuthorizationError("claw lab intake requires anonymous sandbox transport")
         self._require(actor, "task:submit")
         if not any(repository.lower() == _CLAW_LAB_REPOSITORY for repository in actor.repositories):
             raise AuthorizationError("claw lab intake actor lacks repository access")
@@ -260,7 +263,14 @@ class FactoryService:
             }
             return payload
 
-        poller.run(self, actor=actor, prepare=prepare, observe=observe,
+        class Delivery:
+            # The poller calls only this capability under the admission lock, after checking the pin.
+            def intake(_, intake, *, actor, now):
+                if authorize is not None and authorize() != actor:
+                    raise AuthorizationError("claw lab operator changed")
+                self.intake(intake, actor=actor, now=checked_clock())
+
+        poller.run(Delivery(), actor=actor, prepare=prepare, observe=observe,
                    clock=checked_clock, stop=stop, interval_seconds=interval_seconds,
                    complete_context=complete_context)
 
@@ -634,6 +644,16 @@ class FactoryService:
         if self.execution_registry is None:
             raise ExecutionContractError("provider_ineligible")
         selected = self.execution_registry.resolve(selected, role=role.value)
+        from . import packet_client, packet_scope
+        packet_writer = selected.provider.adapter_id == packet_client.CLIENT
+        if packet_writer and type(getattr(self.store, "workflow_boundary", None)) is not packet_scope.PacketBoundary:
+            raise packet_scope.WorkflowRejected("packet-workflow-required")
+        if packet_writer and (workflow_candidate is None or not packet_scope.NODE_KEY.fullmatch(workflow_candidate.node_key)
+                              or selected.capability_policy.allowed_paths or role is not RunRole.WRITER
+                              or selected.prompt_template_digest != packet_scope.TEMPLATE_DIGEST
+                              or selected.provider.model_id != packet_client.MODEL
+                              or repositories != ("Dimkox/Getzilla",)):
+            raise ExecutionContractError("packet_workflow_required")
         lease_key = (
             canonical_digest({"command": idempotency_key, "phase": "execution_lease"})
             if idempotency_key is not None
@@ -659,6 +679,11 @@ class FactoryService:
                 {"workflow_candidate": workflow_candidate} if workflow_candidate is not None else {}
             ))
             selected_data = selected.to_dict()
+            if packet_writer:
+                context = self.workflow_context(grant, actor=actor)
+                issue = packet_scope.bind(material, workflow_candidate, grant, context)
+                selected_data["capability_policy"]["allowed_paths"] = sorted(issue.plan.files)
+                selected_data["prompt_template_digest"] = hashlib.sha256(packet_scope.prompt(issue).encode()).hexdigest()
             packet = TaskPacketV1.from_dict(
                 {
                     "contract_version": 1,
@@ -679,7 +704,7 @@ class FactoryService:
                         "architecture_digest": material["architecture_digest"],
                         "governance_digest": material["governance_digest"],
                         "policy_digest": material["policy_digest"],
-                        "prompt_template_digest": selected.prompt_template_digest,
+                        "prompt_template_digest": selected_data["prompt_template_digest"],
                         "role_definition_digest": selected.role_definition_digest,
                         "tool_policy_digest": selected.tool_policy_digest,
                         "output_schema_digest": selected.output_schema_digest,
@@ -715,6 +740,7 @@ class FactoryService:
             failure = (
                 FailureClass.VALIDATION
                 if isinstance(exc, (ExecutionContractError, KeyError, TypeError, ValueError))
+                and not isinstance(exc, packet_scope.PacketBusy)
                 else FailureClass.DATABASE_UNAVAILABLE
             )
             cleanup_key = canonical_digest({

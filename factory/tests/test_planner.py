@@ -45,12 +45,38 @@ class PlannerTests(unittest.TestCase):
         self.assertEqual(node.files, ("src/module.py",))
         self.assertEqual(node.forbidden_files, (".github/workflows/ci.yml",))
 
+    def test_unwraps_quotes_around_a_file_path_like_forbid(self):
+        body = BODY.replace("`src/module.py`", "'src/module.py'")
+        [node] = build_dag(issue(body))
+        self.assertEqual(node.files, ("src/module.py",))
+        body = BODY.replace("`src/module.py`", '"src/module.py"')
+        [node] = build_dag(issue(body))
+        self.assertEqual(node.files, ("src/module.py",))
+
     def test_requires_green_section(self):
         with self.assertRaises(PlannerError):
             build_dag(issue(BODY.replace("## GREEN", "## Other")))
 
     def test_acceptance_only_uses_ids_in_ac_section(self):
         [node] = build_dag(issue())
+        self.assertEqual(node.acceptance, ("AC-001",))
+
+    def test_ac_section_keeps_only_ac_identifiers(self):
+        body = (
+            "## ac\n"
+            "AC-001 Implement the change. Context: GZDEV-388. Keep INV-001.\n"
+            "## INV\n"
+            "INV-002 Keep the interface.\n"
+            "## FORBID\n"
+            "AC-999 FORBID-003 Leave `.github/workflows/ci.yml` alone.\n"
+            "## FILES\n"
+            "- `src/module.py`\n"
+            "## RED\n"
+            "pytest -q --collect-only\n"
+            "## GREEN\n"
+            "pytest -q\n"
+        )
+        [node] = build_dag(issue(body))
         self.assertEqual(node.acceptance, ("AC-001",))
 
     def test_rejects_path_in_both_lists(self):
@@ -80,6 +106,12 @@ class PlannerTests(unittest.TestCase):
         with self.assertRaisesRegex(PlannerError, "both FILES and FORBID"):
             build_dag(issue(body))
 
+    def test_rejects_forbidden_file_without_directory_listed_in_files(self):
+        body = BODY.replace("Leave ", "Leave AGENTS.md and ")
+        body = body.replace("src/module.py", "AGENTS.md")
+        with self.assertRaisesRegex(PlannerError, "both FILES and FORBID"):
+            build_dag(issue(body))
+
     def test_rejects_file_inside_a_forbidden_directory(self):
         body = BODY.replace("`.github/workflows/ci.yml`", ".github/")
         body = body.replace("src/module.py", ".github/workflows/ci.yml")
@@ -97,6 +129,15 @@ class PlannerTests(unittest.TestCase):
             build_dag(issue(body))
         [node] = build_dag(issue(body.replace("src/config/child.py", "src/config_extra.py")))
         self.assertEqual(node.files, ("src/config_extra.py",))
+
+    def test_rejects_forbidden_directory_listed_without_trailing_slash(self):
+        body = BODY.replace("`src/module.py`", "`src/other`")
+        body = body.replace(
+            "`.github/workflows/ci.yml`",
+            "`.github/workflows/ci.yml` and `src/other/`",
+        )
+        with self.assertRaisesRegex(PlannerError, "both FILES and FORBID"):
+            build_dag(issue(body))
 
     def test_normalizes_dot_slash_in_files_and_forbid(self):
         body = BODY.replace("src/module.py", "./src/module.py")

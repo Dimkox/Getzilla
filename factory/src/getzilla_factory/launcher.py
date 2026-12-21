@@ -32,6 +32,7 @@ from .contracts import canonical_digest
 from .execution_contracts import ExecutionSelectionV1, TaskPacketV1
 from .local_writer import LocalWriter, WriterStop, local_result_envelope
 from .model_writer import ModelProxyLock, ModelWriterError, ModelWriterProfile, local_model_writer
+from . import packet_client, packet_scope
 from .model_proxy import ModelProxyError, require_healthy_usage_journal, snapshot_usage_journal
 from .models import Actor, ExecutionGrant, ExecutionStage, FailureClass, LeaseGrant
 from .pricing import PriceTableV1, price_table_digest
@@ -160,6 +161,14 @@ def load_worker_profile(path: Path) -> WorkerProfile:
             model = ModelWriterProfile.from_dict(model_data)
         except (ValueError, TypeError, KeyError) as exc:
             raise LauncherError("worker_model_profile_invalid") from exc
+    if provider.adapter_id == packet_client.CLIENT or (model and model.client_id == packet_client.CLIENT):
+        digest = hashlib.sha256(Path(packet_client.__file__).read_bytes()).hexdigest()
+        if (model is None or model.client_id != packet_client.CLIENT or provider.adapter_id != packet_client.CLIENT
+                or model.model_id != packet_client.MODEL or provider.model_id != packet_client.MODEL
+                or provider.adapter_digest != digest or provider.native_digest != digest
+                or selection.prompt_template_digest != packet_scope.TEMPLATE_DIGEST or data["checks"] != []
+                or selection.capability_policy.allowed_paths or roles != ("writer",)):
+            raise LauncherError("worker_packet_template_invalid")
     # The conformance states exactly the profile that the operator holds; nothing is observed at run time.
     conformance = AdapterConformance(
         provider_id=provider.provider_id,
@@ -183,7 +192,7 @@ def load_worker_profile(path: Path) -> WorkerProfile:
         raise LauncherError("worker_checks_invalid")
     checks = tuple(_argv(check, "worker_checks_invalid") for check in checks_raw)
     if "writer" in roles:
-        if not checks:
+        if not checks and provider.adapter_id != packet_client.CLIENT:
             raise LauncherError("worker_checks_required")
         if model is not None:
             # The client command of the model replaces the writer command: a profile that holds both
@@ -714,7 +723,10 @@ class LocalWriterDispatch:
         try:
             with _Pulse(renew, renewal_seconds(lease, self.pulse_seconds), stop=stop) as pulse:
                 writer = self.writer_port(self.profile, self.confine)
-                result = writer.run(packet, self.profile.prompt, stop=stop, parent_results=parents)
+                prompt = self.profile.prompt
+                if packet.provider.adapter_id == packet_client.CLIENT:
+                    prompt = packet_scope.prompt(packet_scope.verify_packet(packet))
+                result = writer.run(packet, prompt, stop=stop, parent_results=parents)
         except Exception:
             if stop.triggered:
                 # A stopped writer keeps its worktree: the janitor moves the run to quarantine, and
@@ -735,6 +747,7 @@ class LocalWriterDispatch:
             print(f"factory worker: run {packet.run_id} failed checks: {result.failure_detail}",
                   file=sys.stderr)
         model_usage = None
+        model_note = ""
         if model is not None:
             # The usage of a model run is the fact of the proxy: the buckets that the upstream
             # answers carried while the writer of this run was the only caller of the proxy.
@@ -765,6 +778,11 @@ class LocalWriterDispatch:
                 self._quarantine_unknown_usage(handle, pulse.lease or lease,
                                                "model_writer_usage_unavailable: no completed model call")
                 raise LauncherError("model_writer_usage_unavailable")
+            # The packet client sends one request. Attribute only an unambiguous proxy record.
+            if model.client_id == packet_client.CLIENT and len(records) == 1:
+                actual = records[0].get("model")
+                if packet_client.valid_response_model(actual):
+                    model_note = f" (model={actual})"
         # The result commit gets its ref before anything else can fail or end this process.
         anchored = None
         if result.status == "checks_passed" and result.result_head_sha != result.input_head_sha:
@@ -861,8 +879,8 @@ class LocalWriterDispatch:
                 packet_digest=packet.packet_digest,
                 sequence=2,
                 event_type="run.completed" if passed else "run.failed",
-                payload=({"summary": "local writer checks passed"} if passed else
-                         {"failure_class": "validation", "diagnostic": diagnostic}),
+                payload=({"summary": "local writer checks passed" + model_note} if passed else
+                         {"failure_class": "validation", "diagnostic": diagnostic + model_note}),
                 actor=self.actor,
                 idempotency_key=canonical_digest({"command": command, "phase": "proposal"}),
                 correlation_id=command,
@@ -940,6 +958,37 @@ def configured_writer_confine(value: str) -> WriterConfine | None:
         raise LauncherError('worker_isolation_unavailable') from exc
 
 
+def _packet_boundary(settings, profile):
+    from .store import PostgresFactoryStore
+
+    if profile.selection.provider.adapter_id != packet_client.CLIENT:
+        if os.environ.get("FACTORY_PACKET_BASE"):
+            raise ValueError("packet_profile_required")
+        return None
+    if (settings.worker_id != "claw-worker" or settings.worker_repository != "Dimkox/Getzilla"
+            or os.environ.get("FACTORY_WORKFLOW_ROOT_TASK")):
+        raise ValueError("packet_worker_configuration")
+    return packet_scope.lab_boundary(os.environ.get("FACTORY_PACKET_BASE"), PostgresFactoryStore._verify_m0_authority,
+                                     settings.actors_file)
+
+
+def _worker_store(settings, profile, workflow_root):
+    from .store import PostgresFactoryStore
+
+    boundary = _packet_boundary(settings, profile)
+    if boundary is None:
+        return PostgresFactoryStore(
+            settings.database_url, workflow_root=Path(workflow_root),
+            workflow_repository=settings.worker_repository,
+            workflow_product_root=os.environ.get("FACTORY_WORKFLOW_ROOT_TASK") or None,
+        )
+    if os.environ.get("FACTORY_WORKER_ISOLATION") != "bubblewrap":
+        raise ValueError("packet_worker_configuration")
+    store = PostgresFactoryStore(settings.database_url, workflow_boundary=boundary)
+    store.require_claw_lab_database()
+    return store
+
+
 def worker_from_environment() -> WorkerProcess:
     """Compose the regular worker from the environment, or refuse before a cycle runs.
 
@@ -950,7 +999,7 @@ def worker_from_environment() -> WorkerProcess:
     """
     from .server import _runtime_readiness
     from .service import FactoryService
-    from .store import PostgresArtifactAttestationStore, PostgresFactoryStore
+    from .store import PostgresArtifactAttestationStore
 
     settings = FactorySettings.from_environment()
     if not settings.worker_id:
@@ -984,10 +1033,7 @@ def worker_from_environment() -> WorkerProcess:
             raise LauncherError(str(exc)) from exc
     default_writer_port(profile, confine, proxy_lock=proxy_lock)
     try:
-        store = PostgresFactoryStore(
-            settings.database_url, workflow_root=Path(workflow_root), workflow_repository=settings.worker_repository,
-            workflow_product_root=os.environ.get("FACTORY_WORKFLOW_ROOT_TASK") or None,
-        )
+        store = _worker_store(settings, profile, workflow_root)
         runtime_session = _runtime_readiness(store).get("session_user")
     except Exception as exc:
         raise LauncherError("database_not_ready") from exc
@@ -1021,11 +1067,11 @@ def worker_from_environment() -> WorkerProcess:
     )
 
 
-def trusted_dependencies_from_environment():
+def trusted_dependencies_from_environment(*, server_settings=None):
     """The execution registry and the trusted brokers of the service, for a server that enables execution."""
     from .store import PostgresArtifactAttestationStore
 
-    settings = FactorySettings.from_environment()
+    settings = server_settings or FactorySettings.from_environment()
     profile_path = os.environ.get("FACTORY_WORKER_PROFILE_FILE", "")
     if not profile_path or not Path(profile_path).is_absolute():
         raise LauncherError("worker_profile_required")
@@ -1035,7 +1081,13 @@ def trusted_dependencies_from_environment():
     except Exception as exc:
         raise LauncherError("database_not_ready") from exc
     runtime = compose_trusted_runtime(attestor=attestor)
-    return profile.registry, runtime.workspace, runtime.git
+    dependencies = profile.registry, runtime.workspace, runtime.git
+    if server_settings is None:
+        return dependencies
+    try:
+        return *dependencies, _packet_boundary(settings, profile)
+    except ValueError as exc:
+        raise LauncherError("packet_worker_configuration") from exc
 
 
 __all__ = [

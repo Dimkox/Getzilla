@@ -5,16 +5,22 @@ from contextlib import ExitStack
 from dataclasses import dataclass, replace
 from datetime import datetime, timedelta, timezone
 from math import isfinite
+from pathlib import Path
 import signal
 import sys
 from threading import Event
 
 from .execution_contracts import ExecutionSelectionV1, TaskPacketV1
 from .models import Actor, ExecutionGrant, LeaseGrant, RunRole
+from . import packet_client, packet_scope
 from .recovery import ExecutionRecovery, ExecutionRecoveryCursor
 from .service import FactoryService
 from .store import FenceError
 from .workflow import WorkflowRejected
+
+
+_RELEASES = Path("/opt/getzilla-factory/releases")
+_WORKER_PATH = Path(__file__).resolve()
 
 
 @dataclass(frozen=True)
@@ -61,8 +67,15 @@ class FactoryWorker:
         """Try the ready nodes in graph order and prepare at most one run."""
         due = now + self.idle_delay
         task_id = None
+        selected = self.selection
+        if isinstance(selected, Mapping):
+            selected = ExecutionSelectionV1.from_dict(selected)
         try:
             readiness = self.service.workflow_ready(actor=self.actor)
+            if selected.provider.adapter_id == packet_client.CLIENT:
+                if (selected.capability_policy.allowed_paths or len(readiness['ready']) != 1
+                        or not packet_scope.NODE_KEY.fullmatch(readiness['ready'][0])):
+                    return WorkerStep('idle', next_due_at=due, reason='packet-files-required')
             for node_key in readiness['ready']:
                 candidate = self.service.workflow_ready(node_key=node_key, actor=self.actor)
                 task_id = candidate.factory_task_id
@@ -193,6 +206,24 @@ class WorkerProcess:
 
 def run_worker_foreground(process: WorkerProcess) -> int:
     """Run the configured consumer until the process receives a stop signal."""
+    import os
+    import re
+    import socket
+
+    address = os.environ.get("NOTIFY_SOCKET")
+    if address and process.worker.selection.provider.adapter_id == packet_client.CLIENT:
+        base = os.environ.get("FACTORY_PACKET_BASE", "")
+        invocation = os.environ.get("INVOCATION_ID", "")
+        release = _RELEASES / base
+        if (type(process.worker.service.store.workflow_boundary) is not packet_scope.PacketBoundary
+                or not re.fullmatch("[a-f0-9]{40}", base) or not re.fullmatch("[a-f0-9]{32}", invocation)
+                or release.resolve() != release or not _WORKER_PATH.is_relative_to(release / "venv")
+                or (release / "RELEASE_SHA").read_text(encoding="ascii").strip() != base):
+            raise WorkerCompositionError("packet_identity_required")
+        with socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM) as notify:
+            notify.settimeout(2)
+            endpoint = "\0" + address[1:] if address.startswith("@") else address
+            notify.sendto(f"STATUS=Factory packet v2 {base} {invocation}".encode(), endpoint)
     stop_event = Event()
 
     def request_stop(_signum, _frame):

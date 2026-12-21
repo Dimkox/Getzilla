@@ -6,6 +6,7 @@ Wants=getzilla-factory.service
 
 [Service]
 Type=simple
+NotifyAccess=main
 User=getzilla-factory
 Group=getzilla-factory
 UMask=0077

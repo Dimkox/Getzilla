@@ -1,0 +1,11 @@
+[Unit]
+Description=Check for completed Factory issue results every ten minutes
+
+[Timer]
+OnActiveSec=10min
+OnUnitInactiveSec=10min
+AccuracySec=30s
+Unit=gz-publish.service
+
+[Install]
+WantedBy=timers.target

@@ -139,7 +139,7 @@ class ExactGitLandingArtifactSource:
 
     def __init__(self, source_repository: Path) -> None:
         source = Path(source_repository)
-        if not source.is_absolute():
+        if not source.is_absolute() or "\x00" in str(source):
             raise LandingArtifactError("source_path")
         self._source = source.resolve()
         git = shutil.which("git")
@@ -772,7 +772,7 @@ def _write_regular(path: Path, value: bytes) -> None:
 
 
 def _private_output_directory(path: Path) -> Path:
-    if not path.is_absolute():
+    if not path.is_absolute() or "\0" in str(path):
         raise LandingArtifactError("output_path")
     previous = os.umask(0o077)
     try:

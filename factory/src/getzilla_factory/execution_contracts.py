@@ -311,14 +311,14 @@ class TaskPacketV1:
         if type(fence) is not int or fence < 1:
             raise ExecutionContractError("invalid_fence")
         role = data["role"]
-        if role not in {"reader", "writer"}:
+        if not isinstance(role, str) or role not in {"reader", "writer"}:
             raise ExecutionContractError("invalid_role")
         workspace = data["workspace_handle"]
         if not isinstance(workspace, str) or not _WORKSPACE.fullmatch(workspace):
             raise ExecutionContractError("invalid_workspace")
         try:
             limits = TaskLimitsV1.from_dict(data["limits"])
-        except ValueError as exc:
+        except (ValueError, TypeError) as exc:
             raise ExecutionContractError(getattr(exc, "code", "invalid_limits"), str(exc)) from exc
         values = {
             "contract_version": 1,
@@ -424,7 +424,7 @@ class WorkspaceResultV1:
         if data["contract_version"] != 1:
             raise ExecutionContractError("unsupported_version")
         terminal = data["terminal_stage"]
-        if terminal not in {"completed", "failed", "needs_human"}:
+        if not isinstance(terminal, str) or terminal not in {"completed", "failed", "needs_human"}:
             raise ExecutionContractError("invalid_terminal")
         terminal_digest = data["terminal_proposal_digest"]
         terminal_digest = _hex(terminal_digest, "terminal_proposal_digest", HEX64)
