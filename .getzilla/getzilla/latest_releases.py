@@ -391,20 +391,46 @@ def git_source(fetch: Fetch) -> Target:
     versions = re.findall(r'Latest version:\s*(\d+(?:\.\d+){1,3})(?![\w.])', text)
     if len(versions) != 1:
         raise ValueError('Git official global stable release unavailable/ambiguous')
-    version = versions[0]
-    filename = f'git-{version}.tar.gz'
+    announced = versions[0]
     sums_url = 'https://www.kernel.org/pub/software/scm/git/sha256sums.asc'
     sums = fetch(sums_url)
     if len(sums) > MAX_METADATA_BYTES:
         raise ValueError('Git official checksum metadata exceeds bound')
-    hashes = re.findall(rb'(?m)^([a-f0-9]{64})  '+re.escape(filename.encode())+rb'\r?$', sums)
-    if len(hashes) != 1:
-        raise ValueError('Git exact current source archive SHA256 unavailable/ambiguous')
+
+    # Match the archive name separately so a malformed or duplicate row cannot
+    # masquerade as an absent checksum and trigger the publication-lag fallback.
+    archive = re.compile(rb'(?:^|[ \t*])git-([0-9]+(?:\.[0-9]+){1,3})\.tar\.gz[ \t]*\r?$')
+    rows: dict[str, list[bytes]] = {}
+    for line in sums.split(b'\n'):
+        if (match := archive.search(line)) is not None:
+            rows.setdefault(match[1].decode('ascii'), []).append(line)
+
+    requirements = {'route': 'per-user source build; compiler/make/curl/OpenSSL prerequisites required',
+                    'signature_material': sums_url, 'signature_verified': False}
+    version = announced
+    error = 'Git exact current source archive SHA256 unavailable/ambiguous'
+    if announced not in rows:
+        advertised = stable(announced)
+        eligible = {name: key for name in rows if (key := stable(name)) and key < advertised}
+        if not eligible:
+            raise ValueError(error)
+        newest = max(eligible.values())
+        candidates = [name for name, key in eligible.items() if key == newest]
+        if len(candidates) != 1:
+            raise ValueError(error)
+        version = candidates[0]
+        requirements.update(announced_version=announced, checksum_lag=True)
+
+    filename = f'git-{version}.tar.gz'
+    selected_rows = rows[version]
+    digest = re.fullmatch(rb'([a-f0-9]{64})  '+re.escape(filename.encode())+rb'\r?',
+                          selected_rows[0]) if len(selected_rows) == 1 else None
+    if digest is None:
+        raise ValueError(error)
     return Target('git', version, 'https://www.kernel.org/pub/software/scm/git/'+filename,
-                  sha256=hashes[0].decode(), filename=filename, metadata_url=url,
+                  sha256=digest[1].decode(), filename=filename, metadata_url=url,
                   metadata_sha256=hashlib.sha256(raw+sums).hexdigest(),
-                  requirements={'route': 'per-user source build; compiler/make/curl/OpenSSL prerequisites required',
-                                'signature_material': sums_url, 'signature_verified': False})
+                  requirements=requirements)
 
 
 def claude_release(fetch: Fetch, system: str, architecture: str, *, musl=False) -> Target:

@@ -68,7 +68,7 @@ class LinuxArchiveTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'SHA256'):
             latest_releases.php_source(fetch)
 
-    def test_git_selects_exact_official_gzip_without_older_fallback(self):
+    def test_git_prefers_exact_official_gzip(self):
         page = b'Latest version: 2.56.1'
         sums = (b'a'*64+b'  git-2.56.1.tar.gz\n'+b'b'*64+b'  git-2.56.1.tar.xz\n'
                 +b'c'*64+b'  git-2.55.0.tar.gz\n')
@@ -78,12 +78,35 @@ class LinuxArchiveTests(unittest.TestCase):
         self.assertEqual(target.filename, 'git-2.56.1.tar.gz')
         self.assertEqual(target.sha256, 'a'*64)
         self.assertEqual(target.url, 'https://www.kernel.org/pub/software/scm/git/git-2.56.1.tar.gz')
-        sums = b'b'*64+b'  git-2.56.1.tar.xz\n'+b'c'*64+b'  git-2.55.0.tar.gz\n'
-        with self.assertRaisesRegex(ValueError, 'SHA256'):
-            latest_releases.git_source(fetch)
-        sums = b'bad  git-2.56.1.tar.gz\n'
-        with self.assertRaisesRegex(ValueError, 'SHA256'):
-            latest_releases.git_source(fetch)
+        self.assertNotIn('checksum_lag', target.requirements)
+
+    def test_git_uses_newest_verified_gzip_at_or_below_the_announcement(self):
+        page = b'Latest version: 2.56.1'
+        sums = (b'a'*64+b'  git-2.56.2.tar.gz\n'+b'b'*64+b'  git-2.56.1.tar.xz\n'
+                +b'c'*64+b'  git-2.55.19.tar.gz\n'+b'd'*64+b'  git-2.56.0.tar.gz\n')
+        target = latest_releases.git_source(lambda url: sums if url.endswith('sha256sums.asc') else page)
+        self.assertEqual(target.version, '2.56.0')
+        self.assertEqual(target.filename, 'git-2.56.0.tar.gz')
+        self.assertEqual(target.sha256, 'd'*64)
+        self.assertEqual(target.requirements['announced_version'], '2.56.1')
+        self.assertIs(target.requirements['checksum_lag'], True)
+
+    def test_git_refuses_absent_malformed_or_ambiguous_official_gzip_sums(self):
+        page = b'Latest version: 2.56.1'
+        older = b'c'*64+b'  git-2.55.0.tar.gz\n'
+        current = b'a'*64+b'  git-2.56.1.tar.gz\n'
+        prior = b'b'*64+b'  git-2.56.0.tar.gz\n'
+        for sums in (
+            b'',
+            b'a'*64+b'  git-2.56.2.tar.gz\n',
+            b'bad  git-2.56.1.tar.gz\n'+older,
+            current+current+older,
+            current+b'bad  git-2.56.1.tar.gz\n',
+            prior+prior+older,
+            b'bad  git-2.56.0.tar.gz\n'+older,
+        ):
+            with self.subTest(sums=sums), self.assertRaisesRegex(ValueError, 'SHA256'):
+                latest_releases.git_source(lambda url: sums if url.endswith('sha256sums.asc') else page)
 
     def test_missing_xz_codec_reports_component_file_stage_in_join(self):
         target = latest_releases.Target('git', '2.56.1', 'https://www.kernel.org/fixture.tar.xz',
