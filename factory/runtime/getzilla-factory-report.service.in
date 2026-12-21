@@ -1,0 +1,21 @@
+[Unit]
+Description=Write the bounded read-only Factory task report
+
+[Service]
+Type=oneshot
+User=getzilla-factory
+UMask=0077
+ProtectSystem=strict
+ProtectHome=true
+NoNewPrivileges=true
+PrivateTmp=true
+TimeoutStartSec=30s
+StateDirectory=getzilla-factory-publish
+StateDirectoryMode=0755
+EnvironmentFile=/etc/getzilla-factory/factory.env
+UnsetEnvironment=FACTORY_ARTIFACT_ATTESTOR_DATABASE_URL FACTORY_SEMANTIC_COORDINATOR_DATABASE_URL FACTORY_SEMANTIC_VALIDATOR_DATABASE_URL FACTORY_SEMANTIC_ADJUDICATOR_DATABASE_URL FACTORY_EXECUTION_ENABLED FACTORY_WORKER_PROFILE_FILE
+# The existing factory_lab endpoint is loopback-only; no external network.
+IPAddressDeny=any
+IPAddressAllow=localhost
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+ExecStart=/opt/getzilla-factory/current/venv/bin/python -IB /opt/getzilla-factory/current/repository/scripts/getzilla_factory_report.py
