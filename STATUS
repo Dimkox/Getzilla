@@ -837,3 +837,4 @@
 2026-12-21T10:53Z review 0 PR#805 b03c210f40c34dc3135864dc5c42827fa1135961
 2026-12-21T10:53Z fit 0 PR#805 b03c210f fitness_status fail | risk green -> red | triggers ['new_framework', 'new_network_client'] | required_scopes ['architecture', 'security']; verdict waits Claude 
 2026-12-21T10:54Z check 0 PR#1061 #1054 PR#1061 chain (reviews+CI) self-running; zc-fitline owns task PRs per GZDEV-400 12001; no runner step
+2026-12-21T11:00Z check 0 PR#1061 ffb71e3b98786e3558b2bf88ea379d833e9c4f0a sec-exp red known #881/#1002 (main too, evidence added); chain waits CI+Claude
