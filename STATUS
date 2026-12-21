@@ -828,3 +828,4 @@
 2026-12-21T10:25Z intake 1 #1048 hand start 10:25Z {"rejected": 0, "skipped": 3, "submitted": 0}
 2026-12-21T10:28Z label 0 #1054 factory factory retry of closed 1047 (unhashable protocol_version value at the event stream parser boundary, worker refusal invalid_edits)
 2026-12-21T10:28Z check 0 cde9b463ece367408a853f6d4f55cc92cb81a70d row40 burned on closed #1048 (retry #1055); row41 active on #1054, queue 6/6 rows 41-46, worker/proxy/rotator running
+2026-12-21T10:28Z intake 1 #1054 hand start 10:28Z {"rejected": 0, "skipped": 3, "submitted": 0}
