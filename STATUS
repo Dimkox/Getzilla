@@ -816,3 +816,4 @@
 2026-12-21T09:38Z review 0 PR#1059 a38bd27b6f0665fbb34f1da7a6cdd003e7d48efc
 2026-12-21T09:53Z merged 0 #1051 Factory PR #1059 MERGED cde9b463 2026-12-21T09:53:05Z; issue closed, label factory removed
 2026-12-21T10:08Z issue 0 #1060 semantic_bridge: an unhashable risk_level escapes SemanticValidationInputsV1.from_dict as a bare TypeError
+2026-12-21T10:08Z deploy 0 cde9b463ece367408a853f6d4f55cc92cb81a70d claw released on main after PR #1059 (GZDEV-258 11552 items 1-4) release of main after 1059
