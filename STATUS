@@ -887,3 +887,6 @@
 2026-12-21T18:49Z intake 0 #1062 hand start 18:49Z {"rejected": 0, "skipped": 6, "submitted": 1}
 2026-12-21T19:26Z executor 0 #1071 Dot GZDEV-258/12032; intake pending, auto-merge gates unchanged
 2026-12-21T19:27Z check 1 PR#1069 7792ba76 linux-core failed; windows passed; run 50806409135
+2026-12-21T19:51Z intake 1 #1071 {"error":"checkout_unavailable","stage":"busy"}
+2026-12-21T19:51Z intake 0 #1071 timer 19:49Z totals {"rejected":0,"skipped":6,"submitted":1}; issue unverified
+2026-12-21T19:51Z triage 1 PR#1069 test_repository_filter_is_not_started_and_does_not_hide_a_change
