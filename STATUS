@@ -781,3 +781,4 @@
 2026-12-21T06:32Z intake 1 #1050 hand start 06:32Z no result line in the journal
 2026-12-21T06:43Z ask 0 10a59c362d9c51a565dc74fe00aa9e9dd8bb244e econ (A) refuted by probe: no-limit run gives unsupported semantics; ask c11975
 2026-12-21T06:45Z intake 1 # hand start 06:45Z no result line in the journal
+2026-12-21T06:47Z check 0 10a59c362d9c51a565dc74fe00aa9e9dd8bb244e line 06:45Z=runner error (script w/o args); intake sync refused main_changed
