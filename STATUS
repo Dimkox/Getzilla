@@ -802,3 +802,4 @@
 2026-12-21T08:34Z check 0 2dc33783f5b17e25845e558651317b9a50338929 PR1053 merged by chain; row36 release, rows38-44 wait; PR1052 waits Claude
 2026-12-21T08:46Z issue 0 #1056 adapters: an unhashable allowed role escapes TrustedExecutionProfile validation as a bare TypeError
 2026-12-21T08:47Z arm 0 #1056 row43 armed (zc-row43 waits row42 marker); issue #1056 no label, queue 4/6
+2026-12-21T08:50Z label 0 #1051 factory issue from backlog (an unhashable context role at the broker note acceptance gate)
