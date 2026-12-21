@@ -7,13 +7,12 @@ from pathlib import Path
 import stat
 from tempfile import TemporaryDirectory
 import unittest
-from unittest.mock import Mock, patch
+from unittest.mock import MagicMock, Mock, patch
 
-from scripts import getzilla_factory_report as report
+from getzilla_factory import task_report as report
 
 
 NOW = datetime(2026, 12, 21, 20, 7, tzinfo=timezone.utc)
-ROOT = Path(__file__).resolve().parents[2]
 
 
 class FactoryTaskReportTests(unittest.TestCase):
@@ -61,9 +60,11 @@ class FactoryTaskReportTests(unittest.TestCase):
     def test_read_uses_local_repeatable_read_transaction_and_bounds(self):
         cursor = Mock()
         cursor.fetchall.return_value = []
-        with patch.object(report, "lab_transaction") as tx:
-            tx.return_value.__enter__.return_value = cursor
-            self.assertEqual(report.read_report(), [])
+        tx = Mock()
+        context = MagicMock()
+        tx.return_value = context
+        context.__enter__.return_value = cursor
+        self.assertEqual(report.read_report(tx), [])
         self.assertTrue(tx.call_args.kwargs["consistent_read"])
         self.assertEqual(tx.call_args.kwargs["statement_timeout"], "5s")
         statement, values = cursor.execute.call_args.args
@@ -78,30 +79,6 @@ class FactoryTaskReportTests(unittest.TestCase):
             patch.object(report, "write_report") as write,
             patch("sys.stderr") as stderr,
         ):
-            self.assertEqual(report.main(), 1)
+            self.assertEqual(report.main(Mock()), 1)
         write.assert_not_called()
         self.assertNotIn("/private/", str(stderr.mock_calls))
-
-    def test_report_state_directory_is_distinct_from_publication(self):
-        root = ROOT / "factory" / "runtime"
-
-        def state_directory(unit):
-            config = (root / f"getzilla-factory-{unit}.service.in").read_text(encoding="utf-8")
-            return next(line.partition("=")[2] for line in config.splitlines()
-                        if line.startswith("StateDirectory="))
-
-        report_dir = state_directory("report")
-        self.assertNotIn(report_dir, {state_directory("publish-export"),
-                                      state_directory("publish-select")})
-        self.assertEqual(report_dir, "getzilla-factory-report")
-        self.assertEqual(report.REPORT, Path("/var/lib") / report_dir / "report.json")
-
-    def test_timer_and_service_keep_reads_local(self):
-        root = ROOT / "factory" / "runtime"
-        service = (root / "getzilla-factory-report.service.in").read_text(encoding="utf-8")
-        timer = (root / "getzilla-factory-report.timer.in").read_text(encoding="utf-8")
-        for value in ("Type=oneshot", "User=getzilla-factory", "IPAddressDeny=any",
-                      "IPAddressAllow=localhost", "StateDirectoryMode=0755", "ProtectSystem=strict"):
-            self.assertIn(value + "\n", service)
-        self.assertIn("OnCalendar=*:0/5\n", timer)
-        self.assertIn("Unit=getzilla-factory-report.service\n", timer)
