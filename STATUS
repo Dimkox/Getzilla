@@ -851,3 +851,4 @@
 2026-12-21T11:38Z review 0 PR#605 a9147f8457ba3778fd286b66eeb52807ec5e1c38
 2026-12-21T11:38Z fit 0 PR#605 a9147f84 fitness_status None | risk None -> None | triggers None | required_scopes None; verdict waits Claude on the exact SHA; green linux+windows required
 2026-12-21T11:43Z label 0 #1055 factory factory retry of closed 1048 (bare FileNotFoundError of tree_digest when a listed entry vanishes, worker refusal proxy one-off)
+2026-12-21T11:44Z intake 0 #1055 hand start 11:44Z {"rejected": 0, "skipped": 3, "submitted": 1}
