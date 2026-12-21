@@ -809,3 +809,4 @@
 2026-12-21T09:06Z issue 0 #1057 fpf_snapshot: an unhashable rule or pattern identifier escapes FPF selection validation as a bare TypeError
 2026-12-21T09:07Z arm 0 #1057 row44 armed (zc-row44 waits row43 marker); issue #1057 no label, queue 5/6
 2026-12-21T09:11Z deploy 0 2dc33783f5b17e25845e558651317b9a50338929 claw released on main after PR #1053 (GZDEV-258 11552 items 1-4) release of main after PR 1053, sprint_producers flake 1st rerun sam
+2026-12-21T09:17Z issue 0 #1058 landing_renderer: an unhashable repair code escapes the render repair-code gate as a bare TypeError
