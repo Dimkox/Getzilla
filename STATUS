@@ -875,3 +875,4 @@
 2026-12-21T13:18Z intake 1 #1057 hand start 13:18Z {"rejected": 0, "skipped": 3, "submitted": 2}
 2026-12-21T15:30Z label 0 #1058 factory issue from backlog (an unhashable repair code at the render repair-code gate)
 2026-12-21T15:32Z intake 1 #1058 hand start 15:32Z {"rejected": 0, "skipped": 3, "submitted": 3}
+2026-12-21T17:45Z label 0 #1060 factory issue from backlog (an unhashable risk_level at the semantic bridge validation-inputs gate)
