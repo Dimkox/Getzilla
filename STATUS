@@ -869,3 +869,5 @@
 2026-12-21T12:35Z deploy 0 cd13591587637b0fe04ee7c328c356b705e66267 claw released on main after PR #745 (GZDEV-258 11552 items 1-4) release of main after automerge PR 745, security-expanded push-run f
 2026-12-21T12:35Z relfix 0 cd13591587637b0fe04ee7c328c356b705e66267 unit zc-relfix43: release after automerge 745, then intake retry #1056
 2026-12-21T12:45Z intake 1 #1056 hand start 12:45Z no result line in the journal
+2026-12-21T13:02Z pr 0 PR#1069 7792ba76 Factory by issue #1056: Factory by issue #1056: adapters: an unhashable allowed role escapes TrustedExecutionProfile validation as a bare TypeError
+2026-12-21T13:02Z review 0 PR#1069 7792ba7609c78d60630d4d990babed79635691e4
