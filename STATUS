@@ -864,3 +864,4 @@
 2026-12-21T12:23Z label 0 #1056 factory issue from backlog (an unhashable allowed role value at the trusted profile role gate)
 2026-12-21T12:23Z intake 1 #1056 hand start 12:23Z no result line in the journal
 2026-12-21T12:25Z check 0 #1056 cycle self-running row43; rows44-47 armed to #1062; ready/ empty
+2026-12-21T12:27Z review 0 PR#745 fce9ad172392bef62ee379a7e493f4e52713b54a
