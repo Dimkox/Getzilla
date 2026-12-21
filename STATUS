@@ -882,3 +882,4 @@
 2026-12-21T18:12Z rerun 0 PR#1070 088320d0 attempt 2 of the failed jobs:tests/test_retrieval_trace.py tests/test_economics (unstable)
 2026-12-21T18:24Z review 0 PR#1 793152d49cebe5c45e75c89c67f96c7309f36f72 repo qwen-model-rotator GZDEV-258 12024
 2026-12-21T18:23Z merged 0 #1060 Factory PR #1070 MERGED 108eb25c 2026-12-21T18:23:25Z; issue closed, label factory removed
+2026-12-21T18:37Z deploy 0 108eb25c1fe8595299288eff5f23a3f9c488777b claw released on main after PR #1070 (GZDEV-258 11552 items 1-4) release of main after 1070
