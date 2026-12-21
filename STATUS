@@ -849,3 +849,4 @@
 2026-12-21T11:38Z rerun 0 PR#745 fce9ad17 attempt 2 of the failed jobs:tests/test_economics_protected_reader.py (unstable)
 2026-12-21T11:38Z prgreen 0 PR#745 fce9ad17 unit zc-prgreen-745 armed; fitness pass; review asked; GG flags 2 secrets
 2026-12-21T11:38Z review 0 PR#605 a9147f8457ba3778fd286b66eeb52807ec5e1c38
+2026-12-21T11:38Z fit 0 PR#605 a9147f84 fitness_status None | risk None -> None | triggers None | required_scopes None; verdict waits Claude on the exact SHA; green linux+windows required
