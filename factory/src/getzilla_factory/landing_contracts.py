@@ -7,6 +7,7 @@ import re
 import unicodedata
 from typing import Any, ClassVar, Mapping, Self
 
+from .contract_choices import is_string_choice
 from .contracts import HEX40, HEX64, canonical_digest, canonical_json
 
 
@@ -292,7 +293,7 @@ class LandingSectionV1:
         data = _object(data, "landing_section")
         _closed(data, set(cls.__dataclass_fields__))
         kind = data["kind"]
-        if kind not in _SECTION_KINDS:
+        if not is_string_choice(kind, _SECTION_KINDS):
             raise LandingContractError("section_kind")
         items = _sorted_unique(data["items"], "section_items", lambda item: _plain(item, "item", 512), maximum=12)
         cta_label = _plain(data["cta_label"], "cta_label", 128, allow_empty=True)
@@ -371,7 +372,7 @@ class StaticLandingSpecV1(_LandingRecord):
         locale = data["locale"]
         if not isinstance(locale, str) or not _LOCALE.fullmatch(locale):
             raise LandingContractError("locale")
-        if not isinstance(data["direction"], str) or data["direction"] not in {"ltr", "rtl"}:
+        if not is_string_choice(data["direction"], {"ltr", "rtl"}):
             raise LandingContractError("direction")
         if data["robots_policy"] != "preserve_source":
             raise LandingContractError("robots_policy")
@@ -546,7 +547,7 @@ class LandingAttemptV1(_LandingRecord):
                 raise LandingContractError("prior_attempt_digest")
         else:
             prior = _hex(prior, "prior_attempt_digest", HEX64)
-        if not isinstance(data["outcome"], str) or data["outcome"] not in {"candidate", "repair", "needs_human"}:
+        if not is_string_choice(data["outcome"], {"candidate", "repair", "needs_human"}):
             raise LandingContractError("attempt_outcome")
         started = _time(data["started_at"], "started_at")
         completed = _time(data["completed_at"], "completed_at")
@@ -609,7 +610,7 @@ class LandingEvaluationV1(_LandingRecord):
         if data["schema_version"] != 1:
             raise LandingContractError("unsupported_version", "landing_evaluation")
         decision = data["decision"]
-        if not isinstance(decision, str) or decision not in {"pass", "repair", "needs_human"}:
+        if not is_string_choice(decision, {"pass", "repair", "needs_human"}):
             raise LandingContractError("evaluation_decision")
         reasons = _sorted_unique(data["reason_codes"], "reason_codes", lambda item: _identifier(item, "reason_code"), maximum=32)
         requirements = _sorted_unique(data["requirement_digests"], "requirement_digests", lambda item: _hex(item, "requirement_digest", HEX64), maximum=32)
