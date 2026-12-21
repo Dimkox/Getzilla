@@ -212,5 +212,33 @@ class StrictJsonDepthTests(unittest.TestCase):
             raise AssertionError("strict_json_object did not raise")
 
 
+class ProtocolVersionValueTests(unittest.TestCase):
+    def test_unhashable_protocol_version_is_refused_with_protocol_error(self):
+        for version in ([], {}):
+            document = event(1, "run.started", {"stage": "invoke"})
+            document["protocol_version"] = version
+            try:
+                parser().feed(line(document))
+            except ProtocolError as exc:
+                self.assertEqual(str(exc), "unsupported_version")
+            except Exception:
+                # No chained context: the printed failure starts with the frame of this test method.
+                raise AssertionError("feed did not raise ProtocolError") from None
+            else:
+                raise AssertionError("feed did not raise")
+            try:
+                CanonicalEvent.from_payload(
+                    task_id=TASK, run_id=RUN, packet_digest=PACKET, sequence=1,
+                    event_type="run.started", payload={"stage": "invoke"}, protocol_version=version,
+                )
+            except ProtocolError as exc:
+                self.assertEqual(str(exc), "unsupported_version")
+            except Exception:
+                # No chained context: the printed failure starts with the frame of this test method.
+                raise AssertionError("from_payload did not raise ProtocolError") from None
+            else:
+                raise AssertionError("from_payload did not raise")
+
+
 if __name__ == "__main__":
     unittest.main()

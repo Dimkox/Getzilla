@@ -186,7 +186,7 @@ def validate_event_payload(
     protocol_version: str = PROTOCOL_VERSION,
 ) -> None:
     limits = limits or ProtocolLimits()
-    if protocol_version not in {PROTOCOL_VERSION, PROTOCOL_VERSION_V2}:
+    if not isinstance(protocol_version, str) or protocol_version not in {PROTOCOL_VERSION, PROTOCOL_VERSION_V2}:
         raise ProtocolError("unsupported_version")
     if not isinstance(event_type, str) or event_type not in _EVENTS:
         raise ProtocolError("unknown_event")
@@ -396,7 +396,7 @@ class EventStreamParser:
         if set(value) != fields:
             raise ProtocolError("event_fields")
         protocol_version = value["protocol_version"]
-        if protocol_version not in {PROTOCOL_VERSION, PROTOCOL_VERSION_V2}:
+        if not isinstance(protocol_version, str) or protocol_version not in {PROTOCOL_VERSION, PROTOCOL_VERSION_V2}:
             raise ProtocolError("unsupported_version")
         if (value["task_id"], value["run_id"], value["packet_digest"]) != (
             self.task_id,
