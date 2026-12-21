@@ -794,3 +794,4 @@
 2026-12-21T08:09Z review 0 PR#1052 c7212fee0f331b3d73135d0b30e3e7e526097321
 2026-12-21T08:17Z pr 0 PR#1053 2264ef50 Factory by issue #1050: Factory by issue #1050: state: an unhashable actor_kind value escapes authorize_transition as a bare TypeError
 2026-12-21T08:17Z review 0 PR#1053 2264ef502ce4b5a60f619051dc2f7eee657f480d
+2026-12-21T08:21Z check 0 10a59c362d9c51a565dc74fe00aa9e9dd8bb244e PR1053 #1050: 3 reviews PASS, CI; refused 1045/1047/1048 rows retry; PR1052 CI
