@@ -817,3 +817,4 @@
 2026-12-21T09:53Z merged 0 #1051 Factory PR #1059 MERGED cde9b463 2026-12-21T09:53:05Z; issue closed, label factory removed
 2026-12-21T10:08Z issue 0 #1060 semantic_bridge: an unhashable risk_level escapes SemanticValidationInputsV1.from_dict as a bare TypeError
 2026-12-21T10:08Z deploy 0 cde9b463ece367408a853f6d4f55cc92cb81a70d claw released on main after PR #1059 (GZDEV-258 11552 items 1-4) release of main after 1059
+2026-12-21T10:09Z arm 0 #1060 row46 armed (zc-row46 waits row45 marker); issue #1060 no label, queue 6/6
