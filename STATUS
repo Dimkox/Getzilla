@@ -900,3 +900,7 @@
 2026-12-21T20:20Z verdict 0 PR#1072 79549d3da6c767087f4ea8b74d9894eb3ac83dec GZDEV-265/12035; CI pending
 2026-12-21T20:27Z issue 0 #1073 preserve normal DOCX formatting-run text within paragraphs
 2026-12-21T20:27Z label 0 #1073 factory; exact planner and packet_scope pass; selectors import/run on main
+2026-12-21T20:28Z fit 0 PR#1074 8524d422 8 tests pass; fitness pass
+2026-12-21T20:28Z review 0 PR#1074 8524d422ba87055055f0e4a9184011d2a2d4a619
+2026-12-21T20:28Z fit 0 PR#1075 1d877e35 3 text-writes tests pass; fitness pass
+2026-12-21T20:28Z review 0 PR#1075 1d877e35c0481ccc32c6ff1e4e33a2342b68d594
