@@ -796,3 +796,4 @@
 2026-12-21T08:17Z review 0 PR#1053 2264ef502ce4b5a60f619051dc2f7eee657f480d
 2026-12-21T08:21Z check 0 10a59c362d9c51a565dc74fe00aa9e9dd8bb244e PR1053 #1050: 3 reviews PASS, CI; refused 1045/1047/1048 rows retry; PR1052 CI
 2026-12-21T08:29Z issue 0 #1054 protocol: an unhashable protocol_version value escapes EventStreamParser as a bare TypeError
+2026-12-21T08:29Z issue 0 #1055 tests: tree_digest raises a bare FileNotFoundError when a listed entry vanishes before its lstat
