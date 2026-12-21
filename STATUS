@@ -819,3 +819,4 @@
 2026-12-21T10:08Z deploy 0 cde9b463ece367408a853f6d4f55cc92cb81a70d claw released on main after PR #1059 (GZDEV-258 11552 items 1-4) release of main after 1059
 2026-12-21T10:09Z arm 0 #1060 row46 armed (zc-row46 waits row45 marker); issue #1060 no label, queue 6/6
 2026-12-21T10:19Z label 0 #1045 factory row38 re-arm of burned row33 (unhashable kind value at the landing section contract boundary)
+2026-12-21T10:19Z report 0 cde9b463ece367408a853f6d4f55cc92cb81a70d #1051 PR#1059 merged+released 10:08Z; GZDEV-258 comment 11997; queue 6/6 rows 38-46 chained
