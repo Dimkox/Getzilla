@@ -914,3 +914,8 @@
 2026-12-21T20:49Z check 1 PR#1072 linux-x64 installer: official Git 2.98.0 checksum row missing
 2026-12-21T20:49Z fit 0 PR#1072 d2f6518a 11 tests pass; fitness pass; packaging errors fixed
 2026-12-21T20:49Z review 0 PR#1072 d2f6518a12f7424de7fc236206509425e3641c06
+2026-12-21T21:00Z intake 0 scan 20:52Z {"rejected":0,"skipped":6,"submitted":2}; issue IDs not logged
+2026-12-21T21:00Z worker 1 108eb25c1fe8595299288eff5f23a3f9c488777b 20:57Z model_proxy_usage_journal_failed; task ID not logged
+2026-12-21T21:00Z verdict 0 PR#1072 d2f6518a12f7424de7fc236206509425e3641c06 GZDEV-265/12046
+2026-12-21T21:00Z verdict 0 PR#1074 8524d422ba87055055f0e4a9184011d2a2d4a619 GZDEV-265/12039
+2026-12-21T21:00Z verdict 0 PR#1075 9a9d591e9e83e5e57d73fd2711d7771463685c02 GZDEV-265/12047
