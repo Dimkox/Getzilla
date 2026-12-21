@@ -839,3 +839,4 @@
 2026-12-21T10:54Z check 0 PR#1061 #1054 PR#1061 chain (reviews+CI) self-running; zc-fitline owns task PRs per GZDEV-400 12001; no runner step
 2026-12-21T11:00Z check 0 PR#1061 ffb71e3b98786e3558b2bf88ea379d833e9c4f0a sec-exp red known #881/#1002 (main too, evidence added); chain waits CI+Claude
 2026-12-21T11:06Z rerun 0 PR#1061 ffb71e3b attempt 2 of the failed jobs:tests/test_optional_mcp.py tests/test_economics_pr (unstable)
+2026-12-21T11:08Z check 0 PR#1061 ffb71e3b98786e3558b2bf88ea379d833e9c4f0a no step: chain waits linux-tests+claude; fitline 661/442; main red=sec-exp
