@@ -830,3 +830,5 @@
 2026-12-21T10:28Z check 0 cde9b463ece367408a853f6d4f55cc92cb81a70d row40 burned on closed #1048 (retry #1055); row41 active on #1054, queue 6/6 rows 41-46, worker/proxy/rotator running
 2026-12-21T10:28Z intake 1 #1054 hand start 10:28Z {"rejected": 0, "skipped": 3, "submitted": 0}
 2026-12-21T10:41Z intake 0 #1054 hand start 10:40Z retry after label lag: submitted 1, task leased, worker run b4a89314
+2026-12-21T10:50Z pr 0 PR#1061 ffb71e3b Factory by issue #1054: Factory by issue #1054: protocol: an unhashable protocol_version value escapes EventStreamParser as a bare TypeError
+2026-12-21T10:50Z review 0 PR#1061 ffb71e3b98786e3558b2bf88ea379d833e9c4f0a
