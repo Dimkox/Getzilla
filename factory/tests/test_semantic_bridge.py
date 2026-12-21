@@ -426,5 +426,19 @@ class SemanticBridgeTests(unittest.TestCase):
         self.assertEqual(duplicate.exception.code, "duplicate_json_key")
 
 
+class SemanticValidationInputsRiskLevelTests(unittest.TestCase):
+    def test_unhashable_risk_level_list_yields_contract_refusal(self):
+        inputs = dict(bridge_material()[-1])
+        inputs["risk_level"] = ["high"]
+        with self.assertRaisesRegex(ContractError, "risk_level"):
+            SemanticValidationInputsV1.from_dict(inputs)
+
+    def test_unhashable_risk_level_mapping_yields_contract_refusal(self):
+        inputs = dict(bridge_material()[-1])
+        inputs["risk_level"] = {"level": "high"}
+        with self.assertRaisesRegex(ContractError, "risk_level"):
+            SemanticValidationInputsV1.from_dict(inputs)
+
+
 if __name__ == "__main__":
     unittest.main()
