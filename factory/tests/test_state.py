@@ -236,5 +236,15 @@ class StatePolicyTests(unittest.TestCase):
                 TaskStatus(name)
 
 
+class ActorKindValueTests(unittest.TestCase):
+    def test_unhashable_actor_kind_yields_forbidden_decision(self):
+        command = TransitionCommand(
+            actor_kind=["worker"],
+            target=TaskStatus.LEASED,
+            operation=TransitionOperation.CLAIM,
+        )
+        decision = authorize_transition(TaskStatus.QUEUED, TaskStatus.LEASED, command)
+        self.assertEqual(decision.code, "forbidden")
+
 if __name__ == "__main__":
     unittest.main()
