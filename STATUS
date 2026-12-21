@@ -909,3 +909,5 @@
 2026-12-21T20:42Z merged 0 PR#1 a22f1988800070c1f60d12bee13054f4323bab7d qwen-model-rotator; GZDEV-265/12041
 2026-12-21T20:42Z ask 1 PR#1072 test_every_source_entrypoint_disables_cache_before_project_imports
 2026-12-21T20:42Z check 1 PR#1072 test_installed_factory_controls_use_only_their_payload: report import
+2026-12-21T20:43Z fit 0 PR#1075 9a9d591e 12040 fixed; 3 tests and fitness pass
+2026-12-21T20:43Z review 0 PR#1075 9a9d591e9e83e5e57d73fd2711d7771463685c02
