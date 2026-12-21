@@ -746,3 +746,4 @@
 2026-12-21T01:04Z backlog 0 10a59c362d9c51a565dc74fe00aa9e9dd8bb244e ready/adapters-trusted-profile-unhashable-role: RED+GREEN+PROJECTION OK
 2026-12-21T01:13Z backlog 0 10a59c362d9c51a565dc74fe00aa9e9dd8bb244e ready/fpf-snapshot-unhashable-selection-id: RED+GREEN+PROJECTION OK
 2026-12-21T01:22Z backlog 0 10a59c362d9c51a565dc74fe00aa9e9dd8bb244e ready/landing-renderer-unhashable-repair-code: RED+GREEN+PROJECTION OK
+2026-12-21T01:34Z backlog 0 10a59c362d9c51a565dc74fe00aa9e9dd8bb244e ready/semantic-repair-unhashable-prior-digest: RED+GREEN+PROJECTION OK
