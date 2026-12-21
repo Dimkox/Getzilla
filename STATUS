@@ -911,3 +911,6 @@
 2026-12-21T20:42Z check 1 PR#1072 test_installed_factory_controls_use_only_their_payload: report import
 2026-12-21T20:43Z fit 0 PR#1075 9a9d591e 12040 fixed; 3 tests and fitness pass
 2026-12-21T20:43Z review 0 PR#1075 9a9d591e9e83e5e57d73fd2711d7771463685c02
+2026-12-21T20:49Z check 1 PR#1072 linux-x64 installer: official Git 2.98.0 checksum row missing
+2026-12-21T20:49Z fit 0 PR#1072 d2f6518a 11 tests pass; fitness pass; packaging errors fixed
+2026-12-21T20:49Z review 0 PR#1072 d2f6518a12f7424de7fc236206509425e3641c06
