@@ -898,3 +898,5 @@
 2026-12-21T20:18Z fit 0 PR#1072 79549d3d 12034/1: separate StateDirectory; 10 tests pass; fitness pass
 2026-12-21T20:18Z review 0 PR#1072 79549d3da6c767087f4ea8b74d9894eb3ac83dec
 2026-12-21T20:20Z verdict 0 PR#1072 79549d3da6c767087f4ea8b74d9894eb3ac83dec GZDEV-265/12035; CI pending
+2026-12-21T20:27Z issue 0 #1073 preserve normal DOCX formatting-run text within paragraphs
+2026-12-21T20:27Z label 0 #1073 factory; exact planner and packet_scope pass; selectors import/run on main
