@@ -778,3 +778,4 @@
 2026-12-21T06:02Z diag 0 10a59c362d9c51a565dc74fe00aa9e9dd8bb244e secexp=#881 fails since 12-08, not release blocker; econ sole blocker
 2026-12-21T06:07Z check 0 10a59c362d9c51a565dc74fe00aa9e9dd8bb244e Claude silent ~5h35m; econ ask open; no new CI; row35 burns ~06:30Z; 6/6
 2026-12-21T06:32Z label 0 #1050 factory issue from backlog (an unhashable actor_kind value at the state transition gate)
+2026-12-21T06:32Z intake 1 #1050 hand start 06:32Z no result line in the journal
