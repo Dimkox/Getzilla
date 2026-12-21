@@ -16,17 +16,17 @@
 2026-12-17T15:40Z pr 0 PR#904 42e9eddead8d6ae97245dc29405673954b528820 part 2 of #901 split pushed, #901 closed without merge
 2026-12-17T15:40Z review 0 PR#904 42e9eddead8d6ae97245dc29405673954b528820 part 2 of #901 split, request in GZDEV-265
 2026-12-17T15:43Z runner 0 zcode-runner.timer enabled, every 10 min, flock, limit 45 min, logs ~/.local/state/zcode-runner
-2026-12-17T15:46Z wait 0 PR#904 42e9eddead8d6ae97245dc29405673954b528820 CI идёт, linux и windows не готовы, отказов нет, #901 закрыт без слияния
-2026-12-17T16:00Z ask 0 42e9eddead8d6ae97245dc29405673954b528820 linux красный: test_economics_protected_reader, не T21. перезапуск задания?
-2026-12-17T16:17Z rerun 0 PR#904 42e9eddead8d6ae97245dc29405673954b528820 перезапуск только linux-core-tests (2), attempt 2, по GZDEV-400 11651 (1 из 2)
-2026-12-17T16:40Z deploy 0 5d6567432e93f8c17f4cfaa97149e328dd48ba59 выкладка 11552 п. 1–4 по GZDEV-400 11646: ready 200, NRestarts 0, п. 6 ждёт
-2026-12-17T16:54Z stable 0 5d6567432e93f8c17f4cfaa97149e328dd48ba59 воркер 834 с без перезапуска, NRestarts 0; intake и export: код 0
+2026-12-17T15:46Z wait 0 PR#904 42e9eddead8d6ae97245dc29405673954b528820 CI Ð¸Ð´Ñ‘Ñ‚, linux Ð¸ windows Ð½Ðµ Ð³Ð¾Ñ‚Ð¾Ð²Ñ‹, Ð¾Ñ‚ÐºÐ°Ð·Ð¾Ð² Ð½ÐµÑ‚, #901 Ð·Ð°ÐºÑ€Ñ‹Ñ‚ Ð±ÐµÐ· ÑÐ»Ð¸ÑÐ½Ð¸Ñ
+2026-12-17T16:00Z ask 0 42e9eddead8d6ae97245dc29405673954b528820 linux ÐºÑ€Ð°ÑÐ½Ñ‹Ð¹: test_economics_protected_reader, Ð½Ðµ T21. Ð¿ÐµÑ€ÐµÐ·Ð°Ð¿ÑƒÑÐº Ð·Ð°Ð´Ð°Ð½Ð¸Ñ?
+2026-12-17T16:17Z rerun 0 PR#904 42e9eddead8d6ae97245dc29405673954b528820 Ð¿ÐµÑ€ÐµÐ·Ð°Ð¿ÑƒÑÐº Ñ‚Ð¾Ð»ÑŒÐºÐ¾ linux-core-tests (2), attempt 2, Ð¿Ð¾ GZDEV-400 11651 (1 Ð¸Ð· 2)
+2026-12-17T16:40Z deploy 0 5d6567432e93f8c17f4cfaa97149e328dd48ba59 Ð²Ñ‹ÐºÐ»Ð°Ð´ÐºÐ° 11552 Ð¿. 1â€“4 Ð¿Ð¾ GZDEV-400 11646: ready 200, NRestarts 0, Ð¿. 6 Ð¶Ð´Ñ‘Ñ‚
+2026-12-17T16:54Z stable 0 5d6567432e93f8c17f4cfaa97149e328dd48ba59 Ð²Ð¾Ñ€ÐºÐµÑ€ 834 Ñ Ð±ÐµÐ· Ð¿ÐµÑ€ÐµÐ·Ð°Ð¿ÑƒÑÐºÐ°, NRestarts 0; intake Ð¸ export: ÐºÐ¾Ð´ 0
 2026-12-17T17:01Z task 0 GZDEV-388 GigaChat REST stage A: adapter behind provider boundary, no paid calls; steps in GZDEV-388
 2026-12-17T18:28Z factory 0 #905 GigaChat OAuth slice submitted to Factory 18:26:48Z (GZDEV-388, Jira GZDEV-258 11658)
 2026-12-17T18:42Z pr 0 PR#906 5b2deab40195e6a9cdf100b36ae79fdf47495583 stub for Factory issue 905 (GZDEV-388), fitness pass
 2026-12-17T18:42Z review 0 PR#906 5b2deab40195e6a9cdf100b36ae79fdf47495583 GigaChat OAuth stub for Factory issue 905
 2026-12-17T19:49Z runner 0 zcode CLI on claw: API-key access of the Personal Coding Plan, model GLM-5.4, prompt test ok
-2026-12-17T19:52Z verify 0 PR#906 CI: undeclared_source gigachat_oauth.py; ремонт 1df41a5e у другой сессии
+2026-12-17T19:52Z verify 0 PR#906 CI: undeclared_source gigachat_oauth.py; Ñ€ÐµÐ¼Ð¾Ð½Ñ‚ 1df41a5e Ñƒ Ð´Ñ€ÑƒÐ³Ð¾Ð¹ ÑÐµÑÑÐ¸Ð¸
 2026-12-17T19:53Z close 0 PR#906 GZDEV-388 postponed (GZDEV-400 11656): PR closed, #905 closed, label removed
 2026-12-17T19:53Z task 0 GZDEV-258-11653 three small Factory issues in the format of #857, label one at a time (GZDEV-388 postponed)
 2026-12-17T20:12Z issue 0 #907 Planner keeps only AC identifiers from the AC section
@@ -40,8 +40,8 @@
 2026-12-17T20:35Z runner 0 PAUSE set: the interactive session drives #907 to #909; lift after the final report of GZDEV-258-11653
 2026-12-17T20:41Z pr 0 PR#910 348db53f4b778942faa63f460b49250af34b8d70 Factory PR for issue #907: planner keeps only AC identifiers, +21 -1 in the two packet files
 2026-12-17T20:41Z review 0 PR#910 348db53f4b778942faa63f460b49250af34b8d70
-2026-12-17T20:45Z fix 0 348db53f4b778942faa63f460b49250af34b8d70 #907: intake reject (updated_at>label 1s), метка переставлена, submitted 1
-2026-12-17T20:45Z review 0 PR#910 348db53f4b778942faa63f460b49250af34b8d70 Factory #907 planner AC-фильтр
+2026-12-17T20:45Z fix 0 348db53f4b778942faa63f460b49250af34b8d70 #907: intake reject (updated_at>label 1s), Ð¼ÐµÑ‚ÐºÐ° Ð¿ÐµÑ€ÐµÑÑ‚Ð°Ð²Ð»ÐµÐ½Ð°, submitted 1
+2026-12-17T20:45Z review 0 PR#910 348db53f4b778942faa63f460b49250af34b8d70 Factory #907 planner AC-Ñ„Ð¸Ð»ÑŒÑ‚Ñ€
 2026-12-17T20:56Z automerge 0 PR#910 348db53f4b778942faa63f460b49250af34b8d70 merged, linux and windows green; main e7eb3e601eaa8a1daba7fc6853f796bbe3643f1d
 2026-12-17T20:56Z wait 0 main CI of e7eb3e601eaa8a1daba7fc6853f796bbe3643f1d before the claw release (GZDEV-258 11552)
 2026-12-17T21:14Z deploy 0 e7eb3e601eaa8a1daba7fc6853f796bbe3643f1d claw released on main with #910 (11552 items 1-4); worker restarted 21:14:06Z, StatusText Factory packet v2 e7eb3e60
@@ -79,7 +79,7 @@
 2026-12-17T23:37Z intake 0 #918 hand start 23:37Z {"rejected": 0, "skipped": 4, "submitted": 1}
 2026-12-17T23:56Z pr 0 PR#920 factory/918 d9742eb5 planner FORBID path without directory; +7/-1, RED by assertion on main, GREEN 16 tests in the bare worker environment
 2026-12-17T23:56Z review 0 PR#920 d9742eb54561e2933dec6e41dfd261278a7ffbbc
-2026-12-18T00:09Z merged 918 PR#920 d9742eb5 слит автослиянием 00:08:51Z, main 73cf2d36
+2026-12-18T00:09Z merged 918 PR#920 d9742eb5 ÑÐ»Ð¸Ñ‚ Ð°Ð²Ñ‚Ð¾ÑÐ»Ð¸ÑÐ½Ð¸ÐµÐ¼ 00:08:51Z, main 73cf2d36
 2026-12-18T00:30Z deploy 0 73cf2d3609e6bf2451b3cad82acd3e0f535fdd14 claw released on main after PR #920 (GZDEV-258 11552 items 1-4) GZDEV-258 11673: issue 918, planner path with a dot
 2026-12-18T00:32Z pr 0 PR#921 79b38fe2 tests for the surviving mutants (11673 item 2); 115 tests, 16/16 mutants, fitness pass
 2026-12-18T00:32Z review 0 PR#921 79b38fe269956ccb0ac63b645e10c4bfeba76224
@@ -285,8 +285,8 @@
 2026-12-19T04:49Z merged 0 #953 Factory PR #967 MERGED 028afb90 2026-12-19T04:39:05Z; issue closed, label factory removed
 2026-12-19T04:49Z merged 0 #969 Factory PR #971 MERGED ed977623 2026-12-19T04:48:59Z; issue closed, label factory removed
 2026-12-19T05:04Z deploy 0 ed97762333a001a303350bce1146a63c787d73c7 claw released on main after PR #964967 (GZDEV-258 11552 items 1-4) release of main after 964967 971
-2026-12-19T17:45Z task 0 GZDEV-258 цикл фабрики без человека по ~/zc_scratch/backlog/HANDOVER.md: следи за fin3, бэклог issue, ряды issue-PR-слияние-р�
-2026-12-19T17:49Z task 0 GZDEV-258 цикл фабрики без человека по ~/zc_scratch/backlog/HANDOVER.md (исправление строки 17:45Z: её текст пришёл в н
+2026-12-19T17:45Z task 0 GZDEV-258 Ñ†Ð¸ÐºÐ» Ñ„Ð°Ð±Ñ€Ð¸ÐºÐ¸ Ð±ÐµÐ· Ñ‡ÐµÐ»Ð¾Ð²ÐµÐºÐ° Ð¿Ð¾ ~/zc_scratch/backlog/HANDOVER.md: ÑÐ»ÐµÐ´Ð¸ Ð·Ð° fin3, Ð±ÑÐºÐ»Ð¾Ð³ issue, Ñ€ÑÐ´Ñ‹ issue-PR-ÑÐ»Ð¸ÑÐ½Ð¸Ðµ-Ñ€Ð
+2026-12-19T17:49Z task 0 GZDEV-258 Ñ†Ð¸ÐºÐ» Ñ„Ð°Ð±Ñ€Ð¸ÐºÐ¸ Ð±ÐµÐ· Ñ‡ÐµÐ»Ð¾Ð²ÐµÐºÐ° Ð¿Ð¾ ~/zc_scratch/backlog/HANDOVER.md (Ð¸ÑÐ¿Ñ€Ð°Ð²Ð»ÐµÐ½Ð¸Ðµ ÑÑ‚Ñ€Ð¾ÐºÐ¸ 17:45Z: ÐµÑ‘ Ñ‚ÐµÐºÑÑ‚ Ð¿Ñ€Ð¸ÑˆÑ‘Ð» Ð² Ð½
 2026-12-19T17:58Z backlog 0 ed97762333a001a303350bce1146a63c787d73c7 ready/972-owner-autonomy-route-json: _route_profile JSONDecodeError -> ContractError, RED/GREEN+projection OK
 2026-12-19T18:00Z issue 0 #972 _route_profile lets a bare JSONDecodeError escape when active-route.json is not a JSON document
 2026-12-19T18:01Z row 0 #972 row1 started: label+intake+chain+release by zc_row3, log /tmp/zc_loop_row1.log
@@ -717,7 +717,7 @@
 2026-12-20T22:19Z issue 0 #1047 protocol: an unhashable protocol_version value escapes EventStreamParser as a bare TypeError
 2026-12-20T22:20Z arm 0 #1047 row34 armed (zc-row34 waits row33 marker); issue #1047 no label, queue 5/6
 2026-12-20T22:25Z merged 0 #1039 Factory PR #1046 MERGED 4be6f63b 2026-12-20T22:25:37Z; issue closed, label factory removed
-2026-12-20T22:30Z check 0 4be6f63b033914a49b38c4f1a927050b8bea2445 ряд 31 релиз после PR#1046; ряды 32-34 вооружены; ready/1047 -> created
+2026-12-20T22:30Z check 0 4be6f63b033914a49b38c4f1a927050b8bea2445 Ñ€ÑÐ´ 31 Ñ€ÐµÐ»Ð¸Ð· Ð¿Ð¾ÑÐ»Ðµ PR#1046; Ñ€ÑÐ´Ñ‹ 32-34 Ð²Ð¾Ð¾Ñ€ÑƒÐ¶ÐµÐ½Ñ‹; ready/1047 -> created
 2026-12-20T22:39Z deploy 0 4be6f63b033914a49b38c4f1a927050b8bea2445 claw released on main after PR #1046 (GZDEV-258 11552 items 1-4) release of main after 1046
 2026-12-20T22:44Z backlog 0 4be6f63b033914a49b38c4f1a927050b8bea2445 tree-digest ENOENT: RED+GREEN+PROJECTION OK on main; item in ready/ for #1027
 2026-12-20T22:50Z arm 0 #1048 row35 armed (zc-row35 waits row34 marker); issue #1048 no label, queue 5/6
@@ -885,3 +885,4 @@
 2026-12-21T18:37Z deploy 0 108eb25c1fe8595299288eff5f23a3f9c488777b claw released on main after PR #1070 (GZDEV-258 11552 items 1-4) release of main after 1070
 2026-12-21T18:48Z label 0 #1062 factory issue from backlog (an unhashable prior digest value at the plan_repair digest gates)
 2026-12-21T18:49Z intake 0 #1062 hand start 18:49Z {"rejected": 0, "skipped": 6, "submitted": 1}
+2026-12-21T19:26Z executor 0 #1071 Dot GZDEV-258/12032; intake pending, auto-merge gates unchanged
