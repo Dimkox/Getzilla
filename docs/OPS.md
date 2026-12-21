@@ -17,11 +17,16 @@ for repository-wide requirements.
   80 characters. Do not write unverified results as successes or overwrite history.
 - Request review with `<UTC> review 0 PR#N <full HEAD SHA>`. Add the repository
   name for a PR outside Getzilla. Use `ask` for a decision, then read the latest
-  owner reply in GZDEV-400. Record the owner's exact-head merge verdict in
-  GZDEV-265. Put the daily merge/refusal totals and the privileged deployment
+  owner reply in GZDEV-400. Read the reviewer (Claude) verdict in GZDEV-265
+  and verify it names the exact PR head. Put the daily merge/refusal totals and the privileged deployment
   audit in GZDEV-258. Do not repeat an unchanged incident or daily summary.
 
 ## Factory intake
+
+Use Factory first for every eligible step in the cycle. Open an executor-owned
+PR only for work Factory cannot take: protected paths, changes that require more
+than two files, or changes to the operating rules. These limits do not grant
+permission to change any prohibited path or rule.
 
 1. Choose one small, non-duplicate, demonstrable defect from the existing backlog.
    Keep the change within 50 lines and one or two authorized files. Do not take
@@ -59,8 +64,8 @@ for repository-wide requirements.
   `security-expanded` as part of this exception. If a changed behavior breaks a
   real test, record the test name in `ask`. An unknown diagnostic is not evidence
   of either a flaky test or a regression in the PR.
-- Automerge requires the owner's GZDEV-265 approval and both required
-  `linux` and `windows` checks on the same full head SHA. Do not use
+- Automerge requires a positive reviewer (Claude) verdict in GZDEV-265 and
+  both required `linux` and `windows` checks on the same full head SHA. Do not use
   `--admin`, force push, or `--no-verify`. Re-run local gates and request review
   again if the head changes.
 - Independent authorized work may continue while CI runs. Do not start a
