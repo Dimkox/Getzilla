@@ -832,3 +832,4 @@
 2026-12-21T10:41Z intake 0 #1054 hand start 10:40Z retry after label lag: submitted 1, task leased, worker run b4a89314
 2026-12-21T10:50Z pr 0 PR#1061 ffb71e3b Factory by issue #1054: Factory by issue #1054: protocol: an unhashable protocol_version value escapes EventStreamParser as a bare TypeError
 2026-12-21T10:50Z review 0 PR#1061 ffb71e3b98786e3558b2bf88ea379d833e9c4f0a
+2026-12-21T10:52Z review 0 PR#745 fce9ad172392bef62ee379a7e493f4e52713b54a
