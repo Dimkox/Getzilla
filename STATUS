@@ -886,3 +886,4 @@
 2026-12-21T18:48Z label 0 #1062 factory issue from backlog (an unhashable prior digest value at the plan_repair digest gates)
 2026-12-21T18:49Z intake 0 #1062 hand start 18:49Z {"rejected": 0, "skipped": 6, "submitted": 1}
 2026-12-21T19:26Z executor 0 #1071 Dot GZDEV-258/12032; intake pending, auto-merge gates unchanged
+2026-12-21T19:27Z check 1 PR#1069 7792ba76 linux-core failed; windows passed; run 50806409135
