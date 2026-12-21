@@ -46,7 +46,9 @@ class ReleaseTransportTests(unittest.TestCase):
         from getzilla.current_workflows import prepare_latest
 
         error, body = self.refusal(502, [('X-RateLimit-Remaining', '0'), ('Retry-After', 'private-header')])
-        with tempfile.TemporaryDirectory(dir=ROOT/'.getzilla/runtime') as temporary:
+        # Outside the checkout so the repository inventory never walks this fixture
+        # (same mechanism as test_architecture_comparison_selection.py).
+        with tempfile.TemporaryDirectory() as temporary:
             home = Path(temporary)
             manifest = home/'workflow-current.json'
             manifest.write_bytes(b'{"prior":"current"}\n')
@@ -71,7 +73,7 @@ class ReleaseTransportTests(unittest.TestCase):
         refs = Response(json.dumps([{'ref': 'refs/tags/'+tag}]).encode(),
                         'identity', repository+'/git/matching-refs/tags/')
         error, body = self.refusal(502)
-        with tempfile.TemporaryDirectory(dir=ROOT/'.getzilla/runtime') as temporary:
+        with tempfile.TemporaryDirectory() as temporary:
             home = Path(temporary)
             with patch.object(updater._RELEASE_OPENER, 'open', side_effect=[release, refs, error]) as opened:
                 result = prepare_latest(home)
@@ -96,7 +98,7 @@ class ReleaseTransportTests(unittest.TestCase):
             error, _ = self.refusal(status)
             spec = {name: {'repository': 'owned/tool'}}
             with self.subTest(component=name, status=status), \
-                 tempfile.TemporaryDirectory(dir=ROOT/'.getzilla/runtime') as home, \
+                 tempfile.TemporaryDirectory() as home, \
                  patch.object(current_workflows, 'components', return_value=spec), \
                  patch.object(updater._RELEASE_OPENER, 'open', side_effect=error):
                 result = current_workflows.prepare_latest(Path(home))
@@ -121,7 +123,7 @@ class ReleaseTransportTests(unittest.TestCase):
     def test_opengrep_quota_refusal_keeps_numeric_evidence_and_stays_failed(self):
         error, body = self.refusal(403, (
             ('X-RateLimit-Remaining', '0'), ('X-RateLimit-Reset', '1795020000'), ('Retry-After', '120')))
-        with tempfile.TemporaryDirectory(dir=ROOT/'.getzilla/runtime') as temporary:
+        with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
             with patch.object(updater._RELEASE_OPENER, 'open', side_effect=error) as opened:
                 result = updater.update_opengrep(updater._release_fetch, root, ('linux', 'x86_64'),

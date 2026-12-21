@@ -117,7 +117,10 @@ class RetryDecision:
 
 
 def authorize_transition(current: TaskStatus, target: TaskStatus, command: TransitionCommand) -> TransitionDecision:
-    if command.actor_kind not in {"control_plane", "operator", "worker"}:
+    try:
+        if command.actor_kind not in {"control_plane", "operator", "worker"}:
+            return TransitionDecision("forbidden", "untrusted actor cannot select state")
+    except TypeError:
         return TransitionDecision("forbidden", "untrusted actor cannot select state")
     if target is not command.target:
         return TransitionDecision("forbidden", "command target does not match requested state")

@@ -14,7 +14,7 @@ sys.dont_write_bytecode = True
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
-sys.path.insert(0, str(ROOT/'.getzilla'))
+sys.path[:0] = [str(ROOT/'.getzilla'), str(ROOT)]
 from getzilla.platform_install import load_artifacts, load_contract, native_platform, select_platforms, validate_results  # noqa: E402
 
 
@@ -30,11 +30,14 @@ def main(argv=None):
     parser.add_argument('--project', type=Path, help='absent target for the exact historical payload restore')
     parser.add_argument('--head')
     parser.add_argument('--job-result', default='missing')
+    parser.add_argument('--all-attempts', action='store_true')
     parser.add_argument('--profile', choices=('all', 'linux'),
                         help='explicit native scope for matrix or aggregate only; default: all')
     args = parser.parse_args(argv)
     if args.profile is not None and not (args.matrix or args.aggregate is not None):
         parser.error('--profile applies only to --matrix or --aggregate')
+    if args.all_attempts and (args.aggregate is None or args.profile != 'linux'):
+        parser.error('--all-attempts applies only to the Linux aggregate')
     try:
         contract = load_contract(ROOT)
         required = [c for c in contract['cells'] if c['required']]
@@ -67,7 +70,17 @@ def main(argv=None):
                               'seconds': record['seconds'], 'authority': record['authority'],
                               'error': record.get('error')}))
             return 0 if not record.get('error') and all(s.get('status') == 'pass' for s in record['scenarios'].values()) else 1
-        records = load_artifacts(args.aggregate, maximum=len(required))
+        run_id = os.environ.get('GITHUB_RUN_ID', '')
+        attempt = os.environ.get('GITHUB_RUN_ATTEMPT', '')
+        selected = producer_attempts = None
+        if args.all_attempts:
+            from scripts.ci_artifact_attempt import select_artifact
+            selected, producer_attempts = set(), {}
+            for cell in required:
+                name = cell['id']
+                artifact, producer_attempts[name] = select_artifact(args.aggregate, 'getzilla-platform-' + name, run_id, attempt)
+                selected.add(artifact.name)
+        records = load_artifacts(args.aggregate, maximum=len(required), selected=selected)
         head = subprocess.check_output(['git', 'rev-parse', 'HEAD'], cwd=ROOT,
                                        text=True, encoding='utf-8', timeout=20).strip()
         tree = subprocess.check_output(['git', 'rev-parse', 'HEAD^{tree}'], cwd=ROOT,
@@ -76,12 +89,12 @@ def main(argv=None):
             raise ValueError('aggregate checkout differs from expected candidate SHA')
         problems = validate_results(records, matrix=contract['cells'], required=[c['id'] for c in required],
                     repository=os.environ.get('GITHUB_REPOSITORY', ''),
-                    head=head, tree=tree, run_id=os.environ.get('GITHUB_RUN_ID', ''),
-                    run_attempt=os.environ.get('GITHUB_RUN_ATTEMPT', ''), stable=contract['previous_stable'],
+                    head=head, tree=tree, run_id=run_id,
+                    run_attempt=attempt, stable=contract['previous_stable'],
                     version=(ROOT/'VERSION').read_text(encoding='utf-8').strip(),
                     cli_sha256=hashlib.sha256((ROOT/'scripts/getzilla_cli.py').read_bytes()).hexdigest(),
                     managed_sha256=hashlib.sha256((ROOT/'scripts/getzilla_doctor.py').read_bytes()).hexdigest(),
-                    job_result=args.job_result)
+                    job_result=args.job_result, producer_attempts=producer_attempts)
         print(json.dumps({'authority': 'observations-only', 'problems': problems, 'required_cells': len(required),
                           'profile': args.profile or 'all', 'required_platforms': [c['id'] for c in required]}))
         return int(bool(problems))

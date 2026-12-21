@@ -170,6 +170,66 @@ class GateTests(unittest.TestCase):
             self.assertIsNone(gate(registry,self.label,now=self.now))
 
 
+def _wait_for_released_launch(root, deadline):
+    from getzilla import execution_store
+    from getzilla.package_status import InspectionError
+
+    while time.monotonic() < deadline:
+        try:
+            records = execution_store.load_registry(root)['records'].values()
+        except execution_store.RegistryError as error:
+            cause = error.__cause__
+            if (error.code != 'registry_unavailable' or not isinstance(cause, InspectionError)
+                    or cause.code != 'file_changed'):
+                raise
+        else:
+            if any((record.get('launch') or {}).get('phase') == 'released' for record in records):
+                return True
+        time.sleep(.01)
+    return False
+
+
+class RegistryPollTests(unittest.TestCase):
+    def test_wait_observes_release_after_concurrent_registry_change(self):
+        from getzilla import execution_store
+        from getzilla.package_status import InspectionError
+
+        concurrent = execution_store.RegistryError('registry_unavailable')
+        concurrent.__cause__ = InspectionError('file_changed', 'selected input changed during the read')
+        released = {'records': {'execution': {'launch': {'phase': 'released'}}}}
+        root = Path('fixture')
+        with (patch.object(execution_store, 'load_registry', side_effect=[concurrent, released]) as read,
+              patch.object(time, 'monotonic', side_effect=[0, 1]),
+              patch.object(time, 'sleep')):
+            self.assertTrue(_wait_for_released_launch(root, 2))
+        self.assertEqual(read.call_count, 2)
+
+    def test_wait_propagates_unsafe_registry_read(self):
+        from getzilla import execution_store
+        from getzilla.package_status import InspectionError
+
+        unsafe = execution_store.RegistryError('registry_unavailable')
+        unsafe.__cause__ = InspectionError('file_unsafe', 'selected input has multiple links')
+        with (patch.object(execution_store, 'load_registry', side_effect=unsafe) as read,
+              patch.object(time, 'monotonic', return_value=0),
+              self.assertRaises(execution_store.RegistryError) as raised):
+            _wait_for_released_launch(Path('fixture'), 2)
+        self.assertIs(raised.exception, unsafe)
+        read.assert_called_once()
+
+    def test_concurrent_registry_change_does_not_extend_deadline(self):
+        from getzilla import execution_store
+        from getzilla.package_status import InspectionError
+
+        concurrent = execution_store.RegistryError('registry_unavailable')
+        concurrent.__cause__ = InspectionError('file_changed', 'selected input changed during the read')
+        with (patch.object(execution_store, 'load_registry', side_effect=concurrent) as read,
+              patch.object(time, 'monotonic', side_effect=[0, 2]),
+              patch.object(time, 'sleep')):
+            self.assertFalse(_wait_for_released_launch(Path('fixture'), 2))
+        read.assert_called_once()
+
+
 class NativeTests(unittest.TestCase):
     """Actual namespace process and existing module/execution lifecycle."""
     def setUp(self):
@@ -413,15 +473,8 @@ class NativeTests(unittest.TestCase):
         values=[]
         thread=threading.Thread(target=lambda:values.append(self.runtime.call(tool='fixture_read',arguments={'mode':'ignore_cancel'},intent_key='disable',hard_timeout_seconds=3)))
         thread.start()
-        from getzilla import execution_store
-        end=time.monotonic()+2
-        while time.monotonic()<end:
-            records=execution_store.load_registry(self.root)['records'].values()
-            if any((record.get('launch') or {}).get('phase')=='released' for record in records):
-                break
-            time.sleep(.01)
-        else:
-            self.fail('fake MCP launch did not reach its owned gate')
+        self.assertTrue(_wait_for_released_launch(self.root, time.monotonic() + 2),
+                        'fake MCP launch did not reach its owned gate')
         outcome=quiesce_module(self.root,'mcp-jira',runtime=self.runtime,deadline=time.monotonic()+2)
         thread.join(2)
         self.assertFalse(thread.is_alive())

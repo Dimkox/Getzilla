@@ -22,19 +22,7 @@ from .security_license_texts import recognized_license
 _PROOF = object()
 
 
-def _retain(path):
-    leaf = path.rsplit("/", 1)[-1].lower()
-    return (
-        path in {"var/lib/dpkg/status", "lib/apk/db/installed"}
-        or path.startswith("var/lib/dpkg/info/")
-        or path.startswith(("usr/share/doc/", "usr/share/common-licenses/"))
-        and (leaf == "copyright" or path.startswith("usr/share/common-licenses/"))
-        or ".dist-info/" in path
-        and leaf in {"metadata", "record", "wheel"}
-        or leaf in {"vendor.txt", "license.txt", "license", "copying", "notice", "notice.txt"}
-        or "license" in leaf
-        or ".dist-info/licenses/" in path
-    )
+_retain = oci._component_path
 
 
 def _safe(path):
@@ -99,6 +87,20 @@ def _paragraphs(body):
         if fields:
             result.append(fields)
     return result
+
+
+def _dep5_body(raw):
+    """Return DEP-5 bytes without comment lines, or None for unstructured copyright."""
+    in_paragraph = False
+    for line in io.BytesIO(raw):
+        if not line.strip(b" \t\r\n"):
+            if in_paragraph:
+                break
+            continue
+        in_paragraph = True
+        if line.startswith(b"Format:"):
+            return re.sub(rb"(?m)^#.*\n?", b"", raw)
+    return None
 
 
 def _evidence(row):
@@ -232,12 +234,12 @@ def observe_components(image):
                 gap("dpkg-copyright-missing", c["id"])
                 continue
             c["evidence"].append(copyright[1])
-            raw = copyright[0]
-            if b"copyright-format" not in raw.split(b"\n\n", 1)[0]:
+            dep5 = _dep5_body(copyright[0])
+            if dep5 is None:
                 c["license_paths"].append(copyright[1])
                 gap("dpkg-legacy-license-scope", c["id"])
                 continue
-            sections = _paragraphs(raw)
+            sections = _paragraphs(dep5)
             declarations = [v for v in sections if "License" in v]
             c["raw_license_declarations"] = declarations
             scope = [v for v in declarations if v.get("Files") == "*"]
@@ -252,7 +254,7 @@ def observe_components(image):
                 value = section["License"].partition("\n")[2]
                 if value and not re.fullmatch(r"See /usr/share/common-licenses/[A-Za-z0-9_.+-]+\s*", value):
                     inline.append((value.encode(), copyright[1]))
-            for reference in sorted(set(re.findall(rb"/usr/share/common-licenses/[A-Za-z0-9_.+-]+", raw))):
+            for reference in sorted(set(re.findall(rb"/usr/share/common-licenses/[A-Za-z0-9_.+-]+", dep5))):
                 entry = files.data(reference.decode().rstrip("."))
                 if entry is None:
                     gap("license-common-text-missing", c["id"], path=reference.decode())
@@ -372,6 +374,7 @@ def observe_components(image):
     # Retain exact reviewed source conditions even when binary composition or
     # other original licence labels remain unresolved. Never remove those gaps.
     from .security_license_source_conditions import PROFILES, retained_conditions
+
     image_sha = image.manifest_digest.removeprefix("sha256:")
     for component in components:
         for profile in PROFILES:
@@ -524,7 +527,10 @@ def _family_projection(observation):
         for proof in component["license_paths"]:
             raw = proofs[proof["path"]]
             if component["kind"] == "dpkg" and proof["path"].endswith("/copyright"):
-                for index, section in enumerate(_paragraphs(raw)):
+                dep5 = _dep5_body(raw)
+                if dep5 is None:
+                    continue
+                for index, section in enumerate(_paragraphs(dep5)):
                     field = section.get("License", "").partition("\n")[2]
                     if field and recognized_license(field) is not None:
                         path = term(field.encode("utf-8"), proof, dict(kind="dep5-license-field", field_index=index))

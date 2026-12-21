@@ -759,6 +759,8 @@ class ShadowOutcomeV1(_ShadowValue):
         _hex(self.bundle_digest, "bundle_digest", HEX64)
         _hex(self.cohort_key_digest, "cohort_key_digest", HEX64)
         _hex(self.human_evidence_digest, "human_evidence_digest", HEX64)
+        if not isinstance(self.human_decision, str):
+            raise ContractError("invalid_contract", "human_decision")
         if self.human_decision not in {"merged_accepted", "not_merged"}:
             raise ContractError("invalid_contract", "human_decision")
         for name in self.BOOL_FIELDS:

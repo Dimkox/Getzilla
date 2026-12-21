@@ -87,6 +87,37 @@ class DiffRiskTests(unittest.TestCase):
                 self.assertNotEqual(risk.profile_candidate, 'trivial')
                 self.base = risk.head
 
+    def test_instruction_and_harness_prose_use_existing_deny_boundary(self) -> None:
+        paths = ('nested/AGENTS.md', 'nested/CLAUDE.md', 'nested/GEMINI.md',
+                 'nested/QWEN.md', 'nested/SKILL.md', '.getzilla/harness/README.md')
+        deny = load_rules()['trivial']['deny']
+        self.assertIn('.getzilla/**', deny)
+        for path in paths:
+            with self.subTest(path=path):
+                self.assertTrue(matches(path, deny))
+                risk = self.change({path: 'instructions\n'})
+                expected = ('low', set()) if path.startswith('.getzilla/') else ('medium', {'CONTROL_PLANE'})
+                self.assertEqual((risk.risk, self.rules(risk)), expected)
+                self.assertEqual(risk.profile_candidate, 'standard')
+                self.base = risk.head
+
+    def test_risk_zones_keep_highest_reason_and_protect_old_paths(self) -> None:
+        overlap = '.getzilla/hooks/grant_refresh.py'
+        deleted = '.getzilla/sast/README.md'
+        added = self.change({overlap: 'value = 1\n', deleted: 'rules\n'})
+        self.assertEqual(self.rules(added), {'CONTROL_PLANE', 'ADMISSION', 'GATE'})
+        self.assertEqual((added.risk, added.profile_candidate), ('high', 'full'))
+        self.base = added.head
+        git(self.repo, 'mv', overlap, 'ui/refresh.py')
+        risk = self.change({}, delete=(deleted,))
+        self.assertIn(('R', 'ui/refresh.py', overlap),
+                      {(change.status, change.path, change.old_path) for change in risk.changed})
+        self.assertIn(('D', deleted, None),
+                      {(change.status, change.path, change.old_path) for change in risk.changed})
+        self.assertEqual({(reason['rule'], reason['path']) for reason in risk.reasons},
+                         {('CONTROL_PLANE', overlap), ('ADMISSION', overlap), ('GATE', deleted)})
+        self.assertEqual((risk.risk, risk.profile_candidate), ('high', 'full'))
+
     def test_test_removed_is_high_and_tests_only_is_medium(self) -> None:
         removed = self.change({}, delete=('tests/test_util.py',))
         self.assertEqual(removed.risk, 'high')

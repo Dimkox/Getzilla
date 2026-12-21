@@ -37,7 +37,7 @@ def load_host_config(path: Path) -> LandingHostConfig:
     for name in expected - {"schema_version", "live_enabled", "selected_profile"}:
         value = data[name]
         if (not isinstance(value, str) or not value.startswith("/")
-                or Path(value).anchor == "//" or ".." in Path(value).parts):
+                or "\x00" in value or Path(value).anchor == "//" or ".." in Path(value).parts):
             raise SettingsError("absolute normalized landing host paths required")
         paths[name] = Path(value)
     settings = FactorySettings(

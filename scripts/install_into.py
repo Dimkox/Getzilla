@@ -91,6 +91,7 @@ MANAGED_FILES = (
     "scripts/getzilla_security.py",
     "scripts/getzilla_live.py",
     "scripts/getzilla_live_lifecycle.py",
+    "scripts/ci_artifact_attempt.py",
     "scripts/getzilla_ci_admission.py",
     "scripts/getzilla_review.py",
     "scripts/getzilla_approve.py",

@@ -23,7 +23,9 @@ class DaemonHandoffControl(unittest.TestCase):
             stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
         pidfd = os.pidfd_open(daemon.pid)
         reader, writer = os.pipe()
-        with tempfile.TemporaryDirectory(dir=ROOT / '.getzilla/runtime') as directory:
+        # Outside the checkout so the repository inventory never walks this fixture
+        # (same mechanism as test_architecture_comparison_selection.py).
+        with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             guard = (root, object(), [])  # Model only: no namespace/build qualification.
             builder = object.__new__(backend.BuildKit)
@@ -61,7 +63,7 @@ class DaemonHandoffControl(unittest.TestCase):
                 os.close(pidfd)
 
     def test_long_runtime_uses_only_same_volume_short_socket_alias(self):
-        with tempfile.TemporaryDirectory(dir=ROOT / '.getzilla/runtime') as directory:
+        with tempfile.TemporaryDirectory() as directory:
             volume = Path(directory) / ('long-canonical-image-volume-' * 3)
             volume.mkdir(mode=0o700)
             (volume / 'tmp').mkdir(mode=0o700)
@@ -88,7 +90,7 @@ class DaemonHandoffControl(unittest.TestCase):
                 os.close(held)
 
     def test_foreign_short_alias_inode_is_refused(self):
-        with tempfile.TemporaryDirectory(dir=ROOT / '.getzilla/runtime') as directory:
+        with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             (root / 'tmp').mkdir(mode=0o700)
             (root / 'foreign').mkdir(mode=0o700)

@@ -81,8 +81,12 @@ if args.profile == 'release':
 if not actions:
     parser.error('at least one --action or --profile is required')
 
-# Explicit caller identity never transfers a grant to another task or authority epoch.
-bind_session(os.environ.get('GETZILLA_SESSION_ID') or os.environ.get('CLAUDE_CODE_SESSION_ID'))
+# Explicit caller identity never transfers a grant to another task or authority epoch. The same order as
+# getzilla_route.py (#834): a Codex shell names its thread through CODEX_THREAD_ID, and a root identity
+# that is present and invalid does not fall through to a different thread.
+bind_session(os.environ.get('GETZILLA_SESSION_ID')
+              or os.environ.get('CLAUDE_CODE_SESSION_ID')
+              or os.environ.get('CODEX_SESSION_ID', os.environ.get('CODEX_THREAD_ID', 'manual')))
 root = find_root()
 try:
     if args.extend is not None:

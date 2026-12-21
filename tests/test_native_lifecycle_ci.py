@@ -177,12 +177,17 @@ def hook_sequence(method, alias_state):
 
 class HookFixtureIsolationTests(unittest.TestCase):
     def test_real_hook_cleanup_keeps_capacity_patch_bound_to_actual_module(self):
+        from tests.test_native_child_hooks import HOOK_SUBPROCESS_TIMEOUT_SECONDS
+
+        # The capacity fixture starts and stops a child in separate hook processes.
+        # Keep the original allowance for cold imports and the rest of the fixture.
+        sequence_timeout = 20 + 2 * HOOK_SUBPROCESS_TIMEOUT_SECONDS
         for method in ('test_worker_tools_require_explicit_generation',
                        'test_circuit_breaker_does_not_reset_on_transport_rotation'):
             for alias in ('absent', 'none', 'object'):
                 result = subprocess.run([sys.executable, '-B', str(Path(__file__).resolve()),
                                          '--hook-sequence', method, alias],
-                                        cwd=ROOT, capture_output=True, text=True, timeout=20)
+                                        cwd=ROOT, capture_output=True, text=True, timeout=sequence_timeout)
                 if result.returncode == 77:
                     self.skipTest('actual hook/capacity fixture unavailable: ' + result.stderr.strip())
                 with self.subTest(method=method, alias=alias):

@@ -314,7 +314,7 @@ class CodexLandingNormalizer:
                 hashlib.sha256(Path(executable).read_bytes()).hexdigest()
                 == self._profile.executable_sha256
             )
-        except OSError:
+        except (OSError, ValueError):
             return False
 
     def _argv(self) -> tuple[str, ...]:
@@ -532,7 +532,7 @@ def _extract_docx_text(payload: bytes) -> str:
         with zipfile.ZipFile(io.BytesIO(payload)) as archive:
             document = archive.read("word/document.xml")
         text = document.decode("utf-8", "strict")
-    except (KeyError, UnicodeDecodeError, OSError, zipfile.BadZipFile) as exc:
+    except (KeyError, UnicodeDecodeError, NotImplementedError, OSError, zipfile.BadZipFile) as exc:
         raise LandingContractError("docx_text") from exc
     if "<!DOCTYPE" in text.upper() or "<!ENTITY" in text.upper():
         raise LandingContractError("docx_text")

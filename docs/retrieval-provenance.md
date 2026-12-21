@@ -34,11 +34,6 @@ or test fixture alone does not qualify native identity, permissions or release.
 Actual composition must use the current operator authority, original task/run/fence,
 complete service-owned transitive lineage and the registered destination protocol.
 
-The private POSIX projection accepts an already-open owned0700 directory descriptor.
-It atomically publishes a0600 metadata-only generation pointer with a nonblocking
-publication lock and expected-generation comparison. It stores no source text or
-permission. It cannot restore an executable generation, model or authority handle.
-
 One budget spans all engine stages. The initial profile caps query size, source and
 chunk counts/bytes, scoring, source-byte verification and the whole two-second
 deadline. Native adapters must additionally enforce their actual authorization,

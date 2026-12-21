@@ -382,11 +382,15 @@ class UdsResultHandoffClientTests(unittest.TestCase):
                 UdsResultHandoffClient(path, "secret-token-value", timeout_seconds=1)
 
     def test_missing_socket_fails_as_closed_configuration_error(self):
-        with self.assertRaisesRegex(ValueError, "socket identity"):
-            UdsResultHandoffClient(
-                Path("/run/getzilla-factory/missing-model.sock"),
-                "secret-token-value", timeout_seconds=1,
-            )
+        # The ancestry of the socket is checked before the socket itself: point at a missing file
+        # inside a directory of this test's custody, so the proof does not depend on the custody of
+        # the live host paths (a deployed /run/getzilla-factory is foreign to the test user).
+        with tempfile.TemporaryDirectory() as directory:
+            with self.assertRaisesRegex(ValueError, "socket identity"):
+                UdsResultHandoffClient(
+                    Path(directory) / "missing-model.sock",
+                    "secret-token-value", timeout_seconds=1,
+                )
 
 
 if __name__ == "__main__":

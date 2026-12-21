@@ -803,6 +803,9 @@ def create_app(
         correlation = _request_id(x_correlation_id, "X-Correlation-ID")
         if payload.get("request_id") != key:
             raise HTTPException(409, "idempotency header does not match closed request")
+        if (payload.get("repository_id") == "Dimkox/Getzilla"
+                and payload.get("source_type") == "github_issue_projection"):
+            raise HTTPException(403, "lab issue projections require the installed poller")
         result = service.intake(
             payload,
             actor=actor,
@@ -860,6 +863,15 @@ def create_app(
         except ValueError as exc:
             raise HTTPException(422, "invalid cursor") from exc
         return JSONResponse(_json(result))
+
+    @app.get("/v1/tasks/{task_id}/results", tags=["tasks"], operation_id="listTaskResults")
+    def list_task_results(task_id: str, authorization: str | None = Header(None)):
+        actor = authenticator.authenticate(authorization, "task:read")
+        task_id = _uuid(task_id, "task_id")
+        try:
+            return JSONResponse(_json(service.list_task_results(task_id, actor=actor)))
+        except KeyError:
+            raise HTTPException(404, "task not found")
 
     @app.get("/v1/tasks/{task_id}/events", tags=["tasks"])
     def list_task_events(
@@ -935,6 +947,16 @@ def create_app(
         actor = authenticator.authenticate(authorization, "task:execute")
         _closed(payload, set())
         return _json(service.workflow_intake_bindings(actor=actor))
+
+    @app.post("/v2/workflow/{task_id}/publish", tags=["execution"], operation_id="publishRootWorkflow")
+    def publish_root_workflow(task_id: str, payload: dict, authorization: str | None = Header(None)):
+        actor = authenticator.authenticate(authorization, "task:submit")
+        payload = _closed(payload, {"graph_digest", "authority_digest", "m0_authority"})
+        return _json(service.publish_root_workflow(
+            _uuid(task_id, "task_id"), _digest(payload["graph_digest"], "graph_digest"),
+            _digest(payload["authority_digest"], "authority_digest"), payload["m0_authority"],
+            actor=actor, now=datetime.now(timezone.utc),
+        ))
 
     @app.post("/v2/workflow/ready", tags=["execution"], operation_id="getWorkflowReady")
     def workflow_ready(payload: dict, authorization: str | None = Header(None)):

@@ -146,5 +146,67 @@ class SemanticRepairTests(unittest.TestCase):
         self.assertFalse(hasattr(first, "transition"))
 
 
+class RequestRiskValueTests(unittest.TestCase):
+    def test_unhashable_expected_risk_level_is_refused_with_contract_error(self):
+        from getzilla_factory.contracts import ContractError
+        from getzilla_factory.semantic_repair import SemanticRepairRequestV1
+
+        request = {
+            "schema_version": 1,
+            "subject_digest": None,
+            "verdict_digest": None,
+            "requested_cycle": 1,
+            "previous_child_proposal_digest": None,
+            "writer_id": None,
+            "context_digest": None,
+            "expected_workspace_result_digest": None,
+            "expected_fence": 1,
+            "expected_head_sha": None,
+            "expected_base_sha": None,
+            "expected_architecture_digest": None,
+            "expected_authority_digest": None,
+            "expected_diff_digest": None,
+            "expected_risk_level": "high",
+        }
+        for value in ([], {}):
+            try:
+                SemanticRepairRequestV1.from_dict(dict(request, expected_risk_level=value))
+            except ContractError as exc:
+                self.assertEqual(exc.code, "expected_risk_level")
+            except Exception:
+                # No chained context: the printed failure starts with the frame of this test method.
+                raise AssertionError("from_dict did not raise ContractError") from None
+            else:
+                raise AssertionError("from_dict did not raise")
+
+class LifecycleDecisionValueTests(unittest.TestCase):
+    def test_unhashable_lifecycle_decision_is_refused_with_contract_error(self):
+        from getzilla_factory.contracts import ContractError
+        from getzilla_factory.semantic_repair import RepairLifecycleResult
+
+        result = {
+            "decision": "needs_human",
+            "reason": None,
+            "subject_digest": None,
+            "verdict_digest": None,
+            "cycle": 1,
+            "directive_digest": None,
+            "directive": None,
+            "child_proposal_digest": None,
+            "child_proposal": None,
+            "escalation_digest": None,
+            "escalation": None,
+        }
+        for value in ([], {}):
+            try:
+                RepairLifecycleResult.from_dict(dict(result, decision=value))
+            except ContractError as exc:
+                self.assertEqual(exc.code, "repair_lifecycle_decision")
+            except Exception:
+                # No chained context: the printed failure starts with the frame of this test method.
+                raise AssertionError("from_dict did not raise ContractError") from None
+            else:
+                raise AssertionError("from_dict did not raise")
+
 if __name__ == "__main__":
     unittest.main()

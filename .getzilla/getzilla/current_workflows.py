@@ -35,6 +35,10 @@ _BMAD_V7 = {
         '7372b50d2908d91d7758f200fef648c0f392c035890c1d24b92793a4a02e1456',
     ('v7.1.0', 'd3861524fe06d70d3acfe28e993b6671f50ee022'):
         '7427f1e846c36d2bd6bdfac201434ca681117bb86afcfa10213e7f7e7958cc53',
+    ('v7.2.0', 'c978bf8542c3f13f734dc70356266d40514c3a94'):
+        'ff9acf6a3f78c35eb3c77a766f24fe189f4462af455bc0154899df63dc311a85',
+    ('v7.2.1', '5b9138e610fb5f9d16e302b4be3f5f031f440864'):
+        'a9e29b7259383233329e0d091f7b8bf7b77d32bd463c4a46801cedb4c0c97fde',
 }
 _BMAD_NOTICES = ('LICENSE', 'CONTRIBUTORS.md', 'TRADEMARK.md')
 _BMAD_DEFAULT_SOURCES = ('skills/core-tools/', 'skills/method/', 'skills/toolsmith/', *_BMAD_NOTICES)

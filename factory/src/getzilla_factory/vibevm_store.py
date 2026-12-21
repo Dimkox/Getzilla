@@ -197,7 +197,7 @@ class VibeVMStore:
         try:
             try:
                 value = path.lstat()
-            except FileNotFoundError:
+            except (FileNotFoundError, ValueError):
                 raise VibeVMStoreError(f"{code}_missing") from None
             if (not stat.S_ISDIR(value.st_mode) or stat.S_ISLNK(value.st_mode)
                     or value.st_uid != os.geteuid() or value.st_mode & 0o022):
@@ -539,7 +539,7 @@ class VibeVMStore:
                 raise VibeVMStoreError("generation_manifest_mismatch")
             try:
                 manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
-            except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+            except (OSError, UnicodeDecodeError, json.JSONDecodeError, ValueError, RecursionError):
                 raise VibeVMStoreError("generation_manifest_mismatch") from None
             entries = self._tree_entries(directory, exclude={"manifest.json"})
             if manifest != {"schema_version": 1, "generation_id": identity, "entries": entries}:

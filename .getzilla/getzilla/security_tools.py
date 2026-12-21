@@ -319,7 +319,8 @@ def refresh_images(inventory: dict, tools: Path, *, now=None, profile=None, imag
             from .security_oci import import_layouts
             catalog = _json(Path(image_artifacts), limit=16 * 1024 * 1024)
             tools.mkdir(parents=True, exist_ok=True, mode=0o700)
-            with import_layouts(catalog, inventory, profile, tools) as images:
+            stage = 'declare' if binding is None else 'refresh'
+            with import_layouts(catalog, inventory, profile, tools, _stage=stage) as images:
                 return [{'kind': 'oci-local-import', 'status': 'pass',
                          'assurance': 'local-byte-integrity-only-not-scan-or-authority',
                          'images': [{'reference': image.reference, 'manifest_sha256': image.manifest_digest,
@@ -490,7 +491,7 @@ def scan_images(inventory: dict, *, environ=None, now=None) -> dict:
                 catalog = _json(Path(selected), limit=16 * 1024 * 1024)
                 profile = json.loads(env.get('GETZILLA_SECURITY_IMAGE_PROFILE', ''), object_pairs_hook=_closed)
                 image_acquisition_profile(inventory, profile)
-                imported = import_layouts(catalog, inventory, profile, scratch)
+                imported = import_layouts(catalog, inventory, profile, scratch, _stage='evaluate')
             else:
                 if any(row.get('selection_assurance') == 'declaration-only-unverified' for row in inventory['images']):
                     raise SecurityDataError('Declared public images require verified local OCI graph; no daemon fallback')

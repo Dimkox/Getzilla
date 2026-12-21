@@ -9,6 +9,7 @@ import importlib.util
 import io
 import json
 import os
+import time
 from pathlib import Path
 import tarfile
 import tempfile
@@ -183,8 +184,19 @@ class OciLayoutContracts(OwnedOciCase):
         before = layout.read_directory(self.root, reference, 'linux/amd64')
         target = self.root / 'index.json'
         raw = target.read_bytes()
-        target.unlink()
-        target.write_bytes(raw)
+        original = target.stat()
+        for _ in range(500):
+            target.unlink()
+            target.write_bytes(raw)
+            replaced = target.stat()
+            # A fast ext4 reuses the freed inode and can stay inside one timestamp tick; the
+            # replacement is only distinguishable once the identity fields differ.
+            if (replaced.st_ino, replaced.st_mtime_ns, replaced.st_ctime_ns) != (
+                    original.st_ino, original.st_mtime_ns, original.st_ctime_ns):
+                break
+            time.sleep(0.002)
+        else:
+            self.fail('the file system did not distinguish the replacement of the index')
         after = layout.read_directory(self.root, reference, 'linux/amd64')
         self.assertNotEqual(before['identities'], after['identities'])
         target.unlink()

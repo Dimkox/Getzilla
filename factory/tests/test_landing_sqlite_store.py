@@ -108,6 +108,13 @@ class SQLiteLandingJobStoreTests(unittest.TestCase):
                     if store._connection.in_transaction:
                         store._connection.rollback()  # Fixture cleanup on the expected RED path.
 
+    def test_observe_job_reports_not_found_for_a_missing_job(self):
+        store = self.store()
+        with self.assertRaises(LandingServiceError) as caught:
+            store.observe_job("tenant-1", REPOSITORY_ID, "missing-job")
+        self.assertEqual("not_found", caught.exception.code)
+        self.assertEqual(404, caught.exception.status_code)
+
     def test_initializes_private_wal_full_schema_and_rejects_unsafe_or_unknown_root(self):
         store = self.store()
         self.assertEqual(0o700, os.stat(self.root).st_mode & 0o777)
@@ -389,6 +396,42 @@ class SQLiteLandingJobStoreTests(unittest.TestCase):
             (replay.job.state, replay.job.reason_code),
         )
         self.assertEqual((0, 0), (provider.calls, builder.calls))
+
+
+class SurrogateCommandKeyTests(unittest.TestCase):
+    def test_surrogate_command_key_is_refused_with_service_error(self):
+        with tempfile.TemporaryDirectory(prefix="landing-sqlite-") as temporary:
+            store = SQLiteLandingJobStore(
+                Path(temporary) / "runtime",
+                repository_root=Path(__file__).resolve().parents[2],
+                recovery_limit=100,
+                clock=lambda: datetime(2026, 9, 5, 12, 30, tzinfo=timezone.utc),
+            )
+            try:
+                record = LandingJobRecord(source(), "accepted", None, None)
+                try:
+                    store.create_or_replay(record, command_key="\ud800job", request_digest="a" * 64)
+                except LandingServiceError:
+                    pass
+                except Exception:
+                    # No chained context: the printed failure starts with the frame of this method.
+                    raise AssertionError("create_or_replay did not raise LandingServiceError") from None
+                else:
+                    raise AssertionError("create_or_replay did not raise")
+            finally:
+                store.close()
+
+class StateRootNulTests(unittest.TestCase):
+    def test_nul_in_state_root_is_refused_with_service_error(self):
+        try:
+            SQLiteLandingJobStore(Path("/state\x00root"), repository_root=Path(__file__).resolve().parents[2])
+        except LandingServiceError:
+            pass
+        except Exception:
+            # No chained context: the printed failure starts with the frame of this test method.
+            raise AssertionError("SQLiteLandingJobStore did not raise LandingServiceError") from None
+        else:
+            raise AssertionError("SQLiteLandingJobStore did not raise")
 
 
 if __name__ == "__main__":

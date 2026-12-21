@@ -28,7 +28,9 @@ def main() -> int:
     parser.add_argument('--dry-run', action='store_true')
     args = parser.parse_args()
     # Use the same explicit owner precedence as grant creation and other CLI commands.
-    bind_session(os.environ.get('GETZILLA_SESSION_ID') or os.environ.get('CLAUDE_CODE_SESSION_ID'))
+    bind_session(os.environ.get('GETZILLA_SESSION_ID')
+                  or os.environ.get('CLAUDE_CODE_SESSION_ID')
+                  or os.environ.get('CODEX_SESSION_ID', os.environ.get('CODEX_THREAD_ID', 'manual')))
     try:
         result = apply_manifest(find_root(ROOT), args.manifest, dry_run=args.dry_run)
     except ProtectedWriteError as exc:

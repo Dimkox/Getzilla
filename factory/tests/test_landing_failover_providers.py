@@ -258,6 +258,28 @@ class AdditionalProviderTests(PaidProtocolTestCase):
         }))
         return executor.run(request)
 
+    def test_openrouter_requests_name_getzilla_and_keep_their_own_headers(self):
+        self.run_provider("openrouter")
+        _, headers, _ = self.sent[0]
+        sent = {name.lower(): value for name, value in headers.items()}
+        self.assertEqual("https://getzilla.app", sent["http-referer"])
+        self.assertEqual("Getzilla", sent["x-openrouter-title"])
+        self.assertEqual("agent-framework,workflow-automation", sent["x-openrouter-categories"])
+        self.assertEqual("Bearer test-key", sent["authorization"])
+        self.assertEqual("application/json", sent["content-type"])
+
+    def test_the_other_providers_get_no_attribution_header(self):
+        from getzilla_factory.landing_extra_providers import landing_provider_executor
+
+        for profile_id in ("openai", "anthropic", "grok", "qwen", "qwen-intl", "grok-vision",
+                           "qwen-omni", "qwen-omni-intl"):
+            with self.subTest(profile_id=profile_id):
+                profile = HttpLandingProfile.for_provider(profile_id, available=True)
+                executor = landing_provider_executor(
+                    profile, api_key="test-key", transport=httpx.MockTransport(lambda request: httpx.Response(500)))
+                names = {name.lower() for name in executor._request_headers("test-key")}
+                self.assertEqual(set(), names & {"http-referer", "x-openrouter-title", "x-openrouter-categories"})
+
     def test_openai_uses_snapshot_and_completion_limit_with_strict_schema(self):
         result = self.run_provider("openai")
         path, _, body = self.sent[0]

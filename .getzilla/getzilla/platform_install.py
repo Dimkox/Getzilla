@@ -130,7 +130,7 @@ def command_evidence(record: dict) -> dict[str, dict]:
     return by_log
 
 
-def load_artifacts(root: Path, *, maximum: int) -> list[dict]:
+def load_artifacts(root: Path, *, maximum: int, selected: set[str] | None = None) -> list[dict]:
     """Consume one bounded artifact directory per cell through checked no-follow IO."""
     from . import fsx
     from .component_state import BoundRoot
@@ -138,6 +138,8 @@ def load_artifacts(root: Path, *, maximum: int) -> list[dict]:
     with BoundRoot(root) as binding:
         with fsx.scandir(binding.handle) as entries:
             for entry in entries:
+                if selected is not None and entry.name not in selected:
+                    continue
                 if len(records) >= maximum:
                     raise ValueError('unexpected or duplicate platform result artifacts')
                 if not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9_.-]{0,159}', entry.name):
@@ -173,7 +175,8 @@ def load_artifacts(root: Path, *, maximum: int) -> list[dict]:
 
 def validate_results(records: list[dict], *, matrix: list[dict], required: list[str], head: str, tree: str,
                      repository: str, run_id: str, run_attempt: str, version: str, cli_sha256: str,
-                     managed_sha256: str, stable: dict, job_result: str = 'success') -> list[str]:
+                     managed_sha256: str, stable: dict, job_result: str = 'success',
+                     producer_attempts: dict[str, str] | None = None) -> list[str]:
     """Fail closed on required native cells. A pass here is only an Actions observation."""
     problems = []
     if not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9-]{0,38}/[A-Za-z0-9_.-]{1,100}', repository):
@@ -199,10 +202,14 @@ def validate_results(records: list[dict], *, matrix: list[dict], required: list[
         if record is None:
             problems.append(f'{name}: missing result')
             continue
+        expected_attempt = run_attempt if producer_attempts is None else producer_attempts.get(name)
+        if expected_attempt is None:
+            problems.append(f'{name}: missing selected producer attempt')
+            continue
         expected = {'schema': 'getzilla-platform-install-v1', 'head': head, 'tree': tree,
                     'repository': repository,
                     'head_after': head, 'tree_after': tree, 'source_clean': True,
-                    'run_id': run_id, 'run_attempt': run_attempt, 'os': cell['os'], 'arch': cell['arch'],
+                    'run_id': run_id, 'run_attempt': expected_attempt, 'os': cell['os'], 'arch': cell['arch'],
                     'authority': 'observations-only'}
         if (record.get('error') is not None
                 or any(type(record.get(key)) is not type(value) or record.get(key) != value

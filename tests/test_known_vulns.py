@@ -194,6 +194,64 @@ class CollectTests(unittest.TestCase):
             KV.collect_dependencies(root)
 
 
+@unittest.skipIf(os.name == 'nt', 'fixture uses POSIX installer symlinks')
+class ManagedEnvironmentInventoryTests(unittest.TestCase):
+    def setUp(self) -> None:
+        temporary, self.root = _repo({
+            '.gitignore': '/.venv\n/.venv.previous-*\n',
+            'requirements.txt': 'sample==1.2\n',
+            '.getzilla/runtime/environments/current-ab_c1234/requirements.txt': 'local-only==9.0\n',
+        })
+        self.addCleanup(temporary.cleanup)
+        self.stage = self.root / '.getzilla/runtime/environments/current-ab_c1234'
+
+    def inventory(self):
+        return KV.dependency_inventory(self.root, KV.load_config(self.root))
+
+    def test_inventory_accepts_ignored_installer_aliases(self):
+        (self.root / '.venv').symlink_to(self.stage, target_is_directory=True)
+        previous = self.root / ('.venv.previous-' + 'f' * 32)
+        previous.symlink_to(self.stage.relative_to(self.root), target_is_directory=True)
+        dependencies, manifests, _ = self.inventory()
+        self.assertEqual(dependencies, [KV.Dependency('PyPI', 'sample', '1.2', 'requirements.txt')])
+        self.assertEqual(manifests, ['requirements.txt'])
+
+    def test_inventory_accepts_ignored_installer_alias_in_linked_worktree(self):
+        subprocess.run(['git', 'add', '--', '.gitignore', 'requirements.txt'], cwd=self.root, check=True)
+        subprocess.run(
+            ['git', '-c', 'user.name=Test', '-c', 'user.email=test@example.invalid',
+             '-c', 'commit.gpgsign=false', 'commit', '-qm', 'Fixture'],
+            cwd=self.root, check=True,
+        )
+        worktree = self.root / 'linked'
+        subprocess.run(['git', 'worktree', 'add', '-q', '--detach', str(worktree)], cwd=self.root, check=True)
+        stage = worktree / self.stage.relative_to(self.root)
+        stage.mkdir(parents=True)
+        (worktree / '.venv').symlink_to(stage, target_is_directory=True)
+        dependencies, _, _ = KV.dependency_inventory(worktree, KV.load_config(worktree))
+        self.assertEqual(dependencies, [KV.Dependency('PyPI', 'sample', '1.2', 'requirements.txt')])
+
+    def test_inventory_refuses_tracked_or_arbitrary_aliases(self):
+        alias = self.root / '.venv'
+        alias.symlink_to(self.stage, target_is_directory=True)
+        subprocess.run(['git', 'add', '-f', '--', '.venv'], cwd=self.root, check=True)
+        with self.assertRaisesRegex(KV.VulnerabilityError, 'linked source input'):
+            self.inventory()
+        subprocess.run(['git', 'rm', '-q', '--cached', '-f', '--', '.venv'], cwd=self.root, check=True)
+        (self.root / '.gitignore').write_text('!/.venv\n', encoding='utf-8')
+        with self.assertRaisesRegex(KV.VulnerabilityError, 'linked source input'):
+            self.inventory()
+        alias.unlink()
+        (self.root / '.gitignore').write_text('/.venv\n', encoding='utf-8')
+        alias.symlink_to(self.stage / '..' / self.stage.name, target_is_directory=True)
+        with self.assertRaisesRegex(KV.VulnerabilityError, 'linked source input'):
+            self.inventory()
+        alias.unlink()
+        (self.root / 'requirements-other.txt').symlink_to(self.root / 'requirements.txt')
+        with self.assertRaisesRegex(KV.VulnerabilityError, 'linked source input'):
+            self.inventory()
+
+
 class OfflineTests(unittest.TestCase):
     def test_ecosystem_wildcard_evaluates_each_pinned_name_and_version(self):
         def row(eco, package, introduced, fixed):

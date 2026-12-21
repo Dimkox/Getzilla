@@ -59,6 +59,8 @@ Factory строит проекцию из подтверждённых `task_ev
 
 T05 и T10 из [#417](https://github.com/Dimkox/Getzilla/issues/417#issuecomment-7244037377) используют `claim_execution` и продолжают работу с актуальной ревизией. T06 и T08 из [#418](https://github.com/Dimkox/Getzilla/issues/418#issuecomment-7244037572) возвращают точный результат реального исполнителя и закрывают цикл ремонта. T14 из [#567](https://github.com/Dimkox/Getzilla/issues/567) поддерживает текущий статус. T15 из [#200](https://github.com/Dimkox/Getzilla/issues/200#issuecomment-7244038055) берёт показатели из той же истории, включая неуспешные попытки и неизвестные затраты.
 
+**Условие приёмки T06 (решение владельца, 2026-12-06, GZDEV-264, комментарий 10862).** Остаток «writer работает под пользователем воркера, без границы операционной системы» принят только для T05 на тестовом графе с локальным writer без модели. T06 «реальный писатель» (#418) принимается только с writer под отдельным пользователем либо в bwrap/userns.
+
 ## OperationalPolicyV2 — proposed
 
 Контракт принадлежит доверенному операторскому слою. T01 опирается на [OwnerPolicyV1](../../../factory/src/getzilla_factory/owner_autonomy.py), [AccessAuthority](../../../factory/src/getzilla_factory/access_authority.py), [запись точных грантов](../../../.getzilla/getzilla/grant_authoring.py), [человеческие ворота](../../../.getzilla/getzilla/human_gates.py) и [доверенную политику Trust CI](../../../trust-ci/src/adaptive_trust_ci/policy.py). Владелец работы — [T01 в #150](https://github.com/Dimkox/Getzilla/issues/150#issuecomment-7244036679).

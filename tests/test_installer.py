@@ -11,6 +11,7 @@ import stat
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from pathlib import Path
 
@@ -19,6 +20,13 @@ from unittest.mock import patch
 from urllib.parse import unquote, urlsplit
 
 ROOT = Path(__file__).resolve().parents[1]
+# The child of test_archived_engine_verifier_runs_complete_installed_factory_inventory runs the complete
+# installed Factory inventory. On the GitHub runner that inventory took 150-172 s on 2026-12-07
+# (linux-core: "Ran 1667 tests in 172.388s", run 47825801958) and it grows with every pull request that
+# adds Factory tests; the earlier fixed limit of 180 s made linux-core-tests (3) fail three times in a row
+# on main f6430ff0 and on #789 (issue #799). Owner's decision 2026-12-07: 900 s, the same as the outer
+# limit of the Factory PostgreSQL cell (_FACTORY_POSTGRES_EXIT_TIMEOUT_SECONDS).
+INSTALLED_FACTORY_UNIT_TIMEOUT_SECONDS = 900
 CLOSED_BASELINE_METADATA = b'{"tools":[],"workflow_sources":{"components":[]}}\n'
 SPEC = importlib.util.spec_from_file_location("install_into", ROOT / "scripts/install_into.py")
 MODULE = importlib.util.module_from_spec(SPEC)
@@ -105,6 +113,7 @@ class InstallerTests(unittest.TestCase):
             'engineering/contracts/openapi/factory-result-admission.v2.json',
             'scripts/getzilla_m8.py',
             'scripts/getzilla_landing_publish.py',
+            'scripts/getzilla_factory_intake.py',
             'delivery/src/getzilla_delivery/landing_filesystem.py',
             'delivery/src/getzilla_delivery/landing_publication.py',
             'delivery/src/getzilla_delivery/landing_publication_contracts.py',
@@ -146,7 +155,7 @@ expected = {'factory.tests.' + path.stem for path in (root / 'factory/tests').gl
 assert expected and expected <= set(sys.modules)
 for name in expected | {'getzilla_factory.owner_autonomy', 'getzilla_delivery.landing_filesystem',
                         'getzilla_delivery.landing_publication', 'getzilla_delivery.landing_publication_contracts',
-                        'scripts.getzilla_m8', 'scripts.getzilla_landing_publish'}:
+                        'scripts.getzilla_m8', 'scripts.getzilla_landing_publish', 'scripts.getzilla_factory_intake'}:
     module = importlib.import_module(name)
     assert pathlib.Path(module.__file__).resolve().is_relative_to(root), name
 assert suite.countTestCases() > 0
@@ -224,8 +233,11 @@ print(json.dumps({'status': result.status, 'summary': result.summary,
             for relative in sorted(retained):
                 self.assertEqual((target / relative).read_bytes(), (source / relative).read_bytes(), relative)
             environment = dict(os.environ, TMPDIR=child_temp, TEMP=child_temp, TMP=child_temp)
+            started = time.monotonic()
             result = subprocess.run([sys.executable, '-I', '-c', code], cwd=target,
-                                    env=environment, text=True, capture_output=True, timeout=180)
+                                    env=environment, text=True, capture_output=True,
+                                    timeout=INSTALLED_FACTORY_UNIT_TIMEOUT_SECONDS)
+            elapsed = round(time.monotonic() - started, 1)
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
             evidence = json.loads(result.stdout)
             from getzilla.verification_failure_excerpt import factory_assertion_message
@@ -234,7 +246,7 @@ print(json.dumps({'status': result.status, 'summary': result.summary,
             self.assertGreater(evidence['collected'], 0)
             self.assertGreater(evidence['executed'], 0)
             self.assertEqual(evidence['unqualified_skips'], [])
-            print('installed-factory-unit ' + json.dumps(evidence, sort_keys=True))
+            print('installed-factory-unit ' + json.dumps(dict(evidence, child_seconds=elapsed), sort_keys=True))
 
     @unittest.skipUnless(sys.version_info >= (3, 11), "Factory controls require Python >=3.11")
     def test_archived_engine_verifier_rejects_consumer_package_shadowing(self):

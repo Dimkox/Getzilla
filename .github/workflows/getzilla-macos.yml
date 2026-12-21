@@ -1,0 +1,213 @@
+name: Getzilla macOS
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+    tags: ["v*"]
+
+permissions:
+  contents: read
+
+concurrency:
+  # A push to main supersedes the push runs of main before it; tag runs keep their own group.
+  group: ${{ github.workflow }}-${{ github.event_name == 'pull_request' && format('pr-{0}', github.event.pull_request.number) || (github.event_name == 'push' && github.ref == 'refs/heads/main' && 'main') || format('run-{0}', github.run_id) }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' || (github.event_name == 'push' && github.ref == 'refs/heads/main') }}
+
+env:
+  PYTHONDONTWRITEBYTECODE: "1"
+  PYTHONUNBUFFERED: "1"
+  GETZILLA_EXPECTED_HEAD: ${{ github.event.pull_request.head.sha || github.sha }}
+  GETZILLA_BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.before }}
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  macos-install:
+    runs-on: macos-latest
+    timeout-minutes: 30
+    steps:
+      - name: Check out the exact commit with full history
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Set up Python 3.13
+        uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
+        with:
+          python-version: "3.13"
+      - name: Installer from this commit (non-interactive, no agent)
+        env:
+          GETZILLA_GITHUB_METADATA_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          exec > >(tee "$RUNNER_TEMP/install.log") 2>&1
+          git config user.name ci
+          git config user.email ci@example.invalid
+          git branch -f ci-macos-install HEAD
+          GETZILLA_NONINTERACTIVE=1 GETZILLA_SKIP_AGENT=1 GETZILLA_EU_AI_ACT=0 \
+            GETZILLA_REPO="file://$GITHUB_WORKSPACE" GETZILLA_REF=ci-macos-install \
+            GETZILLA_HOME="$RUNNER_TEMP/getzilla-home" GETZILLA_NEW_PROJECT="$RUNNER_TEMP/new-project" \
+            bash scripts/install.sh
+          test "$(git -C "$RUNNER_TEMP/getzilla-home" rev-parse HEAD)" = "$(git rev-parse HEAD)"
+          "$HOME/.local/bin/getzilla" help > /dev/null
+      - name: Hooks and CLI smoke in the installed project
+        env:
+          GETZILLA_SESSION_ID: ci
+        run: |
+          set -euo pipefail
+          exec > >(tee "$RUNNER_TEMP/smoke.log") 2>&1
+          set -x
+          cd "$RUNNER_TEMP/new-project"
+          git init -q 2>/dev/null || true
+          git config user.name smoke
+          git config user.email smoke@example.invalid
+          prompt='{"prompt":"Add a health endpoint to the API","session_id":"ci","hook_event_name":"UserPromptSubmit"}'
+          echo "$prompt" | python3 .getzilla/hooks/session_start.py
+          echo "$prompt" | python3 .getzilla/hooks/user_prompt_submit.py
+          echo '{"session_id":"ci","tool_name":"Bash","tool_input":{"command":"git push origin main"},"hook_event_name":"PreToolUse"}' \
+            | python3 .getzilla/hooks/pre_tool_use.py | tee "$RUNNER_TEMP/pre.json"
+          grep -q '"deny"' "$RUNNER_TEMP/pre.json"
+          for hook in post_tool_use pre_compact stop_gate subagent_start subagent_stop session_end; do
+            echo '{"session_id":"ci","hook_event_name":"Smoke"}' | python3 ".getzilla/hooks/$hook.py"
+          done
+          python3 scripts/getzilla_doctor.py
+          python3 scripts/getzilla_route.py --show
+          python3 scripts/getzilla_status.py > /dev/null
+      - name: Annotate macOS install failures
+        if: failure()
+        shell: python
+        run: |
+          import os
+          import pathlib
+
+          temp = pathlib.Path(os.environ["RUNNER_TEMP"])
+          for name in ("install.log", "smoke.log"):
+              path = temp / name
+              if path.is_file():
+                  lines = [line for line in path.read_text(encoding="utf-8", errors="replace").splitlines() if line.strip()]
+                  print(f"::error title=macos-{name}::" + " | ".join(line.strip() for line in lines[-40:])[:8000])
+
+  macos-core:
+    # GitHub runs at most 5 macOS jobs at once on the Free, Pro and Team plans
+    # (docs.github.com/en/actions/reference/limits). Four shards plus macos-install fill that limit
+    # in one wave; more shards only wait in the queue.
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [0, 1, 2, 3]
+    runs-on: macos-latest
+    timeout-minutes: 90
+    steps:
+      - name: Check out the exact commit with full history
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Set up Python 3.13
+        uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
+        with:
+          python-version: "3.13"
+      - name: Keep the checkout Git identity used by earlier shard runs
+        run: |
+          git config user.name ci
+          git config user.email ci@example.invalid
+          git branch -f ci-macos-install HEAD
+      - name: Record startup capacity
+        run: python scripts/getzilla_startup_cpu.py --no-probe
+      - name: Install test requirements
+        if: success() || failure()
+        run: |
+          python trust-ci/lock_profiles.py --check
+          python -m pip install --disable-pip-version-check --require-hashes --only-binary=:all: --no-deps -r trust-ci/requirements-runner.txt
+          cp -R trust-ci "$RUNNER_TEMP/trust-ci-source"
+          python -m pip install --disable-pip-version-check --no-deps --no-build-isolation "$RUNNER_TEMP/trust-ci-source"
+      - name: Core tests on macOS
+        if: success() || failure()
+        env:
+          TMPDIR: ${{ runner.temp }}
+          SHARD_INDEX: ${{ matrix.shard }}
+          SHARD_COUNT: ${{ strategy.job-total }}
+        run: |
+          set -euo pipefail
+          python - <<'PYTEST' 2>&1 | tee "$RUNNER_TEMP/core-tests.log"
+          import os
+          import pathlib
+          import subprocess
+          import sys
+
+          import json
+          import statistics
+
+          modules = sorted(pathlib.Path("tests").rglob("test*.py"))
+          count = int(os.environ["SHARD_COUNT"])
+          # Balance shards by measured macOS seconds per module (longest first, least loaded shard).
+          # A module without a measurement gets the median, so every module is still assigned once.
+          seconds = json.loads(pathlib.Path(".github/ci/macos-test-seconds.json").read_text(encoding="utf-8"))["seconds"]
+          default = statistics.median(seconds.values())
+          weight = {path: seconds.get(path.as_posix(), default) for path in modules}
+          loads = [0.0] * count
+          assigned = [[] for _ in range(count)]
+          for path in sorted(modules, key=lambda item: (-weight[item], item.as_posix())):
+              shard = min(range(count), key=lambda index: (loads[index], index))
+              loads[shard] += weight[path]
+              assigned[shard].append(path)
+          selected = sorted(assigned[int(os.environ["SHARD_INDEX"])])
+          print(f"shard {os.environ['SHARD_INDEX']}/{count}: {len(selected)} modules, estimated {loads[int(os.environ['SHARD_INDEX'])] / 60:.1f} min", flush=True)
+          if not selected:
+              raise SystemExit("Empty macOS test shard")
+          failed = []
+          # Isolate each module while making the checkout package available to the test loader.
+          launch = "import sys, unittest; sys.path.insert(0, '.getzilla'); unittest.main(module=None)"
+          for path in selected:
+              module = ".".join(path.with_suffix("").parts)
+              result = subprocess.run([sys.executable, "-c", launch, "-v", module])
+              if result.returncode:
+                  failed.append(module)
+          print(f"{len(selected)} modules executed. Failed modules: {failed}", flush=True)
+          raise SystemExit(bool(failed))
+          PYTEST
+      - name: Annotate macOS failures
+        if: failure()
+        shell: python
+        run: |
+          import os
+          import pathlib
+          import re
+
+          temp = pathlib.Path(os.environ["RUNNER_TEMP"])
+          path = temp / "core-tests.log"
+          if path.is_file():
+              text = path.read_text(encoding="utf-8", errors="replace")
+              for block in re.split(r"\n(?==+\n(?:FAIL|ERROR): )", text)[1:60]:
+                  lines = [line for line in block.splitlines() if line.strip() and not line.startswith("=")]
+                  if lines:
+                      print("::error title=macos-test::" + " | ".join(line.strip() for line in lines[:2] + lines[-12:])[:4000])
+      - name: Export CI evidence
+        id: export_evidence
+        if: always()
+        run: python scripts/getzilla_ci_evidence.py --output "${{ runner.temp }}/getzilla-evidence" --job macos --status "${{ job.status }}"
+      - name: Retain CI evidence for 30 days
+        if: always() && steps.export_evidence.outcome == 'success'
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: getzilla-macos-shard-${{ matrix.shard }}-evidence-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/getzilla-evidence/
+          retention-days: 30
+          if-no-files-found: error
+
+  macos:
+    needs: [macos-install, macos-core]
+    if: always()
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Require the native macOS installer and every native macOS test shard
+        env:
+          MACOS_INSTALL_RESULT: ${{ needs.macos-install.result }}
+          MACOS_RESULT: ${{ needs.macos-core.result }}
+        run: test "$MACOS_INSTALL_RESULT" = success && test "$MACOS_RESULT" = success
