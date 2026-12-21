@@ -845,3 +845,4 @@
 2026-12-21T11:19Z review 0 PR#728 2a135d159cf75279579422fc05d609576235a493
 2026-12-21T11:19Z fit 0 PR#728 2a135d15 fitness_status fail | risk green -> red | triggers ['new_queue'] | required_scopes ['architecture', 'data']; verdict waits Claude on the exact SHA; green linux+
 2026-12-21T11:20Z row 0 #1062 armed row47 zc-row47 waits marker row46; proof RED+GREEN re-proved on main 7c2af41d; queue 6/6
+2026-12-21T11:33Z deploy 0 7c2af41d795a5729181b63592a197733d99c8c58 claw released on main after PR #1061 (GZDEV-258 11552 items 1-4) release of main after 1061
