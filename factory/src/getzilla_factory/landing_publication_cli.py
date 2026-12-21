@@ -29,6 +29,11 @@ def _config(path, control_root):
     for key in ("route_id", "change_id", "tenant_id", "repository_id"):
         if not isinstance(data[key], str) or not 1 <= len(data[key]) <= 256:
             raise PublicationError("publication_config")
+    for key in ("publication_state_root", "landing_state_root"):
+        if not isinstance(data[key], str):
+            raise PublicationError("publication_config")
+        if "\0" in data[key]:
+            raise PublicationError("publication_config_path")
     try:
         target = PublicationTargetV1(**data["target"])
     except (TypeError, ValueError):

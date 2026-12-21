@@ -376,5 +376,64 @@ class LandingBackupTests(HostFixture):
                 self.artifact.unlink()
 
 
+class PrivateFilePathTests(unittest.TestCase):
+    def test_null_byte_in_a_path_component_is_refused_with_settings_error(self):
+        import shutil
+        import tempfile
+        from getzilla_factory.settings import read_private_file
+
+        root = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, root, ignore_errors=True)
+        try:
+            read_private_file(Path(root) / "a\0b" / "file", 16)
+        except SettingsError:
+            pass
+        except Exception:
+            # No chained context: the printed failure starts with the frame of this method.
+            raise AssertionError("read_private_file did not raise SettingsError") from None
+        else:
+            raise AssertionError("read_private_file did not raise")
+
+
+class NullDestinationSnapshotTests(HostFixture):
+    def setUp(self):
+        super().setUp()
+        control = tempfile.TemporaryDirectory(prefix="landing-backup-control-")
+        self.addCleanup(control.cleanup)
+        self.data["control_repository"] = control.name
+        self.write_config()
+        self.reopen_store().close()
+        self.config = load_host_config(self.config_path)
+        self.snapshot = self.root / "snapshot"
+
+    def test_null_byte_in_destination_is_refused_with_backup_error(self):
+        destination = Path(str(self.snapshot) + "\0suffix")
+        try:
+            landing_backup.create_snapshot(self.config, destination)
+        except landing_backup.BackupError:
+            pass
+        except Exception:
+            # No chained context: the printed failure starts with the frame of this test method.
+            raise AssertionError("a NUL byte in the destination did not raise BackupError") from None
+        else:
+            raise AssertionError("a NUL byte in the destination was accepted")
+
+class HostConfigPathNulTests(HostFixture):
+    def test_nul_in_host_config_path_is_refused_with_settings_error(self):
+        for field in ("state_path", "publication_state_path", "output_path"):
+            changed = dict(self.data)
+            changed[field] = str(self.data[field]) + "\x00root"
+            self.write_config(changed)
+            try:
+                load_host_config(self.config_path)
+            except SettingsError:
+                pass
+            except Exception:
+                # No chained context: the printed failure starts with the frame of this test method.
+                raise AssertionError("a NUL byte in " + field + " did not raise SettingsError") from None
+            else:
+                raise AssertionError("a NUL byte in " + field + " was accepted")
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -3,6 +3,7 @@ from __future__ import annotations
 from contextlib import asynccontextmanager
 import json
 import os
+from uuid import UUID
 from pathlib import Path
 import socket
 import stat
@@ -16,6 +17,7 @@ from .landing_server import compose_server_landing
 from .migrations import discover_migrations
 from .models import Actor
 from .service import FactoryService
+from .worker import WorkerProcess, run_worker_foreground
 from .settings import FactorySettings, SettingsError, read_private_file, read_token_file
 from .store import (
     PostgresArtifactAttestationStore,
@@ -148,13 +150,42 @@ def build_app(
     landing_service=None,
     workflow_root=None,
     workflow_repository=None,
+    workflow_product_root=None,
     product_evidence=None,
     product_profile=None,
     access_sources=None,
     access_destinations=None,
     access_payload_profile=None,
+    worker_factory=None,
+    worker_store=None,
+    packet_boundary=None,
+    t03_pdf_bytes: bytes | None = None,
+    t03_session_id: UUID | None = None,
 ):
     settings.validate_landing()
+    if packet_boundary is not None:
+        from .packet_scope import PacketBoundary
+        if (type(packet_boundary) is not PacketBoundary or not settings.execution_enabled
+                or any(item is not None for item in (worker_factory, worker_store, product_profile, workflow_root,
+                                                     workflow_repository, workflow_product_root, t03_pdf_bytes))):
+            raise ServerError("invalid packet worker configuration")
+    if (t03_pdf_bytes is None) != (t03_session_id is None) or (
+        t03_pdf_bytes is not None and (worker_store is not None or not t03_pdf_bytes.startswith(b"%PDF-"))
+    ):
+        raise ServerError("invalid isolated T03 PDF configuration")
+    if worker_factory is not None and (not callable(worker_factory) or not settings.execution_enabled):
+        raise ServerError("trusted worker composition requires execution support")
+    if worker_factory is not None and (
+        not isinstance(worker_store, PostgresFactoryStore)
+        or worker_store.database_url != settings.database_url
+        or worker_store.workflow_boundary is None
+        or workflow_root is not None
+        or workflow_repository is not None
+        or workflow_product_root is not None
+    ):
+        raise ServerError("worker requires a workflow-bound runtime store")
+    if worker_store is not None and worker_factory is None:
+        raise ServerError("worker store requires trusted worker composition")
     if settings.execution_enabled and (
         execution_registry is None
         or not callable(getattr(execution_registry, "resolve", None))
@@ -166,11 +197,23 @@ def build_app(
         raise ServerError("trusted execution dependencies are unavailable")
 
     try:
-        store = PostgresFactoryStore(settings.database_url, **(
-            {"workflow_root": workflow_root, "workflow_repository": workflow_repository}
+        workflow_options = (
+            {"workflow_root": workflow_root, "workflow_repository": workflow_repository,
+             "workflow_product_root": workflow_product_root}
             if workflow_root is not None else {}
-        ))
+        )
+        if t03_session_id is not None:
+            workflow_options.update(t03_pdf_bytes=t03_pdf_bytes, t03_session_id=t03_session_id)
+        if packet_boundary is not None:
+            workflow_options["workflow_boundary"] = packet_boundary
+        store = worker_store if worker_store is not None else PostgresFactoryStore(
+            settings.database_url, **workflow_options
+        )
+        if packet_boundary is not None:
+            store.require_claw_lab_database()
         runtime_readiness = _runtime_readiness(store)
+        if t03_session_id is not None and runtime_readiness["session_user"] != "t03_runtime":
+            raise ServerError("T03 bootstrap requires the dedicated Claw runtime login")
     except Exception as exc:
         raise ServerError("database capabilities are not ready") from exc
 
@@ -255,6 +298,12 @@ def build_app(
             landing_service=landing_service,
             access_service=owned_access,
         )
+        if worker_factory is not None:
+            worker = worker_factory(factory_service)
+            if (not isinstance(worker, WorkerProcess) or worker.worker.service is not factory_service
+                    or worker.recovery.store is not store):
+                raise ServerError("worker must share the configured Factory service and store")
+            app.state.worker_process = worker
         if owned_landing is not None or owned_access is not None:
             previous_lifespan = app.router.lifespan_context
 
@@ -292,24 +341,58 @@ def main(
     product_evidence=None,
     access_sources=None,
     access_destinations=None,
+    worker_factory=None,
+    worker_store=None,
 ) -> int:
     settings = FactorySettings.from_environment()
+    packet_boundary = None
+    if (settings.execution_enabled and worker_factory is None
+            and execution_registry is None and artifact_broker is None and snapshot_broker is None):
+        # A server that enables execution holds the trusted brokers. No fake broker serves a request.
+        from .launcher import LauncherError, trusted_dependencies_from_environment
+        try:
+            execution_registry, artifact_broker, snapshot_broker, packet_boundary = (
+                trusted_dependencies_from_environment(server_settings=settings)
+            )
+        except LauncherError as exc:
+            raise ServerError(f"trusted execution dependencies are unavailable: {exc}") from exc
     profile = tuple(os.environ.get(f"FACTORY_PRODUCT_{name}", "") for name in
                     ("REPOSITORY_ROOT", "REPOSITORY", "ROOT_TASK", "TARGET", "CHILD_TASKS"))
     if any(profile) and not all(profile[:4]):
         raise ServerError("incomplete Factory product lifecycle profile")
+    workflow = tuple(os.environ.get(f"FACTORY_WORKFLOW_{name}", "") for name in
+                     ("ROOT", "REPOSITORY", "ROOT_TASK"))
+    if any(workflow) and (not all(workflow) or not Path(workflow[0]).is_absolute()):
+        raise ServerError("incomplete Factory root workflow profile")
+    t03_pdf = os.environ.get("FACTORY_CLAW_T03_BOOTSTRAP_PDF")
+    t03_session = os.environ.get("FACTORY_CLAW_T03_BOOTSTRAP_SESSION")
+    if bool(t03_pdf) != bool(t03_session):
+        raise ServerError("incomplete isolated T03 PDF configuration")
+    try:
+        t03_session_id = UUID(t03_session) if t03_session else None
+    except ValueError as exc:
+        raise ServerError("invalid isolated T03 session ID") from exc
     app = build_app(
         settings,
+        **({"t03_pdf_bytes": _read_private_file(Path(t03_pdf), 4_194_304),
+            "t03_session_id": t03_session_id} if t03_pdf else {}),
         execution_registry=execution_registry,
         artifact_broker=artifact_broker,
         snapshot_broker=snapshot_broker,
         landing_service=landing_service,
+        **({"packet_boundary": packet_boundary} if packet_boundary is not None else {}),
+        **({"workflow_root": Path(workflow[0]), "workflow_repository": workflow[1],
+            "workflow_product_root": workflow[2]} if all(workflow) else {}),
+        **({"worker_factory": worker_factory, "worker_store": worker_store}
+           if worker_factory is not None or worker_store is not None else {}),
         **({"product_profile": profile, "product_evidence": product_evidence} if any(profile) else {}),
         **({'access_sources': access_sources, 'access_destinations': access_destinations}
            if access_sources is not None or access_destinations is not None else {}),
     )
     listener = None
     try:
+        if worker_factory is not None:
+            return run_worker_foreground(app.state.worker_process)
         listener = prepare_unix_socket(settings.socket_path)
         config = uvicorn.Config(app, access_log=False, log_config=None, server_header=False)
         uvicorn.Server(config).run(sockets=[listener])

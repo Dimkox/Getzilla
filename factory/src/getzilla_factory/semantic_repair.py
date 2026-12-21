@@ -140,7 +140,7 @@ class SemanticRepairRequestV1(JsonContract):
         if data["schema_version"] != 1:
             raise ContractError("unsupported_version", "semantic_repair_request")
         risk = data["expected_risk_level"]
-        if risk not in RISK_LEVELS - {"none"}:
+        if not isinstance(risk, str) or risk not in RISK_LEVELS - {"none"}:
             raise ContractError("expected_risk_level")
         cycle = _integer(data["requested_cycle"], "requested_cycle", 0, 1_000_000)
         previous = (
@@ -384,7 +384,7 @@ class RepairLifecycleResult:
         data = _object(data, "repair_lifecycle_result")
         _closed(data, set(cls.__dataclass_fields__))
         decision = data["decision"]
-        if decision not in {"repair", "needs_human"}:
+        if not isinstance(decision, str) or decision not in {"repair", "needs_human"}:
             raise ContractError("repair_lifecycle_decision")
         subject_digest = _hex(data["subject_digest"], "subject_digest", HEX64)
         verdict_digest = _hex(data["verdict_digest"], "verdict_digest", HEX64)

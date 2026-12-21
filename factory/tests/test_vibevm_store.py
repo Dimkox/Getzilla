@@ -506,5 +506,49 @@ class VibeVMStoreTests(unittest.TestCase):
         self.assertEqual(self.store.reconcile(), 1)
 
 
+class StoreRootPathTests(unittest.TestCase):
+    def test_null_byte_in_the_root_is_refused_with_store_error(self):
+        try:
+            VibeVMStore(Path(tempfile.gettempdir()) / "a\0b", tenant_id="tenant", repository_id="repo",
+                        registry=StaticPackageRegistry())
+        except VibeVMStoreError:
+            pass
+        except Exception:
+            # No chained context: the printed failure starts with the frame of this method.
+            raise AssertionError("VibeVMStore did not raise VibeVMStoreError") from None
+        else:
+            raise AssertionError("VibeVMStore did not raise")
+
+
+class ManifestDepthTests(unittest.TestCase):
+    def test_deep_or_over_long_manifest_is_refused_with_store_error(self):
+        payloads = ["[" * 20000 + "]" * 20000,
+                    '{"schema_version": 1, "generation_id": "' + "f" * 64 + '", "entries": [], "x": '
+                    + "9" * 5000 + "}"]
+        for payload in payloads:
+            with tempfile.TemporaryDirectory() as directory:
+                registry = CallbackRegistry()
+                store = vibevm_store.VibeVMStore(Path(directory), tenant_id="tenant-a",
+                                                 repository_id="owner/project", registry=registry)
+                try:
+                    data = archive([("rule.md", "ok")])
+                    item = package("rules", "1", data)
+                    registry.register(item)
+                    lock = store.resolve([item])
+                    store.admit(item, data)
+                    generation = store.materialize(lock, "owner\n", "managed")
+                    (store.generations / generation / "manifest.json").write_text(payload, encoding="utf-8")
+                    try:
+                        store.active_generation()
+                    except vibevm_store.VibeVMStoreError:
+                        pass
+                    except Exception:
+                        # No chained context: the printed failure starts with the frame of this method.
+                        raise AssertionError("active_generation did not raise VibeVMStoreError") from None
+                    else:
+                        raise AssertionError("active_generation did not raise")
+                finally:
+                    store.close()
+
 if __name__ == "__main__":
     unittest.main()

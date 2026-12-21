@@ -923,6 +923,68 @@ def _secret_scan(root: Path, files: list[str]) -> CheckResult:
                        observed['summary'], details=observed['details'])
 
 
+def _surviving_secret_scan_inputs(
+    root: Path,
+    files: list[str],
+    git_ranges: GitRangeSelection,
+) -> tuple[list[str], dict[str, object]]:
+    """Narrow secret-scan inputs to paths that still exist (issue #736).
+
+    The hosted selector scans the committed range with ``--diff-filter=AMT``,
+    while the local gate handed the reader the full changed-path inventory, so a
+    committed deletion could no longer be read and the local gate refused with
+    ``secret-input-unavailable`` where CI passed. A path is dropped only when it
+    is absent from the worktree and a Git name-status record verifies its
+    deletion (including rename sources). Missing inputs without a verified
+    deletion status keep their place, and an unavailable status inventory
+    narrows nothing, so the scan still refuses closed.
+    """
+    missing = [rel for rel in files if not (root / rel).is_file()]
+    if not missing:
+        return list(files), {'narrowed': False, 'skipped': [], 'reason': 'no-missing-inputs'}
+    records: list[dict[str, str]] = []
+    for selected in git_ranges.bases:
+        ranged = changed_file_statuses(
+            root, selected.comparison_base_sha,
+            include_worktree=False, include_untracked=False,
+        )
+        if ranged is None:
+            return list(files), {'narrowed': False, 'skipped': [],
+                                 'reason': 'status-inventory-unavailable'}
+        records.extend(ranged)
+    local = changed_file_statuses(root, include_untracked=False)
+    if local is None:
+        return list(files), {'narrowed': False, 'skipped': [],
+                             'reason': 'status-inventory-unavailable'}
+    records.extend(local)
+    deleted: set[str] = set()
+    present: set[str] = set()
+    for item in records:
+        status = item.get('status', '')
+        path = item.get('path')
+        original = item.get('original_path')
+        if status[:1] == 'R':
+            # A rename removes its source; the destination is scanned instead.
+            if isinstance(original, str):
+                deleted.add(original)
+            if isinstance(path, str):
+                present.add(path)
+        elif status[:1] == 'C':
+            # A copy keeps its source; both ends survive for scanning.
+            for candidate in (original, path):
+                if isinstance(candidate, str):
+                    present.add(candidate)
+        elif status[:1] == 'D':
+            if isinstance(path, str):
+                deleted.add(path)
+        elif isinstance(path, str):
+            present.add(path)
+    skipped = sorted(rel for rel in missing if rel in deleted and rel not in present)
+    survivors = [rel for rel in files if rel not in set(skipped)]
+    return survivors, {'narrowed': bool(skipped), 'skipped': skipped[:200],
+                       'reason': 'verified-deletions'}
+
+
 @diagnostics.observed('php-lint')
 def _php_lint(root: Path, files: list[str]) -> CheckResult:
     php_files = [rel for rel in files if rel.lower().endswith('.php') and (root / rel).is_file()]
@@ -1702,6 +1764,9 @@ def _core_python_run(root: Path, mode: str, uses_pytest_runner: bool, results: l
             core, workers = None, -1
         if core is not None:
             requested_workers, workers = workers, core.workers
+            # A run result without the field comes from an older runner contract: the default budget.
+            budget = getattr(core, 'timeout', CORE_TEST_TIMEOUT)
+            reported_budget = 'unlimited' if budget is None else f'{budget}s'
             for name, process in [('python-unittest', core.tests), ('coverage', core.coverage)]:
                 if process is not None:
                     backend = core.versions.get('engine', 'pytest-xdist' if workers else 'unittest')
@@ -1734,7 +1799,7 @@ def _core_python_run(root: Path, mode: str, uses_pytest_runner: bool, results: l
                     results.append(CheckResult(
                         name, 'pass' if process.returncode == 0 and not cleanup_failed else 'fail',
                         f'{backend} workers={workers} exit={process.returncode} seconds={process.seconds:.3f} '
-                        f'source={selection.source} requested_workers={requested_workers} test_timeout={CORE_TEST_TIMEOUT}s',
+                        f'source={selection.source} requested_workers={requested_workers} test_timeout={reported_budget}',
                         command=reported_command, stdout=_core_output_excerpt(
                             process.stdout, failed=failed_output,
                             trusted=trusted, pytest_output=pytest_failure),
@@ -1748,7 +1813,7 @@ def _core_python_run(root: Path, mode: str, uses_pytest_runner: bool, results: l
                                   'default_worker_cap': DEFAULT_CORE_WORKER_CAP if selection.source == 'default' else None,
                                   'default_cpu_reserve': DEFAULT_CORE_CPU_RESERVE if selection.source == 'default' else None,
                                   'backend': backend,
-                                  'test_timeout_seconds': CORE_TEST_TIMEOUT,
+                                  'test_timeout_seconds': budget,
                                   'terminal_state': process.terminal_state,
                                   'stop': diagnostics.stop_details(process),
                                   **({'coverage_export_stop': diagnostics.stop_details(exported)} if exported is not None else {}),
@@ -2383,9 +2448,13 @@ def _verification_run(root: Path, mode: str, profiles: list[str] | None, record:
     dispatch.run('git-diff-check', lambda: _git_diff_check(root, mode, git_ranges))
     # Preserve the successful report inventory order while authority checks run first.
     results.insert(1, results.pop())
+    # Issue #736: the secret reader must not receive committed deletions; the
+    # other file-driven checks keep the full inventory on purpose.
+    scan_files, scan_selection = _surviving_secret_scan_inputs(root, files, git_ranges)
+    report['secret_scan_input_selection'] = scan_selection
     for name, check in (('secret-scan', _secret_scan), ('contract-structure', _contracts), ('sql-safety', _sql_safety)):
         cancellation.check()
-        dispatch.run(name, lambda: check(root, files))
+        dispatch.run(name, lambda: check(root, scan_files if check is _secret_scan else files))
     if 'php' in active_profiles or 'bitrix' in active_profiles or any(rel.endswith('.php') for rel in files):
         state.stage = 'php'
         cancellation.check()

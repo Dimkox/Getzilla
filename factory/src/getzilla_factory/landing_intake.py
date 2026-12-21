@@ -85,6 +85,8 @@ class PrivateLandingBlobStore:
         clock: Callable[[], datetime] | None = None,
     ) -> None:
         root = Path(root)
+        if "\x00" in str(root):
+            raise LandingContractError("quarantine_null_byte")
         repository = Path(repository_root).resolve(strict=True)
         if root.is_symlink():
             raise LandingContractError("quarantine_symlink")
@@ -136,7 +138,12 @@ class PrivateLandingBlobStore:
         expires_at: datetime,
         expected_source: LandingInputV1 | None = None,
     ) -> tuple[LandingInputV1, bool]:
-        if media_kind not in MEDIA_TYPES or media_type not in MEDIA_TYPES[media_kind]:
+        if (
+            not isinstance(media_kind, str)
+            or not isinstance(media_type, str)
+            or media_kind not in MEDIA_TYPES
+            or media_type not in MEDIA_TYPES[media_kind]
+        ):
             raise LandingContractError("media_type")
         self._sweep_expired(self._now())
         key = (tenant_id, repository_id, job_id)

@@ -26,7 +26,9 @@ def run(*args: str, cwd: Path = ROOT) -> subprocess.CompletedProcess:
 class GetzillaCliTests(unittest.TestCase):
     def setUp(self):
         from unittest import mock
-        temporary = tempfile.TemporaryDirectory(prefix='owned-cli-journals-', dir=ROOT / '.getzilla/runtime')
+        # Outside the checkout so the repository inventory never walks this fixture
+        # (same mechanism as test_architecture_comparison_selection.py).
+        temporary = tempfile.TemporaryDirectory(prefix='owned-cli-journals-')
         self.addCleanup(temporary.cleanup)
         parent = Path(temporary.name)
         sequence = 0

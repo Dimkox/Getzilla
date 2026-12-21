@@ -34,7 +34,14 @@ def _canonical(value: Any) -> Any:
 
 
 def canonical_json(value: Any) -> bytes:
-    return json.dumps(_canonical(value), sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+    try:
+        return json.dumps(_canonical(value), sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+    except UnicodeEncodeError:
+        raise ContractError("invalid_value", "document contains a string that cannot be encoded as UTF-8") from None
+    except RecursionError:
+        raise ContractError("invalid_value", "value is nested too deeply") from None
+    except TypeError:
+        raise ContractError("invalid_value", "document contains a value that is not JSON serializable") from None
 
 
 def canonical_digest(value: Any) -> str:
@@ -50,8 +57,20 @@ def _closed(data: Mapping[str, Any], expected: set[str]) -> None:
         raise ContractError("missing_fields", ",".join(sorted(missing)))
 
 
+def _object(value: Any, name: str) -> Mapping[str, Any]:
+    if not isinstance(value, Mapping):
+        raise ContractError("invalid_object", name)
+    return value
+
+
 def _text(value: Any, name: str, maximum: int = 128) -> str:
-    if not isinstance(value, str) or not value or len(value.encode("utf-8")) > maximum:
+    if not isinstance(value, str) or not value:
+        raise ContractError("invalid_text", name)
+    try:
+        encoded = value.encode("utf-8")
+    except UnicodeEncodeError:
+        raise ContractError("invalid_text", name) from None
+    if len(encoded) > maximum:
         raise ContractError("invalid_text", name)
     if unicodedata.normalize("NFC", value) != value or any(ord(char) < 32 for char in value):
         raise ContractError("invalid_text", name)
@@ -219,20 +238,22 @@ class TaskIntakeV1:
 
     @classmethod
     def from_dict(cls, data: Mapping[str, Any], *, now: datetime | None = None) -> "TaskIntakeV1":
+        if not isinstance(data, Mapping):
+            raise ContractError("invalid_object", "intake")
         input_fields = set(cls.__dataclass_fields__) - {"intent_digest", "idempotency_key"}
         _closed(data, input_fields)
         if data["contract_version"] != 1:
             raise ContractError("unsupported_version", "intake")
         now = (now or datetime.now(timezone.utc)).astimezone(timezone.utc)
-        architecture = ArchitectureHandoffV1.from_dict(data["architecture"])
-        governance = GovernanceHandoffV1.from_dict(data["governance"])
+        architecture = ArchitectureHandoffV1.from_dict(_object(data["architecture"], "architecture"))
+        governance = GovernanceHandoffV1.from_dict(_object(data["governance"], "governance"))
         if (
             architecture.architecture_digest != governance.architecture_digest
             or architecture.exact_base_sha != governance.exact_base_sha
             or architecture.exact_head_sha != governance.exact_head_sha
         ):
             raise ContractError("handoff_mismatch")
-        authority = M0AuthorityV1.from_dict(data["m0_authority"], now)
+        authority = M0AuthorityV1.from_dict(_object(data["m0_authority"], "m0_authority"), now)
         if authority.exact_head_sha and authority.exact_head_sha != governance.exact_head_sha:
             raise ContractError("handoff_mismatch", "m0 exact head")
         policy_digest = _hex(data["policy_digest"], "policy_digest", HEX64)
@@ -247,7 +268,7 @@ class TaskIntakeV1:
         ):
             raise ContractError("acceptance_ids")
         source_type = data["source_type"]
-        if source_type not in {"manual", "api", "github_issue_projection"}:
+        if not isinstance(source_type, str) or source_type not in {"manual", "api", "github_issue_projection"}:
             raise ContractError("source_type")
         normalized = {
             "contract_version": 1,
@@ -265,7 +286,7 @@ class TaskIntakeV1:
             "policy_digest": policy_digest,
             "m0_authority": authority,
             "acceptance_ids": tuple(acceptance),
-            "limits": TaskLimitsV1.from_dict(data["limits"]),
+            "limits": TaskLimitsV1.from_dict(_object(data["limits"], "limits")),
         }
         intent_digest = canonical_digest(normalized)
         work_identity = {

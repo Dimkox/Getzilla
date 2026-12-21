@@ -119,6 +119,8 @@ class WorkerSettings:
     holdout_path: Path
     worker_id: str
     poll_interval_seconds: float
+    # None disables automatic M0 observation recording entirely.
+    m0_database_url: str | None = None
 
     @classmethod
     def load(cls) -> 'WorkerSettings':
@@ -147,6 +149,7 @@ class WorkerSettings:
             holdout_path=holdout_path,
             worker_id=worker_id,
             poll_interval_seconds=_float('TRUST_CI_POLL_INTERVAL_SECONDS', 2.0, 0.1, 300.0),
+            m0_database_url=os.environ.get('TRUST_CI_M0_DATABASE_URL', '').strip() or None,
         )
 
 

@@ -469,5 +469,17 @@ class BrokerTests(unittest.TestCase):
             broker.accept(event(3, "run.failed", {"failure_class": "protocol", "diagnostic": "two"}), context(), owner="writer-01", fence=7)
 
 
+
+class ContextRoleValueTests(unittest.TestCase):
+    def test_unhashable_context_role_yields_note_role_refusal(self):
+        with self.assertRaisesRegex(BrokerError, "note_role"):
+            ProposalBroker().accept(
+                event(1, "note.proposed", {"note_type": "conclusion", "body": "note body", "evidence": ["factory/src/a.py"]}),
+                context(role=["writer"]),
+                owner="writer-01",
+                fence=7,
+            )
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -289,5 +289,98 @@ class ContractTests(unittest.TestCase):
         self.assertEqual(canonical_digest({"b": 2, "a": 1}), canonical_digest({"a": 1, "b": 2}))
 
 
+class NestedObjectTypeTests(unittest.TestCase):
+    def test_null_handoff_is_refused_with_contract_error(self):
+        document = valid_intake()
+        document["architecture"] = None
+        try:
+            TaskIntakeV1.from_dict(document, now=NOW)
+        except ContractError:
+            pass
+        except Exception:
+            # No chained context: the printed failure starts with the frame of this method.
+            raise AssertionError("from_dict did not raise ContractError") from None
+        else:
+            raise AssertionError("from_dict did not raise")
+
+
+class SourceTypeTests(unittest.TestCase):
+    def test_a_list_where_a_name_is_expected_is_refused_with_contract_error(self):
+        document = valid_intake()
+        document["source_type"] = []
+        try:
+            TaskIntakeV1.from_dict(document, now=NOW)
+        except ContractError:
+            pass
+        except Exception:
+            # No chained context: the printed failure starts with the frame of this method.
+            raise AssertionError("from_dict did not raise ContractError") from None
+        else:
+            raise AssertionError("from_dict did not raise")
+
+
+class SurrogateIdentifierTests(unittest.TestCase):
+    def test_lone_surrogate_in_request_id_is_refused_with_contract_error(self):
+        document = valid_intake()
+        document["request_id"] = "request-\ud800"
+        try:
+            TaskIntakeV1.from_dict(document, now=NOW)
+        except ContractError:
+            pass
+        except Exception:
+            # No chained context: the printed failure starts with the frame of this method.
+            raise AssertionError("from_dict did not raise ContractError") from None
+        else:
+            raise AssertionError("from_dict did not raise")
+
+
+class SurrogateValueTests(unittest.TestCase):
+    def test_lone_surrogate_in_string_value_is_refused_with_contract_error(self):
+        document = valid_intake()
+        document["request_id"] = "request-\ud800"
+        try:
+            canonical_digest(document)
+        except ContractError:
+            pass
+        except Exception:
+            # No chained context: the printed failure starts with the frame of this test method.
+            raise AssertionError("canonical_digest did not raise ContractError") from None
+        else:
+            raise AssertionError("canonical_digest did not raise")
+
+
+class DeepNestingTests(unittest.TestCase):
+    def test_deeply_nested_value_is_refused_with_contract_error(self):
+        document = valid_intake()
+        deep = []
+        for _ in range(3000):
+            deep = [deep]
+        document["request_id"] = deep
+        try:
+            canonical_digest(document)
+        except ContractError:
+            pass
+        except Exception:
+            # No chained context: the printed failure starts with the frame of this method.
+            raise AssertionError("canonical_digest did not raise ContractError") from None
+        else:
+            raise AssertionError("canonical_digest did not raise")
+
+
+class BytesValueTests(unittest.TestCase):
+    def test_bytes_field_value_is_refused_with_contract_error(self):
+        document = valid_intake()
+        document["request_id"] = b"v"
+        try:
+            canonical_digest(document)
+        except ContractError:
+            pass
+        except Exception:
+            # No chained context: the printed failure starts with the frame of this method.
+            raise AssertionError("canonical_digest did not raise ContractError") from None
+        else:
+            raise AssertionError("canonical_digest did not raise")
+
+
 if __name__ == "__main__":
     unittest.main()

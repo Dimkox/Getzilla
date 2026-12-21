@@ -51,7 +51,29 @@ def operation(path: str, expected_sha256: str, content: bytes) -> dict[str, str]
     }
 
 
+SESSION_KEYS = ('GETZILLA_SESSION_ID', 'CLAUDE_CODE_SESSION_ID', 'CODEX_SESSION_ID', 'CODEX_THREAD_ID')
+
+
 class ProtectedWriteTests(unittest.TestCase):
+    def write_through_cli(self, root: Path, environment: dict[str, str]) -> tuple[int, str]:
+        """Run the protected write CLI with one session environment; return its exit code and output.
+
+        The target must hold the replacement after exit 0 and the original bytes after a refusal.
+        """
+        script = root / 'scripts/getzilla_protected_write.py'
+        script.parent.mkdir()
+        shutil.copy2(ROOT / 'scripts/getzilla_protected_write.py', script)
+        target = root / 'AGENTS.md'
+        original = target.read_bytes()
+        replacement = original + b'\n# owned CLI write\n'
+        add_approval(root, 'protected-path', 'owned CLI fixture', 5,
+                     actions=['protected-path-write'], resources=['AGENTS.md'])
+        manifest = write_manifest(root, [operation('AGENTS.md', file_sha256(target), replacement)])
+        result = subprocess.run([sys.executable, str(script), '--manifest', str(manifest)],
+                                cwd=root, env=environment, capture_output=True, text=True, timeout=20)
+        self.assertEqual(target.read_bytes(), replacement if result.returncode == 0 else original)
+        return result.returncode, result.stdout + result.stderr
+
     def test_cli_uses_getzilla_owner_before_claude_fallback(self) -> None:
         cases = (
             ('s1', 'other-session', True),
@@ -62,25 +84,31 @@ class ProtectedWriteTests(unittest.TestCase):
         )
         for getzilla_session, claude_session, allowed in cases:
             with self.subTest(getzilla=getzilla_session, claude=claude_session), github_project() as root:
-                script = root / 'scripts/getzilla_protected_write.py'
-                script.parent.mkdir()
-                shutil.copy2(ROOT / 'scripts/getzilla_protected_write.py', script)
-                target = root / 'AGENTS.md'
-                original = target.read_bytes()
-                replacement = original + b'\n# owned CLI write\n'
-                add_approval(root, 'protected-path', 'owned CLI fixture', 5,
-                             actions=['protected-path-write'], resources=['AGENTS.md'])
-                manifest = write_manifest(root, [operation('AGENTS.md', file_sha256(target), replacement)])
-                environment = {key: value for key, value in os.environ.items()
-                               if key not in {'GETZILLA_SESSION_ID', 'CLAUDE_CODE_SESSION_ID'}}
-                for key, value in (('GETZILLA_SESSION_ID', getzilla_session),
-                                   ('CLAUDE_CODE_SESSION_ID', claude_session)):
+                environment = {key: value for key, value in os.environ.items() if key not in SESSION_KEYS}
+                for key, value in zip(SESSION_KEYS[:2], (getzilla_session, claude_session)):
                     if value is not None:
                         environment[key] = value
-                result = subprocess.run([sys.executable, str(script), '--manifest', str(manifest)],
-                                        cwd=root, env=environment, capture_output=True, text=True, timeout=20)
-                self.assertEqual(result.returncode, 0 if allowed else 2, result.stdout + result.stderr)
-                self.assertEqual(target.read_bytes(), replacement if allowed else original)
+                code, output = self.write_through_cli(root, environment)
+                self.assertEqual(code, 0 if allowed else 2, output)
+
+    def test_cli_reads_the_codex_thread_identity_like_the_route_cli(self) -> None:
+        # The same order as getzilla_route.py (#834): a Codex shell names its thread through
+        # CODEX_THREAD_ID, and a root identity that is present and invalid does not fall through to it.
+        for getzilla_session, claude_session, codex_session, codex_thread, allowed in (
+                (None, None, None, 's1', True),
+                (None, None, 's1', 'child-thread', True),
+                (None, None, None, 'other-thread', False),
+                ('other-session', None, None, 's1', False),
+                (None, None, '', 's1', False)):
+            with self.subTest(getzilla=getzilla_session, claude=claude_session, codex=codex_session,
+                              thread=codex_thread), github_project() as root:
+                environment = {key: value for key, value in os.environ.items() if key not in SESSION_KEYS}
+                for key, value in zip(SESSION_KEYS,
+                                      (getzilla_session, claude_session, codex_session, codex_thread)):
+                    if value is not None:
+                        environment[key] = value
+                code, output = self.write_through_cli(root, environment)
+                self.assertEqual(code, 0 if allowed else 2, output)
 
     def test_one_tree_bound_grant_applies_atomic_multi_file_batch(self) -> None:
         with github_project() as root:

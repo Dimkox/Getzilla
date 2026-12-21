@@ -13,7 +13,7 @@ import uuid
 from fastapi.testclient import TestClient
 
 from getzilla_factory.api import Authenticator, create_app
-from getzilla_factory.contracts import canonical_digest
+from getzilla_factory.contracts import canonical_digest, canonical_json
 from getzilla_factory.execution_contracts import WorkspaceResultV1, workspace_evidence_digest
 from getzilla_factory.brokers import BrokerError, ProposalBroker, proposal_idempotency_key
 from getzilla_factory.migrations import (
@@ -738,6 +738,553 @@ class ExecutionPersistencePostgresTests(unittest.TestCase):
         with self.assertRaisesRegex(WorkflowRejected, 'owner'):
             claim(winner_key)
 
+    def test_execution_parent_results_select_the_exact_accepted_run(self):
+        """The derivation of node b names exactly the accepted run R1 of node a. A preflight ref and
+        a fresher unaccepted run never satisfy the node: without R1's ref the leased run of b
+        terminates at once with the infrastructure refusal of the review."""
+        from copy import deepcopy
+        from pathlib import Path
+        import psycopg
+        import subprocess
+        import tempfile
+        from psycopg import sql
+        from psycopg.conninfo import make_conninfo
+
+        from factory.tests.test_launcher import profile_data, write_profile
+        from factory.tests.test_workflow_claim import NativeBoundaryTests
+        from getzilla_factory.admin import (
+            provision_semantic_adjudicator_login,
+            provision_semantic_coordinator_login,
+            provision_semantic_validator_login,
+        )
+        from getzilla_factory.launcher import (
+            LocalWriterDispatch,
+            ResultPoster,
+            WorkspaceJanitor,
+            compose_trusted_runtime,
+            load_worker_profile,
+        )
+        from getzilla_factory.semantic_adjudication import adjudicate
+        from getzilla_factory.semantic_contracts import SemanticCoverageV1, ValidatorIdentityV1
+        from getzilla_factory.store import (
+            PostgresSemanticAdjudicatorStore,
+            PostgresSemanticCoordinatorStore,
+            PostgresSemanticValidatorStore,
+        )
+        from getzilla_factory.worker import WORKER_SCOPES
+        from getzilla_factory.workflow import NativeWorkflowBoundary, WorkflowRejected
+
+        def git(repository, *arguments):
+            done = subprocess.run(["git", "-C", str(repository), *arguments], capture_output=True)
+            if done.returncode != 0:
+                raise AssertionError(done.stderr.decode())
+            return done.stdout.decode().strip()
+
+        fixture = NativeBoundaryTests()
+        fixture.setUp()
+        self.addCleanup(fixture.doCleanups)
+        fixture.route['session_id'] = WORKER.actor_id
+        (fixture.root / '.getzilla/runtime/active-route.json').write_text(json.dumps(fixture.route))
+        boundary = NativeWorkflowBoundary(fixture.root, 'owner/repository',
+            verify_authority=self.store._verify_m0_authority)
+        self.store.workflow_boundary = boundary
+        descriptors = {node['source_id']: node for node in boundary.describe()['nodes']}
+        tasks = {}
+        bodies = {}
+        for index, row in enumerate(fixture.rows):
+            body = deepcopy(row[3])
+            body.pop('intent_digest')
+            body.pop('idempotency_key')
+            body['request_id'] = f'parent-e2e-{index}'
+            body['source_digest'] = descriptors[body['source_id']]['source_digest']
+            body['m0_authority'] = valid_intake()['m0_authority']
+            body['m0_authority']['observed_at'] = NOW.isoformat()
+            task = self.service.intake(body, actor=OPERATOR, now=NOW).task
+            tasks[descriptors[body['source_id']]['node_key']] = task
+            bodies[descriptors[body['source_id']]['node_key']] = body
+        task_a, task_b = tasks['a'], tasks['b']
+        selection = self.selection(capabilities=['notes', 'structured_output', 'usage'])
+        service = FactoryService(self.store, execution_registry=trusted_registry(selection))
+
+        def claim(key, command_key):
+            with boundary.locked(), self.store._transaction() as cursor:
+                candidate = boundary.candidate(cursor, key)
+            return service.claim_execution(owner=WORKER.actor_id, role=RunRole.WRITER,
+                repositories=('owner/repository',), lease_seconds=60, selection=selection,
+                actor=WORKER, now=NOW, idempotency_key=command_key, workflow_candidate=candidate)
+
+        # The run R1 of node a executes and finishes with its usage on record.
+        execution_a = claim('a', 'parent-e2e-claim-a')
+        self.service.commit_execution_proposal(
+            execution_a.lease, packet_digest=execution_a.packet_digest, sequence=1,
+            event_type='usage.reported',
+            payload={'provider_call_id': 'parent-e2e-call', 'price_table_digest': 'd' * 64,
+                     'input_tokens': 10, 'output_tokens': 5, 'reasoning_tokens': 0,
+                     'cost_usd_micros': 25, 'output_bytes': 20},
+            actor=WORKER, idempotency_key=canonical_digest({'parent-e2e': 'usage'}))
+        self.service.observe_usage(
+            execution_a.lease, provider_call_id='parent-e2e-call', price_table_digest='d' * 64,
+            cost_usd_micros=25, token_units=15, output_bytes=20, actor=WORKER,
+            idempotency_key=canonical_digest({'parent-e2e': 'fact'}))
+        self.service.commit_execution_proposal(
+            execution_a.lease, packet_digest=execution_a.packet_digest, sequence=2,
+            event_type='run.completed', payload={'summary': 'parent e2e complete'},
+            actor=WORKER, idempotency_key=canonical_digest({'parent-e2e': 'terminal'}))
+        for stage in (ExecutionStage.RUNNING, ExecutionStage.COLLECTING):
+            self.service.advance_execution(
+                execution_a.lease, packet_digest=execution_a.packet_digest, stage=stage, actor=WORKER,
+                idempotency_key=canonical_digest({'parent-e2e': f'stage-{stage.value}'}))
+        result = FactoryService(self.store, snapshot_broker=TrustedSnapshotBroker()).finalize_execution(
+            execution_a.lease, packet_digest=execution_a.packet_digest, actor=WORKER,
+            idempotency_key=canonical_digest({'parent-e2e': 'finalize'}))
+
+        # The semantic acceptance of the result of a: subject, assignment, full coverage without
+        # findings, and the pass verdict of the deterministic adjudicator.
+        def drop_login(login):
+            with psycopg.connect(DATABASE_URL) as connection:
+                connection.execute(sql.SQL("DROP ROLE {}").format(sql.Identifier(login)))
+
+        for capability, provision in (
+            ('coordinator', provision_semantic_coordinator_login),
+            ('validator', provision_semantic_validator_login),
+            ('adjudicator', provision_semantic_adjudicator_login),
+        ):
+            nonce = uuid.uuid4().hex[:12]
+            login = f'factory_parent_{capability}_{nonce}'
+            password = f'local-parent-test-{nonce}'
+            provision(DATABASE_URL, login, password)
+            self.addCleanup(drop_login, login)
+            setattr(self, f'parent_{capability}_url',
+                    make_conninfo(DATABASE_URL, user=login, password=password))
+        coordinator_store = PostgresSemanticCoordinatorStore(self.parent_coordinator_url)
+        coordinator = Actor('semantic-coordinator', 'operator',
+            frozenset({'semantic:publish', 'semantic:read'}), frozenset({'owner/repository'}))
+        published = FactoryService(self.store, semantic_store=coordinator_store).publish_semantic_subject(
+            task_a.task_id, result.workspace_result_digest,
+            {'schema_version': 1, 'workspace_result_digest': result.workspace_result_digest,
+             'requirements': [{'kind': 'acceptance_criterion', 'requirement_id': 'AC-001'}],
+             'holdout_evidence_digest': canonical_digest({'parent-e2e': 'holdout'}),
+             'review_evidence_digest': canonical_digest({'parent-e2e': 'review'}),
+             'original_writer_context_digest': 'd' * 64, 'risk_level': 'high', 'diff_limit': 100},
+            actor=coordinator, idempotency_key=canonical_digest({'parent-e2e': 'subject'}))
+        validator = ValidatorIdentityV1.from_dict(
+            {'validator_id': 'validator-parent-e2e', 'role': 'semantic_validator',
+             'capabilities': ['repository_read', 'semantic_validate'],
+             'definition_digest': canonical_digest({'parent-e2e': 'validator'}),
+             'model_digest': canonical_digest({'parent-e2e': 'model'}),
+             'context_digest': canonical_digest({'parent-e2e': 'context'})})
+        assignment = coordinator_store.create_assignment(
+            published.subject, validator, idempotency_key=canonical_digest({'parent-e2e': 'assignment'}))
+        coverage = SemanticCoverageV1.from_dict(
+            {'schema_version': 1, 'subject_digest': published.subject.digest,
+             'validator': validator.to_dict(),
+             'entries': [{'requirement': requirement.to_dict(), 'status': 'proven',
+                          'evidence_refs': [f'check:{requirement.requirement_id}']}
+                         for requirement in published.subject.requirements],
+             'coverage_millionths': 1_000_000})
+        PostgresSemanticValidatorStore(self.parent_validator_url).append_evidence(
+            published.subject.digest, assignment['assignment_digest'], (), coverage,
+            idempotency_key=canonical_digest({'parent-e2e': 'evidence'}))
+        adjudicator_store = PostgresSemanticAdjudicatorStore(self.parent_adjudicator_url)
+        material = adjudicator_store.adjudication_material(task_a.task_id, published.subject.digest)
+        verdict = adjudicate(material['subject'], material['findings'], material['coverages'])
+        self.assertEqual((verdict.decision, verdict.decision_source), ('pass', 'deterministic_adjudicator'))
+        adjudicator_store.append_verdict(material, verdict, idempotency_key=canonical_digest({'parent-e2e': 'verdict'}))
+
+        # The repository of the worker holds a preflight ref and the exact ref of R1.
+        repository = Path(tempfile.mkdtemp(prefix='gz-parent-e2e-')) / 'repo'
+        (repository / 'factory' / 'src').mkdir(parents=True)
+        (repository / 'factory' / 'src' / 'main.py').write_text("print('base')\n")
+        git(repository, 'init', '-q')
+        git(repository, '-c', 'user.name=test', '-c', 'user.email=test@example.invalid', 'add', '-A')
+        git(repository, '-c', 'user.name=test', '-c', 'user.email=test@example.invalid', 'commit', '-q', '-m', 'base')
+        base = git(repository, 'rev-parse', 'HEAD')
+        r1_ref = f'refs/getzilla-factory/results/{task_a.task_id}/{execution_a.lease.run_id}'
+        git(repository, 'update-ref', 'refs/getzilla-factory/results/preflight-1/now', base)
+        git(repository, 'update-ref', r1_ref, base)
+
+        # The accepted node a unlocks node b, and the derivation names exactly the accepted run.
+        execution_b = claim('b', 'parent-e2e-claim-b')
+        self.assertEqual(execution_b.lease.task_id, task_b.task_id)
+        parents = self.store.execution_parent_results(execution_b.lease)
+        self.assertEqual([(item['task_id'], item['run_id'], item['fence']) for item in parents],
+                         [(str(task_a.task_id), str(execution_a.lease.run_id), 1)])
+
+        # Without the ref of R1 the leased run of b terminates at once with the infrastructure
+        # refusal: the writer never starts, the attempt keeps the class, and the released event of
+        # the task carries the task and the run of the missing parent.
+        git(repository, 'update-ref', '-d', r1_ref)
+        root = Path(tempfile.mkdtemp(prefix='gz-parent-e2e-run-'))
+        profile = load_worker_profile(write_profile(root, profile_data(root)))
+        runtime = compose_trusted_runtime(attestor=self.attestor_store())
+        worker = replace(WORKER, scopes=WORKER.scopes | WORKER_SCOPES,
+                         repositories=frozenset({'owner/repository'}))
+        factory_service = FactoryService(self.store, execution_registry=profile.registry,
+            artifact_broker=runtime.workspace, artifact_attestation_store=self.attestor_store(),
+            snapshot_broker=runtime.git)
+        bearer = 'parent-e2e-worker-' + uuid.uuid4().hex
+        with TestClient(create_app(factory_service, Authenticator({bearer: worker}), execution_enabled=True)) as client:
+            dispatch = LocalWriterDispatch(
+                factory_service, actor=worker, profile=profile, runtime=runtime,
+                admit=ResultPoster(client, bearer), pulse_seconds=1.0,
+                janitor=WorkspaceJanitor(profile.runtime_root, runtime.workspace,
+                                         repository=profile.repository_root))
+            packet = factory_service.execution_packet(execution_b, actor=worker)
+
+            def refuses_to_start(inner, packet, prompt, stop=None, parent_results=()):
+                raise AssertionError('the writer must not start on an unverified parent')
+
+            dispatch.writer_port = mock.Mock(return_value=mock.Mock(run=refuses_to_start))
+            dispatch(execution_b, packet, mock.Mock(return_value=execution_b.lease))
+        self.assertEqual(dispatch.last_error, 'LauncherError: parent_result_unavailable')
+        with psycopg.connect(DATABASE_URL) as connection:
+            state = connection.execute('SELECT state FROM factory.tasks WHERE task_id=%s',
+                                       (task_b.task_id,)).fetchone()[0]
+            failure = connection.execute('SELECT failure_class FROM factory.attempts WHERE run_id=%s',
+                                         (execution_b.lease.run_id,)).fetchone()[0]
+            reason = connection.execute(
+                "SELECT metadata->>'reason' FROM factory.task_events "
+                'WHERE task_id=%s AND action=%s ORDER BY event_sequence DESC LIMIT 1',
+                (task_b.task_id, 'released')).fetchone()[0]
+        self.assertEqual(state, 'retry')
+        self.assertEqual(failure, 'provider_transport_unavailable')
+        self.assertIn(f"task {task_a.task_id} run {execution_a.lease.run_id}", reason)
+
+        # A fresher unaccepted run of a makes a stale by migration 033: the claim of b refuses, so
+        # the freshness substitution is impossible in the first place.
+        with psycopg.connect(DATABASE_URL) as connection:
+            packet_digest = connection.execute('SELECT packet_digest FROM factory.tasks WHERE task_id=%s',
+                                               (task_a.task_id,)).fetchone()[0]
+            connection.execute(
+                """INSERT INTO factory.runs(run_id,task_id,owner_id,role,packet_digest,fence,state,
+                lease_expires_at,deadline_at) VALUES (%s,%s,%s,'writer',%s,2,'leased',
+                clock_timestamp()+interval '10 minutes',clock_timestamp()+interval '2 hours')""",
+                (uuid.uuid4(), task_a.task_id, WORKER.actor_id, packet_digest))
+        with self.assertRaisesRegex(WorkflowRejected, 'stale-result:a'):
+            with boundary.locked(), self.store._transaction() as cursor:
+                boundary.candidate(cursor, 'b')
+
+    def test_worker_process_restart_recovers_expired_native_graph_claim(self):
+        from copy import deepcopy
+        from dataclasses import replace
+        from multiprocessing import get_all_start_methods, get_context
+        from os import _exit, getpid, kill
+        from signal import SIGTERM
+
+        import psycopg
+
+        from factory.tests.test_workflow_claim import NativeBoundaryTests
+        from getzilla_factory.cli import main as worker_cli
+        from getzilla_factory.settings import FactorySettings
+        from getzilla_factory.worker import WORKER_SCOPES, compose_worker_from_environment
+        from getzilla_factory.workflow import NativeWorkflowBoundary
+
+        if 'fork' not in get_all_start_methods():
+            self.skipTest('requires separate forked Factory worker')
+        fixture = NativeBoundaryTests()
+        fixture.setUp()
+        self.addCleanup(fixture.doCleanups)
+        fixture.route["session_id"] = WORKER.actor_id
+        (fixture.root / ".getzilla/runtime/active-route.json").write_text(json.dumps(fixture.route))
+        sources = {node["source_id"]: node for node in fixture.boundary.describe()["nodes"]}
+        tasks = []
+        for index, row in enumerate(fixture.rows):
+            body = deepcopy(row[3])
+            body.pop("intent_digest")
+            body.pop("idempotency_key")
+            body.update(request_id=f"worker-restart-{index}", source_digest=sources[body["source_id"]]["source_digest"])
+            body["m0_authority"] = valid_intake()["m0_authority"]
+            body["m0_authority"]["observed_at"] = NOW.isoformat()
+            tasks.append(self.service.intake(body, actor=OPERATOR, now=NOW).task)
+
+        selection = self.selection(capabilities=["notes", "structured_output"])
+        broker = FakeWorkspaceBroker()
+
+        def start(dispatch, *, max_steps=1):
+            store = self.runtime_store()
+            store.workflow_boundary = NativeWorkflowBoundary(
+                fixture.root, "owner/repository", verify_authority=store._verify_m0_authority,
+            )
+            service = FactoryService(
+                store, execution_registry=trusted_registry(selection),
+                artifact_broker=mock.Mock(spec=["attest_artifact"]),
+                snapshot_broker=mock.Mock(spec=["snapshot"]),
+            )
+            worker = replace(WORKER, scopes=WORKER.scopes | WORKER_SCOPES,
+                             repositories=frozenset({"owner/repository"}))
+            settings = FactorySettings(
+                database_url=store.database_url,
+                socket_path=fixture.root / "control.sock",
+                actors_file=fixture.root / "actors.json",
+                execution_enabled=True,
+                worker_id=worker.actor_id,
+                worker_repository="owner/repository",
+                worker_recovery_actor_id=OPERATOR.actor_id,
+                worker_lease_seconds=60,
+                worker_max_steps=max_steps,
+            )
+            return compose_worker_from_environment(
+                settings, service,
+                actors={worker.actor_id: worker, OPERATOR.actor_id: OPERATOR},
+                dispatch=dispatch, workspace_releaser=broker, selection=selection,
+            )
+
+        context = get_context('fork')
+        received, sent = context.Pipe(duplex=False)
+
+        def interrupt(grant, packet, _renew, _stop=None):
+            self.assertEqual(grant.packet_digest, packet.packet_digest)
+            sent.send(grant)
+            _exit(73)
+
+        child = context.Process(target=lambda: worker_cli(['run-worker'], worker_process=start(interrupt)))
+        child.start()
+        sent.close()
+        try:
+            self.assertTrue(received.poll(15), 'worker did not dispatch the initial packet')
+            old = received.recv()
+            child.join(15)
+            self.assertEqual(child.exitcode, 73)
+        finally:
+            received.close()
+            if child.is_alive():
+                child.kill()
+                child.join()
+        broker.register(
+            WorkspaceHandle(old.lease.task_id, old.lease.run_id, old.workspace_handle),
+            WorkspacePolicy(("factory/src",), ("read", "write"), ("LANG",), ()),
+        )
+        with psycopg.connect(DATABASE_URL) as connection:
+            connection.execute(
+                "UPDATE factory.runs SET lease_expires_at=clock_timestamp()-interval '1 second' WHERE run_id=%s",
+                (old.lease.run_id,),
+            )
+
+        received, sent = context.Pipe(duplex=False)
+
+        def finalize_first(grant, packet, _renew, _stop=None):
+            self.assertEqual(grant.packet_digest, packet.packet_digest)
+            if grant.lease.task_id != old.lease.task_id:
+                sent.send(grant)
+                kill(getpid(), SIGTERM)
+                return
+            service = restarted.worker.service
+            service.commit_execution_proposal(
+                grant.lease, packet_digest=packet.packet_digest, sequence=1, event_type="run.failed",
+                payload={"failure_class": "validation", "diagnostic": "test provider completed a validation failure"},
+                actor=WORKER, idempotency_key="1" * 64,
+            )
+            finalizer = FactoryService(service.store, snapshot_broker=TrustedSnapshotBroker())
+            terminal = finalizer.finalize_execution(
+                grant.lease, packet_digest=packet.packet_digest, actor=WORKER, idempotency_key="2" * 64,
+            )
+            self.assertEqual(terminal.m4_status, "needs_human")
+            sent.send(grant)
+
+        restarted = start(finalize_first, max_steps=2)
+        child = context.Process(target=lambda: worker_cli(['run-worker'], worker_process=restarted))
+        child.start()
+        sent.close()
+        try:
+            self.assertTrue(received.poll(15), 'replacement worker did not dispatch the recovered task')
+            new = received.recv()
+            self.assertTrue(received.poll(15), 'replacement worker did not dispatch the next task')
+            independent = received.recv()
+            child.join(15)
+            self.assertEqual(child.exitcode, 0)
+            with self.assertRaises(EOFError):
+                received.recv()
+        finally:
+            received.close()
+            if child.is_alive():
+                child.kill()
+                child.join()
+        self.assertEqual(new.lease.task_id, old.lease.task_id)
+        self.assertGreater(new.lease.fence, old.lease.fence)
+        with psycopg.connect(DATABASE_URL) as connection:
+            stage = connection.execute(
+                "SELECT stage FROM factory.execution_manifests WHERE run_id=%s", (old.lease.run_id,),
+            ).fetchone()[0]
+        self.assertEqual(stage, "orphaned")
+        self.assertNotEqual(new.lease.run_id, old.lease.run_id)
+        with self.assertRaises(FenceError):
+            restarted.worker.service.advance_execution(
+                old.lease, packet_digest=old.packet_digest, stage=ExecutionStage.RUNNING, actor=WORKER,
+            )
+        self.assertEqual(independent.lease.task_id, tasks[2].task_id)
+
+    def regular_dispatch(self, *, check: str):
+        """One task through the regular dispatch: local writer, public admission, trusted brokers."""
+        import hashlib
+        from pathlib import Path
+        import shutil
+        import subprocess
+        import sys
+        import tempfile
+
+        import psycopg
+        from fastapi.testclient import TestClient
+        from getzilla_factory.api import Authenticator, create_app
+        from getzilla_factory.launcher import (
+            LocalWriterDispatch,
+            ResultPoster,
+            WorkspaceJanitor,
+            compose_trusted_runtime,
+            load_worker_profile,
+        )
+        from getzilla_factory.worker import WORKER_SCOPES
+        from factory.tests.test_contracts import valid_intake as intake_body
+        from factory.tests.test_launcher import profile_data, write_profile
+
+        root = Path(tempfile.mkdtemp(prefix="gz-regular-dispatch-"))
+        self.addCleanup(shutil.rmtree, root, True)
+        (root / "repo" / "factory" / "src").mkdir(parents=True)
+        (root / "repo" / "factory" / "src" / "main.py").write_text("print('base')\n")
+
+        def git(*arguments):
+            return subprocess.run(["git", "-C", str(root / "repo"), *arguments], check=True,
+                                  capture_output=True).stdout
+
+        identity = ("-c", "user.name=test", "-c", "user.email=test@example.invalid", "-c", "commit.gpgsign=false")
+        git("init", "-q")
+        git(*identity[:2], "add", "-A")
+        git(*identity, "commit", "-q", "-m", "base")
+        head = git("rev-parse", "HEAD").decode().strip()
+        writer = [sys.executable, "-c", "from pathlib import Path; "
+                  "Path('factory/src/main.py').write_text('print(\"result\")\\n')"]
+        data = profile_data(root, writer=writer, checks=[[sys.executable, "-c", check]])
+        data["selection"]["capability_policy"]["allowed_paths"] = ["factory/src"]
+        profile = load_worker_profile(write_profile(root, data))
+        runtime = compose_trusted_runtime(attestor=self.attestor_store())
+        worker = replace(WORKER, scopes=WORKER.scopes | WORKER_SCOPES,
+                         repositories=frozenset({"owner/repository"}))
+        service = FactoryService(
+            self.store, execution_registry=profile.registry, artifact_broker=runtime.workspace,
+            artifact_attestation_store=self.attestor_store(), snapshot_broker=runtime.git,
+        )
+        payload = intake_body()
+        payload["request_id"] = "request-regular-dispatch"
+        payload["source_id"] = "worker-regular-dispatch"
+        for section in ("architecture", "governance"):
+            payload[section]["exact_head_sha"] = head
+        # The observation binds the check name, the policy epoch and the exact commit of this task.
+        payload["m0_authority"]["exact_head_sha"] = head
+        payload["m0_authority"]["observed_at"] = NOW.isoformat()
+        with psycopg.connect(DATABASE_URL) as connection:
+            connection.execute(
+                """INSERT INTO factory.m0_authority_observations
+                (observation_id,observed_at,check_name,exact_head_sha,issuer,
+                 evidence_digest,repository_id,policy_digest)
+                VALUES (%s,%s,%s,%s,%s,%s,%s,%s)""",
+                (uuid.uuid4(), NOW, payload["m0_authority"]["check_name"], head,
+                 "external-trust-ci-api", hashlib.sha256(head.encode()).hexdigest(), "owner/repository",
+                 payload["policy_digest"]),
+            )
+        task = service.intake(payload, actor=OPERATOR, now=NOW).task
+        execution = service.claim_execution(
+            owner=worker.actor_id, role=RunRole.WRITER, repositories=(task.repository_id,), lease_seconds=60,
+            selection=profile.selection, actor=worker, now=NOW,
+        )
+        self.assertIsNotNone(execution)
+        packet = service.execution_packet(execution, actor=worker)
+
+        def renew():
+            return service.heartbeat(execution.lease, actor=worker, now=NOW)
+
+        attempt = self.store.open_attempt_id(execution.lease)
+        # A generated value: the changed-file secret scan reads a literal as a committed secret.
+        bearer = "regular-dispatch-worker-" + uuid.uuid4().hex
+        with TestClient(create_app(service, Authenticator({bearer: worker}), execution_enabled=True)) as client:
+            dispatch = LocalWriterDispatch(
+                service, actor=worker, profile=profile, runtime=runtime, admit=ResultPoster(client, bearer),
+                pulse_seconds=1.0,
+                janitor=WorkspaceJanitor(profile.runtime_root, runtime.workspace, repository=profile.repository_root),
+            )
+            dispatch(execution, packet, renew)
+        return dispatch, packet, root, execution.lease, attempt
+
+    def stage_of(self, run_id):
+        import psycopg
+        with psycopg.connect(DATABASE_URL) as connection:
+            return connection.execute(
+                "SELECT stage FROM factory.execution_manifests WHERE run_id=%s", (run_id,)
+            ).fetchone()[0]
+
+    def test_regular_worker_dispatch_exposes_its_result_for_the_acceptance(self):
+        import psycopg
+
+        dispatch, packet, _root, _lease, _attempt = self.regular_dispatch(
+            check="from pathlib import Path; "
+                  "assert Path('factory/src/main.py').read_text() == 'print(\"result\")\\n'",
+        )
+        # The task has no current run after the finalize: the result of the last run stays readable by the
+        # runtime role, with the requirements that the acceptance covers.
+        results = self.runtime_store().task_results(packet.task_id)
+        self.assertEqual([(item["fence"], item["terminal_stage"]) for item in results], [(1, "completed")])
+        self.assertRegex(results[0]["workspace_result_digest"], r"^[0-9a-f]{64}$")
+        self.assertEqual(results[0]["acceptance_ids"], list(packet.acceptance_ids))
+        self.assertEqual(results[0]["exact_head_sha"], dispatch.outcome.result_head_sha)
+        with psycopg.connect(DATABASE_URL) as connection:
+            evidence = connection.execute(
+                "SELECT factory.workflow_prerequisite_evidence_v1(%s,%s,%s,%s,%s)",
+                (packet.task_id, packet.repository_id, "d" * 64, packet.authority.spec_digest,
+                 packet.authority.exact_head_sha),
+            ).fetchone()[0]
+        # The history of a finished task stays readable: the released event holds the closed set of fields.
+        reader = replace(OPERATOR, scopes=OPERATOR.scopes | {"task:read"})
+        token = uuid.uuid4().hex
+        with TestClient(create_app(self.service, Authenticator({token: reader}))) as client:
+            events = client.get(f"/v1/tasks/{packet.task_id}/events?limit=100",
+                                headers={"Authorization": f"Bearer {token}"})
+        self.assertEqual(events.status_code, 200, events.text)
+        released = [event["metadata"] for event in events.json()["items"] if event["action"] == "released"]
+        self.assertEqual(released, [{"target": "ready_for_human"}])
+        # A finished result without a verdict is stale evidence, never an acceptance.
+        self.assertEqual(evidence, {"stale": True})
+
+    def test_regular_worker_dispatch_completes_a_run_through_the_trusted_brokers(self):
+        import subprocess
+        dispatch, packet, root, lease, attempt = self.regular_dispatch(
+            check="from pathlib import Path; "
+                  "assert Path('factory/src/main.py').read_text() == 'print(\"result\")\\n'",
+        )
+        self.assertIsNone(dispatch.last_error)
+        self.assertEqual(dispatch.outcome.status, "completed")
+        self.assertNotEqual(dispatch.outcome.result_head_sha, packet.authority.exact_head_sha)
+        self.assertEqual(self.stage_of(packet.run_id), "completed")
+        handle = WorkspaceHandle(packet.task_id, packet.run_id, packet.workspace_handle)
+        self.assertFalse(dispatch.janitor.run_directory(handle).exists())
+        repository = root / "repo"
+
+        def git(*arguments):
+            return subprocess.run(["git", "-C", str(repository), *arguments], check=True,
+                                  capture_output=True, text=True).stdout.strip()
+
+        self.assertEqual(git("worktree", "list", "--porcelain").count("worktree "), 1)
+        # The worktree is gone; the ref keeps the result commit through a prune.
+        ref = dispatch.outcome.anchored_ref
+        self.assertTrue(ref.startswith("refs/getzilla-factory/results/"))
+        self.assertEqual(git("rev-parse", "--verify", ref), dispatch.outcome.result_head_sha)
+        git("gc", "-q", "--prune=now")
+        self.assertEqual(git("cat-file", "-t", dispatch.outcome.result_head_sha), "commit")
+        stored = self.store.result_envelope(packet.repository_id, packet.task_id, dispatch.outcome.envelope_digest)
+        self.assertEqual((stored.outcome, stored.source_operation), ("allow", "local_writer"))
+        # The store binds the envelope to the lease of the run: its packet digest and its open attempt.
+        self.assertEqual((stored.packet_digest, stored.attempt_id), (lease.packet_digest, attempt))
+        # A finished run holds no lease: the attempt of the run can no longer be read under it.
+        with self.assertRaises(FenceError):
+            self.store.open_attempt_id(lease)
+        self.assertNotEqual(stored.packet_digest, packet.packet_digest)
+        self.assertEqual(json.loads(stored.sanitized_payload)["packet_digest"], packet.packet_digest)
+
+    def test_regular_worker_dispatch_reports_a_failed_check_and_ends_the_run(self):
+        dispatch, packet, root, lease, attempt = self.regular_dispatch(check="raise SystemExit(3)")
+        self.assertIsNone(dispatch.last_error)
+        self.assertEqual(dispatch.outcome.status, "rejected")
+        self.assertEqual(self.stage_of(packet.run_id), "failed")
+        handle = WorkspaceHandle(packet.task_id, packet.run_id, packet.workspace_handle)
+        self.assertFalse(dispatch.janitor.run_directory(handle).exists())
+
     def submit(self, source: str):
         payload = valid_intake()
         payload["request_id"] = (
@@ -778,6 +1325,31 @@ class ExecutionPersistencePostgresTests(unittest.TestCase):
         )
         self.assertIsNotNone(execution)
         return task, execution
+
+    def test_worker_reads_exact_durable_packet_only_under_its_live_fence(self):
+        import psycopg
+
+        _task, execution = self.claim_execution("worker-packet-read", capabilities=["notes"])
+        service = FactoryService(self.runtime_store())
+        with psycopg.connect(DATABASE_URL) as connection, connection.cursor() as cursor:
+            cursor.execute(
+                "SELECT body FROM factory.execution_packets WHERE run_id=%s",
+                (execution.lease.run_id,),
+            )
+            (body,) = cursor.fetchone()
+        self.assertEqual(service.execution_packet(execution, actor=WORKER).to_dict(), body)
+        with self.assertRaises(FenceError):
+            service.execution_packet(replace(execution, packet_digest="0" * 64), actor=WORKER)
+        with self.assertRaises(AuthorizationError):
+            service.execution_packet(execution, actor=OPERATOR)
+        with psycopg.connect(DATABASE_URL) as connection, connection.cursor() as cursor:
+            cursor.execute(
+                "UPDATE factory.runs SET lease_expires_at=clock_timestamp()-interval '1 second' "
+                "WHERE run_id=%s",
+                (execution.lease.run_id,),
+            )
+        with self.assertRaises(FenceError):
+            service.execution_packet(execution, actor=WORKER)
 
     @staticmethod
     def proposal_body(execution, sequence, event_type, inner):
@@ -3196,6 +3768,92 @@ class ExecutionPersistencePostgresTests(unittest.TestCase):
                 (run_id,),
             )
             return cursor.fetchone()[0]
+
+    def test_sql_canonical_json_matches_python_for_nested_priced_usage_keys(self):
+        import psycopg
+
+        payload = {
+            "usage": [{
+                "cached_input_usd_micros_per_million": 250_000,
+                "cache_write_usd_micros_per_million": 500_000,
+                "cached_input_tokens": 3,
+                "cache_write_tokens": 5,
+                "é": "café",
+                "z": {},
+                "A": [],
+            }],
+        }
+        with psycopg.connect(DATABASE_URL) as connection:
+            row = connection.execute(
+                "SELECT factory.execution_canonical_json(%s::jsonb)",
+                (json.dumps(payload),),
+            ).fetchone()
+        self.assertEqual(row[0].encode("utf-8"), canonical_json(payload))
+
+    def test_completed_finalize_accepts_v2_usage_with_both_cache_components(self):
+        import psycopg
+
+        _task, execution = self.claim_execution(
+            "finalize-priced-usage", capabilities=["structured_output", "usage"]
+        )
+        table = PriceTableV1(1, 1_000_000, 2_000_000, 3_000_000, 250_000, 500_000)
+        usage = self.service.commit_execution_proposal(
+            execution.lease,
+            packet_digest=execution.packet_digest,
+            sequence=1,
+            event_type="usage.reported",
+            payload={
+                "provider_call_id": "finalize-v2-call",
+                "price_table": table.to_dict(),
+                "price_table_digest": price_table_digest(table),
+                "input_tokens": 10,
+                "output_tokens": 4,
+                "reasoning_tokens": 2,
+                "cached_input_tokens": 3,
+                "cache_write_tokens": 5,
+                "output_bytes": 20,
+            },
+            actor=WORKER,
+            protocol_version=PROTOCOL_VERSION_V2,
+        )
+        self.assertEqual((usage.total_tokens, usage.cost_usd_micros), (24, 26))
+        self.service.commit_execution_proposal(
+            execution.lease,
+            packet_digest=execution.packet_digest,
+            sequence=2,
+            event_type="run.completed",
+            payload={"summary": "complete"},
+            actor=WORKER,
+        )
+        for stage in (ExecutionStage.RUNNING, ExecutionStage.COLLECTING):
+            self.service.advance_execution(
+                execution.lease, packet_digest=execution.packet_digest, stage=stage, actor=WORKER,
+            )
+        finalizer = FactoryService(self.store, snapshot_broker=TrustedSnapshotBroker())
+        with psycopg.connect(DATABASE_URL) as connection:
+            connection.execute(
+                "UPDATE factory.usage_observations SET cached_input_tokens=5, cache_write_tokens=3 "
+                "WHERE run_id=%s",
+                (execution.lease.run_id,),
+            )
+        with self.assertRaises(StoreError):
+            finalizer.finalize_execution(
+                execution.lease, packet_digest=execution.packet_digest, actor=WORKER,
+            )
+        with psycopg.connect(DATABASE_URL) as connection:
+            connection.execute(
+                "UPDATE factory.usage_observations SET cached_input_tokens=3, cache_write_tokens=5 "
+                "WHERE run_id=%s",
+                (execution.lease.run_id,),
+            )
+        result = finalizer.finalize_execution(
+            execution.lease, packet_digest=execution.packet_digest, actor=WORKER,
+        )
+        self.assertEqual(result.m4_status, "ready_for_human")
+        self.assertEqual(
+            result.usage_evidence_digest,
+            workspace_evidence_digest("usage", [usage.idempotency_key]),
+        )
 
     def test_completed_finalize_requires_exact_authoritative_usage_pair(self):
         import psycopg
@@ -6196,10 +6854,10 @@ class FreshClusterArtifactAttestorMigrationTests(unittest.TestCase):
             )
 
         migrations = discover_migrations()
-        if (len(migrations) != 31 or
-                [item.version for item in migrations] != list(range(1, 32)) or
+        if (len(migrations) != 34 or
+                [item.version for item in migrations] != list(range(1, 35)) or
                 migrations[14].name != "015_execution_canonical_persistence.sql"):
-            raise AssertionError("fresh-cluster test requires the complete current migration history 001..031")
+            raise AssertionError("fresh-cluster test requires the complete current migration history 001..034")
         with psycopg.connect(FRESH_CLUSTER_DATABASE_URL) as connection:
             with connection.cursor() as cursor:
                 cursor.execute("SELECT to_regnamespace('factory'),to_regrole('factory_artifact_attestor')")
@@ -6268,7 +6926,7 @@ class FreshClusterArtifactAttestorMigrationTests(unittest.TestCase):
             [(item.version, item.name) for item in migrations[14:-1]],
         )
         prefix = migrator.status()
-        self.assertEqual(prefix[-1].version, 30)
+        self.assertEqual(prefix[-1].version, migrations[-2].version)
         self.assertEqual(migrator.apply(), (migrations[-1],))
         self.assertEqual(migrator.status()[:-1], prefix)
         self.assertEqual(migrator.apply(), ())

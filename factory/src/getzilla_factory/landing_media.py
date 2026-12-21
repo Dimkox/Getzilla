@@ -136,17 +136,24 @@ def _run_pdf_worker(payload: bytes, worker: Path, worker_digest: str,
 
 def extract_pdf_text(payload: bytes) -> str:
     output = _run_pdf_worker(payload, PDF_WORKER, PDF_DECODER_DIGEST)
-    document = strict_json_object(output, maximum=131_072)
+    try:
+        document = strict_json_object(output, maximum=131_072)
+    except (ValueError, RecursionError):
+        raise LandingMediaError("pdf_decoder_protocol") from None
     if set(document) == {"schema_version", "error"} and document["schema_version"] == 1:
         reason = document["error"]
-        if reason in _PDF_WORKER_ERRORS:
+        if type(reason) is str and reason in _PDF_WORKER_ERRORS:
             raise LandingMediaError(reason)
     if set(document) != {"schema_version", "text"} or document["schema_version"] != 1:
         raise LandingMediaError("pdf_decoder_protocol")
     text = document["text"]
     if not isinstance(text, str):
         raise LandingMediaError("pdf_decoder_protocol")
-    return normalize_landing_text("text", text.encode("utf-8"))
+    try:
+        encoded_text = text.encode("utf-8")
+    except UnicodeError:
+        raise LandingMediaError("pdf_decoder_protocol") from None
+    return normalize_landing_text("text", encoded_text)
 
 
 def extract_pdf_pages(payload: bytes, *, absolute_deadline: float | None = None) -> tuple[str, ...]:

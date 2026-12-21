@@ -34,6 +34,18 @@ _DEFAULT_COMMAND_TIMEOUT_SECONDS = 300
 _FULL_SUITE_TIMEOUT_SECONDS = 720
 
 
+def _suite_timeout() -> int | None:
+    """Full live suite budget: 720 s unless the operator sets GETZILLA_TEST_TIMEOUT.
+
+    The override uses the Core test parser (whole seconds or "unlimited"); the
+    owning live cell keeps its own bounded deadline either way.
+    """
+    from getzilla.python_test_runner import TIMEOUT_VARIABLE, core_test_timeout
+    if os.environ.get(TIMEOUT_VARIABLE) is None:
+        return _FULL_SUITE_TIMEOUT_SECONDS
+    return core_test_timeout()
+
+
 class _CleanupError(RuntimeError):
     def __init__(self, failures: list[tuple[str, BaseException]]) -> None:
         super().__init__("disposable verification cleanup failed")
@@ -130,7 +142,7 @@ def _run(
     command: list[str],
     *,
     environment: dict[str, str] | None = None,
-    timeout: int = _DEFAULT_COMMAND_TIMEOUT_SECONDS,
+    timeout: int | None = _DEFAULT_COMMAND_TIMEOUT_SECONDS,
 ) -> None:
     subprocess.run(command, check=True, env=environment, timeout=timeout)
 
@@ -242,7 +254,7 @@ def _live_main() -> int:
               '--container-name-env', 'FACTORY_FRESH_POSTGRES_CONTAINER',
               '--container-id-env', 'FACTORY_FRESH_POSTGRES_CONTAINER_ID'], environment=environment)
         phase = 'suite'
-        _run([*uv, str(ROOT/'factory/tests/run_live_suite.py')], environment=environment, timeout=_FULL_SUITE_TIMEOUT_SECONDS)
+        _run([*uv, str(ROOT/'factory/tests/run_live_suite.py')], environment=environment, timeout=_suite_timeout())
         phase = 'restart'
         _internal_endpoint(owner, primary_db, network)
         _run([*uv, str(ROOT/'factory/tests/postgres_restart_probe.py')], environment=environment)
@@ -357,7 +369,7 @@ def main() -> int:
                 "factory/tests/run_live_suite.py",
             ],
             environment=environment,
-            timeout=_FULL_SUITE_TIMEOUT_SECONDS,
+            timeout=_suite_timeout(),
         )
         phase = "container-revalidate"
         if not _binding_matches(

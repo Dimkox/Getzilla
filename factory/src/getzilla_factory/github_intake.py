@@ -1,0 +1,446 @@
+"""Poll GitHub issues and hand their plans to trusted Factory intake."""
+
+import json
+import os
+import re
+import sqlite3
+import stat
+from contextlib import closing
+from collections.abc import Callable, Mapping
+from dataclasses import dataclass, replace
+from datetime import datetime
+from pathlib import Path
+from threading import Event
+from typing import Any
+
+from .contracts import ACCEPTANCE_ID, TaskIntakeV1, canonical_digest
+from .github_transport import GitHubPollError, IssueReader
+from .models import Actor
+from .planner import PlanNode, PlannerError, build_dag
+from .service import FactoryService, _GITHUB_ADMISSION_CONTEXT
+
+
+_REPOSITORY = re.compile(r"[A-Za-z0-9][A-Za-z0-9-]{0,38}/[A-Za-z0-9_.-]{1,100}")
+_TOKEN = re.compile(r"[A-Za-z0-9_-]+")
+_PAGE_SIZE = 100
+_MAX_PAGES = 10
+_OWNER = "dimkox"
+_OWNER_ID = 4_751_099
+_GITHUB_TIME = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z")
+
+
+class IssueRejected(RuntimeError):
+    """The trusted preparer or intake declined this issue alone."""
+
+
+def _is_owner(account: object) -> bool:
+    if not isinstance(account, dict):
+        return False
+    login = account.get("login")
+    return account.get("id") == _OWNER_ID and isinstance(login, str) and login.lower() == _OWNER
+
+
+def _github_time(value: object) -> str:
+    if isinstance(value, str) and _GITHUB_TIME.fullmatch(value):
+        try:
+            datetime.fromisoformat(value)
+        except ValueError:
+            pass
+        else:
+            return value
+    raise IssueRejected("invalid GitHub timestamp")
+
+
+@dataclass(frozen=True)
+class _LabelEvent:
+    id: int
+    created_at: str
+    action: str
+    by_owner: bool
+
+
+@dataclass(frozen=True)
+class GitHubIssueProjection:
+    repository: str
+    number: int
+    source_digest: str
+    plan: PlanNode
+    body: str = ""
+    owner_label: tuple[int, str] | None = None
+
+
+@dataclass(frozen=True)
+class GitHubPollResult:
+    submitted: int
+    skipped: int
+
+
+def _project(repository: str, issue: object) -> GitHubIssueProjection | None:
+    if (not isinstance(issue, dict) or "pull_request" in issue
+            or issue.get("state") != "open" or not _is_owner(issue.get("user"))):
+        return None
+    number, title, body, labels = (issue.get(key) for key in ("number", "title", "body", "labels"))
+    if (
+        type(number) is not int or not 1 <= number <= 2**63 - 1
+        or not isinstance(title, str) or not title
+        or not isinstance(body, str)
+        or not isinstance(labels, list)
+        or any(not isinstance(label, dict) or not isinstance(label.get("name"), str) for label in labels)
+    ):
+        return None
+    return project_content(repository, number, title, body, labels)
+
+
+def project_content(repository, number, title, body, labels):
+    try:
+        [plan] = build_dag({"number": number, "title": title, "body": body, "labels": labels})
+    except PlannerError:
+        return None
+    if not all(ACCEPTANCE_ID.fullmatch(item) for item in plan.acceptance):
+        return None
+    if any(
+        "\\" in path or ":" in path or any(part in {"", ".", ".."} for part in path.split("/"))
+        for path in plan.files
+    ):
+        return None
+    digest = canonical_digest({"repository": repository, "number": number, "title": title, "body": body})
+    return GitHubIssueProjection(repository, number, digest, plan, body)
+
+
+def _check_state_parent(path: Path) -> None:
+    if not path.is_absolute() or path.parent.resolve(strict=True) != path.parent:
+        raise ValueError("admission state must have a canonical private parent")
+    parent = path.parent.stat()
+    if (not stat.S_ISDIR(parent.st_mode) or parent.st_uid != os.geteuid()
+            or parent.st_mode & 0o077):
+        raise ValueError("admission state parent must be private and operator-owned")
+
+
+_SCHEMA = """
+    CREATE TABLE issue_admission (
+        repository TEXT NOT NULL, number INTEGER NOT NULL,
+        event_id INTEGER NOT NULL, labeled_at TEXT NOT NULL, digest TEXT NOT NULL,
+        context TEXT,
+        PRIMARY KEY (repository, number)
+    )
+"""
+
+
+def initialize_admission_state(path: Path) -> None:
+    """Provision one new ledger explicitly. Runtime never recreates missing state."""
+    _check_state_parent(path)
+    descriptor = os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY | os.O_NOFOLLOW, 0o600)
+    os.close(descriptor)
+    with closing(_connect_admission_state(path)) as db, db:
+        db.execute(_SCHEMA)
+
+
+def _connect_admission_state(path: Path, *, readonly=False) -> sqlite3.Connection:
+    _check_state_parent(path)
+    info = path.lstat()
+    if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.geteuid()
+            or stat.S_IMODE(info.st_mode) != 0o600 or info.st_nlink != 1):
+        raise ValueError("admission state must be a private operator-owned file")
+    return sqlite3.connect(path.as_uri() + ("?mode=ro" if readonly else "?mode=rw"), uri=True)
+
+
+def _open_admission_state(path: Path, *, readonly=False) -> sqlite3.Connection:
+    db = _connect_admission_state(path, readonly=readonly)
+    try:
+        rows = db.execute("SELECT sql FROM sqlite_master WHERE sql IS NOT NULL").fetchall()
+        if len(rows) != 1 or rows[0][0].split() != _SCHEMA.split():
+            raise ValueError("invalid admission schema")
+        return db
+    except BaseException:
+        db.close()
+        raise
+
+
+def owner_label(records) -> _LabelEvent:
+    events = {}
+    for record in records:
+        if not isinstance(record, dict):
+            raise IssueRejected("invalid event record")
+        action = record.get("event")
+        if action not in ("labeled", "unlabeled"):
+            continue
+        label = record.get("label")
+        if not isinstance(label, dict) or not isinstance(label.get("name"), str):
+            raise IssueRejected("invalid label event")
+        if label["name"].lower() != "factory":
+            continue
+        event_id = record.get("id")
+        if type(event_id) is not int or not 1 <= event_id <= 2**63 - 1:
+            raise IssueRejected("invalid label identity")
+        event = _LabelEvent(event_id, _github_time(record.get("created_at")), action,
+                            _is_owner(record.get("actor")))
+        if event_id in events and events[event_id] != event:
+            raise IssueRejected("inconsistent label event")
+        events[event_id] = event
+    if not events:
+        raise IssueRejected("factory label has no history")
+    latest = max(events.values(), key=lambda event: event.created_at)
+    if sum(event.created_at == latest.created_at for event in events.values()) != 1:
+        raise IssueRejected("ambiguous factory label order")
+    if latest.action != "labeled" or not latest.by_owner:
+        raise IssueRejected("factory label not applied by owner")
+    return latest
+
+
+def packet_envelope(projection, context):
+    return dict(packet_version=2, title=projection.plan.title, body=projection.body, context=context)
+
+
+class GitHubIssuePoller:
+    """Read one bounded snapshot of open Factory issues per poll.
+
+    The caller supplies an in-process admission preparer. It must build trusted
+    Factory handoffs for the exact projection. Issue content supplies only the
+    source and plan. FactoryService still checks the actor and intake authority.
+    All instances for this feed must share one durable, private admission state.
+    """
+
+    def __init__(
+        self, repository: str, token: str | None = None, *,
+        admission_state: Path, transport, packet_only=False,
+    ):
+        if not _REPOSITORY.fullmatch(repository) or repository.rsplit("/", 1)[1] in {".", ".."}:
+            raise ValueError("invalid GitHub repository")
+        self._repository = repository.lower()
+        self.packet_only = packet_only
+        self.packet_base = None
+        self.before_delivery = None
+        headers = {"Accept": "application/vnd.github+json", "Accept-Encoding": "identity"}
+        if token is not None:
+            if not _TOKEN.fullmatch(token):
+                raise ValueError("invalid GitHub token")
+            headers["Authorization"] = f"Bearer {token}"
+        with closing(_open_admission_state(admission_state)) as db:
+            db.execute("SELECT event_id, labeled_at, digest, context FROM issue_admission LIMIT 0")
+        self._state = admission_state
+        self._client = IssueReader(headers, transport)
+        self.progress = GitHubPollResult(0, 0)
+
+    @property
+    def repository(self) -> str:
+        return self._repository
+
+    @property
+    def anonymous_public(self) -> bool:
+        return type(self._client) is IssueReader and self._client.anonymous_public
+
+    def __enter__(self) -> "GitHubIssuePoller":
+        return self
+
+    def __exit__(self, *_exc: object) -> None:
+        self._client.close()
+
+    def _get_json(self, suffix: str, params: dict | None = None) -> object:
+        url = f"https://api.github.com/repos/{self._repository}/issues{suffix}"
+        return self._client.get_json(url, params)
+
+    def _pages(self, suffix: str = "", **filters):
+        for number in range(1, _MAX_PAGES + 1):
+            items = self._get_json(suffix, {**filters, "per_page": _PAGE_SIZE, "page": number})
+            if not isinstance(items, list) or len(items) > _PAGE_SIZE:
+                raise GitHubPollError("github_poll_invalid_page")
+            yield from items
+            if len(items) < _PAGE_SIZE:
+                return
+        raise GitHubPollError("github_poll_page_limit")
+
+    def _label(self, projection: GitHubIssueProjection) -> _LabelEvent:
+        return owner_label(self._pages(f"/{projection.number}/events"))
+
+    def _pin(self, projection, owner_label, updated_at, build_intake, prepare_context=None):
+        key = (projection.repository, projection.number)
+        with closing(_open_admission_state(self._state)) as db, db:
+            db.execute("BEGIN IMMEDIATE")
+            prior = db.execute(
+                "SELECT event_id, labeled_at, digest, context FROM issue_admission WHERE repository=? AND number=?", key
+            ).fetchone()
+            if prior is not None:
+                event_id, labeled_at, digest, context = prior
+                if owner_label.id == event_id and owner_label.created_at == labeled_at:
+                    if projection.source_digest != digest:
+                        raise IssueRejected("issue changed after admission")
+                    if (prepare_context is None) != (context is None):
+                        raise IssueRejected("admission context mode changed")
+                    saved = json.loads(context) if context is not None else None
+                    if self.packet_only:
+                        from .packet_scope import historical_pin
+                        try:
+                            if historical_pin(saved, projection, self.packet_base):
+                                return None
+                        except (ValueError, KeyError, TypeError) as exc:
+                            raise IssueRejected("invalid historical packet") from exc
+                        if prepare_context is None or canonical_digest(saved) != canonical_digest(
+                                packet_envelope(projection, prepare_context(projection))):
+                            raise IssueRejected("packet context changed")
+                        saved = saved["context"]
+                    return build_intake(saved)
+                if self.packet_only or owner_label.id == event_id or owner_label.created_at <= labeled_at:
+                    raise IssueRejected("factory label is older than admitted revision")
+            if updated_at > owner_label.created_at:
+                raise IssueRejected("issue updated after owner label")
+            context = None
+            if prepare_context is not None:
+                context = dict(prepare_context(projection))
+                if "m0_authority" in context:
+                    raise IssueRejected("admission context contains M0 authority")
+            intake = build_intake(context)
+            if self.packet_only:
+                context = packet_envelope(projection, context)
+            # Commit before the Factory write so retries use the same context.
+            db.execute(
+                """INSERT INTO issue_admission VALUES (?, ?, ?, ?, ?, ?)
+                   ON CONFLICT(repository, number) DO UPDATE SET
+                   event_id=excluded.event_id, labeled_at=excluded.labeled_at, digest=excluded.digest,
+                   context=excluded.context""",
+                (*key, owner_label.id, owner_label.created_at, projection.source_digest,
+                 json.dumps(context, allow_nan=False) if context is not None else None),
+            )
+            return intake
+
+    def _deliver(
+        self, service: FactoryService, intake: TaskIntakeV1, actor: Actor, now: datetime,
+        projection: GitHubIssueProjection, owner_label: _LabelEvent,
+    ) -> None:
+        # Serialize writes across pollers that share the same admission state.
+        # If a newer owner label superseded the pin, the earlier write cannot follow it.
+        with closing(_open_admission_state(self._state)) as db, db:
+            db.execute("BEGIN IMMEDIATE")
+            pin = db.execute(
+                "SELECT event_id, labeled_at, digest, context FROM issue_admission WHERE repository=? AND number=?",
+                (projection.repository, projection.number),
+            ).fetchone()
+            if not pin or pin[:3] != (owner_label.id, owner_label.created_at, projection.source_digest):
+                raise IssueRejected("issue admission changed concurrently")
+            if self.packet_only:
+                body = intake.to_dict()
+                expected = {key: body[key] for key in _GITHUB_ADMISSION_CONTEXT}
+                if not pin[3] or canonical_digest(json.loads(pin[3])) != canonical_digest(
+                        packet_envelope(projection, expected)):
+                    raise IssueRejected("packet context changed concurrently")
+                self.before_delivery(intake, projection)
+            service.intake(intake, actor=actor, now=now)
+
+    def _poll(self) -> tuple[dict[int, GitHubIssueProjection], int]:
+        projections: dict[int, GitHubIssueProjection] = {}
+        skipped = 0
+        self.progress = GitHubPollResult(0, 0)
+        for item in self._pages(state="open", labels="factory", sort="created", direction="asc"):
+            projection = _project(self._repository, item)
+            if self.packet_only and projection is not None:
+                from .packet_scope import checks
+                try:
+                    checks(projection.plan)
+                except ValueError:
+                    projection = None
+            if projection is None or projection.number in projections:
+                skipped += 1
+                self.progress = GitHubPollResult(0, skipped)
+            else:
+                projections[projection.number] = projection
+        return projections, skipped
+
+    def _submit(
+        self,
+        service: FactoryService,
+        actor: Actor,
+        now: datetime,
+        prepare: Callable[[GitHubIssueProjection], Mapping[str, Any]],
+        projections: dict[int, GitHubIssueProjection],
+        skipped: int,
+        observe: Callable[[GitHubPollResult | str], None] | None = None,
+        complete_context: Callable[[Mapping[str, Any]], Mapping[str, Any]] | None = None,
+    ) -> GitHubPollResult:
+        submitted = 0
+        for projection in projections.values():
+            try:
+                owner_label = self._label(projection)
+                current = self._get_json(f"/{projection.number}")
+                if _project(self._repository, current) != projection:
+                    raise IssueRejected("issue changed during scan")
+                updated_at = _github_time(current.get("updated_at"))
+                if self._label(projection) != owner_label:
+                    raise IssueRejected("factory label changed during scan")
+                if self.packet_only:
+                    projection = replace(projection, owner_label=(owner_label.id, owner_label.created_at))
+
+                def build_intake(context):
+                    payload = dict(complete_context(context) if complete_context else prepare(projection))
+                    payload.update(
+                        source_type="github_issue_projection",
+                        source_id=f"{projection.repository}/issues/{projection.number}",
+                        source_digest=projection.source_digest,
+                        acceptance_ids=sorted(set(projection.plan.acceptance)),
+                    )
+                    payload.pop("request_id", None)
+                    payload["request_id"] = "github-" + canonical_digest(payload)
+                    intake = TaskIntakeV1.from_dict(payload, now=now)
+                    if self.packet_only:
+                        from .packet_scope import check_admission_size
+                        try:
+                            check_admission_size(projection, intake)
+                        except ValueError as exc:
+                            raise IssueRejected("unsupported packet scope") from exc
+                    return intake
+
+                intake = self._pin(
+                    projection, owner_label, updated_at, build_intake,
+                    prepare_context=prepare if complete_context else None,
+                )
+                if intake is None:
+                    skipped += 1
+                    self.progress = GitHubPollResult(submitted, skipped)
+                    continue
+                self._deliver(service, intake, actor, now, projection, owner_label)
+            except (IssueRejected, GitHubPollError):
+                if observe is not None:
+                    observe("github_poll_issue_rejected")
+                skipped += 1
+            else:
+                submitted += 1
+            self.progress = GitHubPollResult(submitted, skipped)
+        return self.progress
+
+    def poll_into(
+        self,
+        service: FactoryService,
+        *,
+        actor: Actor,
+        now: datetime,
+        prepare: Callable[[GitHubIssueProjection], Mapping[str, Any]],
+    ) -> GitHubPollResult:
+        """Submit through the regular intake path. Repeat safely after interruption."""
+        projections, skipped = self._poll()
+        return self._submit(service, actor, now, prepare, projections, skipped)
+
+    def run(
+        self,
+        service: FactoryService,
+        *,
+        actor: Actor,
+        prepare: Callable[[GitHubIssueProjection], Mapping[str, Any]],
+        observe: Callable[[GitHubPollResult | str], None],
+        clock: Callable[[], datetime],
+        stop: Event,
+        interval_seconds: int,
+        complete_context: Callable[[Mapping[str, Any]], Mapping[str, Any]] | None = None,
+    ) -> None:
+        """Run until stopped. Observe read errors as safe codes and retry next interval."""
+        if type(interval_seconds) is not int or not 1 <= interval_seconds <= 86400:
+            raise ValueError("invalid GitHub poll interval")
+        while not stop.is_set():
+            now = clock()
+            try:
+                projections, skipped = self._poll()
+            except GitHubPollError as exc:
+                observe(str(exc))
+            else:
+                if stop.is_set():
+                    return
+                observe(self._submit(service, actor, now, prepare, projections, skipped, observe, complete_context))
+            if stop.wait(interval_seconds):
+                return

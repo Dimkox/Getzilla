@@ -1,5 +1,6 @@
 """Tiny held image component data; no registry, daemon or executable images."""
 
+from contextlib import contextmanager
 import hashlib
 import sys
 from pathlib import Path
@@ -28,16 +29,20 @@ class ImageComponentTests(unittest.TestCase):
 
         return security_oci
 
-    def observe(self, layers):
+    @contextmanager
+    def held_observation(self, layers):
         from getzilla import security_image_licenses as license_api
 
         api = self.api()
         inv, cat = self.image(layers)
         with api.import_layouts(cat, inv, self.profile, self.stage) as images:
-            result = license_api.observe_components(images[0])
+            yield license_api.observe_components(images[0])
+
+    def observe(self, layers):
+        with self.held_observation(layers) as result:
             return result.document()
 
-    def debian(self):
+    def debian(self, copyright_body=COPY):
         return [
             (
                 "var/lib/dpkg/status",
@@ -45,8 +50,31 @@ class ImageComponentTests(unittest.TestCase):
             ),
             ("var/lib/dpkg/info/tiny.list", b"/usr/bin/tiny\n/usr/share/doc/tiny/copyright\n"),
             ("usr/bin/tiny", b"\x7fELFtiny"),
-            ("usr/share/doc/tiny/copyright", COPY),
+            ("usr/share/doc/tiny/copyright", copyright_body),
         ]
+
+    def test_job_preserves_streamed_components_and_proof_limits_without_redecode(self):
+        from unittest.mock import patch
+        from getzilla import security_image_licenses as licenses
+
+        a = self.api()
+        rows = self.debian()
+        rows.append(("usr/bin/old", b"removed"))
+        inv, cat = self.image([rows, [("usr/bin/.wh.old", b""), ("usr/share/doc/tiny/copyright", COPY)]])
+        with a.import_layouts(cat, inv, self.profile, self.stage) as images:
+            expected = licenses.observe_components(images[0]).document()
+        budget = a._Budget(self.profile)
+        with a._entry_job(budget), a.import_layouts(cat, inv, self.profile, self.stage, _budget=budget) as images:
+            with patch.object(a, "_decoded_layer", side_effect=AssertionError("second inflation")):
+                self.assertEqual(licenses.observe_components(images[0]).document(), expected)
+                files = a.observe_final_files(images[0], licenses._retain)
+                self.assertNotIn("usr/bin/old", files)
+                self.assertNotIn("body", files["usr/bin/tiny"])
+                self.assertTrue(files["usr/bin/tiny"]["elf"])
+                budget._component_proof_bytes = 512 * 1024 * 1024
+                with self.assertRaisesRegex(a.OCIError, "package proof"):
+                    a.observe_final_files(images[0], licenses._retain)
+        self.assertFalse(budget._layer_facts)
 
     def test_actual_dpkg_component_hash_and_complete_terms(self):
         value = self.observe([self.debian()])
@@ -64,6 +92,96 @@ class ImageComponentTests(unittest.TestCase):
         value = self.observe([rows])
         self.assertFalse(value["complete"])
         self.assertIn("license-term-unproved", {x["code"] for x in value["unresolved"]})
+
+    def test_libpq5_dep5_heading_keeps_postgresql_declaration_unproved(self):
+        # First ten lines of Debian libpq5 15.20-0+deb12u1 copyright.
+        raw = (
+            b"Format: https://www.debian.org/doc/packaging-manuals/copyright-format/1.0/\n"
+            b"Upstream-Name: PostgreSQL\n"
+            b"Source: https://www.postgresql.org/ftp/source/\n\n"
+            b"### PostgreSQL copyrights ###\n\n"
+            b"Files: *\n"
+            b"Copyright: Portions Copyright (c) 1996-2019, PostgreSQL Global Development Group\n"
+            b"           Portions Copyright (c) 1994, The Regents of the University of California\n"
+            b"License: PostgreSQL\n"
+        )
+        value = self.observe([self.debian(raw)])
+        component = value["components"][0]
+        self.assertEqual(component["raw_license_declarations"][0]["License"], "PostgreSQL")
+        self.assertIsNone(component["expression"])
+        self.assertEqual([gap["code"] for gap in value["unresolved"]], ["license-term-unproved"])
+
+    def test_commented_dep5_projects_terms_from_original_proof(self):
+        from getzilla import security_image_licenses as license_api
+
+        raw = (
+            b"Upstream-Name: Example\n# License: Other\nFormat: 1.0\n \t\n"
+            b"Files: *\nCopyright: Example # inline\n # continued\n"
+            b"License: MIT\n# See /usr/share/common-licenses/MISSING\n" + COPY.split(b"License: MIT\n", 1)[1]
+        ).replace(b"\n", b"\r\n")
+        with self.held_observation([self.debian(raw)]) as result:
+            document, proofs, projected, material = license_api._family_projection(result)
+        path = "usr/share/doc/tiny/copyright"
+        self.assertEqual(proofs[path], raw)
+        declaration = document["components"][0]["raw_license_declarations"][0]
+        self.assertEqual(declaration["Copyright"], "Example # inline\n# continued")
+        self.assertEqual(projected["components"][0]["expression"], "MIT")
+        self.assertEqual(list(material.values()), [MIT.rstrip(b"\n")])
+        self.assertTrue(projected["term_sources"])
+        for source in projected["term_sources"]:
+            self.assertEqual(source["field_index"], 1)
+            self.assertEqual(source["source"]["sha256"], hashlib.sha256(raw).hexdigest())
+
+    def test_leading_blank_lines_do_not_hide_dep5(self):
+        for prefix in (b"\n", b" \t\r\n"):
+            raw = prefix + COPY
+            with self.subTest(prefix=prefix, valid=True):
+                with self.held_observation([self.debian(raw)]) as result:
+                    component = result.document()["components"][0]
+                    self.assertEqual(component["expression"], "MIT")
+                    proof = component["license_paths"][0]
+                    self.assertEqual(result.proof_files()[proof["path"]], raw)
+                    self.assertEqual(proof["sha256"], hashlib.sha256(raw).hexdigest())
+            with self.subTest(prefix=prefix, valid=False):
+                with self.assertRaisesRegex(self.api().OCIError, "Malformed component metadata"):
+                    self.observe([self.debian(raw + b"broken field\n")])
+
+    def test_unstructured_copyright_keeps_exact_bytes_without_license_credit(self):
+        for prefix in (
+            b"Comment: prose about Format: copyright-format\n\n",
+            b"# Format: copyright-format\n\n",
+            b"Comment: Example\n Format: copyright-format\n\n",
+            b"Title: Example\r\n \t\r\n",
+            b"\n \t\r\nTitle: Example\n\n",
+            b"Legacy copyright-format \xff\n\n",
+        ):
+            with self.subTest(prefix=prefix):
+                raw = prefix + COPY
+                with self.held_observation([self.debian(raw)]) as result:
+                    value = result.document()
+                    component = value["components"][0]
+                    self.assertFalse(value["complete"])
+                    self.assertEqual([gap["code"] for gap in value["unresolved"]], ["dpkg-legacy-license-scope"])
+                    self.assertIsNone(component["expression"])
+                    self.assertEqual(component["raw_license_declarations"], [])
+                    (proof,) = component["license_paths"]
+                    self.assertIn(proof, component["evidence"])
+                    self.assertEqual(proof["path"], "usr/share/doc/tiny/copyright")
+                    self.assertEqual(proof["bytes"], len(raw))
+                    self.assertEqual(proof["sha256"], hashlib.sha256(raw).hexdigest())
+                    self.assertEqual(result.proof_files()[proof["path"]], raw)
+
+    def test_malformed_dep5_field_still_refused(self):
+        with self.assertRaisesRegex(self.api().OCIError, "Malformed component metadata"):
+            self.observe([self.debian(b"Format: 1.0\n# comment\n\nFiles: *\nbroken field\n")])
+
+    def test_dpkg_status_still_rejects_comments_and_malformed_fields(self):
+        for line in (b"# comment", b"broken field"):
+            with self.subTest(line=line):
+                rows = self.debian()
+                rows[0] = (rows[0][0], line + b"\n" + rows[0][1])
+                with self.assertRaisesRegex(self.api().OCIError, "Malformed component metadata"):
+                    self.observe([rows])
 
     def test_removed_software_is_not_historical_component(self):
         value = self.observe([self.debian(), [("usr/bin/.wh.tiny", b"")]])
@@ -197,7 +315,7 @@ class ImageComponentTests(unittest.TestCase):
                         item.mode = mode
                     archive.addfile(item, None if isinstance(mode, str) else io.BytesIO(body))
             raw = buffer.getvalue()
-            descriptors.append(self.blob(gzip.compress(raw), LAYER))
+            descriptors.append(self.blob(gzip.compress(raw, mtime=0), LAYER))
             diffs.append("sha256:" + hashlib.sha256(raw).hexdigest())
         config = self.blob(dict(os="linux", architecture="amd64", rootfs=dict(type="layers", diff_ids=diffs)), CONFIG)
         manifest = self.blob(dict(schemaVersion=2, mediaType=MANIFEST, config=config, layers=descriptors), MANIFEST)
@@ -344,6 +462,35 @@ class ImageComponentTests(unittest.TestCase):
             final = a.observe_final_files(images[0], lambda p: True)
             self.assertEqual(final["usr/share/doc/tiny/copyright"].get("body"), MIT)
             self.assertEqual(final["usr/share/doc/tiny/copyright"]["sha256"], hashlib.sha256(MIT).hexdigest())
+
+    def test_job_replays_hardlink_against_current_lower_layer(self):
+        from getzilla import security_image_licenses as licenses
+
+        a = self.api()
+        target, link = "usr/share/common-licenses/MIT", "usr/share/doc/tiny/copyright"
+        budget = a._Budget(self.profile)
+        with a._entry_job(budget):
+            for body in (b"first", b"second"):
+                inv, cat = self.linked_image([[(target, body, 0o644)], [(link, target, "hardlink")],
+                                              [(target, b"later", 0o644)]])
+                with a.import_layouts(cat, inv, self.profile, self.stage, _budget=budget) as images:
+                    final = a.observe_final_files(images[0], licenses._retain)
+                    self.assertEqual(final[link]["body"], body)
+                    self.assertEqual(final[target]["body"], b"later")
+            self.assertEqual(budget.totals["entries"], 4)
+
+    def test_job_proof_cache_exhaustion_never_authorizes_incomplete_evidence(self):
+        from getzilla import security_image_licenses as licenses
+
+        a = self.api()
+        inv, cat = self.image([[("LICENSE", b"owned")]])
+        budget = a._Budget(self.profile)
+        with a._entry_job(budget):
+            budget._job.proof_bytes = 512 * 1024 * 1024
+            with a.import_layouts(cat, inv, self.profile, self.stage, _budget=budget) as images:
+                self.assertEqual(budget._job.proof_bytes, 512 * 1024 * 1024)
+                with self.assertRaisesRegex(a.OCIError, "proof unavailable"):
+                    a.observe_final_files(images[0], licenses._retain)
 
     def test_retained_proof_bytes_are_actual_and_expire_with_live_context(self):
         from getzilla import security_image_licenses as license_api

@@ -4,11 +4,15 @@ from __future__ import annotations
 import copy
 import hashlib
 import json
+import os
 import re
-from pathlib import Path, PurePosixPath
+import stat
+from pathlib import Path
+from pathlib import PurePosixPath
 from typing import Any
 
 from . import state
+from .workflow_storage import RUNTIME_CHANGES
 
 MAX_QUESTIONS = 32
 MAX_OPERATIONS = 128
@@ -25,6 +29,96 @@ def _digest(value: Any) -> str:
 
 def _identifier(value: Any) -> bool:
     return isinstance(value, str) and _ID.fullmatch(value) is not None
+
+
+INSTRUCTIONS_VERSION = 1
+INSTRUCTIONS_DIRECTORY = '.getzilla/runtime/instructions'
+# With a selected package the records are package evidence; the local evidence export already carries them.
+INSTRUCTIONS_NAME = 'analysis-instructions.md'
+_MARKDOWN = re.compile(r'\A# analysis-instructions\n\n```json\n(.*)\n```\n\Z', re.DOTALL)
+MAX_INSTRUCTIONS = 32
+MAX_ITEM_BYTES = 8192  # the scope queue item limit (continuity.MAX_ITEM_BYTES)
+MAX_DOCUMENT_BYTES = 65536
+
+
+def route_instruction_path(root: Path, route: dict[str, Any]) -> Path:
+    return root / INSTRUCTIONS_DIRECTORY / f"{route['route_id']}.json"
+
+
+def instruction_path(root: Path, route: dict[str, Any]) -> Path:
+    """Where the records of this route are read now: the selected package, else the route's own file."""
+    from .workflow_storage import valid_package_path
+    change_id = route.get('change_id')
+    if change_id:
+        selected = state.get_active_change(root) or {}
+        if (selected.get('change_id') == change_id and valid_package_path(selected.get('path'), change_id)
+                and selected['path'] == f'{RUNTIME_CHANGES}/{change_id}'):
+            return root / selected['path'] / 'evidence' / INSTRUCTIONS_NAME
+    return route_instruction_path(root, route)
+
+
+def encode_instructions(document: dict[str, Any], path: Path) -> bytes:
+    body = json.dumps(document, sort_keys=True).encode('utf-8')
+    if path.name != INSTRUCTIONS_NAME:
+        return body
+    return b'# analysis-instructions\n\n```json\n' + body + b'\n```\n'
+
+
+def decode_instructions(raw: bytes, path: Path) -> Any:
+    body = raw
+    if path.name == INSTRUCTIONS_NAME:
+        match = _MARKDOWN.match(raw.decode('utf-8'))
+        if match is None:
+            raise ValueError('instruction records are corrupted')
+        body = match[1].encode('utf-8')
+    return json.loads(body.decode('utf-8'))
+
+
+def validate_instructions(document: Any, route: dict[str, Any], path: Path) -> list[dict[str, Any]]:
+    """Recorded in-scope owner instructions: closed digest records, never the text.
+
+    The document belongs to exactly one route and authority epoch. Event ids are shared with the scope queue.
+    """
+    context = route['context']
+    if (not isinstance(document, dict)
+            or set(document) != {'version', 'route_id', 'authority_epoch', 'change_id', 'instructions'}
+            or type(document['version']) is not int or document['version'] != INSTRUCTIONS_VERSION
+            or document['route_id'] != route['route_id'] or document['authority_epoch'] != route['authority_epoch']
+            or document['change_id'] != (route.get('change_id') if path.name == INSTRUCTIONS_NAME else None)):
+        raise ValueError('instruction records do not belong to the active route')
+    records, keys = document['instructions'], {'id', 'digest', 'bytes', 'at', 'event_id', 'acknowledged_in_scope'}
+    if (not isinstance(records, list) or len(records) > MAX_INSTRUCTIONS or any(
+            not isinstance(i, dict) or set(i) != keys or not _identifier(i['id']) or not isinstance(i['digest'], str) or
+            _HEX.fullmatch(i['digest']) is None or type(i['bytes']) is not int or not 1 <= i['bytes'] <= MAX_ITEM_BYTES or
+            not isinstance(i['at'], str) or i['event_id'] is not None and not _identifier(i['event_id']) or
+            i['acknowledged_in_scope'] is not True for i in records)):
+        raise ValueError('invalid instruction records')
+    queue = [*context['pending'], *(context['last_ack'] or {}).get('acknowledged', []), *([context['rejected']] if context['rejected'] else [])]
+    events = [i['event_id'] for i in (*records, *queue) if i['event_id'] is not None]
+    if any(len({i[k] for i in records}) != len(records) for k in ('id', 'digest')) or len(set(events)) != len(events):
+        raise ValueError('duplicate instruction identity')
+    return records
+
+
+def read_instructions(root: Path, route: dict[str, Any], *, path: Path | None = None) -> list[dict[str, Any]]:
+    """Read the route's instruction records; a missing file is an empty record, a damaged one is a refusal."""
+    path = path or instruction_path(root, route)
+    try:
+        descriptor = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | getattr(os, 'O_CLOEXEC', 0))
+    except FileNotFoundError:
+        return []
+    except OSError as exc:
+        raise ValueError('instruction records are unreadable') from exc
+    with os.fdopen(descriptor, 'rb') as stream:
+        info = os.fstat(stream.fileno())
+        raw = stream.read(MAX_DOCUMENT_BYTES + 1)
+    if not stat.S_ISREG(info.st_mode) or len(raw) > MAX_DOCUMENT_BYTES:
+        raise ValueError('instruction records are unreadable')
+    try:
+        document = decode_instructions(raw, path)
+    except (UnicodeDecodeError, ValueError) as exc:
+        raise ValueError('instruction records are corrupted') from exc
+    return validate_instructions(document, route, path)
 
 
 def _text(value: Any, maximum: int = 4096) -> bool:
@@ -186,8 +280,25 @@ def _write_scope_status(root: Path, route: dict, *, requirement_ids: tuple[str, 
     for region in _pending_regions(route):
         if requirement_ids is not None and region['targets'] and not set(requirement_ids) & set(region['targets']):
             continue
-        gaps.append('scope_sync_required: ' + region['id'] + ': synchronize the amendment and ask the human about unresolved meaning before affected implementation')
+        gaps.append('scope_sync_required: ' + region['id'] + ': ' + _scope_sync_action(route, region['id']))
     return gaps, active_ids
+
+
+def _scope_sync_action(route: dict, region_id: str) -> str:
+    """Name the queued input and the action; ask the human only while a question targets it."""
+    questions = (route.get('intent_state') or {}).get('questions', [])
+    if any(region_id in question['targets'] and question['answer'] is None for question in questions):
+        return 'synchronize the amendment and ask the human about unresolved meaning before affected implementation'
+    context = route.get('context') or {}
+    rejected = context.get('rejected') or {}
+    if rejected.get('id') == region_id:
+        return (f"input not admitted ({rejected['reason']}, {rejected['bytes']} bytes, at {rejected['at']}); "
+                'resupply it as exact safe file bytes or resolve it with --ack-scope; no question for the human is open')
+    item = next((entry for entry in context.get('pending', []) if entry['id'] == region_id), None)
+    source = f"{item['bytes']} bytes at {item['at']}" + (f", event {item['event_id']}" if item['event_id'] else '') if item else 'unknown source'
+    return (f'owner input ({source}) is queued as a scope amendment that is not acknowledged yet; '
+            'synchronize it into the typed package and acknowledge it with getzilla_route.py --ack-scope '
+            'before affected implementation; no question for the human is open')
 
 
 def write_scope_gaps(root: Path, route: dict, *, requirement_ids: tuple[str, ...] | None = None) -> list[str]:

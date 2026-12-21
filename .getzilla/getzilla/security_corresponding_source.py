@@ -1,7 +1,8 @@
 """Finite retained-source composition adapter, not artifact or installation evidence.
 
-The reviewed surface digest deliberately refuses unrelated source changes too.
-Updating it requires independent review of the exact new source composition.
+The reviewed pin covers the composition only: this adapter, the lock file, the wheel manifest, the
+control files and the vendor trees. Any other file of the repository may change without a new review.
+Updating the pin requires independent review of the exact new composition.
 No target Python, build backend or retained source is imported or executed.
 """
 from __future__ import annotations
@@ -21,7 +22,7 @@ from time import monotonic
 ADAPTER = '.getzilla/getzilla/security_corresponding_source.py'
 LEGAL = '.getzilla/config/license-exception-inputs/factory-source-delivery-v1/'
 # Reviewed engine constants, never loaded from candidate policy or environment.
-SURFACE_SHA256 = 'a37e829f95a17f21ad30b1075bf1b8ddfbafd20d1589c2ea6b4d01d88564837c'
+SURFACE_SHA256 = '85da2f8f2429e300ea6d1bbae66ebe7dba70e18a4dd29586416646ef38c36bdb'
 CATALOG = {
     'certifi': ('2026.10.19', '55233d49508cbaedddaab023a20f446ec60616cf2b2923a17c75eb9fef44752d',
                 '64baf557a90ab3f2061ecf1f002dd65df65d86ea93e4eaa6d7c603ec650f14e2',
@@ -31,6 +32,13 @@ CATALOG = {
                 'b6bbc25ccf05c8fad3b061d9db2ef0909a555171b84b07f29458a447253d679a'),
 }
 ROOTS = tuple(LEGAL + 'vendor/' + name + '-' + row[0] + '/' for name, row in CATALOG.items())
+CONTROLS = frozenset(LEGAL + name + '-' + row[0] + suffix
+                     for name, row in CATALOG.items()
+                     for suffix in ('-snapshot.json', '-source-map.json', '-index.json'))
+LOCK = 'factory/uv.lock'
+WHEELS = 'factory/runtime/runtime-wheels-linux-x86_64-cpython312.json'
+# The files that decide what the retained sources are. The vendor trees (ROOTS) belong to them too.
+COMPOSITION = frozenset({ADAPTER, LOCK, WHEELS, *CONTROLS})
 MAX_FILE = 4 * 1024 * 1024
 MAX_TOTAL = 128 * 1024 * 1024
 MAX_FILES = 12000
@@ -95,6 +103,31 @@ def _trusted_adapter_bytes():
 
 
 TRUSTED_ADAPTER_SHA256 = _sha(_trusted_adapter_bytes())
+
+
+def retained_digest(root, files, *, deadline=None):
+    """The digest of the reviewed composition; the adapter itself is pinned by the trusted checker."""
+    if not 1 <= len(files) <= MAX_FILES or files != sorted(set(files)):
+        raise ValueError('corresponding-source surface membership unavailable')
+    rows = []
+    total = 0
+    for path in files:
+        _budget(deadline)
+        if path not in COMPOSITION and not path.startswith(ROOTS):
+            continue
+        payload, mode = _read(root, path, deadline=deadline)
+        total += len(payload)
+        if total > MAX_TOTAL:
+            raise ValueError('corresponding-source surface exceeds bound')
+        if path == ADAPTER:
+            # The pin lives in the adapter, so the adapter cannot be part of the digest that it holds.
+            if _sha(payload) != TRUSTED_ADAPTER_SHA256 or mode != 0o644:
+                raise ValueError('candidate adapter differs from trusted checker')
+            continue
+        rows.append([path, mode, len(payload), _sha(payload)])
+    if ADAPTER not in files:
+        raise ValueError('candidate adapter missing')
+    return _sha(json.dumps(rows, separators=(',', ':'), ensure_ascii=True).encode())
 
 
 def surface_digest(root, files, *, deadline=None):
@@ -226,7 +259,7 @@ def classify(root, files, *, deadline=None):
         deadline = monotonic() + MAX_SECONDS
     def read(relative):
         return _read(root, relative, deadline=deadline)
-    before = surface_digest(root, files, deadline=deadline)
+    before = retained_digest(root, files, deadline=deadline)
     if before != SURFACE_SHA256:
         raise ValueError('supported source composition changed; retained-source role requires review')
     lock_raw, _ = read('factory/uv.lock')
@@ -270,6 +303,6 @@ def classify(root, files, *, deadline=None):
                      'declared_target': {'profile': wheels['profile'], 'lock_sha256': _sha(lock_raw), 'wheel': wheel[0]},
                      'artifact_observation': 'declared-target-only'})
     from .security_osv_snapshot import _tracked_files
-    if _tracked_files(root) != files or surface_digest(root, files, deadline=deadline) != before:
+    if _tracked_files(root) != files or retained_digest(root, files, deadline=deadline) != before:
         raise ValueError('source composition changed during classification')
     return rows

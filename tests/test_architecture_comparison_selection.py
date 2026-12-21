@@ -32,7 +32,10 @@ from tests.test_architecture_model import _system, _rules
 
 class DerivedComparisonTests(unittest.TestCase):
     def setUp(self):
-        directory = tempfile.TemporaryDirectory(prefix='393-comparison-', dir=ROOT / '.getzilla/runtime')
+        # The world must live outside the checkout: a parallel worker's repository inventory
+        # walks the live tree after its git-ignored snapshot, and a fixture directory created
+        # here inside .getzilla/runtime in that gap is reported as an undeclared source.
+        directory = tempfile.TemporaryDirectory(prefix='393-comparison-')
         self.addCleanup(directory.cleanup)
         self.directory = Path(directory.name)
         self.root, self.home = self.directory / 'source', self.directory / 'home'
@@ -808,7 +811,8 @@ class OwnedPolicyProviderTests(unittest.TestCase):
     """No actual-engine policy/required-plan producer; all source ports are owned."""
     def test_changed_and_missing_provider_cannot_borrow_the_importer_hash(self):
         import getzilla
-        directory = tempfile.TemporaryDirectory(prefix='393-policy-', dir=ROOT / '.getzilla/runtime')
+        # Outside the checkout for the same reason as the comparison world above.
+        directory = tempfile.TemporaryDirectory(prefix='393-policy-')
         self.addCleanup(directory.cleanup)
         root = Path(directory.name)
         sdk = root / 'sdk'

@@ -94,11 +94,13 @@ class QwenOmniStreamDecoder:
         if not isinstance(choices, list) or len(choices) != 1 or not isinstance(choices[0], dict):
             raise LandingProviderError("executor_sse_choice")
         choice = choices[0]
+        finish_reason = choice.get("finish_reason")
         delta = choice.get("delta")
+        role = delta.get("role") if isinstance(delta, dict) else None
         if (
             type(choice.get("index")) is not int or choice["index"] != 0
-            or choice.get("finish_reason") not in {None, "stop"}
-            or not isinstance(delta, dict) or delta.get("role") not in {None, "assistant"}
+            or not isinstance(finish_reason, (str, type(None))) or finish_reason not in {None, "stop"}
+            or not isinstance(delta, dict) or not isinstance(role, (str, type(None))) or role not in {None, "assistant"}
             or delta.get("tool_calls") not in (None, []) or delta.get("function_call") is not None
             or delta.get("audio") is not None or delta.get("refusal") is not None
         ):

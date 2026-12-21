@@ -4,6 +4,7 @@ from dataclasses import dataclass
 import os
 from pathlib import Path
 import stat
+from urllib.parse import urlsplit
 
 
 class SettingsError(RuntimeError):
@@ -16,6 +17,51 @@ LANDING_PROVIDERS = frozenset(
     {"unavailable", "grok", "qwen", "grok-vision", "qwen-omni", "qwen-omni-intl", "qwen-intl",
      "openai", "anthropic", "openrouter"}
 )
+
+# Attribution of Getzilla on OpenRouter (openrouter.ai/docs/app-attribution). The headers go only to a
+# request whose URL has the host openrouter.ai. HTTP-Referer is the identifier of the app: without it
+# OpenRouter makes no app page and the usage stays out of the rankings. At most two categories are counted.
+OPENROUTER_HOST = "openrouter.ai"
+OPENROUTER_ATTRIBUTION_HEADERS = {
+    "HTTP-Referer": "https://getzilla.app",
+    "X-OpenRouter-Title": "Getzilla",
+    "X-OpenRouter-Categories": "agent-framework,workflow-automation",
+}
+
+
+def openrouter_attribution_headers(url: str) -> dict[str, str]:
+    """A new dict with the attribution headers when the URL goes to OpenRouter, else a new empty dict.
+
+    The match is exact on the host: a subdomain or a look-alike domain is another provider.
+    """
+    try:
+        host = urlsplit(url).hostname
+    except ValueError:
+        host = None
+    return dict(OPENROUTER_ATTRIBUTION_HEADERS) if host == OPENROUTER_HOST else {}
+
+
+# The names by which OpenRouter attributes a request to an app: the current ones, the legacy X-Title
+# and every X-OpenRouter-* option (categories, visibility).
+_APP_NAMES = frozenset({"http-referer", "x-title"})
+_APP_PREFIX = "x-openrouter-"
+
+
+def with_openrouter_attribution(headers: dict[str, str], url: str) -> dict[str, str]:
+    """The headers with the agreed attribution of Getzilla when the URL goes to OpenRouter.
+
+    Every other URL returns the headers as they are. The attribution of the app is not chosen by the
+    caller: every header that names an app on OpenRouter is dropped, and the agreed ones are added.
+    """
+    attribution = openrouter_attribution_headers(url)
+    if not attribution:
+        return headers
+    kept = {}
+    for name, value in headers.items():
+        lowered = name.lower()
+        if lowered not in _APP_NAMES and not lowered.startswith(_APP_PREFIX):
+            kept[name] = value
+    return {**kept, **attribution}
 
 
 def read_private_file(path: Path, maximum: int, *, single_link: bool = False) -> bytes:
@@ -47,7 +93,7 @@ def read_private_file(path: Path, maximum: int, *, single_link: bool = False) ->
                     raise SettingsError("private file parent must be owned and non-writable by others")
             descriptor = os.open(path.name, os.O_RDONLY | nofollow | close_on_exec, dir_fd=parent_descriptor)
             descriptors.append(descriptor)
-        except OSError as exc:
+        except (OSError, ValueError) as exc:
             raise SettingsError("private file cannot be opened safely") from exc
         metadata = os.fstat(descriptor)
         if (
@@ -106,6 +152,40 @@ class FactorySettings:
     result_dispatch_poll_seconds: float = 1.0
     result_dispatch_timeout_seconds: float = 5.0
     result_dispatch_processing_margin_seconds: float = 2.0
+    worker_id: str = ""
+    worker_repository: str = ""
+    worker_recovery_actor_id: str = ""
+    worker_lease_seconds: int = 300
+    worker_idle_seconds: float = 1.0
+    worker_max_steps: int = 32
+
+    def validate_worker(self) -> None:
+        """Validate the worker settings. Empty names mean that no worker is configured."""
+        for value, label in ((self.worker_id, "worker identifier"),
+                             (self.worker_recovery_actor_id, "recovery actor identifier")):
+            if not isinstance(value, str) or len(value) > 128 or any(
+                not (character.isalnum() or character in "._:-") for character in value
+            ):
+                raise SettingsError(f"invalid {label}")
+        repository = self.worker_repository
+        if not isinstance(repository, str) or len(repository) > 256 or "*" in repository or any(
+            character.isspace() for character in repository
+        ):
+            raise SettingsError("invalid worker repository")
+        # A worker without a repository is "not configured"; a partially configured worker is refused.
+        if bool(self.worker_id) != bool(self.worker_repository) or bool(self.worker_id) != bool(
+            self.worker_recovery_actor_id
+        ):
+            raise SettingsError("worker settings name the worker, its repository and its recovery actor together")
+        if type(self.worker_lease_seconds) is not int or not 30 <= self.worker_lease_seconds <= 300:
+            raise SettingsError("invalid worker lease")
+        if (
+            type(self.worker_idle_seconds) not in {int, float}
+            or not 0.05 <= self.worker_idle_seconds <= 60
+        ):
+            raise SettingsError("invalid worker idle interval")
+        if type(self.worker_max_steps) is not int or not 1 <= self.worker_max_steps <= 1024:
+            raise SettingsError("invalid worker step limit")
 
     def validate_landing(self) -> None:
         if type(self.landing_live_enabled) is not bool or self.landing_provider not in LANDING_PROVIDERS:
@@ -231,6 +311,12 @@ class FactorySettings:
             ))
         except ValueError as exc:
             raise SettingsError("invalid result dispatch numeric setting") from exc
+        try:
+            worker_lease = int(os.environ.get("FACTORY_WORKER_LEASE_SECONDS", "300"))
+            worker_idle = float(os.environ.get("FACTORY_WORKER_IDLE_SECONDS", "1"))
+            worker_max_steps = int(os.environ.get("FACTORY_WORKER_MAX_STEPS", "32"))
+        except ValueError as exc:
+            raise SettingsError("invalid worker numeric setting") from exc
         actors_file = os.environ.get("FACTORY_ACTORS_FILE", "")
         socket_path = Path(os.environ.get("FACTORY_SOCKET_PATH", "/run/getzilla-factory/control.sock"))
         if (
@@ -277,7 +363,14 @@ class FactorySettings:
             result_dispatch_poll_seconds=dispatch_poll,
             result_dispatch_timeout_seconds=dispatch_timeout,
             result_dispatch_processing_margin_seconds=dispatch_margin,
+            worker_id=os.environ.get("FACTORY_WORKER_ID", ""),
+            worker_repository=os.environ.get("FACTORY_WORKER_REPOSITORY", ""),
+            worker_recovery_actor_id=os.environ.get("FACTORY_WORKER_RECOVERY_ACTOR", ""),
+            worker_lease_seconds=worker_lease,
+            worker_idle_seconds=worker_idle,
+            worker_max_steps=worker_max_steps,
         )
         result.validate_landing()
         result.validate_result_dispatch()
+        result.validate_worker()
         return result
