@@ -842,3 +842,4 @@
 2026-12-21T11:08Z check 0 PR#1061 ffb71e3b98786e3558b2bf88ea379d833e9c4f0a no step: chain waits linux-tests+claude; fitline 661/442; main red=sec-exp
 2026-12-21T11:15Z merged 0 #1054 Factory PR #1061 MERGED 7c2af41d 2026-12-21T11:15:22Z; issue closed, label factory removed
 2026-12-21T11:19Z issue 0 #1062 semantic_repair: an unhashable prior digest value escapes plan_repair as a bare TypeError
+2026-12-21T11:19Z review 0 PR#728 2a135d159cf75279579422fc05d609576235a493
