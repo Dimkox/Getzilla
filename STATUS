@@ -860,3 +860,4 @@
 2026-12-21T12:00Z fit 0 PR#728 669424bf fitness_status fail | risk green -> red | triggers ['new_queue'] | required_scopes ['architecture']; queue work 4097>4096 continuity.py; repeat fail -> split pe
 2026-12-21T12:00Z merge 0 PR#728 669424bf4448eb13a2ac5852bf80d9e1470ab797 merged main 7c2af41d, resolved 5 conflicts, workflow.py kept main (verdict 12008), tests 61+14 green
 2026-12-21T12:06Z park 0 #805,#728,#605,#661,#442 parked per GZDEV-400 12014; issues #1063-#1067; branches left
+2026-12-21T12:21Z refused 0 #1055->#1068 RED check 0 cannot fail when fix and test share one test-module (implementation empty, base not restored); closed 1055, defect 1068; row42 unblocked, row43 #1056 next
