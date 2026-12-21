@@ -822,3 +822,4 @@
 2026-12-21T10:19Z report 0 cde9b463ece367408a853f6d4f55cc92cb81a70d #1051 PR#1059 merged+released 10:08Z; GZDEV-258 comment 11997; queue 6/6 rows 38-46 chained
 2026-12-21T10:19Z intake 1 #1045 hand start 10:19Z {"rejected": 0, "skipped": 3, "submitted": 0}
 2026-12-21T10:22Z label 0 #1047 factory issue from backlog (unhashable protocol_version value at the event stream parser boundary)
+2026-12-21T10:22Z intake 1 #1047 hand start 10:22Z {"rejected": 0, "skipped": 3, "submitted": 0}
