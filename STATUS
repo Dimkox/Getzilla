@@ -825,3 +825,4 @@
 2026-12-21T10:22Z intake 1 #1047 hand start 10:22Z {"rejected": 0, "skipped": 3, "submitted": 0}
 2026-12-21T10:23Z deploy 0 internal reviews switched to free OpenRouter models (one request, no agent loop; models glm-5.3 -> nemotron-3.5-super-vl -> flint-v1.1; luna backup zcgzreviewluna.sh.bak-202
 2026-12-21T10:25Z label 0 #1048 factory issue from backlog (a bare FileNotFoundError of tree_digest when a listed entry vanishes before its lstat)
+2026-12-21T10:25Z intake 1 #1048 hand start 10:25Z {"rejected": 0, "skipped": 3, "submitted": 0}
