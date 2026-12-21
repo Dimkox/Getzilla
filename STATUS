@@ -812,3 +812,5 @@
 2026-12-21T09:17Z issue 0 #1058 landing_renderer: an unhashable repair code escapes the render repair-code gate as a bare TypeError
 2026-12-21T09:18Z arm 0 #1058 row45 armed (zc-row45 waits row44 marker); issue #1058 no label, queue 6/6
 2026-12-21T09:22Z intake 0 #1051 hand start 09:22Z {"rejected": 0, "skipped": 3, "submitted": 1}
+2026-12-21T09:38Z pr 0 PR#1059 a38bd27b Factory by issue #1051: Factory by issue #1051: brokers: an unhashable role value escapes ProposalBroker note acceptance as a bare TypeError
+2026-12-21T09:38Z review 0 PR#1059 a38bd27b6f0665fbb34f1da7a6cdd003e7d48efc
