@@ -823,3 +823,4 @@
 2026-12-21T10:19Z intake 1 #1045 hand start 10:19Z {"rejected": 0, "skipped": 3, "submitted": 0}
 2026-12-21T10:22Z label 0 #1047 factory issue from backlog (unhashable protocol_version value at the event stream parser boundary)
 2026-12-21T10:22Z intake 1 #1047 hand start 10:22Z {"rejected": 0, "skipped": 3, "submitted": 0}
+2026-12-21T10:23Z deploy 0 internal reviews switched to free OpenRouter models (one request, no agent loop; models glm-5.3 -> nemotron-3.5-super-vl -> flint-v1.1; luna backup zcgzreviewluna.sh.bak-202
