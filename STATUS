@@ -926,3 +926,6 @@
 2026-12-21T21:21Z check 1 PR#1072 T22 tests/test_optional_mcp.py:448: AssertionError: ExecutionError not raised
 2026-12-21T21:24Z fit 0 PR#1076 5f66f5fd 12048: 7 tests and fitness pass; official current checksum present
 2026-12-21T21:24Z review 0 PR#1076 5f66f5fdd17282baecec5fad19c1a443508f6d9c
+2026-12-21T21:43Z verdict 0 PR#1076 5f66f5fdd17282baecec5fad19c1a443508f6d9c GZDEV-265/12058
+2026-12-21T21:43Z check 1 PR#1076 Linux x64 upgrade 024.log; Windows and clean install pass
+2026-12-21T21:43Z check 1 PR#1074 architecture drift: contract_choices.py unowned; Linux and Windows fail
