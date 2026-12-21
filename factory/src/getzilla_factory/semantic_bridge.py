@@ -165,7 +165,7 @@ class SemanticValidationInputsV1(_BridgeContract):
             allow_empty=False,
         )
         risk = data["risk_level"]
-        if risk not in RISK_LEVELS - {"none"}:
+        if not isinstance(risk, str) or risk not in RISK_LEVELS - {"none"}:
             raise ContractError("risk_level")
         return cls(
             1,
