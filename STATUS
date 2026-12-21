@@ -749,3 +749,4 @@
 2026-12-21T01:34Z backlog 0 10a59c362d9c51a565dc74fe00aa9e9dd8bb244e ready/semantic-repair-unhashable-prior-digest: RED+GREEN+PROJECTION OK
 2026-12-21T01:51Z rerun 0 10a59c362d9c51a565dc74fe00aa9e9dd8bb244e security-expanded 4/4 image-producer refusal; ask D added to c11969
 2026-12-21T01:57Z check 0 10a59c362d9c51a565dc74fe00aa9e9dd8bb244e sec-exp informational; only econ blocks release; c11971; 06Z retry cancelled
+2026-12-21T02:07Z label 0 #1047 factory issue from backlog (unhashable protocol_version value at the event stream parser boundary)
