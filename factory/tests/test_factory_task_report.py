@@ -82,6 +82,20 @@ class FactoryTaskReportTests(unittest.TestCase):
         write.assert_not_called()
         self.assertNotIn("/private/", str(stderr.mock_calls))
 
+    def test_report_state_directory_is_distinct_from_publication(self):
+        root = ROOT / "factory" / "runtime"
+
+        def state_directory(unit):
+            config = (root / f"getzilla-factory-{unit}.service.in").read_text(encoding="utf-8")
+            return next(line.partition("=")[2] for line in config.splitlines()
+                        if line.startswith("StateDirectory="))
+
+        report_dir = state_directory("report")
+        self.assertNotIn(report_dir, {state_directory("publish-export"),
+                                      state_directory("publish-select")})
+        self.assertEqual(report_dir, "getzilla-factory-report")
+        self.assertEqual(report.REPORT, Path("/var/lib") / report_dir / "report.json")
+
     def test_timer_and_service_keep_reads_local(self):
         root = ROOT / "factory" / "runtime"
         service = (root / "getzilla-factory-report.service.in").read_text(encoding="utf-8")

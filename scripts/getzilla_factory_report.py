@@ -15,7 +15,7 @@ if __name__ == "__main__":
 from getzilla_factory.packet_client import REFUSAL_CODES, valid_response_model
 from scripts.getzilla_factory_intake import lab_transaction
 
-REPORT = Path("/var/lib/getzilla-factory-publish/report.json")
+REPORT = Path("/var/lib/getzilla-factory-report/report.json")
 LIMIT = 20
 PROCESS_CODES = frozenset({"packet_process_timeout", "packet_process_failed"})
 ATTEMPT_CODES = frozenset({"validation", "worker_lost", "orphaned_projection"})
