@@ -783,3 +783,4 @@
 2026-12-21T06:45Z intake 1 # hand start 06:45Z no result line in the journal
 2026-12-21T06:47Z check 0 10a59c362d9c51a565dc74fe00aa9e9dd8bb244e line 06:45Z=runner error (script w/o args); intake sync refused main_changed
 2026-12-21T06:59Z arm 0 #1048 row40 re-armed after burned row35 (waits row39 marker); 6/6
+2026-12-21T07:08Z check 0 10a59c362d9c51a565dc74fe00aa9e9dd8bb244e Claude silent ~6.5h; econ ask open; no new CI/PR; row36 burns ~08:42Z
