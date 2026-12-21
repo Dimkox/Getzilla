@@ -835,3 +835,4 @@
 2026-12-21T10:52Z review 0 PR#745 fce9ad172392bef62ee379a7e493f4e52713b54a
 2026-12-21T10:52Z fit 0 PR#745 fce9ad17 fitness_status pass | risk green -> green | triggers [] | required_scopes []; verdict waits Claude on the exact SHA; green linux+windows required
 2026-12-21T10:53Z review 0 PR#805 b03c210f40c34dc3135864dc5c42827fa1135961
+2026-12-21T10:53Z fit 0 PR#805 b03c210f fitness_status fail | risk green -> red | triggers ['new_framework', 'new_network_client'] | required_scopes ['architecture', 'security']; verdict waits Claude 
