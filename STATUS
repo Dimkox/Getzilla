@@ -745,3 +745,4 @@
 2026-12-21T00:47Z check 0 10a59c362d9c51a565dc74fe00aa9e9dd8bb244e Claude silent ~30m (c11829/c11969); release 3/3 econ reruns 2/2; rows 33-37 wait
 2026-12-21T01:04Z backlog 0 10a59c362d9c51a565dc74fe00aa9e9dd8bb244e ready/adapters-trusted-profile-unhashable-role: RED+GREEN+PROJECTION OK
 2026-12-21T01:13Z backlog 0 10a59c362d9c51a565dc74fe00aa9e9dd8bb244e ready/fpf-snapshot-unhashable-selection-id: RED+GREEN+PROJECTION OK
+2026-12-21T01:22Z backlog 0 10a59c362d9c51a565dc74fe00aa9e9dd8bb244e ready/landing-renderer-unhashable-repair-code: RED+GREEN+PROJECTION OK
