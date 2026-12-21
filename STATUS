@@ -867,3 +867,4 @@
 2026-12-21T12:27Z review 0 PR#745 fce9ad172392bef62ee379a7e493f4e52713b54a
 2026-12-21T12:27Z check 0 PR#745 fce9ad17 linux green on rerun (was unstable), windows green; fitness pass 10:52Z; ready for the verdict per 12014
 2026-12-21T12:35Z deploy 0 cd13591587637b0fe04ee7c328c356b705e66267 claw released on main after PR #745 (GZDEV-258 11552 items 1-4) release of main after automerge PR 745, security-expanded push-run f
+2026-12-21T12:35Z relfix 0 cd13591587637b0fe04ee7c328c356b705e66267 unit zc-relfix43: release after automerge 745, then intake retry #1056
