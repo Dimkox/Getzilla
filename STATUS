@@ -786,3 +786,5 @@
 2026-12-21T07:08Z check 0 10a59c362d9c51a565dc74fe00aa9e9dd8bb244e Claude silent ~6.5h; econ ask open; no new CI/PR; row36 burns ~08:42Z
 2026-12-21T07:19Z check 0 10a59c362d9c51a565dc74fe00aa9e9dd8bb244e Claude silent ~7h; econ ask open; linux fail = 2 econ tests; row36 burns ~08:42Z
 2026-12-21T07:26Z check 0 10a59c362d9c51a565dc74fe00aa9e9dd8bb244e Claude silent ~7.2h; econ ask open; no new CI/PR; row36 burns ~08:42Z
+2026-12-21T07:45Z rerun 0 10a59c362d9c51a565dc74fe00aa9e9dd8bb244e 3rd rerun of econ job linux-core-tests (2) of run 50693673893, beyond 2/2 by owner c11980
+2026-12-21T07:45Z arm 0 10a59c362d9c51a565dc74fe00aa9e9dd8bb244e zc-relfix41 unit: release main, then intake retry 1050; row36 waits its PR
