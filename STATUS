@@ -922,3 +922,5 @@
 2026-12-21T21:05Z proxy 0 108eb25c1fe8595299288eff5f23a3f9c488777b restart 12053; local health 403; ledger inode unchanged
 2026-12-21T21:14Z worker 1 108eb25c1fe8595299288eff5f23a3f9c488777b 21:08Z packet-unavailable after proxy restart; #1071 unconfirmed
 2026-12-21T21:14Z check 1 PR#1072 d2f6518a windows passed; Linux failed T22 and native installers
+2026-12-21T21:21Z ask 1 PR#1072 test_T22_actual_scope_saturation_has_two_owned_attempts_and_no_wait_queue
+2026-12-21T21:21Z check 1 PR#1072 T22 tests/test_optional_mcp.py:448: AssertionError: ExecutionError not raised
