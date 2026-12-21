@@ -85,5 +85,15 @@ class AdapterTests(unittest.TestCase):
             registry.resolve(selected, role="writer")
 
 
+class TrustedProfileRoleValueTests(unittest.TestCase):
+    def test_unhashable_allowed_role_yields_invalid_profile_refusal(self):
+        with self.assertRaisesRegex(ExecutionContractError, "invalid_trusted_profile"):
+            TrustedExecutionProfile(
+                AdapterTests.selection(),
+                CodexAdapter.conformance,
+                (["writer"],),
+            )
+
+
 if __name__ == "__main__":
     unittest.main()
