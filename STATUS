@@ -854,3 +854,4 @@
 2026-12-21T11:44Z intake 0 #1055 hand start 11:44Z {"rejected": 0, "skipped": 3, "submitted": 1}
 2026-12-21T11:56Z review 0 PR#661 ace02142b0fec9639f08c4e8b14ba280aff1d6a8
 2026-12-21T11:56Z fit 0 PR#661 ace02142 fitness_status fail | risk green -> red | triggers ['new_queue'] | required_scopes ['architecture', 'data']; verdict waits Claude on the exact SHA; green linux+
+2026-12-21T11:56Z review 0 PR#442 bda6fa391890bc6f1781b2ffc949fc4db0fbc2f8
