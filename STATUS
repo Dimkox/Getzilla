@@ -906,3 +906,6 @@
 2026-12-21T20:28Z review 0 PR#1075 1d877e35c0481ccc32c6ff1e4e33a2342b68d594
 2026-12-21T20:30Z test 0 PR#1 5d7ac29a qwen-model-rotator 9 pass; repository has no architecture model
 2026-12-21T20:30Z review 0 PR#1 5d7ac29afbfb8aa4be5b2998f299ff217679fc97 qwen-model-rotator
+2026-12-21T20:42Z merged 0 PR#1 a22f1988800070c1f60d12bee13054f4323bab7d qwen-model-rotator; GZDEV-265/12041
+2026-12-21T20:42Z ask 1 PR#1072 test_every_source_entrypoint_disables_cache_before_project_imports
+2026-12-21T20:42Z check 1 PR#1072 test_installed_factory_controls_use_only_their_payload: report import
