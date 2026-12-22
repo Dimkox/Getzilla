@@ -61,6 +61,22 @@ class LocalWriterTests(unittest.TestCase):
         runner.confine.command.return_value = ()
         return runner
 
+    def test_packet_retry_deadline_is_the_parent_writer_deadline(self):
+        import time
+        from dataclasses import replace
+        from getzilla_factory.packet_client import CLIENT
+
+        packet = replace(self.packet, provider=replace(self.packet.provider, adapter_id=CLIENT))
+        runner = self.packet_runner()
+        self.writer.write_text("raise SystemExit(1)\n", encoding="utf-8")
+        before = time.monotonic()
+        result = runner.run(packet, "Return 42")
+        after = time.monotonic()
+        task = json.loads((result.report.parent / "task.json").read_text())
+        self.assertIn("deadline_monotonic", task)
+        self.assertGreaterEqual(task["deadline_monotonic"], before + packet.limits.wall_seconds)
+        self.assertLessEqual(task["deadline_monotonic"], after + packet.limits.wall_seconds)
+
     def test_packet_writer_failure_detail_and_replay(self):
         from unittest.mock import patch
 

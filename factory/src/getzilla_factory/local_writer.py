@@ -462,8 +462,12 @@ class LocalWriter:
             self._git(self.repository, 'worktree', 'add', '--detach', str(workspace), expected)
             (run / 'home').mkdir(mode=0o700)
             task = run / 'task.json'
-            self._save(task, {'packet': packet.to_dict(), 'prompt': prompt,
-                              'parent_results': list(parent_results)})
+            task_input = {'packet': packet.to_dict(), 'prompt': prompt,
+                          'parent_results': list(parent_results)}
+            if packet.provider.adapter_id == PACKET_CLIENT:
+                # The child uses the same monotonic clock and cannot extend the parent deadline.
+                task_input['deadline_monotonic'] = deadline
+            self._save(task, task_input)
             with task.open('rb') as source:
                 invocation = self._process(self.command, workspace, run, 'writer', packet, deadline, stop, source)
             checks = []
