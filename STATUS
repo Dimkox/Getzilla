@@ -964,3 +964,4 @@
 2026-12-22T09:27Z check 0 PR#1072 d2f6518a Linux and Windows success; arm64 first retry passed
 2026-12-22T09:27Z merged 0 PR#1072 1f9cea5995bc335c100d9cad13bf44be9eb57634 auto 09:25:40Z
 2026-12-22T09:27Z prepare 0 1f9cea5995bc335c100d9cad13bf44be9eb57634 exact bundle on claw; push CI pending; Jira 12081
+2026-12-22T09:34Z ask 0 GZDEV-400/12084 CI 100-run measurement; recommend 4 to 6 Linux shards; await verdict
