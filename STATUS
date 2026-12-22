@@ -1138,3 +1138,4 @@
 2026-12-22T21:08Z review 0 PR#1110 124d647a0b1efb7d5107f435b15fb80249c34cdd
 2026-12-22T21:27Z intake 2 #1103/#1107/#1108 scan_unavailable; sync 0; no submission
 2026-12-22T21:31Z ask 1 adb4a227f07514e39d92a72d16666de7904965e2 M0 expires20:54Z; schedule_guard rejects after expiry; no edits
+2026-12-22T21:33Z check 1 PR#1110 browser cleanup red; unchanged source; local main/PR 11/11 each
