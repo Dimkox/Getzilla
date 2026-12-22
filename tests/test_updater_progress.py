@@ -73,6 +73,23 @@ class DeadlineTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, rf'exceeded total deadline: 0\.0 of 1\.0 MiB in {deadline:.0f} s'):
             self.fetch(headers, deadline + 1)
 
+    def test_official_python_source_archive_gets_a_fixed_700_second_deadline(self):
+        url = 'https://www.python.org/ftp/python/3.15.3/Python-3.15.3.tgz'
+        body = b'archive bytes'
+        for headers in ({}, {'Content-Length': str(len(body))}):
+            with self.subTest(headers=headers):
+                self.assertEqual(self.fetch(headers, 699, url=url, body=body), body)
+                with self.assertRaisesRegex(ValueError, r'exceeded total deadline: .* in 700 s'):
+                    self.fetch(headers, 700, url=url, body=body)
+
+    def test_python_metadata_and_unrelated_archives_keep_the_existing_deadline(self):
+        for url in ('https://www.python.org/downloads/',
+                    'https://www.python.org/ftp/python/3.15.3/Python-3.15.2.tgz',
+                    NODE):
+            with self.subTest(url=url):
+                with self.assertRaisesRegex(ValueError, r'exceeded total deadline: .* in 60 s'):
+                    self.fetch({}, 61, url=url)
+
     def test_short_stdlib_http_response_fails_before_success(self):
         for url, encoding, wire in ((NODE, 'identity', b'ab'),
                 ('https://pypi.org/pypi/owned/json', 'gzip', gzip.compress(b'{}'))):
