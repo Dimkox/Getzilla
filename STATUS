@@ -1063,3 +1063,8 @@
 2026-12-22T17:30Z check 1 #1093 checks_failed ModuleNotFoundError httpx; sandbox import
 2026-12-22T17:30Z check 0 #1094 ready_for_human; awaiting actual PR
 2026-12-22T17:30Z ask 1 #1092/1093 checks_failed: httpx absent in sandbox, not model refusal; reissue stdlib?
+2026-12-22T17:45Z retry 0 #1095 corrected #1092 stdlib test; old closed env error; unlabelled
+2026-12-22T17:45Z retry 0 #1096 corrected #1093 stdlib test; old closed env error; unlabelled
+2026-12-22T17:45Z prepare 0 #1097 timing RED/GREEN 7/7 -S; exact preflight; unlabelled
+2026-12-22T17:45Z fit 0 PR#1098 c4cb469c; T03 split advisory projection; 47 tests; fitness pass
+2026-12-22T17:45Z review 0 PR#1098 c4cb469ce1200e344af97026b98cb862e2486094
