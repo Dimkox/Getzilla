@@ -27,7 +27,7 @@ def main():
         return
     try:
         from importlib.metadata import version
-        if version("pypdf") != "6.21.4":
+        if version("pypdf") != "7.4.2":
             emit(error="pdf_parser_unavailable")
             return
         from pypdf import PdfReader

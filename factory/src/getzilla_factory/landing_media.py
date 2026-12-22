@@ -19,8 +19,8 @@ from .landing_normalizer import normalize_landing_text
 PDF_WORKER = Path(__file__).resolve().parent / "resources/landing_pdf_worker.py"
 PDF_DECODER_DIGEST = hashlib.sha256(PDF_WORKER.read_bytes()).hexdigest()
 PDF_PAGES_WORKER = PDF_WORKER.with_name("landing_pdf_pages_worker.py")
-PDF_PAGES_DECODER_DIGEST = "a2f648bbb86060022205e957fa887e5b53d88c6295c8b7926e14b2401787e6f7"
-PDF_PYPDF_VERSION = "6.21.4"
+PDF_PAGES_DECODER_DIGEST = "5ac10527f22d11646c0c3c657d62fcb78296a8f3666c9cdd091daf4c9ae9fd01"
+PDF_PYPDF_VERSION = "7.4.2"
 MAX_AUDIO_BASE64_BYTES = 10_000_000
 MAX_IMAGE_BYTES = 20 * 1_048_576
 _PDF_WORKER_ERRORS = frozenset({"pdf_encrypted", "pdf_page_limit", "pdf_empty_or_scanned", "pdf_text_limit",

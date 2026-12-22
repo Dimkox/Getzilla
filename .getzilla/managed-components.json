@@ -6067,6 +6067,7 @@
         "factory/contracts/jsonschema/landing-backend-capability.v1.schema.json",
         "factory/contracts/jsonschema/landing-backend-capability.v2.schema.json",
         "factory/contracts/jsonschema/landing-backend-capability.v3.schema.json",
+        "factory/contracts/jsonschema/landing-backend-capability.v4.schema.json",
         "factory/contracts/jsonschema/landing-evaluation.v1.schema.json",
         "factory/contracts/jsonschema/landing-failover-config.v1.schema.json",
         "factory/contracts/jsonschema/landing-failover-result.v1.schema.json",
@@ -6108,6 +6109,7 @@
         "factory/contracts/openapi/landing-failover.v1.json",
         "factory/contracts/openapi/landing-failover.v2.json",
         "factory/contracts/openapi/landing-failover.v3.json",
+        "factory/contracts/openapi/landing-failover.v4.json",
         "factory/contracts/schemas/execution-event.v1.json",
         "factory/contracts/schemas/execution-invocation.v1.json",
         "factory/contracts/schemas/task-packet.v1.json",
@@ -6350,7 +6352,7 @@
         },
         "factory/README.md": {
           "mode": 420,
-          "sha256": "cc3c0147b49d92c5661843a58017f5662b67d5acfa4b2e464e22d7dc8be9c844"
+          "sha256": "ab1fbdccff2a0bceac8db514adf1a2e8350c18d90fc03f94c77f8e0969ec8429"
         },
         "factory/actors.example.json": {
           "mode": 420,
@@ -6399,6 +6401,10 @@
         "factory/contracts/jsonschema/landing-backend-capability.v3.schema.json": {
           "mode": 420,
           "sha256": "1e0e67bc3eb8b556266f2158cdfb48694e831b73be9bb8d38abc945ceef4f8ff"
+        },
+        "factory/contracts/jsonschema/landing-backend-capability.v4.schema.json": {
+          "mode": 420,
+          "sha256": "ae949c81cdcd8d64d800b5bce2f309cc9a0d360cbfdb758e4713a0434228d517"
         },
         "factory/contracts/jsonschema/landing-evaluation.v1.schema.json": {
           "mode": 420,
@@ -6564,6 +6570,10 @@
           "mode": 420,
           "sha256": "fff274be9e27b05e4c4667c940be6a663d7bc5be26b95d1a32f8a8174de87314"
         },
+        "factory/contracts/openapi/landing-failover.v4.json": {
+          "mode": 420,
+          "sha256": "253d5305801cc412912b15504959e1e9b04c6a66466a5ae824757ef0361e212e"
+        },
         "factory/contracts/schemas/execution-event.v1.json": {
           "mode": 420,
           "sha256": "84453f716a05f991c2993d542670a4ca8b34382da89c8a13d0aab9c686821571"
@@ -6586,7 +6596,7 @@
         },
         "factory/pyproject.toml": {
           "mode": 420,
-          "sha256": "4aaf0492e3f377b5355e513d3b536620c13fd2f9273b37a8b3074e5024cd8d18"
+          "sha256": "e121ccc7beb2cb81c83a2658ce9407e1bf04622508c2027069a447d3e0c36a61"
         },
         "factory/runtime/SETUP_MANAGER.md": {
           "mode": 420,
@@ -6622,7 +6632,7 @@
         },
         "factory/runtime/runtime-wheels-linux-x86_64-cpython312.json": {
           "mode": 420,
-          "sha256": "8acc42767b397a7e1728fc3809c9ff6a49d47a3e741a43e717035071ff7adeba"
+          "sha256": "e831d2d57d96d64977f07406ac439ef61a9f421264da6cecd7198709b7547259"
         },
         "factory/runtime/setup_manager.provenance.json": {
           "mode": 420,
@@ -6718,7 +6728,7 @@
         },
         "factory/src/getzilla_factory/landing_backend_api.py": {
           "mode": 420,
-          "sha256": "a017f1136b4412f3b81ce00e095885d30d1cb024f3cb9af4182b4c04cf5c8c21"
+          "sha256": "feb0c55e61b8dd96d0a3e02001e4be2dc44c2a95723ba1ac041842c392dc7dd9"
         },
         "factory/src/getzilla_factory/landing_backup.py": {
           "mode": 420,
@@ -6754,7 +6764,7 @@
         },
         "factory/src/getzilla_factory/landing_failover_contracts.py": {
           "mode": 420,
-          "sha256": "b7836aa291497eddba0ce26378050a8559faddeaca855c939fbe15e666618029"
+          "sha256": "c7433618b92bfa4862d9cb7f9d286bbdea0aa1daa9fe8021ba20937c991cfaca"
         },
         "factory/src/getzilla_factory/landing_failover_journal.py": {
           "mode": 420,
@@ -6762,7 +6772,7 @@
         },
         "factory/src/getzilla_factory/landing_failover_transport.py": {
           "mode": 420,
-          "sha256": "25ec9cf606a0f1df40fd48ee3adf3bda6afec55218a6a5eb1fe24a31470d8b71"
+          "sha256": "e049ec7363084c18483160bee8995dfdae853f63be8eb26fd2ced23c1d927b9c"
         },
         "factory/src/getzilla_factory/landing_host.py": {
           "mode": 420,
@@ -6786,7 +6796,7 @@
         },
         "factory/src/getzilla_factory/landing_media.py": {
           "mode": 420,
-          "sha256": "5cf48d5f499fdecb1912644635cbbd8c69003fe4a9ec225181985a1cac8c5a65"
+          "sha256": "2c9285f3ca0fd9f7cbce54a68c591e224525d08b0b9972e872d3e5bbade4a5d2"
         },
         "factory/src/getzilla_factory/landing_normalizer.py": {
           "mode": 420,
@@ -6974,7 +6984,7 @@
         },
         "factory/src/getzilla_factory/resources/landing_pdf_worker.py": {
           "mode": 420,
-          "sha256": "6c90fdd01484779d27cdb6fc9a3ebc0088f768d5b0ac5378c555b8e143d3fc42"
+          "sha256": "14d1175b06294d603649cad76e6b0b21dbf295d439c2dbdace9c4b856cb94dc6"
         },
         "factory/src/getzilla_factory/result_broker.py": {
           "mode": 420,
@@ -7410,7 +7420,7 @@
         },
         "factory/uv.lock": {
           "mode": 420,
-          "sha256": "95e088718f76ad545b03c3e11bf62f765beb1f75a6955a61c13d7bfe77115bab"
+          "sha256": "7e3ea10d0634e39a59e2ef8a3216700b7ca33ddc1303b7ca44dec65a1ce6bf8a"
         },
         "scripts/getzilla_landing_publish.py": {
           "mode": 420,

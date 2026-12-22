@@ -1435,12 +1435,14 @@ class ArchitectureModelTests(unittest.TestCase):
                 "CONTRACT-FACTORY-LANDING-BACKEND-CAPABILITY-V1",
                 "CONTRACT-FACTORY-LANDING-BACKEND-CAPABILITY-V2",
                 "CONTRACT-FACTORY-LANDING-BACKEND-CAPABILITY-V3",
+                "CONTRACT-FACTORY-LANDING-BACKEND-CAPABILITY-V4",
                 "CONTRACT-FACTORY-LANDING-ATTEMPT-STATUS-V1",
                 "CONTRACT-FACTORY-LANDING-FAILOVER-CONFIG-V1",
                 "CONTRACT-FACTORY-LANDING-FAILOVER-RESULT-V1",
                 "CONTRACT-FACTORY-LANDING-FAILOVER-OPENAPI-V1",
                 "CONTRACT-FACTORY-LANDING-FAILOVER-OPENAPI-V2",
                 "CONTRACT-FACTORY-LANDING-FAILOVER-OPENAPI-V3",
+                "CONTRACT-FACTORY-LANDING-FAILOVER-OPENAPI-V4",
             },
         )
         landing_node = next(
@@ -1455,11 +1457,14 @@ class ArchitectureModelTests(unittest.TestCase):
                 "CONTRACT-FACTORY-LANDING-FAILOVER-OPENAPI-V1",
                 "CONTRACT-FACTORY-LANDING-FAILOVER-OPENAPI-V2",
                 "CONTRACT-FACTORY-LANDING-FAILOVER-OPENAPI-V3",
+                "CONTRACT-FACTORY-LANDING-FAILOVER-OPENAPI-V4",
             },
         )
         successor_ids = {
             "CONTRACT-FACTORY-LANDING-BACKEND-CAPABILITY-V3",
+            "CONTRACT-FACTORY-LANDING-BACKEND-CAPABILITY-V4",
             "CONTRACT-FACTORY-LANDING-FAILOVER-OPENAPI-V3",
+            "CONTRACT-FACTORY-LANDING-FAILOVER-OPENAPI-V4",
         }
         self.assertEqual(
             {
@@ -1471,9 +1476,17 @@ class ArchitectureModelTests(unittest.TestCase):
                     "json_schema", "bidirectional", "bidirectional",
                     "factory/contracts/jsonschema/landing-backend-capability.v3.schema.json", "3",
                 ),
+                "CONTRACT-FACTORY-LANDING-BACKEND-CAPABILITY-V4": (
+                    "json_schema", "bidirectional", "bidirectional",
+                    "factory/contracts/jsonschema/landing-backend-capability.v4.schema.json", "4",
+                ),
                 "CONTRACT-FACTORY-LANDING-FAILOVER-OPENAPI-V3": (
                     "openapi", "bidirectional", "bidirectional",
                     "factory/contracts/openapi/landing-failover.v3.json", "3",
+                ),
+                "CONTRACT-FACTORY-LANDING-FAILOVER-OPENAPI-V4": (
+                    "openapi", "bidirectional", "bidirectional",
+                    "factory/contracts/openapi/landing-failover.v4.json", "4",
                 ),
             },
         )
@@ -1487,7 +1500,9 @@ class ArchitectureModelTests(unittest.TestCase):
             },
             {
                 "CONTRACT-FACTORY-LANDING-BACKEND-CAPABILITY-V3": {"NODE-FACTORY-LANDING-DOGFOOD"},
+                "CONTRACT-FACTORY-LANDING-BACKEND-CAPABILITY-V4": {"NODE-FACTORY-LANDING-DOGFOOD"},
                 "CONTRACT-FACTORY-LANDING-FAILOVER-OPENAPI-V3": {"NODE-FACTORY-LOCAL-API"},
+                "CONTRACT-FACTORY-LANDING-FAILOVER-OPENAPI-V4": {"NODE-FACTORY-LOCAL-API"},
             },
         )
         self.assertTrue(
