@@ -944,3 +944,9 @@
 2026-12-22T07:22Z rerun 0 PR#1075 linux-x64 installer attempt 1/2; official Git checksum now present
 2026-12-22T07:22Z fit 0 PR#1074 da99d45b exact owner; 26 tests and fitness pass; architecture scope
 2026-12-22T07:22Z review 0 PR#1074 da99d45b9350f098ff89e427b8d6a976f192ba3a
+2026-12-22T07:34Z verdict 0 PR#1076 836427d3dd8db37fa2a7396a4aba33cca2c9c99f GZDEV-265/12069
+2026-12-22T07:34Z check 1 PR#1076 836427d3 install contract: published != source_candidate (Linux/Windows)
+2026-12-22T07:34Z fit 0 PR#1076 8964bde2 candidate digest only; 39 tests and fitness pass
+2026-12-22T07:34Z review 0 PR#1076 8964bde2f8c301361f0e1061be432f737a425362
+2026-12-22T07:34Z check 0 PR#1072 T22 retry passed; native installer failures deferred
+2026-12-22T07:34Z check 0 PR#1075 Linux x64 retry passed; arm64 failure deferred
