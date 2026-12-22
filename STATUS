@@ -1055,3 +1055,11 @@
 2026-12-22T17:08Z check 0 PR#1089 4f248120 Linux/Windows green attempt1 run51109824754
 2026-12-22T17:08Z check 0 PR#1090 cec8a0b9 Linux/Windows green attempt1 run51110358303
 2026-12-22T17:08Z check 0 PR#1091 80c07a13 Linux/Windows green attempt1 run51112924878
+2026-12-22T17:30Z merged 0 PR#1089 49161cba73b5e40172205d8e2b6f00a6e6aac3a6 auto; 12185
+2026-12-22T17:30Z merged 0 PR#1090 bcb741eaca8de890a42bbe5eb23f6942a0a8b8fc auto; 12186
+2026-12-22T17:30Z merged 0 PR#1091 fc2538790357c11b9183af0ba0b61b812b9f6626 auto; 12187
+2026-12-22T17:30Z intake 0 #1092 submitted=3 rejected=0 skipped=11; all terminal
+2026-12-22T17:30Z check 1 #1092 checks_failed ModuleNotFoundError httpx; sandbox import
+2026-12-22T17:30Z check 1 #1093 checks_failed ModuleNotFoundError httpx; sandbox import
+2026-12-22T17:30Z check 0 #1094 ready_for_human; awaiting actual PR
+2026-12-22T17:30Z ask 1 #1092/1093 checks_failed: httpx absent in sandbox, not model refusal; reissue stdlib?
