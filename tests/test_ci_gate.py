@@ -663,7 +663,8 @@ class SourceWorkflowSmokeTests(unittest.TestCase):
         jobs = yaml.safe_load((ROOT / ci_gate.SOURCE_WORKFLOW_PATH).read_text(encoding='utf-8'))['jobs']
         jobs.update(yaml.safe_load((ROOT / '.github/workflows/getzilla-macos.yml').read_text())['jobs'])
         modules = sorted(path.relative_to(ROOT).as_posix() for path in (ROOT / 'tests').rglob('test*.py'))
-        anchors = modules[:4]
+        linux_anchors = modules[:6]
+        macos_anchors = modules[:4][::-1]
         with tempfile.TemporaryDirectory() as directory:
             fixture = Path(directory)
             for module in modules:
@@ -673,18 +674,18 @@ class SourceWorkflowSmokeTests(unittest.TestCase):
             data = fixture / '.github/ci'
             data.mkdir(parents=True)
             # Opposite dominant costs expose a selector reading the other OS's measurements.
-            for platform, order in (('linux', anchors), ('macos', anchors[::-1])):
+            for platform, order in (('linux', linux_anchors), ('macos', macos_anchors)):
                 seconds = dict.fromkeys(modules[:-1], 1)
-                seconds.update(zip(order, (1000000, 900000, 800000, 700000)))
+                seconds.update((module, 1000000 - index * 100000) for index, module in enumerate(order))
                 (data / f'{platform}-test-seconds.json').write_text(
                     json.dumps({'schema_version': 1, 'source': 'controlled OS costs', 'seconds': seconds}),
                     encoding='utf-8')
             for job_name, step_name, marker, order in (
-                    ('linux-core-tests', 'Core tests', "<<'SHARD'", anchors),
-                    ('macos-core', 'Core tests on macOS', "<<'PYTEST'", anchors[::-1])):
+                    ('linux-core-tests', 'Core tests', "<<'SHARD'", linux_anchors),
+                    ('macos-core', 'Core tests on macOS', "<<'PYTEST'", macos_anchors)):
                 job = jobs[job_name]
                 count = len(job['strategy']['matrix']['shard'])
-                self.assertEqual(count, len(anchors), job_name)
+                self.assertEqual(job['strategy']['matrix']['shard'], list(range(len(order))), job_name)
                 script = next(step for step in job['steps'] if step['name'] == step_name)['run']
                 code = script.split(marker, 1)[1].split('\n', 1)[1]
                 code = code.split('\n' + marker.strip("<'") + '\n', 1)[0]
@@ -699,7 +700,7 @@ class SourceWorkflowSmokeTests(unittest.TestCase):
                         selected = [line for line in result.stdout.splitlines() if line.startswith('tests/')]
                         self.assertTrue(selected)
                         seen.extend(selected)
-                        self.assertEqual([module for module in selected if module in anchors], [order[index]])
+                        self.assertEqual([module for module in selected if module in order], [order[index]])
                 # List equality checks coverage and uniqueness, including the module without a weight.
                 self.assertEqual(sorted(seen), modules, job_name)
 
