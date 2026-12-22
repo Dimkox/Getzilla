@@ -121,7 +121,7 @@ def verify_environment(home, fetch):
 
 
 def install_software(root, home, *, agent=None, tools=(), fetch=None, run=execute, which=shutil.which,
-                     system=None, architecture=None, verify_only=False, git_install=None):
+                     system=None, architecture=None, verify_only=False, git_install=None, environment_verifier=None):
     from .release_transport import _release_fetch
     fetch = fetch or _release_fetch
     system, arch = _host(system, architecture)
@@ -222,7 +222,13 @@ def install_software(root, home, *, agent=None, tools=(), fetch=None, run=execut
         except (OSError, ValueError, KeyError, TypeError) as exc:
             records.append(dict(component=component, status='incomplete', target=target.version, error=str(exc), **observation))
     try:
-        records.append(verify_environment(home, fetch))
+        if environment_verifier is None:
+            records.append(verify_environment(home, fetch))
+        elif verify_only or 'python' not in paths:
+            raise ValueError('environment refresh requires a verified current Python installation')
+        else:
+            records.append(environment_verifier(home, fetch, python=paths['python'],
+                                                python_version=targets['python'].version, run=run))
     except (OSError, ValueError, importlib.metadata.PackageNotFoundError) as exc:
         records.append(dict(component='python-environment', status='incomplete', error=str(exc)))
     return dict(status='complete' if all(r['status'] == 'complete' for r in records) else 'incomplete',
