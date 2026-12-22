@@ -477,6 +477,21 @@ class NamedValueTests(unittest.TestCase):
             else:
                 raise AssertionError("from_facts did not raise")
 
+    def test_profile_lookup_rejects_unhashable_identifier(self):
+        from getzilla_factory.landing_http import HttpLandingProfile
+        from getzilla_factory.landing_provider import LandingProviderError
+        for invalid in ([], {}):
+            with self.subTest(invalid=invalid):
+                try:
+                    HttpLandingProfile.for_provider(invalid)
+                except LandingProviderError as exc:
+                    self.assertEqual(str(exc), "http_profile_identity")
+                except Exception:
+                    raise AssertionError("profile lookup did not raise LandingProviderError") from None
+                else:
+                    self.fail("profile lookup accepted invalid identifier")
+        self.assertEqual(HttpLandingProfile.for_provider("qwen").profile_id, "qwen")
+
 
 class MediaTypeValueTests(unittest.TestCase):
     def test_unhashable_media_values_are_refused_with_contract_error(self):
