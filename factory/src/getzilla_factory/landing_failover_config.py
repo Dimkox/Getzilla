@@ -16,7 +16,7 @@ JOB_ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$")
 
 
 def absolute_path(value):
-    if not isinstance(value, str) or not value.startswith("/") or str(Path(value)) != value or Path(value).anchor == "//" or ".." in Path(value).parts:
+    if not isinstance(value, str) or not value.startswith("/") or "\x00" in value or str(Path(value)) != value or Path(value).anchor == "//" or ".." in Path(value).parts:
         raise SettingsError("absolute normalized caller path required")
     return Path(value)
 

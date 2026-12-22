@@ -434,6 +434,14 @@ class HostConfigPathNulTests(HostFixture):
             else:
                 raise AssertionError("a NUL byte in " + field + " was accepted")
 
+    def test_failover_absolute_path_rejects_nul(self):
+        from pathlib import Path
+        from getzilla_factory.landing_failover_config import absolute_path
+        from getzilla_factory.settings import SettingsError
+        with self.assertRaisesRegex(SettingsError, "^absolute normalized caller path required$"):
+            absolute_path("/tmp/factory-fixture\x00leaf")
+        self.assertEqual(absolute_path("/tmp/factory-fixture"), Path("/tmp/factory-fixture"))
+
 
 if __name__ == "__main__":
     unittest.main()
