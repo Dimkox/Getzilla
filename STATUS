@@ -954,3 +954,10 @@
 2026-12-22T08:02Z check 0 PR#1074 da99d45b Linux and Windows success; exact-head architecture verdict pending
 2026-12-22T08:02Z host 0 108eb25c1fe8595299288eff5f23a3f9c488777b ProBook/claw reachable; worker/proxy active
 2026-12-22T08:02Z worker 1 #1071 07:59Z packet-unavailable; 07:12Z intake submitted=2; no issue ID
+2026-12-22T09:00Z verdict 0 PR#1074 da99d45b9350f098ff89e427b8d6a976f192ba3a GZDEV-265/12073
+2026-12-22T09:00Z verdict 0 PR#1076 8964bde2f8c301361f0e1061be432f737a425362 GZDEV-265/12074
+2026-12-22T09:00Z merged 0 PR#1074 b524f1cc7b7b0ff4e8d3875d4af8b25971b7d7f1 auto 08:05:02Z
+2026-12-22T09:00Z merged 0 PR#1076 46aea8b9b777ab432fd33cfdad5050b897c26948 auto 08:05:15Z
+2026-12-22T09:00Z merged 0 PR#1075 c103da3d12b7fccff70c570df4436ff4c6afa3a3 auto 08:27:02Z
+2026-12-22T09:00Z check 0 PR#1072 x64 retry green; core and Windows green; only arm64 left
+2026-12-22T09:00Z rerun 0 PR#1072 Linux arm64 first retry per 12075; same head d2f6518a
