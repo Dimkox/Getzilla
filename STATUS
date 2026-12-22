@@ -1101,3 +1101,8 @@
 2026-12-22T18:39Z review 0 PR#1106 16c0b6f33ecd55b409bb19d7387e61c3b2e48a7d
 2026-12-22T18:41Z label 0 #1107 factory exact planner; RED1/GREEN11 stdlib; Ruff pass
 2026-12-22T18:42Z label 0 #1108 factory exact planner; RED1/GREEN2 stdlib; Ruff pass
+2026-12-22T19:00Z merge 0 PR#1099 cf0a171b539fcd520925f6a605b3d432d0596857; approved12222
+2026-12-22T19:00Z review_result 1 PR#1104 f3ba4da6; Jira12225 datetime regression; fix underway
+2026-12-22T19:00Z check 0 PR#1100 76ec3371 Linux/Windows green attempt1 run51137194706
+2026-12-22T19:00Z check 0 PR#1101 ffa38eef Linux/Windows green attempt1 run51135079260
+2026-12-22T19:01Z prepare 0 cf0a171b539fcd520925f6a605b3d432d0596857 bundle verified; main CI pending
