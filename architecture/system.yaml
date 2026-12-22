@@ -3928,6 +3928,7 @@
         "factory/contracts/jsonschema/landing-provider-evidence.v2.schema.json",
         "factory/contracts/jsonschema/landing-site-artifact.v1.schema.json",
         "factory/contracts/jsonschema/static-landing-spec.v1.schema.json",
+        "factory/src/getzilla_factory/contract_choices.py",
         "factory/src/getzilla_factory/landing_artifact.py",
         "factory/src/getzilla_factory/landing_artifact_retention.py",
         "factory/src/getzilla_factory/landing_backup.py",
