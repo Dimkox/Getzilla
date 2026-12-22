@@ -1002,3 +1002,5 @@
 2026-12-22T12:03Z draft 0 PR#1082 order 12111: #1079 then fixture then #1077 fresh main
 2026-12-22T12:10Z ask 1 #1080 intake submitted, packet-unavailable; main matches worker; Jira 12112
 2026-12-22T12:10Z check 0 PR#1077 f7d7e1cd linux/windows green; one 13:40 sample, not fresh-base p50
+2026-12-22T12:21Z intake 0 #1081 submitted=2 skipped=6 rejected=0; report leased
+2026-12-22T12:21Z check 1 #1080 checks_failed TypeError timezone subclass; not model refusal; 12113
