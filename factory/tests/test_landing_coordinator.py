@@ -224,6 +224,25 @@ class LandingCoordinatorTests(unittest.TestCase):
         self.assertEqual(run.disposition, "candidate_ready")
         self.assertEqual(events, ["clock", "build", "clock"])
 
+    def test_backward_attempt_clock_is_refused_before_evaluation(self):
+        from types import SimpleNamespace
+        from getzilla_factory.landing_coordinator import LandingCoordinatorError
+        ticks = iter((START, START - timedelta(microseconds=1)))
+        candidate = SimpleNamespace(
+            source_sha="1" * 40, candidate_sha="2" * 40,
+            candidate_tree="3" * 40, workspace_result_digest="4" * 64,
+            renderer_digest="5" * 64,
+        )
+        evaluator = ScriptedEvaluator((("pass", ()),))
+        workspace = SimpleNamespace(build_candidate=lambda *a, **k: candidate)
+        coordinator = LandingCoordinator(
+            workspace, DeterministicLandingRenderer(), evaluator,
+            clock=lambda: next(ticks),
+        )
+        with self.assertRaisesRegex(LandingCoordinatorError, "^clock$"):
+            coordinator.run(landing_spec(), profile_digest="7" * 64)
+        self.assertEqual(evaluator.calls, 0)
+
 
 if __name__ == "__main__":
     unittest.main()

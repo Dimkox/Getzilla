@@ -80,6 +80,8 @@ class LandingCoordinator:
                 repair_codes=repair_codes,
             )
             completed = self._timestamp()
+            if completed < started:
+                raise LandingCoordinatorError("clock")
             attempt = LandingAttemptV1.from_facts(
                 {
                     "schema_version": 1,
