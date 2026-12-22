@@ -206,7 +206,8 @@ class MachineUninstallHelpersTest(unittest.TestCase):
 
     def test_only_the_link_into_this_checkout_is_owned(self) -> None:
         home = self.checkout()
-        link = self.temp / 'getzilla'
+        link = self.temp / 'getzilla-cli'
+        self.assertNotEqual(link.name.casefold(), home.name.casefold())
         link.symlink_to(home / 'bin' / 'getzilla')
         self.assertTrue(mu.owned_link(link, home))
         self.assertFalse(mu.owned_link(link, self.temp / 'other'))
