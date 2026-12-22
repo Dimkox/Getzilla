@@ -961,3 +961,6 @@
 2026-12-22T09:00Z merged 0 PR#1075 c103da3d12b7fccff70c570df4436ff4c6afa3a3 auto 08:27:02Z
 2026-12-22T09:00Z check 0 PR#1072 x64 retry green; core and Windows green; only arm64 left
 2026-12-22T09:00Z rerun 0 PR#1072 Linux arm64 first retry per 12075; same head d2f6518a
+2026-12-22T09:27Z check 0 PR#1072 d2f6518a Linux and Windows success; arm64 first retry passed
+2026-12-22T09:27Z merged 0 PR#1072 1f9cea5995bc335c100d9cad13bf44be9eb57634 auto 09:25:40Z
+2026-12-22T09:27Z prepare 0 1f9cea5995bc335c100d9cad13bf44be9eb57634 exact bundle on claw; push CI pending; Jira 12081
