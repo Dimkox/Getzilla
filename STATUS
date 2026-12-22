@@ -985,3 +985,7 @@
 2026-12-22T11:02Z fit 0 PR#1079 exact 2406a561; economics 50/50 each; 16 tests, fitness green; 12106
 2026-12-22T11:02Z ask 0 PR#1079 draft; T22 environment mcp_identity_unverified; scope decision 12106
 2026-12-22T11:02Z check 1 PR#1077 shard5 failed; wall 10:24 red; green p50 unproved; Jira 12106
+2026-12-22T11:07Z label 0 #1080 factory; evaluator clock defect RED; planner/scope and selector pass
+2026-12-22T11:07Z fit 0 PR#1077 f7d7e1cd scratch fixture RED/GREEN; 83 tests, fitness green
+2026-12-22T11:07Z review 0 PR#1077 f7d7e1cd321f7c87fa509771403ad5115fafcd54
+2026-12-22T11:07Z draft 0 PR#1077 remains blocked by #1079 and real green timing evidence
