@@ -1141,3 +1141,6 @@
 2026-12-22T21:33Z check 1 PR#1110 browser cleanup red; unchanged source; local main/PR 11/11 each
 2026-12-22T21:34Z review_result 0 PR#1104 bbafcce0 approved12285; exact Linux/Windows green; automerge
 2026-12-22T21:34Z review_result 0 PR#1110 124d647a approved12286; Linux red independent browser case; hold
+2026-12-22T22:30Z blocked 1 #1103/#1107/#1108 M0 expired20:54Z; intake refused; owner decision12290
+2026-12-22T22:31Z blocked 1 PR#1104 exact green approved12285; outdated thread fixed; approval pending
+2026-12-22T22:40Z red 1 PR#1110 separate browser regression fixture on main; approved fix12291
