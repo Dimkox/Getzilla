@@ -199,6 +199,31 @@ class LandingCoordinatorTests(unittest.TestCase):
             self.assertIsNone(result.candidate)
             self.assertEqual(len(result.attempts), 1)
 
+    def test_build_is_bracketed_by_attempt_timestamps(self):
+        from types import SimpleNamespace
+        events = []
+        clock = TickClock()
+
+        def timestamp():
+            events.append("clock")
+            return clock()
+
+        def build(*args, **kwargs):
+            events.append("build")
+            return SimpleNamespace(
+                source_sha="1" * 40, candidate_sha="2" * 40,
+                candidate_tree="3" * 40,
+                workspace_result_digest="4" * 64, renderer_digest="5" * 64,
+            )
+
+        workspace = SimpleNamespace(build_candidate=build)
+        run = LandingCoordinator(
+            workspace, DeterministicLandingRenderer(),
+            ScriptedEvaluator((("pass", ()),)), clock=timestamp,
+        ).run(landing_spec(), profile_digest="7" * 64)
+        self.assertEqual(run.disposition, "candidate_ready")
+        self.assertEqual(events, ["clock", "build", "clock"])
+
 
 if __name__ == "__main__":
     unittest.main()
