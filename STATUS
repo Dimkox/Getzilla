@@ -1136,3 +1136,5 @@
 2026-12-22T21:07Z deploy 0 adb4a227f07514e39d92a72d16666de7904965e2 HTTP200 worker active0 restarts; pypdf7.4.2; next intake21:27:33
 2026-12-22T21:08Z check 0 PR#1104 bbafcce0 Linux/Windows green run51167157540; exact review pending
 2026-12-22T21:08Z review 0 PR#1110 124d647a0b1efb7d5107f435b15fb80249c34cdd
+2026-12-22T21:27Z intake 2 #1103/#1107/#1108 scan_unavailable; sync 0; no submission
+2026-12-22T21:31Z ask 1 adb4a227f07514e39d92a72d16666de7904965e2 M0 expires20:54Z; schedule_guard rejects after expiry; no edits
