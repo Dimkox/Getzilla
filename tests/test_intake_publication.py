@@ -267,6 +267,38 @@ class PublicationTests(unittest.TestCase):
         subprocess.run(['git', 'commit', '-qm', 'Commit scoped source'], cwd=root, check=True)
         return subprocess.check_output(['git', 'rev-parse', 'HEAD'], cwd=root, text=True).strip()
 
+    def test_adapter_binding_projection_is_advisory_data_only(self):
+        from getzilla import product_sources as module
+        self.assertTrue(hasattr(module, "project_adapter_task_binding"), "pure advisory binding is missing")
+        with project_copy(git=True) as root:
+            _, intent = self.supplemental_fixture(root)
+            self.publish(root, intent)
+            descriptor = intent["snapshot"]["supplemental_source"]
+            observed = read_intake_cut(root, include_product_sources=True)
+            source = observed["product_sources"]["supplemental_source"]
+            candidate = source["projection"]["adapter_candidate"]
+            args = (observed, candidate["candidate_id"], source["criterion_ids"], observed["cut_digest"])
+            projected = module.project_adapter_task_binding(*args)
+            self.assertEqual(projected, {"binding": {
+                "candidate_id": candidate["candidate_id"], "source_commit": descriptor["commit"],
+                "source_sha256": descriptor["sha256"], "cut_digest": observed["cut_digest"],
+                "requirement_ids": descriptor["requirement_ids"],
+            }, "authority": False, "receipt_eligible": False})
+            self.assertEqual(projected, module.project_adapter_task_binding(*args))
+            self.assertEqual(read_intake_cut(root, include_product_sources=True), observed)
+            for invalid in ((observed, "0" * 64, source["criterion_ids"], observed["cut_digest"]),
+                            (observed, candidate["candidate_id"], ["AC-999"], observed["cut_digest"]),
+                            (observed, candidate["candidate_id"], source["criterion_ids"], "0" * 64)):
+                with self.assertRaisesRegex(IntakeError, "adapter_source_binding"):
+                    module.project_adapter_task_binding(*invalid)
+            # Currentness remains the existing authenticated reader's responsibility.
+            (root / descriptor["path"]).write_bytes(b"Updated scoped fixture source")
+            self.commit_source(root, descriptor["path"])
+            with self.assertRaisesRegex(IntakeError, "stale_supplemental_source"):
+                read_intake_cut(root, include_product_sources=True)
+            self.assertFalse(projected["authority"])
+            self.assertFalse(projected["receipt_eligible"])
+
     def test_supplemental_source_publication_cli_returns_advisory_metadata(self):
         from tests.test_workflow_artifacts_cli import _run_cli_process
         with project_copy(git=True) as root:
