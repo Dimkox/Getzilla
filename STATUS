@@ -1004,3 +1004,7 @@
 2026-12-22T12:10Z check 0 PR#1077 f7d7e1cd linux/windows green; one 13:40 sample, not fresh-base p50
 2026-12-22T12:21Z intake 0 #1081 submitted=2 skipped=6 rejected=0; report leased
 2026-12-22T12:21Z check 1 #1080 checks_failed TypeError timezone subclass; not model refusal; 12113
+2026-12-22T12:42Z merged 0 PR#1079 8095376303539c84a2a2f8f29cffeba4cd62a5e7 auto; 12114/12120
+2026-12-22T12:43Z check 0 PR#1082 03910538 Linux/Windows green; 12115 approved; await #1079 deploy
+2026-12-22T12:43Z refused 1 #1081 answer_not_json nvidia/nemotron-3-ultra-550b-a55b:free; 12121
+2026-12-22T12:44Z prepare 0 8095376303539c84a2a2f8f29cffeba4cd62a5e7 exact stage; main CI pending
