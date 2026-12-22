@@ -965,3 +965,8 @@
 2026-12-22T09:27Z merged 0 PR#1072 1f9cea5995bc335c100d9cad13bf44be9eb57634 auto 09:25:40Z
 2026-12-22T09:27Z prepare 0 1f9cea5995bc335c100d9cad13bf44be9eb57634 exact bundle on claw; push CI pending; Jira 12081
 2026-12-22T09:34Z ask 0 GZDEV-400/12084 CI 100-run measurement; recommend 4 to 6 Linux shards; await verdict
+2026-12-22T09:49Z deploy 0 1f9cea5995bc335c100d9cad13bf44be9eb57634 health 200; worker invocation 52c37411; Jira 12093
+2026-12-22T09:49Z report 0 1f9cea5995bc335c100d9cad13bf44be9eb57634 timer active; first report 0644, 20 rows; Jira 12095
+2026-12-22T09:49Z refused 1 #1071 needs_human answer_not_json nvidia/nemotron-3.5-super-vl:free; second issue
+2026-12-22T09:49Z check 1 #1073 needs_human unclassified_failure model null; 20:57:49Z
+2026-12-22T09:49Z ask 0 GZDEV-400/12096 25 retry heads and 21 shard2 failures; no test changes
