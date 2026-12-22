@@ -992,3 +992,8 @@
 2026-12-22T11:19Z check 0 PR#1079 2406a561 Linux+Windows success, 50/50 each; draft scope unresolved
 2026-12-22T11:19Z review 0 PR#1079 2406a561451ca1917c95c278ea12b2ca0d4d77f5
 2026-12-22T11:19Z check 0 PR#1077 f7d7e1cd run 51044133826 in progress; no rerun
+2026-12-22T12:00Z merged 0 PR#2 9d5def014b9391bc048aa207cac9c08eb8ccf9ed qwen-model-rotator; 12109
+2026-12-22T12:00Z close 0 #1078 checks_failed; one corrected retry #1081 per 12110
+2026-12-22T12:00Z label 0 #1081 factory; source fixture unchanged; exact preflight pass
+2026-12-22T12:00Z check 1 #1080 intake submitted 1 at 11:14Z; report absent; worker packet-unavailable
+2026-12-22T12:00Z scope 0 PR#1079 owner 12111 economics-only approved; wait exact external verdict
