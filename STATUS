@@ -1052,3 +1052,6 @@
 2026-12-22T17:07Z label 0 #1092 factory; NUL path RED; exact preflight; scratch GREEN5
 2026-12-22T17:07Z label 0 #1093 factory; unhashable profile RED; exact preflight GREEN2
 2026-12-22T17:07Z label 0 #1094 factory; malformed SSE JSON RED; exact preflight GREEN32
+2026-12-22T17:08Z check 0 PR#1089 4f248120 Linux/Windows green attempt1 run51109824754
+2026-12-22T17:08Z check 0 PR#1090 cec8a0b9 Linux/Windows green attempt1 run51110358303
+2026-12-22T17:08Z check 0 PR#1091 80c07a13 Linux/Windows green attempt1 run51112924878
