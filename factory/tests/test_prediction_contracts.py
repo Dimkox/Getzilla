@@ -211,6 +211,24 @@ class PredictionContractTests(unittest.TestCase):
         with self.assertRaisesRegex(ContractError, "^nonadditive_explanation$"):
             module.PredictionExplanationV1.from_dict(explanation, prediction=prediction)
 
+    def test_integer_log_odds_additivity_is_exact(self):
+        module = self.module()
+        prediction = module.PredictionObservationV1.from_dict(
+            prediction_facts(
+                observed_history_count=100, predicted_value=2**53 + 1,
+                output_space="log_odds",
+            )
+        )
+        exact = explanation_facts(
+            prediction, output_space="log_odds", base_value=2**53 + 1,
+            contributions=[{"name": "changed_lines", "value": 0}],
+            tolerance=0,
+        )
+        module.PredictionExplanationV1.from_dict(exact, prediction=prediction)
+        mismatch = dict(exact, base_value=2**53)
+        with self.assertRaisesRegex(ContractError, "^nonadditive_explanation$"):
+            module.PredictionExplanationV1.from_dict(mismatch, prediction=prediction)
+
     def test_huge_integer_numbers_fail_closed_without_raw_overflow(self):
         module = self.module()
         huge = 10**400
