@@ -937,3 +937,6 @@
 2026-12-22T04:17Z ask 1 PR#1076 macOS test_only_the_link_into_this_checkout_is_owned: FileExistsError 17
 2026-12-22T04:17Z check 1 PR#1076 macOS inventory test AssertionError: GETZILLA_FACTORY_DIAGNOSTIC
 2026-12-22T04:17Z check 1 PR#1076 macOS metadata boundary: PermissionError: [Errno 1] Operation not permitted
+2026-12-22T07:12Z fit 0 PR#1076 836427d3 Git handoff, 19 tests and fitness pass
+2026-12-22T07:12Z review 0 PR#1076 836427d3dd8db37fa2a7396a4aba33cca2c9c99f
+2026-12-22T07:12Z fit 0 PR#1074 df9c6893 local exact owner, 26 tests and fitness pass; not pushed
