@@ -1094,3 +1094,6 @@
 2026-12-22T18:35Z factory 0 #1097 ready_for_human; all3 terminal; publication pending
 2026-12-22T18:38Z factory 0 #1097 PR#1104 RED1/GREEN7 exact -S; Ruff pass
 2026-12-22T18:38Z review 0 PR#1104 f3ba4da6d603d23053b0168b585fe4fb1f9def90
+2026-12-22T18:38Z label 0 #1103 factory exact planner; RED4/GREEN8 stdlib; Ruff pass
+2026-12-22T18:39Z factory 0 #1095 PR#1105 RED1/GREEN2 exact -S; Ruff pass
+2026-12-22T18:39Z review 0 PR#1105 6f119bd377ca238aa06089f540ceaebaa110a417
