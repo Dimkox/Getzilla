@@ -1000,3 +1000,5 @@
 2026-12-22T12:03Z fit 0 PR#1082 03910538 fixture-only RED/GREEN; 16 tests, fitness green
 2026-12-22T12:03Z review 0 PR#1082 039105389b267478dbefa238b1e492e105879cd3
 2026-12-22T12:03Z draft 0 PR#1082 order 12111: #1079 then fixture then #1077 fresh main
+2026-12-22T12:10Z ask 1 #1080 intake submitted, packet-unavailable; main matches worker; Jira 12112
+2026-12-22T12:10Z check 0 PR#1077 f7d7e1cd linux/windows green; one 13:40 sample, not fresh-base p50
