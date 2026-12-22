@@ -1126,3 +1126,4 @@
 2026-12-22T20:38Z check 0 PR#1104 clean 7-branch merge-tree rehearsal; 109 tests OK
 2026-12-22T20:43Z check 0 PR#1109 537df68a Linux/Windows green run51162799930; verdict pending
 2026-12-22T20:45Z fit 1 8a7a540b6d4c421bff716b47e113a67f6cf756c4 T03 read-only compiler 94 tests; queue analysis unsupported, local only
+2026-12-22T20:47Z ready 0 PR#1109 537df68a approved12257; exact Linux/Windows green
