@@ -1146,3 +1146,7 @@
 2026-12-22T22:40Z red 1 PR#1110 separate browser regression fixture on main; approved fix12291
 2026-12-22T22:43Z fit 0 PR#1111 da651a41 RED1/GREEN18 +3 text; Node/Ruff/fitness pass
 2026-12-22T22:43Z review 0 PR#1111 da651a41ab95748cd93139eba357c19e985cb1b9
+2026-12-22T23:00Z blocked 1 #1103/#1107/#1108 M0 expired20:54Z; owner decision pending; no intake/restart
+2026-12-22T23:01Z check 1 PR#1111 old da651a41 Linux custody digest mismatch; RED3 reproduced
+2026-12-22T23:01Z fit 0 PR#1111 current source hash only; 26 tests pass; fitness green
+2026-12-22T23:01Z review 0 PR#1111 21979642c113f8a848aa2cb21b40d0f0e76c2461
