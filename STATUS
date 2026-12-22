@@ -1087,3 +1087,7 @@
 2026-12-22T18:30Z factory 0 #1095 ready_for_human; publication pending
 2026-12-22T18:30Z factory 0 #1096 ready_for_human; publication pending
 2026-12-22T18:30Z check 1 PR#1100 Linux Ruff E701 x8 in new test; reproduced locally
+2026-12-22T18:34Z fit 0 PR#1100 76ec3371 Ruff pass; 41 tests; fitness green
+2026-12-22T18:34Z review 0 PR#1100 76ec3371cdf109bcb722bd287e5615015670370d
+2026-12-22T18:34Z fit 0 PR#1102 ae9604f9 Ruff pass; 20 tests; fitness green
+2026-12-22T18:34Z review 0 PR#1102 ae9604f9f8ab6d62a541743b1dc1967bf525d1a7
