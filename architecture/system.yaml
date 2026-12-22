@@ -4698,6 +4698,7 @@
         ".getzilla/getzilla/managed_software.py",
         ".getzilla/getzilla/managed_source_build.py",
         ".getzilla/getzilla/opengrep_releases.py",
+        ".getzilla/getzilla/release_transport.py",
         ".getzilla/getzilla/updater.py",
         "scripts/getzilla_baseline.py",
         "scripts/getzilla_install_managed.py",
