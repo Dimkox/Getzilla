@@ -1016,3 +1016,4 @@
 2026-12-22T13:39Z fit 0 PR#1077 exact fresh 66121b85; 70 tests pass; fitness green; three paths
 2026-12-22T13:39Z review 0 PR#1077 66121b8597be4dbab4bc5b1aa151ca1fc0d1ba92
 2026-12-22T13:47Z label 0 #1083 factory; BOM text defect RED; exact planner/scope and selector pass
+2026-12-22T14:00Z check 0 PR#1077 66121b85 Linux/Windows green; wall765s; queue p90 15s; Jira 12148
