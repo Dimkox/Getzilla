@@ -153,7 +153,10 @@ def extract_pdf_text(payload: bytes) -> str:
         encoded_text = text.encode("utf-8")
     except UnicodeError:
         raise LandingMediaError("pdf_decoder_protocol") from None
-    return normalize_landing_text("text", encoded_text)
+    try:
+        return normalize_landing_text("text", encoded_text)
+    except LandingContractError:
+        raise LandingMediaError("pdf_decoder_protocol") from None
 
 
 def extract_pdf_pages(payload: bytes, *, absolute_deadline: float | None = None) -> tuple[str, ...]:
