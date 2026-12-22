@@ -973,3 +973,7 @@
 2026-12-22T09:55Z fit 0 PR#1077 4db8915d six shards; 596 measured weights; 70 tests and fitness pass
 2026-12-22T09:55Z review 0 PR#1077 4db8915df1011ba7abe7c703a511839e77b2ee9f
 2026-12-22T09:55Z draft 0 PR#1077 merge blocked pending measured Linux wall p50 improvement and queue comparison
+2026-12-22T10:03Z close 0 #1071 second answer_not_json refusal; no third generation
+2026-12-22T10:03Z close 0 #1073 proxy journal failure; replacement #1078
+2026-12-22T10:03Z label 0 #1078 factory; same body; planner/scope and selector verified on main
+2026-12-22T10:03Z ask 0 GZDEV-400/12099 model statistics and installed rotator list mismatch
