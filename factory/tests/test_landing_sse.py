@@ -333,6 +333,19 @@ class QwenOmniStreamDecoderTests(unittest.TestCase):
                     chunked.feed(stream[start:start + size])
                 self.assertEqual(b"split stream", chunked.finish().stdout)
 
+    def test_malformed_frame_json_raises_provider_result_error(self):
+        for invalid in (b"{", b"[]"):
+            with self.subTest(invalid=invalid):
+                decoder = QwenOmniStreamDecoder(profile())
+                try:
+                    decoder.feed(b"data: " + invalid + b"\n\n")
+                except LandingProviderError as exc:
+                    self.assertEqual(str(exc), "executor_result")
+                except Exception:
+                    raise AssertionError("SSE feed did not raise LandingProviderError") from None
+                else:
+                    self.fail("SSE feed accepted invalid JSON")
+
 
 class FinishReasonValueTests(unittest.TestCase):
     def test_unhashable_finish_reason_is_refused_with_provider_error(self):

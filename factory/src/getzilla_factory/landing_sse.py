@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import hashlib
 
-from .landing_contracts import strict_json_object
+from .landing_contracts import LandingContractError, strict_json_object
 from .landing_http import HttpLandingExecutionResult
 from .landing_provider import LandingProviderError, MAX_PROVIDER_OUTPUT_BYTES
 
@@ -63,7 +63,10 @@ class QwenOmniStreamDecoder:
                 raise LandingProviderError("executor_sse_incomplete")
             self._done = True
             return
-        document = strict_json_object(raw, maximum=524_288)
+        try:
+            document = strict_json_object(raw, maximum=524_288)
+        except LandingContractError:
+            raise LandingProviderError("executor_result") from None
         identity = document.get("id")
         if (
             not isinstance(identity, str) or not 1 <= len(identity) <= 128
