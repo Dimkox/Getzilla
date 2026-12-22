@@ -989,3 +989,6 @@
 2026-12-22T11:07Z fit 0 PR#1077 f7d7e1cd scratch fixture RED/GREEN; 83 tests, fitness green
 2026-12-22T11:07Z review 0 PR#1077 f7d7e1cd321f7c87fa509771403ad5115fafcd54
 2026-12-22T11:07Z draft 0 PR#1077 remains blocked by #1079 and real green timing evidence
+2026-12-22T11:19Z check 0 PR#1079 2406a561 Linux+Windows success, 50/50 each; draft scope unresolved
+2026-12-22T11:19Z review 0 PR#1079 2406a561451ca1917c95c278ea12b2ca0d4d77f5
+2026-12-22T11:19Z check 0 PR#1077 f7d7e1cd run 51044133826 in progress; no rerun
