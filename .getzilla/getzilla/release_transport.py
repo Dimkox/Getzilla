@@ -6,7 +6,9 @@ or orchestration runs here; host, redirect and byte rules are unchanged.
 Deadline: one response gets ``RELEASE_DEADLINE_SECONDS`` plus the time its declared
 ``Content-Length`` needs at ``MIN_TRANSFER_RATE``. A fixed total alone cannot fit
 both a 2 MiB catalog and a 50 MiB Node archive on a 1 MiB/s link. The byte bound
-caps the declared length, so the deadline stays finite.
+caps the declared length, so the deadline stays finite. The official Python source archive has
+a fixed 700-second total budget for slow links; metadata and other releases
+retain the size-aware deadline.
 """
 from __future__ import annotations
 
@@ -48,6 +50,7 @@ def home_dir() -> Path:
 
 
 RELEASE_DEADLINE_SECONDS = 60
+PYTHON_SOURCE_DEADLINE_SECONDS = 700
 MIN_TRANSFER_RATE = 256 * 1024  # bytes per second; a declared body slower than this fails
 
 
@@ -241,7 +244,10 @@ def _release_fetch(url: str) -> bytes:
         declared = declared_length(response.headers)
         if declared is not None and declared > wire_limit:
             raise ValueError('upstream release wire byte bound exceeded')
-        deadline = transfer_deadline(RELEASE_DEADLINE_SECONDS, declared)
+        python_source = (origin.netloc == 'www.python.org'
+                         and re.fullmatch(r'/ftp/python/(\d+\.\d+\.\d+)/Python-\1\.tgz', origin.path))
+        deadline = (PYTHON_SOURCE_DEADLINE_SECONDS if python_source
+                    else transfer_deadline(RELEASE_DEADLINE_SECONDS, declared))
         transfer = start_transfer(url, declared, deadline)
         chunks, wire, decoded = [], 0, 0
         def failure(detail):
