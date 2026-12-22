@@ -75,14 +75,22 @@ class ProvenanceTests(unittest.TestCase):
             with self.subTest(change=change):
                 invalid = copy.deepcopy(data)
                 row = invalid["measurements"][0]
-                if change == "no-unit": del row["metric"]["unit"]
-                elif change == "wrong-dimension": row["metric"]["unit"] = "bytes"
-                elif change == "boolean": row["target"]["value"] = True
-                elif change == "noncanonical": row["target"]["value"] = "125.50"
-                elif change == "no-baseline": row["target"].update(kind="relative", relative_unit="ratio")
-                elif change == "quantile-na": row["conditions"]["population"] = {"kind": "not_applicable", "reason": "not measured", "source_id": "source-one"}
-                elif change == "authority": row["authority"] = True
-                else: invalid["measurements"] = []
+                if change == "no-unit":
+                    del row["metric"]["unit"]
+                elif change == "wrong-dimension":
+                    row["metric"]["unit"] = "bytes"
+                elif change == "boolean":
+                    row["target"]["value"] = True
+                elif change == "noncanonical":
+                    row["target"]["value"] = "125.50"
+                elif change == "no-baseline":
+                    row["target"].update(kind="relative", relative_unit="ratio")
+                elif change == "quantile-na":
+                    row["conditions"]["population"] = {"kind": "not_applicable", "reason": "not measured", "source_id": "source-one"}
+                elif change == "authority":
+                    row["authority"] = True
+                else:
+                    invalid["measurements"] = []
                 self.assertFalse(validator.is_valid(invalid))
         relative = copy.deepcopy(data)
         relative["measurements"][0]["target"].update(kind="relative", value="0.9", relative_unit="ratio",
