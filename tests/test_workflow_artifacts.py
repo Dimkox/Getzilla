@@ -218,6 +218,52 @@ class RelativePathTests(unittest.TestCase):
 
 
 class WorkflowCompileTests(unittest.TestCase):
+    def test_adapter_graph_v2_contract_is_closed_and_installed_without_changing_v1(self):
+        import copy
+        import hashlib
+        from jsonschema import Draft202012Validator
+
+        schema_path = "schemas/workflow-task-graph-v2.schema.json"
+        self.assertTrue((ROOT / schema_path).is_file(), "version 2 contract is not published")
+        raw = (ROOT / schema_path).read_bytes()
+        v2 = json.loads(raw)
+        v1 = json.loads((ROOT / "schemas/workflow-task-graph-v1.schema.json").read_bytes())
+        Draft202012Validator.check_schema(v2)
+        task = {"task_id": "TASK-" + "1" * 12, "key": "adapter", "title": "Adapter task",
+                "depends_on": [], "covers": ["AC-001"], "files": ["src/adapter.py"],
+                "interfaces": [], "red": ["test"], "green": ["test"],
+                "source_status": "pending", "enrichment_required": [], "source_sha256": "1" * 64}
+        graph = {"schema_version": 1, "change_id": "example", "source_manifest_digest": "2" * 64,
+                 "write_agent": "writer", "review_agents": [], "tasks": [task], "graph_digest": "3" * 64}
+        validator1 = Draft202012Validator(v1)
+        validator2 = Draft202012Validator(v2)
+        self.assertTrue(validator1.is_valid(graph))
+        self.assertFalse(validator2.is_valid(graph))
+        version2 = copy.deepcopy(graph)
+        version2["schema_version"] = 2
+        version2["tasks"][0]["adapter_source"] = {
+            "candidate_id": "4" * 64, "source_commit": "5" * 40, "source_sha256": "6" * 64,
+            "cut_digest": "7" * 64, "requirement_ids": ["REQ-001"],
+        }
+        self.assertTrue(validator2.is_valid(version2))
+        self.assertFalse(validator1.is_valid(version2))
+        for kind in ("absent", "duplicate", "authority", "bad-digest", "duplicate-requirement", "not-pending", "no-covers", "enrichment"):
+            with self.subTest(kind=kind):
+                invalid = copy.deepcopy(version2)
+                bound = invalid["tasks"][0]
+                if kind == "absent": del bound["adapter_source"]
+                elif kind == "duplicate": invalid["tasks"].append(copy.deepcopy(bound))
+                elif kind == "authority": bound["adapter_source"]["authority"] = True
+                elif kind == "bad-digest": bound["adapter_source"]["cut_digest"] = "bad"
+                elif kind == "duplicate-requirement": bound["adapter_source"]["requirement_ids"].append("REQ-001")
+                elif kind == "not-pending": bound["source_status"] = "complete"
+                elif kind == "no-covers": bound["covers"] = []
+                else: bound["enrichment_required"] = ["files"]
+                self.assertFalse(validator2.is_valid(invalid))
+        manifest = json.loads((ROOT / ".getzilla/managed-components.json").read_bytes())["components"]["core"]
+        self.assertIn(schema_path, manifest["files"])
+        self.assertEqual(manifest["owned"][schema_path], {"mode": 420, "sha256": hashlib.sha256(raw).hexdigest()})
+
     @classmethod
     def setUpClass(cls) -> None:
         cls.artifacts = _load_module()
