@@ -251,14 +251,22 @@ class WorkflowCompileTests(unittest.TestCase):
             with self.subTest(kind=kind):
                 invalid = copy.deepcopy(version2)
                 bound = invalid["tasks"][0]
-                if kind == "absent": del bound["adapter_source"]
-                elif kind == "duplicate": invalid["tasks"].append(copy.deepcopy(bound))
-                elif kind == "authority": bound["adapter_source"]["authority"] = True
-                elif kind == "bad-digest": bound["adapter_source"]["cut_digest"] = "bad"
-                elif kind == "duplicate-requirement": bound["adapter_source"]["requirement_ids"].append("REQ-001")
-                elif kind == "not-pending": bound["source_status"] = "complete"
-                elif kind == "no-covers": bound["covers"] = []
-                else: bound["enrichment_required"] = ["files"]
+                if kind == "absent":
+                    del bound["adapter_source"]
+                elif kind == "duplicate":
+                    invalid["tasks"].append(copy.deepcopy(bound))
+                elif kind == "authority":
+                    bound["adapter_source"]["authority"] = True
+                elif kind == "bad-digest":
+                    bound["adapter_source"]["cut_digest"] = "bad"
+                elif kind == "duplicate-requirement":
+                    bound["adapter_source"]["requirement_ids"].append("REQ-001")
+                elif kind == "not-pending":
+                    bound["source_status"] = "complete"
+                elif kind == "no-covers":
+                    bound["covers"] = []
+                else:
+                    bound["enrichment_required"] = ["files"]
                 self.assertFalse(validator2.is_valid(invalid))
         manifest = json.loads((ROOT / ".getzilla/managed-components.json").read_bytes())["components"]["core"]
         self.assertIn(schema_path, manifest["files"])
