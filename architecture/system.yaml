@@ -443,6 +443,14 @@
     },
     {
       "compatibility": "bidirectional",
+      "id": "CONTRACT-FACTORY-LANDING-BACKEND-CAPABILITY-V4",
+      "kind": "json_schema",
+      "path": "factory/contracts/jsonschema/landing-backend-capability.v4.schema.json",
+      "role": "bidirectional",
+      "version": "4"
+    },
+    {
+      "compatibility": "bidirectional",
       "id": "CONTRACT-FACTORY-LANDING-ATTEMPT-STATUS-V1",
       "kind": "json_schema",
       "path": "factory/contracts/jsonschema/landing-attempt-status.v1.schema.json",
@@ -504,6 +512,14 @@
       "path": "factory/contracts/openapi/landing-failover.v3.json",
       "role": "bidirectional",
       "version": "3"
+    },
+    {
+      "compatibility": "bidirectional",
+      "id": "CONTRACT-FACTORY-LANDING-FAILOVER-OPENAPI-V4",
+      "kind": "openapi",
+      "path": "factory/contracts/openapi/landing-failover.v4.json",
+      "role": "bidirectional",
+      "version": "4"
     },
     {
       "compatibility": "bidirectional",
@@ -3918,7 +3934,8 @@
         "CONTRACT-FACTORY-LANDING-ATTEMPT-STATUS-V1",
         "CONTRACT-FACTORY-LANDING-FAILOVER-CONFIG-V1",
         "CONTRACT-FACTORY-LANDING-FAILOVER-RESULT-V1",
-        "CONTRACT-FACTORY-LANDING-BACKEND-CAPABILITY-V3"
+        "CONTRACT-FACTORY-LANDING-BACKEND-CAPABILITY-V3",
+        "CONTRACT-FACTORY-LANDING-BACKEND-CAPABILITY-V4"
       ],
       "repository_paths": [
         "factory/contracts/jsonschema/landing-attempt.v1.schema.json",
@@ -3959,7 +3976,8 @@
         "factory/contracts/jsonschema/landing-attempt-status.v1.schema.json",
         "factory/contracts/jsonschema/landing-failover-config.v1.schema.json",
         "factory/contracts/jsonschema/landing-failover-result.v1.schema.json",
-        "factory/contracts/jsonschema/landing-backend-capability.v3.schema.json"
+        "factory/contracts/jsonschema/landing-backend-capability.v3.schema.json",
+        "factory/contracts/jsonschema/landing-backend-capability.v4.schema.json"
       ],
       "runtime": {
         "evidence": "source_described",
@@ -4072,7 +4090,8 @@
         "CONTRACT-FACTORY-SEMANTIC-OPENAPI",
         "CONTRACT-FACTORY-LANDING-FAILOVER-OPENAPI-V1",
         "CONTRACT-FACTORY-LANDING-FAILOVER-OPENAPI-V2",
-        "CONTRACT-FACTORY-LANDING-FAILOVER-OPENAPI-V3"
+        "CONTRACT-FACTORY-LANDING-FAILOVER-OPENAPI-V3",
+        "CONTRACT-FACTORY-LANDING-FAILOVER-OPENAPI-V4"
       ],
       "repository_paths": [
         "factory/.env.example",
