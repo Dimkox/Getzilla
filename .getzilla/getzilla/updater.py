@@ -185,7 +185,7 @@ def _tail(process: subprocess.CompletedProcess) -> str:
 
 
 def update_agents(run: Runner, which: Callable[[str], str | None] = shutil.which, *, root=None, fetch=None,
-                  report: Report | None = None) -> list[Result]:
+                  report: Report | None = None, environment_verifier=None, archive_reader=None) -> list[Result]:
     """Update installed agents through the same exact verified managed installer."""
     from .managed_environment import execute
     from .managed_software import install_software
@@ -194,24 +194,31 @@ def update_agents(run: Runner, which: Callable[[str], str | None] = shutil.which
     # Native calls require the isolated environment-capable runner, never an
     # ambient global npm installer. Explicit test runners may accept **kwargs.
     native = execute if run is _default_runner else run
+    environment = {} if environment_verifier is None else {'environment_verifier': environment_verifier}
+    if archive_reader is not None:
+        environment['archive_reader'] = archive_reader
     for command in (*NPM_AGENTS, 'claude', 'grok'):
         if not which(command):
             continue
         progress_step(f'agent:{command}: python, git, node, npm, {command}')
         installed = install_software(root, STACK_DIR.parent, agent=command,
-                                     fetch=fetch or _release_fetch, run=native, which=which)
+                                     fetch=fetch or _release_fetch, run=native, which=which, **environment)
         results += _emit(report, [Result('agent:'+command+':'+row['component'],
                                          'ok' if row['status'] == 'complete' else 'fail', json.dumps(row))
                                   for row in installed['components']])
     return results
 
 
-def update_jscpd(run: Runner, which: Callable[[str], str | None] = shutil.which, *, root=None, fetch=None) -> list[Result]:
+def update_jscpd(run: Runner, which: Callable[[str], str | None] = shutil.which, *, root=None, fetch=None,
+                 environment_verifier=None, archive_reader=None) -> list[Result]:
     from .managed_environment import execute
     from .managed_software import install_software
     progress_step('tool:jscpd: python, git, node, npm, jscpd')
+    environment = {} if environment_verifier is None else {'environment_verifier': environment_verifier}
+    if archive_reader is not None:
+        environment['archive_reader'] = archive_reader
     report = install_software(root or home_dir(), STACK_DIR.parent, tools=('jscpd',),
-                              fetch=fetch or _release_fetch, run=execute if run is _default_runner else run, which=which)
+                              fetch=fetch or _release_fetch, run=execute if run is _default_runner else run, which=which, **environment)
     return [Result('tool:'+row['component'], 'ok' if row['status'] == 'complete' else 'fail', json.dumps(row))
             for row in report['components']]
 
@@ -356,8 +363,15 @@ def run_all(root: Path, *, run: Runner = _default_runner, fetch: Fetch = _defaul
     wanted = set(components or ('agents', 'sources', 'osv', 'opengrep', 'jscpd', 'baseline'))
     release = _release_fetch if fetch is _default_fetch else fetch
     results: list[Result] = []
+    from .interpreter import OPT_OUT, UPDATER_HANDOFF
+    from .managed_update_environment import QualityRefresh
+    from .managed_update_archives import CommonArchives
+    explicitly_opted_out = os.environ.get(OPT_OUT) == '1' and os.environ.get(UPDATER_HANDOFF) != '1'
+    environment_verifier = None if explicitly_opted_out else QualityRefresh(root)
+    archive_reader = CommonArchives().read
     if 'agents' in wanted:
-        results += update_agents(run, which, root=root, fetch=release, report=report)
+        results += update_agents(run, which, root=root, fetch=release, report=report,
+                                 environment_verifier=environment_verifier, archive_reader=archive_reader)
     if {'sources', 'baseline'} & wanted:
         progress_step('baseline: Superpowers, BMAD, Spec Kit')
         results += _emit(report, update_sources(run, root, fetch=release))
@@ -367,7 +381,8 @@ def run_all(root: Path, *, run: Runner = _default_runner, fetch: Fetch = _defaul
         progress_step('tool:opengrep')
         results += _emit(report, update_opengrep(release, root, run=run))
     if 'jscpd' in wanted:
-        results += _emit(report, update_jscpd(run, which, root=root, fetch=release))
+        results += _emit(report, update_jscpd(run, which, root=root, fetch=release,
+                                               environment_verifier=environment_verifier, archive_reader=archive_reader))
     return results
 
 
