@@ -1049,3 +1049,6 @@
 2026-12-22T17:00Z check 0 3d7ae44211c922249e4d59261991624aed4f0589 push green; wall1623s; all tasks done
 2026-12-22T17:03Z deploy 0 3d7ae44211c922249e4d59261991624aed4f0589 HTTP200; worker exact; Jira12183
 2026-12-22T17:03Z models 1 3d7ae44211c922249e4d59261991624aed4f0589 GET403; prior 3 :free retained
+2026-12-22T17:07Z label 0 #1092 factory; NUL path RED; exact preflight; scratch GREEN5
+2026-12-22T17:07Z label 0 #1093 factory; unhashable profile RED; exact preflight GREEN2
+2026-12-22T17:07Z label 0 #1094 factory; malformed SSE JSON RED; exact preflight GREEN32
