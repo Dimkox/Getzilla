@@ -50,7 +50,7 @@ def _github_tool(component, fetch, system, arch):
     return releases.github_asset(release, name, component=component)
 
 
-def plan(fetch, *, system, arch, agent, tools):
+def plan(fetch, *, system, arch, agent, tools, git_install=None):
     selected = set(tools)
     if selected - TOOLS:
         raise ValueError('unknown selected managed tools: '+','.join(sorted(selected-TOOLS)))
@@ -58,7 +58,8 @@ def plan(fetch, *, system, arch, agent, tools):
         selected.add('php')
     resolvers = {
         'python': lambda: releases.python_windows(fetch, arch) if system == 'windows' else releases.python_source(fetch),
-        'git': lambda: releases.git_windows(fetch, arch) if system == 'windows' else releases.git_source(fetch),
+        'git': lambda: releases.git_windows(fetch, arch) if system == 'windows' else releases.git_source(
+            fetch, **({'installed': git_install} if git_install is not None else {})),
         'node': lambda: releases.node_release(fetch, system, arch),
         'npm': lambda: releases.npm_release('npm', fetch),
     }
@@ -120,11 +121,14 @@ def verify_environment(home, fetch):
 
 
 def install_software(root, home, *, agent=None, tools=(), fetch=None, run=execute, which=shutil.which,
-                     system=None, architecture=None, verify_only=False):
+                     system=None, architecture=None, verify_only=False, git_install=None):
     from .release_transport import _release_fetch
     fetch = fetch or _release_fetch
     system, arch = _host(system, architecture)
-    targets, records = plan(fetch, system=system, arch=arch, agent=agent, tools=tools)
+    if git_install is not None and (not verify_only or system == 'windows'):
+        raise ValueError('Git install resolution is only for the Unix final probe')
+    targets, records = plan(fetch, system=system, arch=arch, agent=agent, tools=tools,
+                            **({'git_install': git_install} if git_install is not None else {}))
     root.mkdir(parents=True, exist_ok=True, mode=0o700)
     paths = {}
     if not verify_only:
@@ -210,6 +214,11 @@ def install_software(root, home, *, agent=None, tools=(), fetch=None, run=execut
                     publish_command(root, command, [str(path)])
             records.append(dict(component=component, status='complete', target=target.version, actual=observation.get('actual', target.version),
                                 path=str(paths[component]), origin=target.metadata_url, metadata_sha256=target.metadata_sha256))
+            if component == 'git' and system != 'windows':
+                records[-1].update(archive_sha256=target.sha256)
+                for key in ('announced_version', 'checksum_lag', 'install_resolution'):
+                    if key in target.requirements:
+                        records[-1][key] = target.requirements[key]
         except (OSError, ValueError, KeyError, TypeError) as exc:
             records.append(dict(component=component, status='incomplete', target=target.version, error=str(exc), **observation))
     try:
