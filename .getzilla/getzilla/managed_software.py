@@ -121,7 +121,8 @@ def verify_environment(home, fetch):
 
 
 def install_software(root, home, *, agent=None, tools=(), fetch=None, run=execute, which=shutil.which,
-                     system=None, architecture=None, verify_only=False, git_install=None, environment_verifier=None):
+                     system=None, architecture=None, verify_only=False, git_install=None, environment_verifier=None,
+                     archive_reader=None):
     from .release_transport import _release_fetch
     fetch = fetch or _release_fetch
     system, arch = _host(system, architecture)
@@ -131,6 +132,10 @@ def install_software(root, home, *, agent=None, tools=(), fetch=None, run=execut
                             **({'git_install': git_install} if git_install is not None else {}))
     root.mkdir(parents=True, exist_ok=True, mode=0o700)
     paths = {}
+
+    def archive(target):
+        return fetch(target.url) if archive_reader is None else archive_reader(target, fetch)
+
     if not verify_only:
         os.environ['PATH'] = str(root/'bin')+os.pathsep+os.environ.get('PATH', '')
     for component in ('python', 'git', 'pwsh', 'node', 'npm', 'php', 'composer', 'syft', 'trivy', 'cosign', 'gh', 'jscpd',
@@ -167,12 +172,12 @@ def install_software(root, home, *, agent=None, tools=(), fetch=None, run=execut
                 paths[component] = Path(path)
             elif component == 'npm':
                 node = paths['node']
-                path = install_npm(target, fetch(target.url), root, node, run=run, node_version=targets['node'].version)
+                path = install_npm(target, archive(target), root, node, run=run, node_version=targets['node'].version)
                 paths[component] = path
                 publish_command(root, 'npm', [str(node), str(path)])
                 publish_command(root, 'npx', [str(node), str(path.parent/'npx-cli.js')])
             elif component == 'agent:claude':
-                path = install_runtime(target, fetch(target.url), root, executable=target.filename, run=run, observation=observation)
+                path = install_runtime(target, archive(target), root, executable=target.filename, run=run, observation=observation)
                 paths[component] = path
                 publish_command(root, 'claude', [str(path)])
             elif component.startswith('agent:') or component == 'jscpd':
@@ -186,7 +191,7 @@ def install_software(root, home, *, agent=None, tools=(), fetch=None, run=execut
                 parts = [int(p) for p in (version or '0.0.0').split('.')]
                 if result.returncode or (parts+[0, 0])[:3][0]*10000+(parts+[0, 0])[:3][1]*100+(parts+[0, 0])[:3][2] < target.requirements['php']:
                     raise ValueError('current Composer is incompatible with actual PHP; no LTS fallback')
-                path = install_runtime(target, fetch(target.url), root, executable='composer.phar', launcher=(str(php),), run=run)
+                path = install_runtime(target, archive(target), root, executable='composer.phar', launcher=(str(php),), run=run)
                 paths[component] = path
                 publish_command(root, 'composer', [str(php), str(path)])
             else:
@@ -198,15 +203,15 @@ def install_software(root, home, *, agent=None, tools=(), fetch=None, run=execut
                     if probe.returncode == 0 and parse_tool_version('python3', probe.stdout or '') == target.version:
                         path = base
                     else:
-                        path = install_source(target, fetch(target.url), root, run=run)
+                        path = install_source(target, archive(target), root, run=run)
                 elif component in {'git', 'php'} and system != 'windows':
-                    path = install_source(target, fetch(target.url), root, run=run)
+                    path = install_source(target, archive(target), root, run=run)
                 else:
                     executable = {'git': 'cmd/git.exe', 'gh': 'bin/gh.exe' if system == 'windows' else 'bin/gh',
                                   'node': 'node.exe' if system == 'windows' else 'bin/node'}.get(component,
                                   component+('.exe' if system == 'windows' else ''))
                     args = ('-v',) if component == 'php' else ('version',) if component in {'syft', 'cosign'} else ('--version',)
-                    path = install_runtime(target, fetch(target.url), root, executable=executable, run=run, version_args=args)
+                    path = install_runtime(target, archive(target), root, executable=executable, run=run, version_args=args)
                 if component == 'git':
                     probe_git_https(path, root, os.environ)
                 paths[component] = path
