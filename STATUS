@@ -1025,3 +1025,4 @@
 2026-12-22T14:42Z retry 0 #1084 second generation of #1083; old closed; unlabelled pending preflight
 2026-12-22T14:59Z deploy 0 3ee5fe69bf9a2f0c751e7a1408015585bd08b823 health 200; worker exact; Jira 12161
 2026-12-22T14:59Z models 1 3ee5fe69bf9a2f0c751e7a1408015585bd08b823 update GET HTTP403; prior 3 :free retained
+2026-12-22T15:00Z label 0 #1084 factory second generation; exact planner/scope/selector pass
