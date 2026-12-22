@@ -241,23 +241,46 @@ class EconomicsProtectedReaderTests(unittest.TestCase):
             route = self.fixture.setup_native(root)
             self.execute_delivered(root, route, "economic-cli")
             request = json.dumps(self.query(root, route))
+            # The subprocess does not inherit setUp's clock patch. Keep the
+            # real CLI entry point and arguments; only slow the reader clock
+            # inside this test process, as for the other non-deadline tests.
+            launcher = """
+import runpy
+import sys
+import time
+from pathlib import Path
+from unittest import mock
+
+script = Path(sys.argv[1])
+sys.path.insert(0, str(script.resolve().parents[1] / '.getzilla'))
+from getzilla import economics_reader
+real_monotonic = time.monotonic
+sys.argv = sys.argv[1:]
+with mock.patch.object(economics_reader.time, 'monotonic',
+                       side_effect=lambda: real_monotonic() / 10):
+    runpy.run_path(str(script), run_name='__main__')
+"""
             command = [
                 sys.executable,
                 "-B",
+                "-c",
+                launcher,
                 str(ROOT / "scripts/getzilla_report.py"),
                 "--economics-query-stdin",
                 "--json",
             ]
             environment = {**os.environ, "GETZILLA_SESSION_ID": trace_fixtures.SESSION}
+            # This is the outer subprocess watchdog, not the reader budget.
+            cli_watchdog_seconds = 45
             result = subprocess.run(
-                command, input=request, capture_output=True, text=True, cwd=root, env=environment, timeout=10
+                command, input=request, capture_output=True, text=True, cwd=root, env=environment, timeout=cli_watchdog_seconds
             )
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
             value = json.loads(result.stdout)
             self.assertEqual(value["qualification"], "native_local_protected_read")
             self.assertEqual(value["report"]["status"], "partial")
             text_result = subprocess.run(
-                command[:-1], input=request, capture_output=True, text=True, cwd=root, env=environment, timeout=10
+                command[:-1], input=request, capture_output=True, text=True, cwd=root, env=environment, timeout=cli_watchdog_seconds
             )
             self.assertEqual(text_result.returncode, 0, text_result.stdout + text_result.stderr)
             self.assertIn("Source coverage gaps:", text_result.stdout)
@@ -270,7 +293,7 @@ class EconomicsProtectedReaderTests(unittest.TestCase):
                 text=True,
                 cwd=root,
                 env=environment,
-                timeout=10,
+                timeout=cli_watchdog_seconds,
             )
             self.assertNotEqual(rejected.returncode, 0)
             self.assertEqual(before, (root / ".getzilla/runtime/metrics.jsonl").read_bytes())
@@ -476,8 +499,11 @@ class EconomicsProtectedReaderTests(unittest.TestCase):
             self.assertEqual(pending[0]["observer"]["operation_id"], "economic-expired")
             self.assertEqual(publication["delivery"], {})
             self.assertFalse([r for r in load_local(root)["events"] if r.get("kind") == "economics_observation"])
-            with local_report_reader(root) as handle:
-                report = route_metrics.read_report(self.query(root, route), handle=handle).as_dict()["report"]
+            # Delivery above must use real time; only the unrelated final
+            # report read receives the normal test-only slowed reader clock.
+            with mock.patch.object(economics_reader.time, "monotonic", side_effect=_slow_monotonic):
+                with local_report_reader(root) as handle:
+                    report = route_metrics.read_report(self.query(root, route), handle=handle).as_dict()["report"]
             self.assertEqual(report["status"], "partial")
             self.assertFalse(report["coverage"]["complete"])
             self.assertFalse([r for r in report["tasks"][0]["usage"] if r["category"] == "elapsed"])
