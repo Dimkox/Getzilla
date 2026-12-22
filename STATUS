@@ -970,3 +970,6 @@
 2026-12-22T09:49Z refused 1 #1071 needs_human answer_not_json nvidia/nemotron-3.5-super-vl:free; second issue
 2026-12-22T09:49Z check 1 #1073 needs_human unclassified_failure model null; 20:57:49Z
 2026-12-22T09:49Z ask 0 GZDEV-400/12096 25 retry heads and 21 shard2 failures; no test changes
+2026-12-22T09:55Z fit 0 PR#1077 4db8915d six shards; 596 measured weights; 70 tests and fitness pass
+2026-12-22T09:55Z review 0 PR#1077 4db8915df1011ba7abe7c703a511839e77b2ee9f
+2026-12-22T09:55Z draft 0 PR#1077 merge blocked pending measured Linux wall p50 improvement and queue comparison
