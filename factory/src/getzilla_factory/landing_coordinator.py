@@ -72,13 +72,13 @@ class LandingCoordinator:
         repair_codes: tuple[str, ...] = ()
         seen_repairs: set[str] = set()
         for ordinal in range(1, MAX_LANDING_ATTEMPTS + 1):
+            started = self._timestamp()
             candidate = self._workspace.build_candidate(
                 spec,
                 self._renderer,
                 ordinal=ordinal,
                 repair_codes=repair_codes,
             )
-            started = self._timestamp()
             completed = self._timestamp()
             attempt = LandingAttemptV1.from_facts(
                 {
