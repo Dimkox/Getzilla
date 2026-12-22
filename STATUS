@@ -1134,3 +1134,5 @@
 2026-12-22T21:02Z check 0 124d647a updater pinned sources: 3/3 on git2.43 and 2.98; no repro
 2026-12-22T21:02Z check 0 adb4a227f07514e39d92a72d16666de7904965e2 main Linux/Windows green; run51166684810; CI sample6/10 wall684s
 2026-12-22T21:07Z deploy 0 adb4a227f07514e39d92a72d16666de7904965e2 HTTP200 worker active0 restarts; pypdf7.4.2; next intake21:27:33
+2026-12-22T21:08Z check 0 PR#1104 bbafcce0 Linux/Windows green run51167157540; exact review pending
+2026-12-22T21:08Z review 0 PR#1110 124d647a0b1efb7d5107f435b15fb80249c34cdd
