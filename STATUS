@@ -1150,3 +1150,5 @@
 2026-12-22T23:01Z check 1 PR#1111 old da651a41 Linux custody digest mismatch; RED3 reproduced
 2026-12-22T23:01Z fit 0 PR#1111 current source hash only; 26 tests pass; fitness green
 2026-12-22T23:01Z review 0 PR#1111 21979642c113f8a848aa2cb21b40d0f0e76c2461
+2026-12-22T23:30Z blocked 1 #1103/#1107/#1108 intake23:28 scan_unavailable M0 expired; owner decision pending
+2026-12-22T23:30Z ready 0 PR#1111 21979642 approved12296; exact Linux/Windows green; automerge
