@@ -27,6 +27,68 @@ def snapshot():
 
 
 class ProvenanceTests(unittest.TestCase):
+    def test_measurement_snapshot_v3_contract_preserves_v1_v2_runtime(self):
+        import json
+        from jsonschema import Draft202012Validator
+
+        schema_path = Path(__file__).resolve().parents[1] / "schemas/requirement-intake-v3.schema.json"
+        self.assertTrue(schema_path.is_file(), "measurement snapshot v3 contract is missing")
+        schema = json.loads(schema_path.read_bytes())
+        Draft202012Validator.check_schema(schema)
+        validator = Draft202012Validator(schema)
+        data = snapshot()
+        original = copy.deepcopy(data)
+        self.assertEqual(validate_intake(data)["version"], 1)
+        self.assertFalse(validator.is_valid(data))
+        supplemental = copy.deepcopy(data)
+        supplemental["version"] = 2
+        supplemental["supplemental_source"] = {"id": "extra", "path": "src/retention.py", "commit": "d" * 40,
+            "sha256": "e" * 64, "media_type": "image/png", "requirement_ids": ["REQ-001"]}
+        self.assertEqual(validate_intake(supplemental)["version"], 2)
+        self.assertFalse(validator.is_valid(supplemental))
+        data["version"] = 3
+        ref = {"id": "fixture:definition", "version": "1", "sha256": "a" * 64}
+        condition = {"kind": "ref", "ref": ref}
+        measurement = {"id": "measurement-1", "requirement_id": "REQ-001", "criterion_id": "AC-001",
+                       "component": "service", "operation": "read", "scope": "project",
+                       "metric": {"id": "latency", "statistic": "p95", "dimension": "duration", "unit": "ms"},
+                       "target": {"kind": "absolute", "comparator": "at_most", "value": "125.5", "source_id": "source-one"},
+                       "conditions": {"environment": ref, "workload": ref, "window": condition, "population": condition},
+                       "verification": {"kind": "test", "reference": ref}}
+        data["measurements"] = [measurement]
+        self.assertTrue(validator.is_valid(data))
+        combined = copy.deepcopy(data)
+        combined["supplemental_source"] = supplemental["supplemental_source"]
+        self.assertTrue(validator.is_valid(combined))
+        with self.assertRaises(IntakeError):
+            validate_intake(combined)
+        # Publishing a new schema must not give an old runtime new authority.
+        with self.assertRaises(IntakeError):
+            validate_intake(data)
+        self.assertEqual(validate_intake(original)["version"], 1)
+        for field in measurement:
+            with self.subTest(field=field):
+                invalid = copy.deepcopy(data)
+                del invalid["measurements"][0][field]
+                self.assertFalse(validator.is_valid(invalid))
+        for change in ("no-unit", "wrong-dimension", "boolean", "noncanonical", "no-baseline", "quantile-na", "authority", "no-measurements"):
+            with self.subTest(change=change):
+                invalid = copy.deepcopy(data)
+                row = invalid["measurements"][0]
+                if change == "no-unit": del row["metric"]["unit"]
+                elif change == "wrong-dimension": row["metric"]["unit"] = "bytes"
+                elif change == "boolean": row["target"]["value"] = True
+                elif change == "noncanonical": row["target"]["value"] = "125.50"
+                elif change == "no-baseline": row["target"].update(kind="relative", relative_unit="ratio")
+                elif change == "quantile-na": row["conditions"]["population"] = {"kind": "not_applicable", "reason": "not measured", "source_id": "source-one"}
+                elif change == "authority": row["authority"] = True
+                else: invalid["measurements"] = []
+                self.assertFalse(validator.is_valid(invalid))
+        relative = copy.deepcopy(data)
+        relative["measurements"][0]["target"].update(kind="relative", value="0.9", relative_unit="ratio",
+            baseline={"reference": ref, "metric_digest": "b" * 64, "conditions_digest": "c" * 64})
+        self.assertTrue(validator.is_valid(relative))
+
     def pair(self, operator, value, unit='days'):
         data = snapshot()
         second = copy.deepcopy(data['requirements'][0])
