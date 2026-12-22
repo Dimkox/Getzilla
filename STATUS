@@ -1018,3 +1018,5 @@
 2026-12-22T13:47Z label 0 #1083 factory; BOM text defect RED; exact planner/scope and selector pass
 2026-12-22T14:00Z check 0 PR#1077 66121b85 Linux/Windows green; wall765s; queue p90 15s; Jira 12148
 2026-12-22T14:20Z intake 0 #1083 submitted=1 rejected=0 skipped=8; leased 14:19:17Z
+2026-12-22T14:30Z refused 1 #1083 non_unique_edit nvidia/nemotron-3.5-super-vl:free; 14:21:44Z
+2026-12-22T14:30Z ready 0 PR#1077 66121b85 exact approved 12150; green gates; draft removed
