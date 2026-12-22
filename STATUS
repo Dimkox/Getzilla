@@ -950,3 +950,7 @@
 2026-12-22T07:34Z review 0 PR#1076 8964bde2f8c301361f0e1061be432f737a425362
 2026-12-22T07:34Z check 0 PR#1072 T22 retry passed; native installer failures deferred
 2026-12-22T07:34Z check 0 PR#1075 Linux x64 retry passed; arm64 failure deferred
+2026-12-22T08:02Z check 0 PR#1076 8964bde2 Linux and Windows success; exact-head verdict pending
+2026-12-22T08:02Z check 0 PR#1074 da99d45b Linux and Windows success; exact-head architecture verdict pending
+2026-12-22T08:02Z host 0 108eb25c1fe8595299288eff5f23a3f9c488777b ProBook/claw reachable; worker/proxy active
+2026-12-22T08:02Z worker 1 #1071 07:59Z packet-unavailable; 07:12Z intake submitted=2; no issue ID
