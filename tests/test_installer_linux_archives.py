@@ -91,6 +91,27 @@ class LinuxArchiveTests(unittest.TestCase):
         self.assertEqual(target.requirements['announced_version'], '2.56.1')
         self.assertIs(target.requirements['checksum_lag'], True)
 
+    def test_git_final_probe_uses_install_resolution_if_publication_advances(self):
+        old = b'a'*64+b'  git-2.56.1.tar.gz\n'
+        new = b'b'*64+b'  git-2.98.0.tar.gz\n'
+        def resolver(announced, sums):
+            return lambda url: sums if url.endswith('sha256sums.asc') else ('Latest version: '+announced).encode()
+        for announced in ('2.56.1', '2.98.0'):
+            with self.subTest(announced=announced):
+                selected = latest_releases.git_source(resolver(announced, old))
+                final = latest_releases.git_source(resolver('2.98.0', old+new),
+                                                    installed=(selected.version, selected.sha256))
+                self.assertEqual((final.version, final.sha256), ('2.56.1', 'a'*64))
+        self.assertEqual(latest_releases.git_source(resolver('2.98.0', old+new)).version, '2.98.0')
+        for sums, version, checksum in (
+            (new, '2.56.1', 'a'*64),
+            (old+old+new, '2.56.1', 'a'*64),
+            (b'c'*64+b'  git-2.56.1.tar.gz\n'+new, '2.56.1', 'a'*64),
+            (old+new, '2.99.0', 'a'*64),
+        ):
+            with self.subTest(version=version, sums=sums), self.assertRaises(ValueError):
+                latest_releases.git_source(resolver('2.98.0', sums), installed=(version, checksum))
+
     def test_git_refuses_absent_malformed_or_ambiguous_official_gzip_sums(self):
         page = b'Latest version: 2.56.1'
         older = b'c'*64+b'  git-2.55.0.tar.gz\n'

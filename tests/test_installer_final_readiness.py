@@ -15,7 +15,18 @@ class InstallerFinalReadinessTests(unittest.TestCase):
             home = Path(owned)
             (home / '.venv/bin').mkdir(parents=True)
             python = home / '.venv/bin/python'
-            python.write_text('#!/bin/bash\nprintf "managed-python:%s\\n" "$*"\nexit 0\n')
+            python.write_text('''#!/bin/bash
+if [[ "$*" == *--verify-git-install* ]]; then
+    IFS= read -r report
+    [[ "$report" == '{"status":"complete","components":[{"component":"git"}]}' ]] || exit 1
+    echo verified-install-handoff
+elif [[ "$*" == *getzilla_install_managed.py* ]]; then
+    echo '{"status":"complete","components":[{"component":"git"}]}'
+else
+    printf "managed-python:%s\\n" "$*"
+fi
+exit 0
+''')
             python.chmod(0o755)
             source = (ROOT / 'scripts/install.sh').read_text().rsplit('main "$@"', 1)[0]
             harness = home / 'join.sh'
@@ -25,7 +36,6 @@ find_python() { printf '%s/.venv/bin/python' "$GETZILLA_HOME"; }
 choose_agent() { echo qwen; }
 choose_provider() { echo openrouter; }
 choose_eu_ai_act() { :; }
-install_agent() { :; }
 fetch_getzilla() { :; }
 link_getzilla_command() { :; }
 setup_python_env() { :; }
@@ -41,6 +51,7 @@ main
             self.assertNotEqual(result.returncode, 0)
             self.assertNotIn('Getzilla is ready', result.stdout)
             self.assertIn('baseline-updated', result.stdout)
+            self.assertIn('verified-install-handoff', result.stdout)
             self.assertIn('managed-python:scripts/getzilla_doctor.py', result.stdout)
             self.assertLess(result.stdout.index('baseline-updated'),
                             result.stdout.index('managed-python:scripts/getzilla_doctor.py'))

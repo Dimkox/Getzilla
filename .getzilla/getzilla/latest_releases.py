@@ -384,7 +384,7 @@ def python_source(fetch: Fetch) -> Target:
                                 'signature_material': artifact+'.sigstore', 'signature_verified': False})
 
 
-def git_source(fetch: Fetch) -> Target:
+def git_source(fetch: Fetch, *, installed: tuple[str, str] | None = None) -> Target:
     url = 'https://git-scm.com/install/'
     raw = fetch(url)
     text, _ = _ReleaseHTML.read(raw)
@@ -421,14 +421,29 @@ def git_source(fetch: Fetch) -> Target:
         version = candidates[0]
         requirements.update(announced_version=announced, checksum_lag=True)
 
+    def exact_sum(selected):
+        name = f'git-{selected}.tar.gz'
+        selected_rows = rows.get(selected, [])
+        digest = re.fullmatch(rb'([a-f0-9]{64})  '+re.escape(name.encode())+rb'\r?',
+                              selected_rows[0]) if len(selected_rows) == 1 else None
+        if digest is None:
+            raise ValueError(error)
+        return digest[1].decode()
+
+    checksum = exact_sum(version)
+    if installed is not None:
+        # A successful install hands its own resolution to the final probe.
+        # Revalidate that exact archive against the freshly fetched official
+        # manifest; a handoff alone never qualifies an archive.
+        chosen, prior_checksum = installed
+        key = stable(chosen)
+        if not key or key > stable(announced) or exact_sum(chosen) != prior_checksum:
+            raise ValueError('Git install resolution no longer has the same exact official checksum')
+        version, checksum = chosen, prior_checksum
+        requirements['install_resolution'] = True
     filename = f'git-{version}.tar.gz'
-    selected_rows = rows[version]
-    digest = re.fullmatch(rb'([a-f0-9]{64})  '+re.escape(filename.encode())+rb'\r?',
-                          selected_rows[0]) if len(selected_rows) == 1 else None
-    if digest is None:
-        raise ValueError(error)
     return Target('git', version, 'https://www.kernel.org/pub/software/scm/git/'+filename,
-                  sha256=digest[1].decode(), filename=filename, metadata_url=url,
+                  sha256=checksum, filename=filename, metadata_url=url,
                   metadata_sha256=hashlib.sha256(raw+sums).hexdigest(),
                   requirements=requirements)
 
