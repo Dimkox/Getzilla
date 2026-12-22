@@ -411,7 +411,7 @@ class GrokReasoningUsageTests(PaidProtocolTestCase):
                 profile = HttpLandingProfile.for_provider(profile_id, available=True)
                 facts = profile.to_facts()
                 legacy_pdf_digest = "55d527a6fbaa3e54340cb0fba9764c4b3682610b38c6b4d7555304b9432454ae"
-                self.assertEqual("6.21.4", facts["pdf_parser_version"])
+                self.assertEqual("7.4.2", facts["pdf_parser_version"])
                 self.assertNotEqual(legacy_pdf_digest, facts["pdf_decoder_digest"])
                 legacy_facts = {**facts, "pdf_parser_version": "6.18.1",
                                 "pdf_decoder_digest": legacy_pdf_digest}
@@ -886,7 +886,7 @@ class QwenCredentialAndProfileTests(PaidProtocolTestCase):
         # The current contract binds every profile to its parser version and worker bytes.
         import json
         schema = json.loads((Path(live.__file__).parents[2]
-                             / "contracts/jsonschema/landing-backend-capability.v3.schema.json").read_text())
+                             / "contracts/jsonschema/landing-backend-capability.v4.schema.json").read_text())
         declared = {item["profile_id"]: item for item in schema["properties"]["profile"]["enum"]}
         self.assertEqual(set(HTTP_PROFILES), set(declared))
         for profile_id in HTTP_PROFILES:
