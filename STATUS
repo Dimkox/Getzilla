@@ -1351,3 +1351,4 @@
 2026-12-23T17:38:00Z ready 0 PR#1143 d5513291 exact verdict+CI; automerge
 2026-12-23T17:42:00Z merge 0 PR#1143 dca2da6d46d85558157bb19e4d55f1ca8ad666f6
 2026-12-23T17:43:00Z retry 0 PR#1144 shard1 VibeVM race named3/3; attempt1
+2026-12-23T17:50:00Z l5 0 #563 T03-T06 reuse; free adapter RED/GREEN7; Jira258/12588
