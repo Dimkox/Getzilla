@@ -212,7 +212,8 @@ class DeterministicLandingRenderer:
         suffix = source_html[end:]
         stylesheet = '  <link rel="stylesheet" href="/content.css">\n'
         content_tag = '<link rel="stylesheet" href="/content.css">'
-        if not any(line.strip() == content_tag for line in prefix.splitlines()):
+        existing_link_tags = re.findall(r"<link\b[^>]*>", prefix, re.IGNORECASE)
+        if content_tag not in existing_link_tags:
             head_end = prefix.find("</head>")
             if head_end < 0:
                 raise LandingRenderError("source_head_boundary")

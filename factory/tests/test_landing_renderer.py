@@ -448,5 +448,23 @@ class ExistingStylesheetFormattingTests(unittest.TestCase):
         self.assertEqual(source_surface_facts(rendered.index_html.decode()),
                          source_surface_facts(source))
 
+class InlineContentStylesheetTests(unittest.TestCase):
+    def test_existing_link_on_shared_line_is_not_duplicated(self):
+        tag = '<link rel="stylesheet" href="/content.css">'
+        index = '<link rel="stylesheet" href="/index.css">'
+        for source in (SOURCE_INDEX.replace("</head>", tag + "</head>"),
+                       SOURCE_INDEX.replace(index, tag + index)):
+            with self.subTest(source=source[-80:]):
+                rendered = DeterministicLandingRenderer().render(
+                    source.encode(),
+                    b":root { color-scheme: dark; }\n",
+                    landing_spec(),
+                    repair_codes=(),
+                )
+                html = rendered.index_html.decode()
+                self.assertEqual(html.count(tag), 1)
+                self.assertEqual(source_surface_facts(html), source_surface_facts(source))
+
+
 if __name__ == "__main__":
     unittest.main()
