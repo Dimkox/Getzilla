@@ -1286,3 +1286,4 @@
 2026-12-23T13:32Z merge 0 PR#1124 8360f4edfd3ba4d4c242355b9d92e7f4c064386b normal automerge
 2026-12-23T13:32Z merge 0 PR#1125 450d8aa0dd8fa2628957587da7b1c0a631a4a5d2 normal automerge
 2026-12-23T13:32Z merge 0 PR#1126 0f2d71645e27faad2a568cc123d46cd17f5b92a7 normal automerge
+2026-12-23T13:45Z cancel 0 0f2d7164 owner12432 requests accepted only 3 intermediate main runs; pending readback
