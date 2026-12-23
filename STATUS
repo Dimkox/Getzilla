@@ -1465,3 +1465,5 @@
 2026-12-23T23:26:32Z review_result INCONCLUSIVE PR#1160 b894588d01397fa44e239850ac69713b4b7bf13f
 2026-12-23T23:24:04Z prepared 0 #1163 T05 RED1 GREEN16; hold label until #1162 deploy
 2026-12-23T23:25:48Z intake 0 #1157 submitted5 skipped8 rejected0; no new model rows
+2026-12-23T23:28:00Z verify 0 PR#4 qwen-model-rotator RED2 GREEN145+30; Jira265/12677
+2026-12-23T23:28:00Z review 0 PR#4 fb6371b48bf04f2ba296324c9e974039cf964dad qwen-model-rotator
