@@ -4,7 +4,7 @@ from pathlib import Path
 import tempfile
 import unittest
 
-from getzilla_factory.checker_dependencies import dependency_entries
+from getzilla_factory.writer_confine import dependency_entries
 
 
 class CheckerDependencyTests(unittest.TestCase):
