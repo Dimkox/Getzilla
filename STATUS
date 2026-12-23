@@ -1212,3 +1212,4 @@
 2026-12-23T09:30Z check 1 f22d7493 linux shard5 ready timeout; local 3/3 pass; rerun1 run51292939446
 2026-12-23T09:51Z check 0 f22d7493 Linux/Windows green after shard5 rerun; Jira258/12348
 2026-12-23T09:54Z deploy 0 f22d7493 HTTP200; worker exact active NRestarts0; Jira258/12354
+2026-12-23T09:55Z intake 1 #1103/#1107/#1108 sync OK; built-in 600s stable guard; retry10:04Z
