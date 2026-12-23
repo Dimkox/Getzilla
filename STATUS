@@ -1291,3 +1291,6 @@
 2026-12-23T13:59Z fit 0 PR#1130 554c7805 exact FIT pass; 9 tests; Jira265/12438
 2026-12-23T13:59Z review 0 PR#1130 554c7805db64befd630bdf6fdb11e51e330137c1
 2026-12-23T13:59Z plan 0 #962 owner approves ramp to22 CPU; Jira264/12434,12436
+2026-12-23T14:05Z check 0 0f2d7164 required Linux/Windows green after targeted rerun
+2026-12-23T14:13Z deploy 0 0f2d7164 HTTP200; exact worker c899b034 active; NRestarts0
+2026-12-23T14:13Z wait 0 #1127/#1128/#1129/#1131/#1132 stable worker until14:23:05
