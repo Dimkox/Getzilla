@@ -1267,3 +1267,5 @@
 2026-12-23T12:46Z verify 0 PR#1125 RED1/GREEN35; exact 60263795; Jira265/12409
 2026-12-23T12:46Z review 0 PR#1125 60263795e8e7c42a2643c7d3c05502d3fa8e7c4a
 2026-12-23T12:46Z check 1 PR#1121 automerge CHDIR after cleanup; restore exact worktree
+2026-12-23T12:50Z recover 0 PR#1121 automerge worktree restored+locked; service exit0
+2026-12-23T12:50Z merge 0 PR#1121 b234dd4f1374ab49ecbf142d84127275e03241a9 normal automerge
