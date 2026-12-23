@@ -1391,3 +1391,4 @@
 2026-12-23T19:46:50Z ask reviewer_unavailable #563 Claude logged out; Codex reserve? Jira400/12632
 2026-12-23T19:55:00Z review_result STATIC_APPROVE PR#1152 8055685c3ce237c91763bd9ea2593abbdaa8289b
 2026-12-23T19:55:00Z review_result STATIC_APPROVE PR#1155 c832a4c938d020e7d93afe238337be14414ad7a1
+2026-12-23T20:00:00Z ci 0 PR#1156 required Linux+Windows PASS exact 9bc0c6dd
