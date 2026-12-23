@@ -486,6 +486,53 @@ class CompleteSourceProofTests(unittest.TestCase):
                                               '        ' + expression + '\n        chunks.put(chunk, timeout=0.05)')
                 self.assertEqual(analyze_queue_tree(ast.parse(source)).signals, ())
 
+    def test_literal_registry_read_projection_preserves_actual_member_demand(self):
+        source = ("def observe():\n    import sys\n    selected = sys.modules.get('bridge')\n"
+                  "    if selected is not None:\n        selected.helper().enqueue(work)\n"
+                  "def ordinary():\n    return None\n")
+        tree = ast.parse(source)
+        fingerprint = ast.dump(tree, include_attributes=True)
+        projected = FIT._queue_import_equivalent_tree(tree)
+        self.assertEqual(ast.dump(tree, include_attributes=True), fingerprint)
+        self.assertTrue(FIT.namespace_is_closed(projected, allow_instrumentation=True,
+                                                static_import_reads=True, forbidden_imports=FIT._QUEUE_IMPORTS))
+        imports = [node for node in ast.walk(projected) if isinstance(node, ast.Import)]
+        self.assertTrue(any(alias.name == 'bridge' and alias.asname == 'selected' for node in imports for alias in node.names))
+        sliced = FIT._queue_owned_export_slice('consumer.py', source.encode(), frozenset({'ordinary'}))
+        self.assertFalse(any(isinstance(node, ast.FunctionDef) and node.name == 'observe' for node in sliced.body))
+        for provider, governed in (('def helper(): return None\n', False), ('from rq import Queue\ndef helper(): return Queue()\n', True)):
+            with self.subTest(governed=governed):
+                repo = GitArchitectureRepo(self)
+                system = _system()
+                system['nodes'][0]['repository_paths'] = ['src']
+                repo.model(system, _rules())
+                repo.write_text('src/bridge.py', provider)
+                base = repo.commit('registry provider')
+                repo.write_text('src/consumer.py', source)
+                head = repo.commit('guarded registry consumer')
+                snapshot = ARCHITECTURE.load_architecture(repo.root)
+                diff = DIFF.diff_architecture(repo.root, base_sha=base, head_sha=head)
+                report = FIT.evaluate_fitness(repo.root, snapshot, diff, diff.changed_paths, pre_risk='green')
+                result = next(item for item in report.results if item.category == 'background_job')
+                self.assertEqual(result.status, 'unsupported' if governed else 'not_applicable', result.findings)
+                self.assertEqual('new_queue' in report.triggers, governed)
+
+    def test_unproved_registry_reads_keep_reflective_namespace_open(self):
+        source = ("def observe():\n    import sys\n    selected = sys.modules.get('bridge')\n"
+                  "    if selected is not None:\n        selected.helper()\n")
+        variants = (source.replace("'bridge'", 'module'), source.replace("'bridge'", "'rq'"),
+                    source.replace("'bridge'", "'bridge', fallback"), source + '    leak(selected)\n',
+                    source + '    selected.helper = replacement\n', source + '    return selected\n',
+                    source.replace('    import sys', '    import sys\n    sys = replacement'),
+                    source + "    sys.modules['bridge'] = replacement\n",
+                    source.replace('    import sys', '    import sys\n    alias = sys'))
+        for variant in variants:
+            with self.subTest(source=variant):
+                tree = ast.parse(variant)
+                projected = FIT._queue_import_equivalent_tree(tree)
+                self.assertFalse(FIT.namespace_is_closed(projected, allow_instrumentation=True,
+                                                         static_import_reads=True, forbidden_imports=FIT._QUEUE_IMPORTS))
+
     def test_literal_import_reads_keep_local_reexport_provenance(self):
         providers = (
             ('object', 'from rq import Queue\nhelper = Queue()\n', 'helper.enqueue(work)', True),

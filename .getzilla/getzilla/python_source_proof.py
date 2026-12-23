@@ -80,6 +80,85 @@ def literal_import_reads(tree: ast.AST, *, forbidden_imports: AbstractSet[str] =
     return reads
 
 
+
+def literal_registry_reads(tree: ast.AST, *, forbidden_imports: AbstractSet[str] = frozenset()
+                           ) -> dict[ast.Assign, tuple[str, tuple[ast.Compare, ...]]]:
+    """Prove a local, literal sys.modules lookup used only by direct member calls.
+
+    This is an analysis projection, never a runtime import. A potential module is
+    the conservative replacement for an optional registry read; only its exact
+    null-result comparisons can be replaced by an unknown predicate. Every other
+    registry operation, escaping alias, rebinding or reflective member stays open.
+    """
+    nodes = tuple(ast.walk(tree))
+    registry = [node for node in nodes if isinstance(node, ast.Attribute) and node.attr == 'modules'
+                and isinstance(node.value, ast.Name) and node.value.id == 'sys']
+    if not registry:
+        return {}
+    parents = {child: node for node in nodes for child in ast.iter_child_nodes(node)}
+    events = binding_events(tree)
+    sys_bindings = [event for event in events if event.name == 'sys']
+    if (len(sys_bindings) != 1 or not isinstance(sys_bindings[0].node, ast.Import)
+            or not any(alias.name == 'sys' and alias.asname in (None, 'sys') for alias in sys_bindings[0].node.names)
+            or any(isinstance(node, ast.ImportFrom) and any(alias.name == '*' for alias in node.names) for node in nodes)):
+        return {}
+    if any(isinstance(node, ast.Name) and node.id == 'sys' and isinstance(node.ctx, ast.Load)
+           and parents.get(node) not in registry for node in nodes):
+        return {}
+    owner = binding_owner(sys_bindings[0].node, parents)
+    if not isinstance(owner, (ast.FunctionDef, ast.AsyncFunctionDef)):
+        return {}
+    declarations = {name for node in nodes if isinstance(node, (ast.Global, ast.Nonlocal)) for name in node.names}
+    if 'sys' in declarations:
+        return {}
+    capabilities = {'builtins', '__builtin__', 'sys', 'importlib', 'queue', 'threading',
+                    'unittest', 'mock', 'pytest', '_pytest'} | set(forbidden_imports)
+    result = {}
+    for member in registry:
+        getter = parents.get(member)
+        call = parents.get(getter)
+        assignment = parents.get(call)
+        if (not isinstance(member.ctx, ast.Load) or not isinstance(getter, ast.Attribute)
+                or getter.value is not member or getter.attr != 'get' or not isinstance(getter.ctx, ast.Load)
+                or not isinstance(call, ast.Call) or call.func is not getter or len(call.args) != 1 or call.keywords
+                or not isinstance(call.args[0], ast.Constant) or not isinstance(call.args[0].value, str)
+                or not isinstance(assignment, ast.Assign) or assignment.value is not call
+                or len(assignment.targets) != 1 or not isinstance(assignment.targets[0], ast.Name)
+                or binding_owner(assignment, parents) is not owner):
+            return {}
+        module = call.args[0].value
+        parts = module.split('.')
+        if (not all(part.isidentifier() and not keyword.iskeyword(part) for part in parts)
+                or parts[0] in capabilities):
+            return {}
+        alias = assignment.targets[0]
+        if alias.id in declarations or [event.node for event in events if event.name == alias.id] != [alias]:
+            return {}
+        checks = []
+        direct_calls = 0
+        for use in nodes:
+            if not isinstance(use, ast.Name) or use.id != alias.id or not isinstance(use.ctx, ast.Load):
+                continue
+            if binding_owner(use, parents) is not owner:
+                return {}
+            parent = parents.get(use)
+            if (isinstance(parent, ast.Compare) and parent.left is use and len(parent.ops) == 1
+                    and isinstance(parent.ops[0], (ast.Is, ast.IsNot)) and len(parent.comparators) == 1
+                    and isinstance(parent.comparators[0], ast.Constant) and parent.comparators[0].value is None):
+                checks.append(parent)
+                continue
+            if (isinstance(parent, ast.Attribute) and parent.value is use and isinstance(parent.ctx, ast.Load)
+                    and not parent.attr.startswith('__') and parent.attr not in _REFLECTIVE | _NAMESPACE_FUNCTIONS
+                    and isinstance(parents.get(parent), ast.Call) and parents[parent].func is parent):
+                direct_calls += 1
+                continue
+            return {}
+        if not direct_calls or not checks:
+            return {}
+        result[assignment] = (module, tuple(checks))
+    return result
+
+
 def binding_events(tree: ast.AST) -> tuple[Binding, ...]:
     """Enumerate lexical bindings, including names stored in AST string fields.
 

@@ -49,7 +49,7 @@ from .architecture_diff import (
 from .queue_refusal import QUEUE_MODULE_LIMIT_CATEGORY
 from .queue_provenance import (QueueAnalysisLimit, analyze_queue_tree, literal_patch_members,
                                QueueRefusalCapture as _QueueRefusalCapture, queue_refusal_text as _queue_limit_text)  # noqa: F401 canonical scan patch point
-from .python_source_proof import binding_events, binding_owner as binding_owner, literal_import_reads, namespace_is_closed
+from .python_source_proof import binding_events, binding_owner as binding_owner, literal_import_reads, literal_registry_reads, namespace_is_closed
 from . import verification_journal as diagnostics
 from .python_test_runner import check_cancellation
 
@@ -2808,11 +2808,13 @@ def _queue_import_equivalent_tree(tree: ast.Module) -> ast.Module:
     retain local reexport/member provenance, source costs and ordinary fallback.
     The input tree remains unchanged, and aliases cannot capture source names.
     """
-    if not literal_import_reads(tree, forbidden_imports=_QUEUE_IMPORTS):
+    if not (literal_import_reads(tree, forbidden_imports=_QUEUE_IMPORTS)
+            or literal_registry_reads(tree, forbidden_imports=_QUEUE_IMPORTS)):
         return tree
     import copy
     projected = copy.deepcopy(tree)
     reads = literal_import_reads(projected, forbidden_imports=_QUEUE_IMPORTS)
+    registry = literal_registry_reads(projected, forbidden_imports=_QUEUE_IMPORTS)
     parents = {child: node for node in ast.walk(projected) for child in ast.iter_child_nodes(node)}
     direct = {parents[read]: (module, member) for read, (module, member) in reads.items()
               if isinstance(parents.get(read), ast.Assign) and parents[read].value is read
@@ -2832,12 +2834,28 @@ def _queue_import_equivalent_tree(tree: ast.Module) -> ast.Module:
         imports.append(ast.copy_location(ast.ImportFrom(module=module,
             names=[ast.alias(name=member, asname=alias)], level=0), read))
 
+    null_checks = {}
+    for _assignment, (_module, checks) in registry.items():
+        for check in checks:
+            while (predicate := f'__getzilla_registry_present_{index}') in occupied:
+                index += 1
+            occupied.add(predicate)
+            null_checks[check] = predicate
+
     class Reads(ast.NodeTransformer):
         def visit_Assign(self, node):
+            if node in registry:
+                module, _checks = registry[node]
+                return ast.copy_location(ast.Import(names=[ast.alias(name=module, asname=node.targets[0].id)]), node)
             if node in direct:
                 module, member = direct[node]
                 return ast.copy_location(ast.ImportFrom(module=module,
                     names=[ast.alias(name=member, asname=node.targets[0].id)], level=0), node)
+            return self.generic_visit(node)
+
+        def visit_Compare(self, node):
+            if node in null_checks:
+                return ast.copy_location(ast.Name(id=null_checks[node], ctx=ast.Load()), node)
             return self.generic_visit(node)
 
         def visit_Attribute(self, node):
