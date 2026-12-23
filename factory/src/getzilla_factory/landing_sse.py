@@ -51,7 +51,7 @@ class QwenOmniStreamDecoder:
         if not line.startswith(b"data:"):
             raise LandingProviderError("executor_sse_field")
         self._data.append(line[5:].removeprefix(b" "))
-        if sum(map(len, self._data)) > 524_288:
+        if sum(map(len, self._data)) + max(0, len(self._data) - 1) > 524_288:
             raise LandingProviderError("executor_sse_event_size")
 
     def _event(self, raw: bytes):
