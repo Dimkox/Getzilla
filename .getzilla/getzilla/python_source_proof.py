@@ -96,16 +96,23 @@ def literal_registry_reads(tree: ast.AST, *, forbidden_imports: AbstractSet[str]
     if not registry:
         return {}
     parents = {child: node for node in nodes for child in ast.iter_child_nodes(node)}
-    events = binding_events(tree)
-    sys_bindings = [event for event in events if event.name == 'sys']
-    if (len(sys_bindings) != 1 or not isinstance(sys_bindings[0].node, ast.Import)
-            or not any(alias.name == 'sys' and alias.asname in (None, 'sys') for alias in sys_bindings[0].node.names)
+    bindings: dict[str, list[ast.AST]] = {}
+    for event in binding_events(tree):
+        bindings.setdefault(event.name, []).append(event.node)
+    loads: dict[str, list[ast.Name]] = {}
+    for node in nodes:
+        if isinstance(node, ast.Name) and isinstance(node.ctx, ast.Load):
+            loads.setdefault(node.id, []).append(node)
+    sys_bindings = bindings.get('sys', [])
+    if (len(sys_bindings) != 1 or not isinstance(sys_bindings[0], ast.Import)
+            or not any(alias.name == 'sys' and alias.asname in (None, 'sys') for alias in sys_bindings[0].names)
             or any(isinstance(node, ast.ImportFrom) and any(alias.name == '*' for alias in node.names) for node in nodes)):
         return {}
-    if any(isinstance(node, ast.Name) and node.id == 'sys' and isinstance(node.ctx, ast.Load)
-           and parents.get(node) not in registry for node in nodes):
+    registry_nodes = set(registry)
+    sys_loads = loads.get('sys', ())
+    if len(set(sys_loads)) != len(sys_loads) or any(parents.get(node) not in registry_nodes for node in sys_loads):
         return {}
-    owner = binding_owner(sys_bindings[0].node, parents)
+    owner = binding_owner(sys_bindings[0], parents)
     if not isinstance(owner, (ast.FunctionDef, ast.AsyncFunctionDef)):
         return {}
     declarations = {name for node in nodes if isinstance(node, (ast.Global, ast.Nonlocal)) for name in node.names}
@@ -132,13 +139,14 @@ def literal_registry_reads(tree: ast.AST, *, forbidden_imports: AbstractSet[str]
                 or parts[0] in capabilities):
             return {}
         alias = assignment.targets[0]
-        if alias.id in declarations or [event.node for event in events if event.name == alias.id] != [alias]:
+        if alias.id in declarations or bindings.get(alias.id) != [alias]:
             return {}
         checks = []
         direct_calls = 0
-        for use in nodes:
-            if not isinstance(use, ast.Name) or use.id != alias.id or not isinstance(use.ctx, ast.Load):
-                continue
+        alias_loads = loads.get(alias.id, ())
+        if len(set(alias_loads)) != len(alias_loads):
+            return {}
+        for use in alias_loads:
             if binding_owner(use, parents) is not owner:
                 return {}
             parent = parents.get(use)

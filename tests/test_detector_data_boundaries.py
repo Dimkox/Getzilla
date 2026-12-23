@@ -486,6 +486,17 @@ class CompleteSourceProofTests(unittest.TestCase):
                                               '        ' + expression + '\n        chunks.put(chunk, timeout=0.05)')
                 self.assertEqual(analyze_queue_tree(ast.parse(source)).signals, ())
 
+    def test_many_independent_registry_aliases_preserve_exact_modules(self):
+        tree = ast.parse('def observe():\n    import sys\n' + ''.join(
+            f"    selected{i} = sys.modules.get('provider.mod{i}')\n"
+            f"    if selected{i} is not None:\n        selected{i}.helper()\n" for i in range(80)))
+        projected = FIT._queue_import_equivalent_tree(tree)
+        aliases = {alias.asname: alias.name for node in ast.walk(projected) if isinstance(node, ast.Import)
+                   for alias in node.names if alias.asname is not None}
+        self.assertEqual(aliases, {f'selected{i}': f'provider.mod{i}' for i in range(80)})
+        self.assertTrue(FIT.namespace_is_closed(projected, allow_instrumentation=True,
+                                                static_import_reads=True, forbidden_imports=FIT._QUEUE_IMPORTS))
+
     def test_literal_registry_read_projection_preserves_actual_member_demand(self):
         source = ("def observe():\n    import sys\n    selected = sys.modules.get('bridge')\n"
                   "    if selected is not None:\n        selected.helper().enqueue(work)\n"
