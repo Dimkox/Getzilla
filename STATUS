@@ -1188,3 +1188,5 @@
 2026-12-23T05:10Z ask 1 98c5625c2fe12f44819ea1300f87eb67f61cf0e8 exact FIT work4096→8192; owner decision Jira12322
 2026-12-23T05:17Z owner 0 7947e15d5 FIT work8192 approved only; Jira400/12324
 2026-12-23T05:21Z fit 1 7947e15d5fab2e39e961433bc46c90b0939fd7a3 RED1/GREEN19; FIT work8259>8192; no push; Jira12326
+2026-12-23T05:24Z owner 0 7947e15d5 modularize legacy-policy; preserve all guards; Jira400/12328
+2026-12-23T05:27Z refactor 0 8207c73951a523eefe1ca189359d08ecb6863ead MCP leaf RED1/GREEN47; CLI grammar next
