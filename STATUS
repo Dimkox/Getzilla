@@ -1183,3 +1183,6 @@
 2026-12-23T05:01Z docs 0 #568 owner removed fixed run quota; Jira275 and #563 updated; branch701c522d
 2026-12-23T05:03Z renew 0 #831 lab authority DB renewed Jan31 MSK; prior revoked; Jira12317
 2026-12-23T05:03Z blocked 1 PR#1112 exact CI/review pending; DB ready; deploy/intake held
+2026-12-23T05:10Z check 1 PR#1112 exact approved12320; platform install red BMAD v7.3.0 unqualified
+2026-12-23T05:10Z fit 1 98c5625c2fe12f44819ea1300f87eb67f61cf0e8 BMAD data-only tests pass; FIT work4203>4096
+2026-12-23T05:10Z ask 1 98c5625c2fe12f44819ea1300f87eb67f61cf0e8 exact FIT work4096→8192; owner decision Jira12322
