@@ -25,6 +25,8 @@ from .landing_renderer import (
     FIXED_COMMIT_NAME,
     FIXED_COMMIT_TIME,
     LANDING_WRITE_PATHS,
+    STAGING_CURRENT_SHA,
+    STAGING_CURRENT_TREE,
     TARGET_DEFAULT_BRANCH,
     TARGET_REPOSITORY_ID,
     GitTreeMember,
@@ -61,6 +63,11 @@ DEPLOY_MEMBERS = tuple(
         )
     )
 )
+# Separate local-only staging allowlist; never used by the retained reader.
+# DEPLOY_MEMBERS remains the explicit old 22-member epoch above.
+STAGING_DEPLOY_MEMBERS = tuple(sorted((*DEPLOY_MEMBERS, "ru/index.html", "ru/roadmap.html",
+                                      "zh-cn/roadmap.html", "ko/roadmap.html", "nl/roadmap.html",
+                                      "lv/roadmap.html", "km/roadmap.html")))
 _PRIOR_DEPLOY_MEMBERS = tuple(
     member for member in DEPLOY_MEMBERS
     if member not in {"analytics.js", "analytics.css"}
@@ -122,6 +129,7 @@ class LandingArtifactError(RuntimeError):
 
 
 _approved_deploy_members(DEPLOY_MEMBERS)
+_approved_deploy_members(STAGING_DEPLOY_MEMBERS)
 
 
 @dataclass(frozen=True)
@@ -137,7 +145,11 @@ class LandingArtifactResult:
 class ExactGitLandingArtifactSource:
     """Read-only exact-Git source boundary for the site-only packager."""
 
-    def __init__(self, source_repository: Path) -> None:
+    def __init__(self, source_repository: Path, *, staged_current: bool = False) -> None:
+        if type(staged_current) is not bool:
+            raise LandingArtifactError("staging_profile")
+        self._staged_current = staged_current
+        self._deploy_members = _approved_deploy_members(STAGING_DEPLOY_MEMBERS if staged_current else DEPLOY_MEMBERS)
         source = Path(source_repository)
         if not source.is_absolute() or "\x00" in str(source):
             raise LandingArtifactError("source_path")
@@ -231,7 +243,9 @@ class ExactGitLandingArtifactSource:
         tree = self._git(
             ("rev-parse", "HEAD^{tree}"), cwd=self._source, env=environment
         ).strip()
-        if head != snapshot.source_sha.encode() or tree != snapshot.source_tree.encode():
+        if (head != snapshot.source_sha.encode() or tree != snapshot.source_tree.encode()
+                or self._staged_current != ((snapshot.source_sha, snapshot.source_tree) ==
+                                            (STAGING_CURRENT_SHA, STAGING_CURRENT_TREE))):
             raise LandingArtifactError("source_identity")
         status = self._git(
             ("status", "--porcelain=v1", "-z", "--untracked-files=no"),
@@ -240,7 +254,7 @@ class ExactGitLandingArtifactSource:
         )
         if status:
             raise LandingArtifactError("source_worktree")
-        for relative in DEPLOY_MEMBERS:
+        for relative in self._deploy_members:
             path = self._source.joinpath(*PurePosixPath(relative).parts)
             try:
                 metadata = path.lstat()
@@ -419,11 +433,11 @@ class LandingArtifactPackager:
                 raise LandingArtifactError("candidate_inventory")
             contents = {
                 path: _read_regular(repository.joinpath(*PurePosixPath(path).parts))
-                for path in DEPLOY_MEMBERS
+                for path in self._source._deploy_members
             }
 
         member_records = []
-        for path in DEPLOY_MEMBERS:
+        for path in self._source._deploy_members:
             body = contents[path]
             source_member = source_inventory[path]
             candidate_member = candidate_inventory[path]
@@ -457,7 +471,7 @@ class LandingArtifactPackager:
             "archive": {
                 "compression": "deflate-9",
                 "dos_timestamp": "2000-01-01T00:00:00Z",
-                "member_count": len(DEPLOY_MEMBERS),
+                "member_count": len(self._source._deploy_members),
                 "member_mode": "0644",
                 "members_sorted": True,
             },
@@ -517,8 +531,8 @@ class LandingArtifactPackager:
         ):
             raise LandingArtifactError("evaluation_binding")
 
-    @staticmethod
     def _validate_delta(
+        self,
         snapshot: LandingCandidateSnapshot,
         source: dict[str, GitTreeMember],
         candidate: dict[str, GitTreeMember],
@@ -536,7 +550,7 @@ class LandingArtifactPackager:
         for path in source:
             if source[path].mode != candidate[path].mode:
                 raise LandingArtifactError("mode_drift")
-        if any(path not in candidate for path in DEPLOY_MEMBERS):
+        if any(path not in candidate for path in self._source._deploy_members):
             raise LandingArtifactError("deploy_inventory")
         if _git_blob_id(snapshot.source_index_html) != source["index.html"].object_id:
             raise LandingArtifactError("source_index")
@@ -603,7 +617,7 @@ class LandingArtifactPackager:
                     "manifest_digest": manifest_digest,
                     "zip_sha256": zip_digest,
                     "sidecar_sha256": hashlib.sha256(sidecar_bytes).hexdigest(),
-                    "member_count": len(DEPLOY_MEMBERS),
+                    "member_count": len(self._source._deploy_members),
                     "byte_length": byte_length,
                     "disposition": "artifact_ready",
                 }
@@ -614,7 +628,7 @@ class LandingArtifactPackager:
                 sidecar_path,
                 sidecar_bytes,
                 manifest_bytes,
-                DEPLOY_MEMBERS,
+                self._source._deploy_members,
             )
         except BaseException as failure:
             cleanup_error: OSError | None = None
@@ -817,7 +831,7 @@ def _write_zip(path: Path, contents: dict[str, bytes]) -> None:
                 strict_timestamps=True,
             ) as archive:
                 archive.comment = b""
-                for name in DEPLOY_MEMBERS:
+                for name in sorted(contents):
                     info = zipfile.ZipInfo(name, ARCHIVE_TIMESTAMP)
                     info.create_system = 3
                     info.external_attr = ARCHIVE_MODE << 16
