@@ -434,5 +434,19 @@ class ScratchRootNulTests(unittest.TestCase):
             raise AssertionError("ExactGitLandingWorkspace did not raise")
 
 
+class ExistingStylesheetFormattingTests(unittest.TestCase):
+    def test_existing_content_stylesheet_with_different_indent_is_not_duplicated(self):
+        tag = '<link rel="stylesheet" href="/content.css">'
+        source = SOURCE_INDEX.replace("</head>", "\t" + tag + "\n</head>")
+        rendered = DeterministicLandingRenderer().render(
+            source.encode(),
+            b":root { color-scheme: dark; }\n",
+            landing_spec(),
+            repair_codes=(),
+        )
+        self.assertEqual(rendered.index_html.decode().count(tag), 1)
+        self.assertEqual(source_surface_facts(rendered.index_html.decode()),
+                         source_surface_facts(source))
+
 if __name__ == "__main__":
     unittest.main()
