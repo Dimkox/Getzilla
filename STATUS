@@ -1364,3 +1364,4 @@
 2026-12-23T18:17:52Z ci 0 f4f11b79 exact push Linux+Windows PASS; cloud bundle verified
 2026-12-23T18:17:52Z deploy_deferred 2 f4f11b79 ProBook offline; Jira258/12594
 2026-12-23T18:29:10Z deploy 0 f4f11b79e01082dff7fd7ed0537ecf6f2bd3f7fe HTTP200 worker active NRestarts0
+2026-12-23T18:34:30Z review 0 PR#3 1421754329ac2d034700b05944a69a3af11f76b2 qwen-model-rotator
