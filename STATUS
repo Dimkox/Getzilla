@@ -1370,3 +1370,5 @@
 2026-12-23T18:40:00Z label 0 #1148 factory event40470347313
 2026-12-23T18:40:04Z label 0 #1149 factory event40470353639
 2026-12-23T18:42:52Z intake 0 f4f11b79 {"rejected":0,"skipped":8,"submitted":4}
+2026-12-23T18:45:00Z admission 0 f4f11b79 #1142 ready #1147 refused #1148 leased #1149 queued
+2026-12-23T18:46:58Z refused non_unique_edit #1147 closed; second generation #1151 labelled
