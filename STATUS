@@ -1384,3 +1384,5 @@
 2026-12-23T19:12:10Z prepare 0 #1154 accumulated repairs RED1 GREEN9 scope pass; unlabelled
 2026-12-23T19:21:27Z label 0 #1154 factory last event40475167954
 2026-12-23T19:21:27Z review 0 PR#1155 c832a4c938d020e7d93afe238337be14414ad7a1
+2026-12-23T19:30:14Z roadmap 0 #167 site excluded from Factory; Jira258/12629
+2026-12-23T19:30:14Z ask actual_model_usage #563 mismatch/unknown spend quarantine; Jira400/12630
