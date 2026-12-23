@@ -1254,3 +1254,6 @@
 2026-12-23T11:48Z stage 0 8a0cd356 bundle rebuilt exact after cleanup; main CI pending
 2026-12-23T11:56Z deploy 0 8a0cd356 HTTP200; exact worker 1399ab38 active; NRestarts0
 2026-12-23T11:56Z wait 0 #1117/#1118/#1122 stable worker until12:06:38 then intake
+2026-12-23T12:02Z clean 0 #1103/#1107/#1108/#1097 verified deployed, closed
+2026-12-23T12:02Z catalog 1 8a0cd356 HTTP403; prior free list preserved
+2026-12-23T12:02Z check 1 PR#1121 sprint50ms flake head/base pass; rerun1 shard3
