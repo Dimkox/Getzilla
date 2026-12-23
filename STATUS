@@ -1372,3 +1372,4 @@
 2026-12-23T18:42:52Z intake 0 f4f11b79 {"rejected":0,"skipped":8,"submitted":4}
 2026-12-23T18:45:00Z admission 0 f4f11b79 #1142 ready #1147 refused #1148 leased #1149 queued
 2026-12-23T18:46:58Z refused non_unique_edit #1147 closed; second generation #1151 labelled
+2026-12-23T18:48:00Z ask 0 #1130 independent signer role and common admission fence; Jira400/12610
