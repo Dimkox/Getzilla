@@ -10,7 +10,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from threading import Event
 
-from getzilla_factory.github_intake import GitHubIssuePoller, GitHubPollResult
+from getzilla_factory.github_intake import GitHubIssuePoller, GitHubPollResult, GitHubIssueRejection
 from getzilla_factory.github_intake_context import HEADS_URL, REPOSITORY, RepositoryIntakeContextSource
 from getzilla_factory.github_intake_preparer import run_installed
 from getzilla_factory.github_transport import GitHubRateLimited, PublicGitHubTransport, read_public
@@ -318,6 +318,12 @@ def main(*, clock=utcnow, scheduled=False, policy=None, source=None, actors=None
                 result.update(deferred="github_rate_limited", retry_at=event.deferred_until)
         else:
             result["rejected"] += 1
+            if isinstance(event, GitHubIssueRejection):
+                result.setdefault("rejections", []).append({
+                    "issue_number": event.issue_number,
+                    "stage": event.stage,
+                    "reason_code": event.reason_code,
+                })
         # The poller checks the event after the current scan, including on read failure.
         stop.set()
 
