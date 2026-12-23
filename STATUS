@@ -1207,3 +1207,4 @@
 2026-12-23T07:33Z fit 0 PR#1112 bb3d4c11 66 tests/Ruff/FIT green; governance matches renewed DB
 2026-12-23T07:33Z review 0 PR#1112 bb3d4c11b2a56b23cbe40289c331faef98016f99
 2026-12-23T07:57Z check 0 PR#1112 bb3d4c11 Linux/Windows green; exact new verdict pending
+2026-12-23T09:00Z ready 0 PR#1112 bb3d4c11 verdict12345; Linux/Windows green; draft removed
