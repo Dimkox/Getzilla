@@ -215,6 +215,55 @@ class FreeProxyTests(unittest.TestCase):
         self.assertNotEqual(job.state, "artifact_ready")
         self.assertEqual(job.observation.usage_status, "unavailable")
 
+    def test_server_explicit_free_profile_composes_without_paid_authority(self):
+        from getzilla_factory.landing_server import compose_server_landing
+        from getzilla_factory.settings import FactorySettings
+        self.assertIn("landing_free_models_path", FactorySettings.__dataclass_fields__)
+        catalog = self.root / "qualified-models.txt"
+        catalog.write_text(f"{MODEL}\n{OTHER}\n")
+        catalog.chmod(0o600)
+        service = FactoryService(PostgresFactoryStore("dbname=fixture-never-connected"))
+        async def snapshot(source, actor):
+            return FactoryStopSnapshot("synthetic-task", "a" * 64, source.repository_id,
+                                       actor.actor_id, actor.kind, source.job_id, source.input_digest,
+                                       source.content_sha256, source.exact_base_sha, source.exact_base_tree,
+                                       0, 0, False)
+        with sealed_target() as (target, base_sha, base_tree), patch.multiple(
+            "getzilla_factory.landing_renderer", TARGET_BASE_SHA=base_sha, TARGET_BASE_TREE=base_tree,
+        ), patch.multiple(
+            "getzilla_factory.landing_service", TARGET_BASE_SHA=base_sha, TARGET_BASE_TREE=base_tree,
+        ), patch.object(service.store, "landing_stop_snapshot", side_effect=snapshot):
+            for name in ("server-state", "server-blobs", "server-scratch", "server-output"):
+                (self.root / name).mkdir(mode=0o700)
+            settings = FactorySettings(
+                database_url="", socket_path=self.root / "control.sock", actors_file=self.root / "actors.json",
+                landing_provider="openrouter-free", landing_live_enabled=True,
+                landing_state_path=self.root / "server-state", landing_quarantine_path=self.root / "server-blobs",
+                landing_source_path=target, landing_scratch_path=self.root / "server-scratch",
+                landing_output_path=self.root / "server-output", landing_free_socket_path=self.socket,
+                landing_free_models_path=catalog,
+            )
+            with patch("getzilla_factory.landing_live_executors.provider_api_key",
+                       side_effect=AssertionError("paid credentials forbidden")):
+                owned = compose_server_landing(settings, repository_root=self.root / "control",
+                                               factory_service=service)
+                self.addCleanup(owned.close)
+                job = owned.service.submit(
+                    job_id="actual-free-composed-job", repository_id=TARGET_REPOSITORY_ID,
+                    exact_base_sha=base_sha, exact_base_tree=base_tree, media_type="text/plain",
+                    chunks=(b"Build a bounded landing candidate",), actor=self.actor).job
+                self.assertEqual(job.state, "artifact_ready")
+                self.assertEqual(job.observation.evidence.model_id, OTHER)
+                self.assertEqual(len(self.received), 1)
+                # Changed rotator cache must not silently authorize another model list.
+                catalog.write_text(f"{MODEL}\n")
+                next_job = owned.service.submit(
+                    job_id="catalog-change-job", repository_id=TARGET_REPOSITORY_ID,
+                    exact_base_sha=base_sha, exact_base_tree=base_tree, media_type="text/plain",
+                    chunks=(b"Build a bounded landing candidate",), actor=self.actor).job
+                self.assertNotEqual(next_job.state, "artifact_ready")
+                self.assertEqual(len(self.received), 1)
+
     def test_profile_rejects_noncanonical_paid_and_shared_socket(self):
         from getzilla_factory.landing_free import FreeProxyLandingProfile
         for models in (("fixture/paid",), ("fixture/one:free:free",), (MODEL, MODEL)):

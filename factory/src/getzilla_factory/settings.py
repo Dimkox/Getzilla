@@ -15,7 +15,7 @@ class SettingsError(RuntimeError):
 # landing path dark unless an explicit provider is named.
 LANDING_PROVIDERS = frozenset(
     {"unavailable", "grok", "qwen", "grok-vision", "qwen-omni", "qwen-omni-intl", "qwen-intl",
-     "openai", "anthropic", "openrouter"}
+     "openai", "anthropic", "openrouter", "openrouter-free"}
 )
 
 # Attribution of Getzilla on OpenRouter (openrouter.ai/docs/app-attribution). The headers go only to a
@@ -158,6 +158,8 @@ class FactorySettings:
     worker_lease_seconds: int = 300
     worker_idle_seconds: float = 1.0
     worker_max_steps: int = 32
+    landing_free_socket_path: Path | None = None
+    landing_free_models_path: Path | None = None
 
     def validate_worker(self) -> None:
         """Validate the worker settings. Empty names mean that no worker is configured."""
@@ -200,7 +202,14 @@ class FactorySettings:
                 or path.anchor == "//" or ".." in path.parts
             ):
                 raise SettingsError("landing paths must be absolute and normalized")
-        supplied = [path for path in paths if path is not None]
+        free_paths = (self.landing_free_socket_path, self.landing_free_models_path)
+        if self.landing_provider == "openrouter-free":
+            if any(not isinstance(path, Path) or not path.is_absolute()
+                   or path.anchor == "//" or ".." in path.parts for path in free_paths):
+                raise SettingsError("free landing requires isolated socket and qualified models path")
+        elif any(path is not None for path in free_paths):
+            raise SettingsError("free landing paths require explicit free provider")
+        supplied = [path for path in (*paths, *free_paths) if path is not None]
         if any(
             left == right or left in right.parents or right in left.parents
             for index, left in enumerate(supplied) for right in supplied[index + 1:]
@@ -293,6 +302,10 @@ class FactorySettings:
         for name in ("state", "source", "scratch", "output"):
             value = os.environ.get(f"FACTORY_LANDING_{name.upper()}_PATH")
             landing_paths[f"landing_{name}_path"] = Path(value) if value else None
+        free_paths = {}
+        for name in ("socket", "models"):
+            value = os.environ.get(f"FACTORY_LANDING_FREE_{name.upper()}_PATH")
+            free_paths[f"landing_free_{name}_path"] = Path(value) if value else None
         landing_flag = os.environ.get("FACTORY_LANDING_LIVE_ENABLED", "false")
         if landing_flag not in {"true", "false"}:
             raise SettingsError("FACTORY_LANDING_LIVE_ENABLED must be true or false")
@@ -349,6 +362,7 @@ class FactorySettings:
             semantic_adjudicator_database_url=semantic_adjudicator_database_url,
             landing_quarantine_path=landing_quarantine_path,
             **landing_paths,
+            **free_paths,
             landing_live_enabled=landing_flag == "true",
             landing_provider=landing_provider,
             result_dispatch_enabled=dispatch_flag == "true",

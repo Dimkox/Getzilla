@@ -29,6 +29,7 @@ from .model_proxy import (
     ModelProxyError, require_healthy_usage_journal, snapshot_usage_journal, trusted_proxy_socket,
 )
 from .packet_client import PROXY
+from .settings import read_private_file
 
 _FREE_MODEL = re.compile(r"[a-z0-9][a-z0-9._-]*/[a-z0-9][a-z0-9._-]*:free")
 _SHARED_PROXY_DIR = Path(PROXY).parent
@@ -44,11 +45,21 @@ def _free_model(value):
     return isinstance(value, str) and len(value) <= 128 and _FREE_MODEL.fullmatch(value) is not None
 
 
+def read_free_models(path):
+    """Read the existing private, updater-qualified free candidate catalog."""
+    try:
+        lines = read_private_file(path, 65_536, single_link=True).decode("ascii").splitlines()
+    except (UnicodeError, OSError, RuntimeError) as exc:
+        raise ValueError("free_catalog_unavailable") from exc
+    return tuple(line.strip() for line in lines if line.strip() and not line.lstrip().startswith("#"))
+
+
 @dataclass(frozen=True)
 class FreeProxyLandingProfile:
     socket_path: Path
     models: tuple[str, ...]
     timeout_seconds: int = 60
+    models_path: Path | None = None
 
     def __post_init__(self):
         if (type(self.models) is not tuple or not 1 <= len(self.models) <= 128
@@ -62,11 +73,21 @@ class FreeProxyLandingProfile:
                 or self.socket_path.parent == _SHARED_PROXY_DIR
                 or _SHARED_PROXY_DIR in self.socket_path.parents):
             raise ValueError("free_profile_socket")
+        if self.models_path is not None and (
+            not isinstance(self.models_path, Path) or not self.models_path.is_absolute()
+            or ".." in self.models_path.parts or read_free_models(self.models_path) != self.models
+        ):
+            raise ValueError("free_catalog_mismatch")
+
+    @classmethod
+    def from_catalog(cls, socket_path, models_path):
+        return cls(socket_path, read_free_models(models_path), models_path=models_path)
 
     @property
     def profile_digest(self):
         return landing_digest("free-proxy-profile", {
             "schema_version": 1, "socket_path": str(self.socket_path), "models": list(self.models),
+            "models_path": str(self.models_path) if self.models_path is not None else None,
             "timeout_seconds": self.timeout_seconds, "media_kinds": ["text"],
             "request_bytes": _MAX_BODY, "response_bytes": _MAX_BODY, "output_tokens": 4096,
             "prompt_template_digest": HTTP_NORMALIZER_PROMPT_SHA256,
@@ -230,6 +251,9 @@ class FreeProxyLandingNormalizer:
             self._proxy_lock.verify_current()
             require_healthy_usage_journal(self._socket)
             _, offset, identity = snapshot_usage_journal(self._socket)
+            if (self._profile.models_path is not None
+                    and read_free_models(self._profile.models_path) != self._profile.models):
+                return terminal("free_catalog_changed", "configuration")
         except (ModelProxyError, OSError, ValueError):
             return terminal("free_proxy_unavailable", "accounting")
         try:
