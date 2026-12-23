@@ -1260,3 +1260,10 @@
 2026-12-23T12:09Z intake 0 #1117/#1118/#1122 submitted=3 rejected=0 skipped=8
 2026-12-23T12:31Z approve 0 PR#1121 9dce049b Jira265/12406 exact; Linux/Windows green
 2026-12-23T12:31Z ready 0 PR#1121 draft=false; ordinary automerge only
+2026-12-23T12:46Z verify 0 PR#1123 RED2/GREEN15; exact 060a7a15; Jira265/12407
+2026-12-23T12:46Z review 0 PR#1123 060a7a1524f69a12061cd8d2fad32d6e4594dd4f
+2026-12-23T12:46Z verify 0 PR#1124 RED2/GREEN23; exact 7e5d89a8; Jira265/12408
+2026-12-23T12:46Z review 0 PR#1124 7e5d89a8e581f5eea546db74c8adc188a7deafcb
+2026-12-23T12:46Z verify 0 PR#1125 RED1/GREEN35; exact 60263795; Jira265/12409
+2026-12-23T12:46Z review 0 PR#1125 60263795e8e7c42a2643c7d3c05502d3fa8e7c4a
+2026-12-23T12:46Z check 1 PR#1121 automerge CHDIR after cleanup; restore exact worktree
