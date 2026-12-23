@@ -22,7 +22,7 @@ from time import monotonic
 ADAPTER = '.getzilla/getzilla/security_corresponding_source.py'
 LEGAL = '.getzilla/config/license-exception-inputs/factory-source-delivery-v1/'
 # Reviewed engine constants, never loaded from candidate policy or environment.
-SURFACE_SHA256 = '85da2f8f2429e300ea6d1bbae66ebe7dba70e18a4dd29586416646ef38c36bdb'
+SURFACE_SHA256 = '1fec3e335b3f43bd41dfc43d073cedc34a0535529b4b9bd93e9e96a848701816'
 CATALOG = {
     'certifi': ('2026.10.19', '55233d49508cbaedddaab023a20f446ec60616cf2b2923a17c75eb9fef44752d',
                 '64baf557a90ab3f2061ecf1f002dd65df65d86ea93e4eaa6d7c603ec650f14e2',

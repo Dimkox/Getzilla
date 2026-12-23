@@ -370,6 +370,60 @@ class SeoLandingShowcaseContractTests(unittest.TestCase):
             self.assertEqual(list(inherited.iterdir()), [foreign])
             self.assertEqual(foreign.read_text(), 'preserve foreign bytes')
 
+    @unittest.skipUnless(os.name == 'posix', 'POSIX owned process group')
+    def test_browser_cleanup_waits_for_owned_descendant(self) -> None:
+        self._browser_descendant_case(0.8, True)
+
+    @unittest.skipUnless(os.name == 'posix', 'POSIX owned process group')
+    def test_browser_cleanup_retains_if_owned_descendant_outlives_bound(self) -> None:
+        self._browser_descendant_case(6.5, False)
+
+    def _browser_descendant_case(self, delay: float, expect_cleaned: bool) -> None:
+        node = available_executable(('node', 'nodejs'), ('/usr/bin/node',))
+        if node is None:
+            self.skipTest('unavailable optional lab dependency: Node.js')
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            observed = root / 'descendant-finished'
+            chrome = root / 'chrome-descendant'
+            delayed = ('import pathlib,sys,time; p=pathlib.Path(sys.argv[1]); '
+                       f'time.sleep({delay!r}); (p/"Default").mkdir(exist_ok=True); '
+                       '(p/"Default"/"fixture").write_text("synthetic descendant"); '
+                       'pathlib.Path(sys.argv[2]).write_text("done")')
+            chrome.write_text(
+                f'#!{sys.executable}\nimport subprocess,sys\n'
+                'profile=next(a.split("=",1)[1] for a in sys.argv if a.startswith("--user-data-dir="))\n'
+                f'subprocess.Popen([sys.executable,"-c",{delayed!r},profile,{str(observed)!r}], '
+                'stdin=subprocess.DEVNULL,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)\n'
+                'raise SystemExit(1)\n')
+            chrome.chmod(0o700)
+            result = subprocess.run(
+                [node, str(BROWSER_RUNNER), '--url', 'http://127.0.0.1:1/', '--output', str(root / 'output'),
+                 '--chrome', str(chrome), '--cleanup-python', sys.executable],
+                env={**os.environ, 'TMPDIR': directory, 'TEMP': directory, 'TMP': directory},
+                capture_output=True, text=True, timeout=15)
+            self.assertNotEqual(result.returncode, 0)  # intentionally failed Chrome startup
+            deadline = time.monotonic() + 3
+            while not observed.is_file() and time.monotonic() < deadline:
+                time.sleep(0.025)
+            self.assertTrue(observed.is_file(), 'fixture descendant must actually complete')
+            cleanup = json.loads((root / 'output/browser-cleanup.json').read_text())
+            self.assertEqual(cleanup['direct_child'], 'reaped')
+            self.assertEqual(len(cleanup['directories']), 2)
+            for item in cleanup['directories']:
+                self.assertEqual(item['contents_cleaned'], expect_cleaned, item)
+                self.assertFalse(item['root_removed'])
+                if expect_cleaned:
+                    self.assertEqual(list(Path(item['directory']).iterdir()), [])
+                else:
+                    self.assertEqual(item['reason'], 'owned-process-group-not-quiescent')
+            if expect_cleaned:
+                release_empty_browser_fixture_roots(cleanup)
+            else:
+                # The late child was neither killed nor cleaned behind its back.
+                self.assertTrue(any((Path(row['directory']) / 'Default' / 'fixture').is_file()
+                                    for row in cleanup['directories']))
+
     @unittest.skipUnless(os.name == 'posix', 'POSIX signal and short AF_UNIX runtime contract')
     def test_chrome_early_signal_reports_diagnostic_and_cleans_only_owned_runtime(self) -> None:
         node = available_executable(('node', 'nodejs'), ('/usr/bin/node',))

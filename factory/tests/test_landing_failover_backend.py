@@ -31,21 +31,42 @@ from factory.tests.test_landing_normalizer import draft
 
 
 class BackendContractVersionTests(unittest.TestCase):
-    def test_published_v1_contracts_stay_frozen_while_current_pdf_uses_v3(self):
+    def test_security_upgrade_changes_capability_identity_and_preserves_v3(self):
+        from getzilla_factory.landing_media import PDF_PYPDF_VERSION
+        directory = Path(__file__).parents[1] / 'contracts'
+        self.assertEqual(PDF_PYPDF_VERSION, '7.4.2')
+        profile = HttpLandingProfile.for_provider("qwen-intl", available=True)
+        document = backend_capability(profile, "public-actor", TARGET_REPOSITORY_ID,
+                                      TARGET_BASE_SHA, TARGET_BASE_TREE)
+        self.assertEqual(document["schema_version"], 4)
+        old = directory / 'jsonschema/landing-backend-capability.v3.schema.json'
+        self.assertEqual(hashlib.sha256(old.read_bytes()).hexdigest(),
+                         '1e0e67bc3eb8b556266f2158cdfb48694e831b73be9bb8d38abc945ceef4f8ff')
+        self.assertFalse(Draft202012Validator(json.loads(old.read_bytes())).is_valid(document))
+
+    def test_published_contracts_stay_frozen_while_current_pdf_uses_v4(self):
         from getzilla_factory.landing_media import PDF_DECODER_DIGEST, PDF_PYPDF_VERSION
         directory = Path(__file__).parents[1] / 'contracts'
         # Accepted v1 bytes at e99548d7 are historical facts, not runtime pins.
         historical = {
             'jsonschema/landing-backend-capability.v1.schema.json':
                 '6ece032b101344e4f2923b5c274164983539c75a731bc2248fd3a59b70808b16',
+            'jsonschema/landing-backend-capability.v2.schema.json':
+                '60330d0b724ccbdf6052f4b3318603b507a64ab16ba8665517ca5c3a59cb8fed',
+            'jsonschema/landing-backend-capability.v3.schema.json':
+                '1e0e67bc3eb8b556266f2158cdfb48694e831b73be9bb8d38abc945ceef4f8ff',
+            'openapi/landing-failover.v2.json':
+                '06c2530e1d692f2d472fd9773e4e16ce45d698e40d27b7478d293f17ebe62ea8',
+            'openapi/landing-failover.v3.json':
+                'fff274be9e27b05e4c4667c940be6a663d7bc5be26b95d1a32f8a8174de87314',
             'openapi/landing-failover.v1.json':
                 'd316ac7942ac47fc4cf99e340f2098dd5521aef92a68af9dfcc1a7c521bb8dde',
         }
         for relative, digest in historical.items():
             with self.subTest(contract=relative):
                 self.assertEqual(hashlib.sha256((directory / relative).read_bytes()).hexdigest(), digest)
-        current = json.loads((directory / 'jsonschema/landing-backend-capability.v3.schema.json').read_bytes())
-        self.assertEqual(PDF_PYPDF_VERSION, '6.21.4')
+        current = json.loads((directory / 'jsonschema/landing-backend-capability.v4.schema.json').read_bytes())
+        self.assertEqual(PDF_PYPDF_VERSION, '7.4.2')
         self.assertEqual({item['pdf_parser_version'] for item in current['properties']['profile']['enum']},
                          {PDF_PYPDF_VERSION})
         self.assertEqual({item['pdf_decoder_digest'] for item in current['properties']['profile']['enum']},
@@ -56,17 +77,17 @@ class BackendContractVersionTests(unittest.TestCase):
                                           TARGET_BASE_SHA, TARGET_BASE_TREE)
             Draft202012Validator(current).validate(document)
 
-    def test_current_successor_is_sealed_v3_and_legacy_profiles_stay_frozen(self):
+    def test_current_successor_is_sealed_v4_and_legacy_profiles_stay_frozen(self):
         profile = HttpLandingProfile.for_provider("qwen-intl", available=True)
         document = backend_capability(profile, "public-actor", TARGET_REPOSITORY_ID, TARGET_BASE_SHA, TARGET_BASE_TREE)
-        self.assertEqual(document['schema_version'], 3)
-        self.assertEqual(document['digest'], landing_digest('landing-backend-v3',
+        self.assertEqual(document['schema_version'], 4)
+        self.assertEqual(document['digest'], landing_digest('landing-backend-v4',
                          {key: value for key, value in document.items() if key != 'digest'}))
         directory = Path(__file__).parents[1] / 'contracts'
         old = json.loads((directory / 'jsonschema/landing-backend-capability.v2.schema.json').read_bytes())
-        current = json.loads((directory / 'jsonschema/landing-backend-capability.v3.schema.json').read_bytes())
+        current = json.loads((directory / 'jsonschema/landing-backend-capability.v4.schema.json').read_bytes())
         self.assertEqual(old['properties']['schema_version']['const'], 2)
-        self.assertEqual(current['properties']['schema_version']['const'], 3)
+        self.assertEqual(current['properties']['schema_version']['const'], 4)
         self.assertEqual({item['profile_id'] for item in old['properties']['profile']['enum']},
                          {item['profile_id'] for item in current['properties']['profile']['enum']})
         self.assertEqual(len(current['properties']['profile']['enum']), 9)
@@ -99,24 +120,24 @@ class BackendObservationTests(unittest.TestCase):
             app = create_app(None, auth, landing_service=service, landing_only=True, execution_enabled=False)
             with TestClient(app) as client:
                 headers = {"Authorization": "Bearer " + token, "X-Correlation-ID": "cap-test", "X-Repository-ID": TARGET_REPOSITORY_ID}
-                capability = client.get("/v4/landing-backend", headers=headers)
+                capability = client.get("/v5/landing-backend", headers=headers)
                 self.assertEqual(200, capability.status_code)
                 document = capability.json()
-                self.assertEqual(3, document['schema_version'])
+                self.assertEqual(4, document['schema_version'])
                 self.assertEqual(profile.profile_digest, document["profile_digest"])
-                self.assertEqual(landing_digest('landing-backend-v3',
+                self.assertEqual(landing_digest('landing-backend-v4',
                                                {key: value for key, value in document.items() if key != 'digest'}),
                                  document['digest'])
                 schema = json.loads((Path(__file__).parents[1] /
-                                     'contracts/jsonschema/landing-backend-capability.v3.schema.json').read_text(encoding='utf-8'))
+                                     'contracts/jsonschema/landing-backend-capability.v4.schema.json').read_text(encoding='utf-8'))
                 Draft202012Validator(schema).validate(document)
-                for legacy_route in ('/v2/landing-backend', '/v3/landing-backend'):
+                for legacy_route in ('/v2/landing-backend', '/v3/landing-backend', '/v4/landing-backend'):
                     legacy = client.get(legacy_route, headers=headers)
                     self.assertEqual(409, legacy.status_code)
                     self.assertNotIn('profile', legacy.json())
                     self.assertEqual('cap-test', legacy.headers['X-Correlation-ID'])
                     self.assertEqual([], calls, 'legacy capability discovery must not execute the provider')
-                for route in ('/v2/landing-backend', '/v3/landing-backend', '/v4/landing-backend'):
+                for route in ('/v2/landing-backend', '/v3/landing-backend', '/v4/landing-backend', '/v5/landing-backend'):
                     self.assertEqual(401, client.get(route, headers={**headers, 'Authorization': 'Bearer bad'}).status_code)
                     self.assertEqual(403, client.get(route, headers={**headers, 'X-Repository-ID': 'other-repository'}).status_code)
                     for limited_token in (read_token, submit_token):

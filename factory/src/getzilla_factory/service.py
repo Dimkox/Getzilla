@@ -67,7 +67,7 @@ REPAIR_CHILD_BROKER_ACTOR_KIND = "repair_broker"
 REPAIR_CHILD_BROKER_ACTOR_ID = "semantic-repair-child-broker"
 
 _CLAW_LAB_REPOSITORY = "dimkox/getzilla"
-_CLAW_LAB_EXCEPTION_EXPIRY = datetime(2026, 12, 22, 20, 54, tzinfo=timezone.utc)
+_CLAW_LAB_EXCEPTION_EXPIRY = datetime(2027, 1, 31, 21, 0, tzinfo=timezone.utc)
 _GITHUB_ADMISSION_CONTEXT = frozenset({
     "contract_version", "repository_id", "route_id", "change_id", "exact_base_sha",
     "spec_digest", "architecture", "governance", "policy_digest", "limits",

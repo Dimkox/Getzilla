@@ -7,9 +7,12 @@ from .models import FactoryRunAttemptV1, RunStatus
 
 
 def _utc(value):
-    if not isinstance(value, datetime) or value.utcoffset() is None:
+    if not isinstance(value, datetime):
         return None
     try:
+        offset = value.utcoffset()
+        if offset is None:
+            return None
         return value.astimezone(UTC)
     except (ValueError, OverflowError):
         return None
@@ -30,7 +33,9 @@ def project_root_phase_timing(created_at, as_of, timeline) -> dict:
     micros = timedelta(microseconds=1)
     for recorded_at, next_phase, health in timeline:
         instant = _utc(recorded_at)
-        if instant is None or not previous <= instant <= cutoff:
+        if (instant is None or not previous <= instant <= cutoff
+                or next_phase not in durations
+                or health not in ("unavailable", "healthy", "degraded")):
             return timing
         durations[phase] += (instant - previous) // micros
         if health == "degraded" and recovery_started is None:

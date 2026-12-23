@@ -18,6 +18,7 @@ from pathlib import Path
 from .contracts import HEX40, HEX64, ArchitectureHandoffV1, GovernanceHandoffV1, TaskLimitsV1, canonical_digest
 from .github_intake import GitHubIssueProjection, IssueRejected
 from .github_intake_preparer import IntakeContext
+from .github_transport import GitHubRateLimited
 
 REPOSITORY = 'Dimkox/Getzilla'
 HEADS_URL = 'https://api.github.com/repos/Dimkox/Getzilla/git/ref/heads/main'
@@ -177,6 +178,8 @@ class RepositoryIntakeContextSource:
             raise _refused('verified base is read only for Dimkox/Getzilla')
         try:
             raw = self.fetch(HEADS_URL)
+        except GitHubRateLimited:
+            raise
         except Exception as exc:  # any transport failure is a refusal, never a fallback
             raise _refused('trusted GitHub base is unavailable') from exc
         return main_sha(raw)
