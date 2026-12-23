@@ -682,6 +682,15 @@ class IntakeTimerTests(unittest.TestCase):
                 expect("main_changed")
             with patch.object(runner, "read_main", return_value=b"{}"):
                 expect("main_changed")
+            from getzilla_factory.github_transport import GitHubRateLimited
+            with patch.object(runner, "read_main", side_effect=GitHubRateLimited(1999999999)):
+                output = io.StringIO()
+                with redirect_stdout(output):
+                    self.assertEqual(runner.scheduled(), 0)
+                self.assertEqual(json.loads(output.getvalue()), {
+                    "submitted": 0, "skipped": 0, "rejected": 0,
+                    "deferred": "github_rate_limited", "retry_at": 1999999999,
+                })
             with closing(sqlite3.connect(self.ledger)) as db, db:
                 db.execute("INSERT INTO issue_admission VALUES (?,?,?,?,?,?)",
                            ("dimkox/getzilla", 857, 38921588843, "2026-12-10T17:43:20Z", fixture.SOURCE, "{}"))

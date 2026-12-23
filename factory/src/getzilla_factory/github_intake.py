@@ -5,6 +5,7 @@ import os
 import re
 import sqlite3
 import stat
+import time
 from contextlib import closing
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, replace
@@ -14,7 +15,7 @@ from threading import Event
 from typing import Any
 
 from .contracts import ACCEPTANCE_ID, TaskIntakeV1, canonical_digest
-from .github_transport import GitHubPollError, IssueReader
+from .github_transport import GitHubPollError, GitHubRateLimited, IssueReader
 from .models import Actor
 from .planner import PlanNode, PlannerError, build_dag
 from .service import FactoryService, _GITHUB_ADMISSION_CONTEXT
@@ -73,6 +74,7 @@ class GitHubIssueProjection:
 class GitHubPollResult:
     submitted: int
     skipped: int
+    deferred_until: int | None = None
 
 
 def _project(repository: str, issue: object) -> GitHubIssueProjection | None:
@@ -396,6 +398,9 @@ class GitHubIssuePoller:
                     self.progress = GitHubPollResult(submitted, skipped)
                     continue
                 self._deliver(service, intake, actor, now, projection, owner_label)
+            except GitHubRateLimited as exc:
+                self.progress = GitHubPollResult(submitted, skipped, exc.retry_at)
+                return self.progress
             except (IssueRejected, GitHubPollError):
                 if observe is not None:
                     observe("github_poll_issue_rejected")
@@ -414,7 +419,11 @@ class GitHubIssuePoller:
         prepare: Callable[[GitHubIssueProjection], Mapping[str, Any]],
     ) -> GitHubPollResult:
         """Submit through the regular intake path. Repeat safely after interruption."""
-        projections, skipped = self._poll()
+        try:
+            projections, skipped = self._poll()
+        except GitHubRateLimited as exc:
+            self.progress = replace(self.progress, deferred_until=exc.retry_at)
+            return self.progress
         return self._submit(service, actor, now, prepare, projections, skipped)
 
     def run(
@@ -434,13 +443,21 @@ class GitHubIssuePoller:
             raise ValueError("invalid GitHub poll interval")
         while not stop.is_set():
             now = clock()
+            delay = interval_seconds
             try:
                 projections, skipped = self._poll()
+            except GitHubRateLimited as exc:
+                self.progress = replace(self.progress, deferred_until=exc.retry_at)
+                observe(self.progress)
+                delay = max(delay, exc.retry_at - int(time.time()))
             except GitHubPollError as exc:
                 observe(str(exc))
             else:
                 if stop.is_set():
                     return
-                observe(self._submit(service, actor, now, prepare, projections, skipped, observe, complete_context))
-            if stop.wait(interval_seconds):
+                result = self._submit(service, actor, now, prepare, projections, skipped, observe, complete_context)
+                observe(result)
+                if result.deferred_until is not None:
+                    delay = max(delay, result.deferred_until - int(time.time()))
+            if stop.wait(delay):
                 return
