@@ -1377,3 +1377,4 @@
 2026-12-23T18:54:45Z review 0 PR#1152 8055685c3ce237c91763bd9ea2593abbdaa8289b
 2026-12-23T19:00:30Z review 0 PR#1153 d69b1735bb018a233c5490ab87c6c435c889f361
 2026-12-23T19:01:39Z ask 0 #1148 one controlled rotator-only restart, owner choice Jira400/12617
+2026-12-23T19:06:39Z recover 0 #1148 owner-approved rotator only; OPTIONS403 0.1s; journal unchanged
