@@ -1164,3 +1164,5 @@
 2026-12-23T00:30Z ready 0 PR#1110 35899552 approved12303; exact Linux/Windows green; automerge
 2026-12-23T00:34Z merge 0 PR#1110 12027d6d9f0739b235c5de7d5e71f2c28db25f84 approved12303
 2026-12-23T00:35Z prepare 0 12027d6d9f0739b235c5de7d5e71f2c28db25f84 source bundle +21 wheel hashes valid; deploy held M0
+2026-12-23T01:00Z blocked 1 #1103/#1107/#1108 M0 owner decision pending; no submissions/restart
+2026-12-23T01:00Z retry 1 12027d6d9f0739b235c5de7d5e71f2c28db25f84 T21 only shard0 job158172522502; attempt2; sample excluded
