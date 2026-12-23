@@ -1166,3 +1166,5 @@
 2026-12-23T00:35Z prepare 0 12027d6d9f0739b235c5de7d5e71f2c28db25f84 source bundle +21 wheel hashes valid; deploy held M0
 2026-12-23T01:00Z blocked 1 #1103/#1107/#1108 M0 owner decision pending; no submissions/restart
 2026-12-23T01:00Z retry 1 12027d6d9f0739b235c5de7d5e71f2c28db25f84 T21 only shard0 job158172522502; attempt2; sample excluded
+2026-12-23T01:30Z blocked 1 #1103/#1107/#1108 timer01:28 no fresh intake; M0 still pending; no submissions
+2026-12-23T01:30Z check 0 12027d6d9f0739b235c5de7d5e71f2c28db25f84 attempt2 Linux/Windows green; T21 passed; deploy held M0
