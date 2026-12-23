@@ -1186,3 +1186,5 @@
 2026-12-23T05:10Z check 1 PR#1112 exact approved12320; platform install red BMAD v7.3.0 unqualified
 2026-12-23T05:10Z fit 1 98c5625c2fe12f44819ea1300f87eb67f61cf0e8 BMAD data-only tests pass; FIT work4203>4096
 2026-12-23T05:10Z ask 1 98c5625c2fe12f44819ea1300f87eb67f61cf0e8 exact FIT work4096→8192; owner decision Jira12322
+2026-12-23T05:17Z owner 0 7947e15d5 FIT work8192 approved only; Jira400/12324
+2026-12-23T05:21Z fit 1 7947e15d5fab2e39e961433bc46c90b0939fd7a3 RED1/GREEN19; FIT work8259>8192; no push; Jira12326
