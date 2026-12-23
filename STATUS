@@ -1160,3 +1160,5 @@
 2026-12-23T00:00Z check 0 db23456096fc8361c1dc1fd979158fe96b650730 main Linux/Windows green; sample7/10 wall634s; deploy held
 2026-12-23T00:00Z check 0 PR#1110 35899552 Linux/Windows green run51198783536; exact review pending
 2026-12-23T00:00Z report 0 #258 UTC22Dec Factory6 merged; 14 terminal/7 refusal; Jira12301
+2026-12-23T00:30Z blocked 1 #1103/#1107/#1108 M0 pending; timer00:28 no new intake journal; no submissions
+2026-12-23T00:30Z ready 0 PR#1110 35899552 approved12303; exact Linux/Windows green; automerge
