@@ -10,6 +10,7 @@ import sys
 from pathlib import Path
 
 from . import latest_releases as releases
+from .ci_inputs import git_target
 from .managed_environment import PROJECTS, execute
 from .managed_npm import install_npm, install_agent, publish_command
 from .managed_runtime import install as install_runtime
@@ -56,10 +57,17 @@ def plan(fetch, *, system, arch, agent, tools, git_install=None):
         raise ValueError('unknown selected managed tools: '+','.join(sorted(selected-TOOLS)))
     if 'composer' in selected:
         selected.add('php')
+    def resolve_git():
+        pinned = git_target(system, arch, git_install)
+        if pinned is not None:
+            return pinned
+        if system == 'windows':
+            return releases.git_windows(fetch, arch)
+        return releases.git_source(fetch, **({'installed': git_install} if git_install is not None else {}))
+
     resolvers = {
         'python': lambda: releases.python_windows(fetch, arch) if system == 'windows' else releases.python_source(fetch),
-        'git': lambda: releases.git_windows(fetch, arch) if system == 'windows' else releases.git_source(
-            fetch, **({'installed': git_install} if git_install is not None else {})),
+        'git': resolve_git,
         'node': lambda: releases.node_release(fetch, system, arch),
         'npm': lambda: releases.npm_release('npm', fetch),
     }

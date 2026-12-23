@@ -13,6 +13,7 @@ import shutil
 from pathlib import Path
 
 from . import baseline_assets, state
+from .ci_inputs import ENV as CI_PIN_ENV, bmad_identity
 from .architecture import ArchitectureError
 from .architecture_diff import _git_command, _run_capped
 from .baseline import AGENTS, AGENT_SKILL_DIRS, Step, components, temporary_cache
@@ -68,10 +69,10 @@ def _payload(component, agent, files, identity):
     return baseline_assets.AssetPayload(component, agent, fingerprint, inventory)
 
 
-def _bmad_v7_payload(source, agent, identity):
+def _bmad_v7_payload(source, agent, identity, *, pinned_inventory=None):
     # All skill-relative resources, including scripts and nested samples, are source data.
     inventory = [[path, digest(body)] for path, body in sorted(source.items())]
-    expected = _BMAD_V7.get((identity.get('tag'), identity.get('commit')))
+    expected = pinned_inventory if pinned_inventory is not None else _BMAD_V7.get((identity.get('tag'), identity.get('commit')))
     if digest(canonical(inventory)) != expected:
         raise ValueError('unqualified BMAD source inventory')
     prefix = _BMAD_SKILL_DIRS[agent]
@@ -307,6 +308,13 @@ def _acquire(home, agent, fetch, *, windows=False):
         raise ValueError('unknown workflow agent')
     result = {}
     for component, spec in components().items():
+        pinned = bmad_identity() if component == 'bmad' else None
+        if pinned is not None:
+            identity, inventory = pinned
+            source = _source(home, spec['repository'], identity['commit'], _BMAD_DEFAULT_SOURCES,
+                             version=identity['version'])
+            result[component] = _bmad_v7_payload(source, agent, identity, pinned_inventory=inventory), identity
+            continue
         try:
             phase = 'release-resolution'
             release = github_release(spec['repository'], fetch)
@@ -447,7 +455,8 @@ def inspect_current(home, project=None, agent=None, *, fetch=None, which=shutil.
     missing, security = _security_availability(home, which=which, environ=environ)
     try:
         acquired = _acquire(home, agent or 'claude', fetch or _release_fetch, windows=os.name == 'nt')
-        details = {'security': security, 'freshness': 'fresh-official-source', 'workflow': {c: i for c, (_, i) in acquired.items()}}
+        freshness = 'pinned-ci-source' if CI_PIN_ENV in os.environ else 'fresh-official-source'
+        details = {'security': security, 'freshness': freshness, 'workflow': {c: i for c, (_, i) in acquired.items()}}
         if project is not None:
             with BoundRoot(project) as binding:
                 for component, (payload, _) in acquired.items():
