@@ -1294,3 +1294,10 @@
 2026-12-23T14:05Z check 0 0f2d7164 required Linux/Windows green after targeted rerun
 2026-12-23T14:13Z deploy 0 0f2d7164 HTTP200; exact worker c899b034 active; NRestarts0
 2026-12-23T14:13Z wait 0 #1127/#1128/#1129/#1131/#1132 stable worker until14:23:05
+2026-12-23T14:17:14Z queue 0 #1127 exact main 0f2d7164 RED/GREEN scope checked; factory label last
+2026-12-23T14:17:14Z queue 0 #1128 exact main 0f2d7164 RED/GREEN scope checked; factory label last
+2026-12-23T14:17:14Z queue 0 #1129 exact main 0f2d7164 RED/GREEN scope checked; factory label last
+2026-12-23T14:17:14Z queue 0 #1131 exact main 0f2d7164 RED/GREEN scope checked; factory label last
+2026-12-23T14:17:14Z queue 0 #1132 exact main 0f2d7164 RED/GREEN scope checked; factory label last
+2026-12-23T14:17:14Z close 0 #1117 #1118 #1122 merged and deployed
+2026-12-23T14:17:14Z catalog 403 0f2d7164 refresh blocked; prior validated staged digest unchanged
