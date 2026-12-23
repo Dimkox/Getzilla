@@ -284,6 +284,29 @@ resolves to the same accepted intent; the packet schema stays at v1. Context ove
 source manifest must include the node's relevant decision documents. Direct file
 edits do not publish a new active graph; use the existing graph CAS write path.
 
+### Publish a product intent
+
+`scripts/getzilla_product_publish.py` connects a normalized product intent to the claim path above. It records the
+native intake, compiles the task graph from the current source manifest, stores the graph through
+the graph CAS, and publishes it under an admitted product root with `/v2/workflow/{task_id}/publish`.
+
+```text
+python3 scripts/getzilla_product_publish.py --token-file TOKEN publish-product ROOT_TASK_ID request.json \
+  --repository OWNER/NAME --target TARGET \
+  --source original.md --observation observation.json
+```
+
+- `request.json` contains `bundle`, `context`, `snapshot`, `expected_cut`, `expected_state`,
+  `event_id` and `m0_authority`.
+- `observation.json` contains a separate inventory of the original document: `document_id`, `version`,
+  `facts`, `requirements` and `hard_bindings`. The command reads the document bytes from `--source`.
+- Run the script of the checkout that holds the native task, in the session that owns the task
+  (`GETZILLA_SESSION_ID`). The worker and the server use the same owner, checkout and `ROOT_TASK_ID`.
+- Each node must cover at least one `AC-` criterion.
+- After an interruption, repeat the command with the same `event_id`. It adds no intake, graph or task.
+- A changed document, intake cut, stored graph or delivery target stops the command before publication.
+- One root admits one graph. A later intake needs a new root task; the worker refuses the old graph.
+
 Controlled tests exercise native compile/converge, the production claim method,
 packet creation, replay, contention, cancellation and handoff. The disposable
 PostgreSQL case additionally exercises actual locks, task generations and retry

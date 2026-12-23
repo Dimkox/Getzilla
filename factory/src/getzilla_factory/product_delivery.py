@@ -1,9 +1,11 @@
 """Bind product scenarios and delivery to the native task graph."""
 
+from functools import partial
 from hashlib import sha256
 
 from .contracts import ContractError
-from .product_intake import ProductIntent
+from .product_intake import ProductIntent, publish_product_intake
+from .workflow import NativeWorkflowBoundary, WorkflowRejected
 
 
 def compile_product_delivery(
@@ -77,4 +79,58 @@ def compile_product_delivery(
     return {
         "target": target, "intake_cut_digest": expected_intake_cut, "graph": graph,
         "convergence": report, "scenario_tasks": scenario_tasks,
+    }
+
+
+def publish_product_workflow(
+    native, repository_id: str, root_task_id: str, intent: ProductIntent, proposed_snapshot, *,
+    target: str, observe_sources, publish_root, expected_cut, expected_state, event_id: str,
+) -> dict:
+    """Record one intent, store its native task graph, and publish it under the admitted product root.
+
+    `native` is a trusted host port, not request data: the real operations of the current native task,
+    which `scripts/getzilla_product_publish.py` supplies. The native command records the intake under its
+    own task transition. The compiler and graph CAS then run under one more transition, and they accept
+    only the exact cut of that intake. `publish_root(graph_digest, authority_digest)` runs after that lock
+    is free: the Factory derives both digests again under its own locks and refuses a graph that changed.
+    The same event is safe to repeat after an interruption. Every durable step keeps its own identity, so
+    a repeat adds no state.
+    """
+    boundary = NativeWorkflowBoundary(
+        native.root, repository_id, verify_authority=lambda _cursor, _intake: False, product_root=root_task_id,
+    )
+    change_id, requirements_path = native.package()
+    intake = publish_product_intake(
+        native.root, intent, proposed_snapshot, observe_sources=observe_sources,
+        native_publish=native.prepare_intake, expected_cut=expected_cut, expected_state=expected_state,
+        path=requirements_path, event_id=event_id,
+    )
+    with native.transition():
+        stored, stored_digest = native.stored_graph(change_id)
+        delivery = compile_product_delivery(
+            intent, native.root, change_id, native.source_bundle(change_id), native.route(), target=target,
+            current_fingerprint=native.fingerprint(),
+            # Imported status never grants completion; the Factory accepts each node on its own evidence.
+            receipt_errors=["Factory semantic acceptance is required per node"],
+            compile_graph=partial(native.compile_graph, stored_graph=stored),
+            converge=native.converge, read_intake=native.read_intake,
+            expected_intake_cut=native.cut_digest(intake["publication"]["cut"]),
+            verified_intake_draft=intake["verified_draft"],
+        )
+        graph = delivery["graph"]
+        uncovered = sorted(
+            task["key"] for task in graph["tasks"] if not any(item.startswith("AC-") for item in task["covers"])
+        )
+        if uncovered:
+            # The Factory intake of a node needs an acceptance criterion. Refuse before the graph is stored.
+            raise ContractError("product_graph_node_without_acceptance", ",".join(uncovered))
+        if stored != graph:
+            native.store_graph(change_id, graph, stored_digest)
+        with boundary.locked():
+            plan = boundary.describe()
+    if plan["graph_digest"] != graph["graph_digest"]:
+        raise WorkflowRejected("stale-graph-publication")
+    return {
+        **delivery, "authority_digest": plan["authority_digest"],
+        "publication": publish_root(plan["graph_digest"], plan["authority_digest"]),
     }

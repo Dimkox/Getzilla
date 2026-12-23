@@ -738,6 +738,159 @@ class ExecutionPersistencePostgresTests(unittest.TestCase):
         with self.assertRaisesRegex(WorkflowRejected, 'owner'):
             claim(winner_key)
 
+    def test_product_intent_is_claimed_through_the_published_native_graph(self):
+        """The operator command runs the native half; the server and the worker own the Factory half.
+
+        The host, its Git head, the control socket, PostgreSQL and the claim are real. The execution
+        profile stays a test profile: no writer starts here."""
+        from pathlib import Path
+        import subprocess
+        import sys
+        from tempfile import TemporaryDirectory
+        import psycopg
+        import uvicorn
+
+        from factory.tests.product_workflow_fixture import OWNER, product_host
+        from getzilla_factory.worker import FactoryWorker
+        from getzilla_factory.workflow import WorkflowRejected
+
+        worker = replace(WORKER, actor_id=OWNER)
+        selection = self.selection(capabilities=['notes', 'structured_output'])
+
+        def counts():
+            with psycopg.connect(DATABASE_URL) as connection:
+                return connection.execute('''SELECT (SELECT count(*) FROM factory.tasks),
+                    (SELECT count(*) FROM factory.runs),
+                    (SELECT count(*) FROM factory.command_results WHERE action='workflow.publish/v1')''').fetchone()
+
+        with (product_host() as host, TemporaryDirectory() as private,
+              mock.patch.dict(os.environ, {'GETZILLA_SESSION_ID': OWNER})):
+            now = datetime.now(NOW.tzinfo).replace(microsecond=0)
+            body = valid_intake()
+            for name in ('architecture', 'governance'):
+                body[name]['exact_head_sha'] = host.head
+            body['m0_authority'].update(observed_at=now.isoformat(), exact_head_sha=host.head)
+            body.update(request_id='product-root', source_id='product-root', route_id=host.route['route_id'],
+                        change_id=host.route['change_id'])
+            with psycopg.connect(DATABASE_URL) as connection:
+                connection.execute('''INSERT INTO factory.m0_authority_observations
+                    (observation_id,observed_at,check_name,exact_head_sha,issuer,evidence_digest,repository_id,
+                     policy_digest) VALUES (%s,%s,%s,%s,'external-trust-ci-api',%s,%s,%s)''',
+                    (uuid.uuid4(), now, body['m0_authority']['check_name'], host.head, uuid.uuid4().hex * 2,
+                     body['repository_id'], body['policy_digest']))
+            root = self.service.intake(body, actor=OPERATOR, now=now).task.task_id
+
+            def factory():
+                """A new store, boundary and service, as after a restart of the process."""
+                return FactoryService(PostgresFactoryStore(
+                    self.runtime_url, workflow_root=host.root, workflow_repository='owner/repository',
+                    workflow_product_root=root), execution_registry=trusted_registry(selection))
+
+            def step():
+                return FactoryWorker(factory(), actor=worker, repository='owner/repository', role=RunRole.WRITER,
+                                     selection=selection, lease_seconds=60).step(now)
+
+            private = Path(private)
+            files = {name: private / name for name in ('token', 'request', 'observation')}
+            files['token'].write_text(uuid.uuid4().hex)
+            files['token'].chmod(0o600)
+
+            def command(request=None):
+                files['request'].write_text(json.dumps(dict(request or host.request, m0_authority=body['m0_authority'])))
+                files['observation'].write_text(json.dumps(host.observation))
+                done = subprocess.run([
+                    sys.executable, str(host.root / 'scripts/getzilla_product_publish.py'),
+                    '--socket', str(private / 'control.sock'), '--token-file', str(files['token']),
+                    'publish-product', root, str(files['request']),
+                    '--repository', 'owner/repository', '--target', 'fixture-target',
+                    '--source', str(host.source), '--observation', str(files['observation'])],
+                    env=dict(os.environ, PYTHONPATH=str(Path(__file__).resolve().parents[1] / 'src')),
+                    capture_output=True, text=True, encoding='utf-8', timeout=120)
+                return done.returncode, done.stdout, done.stderr
+
+            def serve():
+                server = uvicorn.Server(uvicorn.Config(
+                    create_app(factory(), Authenticator({files['token'].read_text(): OPERATOR})),
+                    uds=str(private / 'control.sock'), log_level='critical'))
+                thread = threading.Thread(target=server.run, daemon=True)
+                thread.start()
+                for _ in range(200):
+                    if server.started:
+                        break
+                    time.sleep(0.05)
+                self.assertTrue(server.started)
+
+                def stop():
+                    server.should_exit = True
+                    thread.join(timeout=10)
+                    self.assertFalse(thread.is_alive())
+                return stop
+
+            stop = serve()
+            try:
+                # A changed original document stops the command before a node task exists.
+                original = host.source.read_text()
+                host.source.write_text(original.replace('seven', 'nine'))
+                status, _, errors = command()
+                self.assertEqual((status, counts()), (2, (1, 0, 0)))
+                self.assertIn('source_inventory_documents_mismatch', errors)
+                host.source.write_text(original)
+                self.assertEqual(step().transition, 'idle')
+
+                status, output, errors = command()
+                self.assertEqual(status, 0, output + errors)
+                published = json.loads(output)
+                self.assertEqual(set(published['nodes']), {'retention', 'report'})
+                self.assertEqual(counts(), (3, 0, 1))
+            finally:
+                stop()
+
+            # The Factory restarts. The same command returns the stored publication and adds no task.
+            stop = serve()
+            try:
+                self.assertEqual(json.loads(command()[1]), published)
+                self.assertEqual(counts(), (3, 0, 1))
+            finally:
+                stop()
+
+            readiness = factory().workflow_ready(actor=worker)
+            self.assertEqual((readiness['ready'], readiness['blocked']),
+                             (['retention'], {'report': ['dependency:retention']}))
+            stale = factory().workflow_ready(node_key='retention', actor=worker)
+            prepared = step()
+            self.assertEqual((prepared.transition, prepared.task_id), ('prepared', published['nodes']['retention']))
+            lease = prepared.grant.lease
+            self.assertEqual((lease.owner, lease.role), (OWNER, RunRole.WRITER))
+            self.assertGreater(lease.fence, 0)
+            # Another worker instance sees the running claim and starts no second run.
+            self.assertEqual(step().transition, 'idle')
+            self.assertEqual(counts(), (3, 1, 1))
+            self.assertEqual(factory().release(lease, outcome=FailureClass.WORKER_LOST, actor=worker, now=now).value,
+                             'retry')
+
+            # A changed graph file, then a later intake: no candidate of the old graph can be claimed.
+            def claim_old_candidate():
+                return factory().claim_execution(
+                    owner=OWNER, role=RunRole.WRITER, repositories=('owner/repository',), lease_seconds=60,
+                    selection=selection, actor=worker, now=now, workflow_candidate=stale)
+
+            graph = host.graph_path.read_bytes()
+            host.graph_path.write_bytes(graph.replace(b'src/retention.py', b'src/tampered.py'))
+            with self.assertRaisesRegex(WorkflowRejected, 'stale-source'):
+                claim_old_candidate()
+            host.graph_path.write_bytes(graph)
+            request, host.observation = host.amended()
+            stop = serve()
+            try:
+                status, output, errors = command(request)
+                self.assertEqual(status, 1, output + errors)
+            finally:
+                stop()
+            with self.assertRaises(WorkflowRejected):
+                claim_old_candidate()
+            self.assertEqual(step().transition, 'idle')
+            self.assertEqual(counts(), (3, 1, 1))
+
     def test_execution_parent_results_select_the_exact_accepted_run(self):
         """The derivation of node b names exactly the accepted run R1 of node a. A preflight ref and
         a fresher unaccepted run never satisfy the node: without R1's ref the leased run of b
