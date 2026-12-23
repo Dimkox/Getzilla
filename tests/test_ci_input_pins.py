@@ -87,6 +87,21 @@ class GitPinsTests(unittest.TestCase):
         self.assertNotIn('git', targets)
         self.assertTrue(any('manifest digest' in row['error'] for row in errors))
 
+    def test_discovery_uses_existing_nightly_workflow_and_read_only_job(self):
+        workflows = ROOT / '.github/workflows'
+        self.assertFalse((workflows / 'ci-input-discovery.yml').exists())
+        nightly = (workflows / 'windows-full-suite.yml').read_text(encoding='utf-8')
+        self.assertIn('  ci-input-discovery:', nightly)
+        self.assertIn('name: ci-input-drift-report', nightly)
+        self.assertNotIn(': write', nightly)
+        self.assertNotIn('workflow_dispatch', nightly)
+
+    def test_pins_cannot_be_selected_outside_actions(self):
+        self.env['GITHUB_ACTIONS'] = 'false'
+        targets, errors = self.plan()
+        self.assertNotIn('git', targets)
+        self.assertTrue(any('Actions acceptance' in row['error'] for row in errors))
+
     def test_committed_manifest_contains_exact_native_pins(self):
         from getzilla.ci_inputs import load_path
         data, _, _ = load_path(ROOT / 'scripts/ci-inputs.json')
