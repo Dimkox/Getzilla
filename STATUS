@@ -1411,3 +1411,6 @@
 2026-12-23T21:03:00Z retry 0 PR#1158 retrieval_trace known flake; shard5 only, attempt1
 2026-12-23T21:04:58Z review_result INCONCLUSIVE PR#1158 1cb68f0a4c2db240263eb293b6ccb9177cb9390f
 2026-12-23T21:15:04Z review_result INCONCLUSIVE PR#1158 1cb68f0a4c2db240263eb293b6ccb9177cb9390f
+2026-12-23T21:14:34Z intake issue_updated_after_label #1157 pin rejected, no model call
+2026-12-23T21:26:08Z label 0 #1157 relabel exact body; timestamp matches; Jira258/12648
+2026-12-23T21:26:08Z ci 0 PR#1158 required Linux+Windows PASS after shard5 retry
