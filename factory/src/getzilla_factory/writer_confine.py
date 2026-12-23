@@ -34,6 +34,7 @@ class WriterConfine(Protocol):
 
 class BubblewrapConfine:
     _binary = Path('/usr/bin/bwrap')
+    _checker_mounts = ()
     _system_paths = ('/usr/bin', '/usr/lib', '/usr/lib64', '/usr/share', '/bin', '/lib', '/lib64')
 
     def __init__(self):
@@ -45,6 +46,11 @@ class BubblewrapConfine:
                     or binary_stat.st_mode & 0o6022 or not binary_stat.st_mode & 0o111):
                 raise ValueError('bubblewrap binary is outside trusted system custody')
             self.identity = 'bubblewrap/v1:' + sha256(self._binary.read_bytes()).hexdigest()
+            from .checker_dependencies import release_dependency_mounts
+
+            dependency_digest, self._checker_mounts = release_dependency_mounts()
+            if dependency_digest is not None:
+                self.identity += ':checker-deps:' + dependency_digest
         except OSError as exc:
             raise ValueError('trusted bubblewrap binary is unavailable') from exc
 
@@ -92,6 +98,11 @@ class BubblewrapConfine:
         if spec.read_only_check:
             if not spec.checking or binds or ro_mounts or spec.packet_files is not None:
                 raise ValueError('unexpected packet check mount')
+            for source, target in self._checker_mounts:
+                if any(source.is_relative_to(root) or root.is_relative_to(source)
+                       for root in (repository, workspace, home)):
+                    raise ValueError('checker dependency mount roots overlap')
+                args.extend(('--ro-bind', str(source), str(target)))
             args.extend(('--dir', '/home/writer', '--ro-bind', str(workspace), '/work',
                          '--remount-ro', '/', '--chdir', '/work', '--'))
             return tuple(args)
