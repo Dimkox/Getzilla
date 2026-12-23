@@ -187,3 +187,21 @@ class ProductPhaseTimingTests(TestCase):
                     'completed_recovery_micros': None,
                     'recovery_open': None,
                 })
+
+
+class InvalidPhaseTimezoneTests(TestCase):
+    def test_invalid_offset_is_unknown(self):
+        from datetime import UTC, datetime, timedelta, tzinfo
+        from getzilla_factory.product_reporting import project_root_phase_timing
+        class InvalidOffset(tzinfo):
+            def utcoffset(self, dt):
+                return timedelta(days=1)
+        origin = datetime(2026, 12, 1, tzinfo=UTC)
+        invalid = datetime(2026, 12, 1, tzinfo=InvalidOffset())
+        expected = dict(scope="root_lifecycle", phase_duration_micros=None,
+                        completed_recovery_micros=None, recovery_open=None)
+        for created, rows in ((invalid, ()), (origin, ((invalid, "ready", "healthy"),))):
+            with self.subTest(case=created is invalid):
+                self.assertEqual(project_root_phase_timing(created, origin + timedelta(seconds=1), rows), expected)
+        self.assertEqual(project_root_phase_timing(origin, origin + timedelta(seconds=1), ())[
+            "phase_duration_micros"], dict(received=1000000, observing=0, ready=0))
