@@ -1400,3 +1400,6 @@
 2026-12-23T20:14:32Z task 0 #1154 leased gen1; intake rc0
 2026-12-23T20:21:30Z review 0 PR#3 575ae7aad1d50db1ae2b858b935ba47fe22e31f4 qwen-model-rotator
 2026-12-23T20:25:11Z review_result INCONCLUSIVE PR#3 575ae7aad1d50db1ae2b858b935ba47fe22e31f4
+2026-12-23T20:15:43Z refused non_unique_edit #1154 second generation #1157
+2026-12-23T20:24:49Z label 0 #1157 exact body scope and RED verified
+2026-12-23T20:25:25Z review 0 PR#4 dd823214bed4bc0653adfd910fba7836ef618300 qwen-model-rotator
