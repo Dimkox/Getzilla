@@ -1352,3 +1352,5 @@
 2026-12-23T17:42:00Z merge 0 PR#1143 dca2da6d46d85558157bb19e4d55f1ca8ad666f6
 2026-12-23T17:43:00Z retry 0 PR#1144 shard1 VibeVM race named3/3; attempt1
 2026-12-23T17:50:00Z l5 0 #563 T03-T06 reuse; free adapter RED/GREEN7; Jira258/12588
+2026-12-23T18:07:00Z ci 0 PR#1144 targeted retry green; required Linux/Windows PASS
+2026-12-23T18:07:00Z prepare 0 dca2da6d next4 planner/scope and expected RED all pass
