@@ -1472,3 +1472,5 @@
 2026-12-23T23:37:14Z verify 0 PR#1162 CI undeclared_source RED; GREEN8+107 drift pass
 2026-12-23T23:37:14Z review 0 PR#1162 f9563e9ca88b12858fbce2aec2bfb6a7c1a1079e
 2026-12-23T23:49:00Z coordinate 0 #563 Grok live DAG/claim: publish exact HEAD or blocker; L5 critical path
+2026-12-23T23:50:36Z queue 0 #1164 planner fence RED2 GREEN18; actual bwrap main17; label40503350921
+2026-12-23T23:51:00Z intake quota_wait #1164 anonymous remaining11 reset00:21:53Z; timer00:25:48Z
