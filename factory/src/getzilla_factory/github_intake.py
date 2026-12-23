@@ -70,6 +70,81 @@ class GitHubIssueProjection:
     owner_label: tuple[int, str] | None = None
 
 
+# Map only exact, fixed internal rejection messages to public reason codes.
+# Unknown messages (including user-controlled exception text) never leave this process.
+_REJECTION_CODES = {
+    "invalid GitHub timestamp": "invalid_timestamp",
+    "invalid event record": "invalid_event_record",
+    "invalid label event": "invalid_label_event",
+    "invalid label identity": "invalid_label_identity",
+    "inconsistent label event": "inconsistent_label_event",
+    "factory label has no history": "label_history_missing",
+    "ambiguous factory label order": "label_order_ambiguous",
+    "factory label not applied by owner": "label_not_owner",
+    "issue changed after admission": "issue_changed_after_admission",
+    "admission context mode changed": "admission_context_mode_changed",
+    "invalid historical packet": "historical_packet_invalid",
+    "packet context changed": "packet_context_changed",
+    "factory label is older than admitted revision": "label_older_than_admission",
+    "issue updated after owner label": "issue_updated_after_label",
+    "admission context contains M0 authority": "admission_context_authority_invalid",
+    "issue admission changed concurrently": "admission_changed_concurrently",
+    "packet context changed concurrently": "packet_context_changed_concurrently",
+    "issue changed during scan": "issue_changed_during_scan",
+    "factory label changed during scan": "label_changed_during_scan",
+    "unsupported packet scope": "unsupported_packet_scope",
+    "issue projection is outside the owner repository feed": "projection_outside_feed",
+    "trusted GitHub base is unavailable": "trusted_base_unavailable",
+    "trusted intake handoffs do not match the candidate": "handoff_candidate_mismatch",
+    "stale packet": "stale_packet",
+    "packet worker changed": "packet_worker_changed",
+    "trusted checkout does not answer a required Git question": "checkout_git_query_failed",
+    "trusted checkout is unreadable": "checkout_unreadable",
+    "trusted checkout is larger than the checked bound": "checkout_too_large",
+    "trusted checkout is not owned by the expected account": "checkout_owner_mismatch",
+    "trusted checkout must not contain links": "checkout_contains_links",
+    "trusted checkout must not be writable by the intake worker": "checkout_writable_by_worker",
+    "trusted checkout is missing or is a link": "checkout_missing_or_link",
+    "trusted checkout must be a clone, not a worktree or a link": "checkout_not_clone",
+    "trusted checkout must have no grafts and must not be shallow": "checkout_grafts_or_shallow",
+    "trusted checkout must not use object alternates": "checkout_object_alternates",
+    "trusted checkout origin is not Dimkox/Getzilla": "checkout_origin_mismatch",
+    "trusted checkout is not at the verified base": "checkout_base_mismatch",
+    "trusted checkout is not clean": "checkout_dirty",
+    "trusted checkout replaces the verified base": "checkout_replaces_base",
+    "verified base is read only for Dimkox/Getzilla": "base_outside_feed",
+    "issue projection or exact base is outside the trusted intake": "projection_or_base_outside_intake",
+    "exact base is not the head of main read from GitHub": "base_not_main_head",
+    "trusted Getzilla components are unavailable": "trusted_components_unavailable",
+    "architecture evidence does not qualify the exact base": "architecture_evidence_invalid",
+    "governance handoff does not match the exact base": "governance_handoff_mismatch",
+    "trusted intake handoffs are unavailable": "trusted_handoffs_unavailable",
+}
+_TRANSPORT_CODES = frozenset({
+    "github_poll_invalid_page", "github_poll_page_limit", "github_poll_unsupported_encoding",
+    "github_poll_page_too_large", "github_poll_transport_failed",
+})
+
+
+@dataclass(frozen=True)
+class GitHubIssueRejection:
+    issue_number: int
+    stage: str
+    reason_code: str
+
+
+def _rejection_reason(exc):
+    if len(exc.args) != 1 or type(exc.args[0]) is not str:
+        return "other"
+    message = exc.args[0]
+    if type(exc) is IssueRejected:
+        return _REJECTION_CODES.get(message, "other")
+    if type(exc) is GitHubPollError:
+        if message in _TRANSPORT_CODES or re.fullmatch(r"github_poll_status_[1-5][0-9]{2}", message):
+            return message
+    return "other"
+
+
 @dataclass(frozen=True)
 class GitHubPollResult:
     submitted: int
@@ -354,17 +429,20 @@ class GitHubIssuePoller:
         prepare: Callable[[GitHubIssueProjection], Mapping[str, Any]],
         projections: dict[int, GitHubIssueProjection],
         skipped: int,
-        observe: Callable[[GitHubPollResult | str], None] | None = None,
+        observe: Callable[[GitHubPollResult | GitHubIssueRejection | str], None] | None = None,
         complete_context: Callable[[Mapping[str, Any]], Mapping[str, Any]] | None = None,
     ) -> GitHubPollResult:
         submitted = 0
         for projection in projections.values():
+            stage = "label"
             try:
                 owner_label = self._label(projection)
+                stage = "current"
                 current = self._get_json(f"/{projection.number}")
                 if _project(self._repository, current) != projection:
                     raise IssueRejected("issue changed during scan")
                 updated_at = _github_time(current.get("updated_at"))
+                stage = "label_recheck"
                 if self._label(projection) != owner_label:
                     raise IssueRejected("factory label changed during scan")
                 if self.packet_only:
@@ -389,6 +467,7 @@ class GitHubIssuePoller:
                             raise IssueRejected("unsupported packet scope") from exc
                     return intake
 
+                stage = "pin"
                 intake = self._pin(
                     projection, owner_label, updated_at, build_intake,
                     prepare_context=prepare if complete_context else None,
@@ -397,13 +476,14 @@ class GitHubIssuePoller:
                     skipped += 1
                     self.progress = GitHubPollResult(submitted, skipped)
                     continue
+                stage = "delivery"
                 self._deliver(service, intake, actor, now, projection, owner_label)
             except GitHubRateLimited as exc:
                 self.progress = GitHubPollResult(submitted, skipped, exc.retry_at)
                 return self.progress
-            except (IssueRejected, GitHubPollError):
+            except (IssueRejected, GitHubPollError) as exc:
                 if observe is not None:
-                    observe("github_poll_issue_rejected")
+                    observe(GitHubIssueRejection(projection.number, stage, _rejection_reason(exc)))
                 skipped += 1
             else:
                 submitted += 1
@@ -432,7 +512,7 @@ class GitHubIssuePoller:
         *,
         actor: Actor,
         prepare: Callable[[GitHubIssueProjection], Mapping[str, Any]],
-        observe: Callable[[GitHubPollResult | str], None],
+        observe: Callable[[GitHubPollResult | GitHubIssueRejection | str], None],
         clock: Callable[[], datetime],
         stop: Event,
         interval_seconds: int,

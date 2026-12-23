@@ -153,7 +153,8 @@ class FactoryIntakeRunnerTests(unittest.TestCase):
         self.rate_status = 403
         self.rate_headers = {"x-ratelimit-remaining": "invalid"}
         _, result = self.invoke(1)
-        self.assertEqual(result, dict(submitted=0, skipped=1, rejected=1))
+        self.assertEqual(result, dict(submitted=0, skipped=1, rejected=1,
+            rejections=[dict(issue_number=42, stage="pin", reason_code="trusted_base_unavailable")]))
         self.store.intake.assert_not_called()
 
     def test_primary_rate_limit_on_verified_base_is_deferred_not_rejected(self):
@@ -292,7 +293,8 @@ class FactoryIntakeRunnerTests(unittest.TestCase):
         self.events = {967: feed.event(login="other")}
         with patch.object(runner, "schedule_guard"), closing(sqlite3.connect(self.state)) as db:
             _, result = self.invoke(1, scheduled=True)
-            self.assertEqual(result, dict(submitted=1, skipped=5, rejected=1))
+            self.assertEqual(result, dict(submitted=1, skipped=5, rejected=1,
+                rejections=[dict(issue_number=967, stage="label", reason_code="label_not_owner")]))
             self.assertEqual(db.execute("SELECT number FROM issue_admission").fetchall(), [(968,)])
         self.store.intake.assert_called_once()
 
