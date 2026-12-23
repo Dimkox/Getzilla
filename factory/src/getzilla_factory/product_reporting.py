@@ -30,7 +30,8 @@ def project_root_phase_timing(created_at, as_of, timeline) -> dict:
     micros = timedelta(microseconds=1)
     for recorded_at, next_phase, health in timeline:
         instant = _utc(recorded_at)
-        if instant is None or not previous <= instant <= cutoff:
+        if (instant is None or not previous <= instant <= cutoff
+                or next_phase not in durations):
             return timing
         durations[phase] += (instant - previous) // micros
         if health == "degraded" and recovery_started is None:
