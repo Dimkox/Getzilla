@@ -1339,3 +1339,4 @@
 2026-12-23T16:35:55Z deploy 0 5fea2dca342208887055ef1f0222cf1a45cb7195 HTTP200 worker active NRestarts0
 2026-12-23T16:50:00Z intake 0 5fea2dca {"rejected":0,"skipped":8,"submitted":4}
 2026-12-23T16:55:00Z prepare 0 #962 RED1 GREEN24 fitness pass local f21d027b; no push
+2026-12-23T16:56:03Z refused non_unique_edit #1127 second generation #1142 validated and labeled
