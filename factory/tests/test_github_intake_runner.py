@@ -88,8 +88,13 @@ class FactoryIntakeRunnerTests(unittest.TestCase):
                     self.operator["scopes"] = ["task:read"]
                     self.save_actor()
                 response.read.return_value = json.dumps(self.issues).encode()
+            if path == getattr(self, "rate_path", None):
+                response.status = self.rate_status
+                response.getheader.side_effect = lambda name, default=None: self.rate_headers.get(name.lower(), default)
+                if self.rate_status != 200:
+                    response.read.return_value = b"private-error-body"
             try:
-                data = github_reader.fetch(argv[-1])
+                data = github_reader.wire_response(argv[-1])
             except ValueError:
                 raise subprocess.CalledProcessError(1, argv) from None
             make.assert_called_once_with("api.github.com", timeout=10)
@@ -105,12 +110,103 @@ class FactoryIntakeRunnerTests(unittest.TestCase):
             patch.object(runner, "trusted", context.trusted),
             patch.object(github_intake_context, "_checkout", side_effect=checkout_error) as checkout,
             patch.object(github_transport.subprocess, 'run', side_effect=self.respond),
+            patch.object(github_transport, '_public_retry_at', None),
             redirect_stdout(output),
         ):
             status = runner.main(clock=lambda: self.now, scheduled=scheduled, policy=context.GOVERNANCE_DIGEST)
         self.assertEqual(status, expected, output.getvalue())
         self.assertNotIn("test-only-operator-token", output.getvalue())
         return checkout, json.loads(output.getvalue())
+
+    def test_rate_limit_defers_unprocessed_issues_preserving_partial_progress(self):
+        self.issues = [feed.issue(number=n) for n in (42, 43, 44, 45)]
+        self.rate_path = "/repos/dimkox/getzilla/issues/44/events"
+        self.rate_status = 429
+        self.rate_headers = {"retry-after": "120"}
+        _, result = self.invoke(0)
+        self.assertEqual((result["submitted"], result["skipped"], result["rejected"]), (2, 0, 0))
+        self.assertEqual(result["deferred"], "github_rate_limited")
+        self.assertIs(type(result["retry_at"]), int)
+        self.assertEqual(self.requests[-1], self.rate_path)
+        self.assertEqual(self.store.intake.call_count, 2)
+        accepted = [call.args[0].request_id for call in self.store.intake.call_args_list]
+        self.rate_path = None
+        self.requests.clear()
+        _, resumed = self.invoke(0)
+        self.assertEqual(resumed, dict(submitted=4, skipped=0, rejected=0))
+        replay = [call.args[0].request_id for call in self.store.intake.call_args_list[2:]]
+        self.assertEqual(replay[:2], accepted)
+        self.assertEqual(len(set(replay)), 4)
+
+    def test_last_successful_response_with_zero_remaining_stops_before_next_read(self):
+        self.rate_path = "/repos/dimkox/getzilla/issues"
+        self.rate_status = 200
+        self.rate_headers = {"x-ratelimit-remaining": "0", "x-ratelimit-reset": "1999999999"}
+        _, result = self.invoke(0)
+        self.assertEqual(result["deferred"], "github_rate_limited")
+        self.assertEqual(result["retry_at"], 1999999999)
+        self.assertEqual(self.requests, [self.rate_path])
+        self.store.intake.assert_not_called()
+
+    def test_ordinary_403_without_rate_metadata_remains_rejected(self):
+        self.rate_path = "/repos/Dimkox/Getzilla/git/ref/heads/main"
+        self.rate_status = 403
+        self.rate_headers = {"x-ratelimit-remaining": "invalid"}
+        _, result = self.invoke(1)
+        self.assertEqual(result, dict(submitted=0, skipped=1, rejected=1))
+        self.store.intake.assert_not_called()
+
+    def test_primary_rate_limit_on_verified_base_is_deferred_not_rejected(self):
+        self.rate_path = "/repos/Dimkox/Getzilla/git/ref/heads/main"
+        self.rate_status = 403
+        self.rate_headers = {"x-ratelimit-remaining": "0", "x-ratelimit-reset": "1999999999"}
+        _, result = self.invoke(0)
+        self.assertEqual((result["submitted"], result["skipped"], result["rejected"]), (0, 0, 0))
+        self.assertEqual(result["deferred"], "github_rate_limited")
+        self.assertEqual(result["retry_at"], 1999999999)
+        self.assertEqual(self.requests[-1], self.rate_path)
+        self.store.intake.assert_not_called()
+
+    def test_sandbox_wire_only_exports_bounded_numeric_metadata(self):
+        path = "/repos/dimkox/getzilla/issues/44"
+        with patch.object(github_reader, "HTTPSConnection") as make:
+            response = make.return_value.getresponse.return_value
+            response.status = 429
+            response.getheader.side_effect = lambda name, default=None: {
+                "X-RateLimit-Reset": "1999999999",
+                "Retry-After": "120",
+                "X-RateLimit-Remaining": "not-a-number",
+            }.get(name, default)
+            metadata, body = github_transport.decode_wire(github_reader.wire_response(path))
+            self.assertEqual(metadata, {"status": 429, "remaining": None, "reset": 1999999999, "retry_after": 120})
+            self.assertEqual(body, b"")
+            response.read.assert_not_called()
+        for header in (
+                b'{"status":429,"remaining":true,"reset":null,"retry_after":null}\n',
+                b'{"status":429,"remaining":0,"reset":null,"retry_after":null,"status":200}\n',
+                b'{"status":429,"remaining":0,"reset":null,"retry_after":null}\nerror-body',
+                b'{"status":429,"remaining":0,"reset":-1,"retry_after":null}\n'):
+            with self.subTest(header=header), self.assertRaises(ValueError):
+                github_transport.decode_wire(header)
+
+    def test_public_transport_waits_until_retry_epoch_without_more_requests(self):
+        path = "/repos/dimkox/getzilla/issues/44"
+        limited = b'{"status":429,"remaining":null,"reset":200,"retry_after":null}\n'
+        success = b'{"status":200,"remaining":1,"reset":300,"retry_after":null}\n{}'
+        with (patch.object(github_transport, "_public_retry_at", None),
+              patch.object(github_transport.time, "time", return_value=100) as clock,
+              patch.object(github_transport.subprocess, "run", side_effect=[
+                  subprocess.CompletedProcess([], 0, stdout=limited),
+                  subprocess.CompletedProcess([], 0, stdout=success),
+              ]) as run):
+            for _ in range(2):
+                with self.assertRaises(github_transport.GitHubRateLimited) as caught:
+                    github_transport.read_public(path)
+                self.assertEqual(caught.exception.retry_at, 200)
+            run.assert_called_once()
+            clock.return_value = 200
+            self.assertEqual(github_transport.read_public(path), b"{}")
+            self.assertEqual(run.call_count, 2)
 
     def test_scheduled_scan_pins_two_distinct_verified_issues(self):
         from factory.tests import packet_fixture as fixture
