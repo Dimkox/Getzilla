@@ -1467,3 +1467,5 @@
 2026-12-23T23:25:48Z intake 0 #1157 submitted5 skipped8 rejected0; no new model rows
 2026-12-23T23:28:00Z verify 0 PR#4 qwen-model-rotator RED2 GREEN145+30; Jira265/12677
 2026-12-23T23:28:00Z review 0 PR#4 fb6371b48bf04f2ba296324c9e974039cf964dad qwen-model-rotator
+2026-12-23T23:32:38Z verify 0 PR#1158 legacy Claude RED3 GREEN64; FIT pass; Jira265/12678
+2026-12-23T23:32:38Z review 0 PR#1158 a545bc59a974c3e54e2794e7b93a8d05dd654549
