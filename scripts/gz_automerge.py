@@ -21,7 +21,7 @@ GITHUB = "Dimkox/Getzilla"
 JIRA_ISSUE = "GZDEV-265"
 JIRA_COMMENT_ISSUE = "GZDEV-258"
 JIRA_BASE = os.environ.get("JIRA_URL", "https://ii-tonya.atlassian.net").rstrip("/")
-REVIEW_PREFIX = re.compile(r"^Ревью Claude,\s*#(\d+)\s+на\b", re.IGNORECASE)
+REVIEW_PREFIX = re.compile(r"^Ревью (?P<reviewer>Claude|Codex),\s*#(?P<number>\d+)\s+на\b", re.IGNORECASE)
 SHA_PATTERN = r"(?P<quote>`?)(?P<sha>[0-9a-f]{40})(?P=quote)"
 REVIEW_DETAIL = re.compile(rf"\s+{SHA_PATTERN}\s+—\s+(?P<title>.+)", re.IGNORECASE)
 APPROVAL_RE = re.compile(r"(одобрено с условиями|одобрено)\.?", re.IGNORECASE)
@@ -209,7 +209,7 @@ def verdicts() -> dict[int, dict]:
         header = REVIEW_PREFIX.match(line)
         if not header:
             continue
-        number = int(header[1])
+        number = int(header["number"])
         if number < 1 or number in found:
             continue
         detail = REVIEW_DETAIL.fullmatch(line[header.end():])
@@ -218,6 +218,7 @@ def verdicts() -> dict[int, dict]:
             "decision": parse_verdict(detail["title"]) if detail else "",
             "body": body,
             "created": comment.get("created", ""),
+            "requires_owner_confirmation": header["reviewer"].lower() == "codex",
         }
     return found
 
@@ -356,7 +357,9 @@ def evaluate(number: int, verdict: dict, dry_run: bool) -> str:
     if pull.get("base", {}).get("ref") != "main":
         return f"# {number}: отказ base не main"
     body = " ".join(verdict["body"].lower().split())
-    needs_confirmation = any(word in body for word in ("не сливать", "после подтверждения владельца"))
+    needs_confirmation = verdict.get("requires_owner_confirmation", False) or any(
+        word in body for word in ("не сливать", "после подтверждения владельца")
+    )
     if needs_confirmation and not owner_confirmed(number, sha, verdict["created"]):
         return f"# {number}: отказ условие требует подтверждения владельца"
     if decision != "одобрено" and protected(files(number)) and not needs_confirmation:

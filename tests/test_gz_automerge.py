@@ -153,6 +153,33 @@ class AutoMergeTest(unittest.TestCase):
         self.assertIn(reason, self.main("--pr", "1"))
         self.assertEqual([], self.api.merges)
 
+    def test_codex_approval_requires_exact_later_owner_confirmation(self):
+        self.api.reviews = [comment(f"Ревью Codex, #1 на `{SHA}` — одобрено")]
+        self.assert_refused("условие требует подтверждения владельца")
+        later = "2026-12-10T12:01:00.000+0000"
+        self.api.confirmations = [
+            comment(f"Подтверждаю слияние PR #1 на `{SHA}`.", "other-account", later),
+            comment(f"Подтверждаю слияние PR #1 на `{OTHER}`.", OWNER, later),
+        ]
+        self.assert_refused("условие требует подтверждения владельца")
+        self.api.confirmations.insert(0, comment(
+            f"Подтверждаю слияние PR #1 на `{SHA}`.", OWNER, later))
+        self.assertIn("сухой прогон слияние разрешено", self.main("--dry-run", "--pr", "1"))
+        self.assertEqual([], self.api.merges)
+
+    def test_codex_latest_denial_or_malformed_review_blocks_old_approval(self):
+        for title, reason in (
+            (f"Ревью Codex, #1 на `{SHA}` — не одобрено", "ревью не одобрено"),
+            ("Ревью Codex, #1 на неверный SHA", "последний вердикт не распознан"),
+        ):
+            with self.subTest(title=title):
+                self.api.reviews = [comment(title), review()]
+                self.assert_refused(reason)
+
+    def test_codex_untrusted_author_does_not_authorize(self):
+        self.api.reviews = [comment(f"Ревью Codex, #1 на `{SHA}` — одобрено", "other-account")]
+        self.assert_refused("вердикт Claude не найден")
+
     def test_latest_decision_wins_including_unknown_decision(self):
         for decision in ("не одобрено: требует решения владельца", "вердикт отложен"):
             with self.subTest(decision=decision):
