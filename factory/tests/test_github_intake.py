@@ -138,7 +138,7 @@ class GitHubIntakeTests(unittest.TestCase):
         with public_feed(self.admission_state, issue(), event()) as poller:
             FactoryService(store).run_claw_lab_github_intake(
                 poller, actor=actor, prepare=lambda _: fixture, observe=Mock(),
-                clock=lambda: datetime(2026, 12, 22, 20, 53, 59, tzinfo=timezone.utc),
+                clock=lambda: datetime(2027, 1, 31, 20, 59, 59, tzinfo=timezone.utc),
                 stop=stop, interval_seconds=60,
             )
         store.require_claw_lab_database.assert_called_once_with()
@@ -146,13 +146,13 @@ class GitHubIntakeTests(unittest.TestCase):
         self.assertEqual(intake.m0_authority.bootstrap_exception, "claw-lab-dev")
         self.assertEqual(intake.m0_authority.issuer, "Dimkox")
         self.assertEqual(intake.m0_authority.scope, "Dimkox/Getzilla:claw-lab")
-        self.assertEqual(intake.m0_authority.expires_at.isoformat(), "2026-12-22T20:54:00+00:00")
+        self.assertEqual(intake.m0_authority.expires_at.isoformat(), "2027-01-31T21:00:00+00:00")
         self.assertNotIn("m0_authority", fixture)
 
     def test_factory_side_runner_rejects_expired_exception_before_polling(self):
         respond = Mock()
         actor = Actor("poller", "client", frozenset({"task:submit"}), frozenset({"Dimkox/Getzilla"}))
-        expiry = datetime(2026, 12, 22, 20, 54, tzinfo=timezone.utc)
+        expiry = datetime(2027, 1, 31, 21, 0, tzinfo=timezone.utc)
         store = Mock()
         with patch.object(github_transport, "read_public", respond), GitHubIssuePoller(
                 "Dimkox/Getzilla", admission_state=self.admission_state,
