@@ -466,5 +466,24 @@ class InlineContentStylesheetTests(unittest.TestCase):
                 self.assertEqual(source_surface_facts(html), source_surface_facts(source))
 
 
+class GeneratedContentLanguageTests(unittest.TestCase):
+    def test_main_uses_spec_language_and_direction(self):
+        for locale, direction in (("ar", "rtl"), ("en-US", "ltr")):
+            with self.subTest(locale=locale, direction=direction):
+                facts = landing_spec().to_dict()
+                facts.pop("spec_digest")
+                facts.update(locale=locale, direction=direction)
+                spec = StaticLandingSpecV1.from_facts(facts)
+                rendered = DeterministicLandingRenderer().render(
+                    SOURCE_INDEX.encode(), SOURCE_INDEX_CSS.encode(), spec, repair_codes=()
+                )
+                document = rendered.index_html.decode()
+                main = document.split("<main ", 1)[1].split(">", 1)[0]
+                self.assertIn(f'lang="{locale}"', main)
+                self.assertIn(f'dir="{direction}"', main)
+                self.assertIn('<html lang="en-US" dir="ltr">', document)
+                self.assertEqual(source_surface_facts(document), source_surface_facts(SOURCE_INDEX))
+
+
 if __name__ == "__main__":
     unittest.main()
