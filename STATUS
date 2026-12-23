@@ -1304,3 +1304,4 @@
 2026-12-23T14:27:30Z intake 1 #1127-#1132 {"rejected":1,"skipped":9,"submitted":4}
 2026-12-23T14:30:41Z report 0 #1128 #1129 ready_for_human; #1132 leased; #1131 queued
 2026-12-23T14:30:41Z intake_reject 1 #1127 absent in report, exact reason unknown; no retry
+2026-12-23T14:33:04Z review 0 PR#1130 50aa74b015c1b80d51c897330c01d2042d7ccdf2
