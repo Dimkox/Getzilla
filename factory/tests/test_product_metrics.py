@@ -205,3 +205,24 @@ class InvalidPhaseTimezoneTests(TestCase):
                 self.assertEqual(project_root_phase_timing(created, origin + timedelta(seconds=1), rows), expected)
         self.assertEqual(project_root_phase_timing(origin, origin + timedelta(seconds=1), ())[
             "phase_duration_micros"], dict(received=1000000, observing=0, ready=0))
+
+
+class InvalidLifecycleHealthTests(TestCase):
+    def test_unknown_health_cannot_produce_recovery_timing(self):
+        from datetime import UTC, datetime, timedelta
+
+        from getzilla_factory.product_reporting import project_root_phase_timing
+
+        origin = datetime(2026, 12, 1, tzinfo=UTC)
+        def steps(*values):
+            return tuple((origin + timedelta(seconds=i), phase, health)
+                         for i, (phase, health) in enumerate(values, 1))
+        unknown = {"scope": "root_lifecycle", "phase_duration_micros": None,
+                   "completed_recovery_micros": None, "recovery_open": None}
+        for timeline in (steps(("observing", "unknown")),
+                         steps(("observing", "degraded"), ("observing", "unknown"), ("ready", "healthy"))):
+            with self.subTest(timeline=timeline):
+                self.assertEqual(project_root_phase_timing(origin, origin + timedelta(seconds=4), timeline), unknown)
+        known = steps(("observing", "degraded"), ("ready", "healthy"))
+        self.assertEqual(project_root_phase_timing(origin, origin + timedelta(seconds=4), known)[
+            "completed_recovery_micros"], [1000000])
