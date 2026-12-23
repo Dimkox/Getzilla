@@ -1190,3 +1190,4 @@
 2026-12-23T05:21Z fit 1 7947e15d5fab2e39e961433bc46c90b0939fd7a3 RED1/GREEN19; FIT work8259>8192; no push; Jira12326
 2026-12-23T05:24Z owner 0 7947e15d5 modularize legacy-policy; preserve all guards; Jira400/12328
 2026-12-23T05:27Z refactor 0 8207c73951a523eefe1ca189359d08ecb6863ead MCP leaf RED1/GREEN47; CLI grammar next
+2026-12-23T05:30Z blocked 1 #1103/#1107/#1108 sync main_changed; old worker active; #1112 held; no intake
