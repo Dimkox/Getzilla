@@ -362,12 +362,12 @@ def evaluate(number: int, verdict: dict, dry_run: bool) -> str:
     needs_confirmation = verdict.get("requires_owner_confirmation", False) or any(
         word in body for word in ("не сливать", "после подтверждения владельца")
     )
-    if needs_confirmation and not owner_confirmed(number, sha, verdict["created"]):
-        return f"# {number}: отказ условие требует подтверждения владельца"
+    # Keep the existing protected conditional-approval rule. A reviewer label
+    # is not an identity: every approval also needs a distinct exact owner.
     if decision != "одобрено" and protected(files(number)) and not needs_confirmation:
         return f"# {number}: отказ защищённая область требует прямого одобрения"
-    if decision != "одобрено" and protected(files(number)) and not owner_confirmed(number, sha, verdict["created"]):
-        return f"# {number}: отказ защищённая область требует прямого одобрения"
+    if not owner_confirmed(number, sha, verdict["created"]):
+        return f"# {number}: отказ условие требует подтверждения владельца"
     result = checks(sha)
     if result.get("linux") != "success" or result.get("windows") != "success":
         return f"# {number}: отказ linux={result.get('linux', 'missing')} windows={result.get('windows', 'missing')}"

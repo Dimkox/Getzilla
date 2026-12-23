@@ -61,7 +61,9 @@ def threads(head=SHA, *, resolved=(), next_cursor=None):
 class API:
     def __init__(self):
         self.reviews = [review()]
-        self.confirmations = []
+        self.confirmations = [comment(
+            f"Подтверждаю слияние PR #{number} на `{SHA}`.", OWNER, "2026-12-10T12:01:00.000+0000")
+            for number in (1, 2)]
         self.runs = [run("linux", 1), run("windows", 2)]
         self.paths = [{"filename": "scripts/example.py"}]
         self.base = "main"
@@ -153,7 +155,23 @@ class AutoMergeTest(unittest.TestCase):
         self.assertIn(reason, self.main("--pr", "1"))
         self.assertEqual([], self.api.merges)
 
+    def test_claude_label_cannot_bypass_distinct_later_owner_confirmation(self):
+        self.api.confirmations = []
+        for decision in ("одобрено", "одобрено с условиями"):
+            with self.subTest(decision=decision):
+                self.api.reviews = [review(decision=decision)]
+                self.assert_refused("условие требует подтверждения владельца")
+        self.api.reviews = [review()]
+        self.api.confirmations = [comment(
+            f"Подтверждаю слияние PR #1 на `{SHA}`.", REVIEWER, "2026-12-10T12:01:00.000+0000")]
+        with patch.dict(os.environ, {"GZ_AUTOMERGE_OWNER_ACCOUNT_ID": REVIEWER}):
+            self.assert_refused("условие требует подтверждения владельца")
+        self.api.confirmations = [comment(
+            f"Подтверждаю слияние PR #1 на `{SHA}`.", OWNER, "2026-12-10T12:01:00.000+0000")]
+        self.assertIn("сухой прогон слияние разрешено", self.main("--dry-run", "--pr", "1"))
+
     def test_codex_approval_requires_exact_later_owner_confirmation(self):
+        self.api.confirmations = []
         self.api.reviews = [comment(f"Ревью Codex, #1 на `{SHA}` — одобрено")]
         self.assert_refused("условие требует подтверждения владельца")
         later = "2026-12-10T12:01:00.000+0000"
@@ -177,6 +195,7 @@ class AutoMergeTest(unittest.TestCase):
             self.assert_refused("условие требует подтверждения владельца")
 
     def test_grok_approval_requires_exact_later_owner_confirmation(self):
+        self.api.confirmations = []
         later = "2026-12-10T12:01:00.000+0000"
         self.api.reviews = [comment(f"Ревью Grok, #1 на `{SHA}` — одобрено")]
         self.assert_refused("условие требует подтверждения владельца")
@@ -208,6 +227,7 @@ class AutoMergeTest(unittest.TestCase):
         self.assert_refused("последний вердикт не распознан")
 
     def test_restrictive_conditional_does_not_fall_back_to_old_approval(self):
+        self.api.confirmations = []
         self.api.reviews = [review(decision="одобрено с условиями", tail="\nУсловия: не сливать"), review()]
         self.assert_refused("условие требует подтверждения владельца")
 
@@ -255,6 +275,7 @@ class AutoMergeTest(unittest.TestCase):
         self.assertEqual([(1, {"merge_method": "merge", "sha": SHA})], self.api.merges)
 
     def test_jira_adf_preserves_review_header_and_restrictive_paragraph(self):
+        self.api.confirmations = []
         heading = f"Ревью Claude, #1 на {SHA} — одобрено с условиями"
         self.api.reviews = [comment({
             "type": "doc",
@@ -413,7 +434,7 @@ class AutoMergeTest(unittest.TestCase):
 
     def test_existing_jira_result_is_not_written_again(self):
         result = f"# 1: слит SHA {SHA}"
-        self.api.confirmations = [comment(result, OWNER)]
+        self.api.confirmations.append(comment(result, OWNER))
         self.assertIn("слит", self.main("--execute", "--pr", "1"))
         self.notification.assert_not_called()
 
