@@ -1314,3 +1314,4 @@
 2026-12-23T14:57:39Z redgreen 0 PR#1137 RED2 GREEN13 exact base/head verified
 2026-12-23T14:57:39Z review 0 PR#1137 9d81827cdd3372693a5eb0e86a61bb06442a219b
 2026-12-23T14:57:39Z ci 0 PR#1130 linux/windows success; separate security-expanded failed
+2026-12-23T15:04:56Z ask 1 PR#1137 test_live_source_precedes_credential_and_credential_requires_ownership
