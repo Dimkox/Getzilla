@@ -138,7 +138,7 @@ class GitHubIntakeTests(unittest.TestCase):
         with public_feed(self.admission_state, issue(), event()) as poller:
             FactoryService(store).run_claw_lab_github_intake(
                 poller, actor=actor, prepare=lambda _: fixture, observe=Mock(),
-                clock=lambda: datetime(2026, 12, 22, 20, 53, 59, tzinfo=timezone.utc),
+                clock=lambda: datetime(2027, 1, 31, 20, 59, 59, tzinfo=timezone.utc),
                 stop=stop, interval_seconds=60,
             )
         store.require_claw_lab_database.assert_called_once_with()
@@ -146,13 +146,13 @@ class GitHubIntakeTests(unittest.TestCase):
         self.assertEqual(intake.m0_authority.bootstrap_exception, "claw-lab-dev")
         self.assertEqual(intake.m0_authority.issuer, "Dimkox")
         self.assertEqual(intake.m0_authority.scope, "Dimkox/Getzilla:claw-lab")
-        self.assertEqual(intake.m0_authority.expires_at.isoformat(), "2026-12-22T20:54:00+00:00")
+        self.assertEqual(intake.m0_authority.expires_at.isoformat(), "2027-01-31T21:00:00+00:00")
         self.assertNotIn("m0_authority", fixture)
 
     def test_factory_side_runner_rejects_expired_exception_before_polling(self):
         respond = Mock()
         actor = Actor("poller", "client", frozenset({"task:submit"}), frozenset({"Dimkox/Getzilla"}))
-        expiry = datetime(2026, 12, 22, 20, 54, tzinfo=timezone.utc)
+        expiry = datetime(2027, 1, 31, 21, 0, tzinfo=timezone.utc)
         store = Mock()
         with patch.object(github_transport, "read_public", respond), GitHubIssuePoller(
                 "Dimkox/Getzilla", admission_state=self.admission_state,
@@ -198,10 +198,36 @@ class GitHubIntakeTests(unittest.TestCase):
         with self.poller("owner/repository", transport=transport) as poller:
             poller.run(service, actor=object(), stop=stop, interval_seconds=30,
                        prepare=prepare, observe=observe, clock=lambda: NOW)
-        self.assertEqual(observe.call_args_list[0].args, ("github_poll_issue_rejected",))
+        rejected = observe.call_args_list[0].args[0]
+        self.assertEqual((getattr(rejected, "issue_number", None),
+                          getattr(rejected, "stage", None),
+                          getattr(rejected, "reason_code", None)), (42, "pin", "other"))
+        self.assertNotIn("private rejection", repr(rejected))
         result = observe.call_args_list[1].args[0]
         self.assertEqual((result.submitted, result.skipped), (1, 1))
         self.assertEqual(service.intake.call_args.args[0].source_id, "owner/repository/issues/43")
+
+    def test_multiple_issue_rejections_are_correlated_without_exception_text(self):
+        service = Mock()
+        transport = MockTransport(lambda _: Response(200, json=[issue(), issue(number=43), issue(number=44)]))
+        prepare = Mock(side_effect=[
+            IssueRejected("unsupported packet scope"),
+            IssueRejected("unsupported packet scope secret fixture"),
+            valid_intake(),
+        ])
+        observe = Mock()
+        stop = Mock(spec=Event)
+        stop.is_set.return_value = False
+        stop.wait.return_value = True
+        with self.poller("owner/repository", transport=transport) as poller:
+            poller.run(service, actor=object(), stop=stop, interval_seconds=30,
+                       prepare=prepare, observe=observe, clock=lambda: NOW)
+        records = [call.args[0] for call in observe.call_args_list[:2]]
+        self.assertEqual([(r.issue_number, r.stage, r.reason_code) for r in records],
+                         [(42, "pin", "unsupported_packet_scope"), (43, "pin", "other")])
+        self.assertNotIn("secret fixture", repr(records))
+        result = observe.call_args_list[2].args[0]
+        self.assertEqual((result.submitted, result.skipped), (1, 2))
 
     def test_polls_factory_issues_and_submits_a_closed_intake(self):
         requests = []

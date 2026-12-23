@@ -324,5 +324,23 @@ class LandingProviderTests(PaidProtocolTestCase):
                 LandingProviderProfile.from_facts(changed)
 
 
+class ProviderClockFormattingTests(unittest.TestCase):
+    def test_logically_naive_clock_is_not_converted_using_host_timezone(self):
+        from datetime import tzinfo
+        from getzilla_factory.landing_provider import _utc_text
+
+        class NoOffset(tzinfo):
+            def utcoffset(self, value):
+                return None
+
+        with self.assertRaisesRegex(LandingProviderError, "^provider_clock$"):
+            _utc_text(NOW.replace(tzinfo=NoOffset()))
+
+    def test_offset_datetime_is_normalized_to_utc(self):
+        from getzilla_factory.landing_provider import _utc_text
+        aware = NOW.astimezone(timezone(timedelta(hours=3)))
+        self.assertEqual(_utc_text(aware), "2026-09-04T11:00:00Z")
+
+
 if __name__ == "__main__":
     unittest.main()

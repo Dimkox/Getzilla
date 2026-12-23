@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import hashlib
 
-from .landing_contracts import strict_json_object
+from .landing_contracts import LandingContractError, strict_json_object
 from .landing_http import HttpLandingExecutionResult
 from .landing_provider import LandingProviderError, MAX_PROVIDER_OUTPUT_BYTES
 
@@ -16,6 +16,7 @@ class QwenOmniStreamDecoder:
         self._hash = hashlib.sha256()
         self._pending = bytearray()
         self._data = []
+        self._data_bytes = 0
         self._content = bytearray()
         self._identity = None
         self._stop = False
@@ -43,6 +44,7 @@ class QwenOmniStreamDecoder:
             if self._data:
                 self._event(b"\n".join(self._data))
                 self._data.clear()
+                self._data_bytes = 0
             return
         if self._done:
             raise LandingProviderError("executor_sse_after_done")
@@ -50,8 +52,10 @@ class QwenOmniStreamDecoder:
             return
         if not line.startswith(b"data:"):
             raise LandingProviderError("executor_sse_field")
-        self._data.append(line[5:].removeprefix(b" "))
-        if sum(map(len, self._data)) > 524_288:
+        payload = line[5:].removeprefix(b" ")
+        self._data_bytes += len(payload) + (1 if self._data else 0)
+        self._data.append(payload)
+        if self._data_bytes > 524_288:
             raise LandingProviderError("executor_sse_event_size")
 
     def _event(self, raw: bytes):
@@ -63,7 +67,10 @@ class QwenOmniStreamDecoder:
                 raise LandingProviderError("executor_sse_incomplete")
             self._done = True
             return
-        document = strict_json_object(raw, maximum=524_288)
+        try:
+            document = strict_json_object(raw, maximum=524_288)
+        except LandingContractError:
+            raise LandingProviderError("executor_result") from None
         identity = document.get("id")
         if (
             not isinstance(identity, str) or not 1 <= len(identity) <= 128
@@ -128,6 +135,7 @@ class QwenOmniStreamDecoder:
         if self._data:
             self._event(b"\n".join(self._data))
             self._data.clear()
+            self._data_bytes = 0
         if not self._done or not self._stop or self._usage is None or not self._content.strip():
             raise LandingProviderError("executor_sse_incomplete")
         return HttpLandingExecutionResult(bytes(self._content), self._hash.hexdigest(), 0,

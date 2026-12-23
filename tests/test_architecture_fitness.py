@@ -3439,6 +3439,52 @@ class ArchitectureFitnessTests(unittest.TestCase):
                     (),
                 )
 
+    def test_closed_disjoint_export_demands_do_not_invent_a_module_cycle(self) -> None:
+        repo = GitArchitectureRepo(self)
+        system = _system()
+        system['nodes'][0]['repository_paths'] = ['project', 'src']
+        repo.model(system, _rules())
+        a_source = "def read():\n    return {'value': 1}\ndef front():\n    from . import b\n    return b.select()\n"
+        b_source = "from . import a\ndef select():\n    return a.read()\n"
+        repo.write_text('project/__init__.py', '')
+        repo.write_text('project/a.py', a_source)
+        repo.write_text('project/b.py', b_source)
+        repo.write_text('src/use.py', '')
+        base = repo.commit('base')
+        source = 'from project.a import front\nvalue = front()\nvalue.enqueue(task)\n'
+        repo.write_text('src/use.py', source)
+        head = repo.commit('distinct closed demands')
+        def analyze(head_sha):
+            snapshot = ARCHITECTURE.load_architecture(repo.root)
+            diff = DIFF.diff_architecture(repo.root, base_sha=base, head_sha=head_sha)
+            roots = FIT._queue_source_roots(snapshot)
+            cache = FIT._queue_module_inventory(repo.root, diff, 'head', roots)
+            return FIT._queue_signals(repo.root, diff, ast.parse(source), 'head', cache, '', roots,
+                                      source_path='src/use.py', source=source.encode(), complete_module=True)
+        ordinary = analyze(head)
+        self.assertEqual(ordinary.state, 'not_queue', ordinary)
+        self.assertEqual(ordinary.signals, ())
+        # A genuine return cycle with a queue source remains non-admitted.
+        repo.write_text('project/a.py', 'from rq import Queue\n' + a_source.replace("return {'value': 1}", 'from . import b\n    if flagged:\n        return Queue()\n    return b.select()'))
+        cycle = analyze(repo.commit('real queue cycle'))
+        self.assertNotEqual(cycle.state, 'not_queue', cycle)
+        # An opaque namespace cannot use the disjoint-member proof.
+        repo.write_text('project/a.py', a_source + '\nunknown = globals()\n')
+        opaque = analyze(repo.commit('opaque namespace'))
+        self.assertNotEqual(opaque.state, 'not_queue', opaque)
+        # Distinct repeated modules must count as active demand frames, not two unique modules.
+        chain = {'a': [], 'b': []}
+        for index in range(FIT.MAX_QUEUE_ADAPTER_DEPTH + 2):
+            owner, other = ('a', 'b') if index % 2 == 0 else ('b', 'a')
+            name = 'front' if index == 0 else f'step{index}'
+            body = ('    return 1\n' if index == FIT.MAX_QUEUE_ADAPTER_DEPTH + 1 else
+                    f'    from . import {other}\n    return {other}.step{index + 1}()\n')
+            chain[owner].append(f'def {name}():\n' + body)
+        for owner, functions in chain.items():
+            repo.write_text(f'project/{owner}.py', '\n'.join(functions))
+        with self.assertRaisesRegex(ARCHITECTURE.ArchitectureError, 'queue adapter depth limit'):
+            analyze(repo.commit('distinct demand depth is still bounded'))
+
     def test_queue_adapter_cycle_at_depth_limit_does_not_enter_a_new_module(self) -> None:
         self.assertEqual(FIT.MAX_QUEUE_ADAPTER_DEPTH, 8)
         resolving = {f'adapters.m{index}' for index in range(FIT.MAX_QUEUE_ADAPTER_DEPTH)}
@@ -8437,12 +8483,14 @@ class ArchitectureFitnessTests(unittest.TestCase):
             "CONTRACT-FACTORY-LANDING-BACKEND-CAPABILITY-V1",
             "CONTRACT-FACTORY-LANDING-BACKEND-CAPABILITY-V2",
             "CONTRACT-FACTORY-LANDING-BACKEND-CAPABILITY-V3",
+            "CONTRACT-FACTORY-LANDING-BACKEND-CAPABILITY-V4",
             "CONTRACT-FACTORY-LANDING-ATTEMPT-STATUS-V1",
             "CONTRACT-FACTORY-LANDING-FAILOVER-CONFIG-V1",
             "CONTRACT-FACTORY-LANDING-FAILOVER-RESULT-V1",
             "CONTRACT-FACTORY-LANDING-FAILOVER-OPENAPI-V1",
             "CONTRACT-FACTORY-LANDING-FAILOVER-OPENAPI-V2",
             "CONTRACT-FACTORY-LANDING-FAILOVER-OPENAPI-V3",
+            "CONTRACT-FACTORY-LANDING-FAILOVER-OPENAPI-V4",
         })
         system = _system()
         rules = _rules()

@@ -3,6 +3,7 @@ import os
 import json
 import subprocess
 import sys
+import time
 import unittest
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -238,17 +239,46 @@ class ProducerTests(unittest.TestCase):
             before_b = (root/'.getzilla/runtime/routes'/f"{route_b['route_id']}.json").read_bytes()
             active_before = (root/'.getzilla/runtime/active-route.json').read_bytes()
             pointer_before = (root/'.getzilla/runtime/sessions'/f'{SESSION}.json').read_bytes()
-            self.assertTrue(sprint_lifecycle.deliver(root, route_a['route_id']))
-            self.assertEqual(state.get_active_route(root)['route_id'], route_b['route_id'])
-            self.assertEqual((root/'.getzilla/runtime/routes'/f"{route_b['route_id']}.json").read_bytes(), before_b)
-            self.assertEqual((root/'.getzilla/runtime/active-route.json').read_bytes(), active_before)
-            self.assertEqual((root/'.getzilla/runtime/sessions'/f'{SESSION}.json').read_bytes(), pointer_before)
-            updated_a = state.canonical_route(root, route_a['route_id'])
-            self.assertEqual(updated_a['task_budget'], selected['task_budget'])
-            self.assertEqual(updated_a['observation_publication']['events'], selected['observation_publication']['events'])
-            proof = updated_a['observation_publication']['delivery']
-            self.assertTrue(sprint_lifecycle.deliver(root, route_a['route_id']))
-            self.assertEqual(state.canonical_route(root, route_a['route_id'])['observation_publication']['delivery'], proof)
+            def assert_unchanged(expected_proof=None):
+                self.assertEqual(state.get_active_route(root)['route_id'], route_b['route_id'])
+                self.assertEqual((root/'.getzilla/runtime/routes'/f"{route_b['route_id']}.json").read_bytes(), before_b)
+                self.assertEqual((root/'.getzilla/runtime/active-route.json').read_bytes(), active_before)
+                self.assertEqual((root/'.getzilla/runtime/sessions'/f'{SESSION}.json').read_bytes(), pointer_before)
+                current_a = state.canonical_route(root, route_a['route_id'])
+                self.assertEqual(current_a['task_budget'], selected['task_budget'])
+                self.assertEqual(current_a['observation_publication']['events'], selected['observation_publication']['events'])
+                if expected_proof is not None:
+                    self.assertEqual(current_a['observation_publication']['delivery'], expected_proof)
+                return current_a['observation_publication']['delivery']
+
+            def await_ack(expected_proof=None):
+                # Each product call retains its actual 50ms deadline. Only the
+                # test waits for an observable successful ACK, checking every attempt.
+                deadline = time.monotonic() + 2
+                original_append = sprint_lifecycle.append_batch
+                calls = 0
+
+                def defer_first(*args, **kwargs):
+                    nonlocal calls
+                    calls += 1
+                    if calls == 1:
+                        return None
+                    return original_append(*args, **kwargs)
+
+                with patch.object(sprint_lifecycle, "append_batch", side_effect=defer_first):
+                    while time.monotonic() < deadline:
+                        accepted = sprint_lifecycle.deliver(root, route_a['route_id'])
+                        proof = assert_unchanged(expected_proof)
+                        if accepted:
+                            self.assertGreaterEqual(calls, 2)
+                            self.assertTrue(proof)
+                            return proof
+                        # Yield briefly between observations, not a product deadline change.
+                        time.sleep(min(0.01, max(0, deadline - time.monotonic())))
+                self.fail("observation delivery did not acknowledge within the test budget")
+
+            proof = await_ack()
+            self.assertEqual(await_ack(proof), proof)
 
     def test_observation_only_cas_cannot_mutate_authority_or_accept_stale_epoch(self):
         import copy

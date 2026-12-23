@@ -30,7 +30,7 @@ class BackendRejected(RuntimeError):
 
 
 class UnixLandingBackend:
-    capability_path = "/v4/landing-backend"
+    capability_path = "/v5/landing-backend"
     def __init__(self, backend, *, config, timeout_seconds):
         self.backend, self.config = backend, config
         self.deadline = time.monotonic() + timeout_seconds

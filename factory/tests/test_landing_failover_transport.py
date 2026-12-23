@@ -129,7 +129,7 @@ class UnixDeadlineTests(unittest.TestCase):
             script = ScriptedBackends({"qwen-intl": "success"})
             primary = script.factory(config.backends[0], config=config)
             def respond(handler, method, target, headers):
-                if target == "/v4/landing-backend":
+                if target == "/v5/landing-backend":
                     json_reply(handler, primary.capability())
                 else:
                     self.fail("No submission or provider observation is permitted")

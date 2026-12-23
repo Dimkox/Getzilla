@@ -244,15 +244,7 @@ class PacketBoundary(WorkflowBoundary):
         return state, nodes
 
 
-def _accepted(cursor, revision, context):
-    # Match the intake lock. A fenced continuation may already hold a task lock,
-    # so never wait behind an intake that could be waiting to supersede us.
-    identity = tuple(revision[k] for k in ("repository_id", "source_type", "source_id"))
-    cursor.execute("SELECT pg_try_advisory_xact_lock(hashtextextended(%s,0))", ("\x1f".join(identity),))
-    if cursor.fetchone() != (True,):
-        raise PacketBusy("packet-intake-busy")
-    # Keep capacity before task locks. claim() revalidates after locking the exact
-    # row. Never filter cancelled or expired revisions out of the latest lookup.
+def _latest(cursor, revision, identity):
     cursor.execute(
         """WITH latest AS (
                SELECT t.task_id,t.state,t.intake_actor_id,t.packet_digest,t.intent_id,t.intake_actor_kind,
@@ -272,11 +264,31 @@ def _accepted(cursor, revision, context):
              AND i.architecture_digest=i.body->'architecture'->>'architecture_digest'""",
         (*identity, revision["source_digest"], revision["exact_base_sha"], revision["spec_digest"]),
     )
-    row = cursor.fetchone()
+    return cursor.fetchone()
+
+
+def _accepted(cursor, revision, context):
+    identity = tuple(revision[k] for k in ("repository_id", "source_type", "source_id"))
+    # Historical terminal pins never grant execution. A read-only precheck avoids
+    # taking their advisory locks, which can starve independent queued sources.
+    # This snapshot is only a negative filter: authorization always uses a fresh
+    # lookup after locking the intake identity, including superseded revisions.
+    active = {"queued", "retry", "leased", "analyzing", "implementing", "verifying", "reviewing"}
+    observed = _latest(cursor, revision, identity)
+    if not observed or observed[1] not in active:
+        return None
+    # Match the intake lock. A fenced continuation may already hold a task lock,
+    # so never wait behind an intake that could be waiting to supersede us.
+    cursor.execute("SELECT pg_try_advisory_xact_lock(hashtextextended(%s,0))", ("\x1f".join(identity),))
+    if cursor.fetchone() != (True,):
+        raise PacketBusy("packet-intake-busy")
+    # Keep capacity before task locks. claim() revalidates after locking the exact
+    # row. Never filter cancelled or expired revisions out of the latest lookup.
+    row = _latest(cursor, revision, identity)
     if not row:
         return None
     task, state, actor, digest, intent, key, body, now = row
-    if state not in {"queued", "retry", "leased", "analyzing", "implementing", "verifying", "reviewing"}:
+    if state not in active:
         return None
     try:
         raw = {k: v for k, v in body.items() if k not in {"intent_digest", "idempotency_key"}}

@@ -3,6 +3,7 @@ from __future__ import annotations
 from dataclasses import asdict, dataclass
 from datetime import datetime, timezone
 import json
+import math
 import re
 import unicodedata
 from typing import Any, ClassVar, Mapping, Self
@@ -167,8 +168,19 @@ def strict_json_object(raw: str | bytes | bytearray, *, maximum: int = MAX_JSON_
     def reject_constant(value: str) -> None:
         raise LandingContractError("nonfinite_json", value)
 
+    def parse_float(value: str) -> float:
+        result = float(value)
+        if not math.isfinite(result):
+            raise LandingContractError("nonfinite_json", value)
+        return result
+
     try:
-        decoded = json.loads(text, object_pairs_hook=pairs, parse_constant=reject_constant)
+        decoded = json.loads(
+            text,
+            object_pairs_hook=pairs,
+            parse_constant=reject_constant,
+            parse_float=parse_float,
+        )
     except LandingContractError:
         raise
     except (RecursionError, ValueError) as exc:

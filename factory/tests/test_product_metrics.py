@@ -176,3 +176,53 @@ class ProductPhaseTimingTests(TestCase):
                 self.assertIsNone(timing["phase_duration_micros"])
                 self.assertIsNone(timing["completed_recovery_micros"])
                 self.assertIsNone(timing["recovery_open"])
+
+    def test_unknown_phase_returns_unknown_timing(self):
+        for steps in (((2, 'new_phase', 'unavailable'),),
+                      ((2, 'new_phase', 'degraded'), (3, 'ready', 'healthy'))):
+            with self.subTest(steps=steps):
+                self.assertEqual(self.timing(*steps), {
+                    'scope': 'root_lifecycle',
+                    'phase_duration_micros': None,
+                    'completed_recovery_micros': None,
+                    'recovery_open': None,
+                })
+
+
+class InvalidPhaseTimezoneTests(TestCase):
+    def test_invalid_offset_is_unknown(self):
+        from datetime import UTC, datetime, timedelta, tzinfo
+        from getzilla_factory.product_reporting import project_root_phase_timing
+        class InvalidOffset(tzinfo):
+            def utcoffset(self, dt):
+                return timedelta(days=1)
+        origin = datetime(2026, 12, 1, tzinfo=UTC)
+        invalid = datetime(2026, 12, 1, tzinfo=InvalidOffset())
+        expected = dict(scope="root_lifecycle", phase_duration_micros=None,
+                        completed_recovery_micros=None, recovery_open=None)
+        for created, rows in ((invalid, ()), (origin, ((invalid, "ready", "healthy"),))):
+            with self.subTest(case=created is invalid):
+                self.assertEqual(project_root_phase_timing(created, origin + timedelta(seconds=1), rows), expected)
+        self.assertEqual(project_root_phase_timing(origin, origin + timedelta(seconds=1), ())[
+            "phase_duration_micros"], dict(received=1000000, observing=0, ready=0))
+
+
+class InvalidLifecycleHealthTests(TestCase):
+    def test_unknown_health_cannot_produce_recovery_timing(self):
+        from datetime import UTC, datetime, timedelta
+
+        from getzilla_factory.product_reporting import project_root_phase_timing
+
+        origin = datetime(2026, 12, 1, tzinfo=UTC)
+        def steps(*values):
+            return tuple((origin + timedelta(seconds=i), phase, health)
+                         for i, (phase, health) in enumerate(values, 1))
+        unknown = {"scope": "root_lifecycle", "phase_duration_micros": None,
+                   "completed_recovery_micros": None, "recovery_open": None}
+        for timeline in (steps(("observing", "unknown")),
+                         steps(("observing", "degraded"), ("observing", "unknown"), ("ready", "healthy"))):
+            with self.subTest(timeline=timeline):
+                self.assertEqual(project_root_phase_timing(origin, origin + timedelta(seconds=4), timeline), unknown)
+        known = steps(("observing", "degraded"), ("ready", "healthy"))
+        self.assertEqual(project_root_phase_timing(origin, origin + timedelta(seconds=4), known)[
+            "completed_recovery_micros"], [1000000])

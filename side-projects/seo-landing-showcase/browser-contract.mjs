@@ -35,6 +35,7 @@ let chromeProfile;
 let chromeRuntime;
 let chromeDiagnostic = "";
 let chromeStartupError;
+let chromeOwnGroup = false;
 let chromeStopping;
 const ownedDirectories = [];
 const directoryCleanup = [];
@@ -76,6 +77,8 @@ async function launchChrome() {
   chromeProfile = privateDirectory(os.tmpdir(), "seo-landing-browser-contract-");
   // Chrome adds a singleton socket suffix. Inherited test paths can exceed AF_UNIX limits.
   chromeRuntime = privateDirectory(process.platform === "win32" ? os.tmpdir() : "/tmp", "gzc-");
+  // A new POSIX process group tracks the owned Chrome descendants without signaling them.
+  chromeOwnGroup = process.platform !== "win32";
   chromeProcess = spawn(findChrome(), [
     "--headless=new",
     "--no-sandbox",
@@ -86,6 +89,7 @@ async function launchChrome() {
     "about:blank",
   ], {
     stdio: ["ignore", "ignore", "pipe"],
+    detached: chromeOwnGroup,
     env: { ...process.env, TMPDIR: chromeRuntime, TEMP: chromeRuntime, TMP: chromeRuntime },
   });
   chromeProcess.stderr.on("data", (chunk) => {
@@ -123,6 +127,29 @@ function waitForExit(child, timeoutMs) {
     }, timeoutMs);
     if (child.exitCode !== null || child.signalCode !== null) onExit();
   });
+}
+
+// Signal 0 only observes whether the process group still exists. Do not send
+// termination signals to descendants or any other group. If ownership/lifetime
+// cannot be established within the bound, retain directories without claiming cleanup.
+async function waitForOwnedChromeGroup(timeoutMs) {
+  if (!chromeOwnGroup || !chromeProcess || chromeProcess.pid === undefined) return true;
+  const deadline = performance.now() + timeoutMs;
+  while (true) {
+    try { process.kill(-chromeProcess.pid, 0); }
+    catch (error) {
+      if (error.code === "ESRCH") return true;
+      if (error.code !== "EPERM") return false;
+    }
+    if (performance.now() >= deadline) return false;
+    await delay(50);
+  }
+}
+
+function retainOwnedDirectory({ directory, identity }, reason) {
+  const expected = Object.fromEntries(["dev", "ino", "uid"].map((key) => [key, String(identity[key])]));
+  return { schema_version: 1, directory, identity: expected,
+    contents_cleaned: false, root_removed: false, path_state: "unknown", reason };
 }
 
 function cleanOwnedDirectory({ directory, identity }) {
@@ -203,9 +230,12 @@ function stopChrome() {
         }
       }
     } finally {
+      const quiescent = await waitForOwnedChromeGroup(5000);
       for (const owned of ownedDirectories.reverse()) {
-        directoryCleanup.push(await cleanOwnedDirectory(owned));
+        directoryCleanup.push(quiescent ? await cleanOwnedDirectory(owned)
+          : retainOwnedDirectory(owned, "owned-process-group-not-quiescent"));
       }
+      if (!quiescent) throw new Error("Owned Chrome process group did not become quiescent");
     }
   })();
   return chromeStopping;

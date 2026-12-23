@@ -88,7 +88,7 @@ def _digest(value: Any, name: str) -> str:
 
 
 def _utc_text(value: datetime) -> str:
-    if not isinstance(value, datetime) or value.tzinfo is None:
+    if not isinstance(value, datetime) or value.tzinfo is None or value.utcoffset() is None:
         raise LandingProviderError("provider_clock")
     return value.astimezone(timezone.utc).isoformat().replace("+00:00", "Z")
 
