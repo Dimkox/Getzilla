@@ -176,3 +176,14 @@ class ProductPhaseTimingTests(TestCase):
                 self.assertIsNone(timing["phase_duration_micros"])
                 self.assertIsNone(timing["completed_recovery_micros"])
                 self.assertIsNone(timing["recovery_open"])
+
+    def test_unknown_phase_returns_unknown_timing(self):
+        for steps in (((2, 'new_phase', 'unavailable'),),
+                      ((2, 'new_phase', 'degraded'), (3, 'ready', 'healthy'))):
+            with self.subTest(steps=steps):
+                self.assertEqual(self.timing(*steps), {
+                    'scope': 'root_lifecycle',
+                    'phase_duration_micros': None,
+                    'completed_recovery_micros': None,
+                    'recovery_open': None,
+                })
