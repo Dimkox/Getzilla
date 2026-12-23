@@ -1198,3 +1198,4 @@
 2026-12-23T06:22Z fit 0 b743c939c94a41d77d3681c0b9133506298b164c exact FIT pass; BMAD pinned3; full tests pending; Jira12333
 2026-12-23T06:24Z fit 0 PR#1113 b743c939 full371/16 skips; pinned3; exact FIT green; Jira12334
 2026-12-23T06:25Z review 0 PR#1113 b743c939c94a41d77d3681c0b9133506298b164c
+2026-12-23T06:30Z blocked 1 #1103/#1107/#1108 sync main_changed; #1113 CI/review pending; no intake
