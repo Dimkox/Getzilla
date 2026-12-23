@@ -519,5 +519,18 @@ class EvaluationDecisionValueTests(unittest.TestCase):
             else:
                 raise AssertionError("from_facts did not raise")
 
+class JsonFloatRangeTests(unittest.TestCase):
+    def test_float_overflow_is_nonfinite_json(self):
+        for raw in ('{"n":1e309}', '{"nested":[-1e309]}'):
+            with self.subTest(raw=raw):
+                with self.assertRaisesRegex(LandingContractError, 'nonfinite_json'):
+                    landing_contracts.strict_json_object(raw)
+
+    def test_finite_exponents_are_not_rejected(self):
+        self.assertEqual(
+            landing_contracts.strict_json_object('{"n":1e308,"small":-2.5e-2}'),
+            {'n':1e308,'small':-0.025})
+
+
 if __name__ == "__main__":
     unittest.main()
