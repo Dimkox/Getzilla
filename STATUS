@@ -1169,3 +1169,4 @@
 2026-12-23T01:30Z blocked 1 #1103/#1107/#1108 timer01:28 no fresh intake; M0 still pending; no submissions
 2026-12-23T01:30Z check 0 12027d6d9f0739b235c5de7d5e71f2c28db25f84 attempt2 Linux/Windows green; T21 passed; deploy held M0
 2026-12-23T01:31Z check 0 PR#1104 actual main12027d6d RED1/GREEN8+3; clean merge-tree; thread pending
+2026-12-23T02:00Z blocked 1 #1103/#1107/#1108 M0 owner decision pending; no submissions/restart
