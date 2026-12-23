@@ -7,9 +7,12 @@ from .models import FactoryRunAttemptV1, RunStatus
 
 
 def _utc(value):
-    if not isinstance(value, datetime) or value.utcoffset() is None:
+    if not isinstance(value, datetime):
         return None
     try:
+        offset = value.utcoffset()
+        if offset is None:
+            return None
         return value.astimezone(UTC)
     except (ValueError, OverflowError):
         return None
