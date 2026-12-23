@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 import stat
@@ -18,10 +19,15 @@ from .settings import FactorySettings, SettingsError
 class OwnedLandingRuntime:
     service: LandingApplicationService
     store: SQLiteLandingJobStore | None
+    close_provider: Callable[[], None] | None = None
 
     def close(self) -> None:
-        if self.store is not None:
-            self.store.close()
+        try:
+            if self.close_provider is not None:
+                self.close_provider()
+        finally:
+            if self.store is not None:
+                self.store.close()
 
 
 def compose_server_landing(
@@ -37,6 +43,8 @@ def compose_server_landing(
             require_factory_service(factory_service)
         except FactoryStopError:
             raise SettingsError('live landing requires canonical Factory stop authority') from None
+    if settings.landing_provider == "openrouter-free" and (provider_env_file is not None or qwen_env_file is not None):
+        raise SettingsError("free landing must not acquire provider credentials")
     if provider_env_file is not None and qwen_env_file is not None:
         raise SettingsError("select one provider credential file")
     if settings.landing_quarantine_path is None:
@@ -53,6 +61,10 @@ def compose_server_landing(
         from .landing_renderer import ExactGitLandingWorkspace
 
         source = settings.landing_source_path
+        if settings.landing_provider == "openrouter-free":
+            for path in (settings.free_landing_socket_path, settings.free_landing_models_path):
+                if path == repository_root or repository_root in path.parents or path in repository_root.parents:
+                    raise SettingsError("free landing profile must be outside the control repository")
         if provider_env_file is not None and (
             not provider_env_file.is_absolute() or provider_env_file.anchor == "//" or ".." in provider_env_file.parts
             or any(provider_env_file == root or root in provider_env_file.parents
@@ -69,6 +81,7 @@ def compose_server_landing(
             source, scratch_root=settings.landing_scratch_path
         ).validate_source()
     owned_store = None
+    free_provider = None
     try:
         # Acquire the store's process-lifetime writer lock before quarantine
         # startup purges or interrupted-job recovery can affect another process.
@@ -81,6 +94,24 @@ def compose_server_landing(
         )
         if not settings.landing_live_enabled:
             service = compose_unavailable_landing(blobs, store=owned_store)
+        elif settings.landing_provider == "openrouter-free":
+            from .landing_free import FreeProxyLandingNormalizer, FreeProxyLandingProfile
+            from .landing_runtime import create_landing_artifact_builder
+
+            profile = FreeProxyLandingProfile.from_catalog(
+                settings.free_landing_socket_path, settings.free_landing_models_path
+            )
+            free_provider = FreeProxyLandingNormalizer(profile)
+            service = LandingApplicationService(
+                owned_store, blobs, free_provider, profile_digest=profile.profile_digest,
+                artifact_builder=create_landing_artifact_builder(
+                    binding=implemented_live_binding(enabled=True),
+                    source_repository=settings.landing_source_path,
+                    scratch_root=settings.landing_scratch_path,
+                    output_directory=settings.landing_output_path,
+                ),
+                factory_service=factory_service,
+            )
         else:
             from .landing_http import HttpLandingProfile
             from .landing_live_executors import (
@@ -122,10 +153,14 @@ def compose_server_landing(
                 output_directory=settings.landing_output_path,
                 blobs=blobs, store=owned_store,
             )
-        return OwnedLandingRuntime(service, owned_store)
+        return OwnedLandingRuntime(service, owned_store, free_provider.close if free_provider is not None else None)
     except BaseException:
-        if owned_store is not None:
-            owned_store.close()
+        try:
+            if free_provider is not None:
+                free_provider.close()
+        finally:
+            if owned_store is not None:
+                owned_store.close()
         raise
 
 

@@ -1441,6 +1441,29 @@
       "direction": "from_to",
       "failure_behavior": {
         "correlation_id": "required",
+        "idempotency": "not_required",
+        "max_retries": 0,
+        "mode": "fail_closed",
+        "observable_signal": "SIG-FACTORY-CONTROL-FAILURE",
+        "terminal_action": "reject",
+        "timeout_ms": 330000
+      },
+      "from": "NODE-FACTORY-LANDING-FREE-EXECUTOR",
+      "id": "EDGE-FACTORY-LANDING-FREE-MODEL-PROXY-UDS",
+      "network_policy": "local_only",
+      "protocol": "unix_http",
+      "sync_or_async": "synchronous",
+      "to": "NODE-FACTORY-CONTROL",
+      "type": "control"
+    },
+    {
+      "allowed_data": [
+        "DATA-FACTORY-LANDING-INPUT"
+      ],
+      "authentication": "local_os",
+      "direction": "from_to",
+      "failure_behavior": {
+        "correlation_id": "required",
         "idempotency": "required",
         "max_retries": 0,
         "mode": "fail_closed",
@@ -4014,6 +4037,25 @@
       "secrets": [
         "SECRET-FACTORY-TOKEN"
       ],
+      "trust_domain": "TD-FACTORY-CONTROL",
+      "type": "local_component"
+    },
+    {
+      "data_classification": "DATA-FACTORY-LANDING-INPUT",
+      "id": "NODE-FACTORY-LANDING-FREE-EXECUTOR",
+      "owner": "local factory operators",
+      "public_contracts": [],
+      "repository_paths": [
+        "factory/src/getzilla_factory/landing_free.py",
+        "factory/tests/test_landing_free.py"
+      ],
+      "runtime": {
+        "evidence": "source_described",
+        "kind": "python_process",
+        "lifecycle": "on_demand",
+        "network": "local_only"
+      },
+      "secrets": [],
       "trust_domain": "TD-FACTORY-CONTROL",
       "type": "local_component"
     },
