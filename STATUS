@@ -1215,3 +1215,6 @@
 2026-12-23T09:55Z intake 1 #1103/#1107/#1108 sync OK; built-in 600s stable guard; retry10:04Z
 2026-12-23T10:06Z intake 1 #1103/#1107/#1108 submitted2 skipped16 rejected1; Jira258/12357
 2026-12-23T10:08Z check 0 #1103/#1107 leased/queued; #1108 absent; public rate remaining0 reset10:28:32
+2026-12-23T10:22Z verify 0 PR#1114 59f7472f RED4/GREEN8 stdlib; exact original commit; Jira258/12364
+2026-12-23T10:22Z verify 0 PR#1115 d8eda9a9 RED1/GREEN11 stdlib; exact original commit; Jira258/12364
+2026-12-23T10:22Z fit 0 626acdd5599c00088c6ed92dc386ca7818bd87ee cap4096 exact pass; 267 tests; hold push
