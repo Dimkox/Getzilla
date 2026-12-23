@@ -249,6 +249,94 @@ class FactoryIntakeRunnerTests(unittest.TestCase):
                 db.execute("UPDATE issue_admission SET context=json_set(context,'$.spec_digest','bad') WHERE number=857")
             self.assertEqual(self.invoke(1, scheduled=True)[1]["rejected"], 1)
 
+    def test_old_packet_snapshot_skips_only_second_label_read(self):
+        from factory.tests import packet_fixture as fixture
+        self.environment["FACTORY_PACKET_BASE"] = context.BASE
+        self.events = {857: feed.event(fixture.LABEL[0], at=fixture.LABEL[1]), 963: feed.event(42)}
+        self.issues = [feed.issue(number=857, title=fixture.TITLE, body=fixture.BODY)]
+        with patch.object(runner, "schedule_guard"):
+            self.invoke(0, scheduled=True)
+            self.requests.clear()
+            self.store.reset_mock()
+            self.issues.append(feed.issue(number=963, title="Another issue", body=fixture.OTHER_BODY))
+            self.reply = lambda: context.answer("a" * 40)
+            self.environment["FACTORY_PACKET_BASE"] = "a" * 40
+            _, result = self.invoke(0, scheduled=True)
+        self.assertEqual(result, dict(submitted=1, skipped=1, rejected=0))
+        self.assertEqual([path.rsplit("/", 2)[-2:] for path in self.requests if "/857" in path],
+                         [["857", "events"], ["issues", "857"]])
+        self.assertEqual([path.rsplit("/", 2)[-2:] for path in self.requests if "/963" in path],
+                         [["963", "events"], ["issues", "963"], ["963", "events"]])
+        self.assertEqual(self.store.intake.call_args.args[0].source_id, "dimkox/getzilla/issues/963")
+        self.store.intake.assert_called_once()
+
+    def test_historical_snapshot_falls_back_for_changed_or_invalid_pin(self):
+        import sqlite3
+        from contextlib import closing
+        from factory.tests import packet_fixture as fixture
+
+        self.environment["FACTORY_PACKET_BASE"] = context.BASE
+        self.events = {857: feed.event(fixture.LABEL[0], at=fixture.LABEL[1])}
+        self.issues = [feed.issue(number=857, title=fixture.TITLE, body=fixture.BODY)]
+        original = dict(self.issues[0])
+        with patch.object(runner, "schedule_guard"), closing(sqlite3.connect(self.state)) as db:
+            self.invoke(0, scheduled=True)
+            saved, = db.execute("SELECT context FROM issue_admission").fetchone()
+            self.store.reset_mock()
+            # Same-base replay still needs all three reads even if the first delivery crashed.
+            self.requests.clear()
+            self.invoke(0, scheduled=True)
+            self.assertEqual(len([path for path in self.requests if "/857" in path]), 3)
+            self.store.intake.assert_called_once()
+            self.store.reset_mock()
+            self.reply = lambda: context.answer("a" * 40)
+            self.environment["FACTORY_PACKET_BASE"] = "a" * 40
+            for changed in ({"title": "changed"}, {"updated_at": "2026-12-11T00:00:00Z"}):
+                self.issues[0] = {**original, **changed}
+                self.requests.clear()
+                expected = 1 if "title" in changed else 0
+                self.invoke(expected, scheduled=True)
+                self.assertEqual(len([path for path in self.requests if "/857" in path]), 3)
+            self.issues[0] = original
+            self.events[857] = feed.event(fixture.LABEL[0] + 1, at="2026-12-11T00:00:00Z")
+            self.requests.clear()
+            self.assertEqual(self.invoke(1, scheduled=True)[1]["rejections"][0]["reason_code"],
+                             "label_older_than_admission")
+            self.assertEqual(len([path for path in self.requests if "/857" in path]), 3)
+            self.events[857] = feed.event(fixture.LABEL[0], login="foreign", at=fixture.LABEL[1])
+            self.requests.clear()
+            self.assertEqual(self.invoke(1, scheduled=True)[1]["rejections"][0]["reason_code"], "label_not_owner")
+            self.assertEqual(len([path for path in self.requests if "/857" in path]), 1)
+            self.events[857] = feed.event(fixture.LABEL[0], at=fixture.LABEL[1])
+            with db:
+                db.execute("UPDATE issue_admission SET context=json_set(context,'$.context.spec_digest','bad')")
+            self.requests.clear()
+            self.assertEqual(self.invoke(1, scheduled=True)[1]["rejections"][0]["reason_code"],
+                             "historical_packet_invalid")
+            self.assertEqual(len([path for path in self.requests if "/857" in path]), 3)
+            with db:
+                db.execute("UPDATE issue_admission SET context=?", (saved,))
+            self.store.intake.assert_not_called()
+
+    def test_interrupted_same_base_pin_still_delivers_after_full_checks(self):
+        import sqlite3
+        from contextlib import closing
+        from factory.tests import packet_fixture as fixture
+
+        self.environment["FACTORY_PACKET_BASE"] = context.BASE
+        self.event = feed.event(fixture.LABEL[0], at=fixture.LABEL[1])
+        self.issues = [feed.issue(number=857, title=fixture.TITLE, body=fixture.BODY)]
+        with patch.object(runner, "schedule_guard"), closing(sqlite3.connect(self.state)) as db:
+            self.store.intake.side_effect = RuntimeError("delivery interrupted")
+            self.invoke(2, scheduled=True)
+            self.assertEqual(db.execute("SELECT COUNT(*) FROM issue_admission").fetchone(), (1,))
+            self.store.intake.side_effect = None
+            self.store.reset_mock()
+            self.requests.clear()
+            self.assertEqual(self.invoke(0, scheduled=True)[1]["submitted"], 1)
+            self.assertEqual(len([path for path in self.requests if "/857" in path]), 3)
+            self.store.intake.assert_called_once()
+
     def test_scheduled_scan_checks_scope_and_authority_on_replay(self):
         from factory.tests import packet_fixture as fixture
         self.issues.append(feed.issue(number=857, title=fixture.TITLE, body=fixture.BODY))
