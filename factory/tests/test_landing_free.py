@@ -135,6 +135,14 @@ class FreeProxyTests(unittest.TestCase):
         self.assertEqual(len(self.received), 1)
         self.assertEqual(self.received[0]["model"], MODEL)
         self.assertIs(self.received[0]["stream"], False)
+        sent = self.received[0]
+        self.assertEqual(set(sent), {"model", "stream", "max_tokens", "messages"})
+        self.assertEqual([message["role"] for message in sent["messages"]], ["system", "user"])
+        self.assertTrue(all(set(message) == {"role", "content"} for message in sent["messages"]))
+        payload = json.loads(sent["messages"][1]["content"])
+        self.assertEqual(set(payload), {"protocol_version", "profile_digest", "input_digest",
+                                        "source_payload", "source_content_sha256"})
+        self.assertIn("Build a bounded landing candidate", str(payload["source_payload"]))
 
     def test_paid_return_is_refused_even_when_proxy_reports_usage(self):
         self.answer["model"] = "fixture/paid"
