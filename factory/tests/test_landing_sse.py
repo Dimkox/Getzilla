@@ -361,5 +361,18 @@ class FinishReasonValueTests(unittest.TestCase):
             else:
                 raise AssertionError("feed did not raise")
 
+class SseJoinedSizeTests(unittest.TestCase):
+    def test_joined_event_limit_includes_line_separator(self):
+        decoder = QwenOmniStreamDecoder(profile())
+        decoder.feed(b"data: " + b"x" * (LINE_LIMIT // 2) + b"\n")
+        with self.assertRaisesRegex(LandingProviderError, "^executor_sse_event_size$"):
+            decoder.feed(b"data: " + b"y" * (LINE_LIMIT // 2) + b"\n")
+
+    def test_joined_event_exact_boundary_is_accepted(self):
+        decoder = QwenOmniStreamDecoder(profile())
+        decoder.feed(b"data: " + b"x" * (LINE_LIMIT // 2 - 1) + b"\n")
+        decoder.feed(b"data: " + b"y" * (LINE_LIMIT // 2) + b"\n")
+
+
 if __name__ == "__main__":
     unittest.main()
