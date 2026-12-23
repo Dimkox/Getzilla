@@ -1357,3 +1357,5 @@
 2026-12-23T18:04:12Z merge 0 PR#1144 f4f11b79e01082dff7fd7ed0537ecf6f2bd3f7fe
 2026-12-23T18:04:12Z prepare 0 f4f11b79 exact next4 planner/scope + RED; CI51401624962
 2026-12-23T18:04:12Z clock 0 f4f11b79 preceding 18:07 entries were written before 18:04; actual UTC above
+2026-12-23T18:09:48Z l5 1 #563 native AC gate RED/GREEN; existing imports FIT fail
+2026-12-23T18:09:48Z l5 1 #563 free compose 73 PASS; 15 AF_UNIX denied; Jira258/12591
