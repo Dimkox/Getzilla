@@ -428,6 +428,48 @@ class PacketBindingTests(unittest.TestCase):
         self.assertEqual(worker.step(NOW).reason, "packet-operator-unavailable")
         self.assertEqual(self.sql.lease_count, 0)
 
+    def test_contended_terminal_pin_cannot_starve_another_queued_source(self):
+        from factory.tests.test_github_intake_runner import feed
+
+        worker = self.compose()
+        self.runner.issues.append(feed.issue(number=963, title="Another issue", body=fixture_issue.OTHER_BODY))
+        self.runner.events = {963: feed.event(42)}
+        self.runner.invoke(0, scheduled=True)
+        first, second = self.sql.rows
+        self.sql.rows[0] = first[0], "ready_for_human", None, first[3]
+        execute = self.sql.execute
+
+        def busy_terminal(sql, params=()):
+            if "pg_try_advisory_xact_lock" in sql and params[0].endswith("/857"):
+                with patch.object(self.sql, "available", False):
+                    return execute(sql, params)
+            return execute(sql, params)
+
+        with patch.object(self.sql, "execute", busy_terminal):
+            step = worker.step(NOW)
+        self.assertEqual(step.transition, "prepared", step)
+        self.assertEqual(step.task_id, second[0])
+        self.assertEqual(self.sql.lease_count, 1)
+        self.assertFalse(any("pg_try_advisory_xact_lock" in query and params[0].endswith("/857")
+                             for query, params in self.sql.calls))
+
+    def test_precheck_does_not_authorize_generation_superseded_before_intake_lock(self):
+        self.runner.invoke(0, scheduled=True)
+        revision, context = self.accepted_revision()
+        original = self.sql.rows[0]
+        execute = self.sql.execute
+
+        def supersede_on_lock(sql, params=()):
+            execute(sql, params)
+            if "pg_try_advisory_xact_lock" in sql:
+                self.sql.rows.append(("00000000-0000-0000-0000-000000000123",
+                                      "cancelled", None, original[3]))
+
+        with patch.object(self.sql, "execute", supersede_on_lock):
+            self.assertIsNone(packet_scope._accepted(self.sql, revision, context))
+        self.assertEqual(self.sql.lease_count, 0)
+        self.assertEqual(self.sql.rows[-1][1], "cancelled")
+
     def test_contention_after_lease_is_retryable(self):
         from getzilla_factory.state import classify_retry
 
