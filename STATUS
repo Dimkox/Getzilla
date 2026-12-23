@@ -1326,3 +1326,4 @@
 2026-12-23T15:20:20Z review 0 PR#1139 f11c89245cf950ebf8ec1fd1efabf57938fa46eb
 2026-12-23T15:21:47Z ask 0 47b50aef 3 obsolete main CI queued; preserve final CI, Jira400
 2026-12-23T15:31:45Z intake_guard 2 47b50aef checkout_unavailable/main_changed; no task accepted
+2026-12-23T15:32:46Z cancel_requested 0 47b50aef 51364381760/51364454252/51365492339; final untouched
