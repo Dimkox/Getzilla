@@ -1201,3 +1201,4 @@
 2026-12-23T06:30Z blocked 1 #1103/#1107/#1108 sync main_changed; #1113 CI/review pending; no intake
 2026-12-23T06:54Z check 0 PR#1113 b743c939 Linux/Windows green; exact independent verdict pending
 2026-12-23T07:10Z ready 0 PR#1113 b743c939 exact verdict12336; Linux/Windows green; draft removed
+2026-12-23T07:11Z ask 0 PR#1113 pin required CI; isolate upstream drift; proposal Jira400/12339
