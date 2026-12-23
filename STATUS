@@ -1315,3 +1315,5 @@
 2026-12-23T14:57:39Z review 0 PR#1137 9d81827cdd3372693a5eb0e86a61bb06442a219b
 2026-12-23T14:57:39Z ci 0 PR#1130 linux/windows success; separate security-expanded failed
 2026-12-23T15:04:56Z ask 1 PR#1137 test_live_source_precedes_credential_and_credential_requires_ownership
+2026-12-23T15:07:22Z merge 0 PR#1133 ec385d7318e4249793dc9b17307af7ca672e71b6
+2026-12-23T15:07:22Z ci 0 PR#1135 linux/windows success; awaiting automerge
