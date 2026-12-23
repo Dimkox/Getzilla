@@ -1471,3 +1471,4 @@
 2026-12-23T23:32:38Z review 0 PR#1158 a545bc59a974c3e54e2794e7b93a8d05dd654549
 2026-12-23T23:37:14Z verify 0 PR#1162 CI undeclared_source RED; GREEN8+107 drift pass
 2026-12-23T23:37:14Z review 0 PR#1162 f9563e9ca88b12858fbce2aec2bfb6a7c1a1079e
+2026-12-23T23:49:00Z coordinate 0 #563 Grok live DAG/claim: publish exact HEAD or blocker; L5 critical path
