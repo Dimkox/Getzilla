@@ -5078,11 +5078,11 @@ class ArchitectureFitnessTests(unittest.TestCase):
         self.assertEqual((FIT.MAX_QUEUE_ANALYSIS_BYTES, FIT.MAX_QUEUE_ANALYSIS_AST_NODES,
                           FIT.MAX_QUEUE_ANALYSIS_WORK, FIT.MAX_ANALYZED_AST_NODES,
                           FIT.MAX_QUEUE_ADAPTER_DEPTH, FIT.MAX_QUEUE_SOURCE_ROOTS),
-                         (2097152, 400000, 8192, 200000, 8, 64))
+                         (2097152, 400000, 4096, 200000, 8, 64))
         budget = FIT._QueueBudget('head')
-        for _ in range(8192):
+        for _ in range(4096):
             budget.step()
-        self.assertEqual((budget.logical_work, budget.actual_work), (8192, 8192))
+        self.assertEqual((budget.logical_work, budget.actual_work), (4096, 4096))
         with self.assertRaisesRegex(ARCHITECTURE.ArchitectureError, 'aggregate work limit') as caught:
             budget.step()
         self.assertEqual(caught.exception.code, 'limit')
