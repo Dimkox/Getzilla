@@ -5,6 +5,7 @@ Only a root-owned independently qualified input may authorize a transaction.
 The caller cannot provide a path, executable, environment, or approval.
 """
 import contextlib
+import tempfile
 import dataclasses
 import hashlib
 import json
@@ -124,10 +125,43 @@ class Qualification:
             raise DeployRefused("qualification_invalid") from exc
 
 
+def deployment_signals():
+    """Install handlers only in the privileged command's main thread."""
+    @contextlib.contextmanager
+    def scope():
+        def interrupted(_signum, _frame):
+            raise DeployRefused("deployment_interrupted")
+        previous = {}
+        try:
+            for sig in (getattr(signal, name) for name in ("SIGHUP", "SIGTERM", "SIGINT") if hasattr(signal, name)):
+                previous[sig] = signal.signal(sig, interrupted)
+            yield
+        finally:
+            for sig, handler in previous.items():
+                signal.signal(sig, handler)
+    return scope()
+
+
+@contextlib.contextmanager
+def rollback_signals():
+    previous = {}
+    try:
+        for sig in (getattr(signal, name) for name in ("SIGHUP", "SIGTERM", "SIGINT") if hasattr(signal, name)):
+            previous[sig] = signal.signal(sig, signal.SIG_IGN)
+        yield
+    finally:
+        for sig, handler in previous.items():
+            signal.signal(sig, handler)
+
+
 def deploy(ops, manifest):
     """No mutation until p0 is verified; rollback on any partial p1–4 failure."""
-    ops.preflight(manifest)
-    ops.backup(manifest)
+    try:
+        ops.preflight(manifest)
+        ops.backup(manifest)
+    except BaseException:
+        ops.discard_preflight()
+        raise
     try:
         ops.release(manifest)
         ops.import_bundle(manifest)
@@ -137,8 +171,9 @@ def deploy(ops, manifest):
         ops.verify(manifest.main_sha)
     except BaseException as exc:
         try:
-            ops.rollback(manifest)
-            ops.verify(manifest.previous_sha)
+            with rollback_signals():
+                ops.rollback(manifest)
+                ops.verify(manifest.previous_sha)
         except BaseException:
             raise DeployRefused("rollback_failed") from None
         raise DeployRefused("deployment_rolled_back") from exc
@@ -176,12 +211,55 @@ def git(repo, *args):
 
 
 def systemctl(*args):
-    return command(["/usr/bin/systemctl", *args])
+    return command(["/usr/bin/systemctl", *args], timeout=150)
 
 
 def properties(unit, *names):
     raw = systemctl("show", unit, "-p", ",".join(names)).decode()
     return dict(line.split("=", 1) for line in raw.splitlines())
+
+
+def copy_descriptor(source, destination, *, expected_uid=None):
+    """No following links, no chown by pathname, no read of special files."""
+    with contextlib.ExitStack() as stack:
+        parent = os.open(source.parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        stack.callback(os.close, parent)
+        fd = os.open(source.name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=parent)
+        stack.callback(os.close, fd)
+        before = os.fstat(fd)
+        if (not stat.S_ISREG(before.st_mode) or before.st_nlink != 1
+                or before.st_size > 2 * 1024 * 1024
+                or (expected_uid is not None and before.st_uid != expected_uid)):
+            raise DeployRefused("backup_source_invalid")
+        out = os.open(destination, os.O_CREAT | os.O_EXCL | os.O_RDWR | os.O_NOFOLLOW, 0o600)
+        stack.callback(os.close, out)
+        with os.fdopen(os.dup(fd), "rb") as reader, os.fdopen(os.dup(out), "wb") as writer:
+            data = reader.read(2 * 1024 * 1024 + 1)
+            if len(data) != before.st_size:
+                raise DeployRefused("backup_source_changed")
+            writer.write(data)
+        after = os.fstat(fd)
+        if (before.st_size, before.st_mtime_ns, before.st_ctime_ns) != (
+                after.st_size, after.st_mtime_ns, after.st_ctime_ns):
+            raise DeployRefused("backup_source_changed")
+        os.fchown(out, before.st_uid, before.st_gid)
+        os.fchmod(out, stat.S_IMODE(before.st_mode))
+        os.fsync(out)
+        os.lseek(out, 0, os.SEEK_SET)
+        with os.fdopen(os.dup(out), "rb") as reader:
+            if reader.read(2 * 1024 * 1024 + 1) != data:
+                raise DeployRefused("backup_compare_failed")
+
+
+def protected_staging_parent(path):
+    try:
+        root_directory(path.parent)
+        return path.parent
+    except DeployRefused:
+        # The only non-root-owned destination directory is the service profile
+        # directory; its parent is root-owned. Stage outside the service's reach.
+        root_directory(path.parent.parent)
+        return path.parent.parent
 
 
 class HostOps:
@@ -218,9 +296,7 @@ class HostOps:
             raise DeployRefused("previous_release_changed")
         self.check_quiet()
         # Clone into a new root-owned directory, never execute a user-owned checkout.
-        self.source = INBOX / ("source-" + q.main_sha)
-        if self.source.exists() or self.source.is_symlink():
-            raise DeployRefused("source_already_exists")
+        self.source = Path(tempfile.mkdtemp(prefix="source-" + q.main_sha + "-", dir=INBOX))
         command(["/usr/bin/git", "clone", "--bare", str(INBOX / "release.bundle"), str(self.source)], timeout=120)
         if git(self.source, "rev-parse", "refs/heads/main") != q.main_sha or git(
                 self.source, "rev-parse", q.main_sha + "^{tree}") != q.tree:
@@ -259,18 +335,27 @@ class HostOps:
         self.check_quiet()
         BACKUPS.mkdir(mode=0o700, exist_ok=True)
         root_directory(BACKUPS)
-        self.backup_dir = BACKUPS / q.main_sha
-        self.backup_dir.mkdir(mode=0o700)
+        self.backup_dir = Path(tempfile.mkdtemp(prefix=q.main_sha + "-", dir=BACKUPS))
         for index, path in enumerate(FILES):
-            info = path.lstat()
-            if not stat.S_ISREG(info.st_mode) or path.resolve(strict=True) != path:
+            protected_staging_parent(path)
+            info = path.parent.lstat()
+            if not stat.S_ISDIR(info.st_mode):
                 raise DeployRefused("backup_source_invalid")
             destination = self.backup_dir / str(index)
-            shutil.copy2(path, destination)
-            os.chown(destination, info.st_uid, info.st_gid)
-            if destination.read_bytes() != path.read_bytes():
-                raise DeployRefused("backup_compare_failed")
+            try:
+                copy_descriptor(path, destination, expected_uid=info.st_uid)
+            except OSError as exc:
+                raise DeployRefused("backup_source_invalid") from exc
         (self.backup_dir / "previous").write_text(q.previous_sha + "\n")
+
+    def discard_preflight(self):
+        # Both directories are unique names created by this invocation under
+        # verified root-owned parents; no live files or prior backups touched.
+        for directory in (self.source, self.backup_dir):
+            if directory is not None:
+                root_directory(directory.parent)
+                shutil.rmtree(directory)
+        self.source = self.backup_dir = None
 
     def invoke(self, action, q):
         env = dict(ENV, GF_SOURCE=str(self.source), GF_CONSTRAINTS=str(INBOX / "constraints"),
@@ -291,7 +376,6 @@ class HostOps:
         before = (worker_git("rev-parse", "HEAD"), worker_git("show-ref"))
         # Bundle copy is readable by only the existing worker identity.
         import pwd
-        import tempfile
         identity = pwd.getpwnam("getzilla-factory")
         with tempfile.TemporaryDirectory(prefix="gf-deploy-next-", dir="/tmp") as work:
             folder = Path(work)
@@ -361,21 +445,33 @@ class HostOps:
     def rollback(self, q):
         # If p4 never started, the previous processes are still running. In
         # particular, do not stop an unexpectedly active worker merely to undo p0–3.
+        stop_error = False
         if self.restart_started:
-            systemctl("stop", WORKER)
+            try:
+                systemctl("stop", WORKER)
+            except (OSError, subprocess.SubprocessError):
+                stop_error = True
+        restore_error = False
         for index, path in enumerate(FILES):
             source = self.backup_dir / str(index)
-            info = source.lstat()
-            temporary = path.with_name(path.name + ".deploy-restore")
-            if temporary.exists() or temporary.is_symlink() or path.parent.resolve() != path.parent:
-                raise DeployRefused("rollback_path_conflict")
-            shutil.copy2(source, temporary)
-            os.chown(temporary, info.st_uid, info.st_gid)
-            os.replace(temporary, path)
+            try:
+                staging_parent = protected_staging_parent(path)
+                with tempfile.TemporaryDirectory(prefix=".deploy-restore-", dir=staging_parent) as stage:
+                    temporary = Path(stage) / "data"
+                    copy_descriptor(source, temporary)
+                    parent = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+                    try:
+                        os.replace(temporary, path.name, dst_dir_fd=parent)
+                    finally:
+                        os.close(parent)
+            except (OSError, DeployRefused):
+                restore_error = True
         temporary = ROOT / ".current-deploy-restore"
         temporary.symlink_to(ROOT / "releases" / q.previous_sha)
         os.replace(temporary, ROOT / "current")
         systemctl("daemon-reload")
+        if stop_error or restore_error:
+            raise DeployRefused("rollback_incomplete")
         if self.restart_started:
             systemctl("restart", SERVER)
             self.readiness()
@@ -403,11 +499,8 @@ def main():
         if root_regular(approval).st_size > 65536:
             raise DeployRefused("qualification_invalid")
         q = Qualification.decode(approval.read_bytes(), now=int(time.time()))
-        def interrupted(_signum, _frame):
-            raise DeployRefused("deployment_interrupted")
-        signal.signal(signal.SIGTERM, interrupted)
-        signal.signal(signal.SIGINT, interrupted)
-        deploy(HostOps(), q)
+        with deployment_signals():
+            deploy(HostOps(), q)
         print(json.dumps({"result": "deployed", "sha": q.main_sha}))
 
 
