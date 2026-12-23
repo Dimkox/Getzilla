@@ -1324,3 +1324,4 @@
 2026-12-23T15:12:44Z ready 0 PR#1130 50aa74b0 exact approved12493, required CI green, no install
 2026-12-23T15:20:20Z merge 0 PR#1130 47b50aef3cd2db88781a4e4238d64e39460c1257
 2026-12-23T15:20:20Z review 0 PR#1139 f11c89245cf950ebf8ec1fd1efabf57938fa46eb
+2026-12-23T15:21:47Z ask 0 47b50aef 3 obsolete main CI queued; preserve final CI, Jira400
