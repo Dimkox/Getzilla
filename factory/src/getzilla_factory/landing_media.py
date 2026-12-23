@@ -140,11 +140,14 @@ def extract_pdf_text(payload: bytes) -> str:
         document = strict_json_object(output, maximum=131_072)
     except (ValueError, RecursionError):
         raise LandingMediaError("pdf_decoder_protocol") from None
-    if set(document) == {"schema_version", "error"} and document["schema_version"] == 1:
+    version = document.get("schema_version")
+    if type(version) is not int or version != 1:
+        raise LandingMediaError("pdf_decoder_protocol")
+    if set(document) == {"schema_version", "error"}:
         reason = document["error"]
         if type(reason) is str and reason in _PDF_WORKER_ERRORS:
             raise LandingMediaError(reason)
-    if set(document) != {"schema_version", "text"} or document["schema_version"] != 1:
+    if set(document) != {"schema_version", "text"}:
         raise LandingMediaError("pdf_decoder_protocol")
     text = document["text"]
     if not isinstance(text, str):
