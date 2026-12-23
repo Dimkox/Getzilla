@@ -21,7 +21,7 @@ GITHUB = "Dimkox/Getzilla"
 JIRA_ISSUE = "GZDEV-265"
 JIRA_COMMENT_ISSUE = "GZDEV-258"
 JIRA_BASE = os.environ.get("JIRA_URL", "https://ii-tonya.atlassian.net").rstrip("/")
-REVIEW_PREFIX = re.compile(r"^Ревью (?P<reviewer>Claude|Codex),\s*#(?P<number>\d+)\s+на\b", re.IGNORECASE)
+REVIEW_PREFIX = re.compile(r"^Ревью (?P<reviewer>Claude|Codex|Grok),\s*#(?P<number>\d+)\s+на\b", re.IGNORECASE)
 SHA_PATTERN = r"(?P<quote>`?)(?P<sha>[0-9a-f]{40})(?P=quote)"
 REVIEW_DETAIL = re.compile(rf"\s+{SHA_PATTERN}\s+—\s+(?P<title>.+)", re.IGNORECASE)
 APPROVAL_RE = re.compile(r"(одобрено с условиями|одобрено)\.?", re.IGNORECASE)
@@ -218,13 +218,15 @@ def verdicts() -> dict[int, dict]:
             "decision": parse_verdict(detail["title"]) if detail else "",
             "body": body,
             "created": comment.get("created", ""),
-            "requires_owner_confirmation": header["reviewer"].lower() == "codex",
+            "requires_owner_confirmation": header["reviewer"].lower() != "claude",
         }
     return found
 
 
 def owner_confirmed(number: int, sha: str, review_created: str) -> bool:
-    if not os.environ.get(OWNER_ACCOUNT_ENV, "").strip():
+    owner = os.environ.get(OWNER_ACCOUNT_ENV, "").strip()
+    reviewer = os.environ.get(REVIEWER_ACCOUNT_ENV, "").strip()
+    if not owner or not reviewer or owner == reviewer:
         return False
     for comment in comments(JIRA_COMMENT_ISSUE):
         if not trusted_author(comment, OWNER_ACCOUNT_ENV):

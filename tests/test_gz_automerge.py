@@ -167,6 +167,25 @@ class AutoMergeTest(unittest.TestCase):
         self.assertIn("сухой прогон слияние разрешено", self.main("--dry-run", "--pr", "1"))
         self.assertEqual([], self.api.merges)
 
+    def test_same_reviewer_owner_cannot_confirm_own_review(self):
+        later = "2026-12-10T12:01:00.000+0000"
+        self.api.reviews = [comment(f"Ревью Codex, #1 на `{SHA}` — одобрено")]
+        self.api.confirmations = [
+            comment(f"Подтверждаю слияние PR #1 на `{SHA}`.", REVIEWER, later),
+        ]
+        with patch.dict(os.environ, {"GZ_AUTOMERGE_OWNER_ACCOUNT_ID": REVIEWER}):
+            self.assert_refused("условие требует подтверждения владельца")
+
+    def test_grok_approval_requires_exact_later_owner_confirmation(self):
+        later = "2026-12-10T12:01:00.000+0000"
+        self.api.reviews = [comment(f"Ревью Grok, #1 на `{SHA}` — одобрено")]
+        self.assert_refused("условие требует подтверждения владельца")
+        self.api.confirmations = [
+            comment(f"Подтверждаю слияние PR #1 на `{SHA}`.", OWNER, later),
+        ]
+        self.assertIn("сухой прогон слияние разрешено", self.main("--dry-run", "--pr", "1"))
+        self.assertEqual([], self.api.merges)
+
     def test_codex_latest_denial_or_malformed_review_blocks_old_approval(self):
         for title, reason in (
             (f"Ревью Codex, #1 на `{SHA}` — не одобрено", "ревью не одобрено"),
