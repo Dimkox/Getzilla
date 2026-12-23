@@ -1354,3 +1354,6 @@
 2026-12-23T17:50:00Z l5 0 #563 T03-T06 reuse; free adapter RED/GREEN7; Jira258/12588
 2026-12-23T18:07:00Z ci 0 PR#1144 targeted retry green; required Linux/Windows PASS
 2026-12-23T18:07:00Z prepare 0 dca2da6d next4 planner/scope and expected RED all pass
+2026-12-23T18:04:12Z merge 0 PR#1144 f4f11b79e01082dff7fd7ed0537ecf6f2bd3f7fe
+2026-12-23T18:04:12Z prepare 0 f4f11b79 exact next4 planner/scope + RED; CI51401624962
+2026-12-23T18:04:12Z clock 0 f4f11b79 preceding 18:07 entries were written before 18:04; actual UTC above
