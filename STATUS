@@ -1248,3 +1248,5 @@
 2026-12-23T11:16Z review 0 PR#1121 d6bba8fbd081ef2a783ae5776f1523ea10f14339
 2026-12-23T11:24Z queue 0 #1122 RED1/GREEN35; exact planner/scope; label last; next batch 3
 2026-12-23T11:25Z approve 0 PR#1121 d6bba8fb Jira265/12387; Windows green; hold draft till intake
+2026-12-23T11:45Z fix 0 PR#1121 9dce049b inventory conflict fixed; 52+4 tests; FIT pass
+2026-12-23T11:45Z review 0 PR#1121 9dce049b68458083dbde8fc36fd16e208bfd0431
