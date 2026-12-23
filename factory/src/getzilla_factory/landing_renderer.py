@@ -279,6 +279,8 @@ def _decode_file(value: bytes, code: str) -> str:
 
 def _render_main(spec: StaticLandingSpecV1, repairs: tuple[str, ...]) -> str:
     attributes = (
+        f'lang="{html.escape(spec.locale, quote=True)}" '
+        f'dir="{html.escape(spec.direction, quote=True)}" '
         f'data-spec-digest="{spec.spec_digest}" '
         f'data-repairs="{html.escape(",".join(repairs), quote=True)}"'
     )
