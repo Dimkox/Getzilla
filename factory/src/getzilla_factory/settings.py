@@ -158,8 +158,8 @@ class FactorySettings:
     worker_lease_seconds: int = 300
     worker_idle_seconds: float = 1.0
     worker_max_steps: int = 32
-    landing_free_socket_path: Path | None = None
-    landing_free_models_path: Path | None = None
+    free_landing_socket_path: Path | None = None
+    free_landing_models_path: Path | None = None
 
     def validate_worker(self) -> None:
         """Validate the worker settings. Empty names mean that no worker is configured."""
@@ -202,7 +202,7 @@ class FactorySettings:
                 or path.anchor == "//" or ".." in path.parts
             ):
                 raise SettingsError("landing paths must be absolute and normalized")
-        free_paths = (self.landing_free_socket_path, self.landing_free_models_path)
+        free_paths = (self.free_landing_socket_path, self.free_landing_models_path)
         if self.landing_provider == "openrouter-free":
             if any(not isinstance(path, Path) or not path.is_absolute()
                    or path.anchor == "//" or ".." in path.parts for path in free_paths):
@@ -305,7 +305,7 @@ class FactorySettings:
         free_paths = {}
         for name in ("socket", "models"):
             value = os.environ.get(f"FACTORY_LANDING_FREE_{name.upper()}_PATH")
-            free_paths[f"landing_free_{name}_path"] = Path(value) if value else None
+            free_paths[f"free_landing_{name}_path"] = Path(value) if value else None
         landing_flag = os.environ.get("FACTORY_LANDING_LIVE_ENABLED", "false")
         if landing_flag not in {"true", "false"}:
             raise SettingsError("FACTORY_LANDING_LIVE_ENABLED must be true or false")

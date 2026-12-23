@@ -62,7 +62,7 @@ def compose_server_landing(
 
         source = settings.landing_source_path
         if settings.landing_provider == "openrouter-free":
-            for path in (settings.landing_free_socket_path, settings.landing_free_models_path):
+            for path in (settings.free_landing_socket_path, settings.free_landing_models_path):
                 if path == repository_root or repository_root in path.parents or path in repository_root.parents:
                     raise SettingsError("free landing profile must be outside the control repository")
         if provider_env_file is not None and (
@@ -99,7 +99,7 @@ def compose_server_landing(
             from .landing_runtime import create_landing_artifact_builder
 
             profile = FreeProxyLandingProfile.from_catalog(
-                settings.landing_free_socket_path, settings.landing_free_models_path
+                settings.free_landing_socket_path, settings.free_landing_models_path
             )
             free_provider = FreeProxyLandingNormalizer(profile)
             service = LandingApplicationService(

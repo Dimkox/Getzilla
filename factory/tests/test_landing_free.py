@@ -218,7 +218,7 @@ class FreeProxyTests(unittest.TestCase):
     def test_server_explicit_free_profile_composes_without_paid_authority(self):
         from getzilla_factory.landing_server import compose_server_landing
         from getzilla_factory.settings import FactorySettings
-        self.assertIn("landing_free_models_path", FactorySettings.__dataclass_fields__)
+        self.assertIn("free_landing_models_path", FactorySettings.__dataclass_fields__)
         catalog = self.root / "qualified-models.txt"
         catalog.write_text(f"{MODEL}\n{OTHER}\n")
         catalog.chmod(0o600)
@@ -240,8 +240,8 @@ class FreeProxyTests(unittest.TestCase):
                 landing_provider="openrouter-free", landing_live_enabled=True,
                 landing_state_path=self.root / "server-state", landing_quarantine_path=self.root / "server-blobs",
                 landing_source_path=target, landing_scratch_path=self.root / "server-scratch",
-                landing_output_path=self.root / "server-output", landing_free_socket_path=self.socket,
-                landing_free_models_path=catalog,
+                landing_output_path=self.root / "server-output", free_landing_socket_path=self.socket,
+                free_landing_models_path=catalog,
             )
             with patch("getzilla_factory.landing_live_executors.provider_api_key",
                        side_effect=AssertionError("paid credentials forbidden")):
