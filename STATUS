@@ -1387,3 +1387,5 @@
 2026-12-23T19:30:14Z roadmap 0 #167 site excluded from Factory; Jira258/12629
 2026-12-23T19:30:14Z ask actual_model_usage #563 mismatch/unknown spend quarantine; Jira400/12630
 2026-12-23T19:35:00Z review 0 PR#1156 9bc0c6ddc90e7a3cc50bd8ca3ed69e4437beb0ee
+2026-12-23T19:44:00Z ci 0 PR#1155 required Linux+Windows PASS exact c832a4c9
+2026-12-23T19:46:50Z ask reviewer_unavailable #563 Claude logged out; Codex reserve? Jira400/12632
