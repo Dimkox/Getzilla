@@ -374,5 +374,24 @@ class SseJoinedSizeTests(unittest.TestCase):
         decoder.feed(b"data: " + b"y" * (LINE_LIMIT // 2) + b"\n")
 
 
+class SseIncrementalSizeTests(unittest.TestCase):
+    def test_event_size_is_counted_without_rescanning_prior_data(self):
+        class CountedData(list):
+            visits = 0
+            def __iter__(self):
+                for part in super().__iter__():
+                    self.visits += 1
+                    yield part
+        decoder = QwenOmniStreamDecoder(profile())
+        data = CountedData()
+        decoder._data = data
+        for _ in range(1000):
+            decoder.feed(b"data:\n")
+        decoder.feed(frame(content="kept") + b"\n\n")
+        self.assertLessEqual(data.visits, 2002)
+        self.assertEqual(bytes(decoder._content), b"kept")
+        feed_all(decoder, (stop_event(), usage_event(), b"data: [DONE]"))
+        self.assertEqual(decoder.finish().stdout, b"kept")
+
 if __name__ == "__main__":
     unittest.main()
