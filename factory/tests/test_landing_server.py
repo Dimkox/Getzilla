@@ -103,6 +103,7 @@ class LandingServerOwnershipTests(unittest.TestCase):
         blobs.assert_not_called()
 
     def test_live_source_precedes_credential_and_credential_requires_ownership(self):
+        self.settings.landing_source_path.mkdir(mode=0o700)
         from factory.tests.transport_stop_fixture import mock_transport_factory_boundary
         mock_transport_factory_boundary(self)
         events = []

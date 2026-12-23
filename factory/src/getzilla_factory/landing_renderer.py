@@ -211,7 +211,9 @@ class DeterministicLandingRenderer:
         prefix = source_html[:start]
         suffix = source_html[end:]
         stylesheet = '  <link rel="stylesheet" href="/content.css">\n'
-        if stylesheet not in prefix:
+        content_tag = '<link rel="stylesheet" href="/content.css">'
+        existing_link_tags = re.findall(r"<link\b[^>]*>", prefix, re.IGNORECASE)
+        if content_tag not in existing_link_tags:
             head_end = prefix.find("</head>")
             if head_end < 0:
                 raise LandingRenderError("source_head_boundary")
@@ -277,6 +279,8 @@ def _decode_file(value: bytes, code: str) -> str:
 
 def _render_main(spec: StaticLandingSpecV1, repairs: tuple[str, ...]) -> str:
     attributes = (
+        f'lang="{html.escape(spec.locale, quote=True)}" '
+        f'dir="{html.escape(spec.direction, quote=True)}" '
         f'data-spec-digest="{spec.spec_digest}" '
         f'data-repairs="{html.escape(",".join(repairs), quote=True)}"'
     )

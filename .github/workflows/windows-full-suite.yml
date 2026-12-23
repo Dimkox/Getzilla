@@ -69,3 +69,33 @@ jobs:
               print(results[-1], flush=True)
           passed = sum(1 for line in results if ": ok " in line)
           print(f"::notice title=windows-modules {passed}/{len(results)} pass::" + " | ".join(results)[:20000])
+
+  # Independent informational drift; does not depend on Windows tests or gate merges.
+  ci-input-discovery:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    concurrency:
+      group: ci-input-discovery
+      cancel-in-progress: false
+    steps:
+      - name: Check out scheduled main
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Set up Python
+        uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
+        with:
+          python-version: "3.13"
+      - name: Resolve verified input drift without activation
+        env:
+          PYTHONPATH: .getzilla
+          PYTHONDONTWRITEBYTECODE: "1"
+        run: |
+          python -m getzilla.ci_input_discovery --manifest scripts/ci-inputs.json --report "$RUNNER_TEMP/ci-input-drift.json"
+      - name: Retain discovery result
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: ci-input-drift-report
+          path: ${{ runner.temp }}/ci-input-drift.json
+          if-no-files-found: error
+          retention-days: 7

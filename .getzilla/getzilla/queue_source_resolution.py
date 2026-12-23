@@ -467,6 +467,7 @@ def _local_queue_resolution(
     source_path = prefetched.sources[0][0] if prefetched and prefetched.sources else None
     with _fitness_owner.diagnostics.span(step, stage='action', location=_fitness_owner._diagnostic_location(source_path)):
         frame = budget.enter(work_key, module=module)
+        frame['requested'] = requested
         try:
             budget.step(request=True)
             cached = cache.demands.get(original_key)
@@ -484,7 +485,8 @@ def _local_queue_resolution(
                 # independent of whether this request has a parent.
                 if len(visited | {module}) > budget.module_limit:
                     raise _fitness_owner.ArchitectureError('queue adapter module limit exceeded', code='limit')
-                _fitness_owner._queue_check_depth(budget, len(resolving) + 1, site='declaration', module=module, side=side, active=resolving)
+                _fitness_owner._queue_check_depth(budget, max(len(resolving) + 1, len(budget.frames)),
+                    site='declaration', module=module, side=side, active=resolving)
                 visited.add(module)
                 result = result._replace(source_modules=frozenset({module}), height=1, witness=(module,))
         except BaseException as error:
@@ -550,18 +552,34 @@ def _local_queue_resolution_impl(
         visited.add(module)
     if prefetched is not None and prefetched.state != "prefetched":
         return prefetched
-    if module in resolving:
-        return _fitness_owner._QueueAdapterResolution("unsupported", "cyclic_local_queue_adapter")
-    _fitness_owner._queue_check_depth(budget, len(resolving) + 1, site='active', module=module, side=side, active=resolving)
+    reentering = module in resolving
+    if reentering:
+        # Distinct exact members of a closed namespace are separate demands. A
+        # return into the same/overlapping member, wildcard, or unknown namespace
+        # still has no acyclic proof and must keep the original refusal.
+        previous = [frame.get('requested') for frame in budget.frames[:-1] if frame.get('module') == module]
+        if (not requested or not previous or any(not members or not requested.isdisjoint(members) for members in previous)
+                or prefetched is None or not prefetched.sources):
+            return _fitness_owner._QueueAdapterResolution("unsupported", "cyclic_local_queue_adapter")
+        source_path, value, _package = prefetched.sources[0]
+        _fitness_owner._budgeted_queue_tree(source_path, value, budget)
+        if not _fitness_owner._queue_source_preparation(source_path, value).namespace_closed:
+            return _fitness_owner._QueueAdapterResolution("unsupported", "cyclic_local_queue_adapter")
+        declared = frozenset(_fitness_owner._queue_normalized_source(source_path, value).declared_exports)
+        if not requested <= declared or any(not members <= declared for members in previous):
+            return _fitness_owner._QueueAdapterResolution("unsupported", "cyclic_local_queue_adapter")
+    active_depth = max(len(resolving), len(budget.frames) - 1)
+    _fitness_owner._queue_check_depth(budget, active_depth + 1, site='active', module=module, side=side, active=resolving)
     cached = cache.demands.get(demand_key)
     if cached is not None and not (cached.source_modules & resolving):
         if len(visited | cached.source_modules) > budget.module_limit:
             raise _fitness_owner.ArchitectureError('queue adapter module limit exceeded', code='limit')
-        _fitness_owner._queue_check_depth(budget, len(resolving) + cached.height, site='cached', module=module, side=side, active=resolving,
+        _fitness_owner._queue_check_depth(budget, active_depth + cached.height, site='cached', module=module, side=side, active=resolving,
                            cached=cached.witness, cached_height=cached.height, cached_modules=cached.source_modules)
         visited.update(cached.source_modules)
         return cached
-    resolving.add(module)
+    if not reentering:
+        resolving.add(module)
     try:
         sources = prefetched.sources if prefetched is not None else ()
         if not sources:
@@ -637,7 +655,8 @@ def _local_queue_resolution_impl(
             cache.demands[demand_key] = result
         return result
     finally:
-        resolving.remove(module)
+        if not reentering:
+            resolving.remove(module)
 
 
 def _queue_adapter_names(
