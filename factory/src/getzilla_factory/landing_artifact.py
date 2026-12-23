@@ -141,7 +141,10 @@ class ExactGitLandingArtifactSource:
         source = Path(source_repository)
         if not source.is_absolute() or "\x00" in str(source):
             raise LandingArtifactError("source_path")
-        self._source = source.resolve()
+        try:
+            self._source = source.resolve(strict=True)
+        except (OSError, RuntimeError) as exc:
+            raise LandingArtifactError("source_path") from exc
         git = shutil.which("git")
         upload_pack = shutil.which("git-upload-pack")
         if not git or not upload_pack:
