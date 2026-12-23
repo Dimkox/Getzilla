@@ -24,7 +24,7 @@ from getzilla_factory.landing_normalizer import (
     normalize_landing_text,
     decode_landing_draft,
 )
-from getzilla_factory.landing_provider import LandingNormalizationRequest
+from getzilla_factory.landing_provider import LandingNormalizationRequest, LandingProviderError
 
 
 NOW = datetime(2026, 9, 5, 12, 30, tzinfo=timezone.utc)
@@ -505,6 +505,26 @@ class UnsupportedMethodDocxTests(unittest.TestCase):
             raise AssertionError("an unsupported compression method did not raise LandingContractError") from None
         else:
             raise AssertionError("an unsupported compression method was accepted")
+
+
+
+class CodexResultExitCodeTests(unittest.TestCase):
+    def test_only_integer_zero_is_success(self):
+        from dataclasses import replace
+        from getzilla_factory.landing_provider import LandingProviderError
+        profile = unavailable_codex_landing_profile()
+        runner = RecordingExecutor()
+        normalizer = CodexLandingNormalizer(profile, runner, clock=lambda: NOW)
+        request = LandingNormalizationRequest(
+            source(b"valid text", kind="text", media_type="text/plain", job_id="exit-code"),
+            profile.profile_digest,
+        )
+        good = runner.run(None)
+        self.assertIsInstance(normalizer._decode_result(request, good), StaticLandingSpecV1)
+        for exit_code in (False, 0.0):
+            with self.subTest(exit_code=exit_code):
+                with self.assertRaisesRegex(LandingProviderError, "^executor_result$"):
+                    normalizer._decode_result(request, replace(good, exit_code=exit_code))
 
 
 if __name__ == "__main__":

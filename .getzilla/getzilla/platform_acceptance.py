@@ -14,6 +14,7 @@ from pathlib import Path
 from threading import Thread
 
 from . import fsx
+from .ci_inputs import MANIFEST
 from .platform_install import MAX_CELL_LOG_BYTES, MAX_COMMANDS, MAX_LOG_BYTES, load_contract, native_platform
 
 
@@ -140,6 +141,10 @@ def run_cell(source: Path, workspace: Path, *, cell_id: str, expected_head: str)
                        PYTHONDONTWRITEBYTECODE='1', GETZILLA_NONINTERACTIVE='1', GETZILLA_SKIP_AGENT='1',
                        GETZILLA_SKIP_WINGET='1', GETZILLA_EU_AI_ACT='0', GETZILLA_AGENT='qwen')
     started = time.monotonic()
+    # Only the clean candidate (not the historical installer) uses committed CI inputs.
+    candidate_environment = dict(environment)
+    if system in {'linux', 'windows'}:
+        candidate_environment['GETZILLA_CI_PIN_MANIFEST'] = str(source/MANIFEST)
 
     def command(argv, *, cwd=source, env=None, timeout=900):
         if len(record['commands']) >= MAX_COMMANDS:
@@ -167,7 +172,8 @@ def run_cell(source: Path, workspace: Path, *, cell_id: str, expected_head: str)
         return [home/'bin/getzilla', *args]
 
     def installer(script_source, home, project, ref, *, create):
-        settings = {**environment, 'GETZILLA_HOME': str(home), 'GETZILLA_REPO': mirror.as_uri(),
+        settings = {**(candidate_environment if script_source == source else environment),
+                    'GETZILLA_HOME': str(home), 'GETZILLA_REPO': mirror.as_uri(),
                     'GETZILLA_REF': ref}
         if script_source == source and os.environ.get('GETZILLA_GITHUB_METADATA_TOKEN'):
             settings['GETZILLA_GITHUB_METADATA_TOKEN'] = os.environ['GETZILLA_GITHUB_METADATA_TOKEN']
@@ -177,7 +183,7 @@ def run_cell(source: Path, workspace: Path, *, cell_id: str, expected_head: str)
         return command(argv, env=settings, timeout=1200)
 
     def observe(home, project, scenario, checks):
-        phase_env = {**environment, 'GETZILLA_HOME': str(home)}
+        phase_env = {**candidate_environment, 'GETZILLA_HOME': str(home)}
         checks['installed_head'] = text(['git', '-C', home, 'rev-parse', 'HEAD'])
         checks['cli_sha256'] = digest(home/'scripts/getzilla_cli.py')
         checks['managed_sha256'] = digest(project/'scripts/getzilla_doctor.py')
@@ -202,6 +208,8 @@ def run_cell(source: Path, workspace: Path, *, cell_id: str, expected_head: str)
         record['tree'] = text(['git', 'rev-parse', 'HEAD^{tree}'])
         if record['head'] != expected_head or text(['git', 'status', '--porcelain', '--untracked-files=normal']):
             raise ScenarioFailed('candidate checkout identity mismatch or dirty source')
+        if system in {'linux', 'windows'}:
+            candidate_environment['GETZILLA_CI_PIN_SHA256'] = digest(source/MANIFEST)
         stable = contract['previous_stable']
         if (text(['git', 'rev-parse', f'refs/tags/{stable["tag"]}']) != stable['tag_object']
                 or text(['git', 'rev-parse', f'refs/tags/{stable["tag"]}^{{commit}}']) != stable['commit']):
@@ -263,7 +271,7 @@ def run_cell(source: Path, workspace: Path, *, cell_id: str, expected_head: str)
                     checks['installer_exit'] = bootstrap_candidate(source, home, project, command, installer)['exit']
                     checks['update_exit'] = command(cli(home, 'update', '--no-self', '--no-tools',
                                                         '--baseline-release', stable['tag'], str(project)),
-                                                    cwd=project, env={**environment, 'GETZILLA_HOME': str(home)})['exit']
+                                                    cwd=project, env={**candidate_environment, 'GETZILLA_HOME': str(home)})['exit']
                     checks['user_preserved'] = digest(project/'user-file.txt') == user_before
                     checks['settings_preserved'] = digest(settings) == settings_before
                     if not checks['user_preserved'] or not checks['settings_preserved']:

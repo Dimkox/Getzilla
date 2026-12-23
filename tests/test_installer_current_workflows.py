@@ -16,6 +16,7 @@ BMAD_701 = ('v7.0.1', '2d4b685ca8aa79c9d660beddca9f018d74ebe9c7')
 BMAD_710 = ('v7.1.0', 'd3861524fe06d70d3acfe28e993b6671f50ee022')
 BMAD_720 = ('v7.2.0', 'c978bf8542c3f13f734dc70356266d40514c3a94')
 BMAD_721 = ('v7.2.1', '5b9138e610fb5f9d16e302b4be3f5f031f440864')
+BMAD_730 = ('v7.3.0', '8ab4695d53138a554fb473030fd11cfb47c6dafc')
 
 
 class CurrentWorkflowTests(unittest.TestCase):
@@ -120,7 +121,8 @@ class CurrentWorkflowTests(unittest.TestCase):
                             ('v7.0.0', BMAD_701[1]), ('v7.0.2', BMAD_701[1]),
                             ('v7.1.0', BMAD_701[1]), ('v7.0.1', BMAD_710[1]),
                             ('v7.1.0', '43f13e1fb9ac9b7207dcb3d4472b7df36e1c69d9'),
-                            ('v7.0.0', BMAD_710[1]), ('v7.2.0', BMAD_710[1]), ('v7.1.0', BMAD_720[1]), ('v7.1.0', 'f'*40)]:
+                            ('v7.0.0', BMAD_710[1]), ('v7.2.0', BMAD_710[1]), ('v7.1.0', BMAD_720[1]), ('v7.1.0', 'f'*40),
+                            ('v7.3.0', BMAD_721[1]), ('v7.2.1', BMAD_730[1]), ('v7.3.1', BMAD_730[1])]:
             with self.subTest(tag=tag), patch.object(self.module, '_source', side_effect=AssertionError):
                 home = self.home/(tag+'-'+commit)
                 home.mkdir()
@@ -139,6 +141,9 @@ class CurrentWorkflowTests(unittest.TestCase):
 
     def test_bmad_721_identity_selects_the_closed_adapter(self):
         self.check_bmad_identity(BMAD_721)
+
+    def test_bmad_730_identity_selects_the_closed_adapter(self):
+        self.check_bmad_identity(BMAD_730)
 
     def check_bmad_identity(self, pair):
         source, payload = {'LICENSE': b'fixture source'}, object()
@@ -236,6 +241,16 @@ class CurrentWorkflowTests(unittest.TestCase):
         }
         self.check_bmad_data_only(BMAD_721, 470, 3218024,
                                   'a9e29b7259383233329e0d091f7b8bf7b77d32bd463c4a46801cedb4c0c97fde', expected)
+
+    def test_pinned_bmad_730_publication_is_data_only(self):
+        expected = {
+            '.claude': 'df382c3116f814ceeda20692cbe83bea37dd1f884b6a9e7897c0c36fa68f8ed2',
+            '.qwen': '42dee66db0ae4bfa6ea93f09d6a0b3458fd4269a80f85b43b3ef989db5a52099',
+            '.grok': '5e2e094b3893721d15c838bd476a6b8bb81b0f557bf171823dfc6d3b2a1c9353',
+            '.agents': '2bbf40dc93c2f98eca5d75efdff28ae1323e56b134e65878c2669a32b97631cd',
+        }
+        self.check_bmad_data_only(BMAD_730, 459, 3300158,
+                                  '53883c29afb5cff9367eb5b10777f3bbf23edd77e0a5e0ce00cd3bd303e2796e', expected)
 
     def check_bmad_data_only(self, identity, count, byte_count, inventory, expected):
         fetch = self.pinned_bmad_source(*identity)
@@ -428,6 +443,9 @@ class CurrentWorkflowTests(unittest.TestCase):
 
     def test_pinned_bmad_721_every_selected_file_is_required_and_bound(self):
         self.check_bmad_selected_files_bound(BMAD_721)
+
+    def test_pinned_bmad_730_every_selected_file_is_required_and_bound(self):
+        self.check_bmad_selected_files_bound(BMAD_730)
 
     def check_bmad_selected_files_bound(self, binding):
         self.pinned_bmad_source(*binding)

@@ -337,5 +337,21 @@ class SourceRepositoryNulTests(unittest.TestCase):
             raise AssertionError("ExactGitLandingArtifactSource did not raise")
 
 
+class UnresolvedArtifactSourceTests(unittest.TestCase):
+    def test_missing_source_path_is_rejected_at_construction(self):
+        with tempfile.TemporaryDirectory() as directory:
+            self.assertIsInstance(ExactGitLandingArtifactSource(Path(directory)), ExactGitLandingArtifactSource)
+            with self.assertRaisesRegex(LandingArtifactError, "^source_path$"):
+                ExactGitLandingArtifactSource(Path(directory) / "missing")
+
+    @unittest.skipUnless(os.name == "posix", "POSIX symlink loop")
+    def test_symlink_loop_is_domain_error(self):
+        with tempfile.TemporaryDirectory() as directory:
+            loop = Path(directory) / "loop"
+            loop.symlink_to(loop)
+            with self.assertRaisesRegex(LandingArtifactError, "^source_path$"):
+                ExactGitLandingArtifactSource(loop)
+
+
 if __name__ == "__main__":
     unittest.main()
