@@ -199,6 +199,7 @@ class AutoMergeTest(unittest.TestCase):
             self.assert_refused("условие требует подтверждения владельца")
 
     def test_explicit_shared_account_still_requires_exact_later_owner_confirmation(self):
+        self.api.native_reviews = [self.native_review()]
         later = "2026-12-10T12:01:00+00:00"
         shared = {"GZ_AUTOMERGE_OWNER_ACCOUNT_ID": REVIEWER,
                   "GZ_AUTOMERGE_ALLOW_SHARED_ACCOUNT": "1"}
@@ -234,6 +235,46 @@ class AutoMergeTest(unittest.TestCase):
                 "updated_at": "2026-12-10T12:00:30Z",
                 "body": "<!-- codex-pull-request-review-summary -->\n<!-- codex-review-state:v1 "
                         + json.dumps(state) + " -->"}
+
+    def test_shared_account_opt_in_requires_independently_authenticated_exact_review(self):
+        later = "2026-12-10T12:01:00+00:00"
+        shared = {"GZ_AUTOMERGE_OWNER_ACCOUNT_ID": REVIEWER,
+                  "GZ_AUTOMERGE_ALLOW_SHARED_ACCOUNT": "1"}
+        for reviewer in ("Codex", "Grok", "Claude"):
+            with self.subTest(reviewer=reviewer), patch.dict(os.environ, shared):
+                self.api.reviews = [comment(f"Ревью {reviewer}, #1 на `{SHA}` — одобрено")]
+                self.api.confirmations = [comment(
+                    f"Подтверждаю слияние PR #1 на `{SHA}`.", REVIEWER, later)]
+                spoof = self.native_review()
+                spoof["user"]["id"] = 1
+                wrong_app = self.native_review()
+                wrong_app["performed_via_github_app"]["id"] = 1
+                malformed = self.native_review()
+                malformed["body"] += "\n<!-- codex-review-state:v1 {} -->"
+                for rows in ([], [spoof], [wrong_app], [malformed],
+                             [self.native_review(), self.native_review()],
+                             [self.native_review(("code_review", "commit_sha", OTHER))],
+                             [self.native_review(("code_review", "status", "pending"))],
+                             [self.native_review(("code_review", "has_unresolved_findings", True))],
+                             [self.native_review(("code_review", "has_any_findings", None))]):
+                    self.api.native_reviews = rows
+                    self.assert_refused("условие требует подтверждения владельца")
+                # An exact independent code review is evidence of independence,
+                # not a claim that the optional App security scan ran.
+                self.api.native_reviews = [self.native_review(
+                    ("code_review", "has_any_findings", True),
+                    ("security_review", "commit_sha", None),
+                    ("security_review", "status", None),
+                    ("security_review", "has_any_findings", None),
+                    ("security_review", "has_unresolved_findings", None))]
+                self.assertIn("сухой прогон слияние разрешено", self.main("--dry-run", "--pr", "1"))
+                self.api.native_reviews = [self.native_review(
+                    ("security_review", "has_unresolved_findings", True))]
+                self.assert_refused("условие требует подтверждения владельца")
+                self.api.native_reviews = [self.native_review()]
+                self.api.confirmations = [comment(
+                    f"Подтверждаю слияние PR #1 на `{SHA}`.", REVIEWER, "2026-12-10T12:00:10+00:00")]
+                self.assert_refused("условие требует подтверждения владельца")
 
     def test_same_jira_account_rejected_even_with_clean_native_reviews(self):
         self.api.confirmations = [comment(
