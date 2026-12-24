@@ -209,7 +209,7 @@ class NativeWriterChain(unittest.TestCase):
             return subprocess.run([sys.executable, "-W", "ignore", "-m", "getzilla_factory.cli", "--socket",
                                    self.environment["FACTORY_SOCKET_PATH"], "--token-file", str(self.operator_token),
                                    "health"], env=self.environment, capture_output=True).returncode == 0
-        return self.start(["-m", "getzilla_factory.server"], ready, **environment)
+        return self.start([str(PROJECT / "scripts/getzilla_product_publish.py"), "serve-native"], ready, **environment)
 
     def admit_root(self, host):
         """One product root under an observed M0 authority of the exact host commit, as in the product test."""
@@ -330,7 +330,7 @@ class NativeWriterChain(unittest.TestCase):
                    socket_path.exists)
         execution = {"FACTORY_EXECUTION_ENABLED": "true", "FACTORY_WORKER_PROFILE_FILE": str(native)}
         self.serve(**execution)
-        self.start(["-m", "getzilla_factory.cli", "run-worker"], finished, **execution,
+        self.start([str(PROJECT / "scripts/getzilla_product_publish.py"), "run-worker"], finished, **execution,
                    FACTORY_WORKER_ISOLATION="bubblewrap", FACTORY_WORKER_ID=OWNER,
                    FACTORY_WORKER_REPOSITORY=REPOSITORY, FACTORY_WORKER_RECOVERY_ACTOR=postgres.OPERATOR.actor_id,
                    FACTORY_WORKER_LEASE_SECONDS="60", FACTORY_WORKER_TOKEN_FILE=str(tokens["worker"]),
