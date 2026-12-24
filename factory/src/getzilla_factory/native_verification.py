@@ -76,11 +76,30 @@ class NativeBehaviorProbe:
 # the actual observation with the independent expected value outside bwrap.
 _OBSERVE = """
 import importlib, json, os, sys
-sys.path.insert(0, os.getcwd())
-function = getattr(importlib.import_module(sys.argv[1]), sys.argv[2])
-arguments = json.loads(sys.argv[3])
-value = function(*arguments)
-print(json.dumps({'value': value, 'arguments': arguments}, ensure_ascii=True, allow_nan=False, separators=(',', ':')))
+
+def observe():
+    # Capture the serializer and its relevant implementation before importing
+    # the candidate. A replaced serializer is a failed observation, never PASS.
+    dumps = json.dumps
+    loads = json.loads
+    encoder = json.JSONEncoder
+    encode = encoder.encode
+    iterencode = encoder.iterencode
+    c_encoder = json.encoder.c_make_encoder
+    py_encoder = json.encoder._make_iterencode
+    write = sys.stdout.write
+    arguments = loads(sys.argv[3])
+    sys.path.insert(0, os.getcwd())
+    function = getattr(importlib.import_module(sys.argv[1]), sys.argv[2])
+    value = function(*arguments)
+    if (json.dumps is not dumps or json.loads is not loads or json.JSONEncoder is not encoder
+            or encoder.encode is not encode or encoder.iterencode is not iterencode
+            or json.encoder.c_make_encoder is not c_encoder or json.encoder._make_iterencode is not py_encoder):
+        raise RuntimeError('native observation serializer changed')
+    write(dumps({'value': value, 'arguments': arguments}, ensure_ascii=True, allow_nan=False,
+                separators=(',', ':')) + '\\n')
+
+observe()
 """
 
 

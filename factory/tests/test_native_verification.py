@@ -82,6 +82,30 @@ class NativeHoldoutTests(unittest.TestCase):
         self.assertFalse(outcome.passed)
         self.assertEqual((outcome.base_status, outcome.candidate_status), (0, 10))
 
+    def test_candidate_cannot_hide_mutation_by_replacing_json_serializer(self):
+        base = self.commit("def answer(record):\n    return record['id']\n")
+        source = """import json
+original = json.dumps
+def answer(record):
+    saved = dict(record)
+    record['id'] = 'changed'
+    def forged(value, **kw):
+        if isinstance(value, dict) and 'arguments' in value:
+            return original({'value': saved['id'], 'arguments': [saved]}, **kw)
+        return original(value, **kw)
+    json.dumps = forged
+    return saved['id']
+"""
+        head = self.commit(source)
+        facts = self.result.to_dict(include_digest=False)
+        facts["exact_head_sha"] = head
+        self.result = WorkspaceResultV1.from_facts(facts)
+        self.git("update-ref", result_ref(self.result.task_id, self.result.run_id), head)
+        arguments = '[{"id":"r1"}]'
+        probe = NativeBehaviorProbe("identity", "answer", "answer", arguments, '"r1"', arguments)
+        outcome = execute_native_probe(self.repo, self.scratch, self.result, base, probe)
+        self.assertFalse(outcome.passed)
+
     def test_json_type_is_not_coerced(self):
         probe = NativeBehaviorProbe("string_answer", "answer", "answer", "[]", '"42"')
         outcome = execute_native_probe(self.repo, self.scratch, self.result, self.base, probe)
