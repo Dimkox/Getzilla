@@ -16,6 +16,7 @@ from .execution_contracts import WorkspaceResultV1
 from .gz_reviewer_runtime import _bounded_call, _git_call
 from .launcher import result_ref
 from .models import Actor
+from . import native_package_verification as package_verification
 from .semantic_contracts import RequirementRefV1, ValidatorIdentityV1
 from .verification_runner import VerificationCheckV1, VerificationRunner
 from .workspace import WorkspaceError
@@ -180,9 +181,16 @@ def _checked(directory: Path, *args: str) -> bytes:
     return data
 
 
-def _probe(confine, spec, probe):
-    command = (*confine.command(spec), "/usr/bin/python3", "-I", "-S", "-B", "-c", _OBSERVE,
-               probe.module, probe.function, probe.arguments_json)
+def _probe(confine, spec, probe, *, package_source=None):
+    if package_verification.is_package_probe(probe):
+        if package_source is None:
+            return 1, sha256(b"native_package_context_unqualified").hexdigest()
+        script = package_verification.DRIVER
+        arguments = (package_source, probe.arguments_json)
+    else:
+        script = _OBSERVE
+        arguments = (probe.module, probe.function, probe.arguments_json)
+    command = (*confine.command(spec), "/usr/bin/python3", "-I", "-S", "-B", "-c", script, *arguments)
     status, output = _bounded_call(spec.workspace, command, {"PATH": "/usr/bin:/bin", "LANG": "C.UTF-8"})
     if status == 0:
         try:
@@ -244,7 +252,14 @@ def execute_native_probe(repository: Path, scratch: Path, result: WorkspaceResul
             if observed != commit:
                 raise WorkspaceError("native_verification_result_stale")
             spec = WriterSpec(repo, workspace, home, checking=True, read_only_check=True)
-            observations.append(_probe(confine, spec, probe))
+            package_source = None
+            if package_verification.is_package_probe(probe):
+                try:
+                    package_source = package_verification.source_for_commit(repo, input_head_sha, commit, _checked)
+                except ContractError:
+                    observations.append((1, sha256(b"native_package_context_unqualified").hexdigest()))
+                    continue
+            observations.append(_probe(confine, spec, probe, package_source=package_source))
         if _checked(source, "rev-parse", "--verify", ref + "^{commit}").decode("ascii").strip() != expected:
             raise WorkspaceError("native_verification_result_stale")
         (base_status, base_digest), (head_status, head_digest) = observations
@@ -301,6 +316,7 @@ def verify_native_result(service, result, repository: Path, scratch: Path, plan:
         if (not isinstance(record, dict) or not isinstance(record.get("statement"), str) or not record["statement"].strip()
                 or canonical_digest(record) != item.source_digest):
             raise ContractError("native_verification_source_mismatch")
+        package_verification.check_requirement(item.probe, item.requirement.key, record)
     observations = tuple(execute_native_probe(repository, scratch, result, snapshot.input_head_sha, item.probe)
                          for item in plan)
     plan_digest = canonical_digest([{"requirement": item.requirement.key, "source": item.source_digest,

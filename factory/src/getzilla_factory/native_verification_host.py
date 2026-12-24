@@ -11,6 +11,7 @@ import stat
 from .contracts import ContractError, HEX40, HEX64, canonical_digest
 from .execution_contracts import WorkspaceResultV1
 from .models import Actor
+from .native_package_verification import DRIVER, check_requirement
 from .native_install import _read, _verify_directory
 from .native_verification import (
     NativeBehaviorProbe, NativeProbeBinding, _OBSERVE, _canonical_json, _strict_json, verify_native_result,
@@ -22,7 +23,8 @@ from .store import (
     PostgresSemanticCoordinatorStore, PostgresSemanticValidatorStore,
 )
 
-DEFINITION_DIGEST = sha256(_OBSERVE.encode()).hexdigest()
+DEFINITION_DIGEST = canonical_digest({"pure_observer": sha256(_OBSERVE.encode()).hexdigest(),
+                                      "qualified_package_observer": sha256(DRIVER.encode()).hexdigest()})
 NO_MODEL_DIGEST = canonical_digest({'native_verification': 'deterministic-no-model-v1'})
 INVALID = 'native_verification_qualification_invalid'
 
@@ -145,6 +147,8 @@ def compile_qualified_native_plan(service, result, holdout_path, holdout_digest,
     if (set(source) != {item.requirement.key for item in bindings}
             or any(canonical_digest(source[item.requirement.key]) != item.source_digest for item in bindings)):
         raise ContractError('native_verification_source_mismatch')
+    for binding in bindings:
+        check_requirement(binding.probe, binding.requirement.key, source[binding.requirement.key])
     return CompiledNativePlan(raw, sha256(raw).hexdigest())
 
 
