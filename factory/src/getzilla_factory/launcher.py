@@ -29,7 +29,8 @@ import httpx
 
 from .adapters import AdapterConformance, AdapterRegistry, TrustedExecutionProfile
 from .contracts import canonical_digest
-from .execution_contracts import ExecutionSelectionV1, TaskPacketV1
+from .execution_contracts import (ExecutionContractError, ExecutionSelectionV1, NATIVE_WRITER_TEMPLATE_DIGEST,
+                                  TaskPacketV1, native_model_window_is_exact, native_writer_scope)
 from .local_writer import LocalWriter, WriterStop, local_result_envelope
 from .model_writer import ModelProxyLock, ModelWriterError, ModelWriterProfile, local_model_writer
 from . import packet_client, packet_scope
@@ -48,7 +49,7 @@ from .workspace import (
     WorkspaceReleaseOutcome,
 )
 from .worker import WorkerProcess, compose_worker_from_environment
-from .workflow import NATIVE_WRITER_TEMPLATE_DIGEST, WorkflowRejected, native_model_window_is_exact, native_writer_scope
+from .workflow import WorkflowRejected
 from .writer_confine import BubblewrapConfine, WriterConfine
 from .writer_port import WriterPort
 
@@ -717,7 +718,7 @@ class LocalWriterDispatch:
                         or scope.digest != packet.authority.prompt_template_digest or scope.green not in self.profile.checks):
                     raise WorkflowRejected('native-writer-scope-mismatch')
                 native_prompt = scope.prompt
-            except (WorkflowRejected, StoreError, KeyError, TypeError, AttributeError) as exc:
+            except (ExecutionContractError, WorkflowRejected, StoreError, KeyError, TypeError, AttributeError) as exc:
                 self._release_run_failed(lease, FailureClass.VALIDATION, 'native-writer-scope-mismatch')
                 raise LauncherError('native-writer-scope-mismatch') from exc
         model = self.profile.model

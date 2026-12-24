@@ -3,7 +3,7 @@ import copy
 import hashlib
 import unittest
 from unittest.mock import Mock
-from getzilla_factory import workflow
+from getzilla_factory import workflow, execution_contracts as native_scope
 
 KEY = 'retention'
 TASK = '00000000-0000-0000-0000-000000000001'
@@ -23,7 +23,7 @@ def context():
 
 
 def bind(value, paths=('src',)):
-    return workflow.native_writer_scope(value, TASK, KEY, BASE, HEAD, ('AC-001',), paths)
+    return native_scope.native_writer_scope(value, TASK, KEY, BASE, HEAD, ('AC-001',), paths)
 
 
 class NativeWriterScopeTests(unittest.TestCase):
@@ -50,14 +50,14 @@ class NativeWriterScopeTests(unittest.TestCase):
                     c['factory_bindings'][KEY] = 'other-task'
                 if change == 'criterion':
                     c['graph']['tasks'][0]['covers'] = ['AC-002']
-                with self.assertRaises(workflow.WorkflowRejected):
+                with self.assertRaises(native_scope.ExecutionContractError):
                     bind(c)
-        with self.assertRaises(workflow.WorkflowRejected):
+        with self.assertRaises(native_scope.ExecutionContractError):
             bind(context(), ())
         for invalid in ('src/../other.py', 'src/.env', 'src\\other.py', 'src/../src/retention.py'):
             c = context()
             c['graph']['tasks'][0]['files'] = [invalid]
-            with self.subTest(path=invalid), self.assertRaises(workflow.WorkflowRejected):
+            with self.subTest(path=invalid), self.assertRaises(native_scope.ExecutionContractError):
                 bind(c)
 
     def test_changed_text_changes_digest_and_duplicate_binding_refuses(self):
@@ -66,7 +66,7 @@ class NativeWriterScopeTests(unittest.TestCase):
         c['requirements']['AC-001']['statement'] = 'Eight days'
         self.assertNotEqual(scope.digest, bind(c).digest)
         c['factory_bindings']['other'] = TASK
-        with self.assertRaises(workflow.WorkflowRejected):
+        with self.assertRaises(native_scope.ExecutionContractError):
             bind(c)
 
 
@@ -84,7 +84,7 @@ class NativeClaimBindingTests(unittest.TestCase):
         store.workflow_boundary = object.__new__(workflow.NativeWorkflowBoundary)
         profile = selection()
         profile['capability_policy']['allowed_paths'] = ['src']
-        profile['prompt_template_digest'] = workflow.NATIVE_WRITER_TEMPLATE_DIGEST
+        profile['prompt_template_digest'] = native_scope.NATIVE_WRITER_TEMPLATE_DIGEST
         service = FactoryService(store, execution_registry=trusted_registry(profile))
         candidate = workflow.WorkflowCandidate(KEY, TASK, '5' * 64)
         grant = service.claim_execution(owner=WORKER.actor_id, role=RunRole.WRITER,
@@ -104,7 +104,7 @@ class NativeClaimBindingTests(unittest.TestCase):
 
         store = FakeExecutionStore()
         profile = selection()
-        profile['prompt_template_digest'] = workflow.NATIVE_WRITER_TEMPLATE_DIGEST
+        profile['prompt_template_digest'] = native_scope.NATIVE_WRITER_TEMPLATE_DIGEST
         service = FactoryService(store, execution_registry=trusted_registry(profile))
         with self.assertRaisesRegex(ExecutionContractError, 'native_writer_workflow_required'):
             service.claim_execution(owner=WORKER.actor_id, role=RunRole.WRITER, repositories=('owner/repository',),
@@ -115,9 +115,61 @@ class NativeClaimBindingTests(unittest.TestCase):
 class NativeObservedModelTests(unittest.TestCase):
     def test_native_usage_requires_complete_exact_free_response_model(self):
         exact = {'complete': True, 'status': 200, 'model': 'vendor/example:free'}
-        self.assertTrue(workflow.native_model_window_is_exact([exact], 'vendor/example:free'))
+        self.assertTrue(native_scope.native_model_window_is_exact([exact], 'vendor/example:free'))
         for record in ({**exact, 'model': 'vendor/paid'}, {**exact, 'model': 'vendor/other:free'},
                        {**exact, 'status': 502}, {**exact, 'complete': False}, {'complete': True, 'status': 200}):
             with self.subTest(record=record):
-                self.assertFalse(workflow.native_model_window_is_exact([exact, record], 'vendor/example:free'))
-        self.assertFalse(workflow.native_model_window_is_exact([], 'vendor/example:free'))
+                self.assertFalse(native_scope.native_model_window_is_exact([exact, record], 'vendor/example:free'))
+        self.assertFalse(native_scope.native_model_window_is_exact([], 'vendor/example:free'))
+
+
+from factory.tests.test_launcher import DispatchFixture, EXECUTION, PACKET, FakeWriter
+from dataclasses import replace
+from unittest.mock import patch
+from getzilla_factory.execution_contracts import TaskPacketV1
+
+
+class NativeDispatchBindingTests(DispatchFixture, unittest.TestCase):
+    def native_context_and_profile(self):
+        from getzilla_factory.execution_contracts import NATIVE_WRITER_TEMPLATE_DIGEST, native_writer_scope
+
+        c = context()
+        c['factory_bindings'][KEY] = PACKET.task_id
+        c['base_sha'][KEY] = PACKET.authority.exact_base_sha
+        c['head_sha'] = PACKET.authority.exact_head_sha
+        node = c['graph']['tasks'][0]
+        node['files'] = ['factory/src/main.py']
+        node['covers'] = list(PACKET.acceptance_ids)
+        node['red'] = node['green'] = list(self.profile.checks[0])
+        profile = replace(self.profile, selection=replace(self.profile.selection,
+            prompt_template_digest=NATIVE_WRITER_TEMPLATE_DIGEST))
+        scope = native_writer_scope(c, PACKET.task_id, KEY, PACKET.authority.exact_base_sha,
+            PACKET.authority.exact_head_sha, PACKET.acceptance_ids, profile.selection.capability_policy.allowed_paths)
+        self.service.workflow_context.return_value = c
+        return profile, scope
+
+    def test_native_scope_mismatch_refuses_before_writer_or_model(self):
+        profile, _ = self.native_context_and_profile()
+        port = Mock()
+        dispatch = self.dispatch(profile=profile, writer_port=port)
+        dispatch(EXECUTION, PACKET, self.renew)
+        self.assertIn('native-writer-scope-mismatch', dispatch.last_error)
+        port.assert_not_called()
+        self.admit.assert_not_called()
+        self.service.advance_execution.assert_not_called()
+        self.service.release.assert_called_once()
+
+    def test_native_dispatch_uses_bound_node_prompt_not_static_profile(self):
+        profile, scope = self.native_context_and_profile()
+        data = PACKET.to_dict(include_digest=False)
+        data['capability_policy']['allowed_paths'] = list(scope.files)
+        data['authority']['prompt_template_digest'] = scope.digest
+        packet = TaskPacketV1.from_dict(data)
+        execution = replace(EXECUTION, packet_digest=packet.packet_digest)
+        writer = FakeWriter(profile.repository_root, profile.runtime_root, (), ())
+        with patch.object(writer, 'run', wraps=writer.run) as called:
+            dispatch = self.dispatch(profile=profile, writer_port=lambda *_: writer)
+            dispatch(execution, packet, self.renew)
+        self.assertIsNone(dispatch.last_error)
+        self.assertEqual(called.call_args.args[1], scope.prompt)
+        self.assertNotEqual(called.call_args.args[1], profile.prompt)

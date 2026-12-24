@@ -13,6 +13,8 @@ from .execution_contracts import (
     RunManifestV1,
     TaskPacketV1,
     WorkspaceResultV1,
+    NATIVE_WRITER_TEMPLATE_DIGEST,
+    native_writer_scope,
 )
 from .models import Actor, ExecutionGrant, ExecutionStage, FailureClass, LeaseGrant, RunRole, TaskStatus
 from .protocol import CanonicalEvent, PROTOCOL_VERSION
@@ -646,7 +648,7 @@ class FactoryService:
         selected = self.execution_registry.resolve(selected, role=role.value)
         from . import packet_client, packet_scope
         packet_writer = selected.provider.adapter_id == packet_client.CLIENT
-        from .workflow import NativeWorkflowBoundary, NATIVE_WRITER_TEMPLATE_DIGEST, native_writer_scope
+        from .workflow import NativeWorkflowBoundary
         native_writer = selected.prompt_template_digest == NATIVE_WRITER_TEMPLATE_DIGEST
         if native_writer and (packet_writer or role is not RunRole.WRITER or workflow_candidate is None
                               or type(getattr(self.store, "workflow_boundary", None)) is not NativeWorkflowBoundary):
