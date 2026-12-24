@@ -1581,3 +1581,9 @@
 2026-12-24T04:44:32Z coordinate 0 #418 Grok reviews1177 then bind verifier to native worker startup
 2026-12-24T04:45:00Z preflight 0 #563 native client+install+RED composition GREEN105; Jira258/12749
 2026-12-24T04:47:51Z verdict APPROVE PR#1177 6f38a8b0f8bacdf62a15db6c6d5a182529adb669 Grok; Jira265/12750
+2026-12-24T05:00:00Z ci 0 PR#1175 exact e0e9ba2f Linux Windows live-acceptance PASS; Jira265/12751
+2026-12-24T05:00:00Z ci 0 PR#1176 exact 3e52a203 Linux Windows live-acceptance PASS; Jira265/12751
+2026-12-24T05:01:00Z ci_retry 0 PR#1177 ZIP fixture flake reproduced main+head; retry1 shard2 159202077053
+2026-12-24T05:02:18Z verify 0 PR#1178 fixture exact original archive RED1 GREEN6 FIT pass; Jira265/12752
+2026-12-24T05:02:18Z review 0 PR#1178 c8003b6c6511df33791a6af4ce45d141fb5f703f
+2026-12-24T04:50:27Z intake 0 #1171 submitted7 skipped7 rejected0; rate_limited retry05:45:43; Jira258/12753
