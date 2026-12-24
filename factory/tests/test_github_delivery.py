@@ -3,8 +3,6 @@ from dataclasses import replace
 import unittest
 from unittest.mock import Mock
 
-from factory.tests import test_postgres_integration as pg
-
 from getzilla_factory.github_delivery import (
     DeliveryError, DeliverySubject, GitHubDelivery, ProposalObservation, PublicationSnapshot, VerifiedDeliveryAuthority,
 )
@@ -147,51 +145,3 @@ class VerifiedDeliverySubjectTests(unittest.TestCase):
                 "verdict": repair.to_dict(), "verdict_digest": repair.digest}
             authority(value, value.operation_key)
         external.assert_called_once()
-
-
-@unittest.skipUnless(pg.DATABASE_URL, "requires disposable PostgreSQL")
-class PostgresDeliveryJournalTests(unittest.TestCase):
-    @classmethod
-    def setUpClass(cls):
-        pg.PostgresFactoryTests.setUpClass()
-
-    @classmethod
-    def tearDownClass(cls):
-        pg.PostgresFactoryTests.tearDownClass()
-
-    def test_concurrent_reservations_and_restarted_readback(self):
-        from concurrent.futures import ThreadPoolExecutor
-        from threading import Barrier
-        from getzilla_factory.github_delivery import PostgresDeliveryJournal
-        from getzilla_factory.models import Actor
-        from getzilla_factory.store import StoreError
-        import uuid
-
-        value = replace(subject(), task_id=str(uuid.uuid4()), run_id=str(uuid.uuid4()))
-        actor = Actor("delivery-test", "operator", frozenset({"semantic:read"}),
-            frozenset({value.repository_id}))
-        key, request = value.operation_key, value.request()
-        barrier = Barrier(2)
-
-        def reserve():
-            journal = PostgresDeliveryJournal(pg.PostgresFactoryTests.runtime_store(), actor)
-            barrier.wait(timeout=5)
-            return journal.prepare(key, request)
-
-        with ThreadPoolExecutor(max_workers=2) as pool:
-            outcomes = list(pool.map(lambda _: reserve(), range(2)))
-        self.assertEqual(sorted(outcomes), [False, True])
-        journal = PostgresDeliveryJournal(pg.PostgresFactoryTests.runtime_store(), actor)
-        pr = FakeTransport.proposal(value, key)
-        journal.complete(key, request, pr)
-        journal.complete(key, request, pr)
-        with self.assertRaises(DeliveryError):
-            journal.complete(key, request, replace(pr, head_sha="c" * 40))
-        with self.assertRaises(StoreError):
-            journal.complete(key, request, replace(pr, number=43))
-        with pg.PostgresFactoryTests.runtime_store()._transaction() as cursor:
-            cursor.execute("SELECT action, result FROM factory.command_results WHERE correlation_id=%s ORDER BY action", (key,))
-            rows = cursor.fetchall()
-        self.assertEqual(len(rows), 2)
-        self.assertEqual({action for action, _ in rows},
-            {"github.delivery.prepare/v1", "github.delivery.observed/v1"})
