@@ -1612,3 +1612,4 @@
 2026-12-24T05:55:12Z intake 0 #1171 submitted7 skipped7 rejected0; rate_limited retry06:50:29; Jira258/12771
 2026-12-24T06:00:00Z check hold #1100–1102 both executors contributed; no independent verdict; Jira258/12772
 2026-12-24T06:03:00Z verify 0 PR#1170 independent confined holdout RED2/GREEN + valid controls; Jira266/12774
+2026-12-24T06:06:00Z ci 0 PR#1180 OLD f628e295 Linux/Windows PASS; review changes stand; Jira265/12775
