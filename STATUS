@@ -1828,3 +1828,4 @@
 2026-12-24T17:28:43Z fix 0 PR#1195 a867d423 undeclared_source ownership FIT/drift pass
 2026-12-24T17:28:43Z review 0 PR#1195 a867d423a8832b8a2f5dcc950210eb4c819c6027
 2026-12-24T17:33:04Z t09_transport 0 PR#1197 90932593 read-only GitHub PASS stacked draft
+2026-12-24T17:37:52Z review_result INCONCLUSIVE PR#1195 a867d423a8832b8a2f5dcc950210eb4c819c6027 Linux running; Windows green, first T09 slice
