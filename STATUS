@@ -1830,3 +1830,5 @@
 2026-12-24T17:33:04Z t09_transport 0 PR#1197 90932593 read-only GitHub PASS stacked draft
 2026-12-24T17:37:52Z review_result INCONCLUSIVE PR#1195 a867d423a8832b8a2f5dcc950210eb4c819c6027 Linux running; Windows green, first T09 slice
 2026-12-24T17:42:02Z t09_branch 0 PR#1198 25a4ebfa PG23/23 local Git; stacked draft
+2026-12-24T17:52:31Z fix 0 PR#1195 2e579254 installed1893/1893 skips278 qualified; PG9/9
+2026-12-24T17:52:31Z review 0 PR#1195 2e57925408ade2ddb50e3082a492e7691235b0b4
