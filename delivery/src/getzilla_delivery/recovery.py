@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from dataclasses import fields
+from dataclasses import dataclass, fields
 from datetime import UTC, datetime
 
 from .contracts import (
@@ -11,6 +11,8 @@ from .contracts import (
     DeliveryPromotionV1,
     RecoveryDecisionV1,
     SignedArtifactRefV1,
+    _digest,
+    _identifier,
     canonical_digest,
 )
 from .m8_boundary import m8_gate_reasons
@@ -240,3 +242,122 @@ def choose_recovery(
     raise RecoverySelectionError(
         "recovery", "no plan-authorized narrowing action is valid for this state"
     )
+
+
+@dataclass(frozen=True, slots=True)
+class DataObservationV1:
+    """Independent target observation shape, not an authenticated host assertion."""
+
+    repository_id: str
+    environment: str
+    environment_set_digest: str
+    target_digest: str
+    database_digest: str
+    artifact_digest: str
+    schema_digest: str
+    generation: int
+    data_digest: str
+    snapshot_digest: str
+    observed_at: str
+
+    def __post_init__(self):
+        _identifier(self.repository_id, "repository_id")
+        if self.environment not in ("preview", "staging", "bounded_canary"):
+            raise ContractError("environment", "nonproduction only")
+        for field in ("environment_set_digest", "target_digest", "database_digest",
+                      "artifact_digest", "schema_digest", "data_digest", "snapshot_digest"):
+            _digest(getattr(self, field), field)
+        if type(self.generation) is not int or not 0 <= self.generation < 2**63:
+            raise ContractError("generation", "must be a nonnegative 63-bit integer")
+        _parse_time(self.observed_at, "observed_at")
+
+
+@dataclass(frozen=True, slots=True)
+class BackupObservationV1:
+    """Snapshot-bound backup plus readback from a distinct restored database."""
+
+    baseline: DataObservationV1
+    archive_digest: str
+    restored: DataObservationV1
+    restored_archive_digest: str
+
+    def __post_init__(self):
+        if type(self.baseline) is not DataObservationV1 or type(self.restored) is not DataObservationV1:
+            raise ContractError("backup", "typed baseline and restore observations required")
+        _digest(self.archive_digest, "archive_digest")
+        _digest(self.restored_archive_digest, "restored_archive_digest")
+
+
+@dataclass(frozen=True, slots=True)
+class RecoveryPlanV2:
+    """Disabled evidence planner output. No disposition authorizes any mutation."""
+
+    recovery: RecoveryDecisionV1
+    current_digest: str | None
+    backup_digest: str | None
+    disposition: str
+
+
+def _data_scope(value):
+    return value.repository_id, value.environment, value.environment_set_digest, value.target_digest
+
+
+def _data_values(value):
+    return value.schema_digest, value.generation, value.data_digest
+
+
+def plan_data_recovery(
+    promotion: DeliveryPromotionV1,
+    failed_decision: DeliveryDecisionV1,
+    decision_time: str,
+    *,
+    current: DataObservationV1 | None,
+    backup: BackupObservationV1 | None,
+) -> RecoveryPlanV2:
+    """Screen a V1 restoration proposal against candidate data evidence.
+
+    Intentionally not wired to an execution path: until T12 supplies a trusted
+    fenced host adapter, these immutable shapes prove no authenticity,
+    generation completeness, artifact/schema compatibility or restore authority.
+    Even matching data requires further review and a fresh fenced observation.
+    """
+    recovery = choose_recovery(promotion, failed_decision, decision_time)
+    valid_current = type(current) is DataObservationV1
+    valid_backup = type(backup) is BackupObservationV1
+
+    def result(disposition):
+        return RecoveryPlanV2(
+            recovery, canonical_digest(current) if valid_current else None,
+            canonical_digest(backup) if valid_backup else None, disposition,
+        )
+
+    if recovery.action != "restore_previous" or not valid_current or not valid_backup:
+        return result("blocked")
+    baseline, restored = backup.baseline, backup.restored
+    at = _parse_time(decision_time, "decision_time")
+    observed = _parse_time(current.observed_at, "current.observed_at")
+    # Reject future, stale and pre-failure live observations. This local review
+    # window is not a substitute for atomic host-side exclusive fencing.
+    if not 0 <= (at - observed).total_seconds() <= 60:
+        return result("blocked")
+    if observed < _parse_time(failed_decision.evaluation_time, "evaluation_time"):
+        return result("blocked")
+    copied = _parse_time(baseline.observed_at, "baseline.observed_at")
+    checked = _parse_time(restored.observed_at, "restored.observed_at")
+    if (not copied <= checked <= observed or
+            _data_scope(current)[:3] != (promotion.repository_id, failed_decision.environment,
+                                        promotion.environment_set_digest) or
+            _data_scope(current) != _data_scope(baseline) or
+            _data_scope(baseline) != _data_scope(restored) or
+            current.artifact_digest != promotion.artifact.artifact_digest or
+            baseline.artifact_digest != recovery.restore_artifact_digest or
+            restored.artifact_digest != baseline.artifact_digest or
+            current.database_digest != baseline.database_digest or
+            restored.database_digest == baseline.database_digest or
+            backup.archive_digest != backup.restored_archive_digest or
+            _data_values(baseline) != _data_values(restored) or
+            baseline.generation > current.generation):
+        return result("blocked")
+    if _data_values(current) != _data_values(baseline):
+        return result("forward_required")
+    return result("restore_review_required")
