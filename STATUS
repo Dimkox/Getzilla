@@ -1587,3 +1587,4 @@
 2026-12-24T05:02:18Z verify 0 PR#1178 fixture exact original archive RED1 GREEN6 FIT pass; Jira265/12752
 2026-12-24T05:02:18Z review 0 PR#1178 c8003b6c6511df33791a6af4ce45d141fb5f703f
 2026-12-24T04:50:27Z intake 0 #1171 submitted7 skipped7 rejected0; rate_limited retry05:45:43; Jira258/12753
+2026-12-24T05:08:42Z review 0 PR#1179 4b6fd65be4f61138eb0263ef607165cce3fd708b native startup binding: RED6 GREEN9 FIT pass (risk red inherited from #1175); PG17/bwrap GREEN2 RED3; Jira265/12754
