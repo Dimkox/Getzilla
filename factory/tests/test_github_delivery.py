@@ -147,6 +147,9 @@ class VerifiedDeliverySubjectTests(unittest.TestCase):
                 "verdict": repair.to_dict(), "verdict_digest": repair.digest}
             authority(value, value.operation_key)
         external.assert_called_once()
+        f.service.get_semantic_verdict.return_value = {"verdict": verdict.to_dict(), "verdict_digest": verdict.digest}
+        self.assertTrue(authority(value, value.branch_operation_key))
+        self.assertEqual(external.call_args.args, (value, value.branch_operation_key))
 
 
 @unittest.skipUnless(pg.DATABASE_URL, "requires disposable PostgreSQL")
@@ -195,3 +198,30 @@ class PostgresDeliveryJournalTests(unittest.TestCase):
         self.assertEqual(len(rows), 2)
         self.assertEqual({action for action, _ in rows},
             {"github.delivery.prepare/v1", "github.delivery.observed/v1"})
+
+
+    def test_branch_and_proposal_have_distinct_immutable_effects(self):
+        from getzilla_factory.github_delivery import BranchObservation, PostgresDeliveryJournal
+        from getzilla_factory.models import Actor
+        import uuid
+
+        value = replace(subject(), task_id=str(uuid.uuid4()), run_id=str(uuid.uuid4()))
+        actor = Actor("delivery-test", "operator", frozenset({"semantic:read"}),
+            frozenset({value.repository_id}))
+        journal = PostgresDeliveryJournal(pg.PostgresFactoryTests.runtime_store(), actor)
+        branch_key, branch_request = value.branch_operation_key, value.branch_request()
+        self.assertNotEqual(branch_key, value.operation_key)
+        self.assertTrue(journal.prepare(branch_key, branch_request))
+        ref = BranchObservation(value.repository_id, value.base_ref, value.base_sha, value.head_ref, value.head_sha)
+        journal.complete(branch_key, branch_request, ref)
+        journal.complete(branch_key, branch_request, ref)
+        self.assertFalse(journal.prepare(branch_key, branch_request))
+        with self.assertRaises(DeliveryError):
+            journal.complete(branch_key, branch_request, replace(ref, head_sha="c" * 40))
+        self.assertTrue(journal.prepare(value.operation_key, value.request()))
+        journal.complete(value.operation_key, value.request(), FakeTransport.proposal(value, value.operation_key))
+        with pg.PostgresFactoryTests.runtime_store()._transaction() as cursor:
+            cursor.execute("SELECT correlation_id, result->>'state' FROM factory.command_results WHERE correlation_id IN (%s,%s)", (branch_key, value.operation_key))
+            rows = set(cursor.fetchall())
+        self.assertEqual(rows, {(branch_key, "prepared"), (branch_key, "branch_observed"),
+            (value.operation_key, "prepared"), (value.operation_key, "proposal_observed")})

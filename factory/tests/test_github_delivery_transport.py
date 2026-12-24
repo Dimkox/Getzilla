@@ -2,6 +2,7 @@
 from dataclasses import replace
 from hashlib import sha256
 import json
+import os
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
@@ -43,7 +44,7 @@ class GhTransportTests(unittest.TestCase):
         temp = TemporaryDirectory()
         self.addCleanup(temp.cleanup)
         self.root = Path(temp.name)
-        self.gh = self.root / "gh"
+        self.gh = self.root / ("gh.exe" if os.name == "nt" else "gh")
         self.gh.write_bytes(b"test-pinned-gh")
         self.gh.chmod(0o700)
         self.value = subject()

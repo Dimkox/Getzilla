@@ -60,6 +60,13 @@ class DeliverySubject:
     def request(self):
         return {"contract": "factory.github.proposal-create/v1", "subject": asdict(self)}
 
+    @property
+    def branch_operation_key(self):
+        return canonical_digest(self.branch_request())
+
+    def branch_request(self):
+        return {"contract": "factory.github.branch-push/v1", "subject": asdict(self)}
+
     @classmethod
     def from_verified(cls, service, result, subject_digest, *, base_ref, actor):
         if (not isinstance(result, WorkspaceResultV1) or not isinstance(actor, Actor)
@@ -93,7 +100,7 @@ class VerifiedDeliveryAuthority:
     def __call__(self, subject, operation_key):
         current = DeliverySubject.from_verified(self.service, self.result, subject.subject_digest,
             base_ref=subject.base_ref, actor=self.actor)
-        if current != subject or operation_key != subject.operation_key:
+        if current != subject or operation_key not in (subject.operation_key, subject.branch_operation_key):
             raise DeliveryError("delivery_subject_stale")
         return self.external_grant(subject, operation_key) is True
 
@@ -109,6 +116,15 @@ class ProposalObservation:
     operation_key: str
     state: str
     draft: bool
+
+
+@dataclass(frozen=True)
+class BranchObservation:
+    repository_id: str
+    base_ref: str
+    base_sha: str
+    head_ref: str
+    head_sha: str
 
 
 @dataclass(frozen=True)
@@ -150,10 +166,15 @@ class PostgresDeliveryJournal:
         if not isinstance(request, dict) or set(request) != {"contract", "subject"}:
             raise DeliveryError("delivery_request_invalid")
         subject = DeliverySubject(**request["subject"])
-        if (request != subject.request() or key != subject.operation_key
-                or subject.repository_id not in self.actor.repositories):
+        if request == subject.request() and key == subject.operation_key:
+            kind = "proposal"
+        elif request == subject.branch_request() and key == subject.branch_operation_key:
+            kind = "branch"
+        else:
             raise DeliveryError("delivery_request_invalid")
-        return subject
+        if subject.repository_id not in self.actor.repositories:
+            raise DeliveryError("delivery_request_invalid")
+        return subject, kind
 
     def prepare(self, key, request):
         self._validate(key, request)
@@ -167,8 +188,10 @@ class PostgresDeliveryJournal:
             return True
 
     def complete(self, key, request, observation):
-        subject = self._validate(key, request)
-        if not _exact_proposal(subject, observation):
+        subject, kind = self._validate(key, request)
+        exact_branch = BranchObservation(subject.repository_id, subject.base_ref, subject.base_sha,
+            subject.head_ref, subject.head_sha)
+        if not (_exact_proposal(subject, observation) if kind == "proposal" else observation == exact_branch):
             raise DeliveryError("delivery_observation_invalid")
         done_key = canonical_digest({"contract": "github.delivery.observed/v1", "operation_key": key})
         data = {"request": request, "observation": asdict(observation)}
@@ -181,7 +204,7 @@ class PostgresDeliveryJournal:
                 cursor, done_key, self.actor, "github.delivery.observed/v1", data)
             if not replay:
                 self.store._record_command(cursor, done_key, self.actor, "github.delivery.observed/v1",
-                    digest, key, {"state": "proposal_observed", "observation": asdict(observation)})
+                    digest, key, {"state": kind + "_observed", "observation": asdict(observation)})
 
 
 class GitHubDelivery:
@@ -256,4 +279,71 @@ class GitHubDelivery:
         after, proposal = observe()
         if proposal is not None:
             self.journal.complete(key, request, proposal)
+        return after if after is not None else result("unknown")
+
+
+class GitHubBranchDelivery:
+    """One exact non-force branch publication, with the same durable journal."""
+    def __init__(self, journal, transport):
+        self.journal, self.transport = journal, transport
+
+    def advance(self, subject: DeliverySubject, *, authority):
+        return self._advance(subject, authority=authority, allow_push=True)
+
+    def reconcile(self, subject: DeliverySubject, *, authority):
+        return self._advance(subject, authority=authority, allow_push=False)
+
+    def _advance(self, subject, *, authority, allow_push):
+        if not isinstance(subject, DeliverySubject):
+            raise DeliveryError("delivery_subject_invalid")
+        key, request = subject.branch_operation_key, subject.branch_request()
+        if authority(subject, key) is not True:
+            raise DeliveryError("delivery_authority_refused")
+
+        def result(state):
+            return DeliveryStepResult(state, key, subject.repository_id, subject.base_sha, subject.head_sha)
+
+        def observe():
+            try:
+                current = self.transport.observe(subject)
+            except Exception:
+                return result("unknown"), None
+            if (not isinstance(current, PublicationSnapshot)
+                    or (current.repository_id, current.base_ref, current.head_ref)
+                    != (subject.repository_id, subject.base_ref, subject.head_ref)
+                    or type(current.proposals) is not tuple
+                    or any(not _exact_proposal(subject, pr) for pr in current.proposals)
+                    or len(current.proposals) > 1):
+                return result("conflict"), None
+            if current.base_sha != subject.base_sha:
+                return result("revalidate"), None
+            if current.head_sha is None and not current.proposals:
+                return None, None
+            if current.head_sha != subject.head_sha:
+                return result("conflict"), None
+            return result("branch_observed"), BranchObservation(
+                subject.repository_id, subject.base_ref, subject.base_sha, subject.head_ref, subject.head_sha)
+
+        before, ref = observe()
+        if before is not None:
+            if ref is not None:
+                self.journal.prepare(key, request)
+                self.journal.complete(key, request, ref)
+            return before
+        if not allow_push or not self.journal.prepare(key, request):
+            return result("unknown")
+        current, ref = observe()
+        if current is not None:
+            if ref is not None:
+                self.journal.complete(key, request, ref)
+            return current
+        if authority(subject, key) is not True:
+            raise DeliveryError("delivery_authority_refused")
+        try:
+            self.transport.push_exact(subject, key)
+        except Exception:
+            pass
+        after, ref = observe()
+        if ref is not None:
+            self.journal.complete(key, request, ref)
         return after if after is not None else result("unknown")
