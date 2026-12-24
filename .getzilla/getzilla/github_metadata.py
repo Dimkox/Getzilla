@@ -16,6 +16,7 @@ import struct
 import subprocess
 import sys
 import time
+import urllib.error
 import urllib.request
 
 import getzilla
@@ -74,6 +75,9 @@ def _url(repository, operation, argument):
         suffix = '/git/commits/' + argument
     elif operation in {'tag_ref', 'release'} and type(argument) is str and re.fullmatch(r'v[0-9]{1,9}\.[0-9]{1,9}\.[0-9]{1,9}', argument):
         suffix = ('/git/ref/tags/' if operation == 'tag_ref' else '/releases/tags/') + argument
+    elif (repository == 'Dimkox/Getzilla' and operation == 'source_tag_absence'
+          and type(argument) is str and re.fullmatch(r'v[0-9]{1,9}\.[0-9]{1,9}\.[0-9]{1,9}', argument)):
+        suffix = '/git/ref/tags/' + argument
     elif operation == 'tag_object' and type(argument) is str and re.fullmatch(r'[0-9a-f]{40}', argument):
         suffix = '/git/tags/' + argument
     elif operation == 'release_asset' and type(argument) is int and 0 < argument <= 9223372036854775807:
@@ -164,6 +168,27 @@ def _read_response(opener, url, deadline, maximum):
     _json(encoded, maximum)
     _check_time(deadline)
     return encoded
+
+
+def _read_tag_presence(opener, url, deadline, maximum):
+    """Only this fixed source operation can preserve an authenticated TLS 404.
+
+    All other HTTP errors and unknown provider responses remain unavailable.
+    No error body is read, and redirects are refused by the existing opener.
+    """
+    try:
+        return 200, _read_response(opener, url, deadline, maximum)
+    except urllib.error.HTTPError as error:
+        with error:
+            _check_time(deadline)
+            request_id = error.headers.get('X-GitHub-Request-Id', '')
+            remaining = error.headers.get('X-RateLimit-Remaining', '')
+            if (error.code != 404 or error.geturl() != url
+                    or not re.fullmatch(r'[A-Fa-f0-9:]{5,128}', request_id)
+                    or not re.fullmatch(r'[1-9][0-9]{0,8}', remaining)
+                    or error.headers.get('Retry-After') is not None):
+                raise MetadataUnavailable('tag-absence-unavailable') from None
+            return 404, b''
 
 
 def _read_raw_response(opener, request, deadline, maximum):
@@ -303,15 +328,20 @@ def _decode_request(raw):
 
 def _worker_main():
     try:
-        url, remaining, maximum = _decode_request(sys.stdin.buffer.read(65537))
+        raw = sys.stdin.buffer.read(65537)
+        url, remaining, maximum = _decode_request(raw)
+        operation = _json(raw, 65536)['operation']
         def no_children(event, args):
             if event in {'subprocess.Popen', 'os.fork', 'os.forkpty', 'os.posix_spawn', 'os.posix_spawnp', 'os.system'}:
                 raise MetadataUnavailable('worker-descendant-refused')
         sys.addaudithook(no_children)
         deadline = time.monotonic() + remaining
-        encoded = _read_response(_opener(), url, deadline, maximum)
+        if operation == 'source_tag_absence':
+            status, encoded = _read_tag_presence(_opener(), url, deadline, maximum)
+        else:
+            status, encoded = 200, _read_response(_opener(), url, deadline, maximum)
         _check_time(deadline)
-        sys.stdout.buffer.write(struct.pack('!II', 200, len(encoded)) + encoded)
+        sys.stdout.buffer.write(struct.pack('!II', status, len(encoded)) + encoded)
         sys.stdout.buffer.flush()
         return 0
     except Exception:
@@ -341,6 +371,11 @@ class AnonymousGitHubMetadata:
 
     def tag_ref(self, tag):
         return self._request('tag_ref', tag)
+
+    def source_tag_absent(self, tag):
+        # True is possible only from the actual dedicated 404 worker frame.
+        # A normal 200 (including an unexpected body) can never mean absence.
+        return self._request('source_tag_absence', tag) is True
 
     def tag_object(self, exact_sha):
         return self._request('tag_object', exact_sha)
@@ -391,6 +426,9 @@ class AnonymousGitHubMetadata:
         if len(output) < 8:
             raise MetadataUnavailable('worker-framing')
         status, length = struct.unpack('!II', output[:8])
+        if operation == 'source_tag_absence' and status == 404 and length == 0 and len(output) == 8:
+            self._failed = False
+            return True
         if status != 200 or not 0 < length <= maximum or length != len(output) - 8:
             raise MetadataUnavailable('worker-framing')
         self._bytes += length

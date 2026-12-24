@@ -1,6 +1,7 @@
 """Trusted read-only release readback ports; no publication or grant issuance."""
 
 from dataclasses import dataclass
+import time
 
 from getzilla.github_metadata import AnonymousGitHubMetadata, MetadataUnavailable
 from getzilla.release_state import ReleaseStateError, _tag_object, _tag_ref, observe_release
@@ -155,3 +156,49 @@ def observe_current_main_merge(intent: ReleaseIntent, pr_number: int) -> Release
         raise ReleaseDispatchError("release_merge_source_conflict")
     return ReleaseMergeSource(_REPOSITORY, pr_number, intent.source_commit, merged_tree,
                               head, review_tree, base)
+
+
+@dataclass(frozen=True)
+class ReleaseTagAbsence:
+    """Two observed absent responses bracketed by public repo and source facts.
+
+    Point-in-time readback only: no tag reservation, grant or dispatch authority.
+    """
+    repository: str
+    repository_id: int
+    tag: str
+    source_commit: str
+    source_tree: str
+
+
+def _public_repository(value):
+    return (type(value) is dict and type(value.get("id")) is int and value["id"] == _REPOSITORY_ID
+            and value.get("full_name") == _REPOSITORY and value.get("private") is False
+            and value.get("visibility") == "public" and value.get("fork") is False
+            and value.get("default_branch") == "main")
+
+
+def observe_absent_tag(intent: ReleaseIntent, pr_number: int) -> ReleaseTagAbsence | None:
+    """Exact public Getzilla ref absence, never infer from MetadataUnavailable.
+
+    Two actual closed 404 observations must agree while repository identity,
+    public visibility, current main and the reviewed merge source stay exact.
+    This is not an immutable lock on a provider ref.
+    """
+    if type(intent) is not ReleaseIntent:
+        raise ReleaseDispatchError("release_intent_invalid")
+    started = time.monotonic()
+    try:
+        source = observe_current_main_merge(intent, pr_number)
+        metadata = AnonymousGitHubMetadata(_REPOSITORY)
+        if source is None or not _public_repository(metadata.repository()):
+            return None
+        if metadata.source_tag_absent(intent.tag) is not True or metadata.source_tag_absent(intent.tag) is not True:
+            return None
+        if not _public_repository(metadata.repository()):
+            return None
+        if observe_current_main_merge(intent, pr_number) != source or time.monotonic() - started > 60:
+            return None
+    except (MetadataUnavailable, ReleaseDispatchError):
+        return None
+    return ReleaseTagAbsence(_REPOSITORY, _REPOSITORY_ID, intent.tag, intent.source_commit, intent.source_tree)
