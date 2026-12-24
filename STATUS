@@ -1922,3 +1922,5 @@
 2026-12-24T20:23:34Z review 0 PR#1213 1cbc5330364c6c944f70d7d6cbce7191dffa94f2
 2026-12-24T20:23:34Z stage 0 f4da5bf5 T11 selected source CI facts; no grant
 2026-12-24T20:23:34Z stage 0 e115921b T14 PG24 gate characterization; no activation
+2026-12-24T20:25:33Z review 0 PR#1199 77ecb8163332c9f69810c1ed141d4e1941e56293
+2026-12-24T20:25:33Z rerun 0 PR#1204 T21 exact shard0 job159647117238 retry1
