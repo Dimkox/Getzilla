@@ -1993,3 +1993,5 @@
 2026-12-24T21:48:30Z review 0 PR#1217 a88cc7ac7a672759f1dd25cbdae207c7b3712314
 2026-12-24T21:48:30Z stage 0 5fd5d280 T10 dormant reader PG/Git68; stacked
 2026-12-24T21:48:30Z hold 1 827ecb49 T11 source proof requires tree custody fix
+2026-12-24T22:00:45Z ready 0 PR#1217 a88cc7ac exact App clean; P1/P2 resolved
+2026-12-24T22:00:45Z hold 1 #1201 labeled18:38 no PR/refusal; direct claw unavailable
