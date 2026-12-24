@@ -7,6 +7,13 @@ refused before anything is written, so the semantic tables stay empty.
 """
 
 import os
+import json
+import subprocess
+from contextlib import nullcontext
+from hashlib import sha256
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from unittest.mock import patch
 import unittest
 import uuid
 from dataclasses import replace
@@ -17,7 +24,9 @@ from factory.tests.test_contracts import valid_intake
 from factory.tests.test_execution_contracts import valid_packet
 from factory.tests.test_execution_service import trusted_registry
 from factory.tests.test_semantic_contracts import finding as finding_fixture
-from getzilla_factory.contracts import canonical_digest
+from getzilla_factory.contracts import ContractError, canonical_digest
+from getzilla_factory import native_holdout_document as holdout
+from getzilla_factory.workflow import NativeWorkflowBoundary
 from getzilla_factory.migrations import PostgresMigrator
 from getzilla_factory.models import Actor, ExecutionStage, RunRole
 from getzilla_factory.semantic_contracts import (
@@ -38,7 +47,8 @@ from getzilla_factory.verification_runner import (
     VerificationRunner,
     VerificationStaleError,
 )
-from getzilla_factory.workspace import WorkspaceSnapshotV1
+from getzilla_factory.workspace import (WorkspaceSnapshotV1, TrustedGitBroker, TrustedWorkspaceBroker,
+                                        WorkspaceHandle, WorkspacePolicy)
 
 DATABASE_URL = os.environ.get("FACTORY_TEST_DATABASE_URL")
 
@@ -206,7 +216,7 @@ class VerificationRunnerPostgresTests(unittest.TestCase):
         self.store = PostgresFactoryStore(self.runtime_url)
         self.service = FactoryService(self.store)
 
-    def finalized_writer_result(self, source):
+    def finalized_writer_result(self, source, repo=None, base=None):
         """Intake one task and run the writer to a finalized, verified-ready result."""
         import psycopg
 
@@ -221,7 +231,7 @@ class VerificationRunnerPostgresTests(unittest.TestCase):
                     uuid.uuid4(),
                     now,
                     "adaptive-trust-ci/verified@06ecf1c875bc",
-                    "3" * 40,
+                    base or "3" * 40,
                     "external-trust-ci-api",
                     canonical_digest({"fixture": source}),
                     "owner/repository",
@@ -233,6 +243,11 @@ class VerificationRunnerPostgresTests(unittest.TestCase):
         payload["repository_id"] = "owner/repository"
         payload["source_id"] = source
         payload["m0_authority"]["observed_at"] = now.isoformat()
+        if base:
+            payload["exact_base_sha"] = base
+            for key in ("architecture", "governance"):
+                payload[key].update(exact_base_sha=base, exact_head_sha=base)
+            payload["m0_authority"]["exact_head_sha"] = base
         task = self.service.intake(payload, actor=OPERATOR, now=now).task
         packet = valid_packet()
         packet["provider"]["capabilities"] = ["structured_output", "usage"]
@@ -304,8 +319,15 @@ class VerificationRunnerPostgresTests(unittest.TestCase):
                 actor=WORKER,
                 idempotency_key=str(index) * 64,
             )
+        snapshot_broker = TrustedSnapshotBroker()
+        if repo:
+            workspace = TrustedWorkspaceBroker()
+            workspace.register(WorkspaceHandle(execution.lease.task_id, execution.lease.run_id,
+                                              execution.workspace_handle),
+                               WorkspacePolicy(("answer.py",), ("read", "write"), (), ()), repo)
+            snapshot_broker = TrustedGitBroker(workspace)
         result = FactoryService(
-            self.store, snapshot_broker=TrustedSnapshotBroker()
+            self.store, snapshot_broker=snapshot_broker
         ).finalize_execution(
             execution.lease,
             packet_digest=execution.packet_digest,
@@ -413,6 +435,77 @@ class VerificationRunnerPostgresTests(unittest.TestCase):
             inputs=inputs,
             coordinator_actor=coordinator_actor,
         )
+
+    def test_readonly_holdout_identity_matches_real_git_pg_and_current_source_keys(self):
+        # Actual accepted writer material and Git snapshot, synthetic native
+        # route/plan custody (not a qualified live original source artifact).
+        temp = TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        repo = Path(temp.name).resolve()
+
+        def git(*args):
+            return subprocess.check_output(("git", "-C", str(repo), *args), text=True).strip()
+
+        git("init", "-q")
+        git("config", "user.name", "fixture")
+        git("config", "user.email", "fixture@example.invalid")
+        for number in (0, 41):
+            (repo / "answer.py").write_text(f"def answer():\n    return {number}\n")
+            git("add", "answer.py")
+            git("commit", "-qm", "fixture")
+            if number == 0:
+                base = git("rev-parse", "HEAD")
+        task, result = self.finalized_writer_result("t07-pinned-identity", repo, base)
+        self.assertEqual(result.exact_head_sha, git("rev-parse", "HEAD"))
+        fixture = self.verification_fixture(task, result)
+        material = fixture.service.semantic_candidate(task.task_id, result.workspace_result_digest,
+                                                       actor=fixture.coordinator_actor)
+        packet = material["packet"]
+        keys = (("acceptance_criterion", "AC-001"), ("acceptance_criterion", "AC-002"),
+                ("forbidden_outcome", "FORBID-001"), ("invariant", "INV-001"))
+        source = {f"{kind}:{name}": {"id": name, "statement": "synthetic expectation"} for kind, name in keys}
+        port = SimpleNamespace(root=repo, locked=nullcontext, read=lambda: None, owner=lambda: packet.owner)
+        boundary = NativeWorkflowBoundary(repo, task.repository_id, verify_authority=None, native_port=port)
+        self.store.workflow_boundary = boundary
+        state = {"graph_digest": "1" * 64, "authority_digest": "2" * 64, "owner": packet.owner,
+                 "permission": "allow", "source_current": True, "convergence": "pass",
+                 "nodes": [{"key": "node-a", "depends_on": [], "covers": list(packet.acceptance_ids)}],
+                 "bindings": {"node-a": task.task_id}, "accepted": {},
+                 "context": {"goal": "test", "specification": "source", "decisions": [],
+                     "requirements": {name: source[f"{kind}:{name}"] for kind, name in keys},
+                     "base_sha": {"node-a": base}, "head_sha": base, "verification": ["test"],
+                     "limits": {"node-a": 1}, "intent_digests": {"node-a": packet.legacy_intent_digest}}}
+        original = {"schema_version": 1, "repository_id": task.repository_id, "task_id": task.task_id,
+                    "intent_digest": packet.legacy_intent_digest, "input_head_sha": base,
+                    "risk_level": "low", "diff_limit": 100,
+                    "bindings": [{"requirement": RequirementRefV1(kind, name).to_dict(),
+                                  "source_digest": canonical_digest(source[f"{kind}:{name}"]),
+                                  "probe": {"name": name, "module": "answer", "function": "answer",
+                                            "arguments_json": "[]", "expected_json": "42"}} for kind, name in keys]}
+
+        def read_document(data):
+            raw = json.dumps(data).encode()
+            return holdout._parse_document(raw, sha256(raw).hexdigest())
+
+        with patch.object(boundary, "_load_current", return_value=state), patch.object(boundary, "locked",
+                side_effect=nullcontext), patch.object(holdout, "read_pinned_native_holdout",
+                return_value=read_document(original)):
+            observed = holdout.read_native_holdout_identity(fixture.service, result, None, None,
+                                                            actor=fixture.coordinator_actor, enabled=True)
+            self.assertEqual(observed.exact_head_sha, result.exact_head_sha)
+            self.assertEqual(observed.requirement_count, 4)
+            self.assertFalse(observed.source_records_qualified)
+            holdout.match_original_source_records(observed.document, source)
+            # Same real persisted result; changed intent or omitted original key fails.
+            for changed, expected in ((dict(original, intent_digest="f" * 64), "native_holdout_identity_mismatch"),
+                    (dict(original, bindings=original["bindings"][:-1]), "native_holdout_source_mismatch")):
+                with patch.object(holdout, "read_pinned_native_holdout", return_value=read_document(changed)):
+                    with self.assertRaisesRegex(ContractError, expected):
+                        holdout.read_native_holdout_identity(fixture.service, result, None, None,
+                            actor=fixture.coordinator_actor, enabled=True)
+        import psycopg
+        with psycopg.connect(DATABASE_URL) as connection:
+            self.assertEqual(connection.execute("SELECT count(*) FROM factory.semantic_subjects").fetchone()[0], 0)
 
     def test_verified_candidate_publishes_verdict_readable_from_store(self):
         task, result = self.finalized_writer_result("t07-runner-e2e")
