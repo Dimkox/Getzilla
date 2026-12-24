@@ -47,9 +47,11 @@ class NativeBehaviorProbe:
     function: str
     arguments_json: str
     expected_json: str
+    expected_arguments_json: str | None = None
 
     def __post_init__(self):
-        if (not all(isinstance(value, str) for value in self.__dict__.values())
+        if (not all(isinstance(value, str) for value in (self.name, self.module, self.function,
+                                                        self.arguments_json, self.expected_json))
                 or not re.fullmatch(r"[A-Za-z0-9_-]{1,80}", self.name)
                 or not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*(?:[.][A-Za-z_][A-Za-z0-9_]*)*", self.module)
                 or not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", self.function)
@@ -59,6 +61,11 @@ class NativeBehaviorProbe:
         if not isinstance(_strict_json(self.arguments_json), list):
             raise ValueError("probe arguments must be a JSON array")
         _canonical_json(_strict_json(self.expected_json))
+        if self.expected_arguments_json is not None:
+            if (not isinstance(self.expected_arguments_json, str)
+                    or len(self.expected_arguments_json.encode()) > 4096
+                    or not isinstance(_strict_json(self.expected_arguments_json), list)):
+                raise ValueError("invalid expected post-call arguments")
 
 
 # The candidate subprocess is an observation source, not a verdict authority.
@@ -68,8 +75,9 @@ _OBSERVE = """
 import importlib, json, os, sys
 sys.path.insert(0, os.getcwd())
 function = getattr(importlib.import_module(sys.argv[1]), sys.argv[2])
-value = function(*json.loads(sys.argv[3]))
-print(json.dumps(value, ensure_ascii=True, allow_nan=False, separators=(',', ':')))
+arguments = json.loads(sys.argv[3])
+value = function(*arguments)
+print(json.dumps({'value': value, 'arguments': arguments}, ensure_ascii=True, allow_nan=False, separators=(',', ':')))
 """
 
 
@@ -108,9 +116,16 @@ def _probe(confine, spec, probe):
         try:
             if len(output) > 65536:
                 raise ValueError("observation too large")
-            actual = _canonical_json(_strict_json(output.decode("utf-8")))
+            observed = _strict_json(output.decode("utf-8"))
+            if not isinstance(observed, dict) or set(observed) != {"value", "arguments"} or not isinstance(
+                    observed["arguments"], list):
+                raise ValueError("invalid observation envelope")
+            actual = _canonical_json(observed["value"])
             expected = _canonical_json(_strict_json(probe.expected_json))
-            status = 0 if actual == expected else 10
+            arguments_match = (probe.expected_arguments_json is None
+                               or _canonical_json(observed["arguments"])
+                               == _canonical_json(_strict_json(probe.expected_arguments_json)))
+            status = 0 if actual == expected and arguments_match else 10
         except (ValueError, UnicodeError, RecursionError):
             status = 1
     else:

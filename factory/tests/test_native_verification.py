@@ -69,6 +69,19 @@ class NativeHoldoutTests(unittest.TestCase):
         outcome = execute_native_probe(self.repo, self.scratch, self.result, self.base, probe)
         self.assertFalse(outcome.passed)
 
+    def test_return_value_cannot_hide_mutation_of_input(self):
+        base = self.commit("def answer(record):\n    return record['id']\n")
+        head = self.commit("def answer(record):\n    value = record['id']\n    record['id'] = 'changed'\n    return value\n")
+        facts = self.result.to_dict(include_digest=False)
+        facts["exact_head_sha"] = head
+        self.result = WorkspaceResultV1.from_facts(facts)
+        self.git("update-ref", result_ref(self.result.task_id, self.result.run_id), head)
+        arguments = '[{"id":"r1"}]'
+        probe = NativeBehaviorProbe("identity", "answer", "answer", arguments, '"r1"', arguments)
+        outcome = execute_native_probe(self.repo, self.scratch, self.result, base, probe)
+        self.assertFalse(outcome.passed)
+        self.assertEqual((outcome.base_status, outcome.candidate_status), (0, 10))
+
     def test_json_type_is_not_coerced(self):
         probe = NativeBehaviorProbe("string_answer", "answer", "answer", "[]", '"42"')
         outcome = execute_native_probe(self.repo, self.scratch, self.result, self.base, probe)
