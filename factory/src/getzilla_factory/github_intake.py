@@ -10,6 +10,7 @@ from contextlib import closing
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, replace
 from datetime import datetime
+from itertools import zip_longest
 from pathlib import Path
 from threading import Event
 from typing import Any
@@ -421,6 +422,27 @@ class GitHubIssuePoller:
                 projections[projection.number] = projection
         return projections, skipped
 
+    def _admission_order(self, projections):
+        """Share the bounded HTTP budget between fresh work and replay recovery.
+
+        Membership is only a scheduling hint: every item still needs both label
+        reads, exact issue detail, pin validation and the regular delivery path.
+        """
+        if not self.packet_only or len(projections) < 2:
+            yield from projections.values()
+            return
+        fresh, replay = [], []
+        with closing(_open_admission_state(self._state, readonly=True)) as db:
+            db.execute("BEGIN")
+            for projection in projections.values():
+                pinned = db.execute(
+                    "SELECT 1 FROM issue_admission WHERE repository=? AND number=?",
+                    (projection.repository, projection.number),
+                ).fetchone()
+                (replay if pinned else fresh).append(projection)
+        for pair in zip_longest(fresh, replay):
+            yield from (projection for projection in pair if projection is not None)
+
     def _submit(
         self,
         service: FactoryService,
@@ -433,7 +455,7 @@ class GitHubIssuePoller:
         complete_context: Callable[[Mapping[str, Any]], Mapping[str, Any]] | None = None,
     ) -> GitHubPollResult:
         submitted = 0
-        for projection in projections.values():
+        for projection in self._admission_order(projections):
             stage = "label"
             try:
                 owner_label = self._label(projection)
