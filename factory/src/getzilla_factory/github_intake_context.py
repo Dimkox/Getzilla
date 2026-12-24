@@ -197,8 +197,39 @@ class RepositoryIntakeContextSource:
             raise _refused('exact base is not the head of main read from GitHub')
         return self._local_context(projection, exact_base_sha)
 
+    def build_native_handoffs(
+        self, exact_base_sha: str,
+    ) -> tuple[ArchitectureHandoffV1, GovernanceHandoffV1]:
+        """Build the exact current main handoffs for trusted native continuation.
+
+        This does not grant M0 authority or qualify an issue admission.
+        """
+        if not isinstance(exact_base_sha, str) or not HEX40.fullmatch(exact_base_sha):
+            raise _refused('exact base is outside the trusted intake')
+        if self.verified_base(REPOSITORY) != exact_base_sha:
+            raise _refused('exact base is not the head of main read from GitHub')
+        architecture, governance = self._local_handoffs(exact_base_sha)
+        if self.verified_base(REPOSITORY) != exact_base_sha:
+            raise _refused('exact base is not the head of main read from GitHub')
+        return architecture, governance
+
     def _local_context(self, projection: GitHubIssueProjection, exact_base_sha: str) -> IntakeContext:
         """Rebuild the local evidence. Only build_context qualifies a new admission."""
+        architecture, governance = self._local_handoffs(exact_base_sha)
+        try:
+            spec_digest = planning_digest(projection, exact_base_sha)
+        except Exception as exc:
+            raise _refused('trusted intake handoffs are unavailable') from exc
+        return IntakeContext(
+            route_id='github-' + projection.source_digest[:12],
+            change_id=f'issue-{projection.number}-{projection.source_digest[:8]}',
+            spec_digest=spec_digest,
+            architecture=architecture, governance=governance,
+            policy_digest=governance.governance_digest, limits=TaskLimitsV1())
+
+    def _local_handoffs(
+        self, exact_base_sha: str,
+    ) -> tuple[ArchitectureHandoffV1, GovernanceHandoffV1]:
         _checkout(self.root, exact_base_sha, self._owner_uid, self._read_git)
         try:
             try:
@@ -240,14 +271,8 @@ class RepositoryIntakeContextSource:
                 architecture_digest=evidence_document['architecture_digest'],
                 architecture_evidence_digest=evidence_document['architecture_evidence_digest'],
                 exact_base_sha=exact_base_sha, exact_head_sha=exact_base_sha)
-            spec_digest = planning_digest(projection, exact_base_sha)
         except IssueRejected:
             raise
-        except Exception as exc:  # any failure of a trusted component is a refusal, never a partial context
+        except Exception as exc:  # any failure of a trusted component is a refusal, never a partial handoff
             raise _refused('trusted intake handoffs are unavailable') from exc
-        return IntakeContext(
-            route_id='github-' + projection.source_digest[:12],
-            change_id=f'issue-{projection.number}-{projection.source_digest[:8]}',
-            spec_digest=spec_digest,
-            architecture=architecture, governance=governance,
-            policy_digest=governance.governance_digest, limits=TaskLimitsV1())
+        return architecture, governance
