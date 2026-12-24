@@ -13,6 +13,8 @@ from .execution_contracts import (
     RunManifestV1,
     TaskPacketV1,
     WorkspaceResultV1,
+    NATIVE_WRITER_TEMPLATE_DIGEST,
+    native_writer_scope,
 )
 from .models import Actor, ExecutionGrant, ExecutionStage, FailureClass, LeaseGrant, RunRole, TaskStatus
 from .protocol import CanonicalEvent, PROTOCOL_VERSION
@@ -646,6 +648,11 @@ class FactoryService:
         selected = self.execution_registry.resolve(selected, role=role.value)
         from . import packet_client, packet_scope
         packet_writer = selected.provider.adapter_id == packet_client.CLIENT
+        from .workflow import NativeWorkflowBoundary
+        native_writer = selected.prompt_template_digest == NATIVE_WRITER_TEMPLATE_DIGEST
+        if native_writer and (packet_writer or role is not RunRole.WRITER or workflow_candidate is None
+                              or type(getattr(self.store, "workflow_boundary", None)) is not NativeWorkflowBoundary):
+            raise ExecutionContractError("native_writer_workflow_required")
         if packet_writer and type(getattr(self.store, "workflow_boundary", None)) is not packet_scope.PacketBoundary:
             raise packet_scope.WorkflowRejected("packet-workflow-required")
         if packet_writer and (workflow_candidate is None or not packet_scope.NODE_KEY.fullmatch(workflow_candidate.node_key)
@@ -684,6 +691,14 @@ class FactoryService:
                 issue = packet_scope.bind(material, workflow_candidate, grant, context)
                 selected_data["capability_policy"]["allowed_paths"] = sorted(issue.plan.files)
                 selected_data["prompt_template_digest"] = hashlib.sha256(packet_scope.prompt(issue).encode()).hexdigest()
+            elif native_writer:
+                scope = native_writer_scope(
+                    self.workflow_context(grant, actor=actor), grant.task_id, workflow_candidate.node_key,
+                    material["exact_base_sha"], material["exact_head_sha"], material["acceptance_ids"],
+                    selected.capability_policy.allowed_paths,
+                )
+                selected_data["capability_policy"]["allowed_paths"] = list(scope.files)
+                selected_data["prompt_template_digest"] = scope.digest
             packet = TaskPacketV1.from_dict(
                 {
                     "contract_version": 1,
