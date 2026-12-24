@@ -1970,3 +1970,7 @@
 2026-12-24T21:26:30Z stage 0 766f0a20 integrated T10 PG/Git22; scoped FIT pass
 2026-12-24T21:26:30Z hold 1 #1214 aggregate FIT exceeds AST/bytes; split
 2026-12-24T21:26:30Z red 0 #1201 real PG cleanup persistence defect confirmed
+2026-12-24T21:32:00Z approve 0 PR#1207 cc83c5aa exact App+CI; Jira265/13212 258/13213
+2026-12-24T21:32:00Z review 0 PR#1215 5f257280a00acbe2c9c1363163216b40e0f85aa8
+2026-12-24T21:32:00Z stage 0 27d90a49 T12 exact source-only binding PG1+79
+2026-12-24T21:32:00Z stage 0 464d6cd9 T07 cleanup replay RED/GREEN; no AC verdict
