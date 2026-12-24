@@ -16,3 +16,39 @@ This is the reviewed **offline execution transaction**, not an authorization pro
 - Preflight uses unique source and backup directories; pre-mutation failure removes only directories created by the invocation. No predictable backup directory blocks retrying the same SHA.
 - HUP, TERM and INT request rollback; further signals are ignored while rollback and old-release verification are executing. Systemctl has a 150-second timeout, beyond the unit stop deadline. A stop failure does not skip restoring files or the current pointer, but an incomplete restoration is not reported as success.
 - Tests use real private temporary files and a Git bundle for mode/owner/content restore, source-link substitution, rejected staging names, failed stop, repeated attempts, checksum and unqualified history; signal handlers are invoked only within tests. No host service or sudo is exercised by these tests.
+
+## Explicit runtime-only model effect inventory
+
+`PostgresFactoryStore.runtime_effect_inventory()` is a read-only diagnostic
+primitive under the existing `factory_runtime` capability, not a deployment
+gate or a new endpoint. It uses a bounded PostgreSQL repeatable-read READ
+ONLY transaction, checks actual selected runtime role, exact installed
+migration inventory, unrestricted row visibility on the already-readable
+result-source/outbox tables, and hashes actual DB/snapshot provenance. Counts
+cover all visible rows and all repositories, not just due candidates, one
+profile or the latest report. Missing capability/schema, an unbounded or
+writable snapshot or exceeded count bound returns unavailable, never a
+truncated zero. Database errors abandon the transaction. No model payload,
+claim token, recipient identity or credential is returned.
+
+Ordinary dispatch pending/future/claimed/sending/unknown/blocked, expired
+claims and recorded/unproven terminal states are separate from protected
+access's unbound/prepared/sending/unknown state and native forward. Protected
+retirement sending/unknown/unproven and expired retention without confirmed
+retirement are tracked independently; an outbox's ordinary blocked state
+cannot prove protected delivery or retirement. A source lacking an outbox
+or retired source without confirmed recipient retirement is unqualified:
+the existing dormant producer does not establish that no effect was intended.
+Diagnostic axes overlap; do not sum them as a count of unique effects.
+
+This scope does not include execution recovery jobs/claims/outcomes (existing
+runtime SELECT unavailable), the normal execution janitor tail, selector,
+publisher, trusted remote state or external process exclusion. Recovery count
+is always unknown; an empty due page can hide future/claimed/ambiguous
+cleanup. `complete` and `idle` are always false. A fresh snapshot may reveal
+an effect admitted concurrently with a previous snapshot; even an unchanged
+count is not an exclusive gate. No migration, ACL, new role, runtime activation,
+review/merge/deployment behavior or accounting/receipt/state contract is
+changed. A future complete independently qualified census requires separate
+reviewed authority over every affected effect/mutator plus a held supervisor
+and exact remote re-observation; do not substitute a database owner session.

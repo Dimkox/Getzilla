@@ -5592,6 +5592,22 @@ class ExecutionPersistencePostgresTests(unittest.TestCase):
                 ),
             )
 
+    def test_runtime_effect_inventory_does_not_infer_idle_from_hidden_future_recovery(self):
+        import psycopg
+        task,execution=self.claim_execution("runtime-inventory-recovery",capabilities=["notes","structured_output"])
+        self.service.cancel(task.task_id,reason="fixture cancellation",idempotency_key="7"*64,actor=OPERATOR,now=NOW)
+        with psycopg.connect(DATABASE_URL) as connection:
+            connection.execute("UPDATE factory.execution_recovery_jobs SET next_claim_at=now()+interval '1 hour' WHERE run_id=%s",(execution.lease.run_id,))
+            self.assertEqual(connection.execute("SELECT status FROM factory.execution_recovery_jobs WHERE run_id=%s",(execution.lease.run_id,)).fetchone(),("pending",))
+        runtime=self.runtime_store()
+        self.assertEqual(runtime.execution_recovery_candidates(limit=10,cursor=None).candidates,())
+        observed=runtime.runtime_effect_inventory()
+        self.assertIsNotNone(observed)
+        self.assertFalse(observed.complete)
+        self.assertFalse(observed.idle)
+        self.assertFalse(observed.recovery_relations_readable)
+        self.assertIsNone(observed.recovery_count)
+
     def test_recovery_failure_history_survives_reclaim_and_success(self):
         import psycopg
 
