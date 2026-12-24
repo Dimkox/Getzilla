@@ -3813,6 +3813,7 @@
         "factory/src/getzilla_factory/product_delivery.py",
         "factory/src/getzilla_factory/github_delivery.py",
         "factory/src/getzilla_factory/github_delivery_transport.py",
+        "factory/src/getzilla_factory/github_delivery_ci.py",
         "factory/src/getzilla_factory/product_intake.py",
         "factory/src/getzilla_factory/product_lifecycle.py",
         "factory/src/getzilla_factory/product_reporting.py",
