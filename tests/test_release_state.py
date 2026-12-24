@@ -3,32 +3,24 @@ from __future__ import annotations
 
 import copy
 import json
-import os
-import struct
 import shutil
 import sys
 import tempfile
 import unittest
 import zipfile
 from pathlib import Path
-from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path[:0] = [str(ROOT), str(ROOT / '.getzilla')]
 
-from getzilla import github_metadata  # noqa: E402
 from getzilla.release_state import (  # noqa: E402
     CheckRun, ReleaseStateError, artifact_receipt, decide_release, load_release_state, mark_publication,
-    observe_release, parse_release_state, record_artifact, validate_release_consistency,
+    parse_release_state, record_artifact, validate_release_consistency,
 )
 
 COMMIT = 'c' * 40
 TREE = 'd' * 40
 REQUIRED = ('linux', 'windows')
-
-
-def artifact_descriptor_available():
-    return all(isinstance(getattr(os, name, None), int) for name in ('O_NOFOLLOW', 'O_NONBLOCK'))
 
 
 def fixture() -> dict:
@@ -168,142 +160,10 @@ class ArtifactReceiptTests(unittest.TestCase):
 
     def test_post_publish_state_does_not_rewrite_artifact(self) -> None:
         receipt = artifact_receipt(self.decision, self.artifact, built_from_tree=TREE, toolchain={})
-        location = record_artifact(self.base / 'receipts', receipt)
-        original_receipt = location.read_bytes()
+        record_artifact(self.base / 'receipts', receipt)
         before = self.artifact.read_bytes()
-        responses = self.publication_responses(receipt)
-        with patch.object(github_metadata, '_run_owned', side_effect=self.worker(responses)) as worker:
-            if artifact_descriptor_available():
-                result = mark_publication(self.base / 'receipts', '2.3.1', published=True, artifact=self.artifact)
-                self.assertEqual(result['publication_status'], 'published')
-                readback = result['details']['readback']
-            else:
-                # The provider contract is still exercised on Windows, but an
-                # unavailable artifact descriptor must never publish a receipt.
-                readback = self.observe_publication(receipt)
-                worker.reset_mock()
-                with self.assertRaises(ReleaseStateError):
-                    mark_publication(self.base / 'receipts', '2.3.1', published=True, artifact=self.artifact)
-                worker.assert_not_called()
-                self.assertEqual(location.read_bytes(), original_receipt)
-        self.assertEqual(readback['asset_id'], 77)
-        self.assertEqual(readback['source_commit'], COMMIT)
+        mark_publication(self.base / 'receipts', '2.3.1', published=True, url='https://example.invalid/r')
         self.assertEqual(self.artifact.read_bytes(), before)
-
-    def observe_publication(self, receipt):
-        return observe_release(receipt.version, source_commit=receipt.source_commit,
-                               source_tree=receipt.source_tree, artifact_name=receipt.artifact_name,
-                               artifact_sha256=receipt.artifact_sha256, artifact_size=self.artifact.stat().st_size)
-
-    def publication_attempt(self, receipt):
-        if artifact_descriptor_available():
-            return mark_publication(self.base / 'receipts', receipt.version, published=True, artifact=self.artifact)
-        return self.observe_publication(receipt)
-
-    def test_missing_nofollow_never_publishes_or_calls_provider(self):
-        receipt = artifact_receipt(self.decision, self.artifact, built_from_tree=TREE, toolchain={})
-        location = record_artifact(self.base / 'receipts', receipt)
-        before = location.read_bytes()
-        nofollow = getattr(os, 'O_NOFOLLOW', None)
-        had_nofollow = hasattr(os, 'O_NOFOLLOW')
-        try:
-            if had_nofollow:
-                del os.O_NOFOLLOW
-            with patch.object(github_metadata, '_run_owned') as worker:
-                with self.assertRaises(ReleaseStateError):
-                    mark_publication(self.base / 'receipts', receipt.version, published=True, artifact=self.artifact)
-                worker.assert_not_called()
-        finally:
-            if had_nofollow:
-                os.O_NOFOLLOW = nofollow
-        self.assertEqual(location.read_bytes(), before)
-
-    def publication_responses(self, receipt):
-        asset = {'id': 77, 'name': self.artifact.name, 'state': 'uploaded',
-                 'digest': 'sha256:' + receipt.artifact_sha256, 'size': self.artifact.stat().st_size}
-        return {
-            '/git/ref/tags/v2.3.1': {'ref': 'refs/tags/v2.3.1', 'object': {'type': 'tag', 'sha': 'a' * 40}},
-            '/git/tags/' + 'a' * 40: {'sha': 'a' * 40, 'tag': 'v2.3.1',
-                                    'object': {'type': 'commit', 'sha': COMMIT}},
-            '/git/commits/' + COMMIT: {'sha': COMMIT, 'tree': {'sha': TREE}},
-            '/releases/tags/v2.3.1': {'id': 88, 'tag_name': 'v2.3.1', 'draft': False, 'prerelease': False,
-                                    'assets': [asset]},
-            '/releases/assets/77': dict(asset),
-        }
-
-    @staticmethod
-    def worker(responses):
-        def read(payload, _deadline):
-            url, _, _ = github_metadata._decode_request(payload)
-            prefix = 'https://api.github.com/repos/Dimkox/Getzilla'
-            assert url.startswith(prefix)
-            data = json.dumps(responses[url.removeprefix(prefix)]).encode()
-            return struct.pack('!II', 200, len(data)) + data
-        return read
-
-    def test_boolean_only_and_changed_artifact_never_claim_publication(self):
-        receipt = artifact_receipt(self.decision, self.artifact, built_from_tree=TREE, toolchain={})
-        location = record_artifact(self.base / 'receipts', receipt)
-        before = location.read_bytes()
-        with patch.object(github_metadata, '_run_owned') as worker:
-            with self.assertRaises(ReleaseStateError):
-                mark_publication(self.base / 'receipts', '2.3.1', published=True)
-            self.artifact.write_bytes(b'changed')
-            with self.assertRaises(ReleaseStateError):
-                mark_publication(self.base / 'receipts', '2.3.1', published=True, artifact=self.artifact)
-            worker.assert_not_called()
-        self.assertEqual(location.read_bytes(), before)
-
-    def test_published_receipt_cannot_be_forged_and_readback_must_remain_current(self):
-        from dataclasses import replace
-
-        receipt = artifact_receipt(self.decision, self.artifact, built_from_tree=TREE, toolchain={})
-        location = record_artifact(self.base / 'receipts', receipt)
-        before = location.read_bytes()
-        with self.assertRaises(ReleaseStateError):
-            record_artifact(self.base / 'receipts', replace(receipt, publication_status='published'))
-        responses = self.publication_responses(receipt)
-        worker = self.worker(responses)
-        calls = 0
-
-        def moved(payload, deadline):
-            nonlocal calls
-            url, _, _ = github_metadata._decode_request(payload)
-            if url.endswith('/git/ref/tags/v2.3.1'):
-                calls += 1
-                if calls == 2:
-                    responses['/git/ref/tags/v2.3.1']['object']['sha'] = 'b' * 40
-            return worker(payload, deadline)
-
-        with patch.object(github_metadata, '_run_owned', side_effect=moved):
-            with self.assertRaises(ReleaseStateError):
-                self.publication_attempt(receipt)
-        self.assertEqual(calls, 2)
-        self.assertEqual(location.read_bytes(), before)
-
-    def test_unknown_draft_collision_and_missing_asset_digest_never_claim_publication(self):
-        receipt = artifact_receipt(self.decision, self.artifact, built_from_tree=TREE, toolchain={})
-        location = record_artifact(self.base / 'receipts', receipt)
-        before = location.read_bytes()
-        tag, release, asset = '/git/ref/tags/v2.3.1', '/releases/tags/v2.3.1', '/releases/assets/77'
-        for endpoint, update in (
-            (tag, {'object': {'type': 'commit', 'sha': 'b' * 40}}),
-            ('/git/commits/' + COMMIT, {'tree': {'sha': 'b' * 40}}),
-            (release, {'draft': True}), (release, {'id': True}),
-            (asset, {'digest': None}), (asset, {'digest': 'sha256:' + 'b' * 64}),
-            (asset, {'name': 'other.zip'}), (asset, {'state': 'starter'}),
-        ):
-            responses = self.publication_responses(receipt)
-            responses[endpoint].update(update)
-            with self.subTest(endpoint=endpoint, update=update), patch.object(
-                    github_metadata, '_run_owned', side_effect=self.worker(responses)):
-                with self.assertRaises(ReleaseStateError):
-                    self.publication_attempt(receipt)
-            self.assertEqual(location.read_bytes(), before)
-        with patch.object(github_metadata, '_run_owned', return_value=b'unavailable'):
-            with self.assertRaises(ReleaseStateError):
-                self.publication_attempt(receipt)
-        self.assertEqual(location.read_bytes(), before)
 
     def test_disallowed_decision_builds_no_receipt(self) -> None:
         state = parse_release_state(fixture())

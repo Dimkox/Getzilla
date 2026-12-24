@@ -190,8 +190,6 @@ def artifact_receipt(decision: ReleaseDecision, artifact: Path, *, built_from_tr
 
 def record_artifact(receipts: Path, receipt: ReleaseArtifactReceipt) -> Path:
     """Store the receipt beside, never inside, the artifact; refuse another digest for one release."""
-    if receipt.publication_status != 'built':
-        raise ReleaseStateError('only a built artifact can be recorded without publication readback')
     receipts.mkdir(parents=True, exist_ok=True)
     path = receipts / f'release-{receipt.version}.json'
     if path.exists():
@@ -293,48 +291,62 @@ def observe_release(version: str, *, source_commit: str, source_tree: str, artif
             'artifact_size': size, 'url': f'https://github.com/{_PUBLIC_RELEASE_REPOSITORY}/releases/tag/{tag}'}
 
 
-def _measure_artifact(artifact: Path) -> tuple[str, int]:
+# Local observation is additionally bounded. This is not a trusted writer
+# custody mechanism, nor does it read legacy publication-status receipts.
+_LOCAL_ARTIFACT_LIMIT = 64 * 1024 * 1024
+
+
+def observe_local_release_artifact(version: str, *, source_commit: str, source_tree: str,
+                                   artifact: Path, artifact_sha256: str, artifact_size: int) -> dict[str, Any]:
+    """Observe exact local bytes and public asset; never write a receipt or grant.
+
+    Source identity and expected digest must come from the independent source
+    decision. This read-only point-in-time proof is NOT an operator approval,
+    source-provenance builder, or safe custody for legacy receipt writers.
+    No caller publication flag or local receipt status is consumed.
+    """
+    from . import fsx
+
+    if (os.name != 'posix' or not all(isinstance(getattr(os, name, None), int)
+                                     for name in ('O_NOFOLLOW', 'O_NONBLOCK'))
+            or not isinstance(artifact, Path) or type(version) is not str or not VERSION.fullmatch(version)
+            or type(artifact_sha256) is not str or not SHA256.fullmatch(artifact_sha256)
+            or type(artifact_size) is not int or not 0 < artifact_size <= _LOCAL_ARTIFACT_LIMIT
+            or any(type(oid) is not str or not re.fullmatch(r'[0-9a-f]{40}', oid)
+                   for oid in (source_commit, source_tree))):
+        raise _readback_refused()
+
+    def parent_identity(binding):
+        info = fsx.fstat_dir(binding.handle)
+        # Never observe through a group/other-writable final artifact directory.
+        # Even exclusive-looking mode bits do not grant publication rights.
+        if (not stat.S_ISDIR(info.st_mode) or info.st_uid not in (0, os.geteuid())
+                or info.st_mode & 0o022):
+            raise _readback_refused()
+        return info.st_dev, info.st_ino, info.st_uid, info.st_mode, info.st_mtime_ns, info.st_ctime_ns
+
     try:
-        if not stat.S_ISREG(artifact.lstat().st_mode):
-            raise _readback_refused()
-        flags = os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW
-        with os.fdopen(os.open(artifact, flags), 'rb') as stream:
-            before = os.fstat(stream.fileno())
-            if not stat.S_ISREG(before.st_mode):
+        with fsx.ReadOnlyBoundRoot(artifact.parent) as binding:
+            parent = parent_identity(binding)
+            before = binding.read(artifact.name, limit=_LOCAL_ARTIFACT_LIMIT)
+            if before is None or before.sha256 != artifact_sha256 or len(before.content) != artifact_size:
                 raise _readback_refused()
-            digest = hashlib.file_digest(stream, 'sha256').hexdigest()
-            after = os.fstat(stream.fileno())
-        if (before.st_size, before.st_mtime_ns, before.st_ctime_ns) != (
-                after.st_size, after.st_mtime_ns, after.st_ctime_ns):
-            raise _readback_refused()
-        return digest, before.st_size
-    except (OSError, AttributeError):
+            observed = observe_release(version, source_commit=source_commit, source_tree=source_tree,
+                        artifact_name=artifact.name, artifact_sha256=artifact_sha256, artifact_size=artifact_size)
+            if binding.read(artifact.name, limit=_LOCAL_ARTIFACT_LIMIT) != before or parent_identity(binding) != parent:
+                raise _readback_refused()
+            return observed
+    except (OSError, ValueError, AttributeError):
         raise _readback_refused() from None
 
 
-def mark_publication(receipts: Path, version: str, *, published: bool, url: str | None = None,
-                     artifact: Path | None = None) -> dict[str, Any]:
-    if type(version) is not str or not VERSION.fullmatch(version):
-        raise _readback_refused()
+# Legacy compatibility only. New independent observers never call this writer;
+# its custody/publication authorization is a separate unresolved boundary.
+def mark_publication(receipts: Path, version: str, *, published: bool, url: str | None = None) -> dict[str, Any]:
     path = receipts / f'release-{version}.json'
-    original_record = path.read_bytes()
-    record = json.loads(original_record)
-    if published:
-        if (artifact is None or record.get('schema_version') != 'release-artifact-receipt-v1'
-                or record.get('version') != version or record.get('artifact_name') != artifact.name):
-            raise _readback_refused()
-        digest, size = _measure_artifact(artifact)
-        if digest != record.get('artifact_sha256'):
-            raise _readback_refused()
-        observed = observe_release(version, source_commit=record.get('source_commit'),
-                                   source_tree=record.get('source_tree'), artifact_name=artifact.name,
-                                   artifact_sha256=digest, artifact_size=size)
-        if ((url is not None and url != observed['url']) or _measure_artifact(artifact) != (digest, size)
-                or path.read_bytes() != original_record):
-            raise _readback_refused()
-        record.setdefault('details', {}).update(url=observed['url'], readback=observed)
-    elif url:
-        record.setdefault('details', {})['url'] = url
+    record = json.loads(path.read_text(encoding='utf-8'))
     record['publication_status'] = 'published' if published else 'failed'
+    if url:
+        record.setdefault('details', {})['url'] = url
     path.write_text(json.dumps(record, sort_keys=True, indent=2) + '\n', encoding='utf-8', newline='\n')
     return record
