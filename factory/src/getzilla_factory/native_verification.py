@@ -71,33 +71,83 @@ class NativeBehaviorProbe:
                 raise ValueError("invalid expected post-call arguments")
 
 
-# The candidate subprocess is an observation source, not a verdict authority.
-# It receives only the call inputs and reports JSON; the controller compares
-# the actual observation with the independent expected value outside bwrap.
+# Unrestricted Python can print the exact envelope and exit before the call.
+# Only a checked pure module can supply proven observation evidence here. Richer
+# modules require an independently controlled external test, not a completion token
+# supplied by candidate code. The candidate still executes in the read-only sandbox.
 _OBSERVE = """
-import importlib, json, os, sys
+import ast, json, os, sys
+from pathlib import Path
+
+SAFE = {'abs': abs, 'bool': bool, 'dict': dict, 'enumerate': enumerate, 'float': float,
+        'int': int, 'len': len, 'list': list, 'max': max, 'min': min, 'range': range,
+        'sorted': sorted, 'str': str, 'sum': sum, 'tuple': tuple, 'zip': zip}
+NODES = {
+    ast.Module, ast.FunctionDef, ast.arguments, ast.arg, ast.Return, ast.Assign, ast.AugAssign,
+    ast.Expr, ast.Pass, ast.If, ast.For, ast.While, ast.Break, ast.Continue, ast.IfExp,
+    ast.Name, ast.Load, ast.Store, ast.Constant, ast.List, ast.Tuple, ast.Dict, ast.Set,
+    ast.Subscript, ast.Slice, ast.Call, ast.keyword, ast.BinOp, ast.UnaryOp, ast.BoolOp, ast.Compare,
+    ast.Add, ast.Sub, ast.Mult, ast.Div, ast.FloorDiv, ast.Mod, ast.USub, ast.UAdd,
+    ast.Not, ast.And, ast.Or, ast.Eq, ast.NotEq, ast.Lt, ast.LtE, ast.Gt, ast.GtE,
+    ast.In, ast.NotIn, ast.Is, ast.IsNot,
+}
+
+def refuse():
+    raise RuntimeError('native observation requires independent external test')
+
+def load_pure_function(module, name):
+    # A dotted import can execute package initializers. Do not silently skip them.
+    if not module.isidentifier():
+        refuse()
+    source = Path(os.getcwd()) / (module + '.py')
+    if source.resolve(strict=True) != source or not source.is_file():
+        refuse()
+    with source.open('rb') as stream:
+        raw = stream.read(131073)
+    if len(raw) > 131072:
+        refuse()
+    tree = ast.parse(raw, filename=source.name)
+    functions = {item.name for item in tree.body if type(item) is ast.FunctionDef}
+    if name not in functions:
+        refuse()
+    for item in tree.body:
+        if type(item) is ast.FunctionDef:
+            continue
+        if type(item) is ast.Expr and type(item.value) is ast.Constant and type(item.value.value) is str:
+            continue
+        if type(item) is ast.Assign and all(type(target) is ast.Name for target in item.targets):
+            # A constant initialization cannot run a candidate callable on import.
+            ast.literal_eval(item.value)
+            continue
+        refuse()
+    for node in ast.walk(tree):
+        if type(node) not in NODES:
+            refuse()
+        if type(node) is ast.FunctionDef:
+            if (node not in tree.body or node.name.startswith('__') or node.decorator_list
+                    or node.returns is not None or getattr(node, 'type_params', ())
+                    or node.args.defaults or any(item is not None for item in node.args.kw_defaults)):
+                refuse()
+        if type(node) is ast.arg and (node.arg.startswith('__') or node.annotation is not None):
+            refuse()
+        if type(node) is ast.Name and node.id.startswith('__'):
+            refuse()
+        if type(node) is ast.Call and (type(node.func) is not ast.Name
+                                      or node.func.id not in functions | SAFE.keys()):
+            refuse()
+        if type(node) is ast.keyword and node.arg is None:
+            refuse()
+    # Actual CPython compilation/call of the exact checked source. No imports,
+    # attribute access, reflection, indirect calls, arbitrary builtins or I/O.
+    namespace = {'__builtins__': SAFE.copy()}
+    exec(compile(tree, source.name, 'exec'), namespace)
+    return namespace[name]
 
 def observe():
-    # Capture the serializer and its relevant implementation before importing
-    # the candidate. A replaced serializer is a failed observation, never PASS.
-    dumps = json.dumps
-    loads = json.loads
-    encoder = json.JSONEncoder
-    encode = encoder.encode
-    iterencode = encoder.iterencode
-    c_encoder = json.encoder.c_make_encoder
-    py_encoder = json.encoder._make_iterencode
-    write = sys.stdout.write
-    arguments = loads(sys.argv[3])
-    sys.path.insert(0, os.getcwd())
-    function = getattr(importlib.import_module(sys.argv[1]), sys.argv[2])
-    value = function(*arguments)
-    if (json.dumps is not dumps or json.loads is not loads or json.JSONEncoder is not encoder
-            or encoder.encode is not encode or encoder.iterencode is not iterencode
-            or json.encoder.c_make_encoder is not c_encoder or json.encoder._make_iterencode is not py_encoder):
-        raise RuntimeError('native observation serializer changed')
-    write(dumps({'value': value, 'arguments': arguments}, ensure_ascii=True, allow_nan=False,
-                separators=(',', ':')) + '\\n')
+    arguments = json.loads(sys.argv[3])
+    value = load_pure_function(sys.argv[1], sys.argv[2])(*arguments)
+    sys.stdout.write(json.dumps({'value': value, 'arguments': arguments}, ensure_ascii=True,
+                allow_nan=False, separators=(',', ':')) + '\\n')
 
 observe()
 """
