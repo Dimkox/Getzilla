@@ -80,7 +80,8 @@ def native_writer_scope(context, task_id, node_key, base, head, acceptance, perm
         bindings = context['factory_bindings']
         if (context['workflow_context_version'] != 1 or graph['graph_digest'] != context['graph_digest']
                 or bindings[node_key] != task_id or list(bindings.values()).count(task_id) != 1
-                or context['base_sha'][node_key] != base or context['head_sha'] != head):
+                or context['base_sha'][node_key] != base
+                or context.get('node_head_sha', {}).get(node_key, context['head_sha']) != head):
             raise ValueError()
         matches = [node for node in graph['tasks'] if node['key'] == node_key]
         if len(matches) != 1:
@@ -119,6 +120,10 @@ def native_writer_scope(context, task_id, node_key, base, head, acceptance, perm
                      goal=context['goal'], node_key=node_key, title=node['title'], files=files,
                      interfaces=node['interfaces'], red=red, green=green,
                      requirements=relevant, decisions=context['decisions'], base_sha=base, head_sha=head)
+        repair = context.get('repair_details', {}).get(node_key)
+        if repair is not None:
+            # Evidence is data for the already bounded writer, not a new command or authority.
+            bound['repair_evidence'] = repair
         prompt = NATIVE_WRITER_TEMPLATE + "\n" + json.dumps(bound, sort_keys=True, ensure_ascii=True,
                                                               separators=(',', ':'), allow_nan=False)
         if len(prompt.encode()) > 262144:

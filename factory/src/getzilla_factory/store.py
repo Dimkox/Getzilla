@@ -3312,7 +3312,7 @@ class PostgresFactoryStore:
                 raise WorkflowRejected("owner")
             return state['context']
 
-    def workflow_semantic_requirements(self, packet):
+    def workflow_semantic_requirements(self, packet, *, include_source=False):
         """Read the exact source-bound native node requirements after writer finalization."""
         from .acceptance import AcceptanceError, requirement_ref
         from .execution_contracts import ExecutionContractError
@@ -3333,7 +3333,8 @@ class PostgresFactoryStore:
                 key = keys[0]
                 if (context["intent_digests"][key] != packet.legacy_intent_digest
                         or context["base_sha"][key] != packet.authority.exact_base_sha
-                        or context["head_sha"] != packet.authority.exact_head_sha):
+                        or context.get("node_head_sha", {}).get(key, context["head_sha"])
+                           != packet.authority.exact_head_sha):
                     raise ValueError()
                 covers = set(nodes[key]["covers"])
                 requirements = context["requirements"]
@@ -3342,7 +3343,9 @@ class PostgresFactoryStore:
                     raise ValueError()
                 # Match the writer's source scope: node-specific ACs and global invariants/forbidden outcomes.
                 required = covers | {value for value in requirements if value.startswith(("INV-", "FORBID-"))}
-                return frozenset(RequirementRefV1.from_dict(requirement_ref(value)).key for value in required)
+                bound = {RequirementRefV1.from_dict(requirement_ref(value)).key: requirements[value]
+                         for value in required}
+                return bound if include_source else frozenset(bound)
         except (WorkflowRejected, AcceptanceError, KeyError, TypeError, ValueError, AttributeError) as exc:
             raise ExecutionContractError("semantic_native_binding_mismatch") from exc
 
@@ -3384,6 +3387,25 @@ class PostgresFactoryStore:
                 }
             except (KeyError, TypeError) as exc:
                 raise StoreError("accepted intent cannot build an execution packet") from exc
+
+    def repair_effective_binding(self, task_id: str, repository: str, intent_digest: str,
+                                 owner: str) -> dict[str, object] | None:
+        """Observe the newest exact bound descendant, with ambiguity failing closed."""
+        with self._transaction() as cursor:
+            cursor.execute("SELECT factory.semantic_repair_effective_binding(%s,%s,%s,%s)",
+                           (task_id, repository, intent_digest, owner))
+            value = cursor.fetchone()[0]
+        if value == {"status": "ordinary"}:
+            return None
+        if not isinstance(value, dict) or set(value) != {"status", "binding"} or value["status"] != "bound":
+            raise StoreError("repair effective binding unavailable")
+        binding = value["binding"]
+        if (not isinstance(binding, dict)
+                or set(binding) != {"task_id", "intent_digest", "source_digest", "head_sha", "parent", "repair_details"}
+                or any(not isinstance(binding[name], str) or not HEX64.fullmatch(binding[name])
+                       for name in ("intent_digest", "source_digest"))):
+            raise StoreError("repair effective binding unavailable")
+        return binding
 
     def repair_execution_parent(self, grant: LeaseGrant) -> dict[str, object] | None:
         """Observe the immutable exact parent behind one current bound repair writer."""

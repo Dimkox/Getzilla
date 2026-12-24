@@ -45,6 +45,23 @@ class RepairExecutionPostgresTests(unittest.TestCase):
         self.assertEqual(service.request_semantic_repair(task.task_id, request, actor=actor, idempotency_key=key),
                          repair)
         binding = f.store.repair_child_binding(proposal, repository_id=task.repository_id)
+        effective = f.store.repair_effective_binding(task.task_id, task.repository_id,
+                                                     material["intent_digest"], pg.WORKER.actor_id)
+        details = effective.pop("repair_details")
+        self.assertEqual(details["directive_digest"], proposal.directive_digest)
+        self.assertTrue(details["unproven_requirements"])
+        self.assertEqual([finding["identity_digest"] for finding in details["findings"]],
+                         list(proposal.finding_identity_digests))
+        self.assertEqual(effective, {
+            "task_id": binding.child_task_id, "intent_digest": binding.child_intent_digest,
+            "source_digest": proposal.digest, "head_sha": proposal.parent_exact_head_sha,
+            "parent": {"task_id": proposal.parent_task_id, "run_id": proposal.parent_run_id,
+                       "fence": proposal.parent_fence, "result_digest": proposal.parent_workspace_result_digest},
+        })
+        from getzilla_factory.store import StoreError
+        with self.assertRaises(StoreError):
+            f.store.repair_effective_binding(task.task_id, task.repository_id, material["intent_digest"],
+                                             "foreign-worker")
         grant = f.service.claim(owner=pg.WORKER.actor_id, role=RunRole.WRITER, repositories=(task.repository_id,),
                                 lease_seconds=60, actor=pg.WORKER, now=datetime.now(timezone.utc))
         self.assertIsNotNone(grant)

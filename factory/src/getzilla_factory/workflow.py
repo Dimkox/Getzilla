@@ -233,6 +233,12 @@ class WorkflowBoundary:
         readiness = self._ready(state, nodes)
         if key not in readiness['ready']:
             raise WorkflowRejected(','.join(readiness['blocked'].get(key, ['node-unavailable'])))
+        repair = state['context'].get('repair_parents', {}).get(key)
+        if repair is not None:
+            if (not isinstance(repair, dict)
+                    or set(repair) != {'task_id', 'run_id', 'fence', 'result_digest'}):
+                raise WorkflowRejected('repair-parent-result-unavailable')
+            return (repair,)
         parents = parent_results(state['context'], key)
         if len(parents) < len(nodes[key].get('depends_on', [])):
             raise WorkflowRejected('parent-result-unavailable')
@@ -508,8 +514,10 @@ class NativeWorkflowBoundary(WorkflowBoundary):
                      owner=route['session_id'], permission=permission, source_current=True,
                      convergence=report['status'], nodes=nodes, bindings=bindings, accepted=accepted,
                      context=context)
+        context['intent_digests'] = {node['key']: by_source[source_ids[node['key']]][3]['intent_digest'] for node in nodes}
         for node in nodes:
-            task_id, _, run_id, _, _ = by_source[source_ids[node['key']]]
+            key = node['key']
+            task_id, task_state, run_id, original, _ = by_source[source_ids[key]]
             # A current, fenced completed result plus deterministic semantic pass is
             # acceptance. A terminal proposal or external phase alone cannot pass.
             cursor.execute('SELECT factory.workflow_prerequisite_evidence_v1(%s,%s,%s,%s,%s)',
@@ -517,11 +525,56 @@ class NativeWorkflowBoundary(WorkflowBoundary):
             value = cursor.fetchone()[0]
             if isinstance(value, str):
                 value = json.loads(value)
+            # Original publication and source binding remain unchanged. Only a
+            # terminal non-accepted node can select its already bound repair.
+            if task_state in {'ready_for_human', 'needs_human'} and not (value and 'proof' in value):
+                cursor.execute('SELECT factory.semantic_repair_effective_binding(%s,%s,%s,%s)',
+                               (task_id, self.repository_id, original['intent_digest'], route['session_id']))
+                effective = cursor.fetchone()[0]
+                if effective != {'status': 'ordinary'}:
+                    if not isinstance(effective, dict) or effective.get('status') != 'bound':
+                        raise WorkflowRejected('repair-binding-unavailable')
+                    bound = effective['binding']
+                    cursor.execute('''SELECT i.body,t.created_at FROM factory.tasks t
+                        JOIN factory.accepted_intents i ON i.intent_id=t.intent_id
+                        WHERE t.task_id=%s AND t.repository_id=%s AND i.intent_digest=%s
+                        AND t.intake_actor_kind='repair_broker' AND t.intake_actor_id='semantic-repair-child-broker'
+                        FOR UPDATE OF t''',
+                        (bound['task_id'], self.repository_id, bound['intent_digest']))
+                    child = cursor.fetchone()
+                    if child is None:
+                        raise WorkflowRejected('repair-binding-unavailable')
+                    body, admitted_at = child
+                    if (body['source_id'] != bound['source_digest'] or body['source_digest'] != bound['source_digest']
+                            or body['governance']['exact_head_sha'] != bound['head_sha']
+                            or any(body[field] != original[field] for field in
+                                   ('repository_id', 'route_id', 'change_id', 'spec_digest', 'policy_digest',
+                                    'exact_base_sha', 'acceptance_ids'))):
+                        raise WorkflowRejected('repair-binding-unavailable')
+                    intake_data = {field: item for field, item in body.items()
+                                   if field not in {'intent_digest', 'idempotency_key'}}
+                    intake_data['m0_authority'] = {field: item for field, item in body['m0_authority'].items()
+                                                   if item is not None}
+                    try:
+                        child_intake = TaskIntakeV1.from_dict(intake_data, now=admitted_at)
+                    except (ValueError, KeyError, TypeError) as exc:
+                        raise WorkflowRejected('repair-binding-unavailable') from exc
+                    if child_intake.intent_digest != bound['intent_digest'] or not self.verify_authority(cursor, child_intake):
+                        raise WorkflowRejected('repair-authority-unavailable')
+                    bindings[key] = bound['task_id']
+                    limits[key] = body['limits']
+                    context['intent_digests'][key] = bound['intent_digest']
+                    context.setdefault('node_head_sha', {})[key] = bound['head_sha']
+                    context.setdefault('repair_parents', {})[key] = bound['parent']
+                    context.setdefault('repair_details', {})[key] = bound['repair_details']
+                    cursor.execute('SELECT factory.semantic_workflow_repair_evidence(%s,%s,%s,%s,%s)',
+                                   (bound['task_id'], self.repository_id, bound['source_digest'],
+                                    authority['spec_digest'], bound['head_sha']))
+                    value = cursor.fetchone()[0]
             if value is not None and 'proof' in value:
                 accepted[node['key']] = dict(self.acceptance_binding(state, node['key']), evidence=value['proof'])
             elif value is not None and value.get('stale') is True:
                 accepted[node['key']] = {'stale': True}
         context['dependency_evidence'] = dict(accepted)
         context['factory_bindings'] = dict(bindings)
-        context['intent_digests'] = {node['key']: by_source[source_ids[node['key']]][3]['intent_digest'] for node in nodes}
         return state
