@@ -137,6 +137,7 @@ MANAGED_FILES = (
     "schemas/governance-handoff-v1.schema.json",
     "schemas/workflow-source-v1.schema.json",
     "schemas/workflow-task-graph-v1.schema.json",
+    "schemas/workflow-task-graph-v2.schema.json",
     "schemas/workflow-convergence-report-v1.schema.json",
     "schemas/skill-preflight.v1.schema.json",
     "docs/skill-preflight.md",
@@ -144,6 +145,7 @@ MANAGED_FILES = (
     "engineering/vendor-custody/bmad-whitespace.json",
     "engineering/vendor-custody/bmad-whitespace.md",
     "schemas/requirement-intake-v1.schema.json",
+    "schemas/requirement-intake-v3.schema.json",
     "schemas/intake-readiness-v1.schema.json",
 )
 ROOT_HOOK_SHIMS = frozenset(

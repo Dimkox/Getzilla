@@ -381,6 +381,28 @@ class PacketClientTests(unittest.TestCase):
         self.assertNotIn(str(self.home), checks)
         self.assertNotIn(str(self.repo / ".git"), checks)
 
+    def test_packet_checker_dependency_mount_is_read_only_and_not_in_writer(self):
+        proxy = self.root / "proxy"
+        proxy.touch()
+        dep = self.root / "dependency"
+        dep.mkdir()
+        dest = Path("/usr/local/lib/python3.12/dist-packages/example")
+        base = object.__new__(BubblewrapConfine)
+        base.identity = "fixture"
+        base._checker_mounts = ((dep, dest),)
+        boundary = _ProxySocketConfine(base, proxy, packet_only=True)
+        writer = boundary.command(WriterSpec(self.repo, self.tree, self.home, packet_files=tuple(self.paths)))
+        self.assertNotIn(str(dep), writer)
+        checks = boundary.command(WriterSpec(self.repo, self.tree, self.home, checking=True))
+        index = checks.index(str(dep))
+        self.assertEqual(("--ro-bind", str(dep), str(dest)), checks[index - 1:index + 2])
+        self.assertNotIn(str(proxy), checks)
+        self.assertNotIn(str(self.home), checks)
+        self.assertLess(checks.index(str(dest)), checks.index("--remount-ro"))
+        base._checker_mounts = ((self.tree, dest),)
+        with self.assertRaises(ValueError):
+            boundary.command(WriterSpec(self.repo, self.tree, self.home, checking=True))
+
     def test_boundary_refuses_missing_directory_link_and_traversal(self):
         (self.tree / "link").symlink_to("private")
         (self.tree / "dir").mkdir()

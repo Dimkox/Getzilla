@@ -16,6 +16,31 @@ from getzilla.requirements_intake import IntakeError
 
 
 class ProductSourceTests(unittest.TestCase):
+    def test_supplemental_adapter_projection_is_reusable_advisory_only(self):
+        from getzilla import product_sources as module
+
+        self.assertTrue(hasattr(module, "project_supplemental_source"),
+                        "standalone supplemental projection is required")
+        payload = b"synthetic image payload"
+        source = {"id": "source-supplemental", "media_type": "image/png",
+                  "path": "docs/source.png", "sha256": hashlib.sha256(payload).hexdigest(),
+                  "commit": "a" * 40, "requirement_ids": ["REQ-001"]}
+        obligations = [{"id": "REQ-001", "criterion_ids": ["AC-002", "AC-001"]},
+                       {"id": "REQ-002", "criterion_ids": ["AC-003"]}]
+        row = module.project_supplemental_source("original goal", source, obligations, payload)
+        self.assertEqual(row["path"], source["path"])
+        self.assertEqual(row["commit"], source["commit"])
+        self.assertEqual(row["requirement_ids"], ["REQ-001"])
+        self.assertEqual(row["criterion_ids"], ["AC-001", "AC-002"])
+        projection = row["projection"]
+        self.assertFalse(projection["mapping_current"])
+        self.assertNotIn("extracted_content", projection)
+        candidate = projection["adapter_candidate"]
+        self.assertEqual(candidate["snapshot_digest"], source["sha256"])
+        self.assertFalse(candidate["authority"])
+        self.assertFalse(candidate["receipt_eligible"])
+        self.assertEqual(row, module.project_supplemental_source("original goal", source, obligations, payload))
+
     def publish_native_sources(self, root):
         fixture = test_intake_publication.PublicationTests()
         package, intent = fixture.fixture(root)
