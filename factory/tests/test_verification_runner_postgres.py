@@ -7,12 +7,15 @@ refused before anything is written, so the semantic tables stay empty.
 """
 
 import os
+import json
+from hashlib import sha256
 import subprocess
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest.mock import patch
 import unittest
 import uuid
+from contextlib import nullcontext
 from dataclasses import replace
 from datetime import datetime, timezone
 from types import SimpleNamespace
@@ -44,6 +47,7 @@ from getzilla_factory.verification_runner import (
 )
 from getzilla_factory.workspace import WorkspaceSnapshotV1, TrustedGitBroker, TrustedWorkspaceBroker, WorkspaceHandle, WorkspacePolicy
 from getzilla_factory.launcher import anchor_result
+from getzilla_factory.workflow import NativeWorkflowBoundary
 from getzilla_factory import native_verification_host as host
 from getzilla_factory.native_verification import NativeProbeBinding, NativeBehaviorProbe
 from getzilla_factory.contracts import ContractError
@@ -467,9 +471,6 @@ class VerificationRunnerPostgresTests(unittest.TestCase):
         plan = tuple(NativeProbeBinding(RequirementRefV1(kind, name), canonical_digest(source[f"{kind}:{name}"]),
                                        NativeBehaviorProbe(name, "answer", "answer", "[]", expected))
                      for kind, name in keys)
-        qualified = {"repository_id": task.repository_id, "task_id": task.task_id,
-                     "result_digest": result.workspace_result_digest, "head_sha": result.exact_head_sha,
-                     "input_head_sha": base, "bindings": plan, "risk_level": "low", "diff_limit": 100}
 
         class TestProcessOnly:
             def command(self, spec):
@@ -480,11 +481,59 @@ class VerificationRunnerPostgresTests(unittest.TestCase):
         adjudicator = Actor("t07-adjudicator", "adjudicator", frozenset({"semantic:adjudicate"}),
                             frozenset({task.repository_id}))
         host._check_role_ports(fixture.service)
-        with patch.object(host, "_read_qualification", return_value=qualified), patch.object(
-            self.store, "workflow_semantic_requirements", return_value=source
+        material = fixture.service.semantic_candidate(task.task_id, result.workspace_result_digest,
+                                                       actor=fixture.coordinator_actor)
+        packet = material["packet"]
+        # Exercise the real source selector and DB read transaction rather than
+        # mock its return. Native route/artifacts have explicit test custody.
+        boundary = NativeWorkflowBoundary(repo, task.repository_id, verify_authority=None)
+        self.store.workflow_boundary = boundary
+        state = {"graph_digest": "1" * 64, "authority_digest": "2" * 64, "owner": packet.owner,
+                 "permission": "allow", "source_current": True, "convergence": "pass",
+                 "nodes": [{"key": "node-a", "depends_on": [], "covers": list(packet.acceptance_ids)}],
+                 "bindings": {"node-a": task.task_id}, "accepted": {},
+                 "context": {"goal": "test", "specification": "source", "decisions": [],
+                     "requirements": {name: source[f"{kind}:{name}"] for kind, name in keys},
+                     "base_sha": {"node-a": base}, "head_sha": base, "verification": ["test"],
+                     "limits": {"node-a": 1}, "intent_digests": {"node-a": packet.legacy_intent_digest}}}
+        with patch.object(boundary, "_load_current", return_value=state), patch.object(
+            boundary, "locked", side_effect=nullcontext
         ), patch("getzilla_factory.native_verification.BubblewrapConfine", TestProcessOnly):
-            verdict = host.verify_qualified_native_result(fixture.service, result, repo, scratch, None, "a" * 64,
-                actor=fixture.coordinator_actor, validator_actor=validator, adjudicator_actor=adjudicator, enabled=True)
+            _, selected_source = fixture.service.native_verification_source(task.task_id, result.workspace_result_digest,
+                                                                            actor=fixture.coordinator_actor)
+            self.assertEqual(selected_source, source)
+            independent = {"schema_version": 1, "repository_id": task.repository_id, "task_id": task.task_id,
+                           "intent_digest": material["packet"].legacy_intent_digest, "input_head_sha": base,
+                           "risk_level": "low", "diff_limit": 100,
+                           "bindings": [{"requirement": item.requirement.to_dict(), "source_digest": item.source_digest,
+                                         "probe": item.probe.__dict__} for item in plan]}
+            raw = json.dumps(independent).encode()
+            digest = sha256(raw).hexdigest()
+            with patch.object(host, "_read_pinned_root_bytes", return_value=raw):
+                compiled = host.compile_qualified_native_plan(fixture.service, result, None, digest,
+                    actor=fixture.coordinator_actor, enabled=True)
+                self.assertEqual(compiled.qualification_digest, sha256(compiled.qualification_bytes).hexdigest())
+                self.assertEqual(host._parse_qualification(compiled.qualification_bytes)["holdout_digest"], digest)
+                stale = dict(independent, intent_digest="f" * 64)
+                stale_raw = json.dumps(stale).encode()
+                with patch.object(host, "_read_pinned_root_bytes", return_value=stale_raw):
+                    with self.assertRaisesRegex(ContractError, "native_verification_source_mismatch"):
+                        host.compile_qualified_native_plan(fixture.service, result, None, sha256(stale_raw).hexdigest(),
+                            actor=fixture.coordinator_actor, enabled=True)
+                changed = dict(independent, bindings=independent["bindings"][:-1])
+                changed_raw = json.dumps(changed).encode()
+                with patch.object(host, "_read_pinned_root_bytes", return_value=changed_raw):
+                    with self.assertRaisesRegex(ContractError, "native_verification_source_mismatch"):
+                        host.compile_qualified_native_plan(fixture.service, result, None, sha256(changed_raw).hexdigest(),
+                            actor=fixture.coordinator_actor, enabled=True)
+                import psycopg
+                with psycopg.connect(DATABASE_URL) as connection:
+                    self.assertEqual(connection.execute(
+                        "SELECT count(*) FROM factory.semantic_subjects").fetchone()[0], 0)
+                with patch.object(host, "_read_pinned_root_bytes", return_value=compiled.qualification_bytes):
+                    verdict = host.verify_qualified_native_result(fixture.service, result, repo, scratch, None,
+                        compiled.qualification_digest, actor=fixture.coordinator_actor,
+                        validator_actor=validator, adjudicator_actor=adjudicator, enabled=True)
         self.assertEqual(verdict.decision, decision)
         self.assertEqual(fixture.service.get_semantic_verdict(task.task_id, verdict.subject_digest,
                          actor=fixture.coordinator_actor)["verdict"], verdict.to_dict())

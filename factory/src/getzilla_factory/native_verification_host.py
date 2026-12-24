@@ -3,6 +3,7 @@
 An independently supplied, root-custodied plan pins the real candidate and
 original requirements. No model or caller-supplied verdict is accepted.
 """
+from dataclasses import dataclass
 from hashlib import sha256
 from pathlib import Path
 import stat
@@ -12,7 +13,7 @@ from .execution_contracts import WorkspaceResultV1
 from .models import Actor
 from .native_install import _read, _verify_directory
 from .native_verification import (
-    NativeBehaviorProbe, NativeProbeBinding, _OBSERVE, _strict_json, verify_native_result,
+    NativeBehaviorProbe, NativeProbeBinding, _OBSERVE, _canonical_json, _strict_json, verify_native_result,
 )
 from .semantic_contracts import RequirementRefV1, ValidatorIdentityV1
 from .service import FactoryService
@@ -29,13 +30,17 @@ INVALID = 'native_verification_qualification_invalid'
 def _parse_qualification(raw):
     try:
         value = _strict_json(raw)
-        if type(value) is not dict or set(value) != {
-            'schema_version', 'repository_id', 'task_id', 'result_digest', 'head_sha',
-            'input_head_sha', 'bindings', 'risk_level', 'diff_limit',
-        }:
+        fields = {'schema_version', 'repository_id', 'task_id', 'result_digest', 'head_sha',
+                  'input_head_sha', 'bindings', 'risk_level', 'diff_limit'}
+        if type(value) is not dict or type(value.get('schema_version')) is not int:
             raise ValueError(INVALID)
-        if (type(value['schema_version']) is not int or value['schema_version'] != 1
-                or any(type(value[key]) is not str or not value[key] or len(value[key]) > 200
+        if value['schema_version'] == 2:
+            fields.add('holdout_digest')
+            if not HEX64.fullmatch(value.get('holdout_digest', '')):
+                raise ValueError(INVALID)
+        if set(value) != fields or value['schema_version'] not in (1, 2):
+            raise ValueError(INVALID)
+        if (any(type(value[key]) is not str or not value[key] or len(value[key]) > 200
                        for key in ('repository_id', 'task_id'))
                 or not HEX64.fullmatch(value['result_digest'])
                 or not HEX40.fullmatch(value['head_sha']) or not HEX40.fullmatch(value['input_head_sha'])
@@ -63,7 +68,7 @@ def _parse_qualification(raw):
         raise ContractError(INVALID) from exc
 
 
-def _read_qualification(path, digest):
+def _read_pinned_root_bytes(path, digest):
     try:
         if (type(digest) is not str or not HEX64.fullmatch(digest) or not isinstance(path, Path)
                 or not path.is_absolute() or path.resolve(strict=True) != path):
@@ -73,9 +78,74 @@ def _read_qualification(path, digest):
         if (info.st_uid != 0 or stat.S_IMODE(info.st_mode) not in (0o444, 0o644)
                 or len(raw) > 65536 or sha256(raw).hexdigest() != digest):
             raise ValueError(INVALID)
-        return _parse_qualification(raw)
+        return raw
     except (ValueError, OSError) as exc:
         raise ContractError(INVALID) from exc
+
+
+def _read_qualification(path, digest):
+    return _parse_qualification(_read_pinned_root_bytes(path, digest))
+
+
+@dataclass(frozen=True)
+class CompiledNativePlan:
+    qualification_bytes: bytes
+    qualification_digest: str
+
+
+def compile_qualified_native_plan(service, result, holdout_path, holdout_digest, *, actor, enabled=False):
+    """Prepare immutable bytes only; the operator still approves and installs them.
+
+    Holdout expectations must come from the separate independently approved
+    root-owned input, not a result, candidate, inference, or arbitrary verdict.
+    No timestamps in a caller-provided document prove independent authorship.
+    """
+    if enabled is not True:
+        raise ContractError('native_verification_host_disabled')
+    try:
+        holdout = _strict_json(_read_pinned_root_bytes(holdout_path, holdout_digest))
+        if (type(holdout) is not dict or set(holdout) != {
+            'schema_version', 'repository_id', 'task_id', 'intent_digest', 'input_head_sha',
+            'bindings', 'risk_level', 'diff_limit',
+        } or type(holdout['schema_version']) is not int or holdout['schema_version'] != 1
+                or any(type(holdout[key]) is not str or not holdout[key] or len(holdout[key]) > 200
+                       for key in ('repository_id', 'task_id'))
+                or not HEX40.fullmatch(holdout['input_head_sha'])
+                or not HEX64.fullmatch(holdout['intent_digest'])):
+            raise ValueError(INVALID)
+    except (ValueError, TypeError, RecursionError, UnicodeError) as exc:
+        raise ContractError(INVALID) from exc
+    _check_role_ports(service)
+    if (type(actor) is not Actor or actor.kind != 'operator'
+            or actor.scopes != frozenset({'semantic:publish', 'semantic:assign', 'semantic:read'})
+            or actor.repositories != frozenset({holdout['repository_id']})):
+        raise ContractError('native_verification_role_ports_invalid')
+    if (type(result) is not WorkspaceResultV1 or result.task_id != holdout['task_id']
+            or service.store.get_task(result.task_id).repository_id != holdout['repository_id']):
+        raise ContractError('native_verification_result_stale')
+    material, source = service.native_verification_source(result.task_id, result.workspace_result_digest, actor=actor)
+    packet, snapshot = material['packet'], material['snapshot']
+    if (material['result'] != result or snapshot.result_head_sha != result.exact_head_sha
+            or snapshot.input_head_sha != holdout['input_head_sha']
+            or packet.authority.exact_head_sha != snapshot.input_head_sha):
+        raise ContractError('native_verification_result_stale')
+    if packet.legacy_intent_digest != holdout['intent_digest']:
+        raise ContractError('native_verification_source_mismatch')
+    plan = {key: value for key, value in holdout.items() if key != 'intent_digest'}
+    plan.update(schema_version=2, result_digest=result.workspace_result_digest, head_sha=result.exact_head_sha,
+                holdout_digest=holdout_digest)
+    try:
+        raw = _canonical_json(plan).encode()
+    except (ValueError, TypeError, RecursionError, UnicodeError) as exc:
+        raise ContractError(INVALID) from exc
+    if len(raw) > 65536:
+        raise ContractError(INVALID)
+    validated = _parse_qualification(raw)
+    bindings = validated['bindings']
+    if (set(source) != {item.requirement.key for item in bindings}
+            or any(canonical_digest(source[item.requirement.key]) != item.source_digest for item in bindings)):
+        raise ContractError('native_verification_source_mismatch')
+    return CompiledNativePlan(raw, sha256(raw).hexdigest())
 
 
 def _check_role_ports(service):

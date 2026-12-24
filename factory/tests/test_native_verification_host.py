@@ -19,6 +19,16 @@ class NativeVerificationHostTests(unittest.TestCase):
                                                     actor=None, validator_actor=None, adjudicator_actor=None)
             read.assert_not_called()
 
+    def test_compiler_disabled_before_read(self):
+        with patch.object(host, '_read_pinned_root_bytes') as read:
+            with self.assertRaisesRegex(ContractError, 'native_verification_host_disabled'):
+                host.compile_qualified_native_plan(None, None, None, None, actor=None)
+            read.assert_not_called()
+        with TemporaryDirectory() as temp:
+            with self.assertRaisesRegex(ContractError, 'native_verification_qualification_invalid'):
+                host.compile_qualified_native_plan(None, None, Path(temp) / 'absent.json', 'a' * 64,
+                                                   actor=None, enabled=True)
+
     def test_qualification_checks_custody_and_exact_digest(self):
         with TemporaryDirectory() as temp:
             path = Path(temp) / 'plan.json'
