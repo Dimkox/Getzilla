@@ -346,7 +346,7 @@ class LocalModelWriter:
         return self._writer.identity_extra
 
     def run(self, packet, prompt: str, stop: WriterStop | None = None,
-            parent_results: tuple[dict, ...] = ()) -> LocalWriterResult:
+            parent_results: tuple[dict, ...] = (), parent_starts: tuple[str, ...] = ()) -> LocalWriterResult:
         # The files of the closed area are the allowed paths of the packet, read per run: an
         # empty list has no writable file, so the run is refused before any process starts.
         files = tuple(packet.capability_policy.allowed_paths)
@@ -371,6 +371,8 @@ class LocalModelWriter:
                 native_regression=writer.native_regression,
             )
         # The model writer starts on the same verified parents as the writer without a model.
+        if parent_starts:
+            return writer.run(packet, prompt, stop=stop, parent_results=parent_results, parent_starts=parent_starts)
         return writer.run(packet, prompt, stop=stop, parent_results=parent_results)
 
 
