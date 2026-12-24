@@ -133,7 +133,7 @@ def _native_template():
 
 
 def _native_scope(graph, granted, checks):
-    """The exact files and the one check of a graph. Both only narrow what the source profile holds."""
+    """The exact files and check union of a graph. Both only narrow what the source profile holds."""
     try:
         nodes = json.loads(graph)["tasks"]
         files = sorted({name for node in nodes for name in node["files"]})
@@ -143,14 +143,9 @@ def _native_scope(graph, granted, checks):
         raise ValueError("native_profile_graph_invalid") from exc
     if any(not any(name == path or name.startswith(path + "/") for path in granted) for name in files):
         raise ValueError("native_profile_files_outside_grant")
-    # The writer of a profile runs every check of the profile on each node. A graph with several GREEN
-    # commands would fail its first node on the check of a later one.
-    if len(greens) != 1:
-        raise ValueError("native_profile_checks_mixed")
-    green = list(greens.pop())
-    if green not in checks:
+    if any(list(green) not in checks for green in greens):
         raise ValueError("native_profile_check_outside_grant")
-    return files, [green]
+    return files, [list(green) for green in sorted(greens)]
 
 
 def _native(data, files, checks, prompt_file):
