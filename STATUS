@@ -1636,3 +1636,4 @@
 2026-12-24T08:51:00Z verify 0 PR#1158 Codex P1 RED2 GREEN67 FIT pass; Jira265/12802
 2026-12-24T08:51:00Z review 0 PR#1158 4c01d90cbe7c9dd6ecb9c8dbf41139d94ff29c87
 2026-12-24T08:40:00Z review_result APPROVE PR#1158 4c01d90cbe7c9dd6ecb9c8dbf41139d94ff29c87 exact tests fitness Linux+Windows PASS
+2026-12-24T08:45:00Z review_result INCONCLUSIVE PR#1158 4c01d90cbe7c9dd6ecb9c8dbf41139d94ff29c87 correction required Linux+Windows absent startup_failure 51549355618
