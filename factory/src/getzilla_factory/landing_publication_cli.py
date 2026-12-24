@@ -8,9 +8,9 @@ from pathlib import Path
 import sqlite3
 
 from .contracts import canonical_json
-from .landing_artifact import MAX_ARCHIVE_BYTES
+from .landing_artifact import MAX_ARCHIVE_BYTES, ExactGitLandingArtifactSource, LandingArtifactError
 from .landing_artifact_retention import RetainedLandingArtifact
-from .landing_contracts import LandingInputV1, SiteArtifactV1, strict_json_object
+from .landing_contracts import CANONICAL_ORIGIN, LandingInputV1, SiteArtifactV1, strict_json_object
 from .landing_sqlite_store import APPLICATION_ID, SCHEMA_VERSION
 from .settings import read_private_file
 
@@ -119,7 +119,7 @@ def main(argv=None, *, control_root: Path | None = None, authority=None) -> int:
 
     root = control_root or Path(__file__).resolve().parents[3]
     parser = argparse.ArgumentParser(description="Exact local-filesystem landing publication; disabled by default")
-    parser.add_argument("phase", choices=("prepare", "apply", "reconcile", "status", "observe"))
+    parser.add_argument("phase", choices=("prepare", "apply", "reconcile", "status", "observe", "qualify-source"))
     parser.add_argument("--config", required=True)
     parser.add_argument("--action", choices=("stage", "activate", "restore"))
     parser.add_argument("--request-id")
@@ -127,6 +127,9 @@ def main(argv=None, *, control_root: Path | None = None, authority=None) -> int:
     parser.add_argument("--job-id")
     parser.add_argument("--restore-from")
     parser.add_argument("--live", action="store_true")
+    parser.add_argument("--source-repository")
+    parser.add_argument("--observed-source-sha")
+    parser.add_argument("--observed-source-tree")
     arguments = parser.parse_args(argv)
     store = None
     try:
@@ -136,6 +139,28 @@ def main(argv=None, *, control_root: Path | None = None, authority=None) -> int:
             raise PublicationError("publication_authority_unavailable")
         config, target = _config(arguments.config, root)
         adapter = FilesystemLandingPublisher(target)
+        if arguments.phase == "qualify-source":
+            if (arguments.live or not arguments.source_repository or not arguments.observed_source_sha
+                    or not arguments.observed_source_tree):
+                raise PublicationError("publication_source_qualification_arguments")
+            try:
+                source = ExactGitLandingArtifactSource(Path(arguments.source_repository)).inspect_qualification(
+                    arguments.observed_source_sha, arguments.observed_source_tree,
+                )
+            except LandingArtifactError as exc:
+                raise PublicationError(str(exc)) from exc
+            observation = adapter.observe()
+            reasons = source["reasons"]
+            if target.public_origin != CANONICAL_ORIGIN.rstrip("/"):
+                reasons = sorted(set([*reasons, "publication_target_origin"]))
+            result = {
+                "schema_version": 1, "state": "blocked" if reasons else "compatible_read_only",
+                "adapter": "filesystem-landing", "target_digest": observation["target_digest"],
+                "qualified": False, "http_origin_verified": False,
+                "source": source, "reasons": reasons, "target_observation": observation,
+            }
+            print(canonical_json(result).decode("utf-8"))
+            return 2 if reasons else 0
         if arguments.phase == "observe":
             result = adapter.observe()
         else:

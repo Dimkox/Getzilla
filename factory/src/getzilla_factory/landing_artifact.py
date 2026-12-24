@@ -14,8 +14,10 @@ import subprocess
 import tempfile
 import zipfile
 
+from . import landing_renderer
 from .contracts import canonical_json
 from .landing_contracts import (
+    CANONICAL_ORIGIN,
     LandingAttemptV1,
     LandingEvaluationV1,
     SiteArtifactV1,
@@ -152,6 +154,96 @@ class ExactGitLandingArtifactSource:
         self._git_executable = str(Path(git).resolve())
         # Preserve the multicall symlink name; resolving it changes argv[0].
         self._upload_pack = str(Path(upload_pack).absolute())
+
+    def inspect_qualification(self, observed_sha: str, observed_tree: str) -> dict:
+        """Read exact local Git objects; supplied remote facts are not remote proof."""
+        if any(not isinstance(value, str) or not _HEX40.fullmatch(value)
+               for value in (observed_sha, observed_tree)):
+            raise LandingArtifactError("source_observation_identity")
+        repository = self._source
+        if not (repository / ".git").is_dir():
+            raise LandingArtifactError("source_identity")
+        environment = {
+            **self._environment(repository),
+            "GIT_NO_REPLACE_OBJECTS": "1",
+            "GIT_NO_LAZY_FETCH": "1",
+            "GIT_ALLOW_PROTOCOL": "",
+            "GIT_OPTIONAL_LOCKS": "0",
+            "GIT_CONFIG_COUNT": "1",
+            "GIT_CONFIG_KEY_0": "protocol.allow",
+            "GIT_CONFIG_VALUE_0": "never",
+        }
+
+        def git(*args):
+            return self._git(args, cwd=repository, env=environment).strip()
+
+        def fingerprint():
+            return (git("rev-parse", "HEAD"), git("rev-parse", "HEAD^{tree}"),
+                    git("for-each-ref", "--format=%(refname)%00%(objectname)"))
+
+        before = fingerprint()
+        sha, tree = (item.decode("ascii") for item in before[:2])
+        if not _HEX40.fullmatch(sha) or not _HEX40.fullmatch(tree):
+            raise LandingArtifactError("source_identity")
+        inventory = {member.path: member for member in _tree_members(self, repository, sha, environment)}
+        if len(inventory) > 4096:
+            raise LandingArtifactError("source_inventory_limit")
+        approved = set(DEPLOY_MEMBERS)
+
+        def committed_text(path):
+            member = inventory.get(path)
+            if member is None:
+                raise LandingArtifactError("source_manifest_member_missing")
+            size = int(git("cat-file", "-s", member.object_id))
+            if not 0 < size <= landing_renderer.MAX_LANDING_FILE_BYTES:
+                raise LandingArtifactError("source_manifest_member_size")
+            body = self._git(("cat-file", "blob", member.object_id), cwd=repository, env=environment)
+            if len(body) != size or _git_blob_id(body) != member.object_id:
+                raise LandingArtifactError("source_manifest_member_identity")
+            return body.decode("utf-8")
+
+        index, sitemap = committed_text("index.html"), committed_text("sitemap.xml")
+        alternates = re.findall(
+            r'<link\s+rel="alternate"\s+hreflang="([^"]+)"\s+href="([^"]+)">', index,
+        )
+        locations = re.findall(r"<loc>([^<]+)</loc>", sitemap)
+        reasons = []
+        if not locations or len(locations) != len(re.findall(r"<loc(?:\s|>)", sitemap)):
+            reasons.append("source_sitemap_shape")
+        if ("<!DOCTYPE" in sitemap.upper() or "<!ENTITY" in sitemap.upper()
+                or len(locations) > 1024 or len(alternates) > 128):
+            raise LandingArtifactError("source_manifest_shape")
+        if (sha, tree) != (observed_sha, observed_tree):
+            reasons.append("source_observation_mismatch")
+        if (sha, tree) != (landing_renderer.TARGET_BASE_SHA, landing_renderer.TARGET_BASE_TREE):
+            reasons.append("source_epoch_unapproved")
+        try:
+            landing_renderer.source_surface_facts(index)
+        except landing_renderer.LandingRenderError as exc:
+            reasons.append(str(exc))
+        routes = {_source_route(href) for href in [*(href for _, href in alternates), *locations]}
+        unpackaged = sorted(routes - approved)
+        missing_routes = sorted(routes - set(inventory))
+        missing_members = sorted(approved - set(inventory))
+        if unpackaged:
+            reasons.append("source_manifest_routes_missing")
+        if missing_routes or missing_members:
+            reasons.append("source_git_members_missing")
+        if before != fingerprint():
+            raise LandingArtifactError("source_mutation")
+        return {
+            "source_sha": sha, "source_tree": tree,
+            "observed_source_sha": observed_sha, "observed_source_tree": observed_tree,
+            "pinned_source_sha": landing_renderer.TARGET_BASE_SHA,
+            "pinned_source_tree": landing_renderer.TARGET_BASE_TREE,
+            "remote_ref_verified": False, "worktree_verified": False,
+            "index_object_id": inventory["index.html"].object_id,
+            "sitemap_object_id": inventory["sitemap.xml"].object_id,
+            "hreflang_count": len(alternates), "sitemap_route_count": len(locations),
+            "approved_member_count": len(approved), "declared_routes": sorted(routes),
+            "unpackaged_routes": unpackaged, "missing_routes": missing_routes,
+            "missing_deploy_members": missing_members, "reasons": sorted(set(reasons)),
+        }
 
     @contextmanager
     def materialize(
@@ -637,6 +729,18 @@ class LandingArtifactPackager:
             temporary_zip.unlink(missing_ok=True)
             if temporary_sidecar is not None:
                 temporary_sidecar.unlink(missing_ok=True)
+
+
+def _source_route(href: str) -> str:
+    if not href.startswith(CANONICAL_ORIGIN):
+        raise LandingArtifactError("source_route_origin")
+    path = href.removeprefix(CANONICAL_ORIGIN)
+    if not path or path.endswith("/"):
+        path += "index.html"
+    if not re.fullmatch(r"[a-zA-Z0-9_.-]+(?:/[a-zA-Z0-9_.-]+)*\.html", path):
+        raise LandingArtifactError("source_route_path")
+    _validate_path(path)
+    return path
 
 
 def _validated_inventory(
