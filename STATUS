@@ -1626,3 +1626,4 @@
 2026-12-24T07:02:00Z ci fail PR#1167 exact b619a0ef osv:crates.io SSL handshake timeout; Jira258/12783
 2026-12-24T07:02:00Z check 0 #563 10 reviewed exact PRs green; owner decision inventory Jira258/12783
 2026-12-24T07:33:00Z verify 0 PR#1169 independent 7 replay RED/new-first GREEN; all 8 IDs stable; Jira258/12784
+2026-12-24T08:03:00Z preflight 0 #563 11 exact PRs clean tree; GREEN250; Jira258/12785
