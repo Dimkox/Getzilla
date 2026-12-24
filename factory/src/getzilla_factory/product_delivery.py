@@ -98,6 +98,7 @@ def publish_product_workflow(
     """
     boundary = NativeWorkflowBoundary(
         native.root, repository_id, verify_authority=lambda _cursor, _intake: False, product_root=root_task_id,
+        native_port=native,
     )
     change_id, requirements_path = native.package()
     intake = publish_product_intake(
