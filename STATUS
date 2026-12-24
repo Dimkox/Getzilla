@@ -1568,3 +1568,6 @@
 2026-12-24T03:39:30Z preflight 0 #563 native heterogeneous composition GREEN156; Jira258/12739
 2026-12-24T04:02:00Z verdict APPROVE PR#1173 0e946545e5cda562f1f7edac88d96dab9d4bc1c0 Grok; Jira265/12740
 2026-12-24T04:02:00Z verdict APPROVE PR#1174 8b547c19f31239763087d1ff0a17bec70fb33419 Grok; Jira265/12741
+2026-12-24T03:45:36Z intake 0 #1171 submitted7 skipped7 rejected0; rate_limited retry04:40:42; Jira258/12743
+2026-12-24T04:00:07Z coordinate 0 #563 Grok reviews1173/1174 then native client; Jira258/12743
+2026-12-24T04:02:00Z verify gap #418 native lacks RED witness; real local base0/checks_passed; Jira252/12742
