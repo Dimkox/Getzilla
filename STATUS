@@ -1997,3 +1997,6 @@
 2026-12-24T22:00:45Z hold 1 #1201 labeled18:38 no PR/refusal; direct claw unavailable
 2026-12-24T22:03:00Z ready 0 PR#1222 15245ca5 independent architecture+App clean
 2026-12-24T22:03:00Z hold 1 PR#1219 dormant proof not bound to persisted operation
+2026-12-24T22:09:10Z review 0 PR#1223 8ad48ec06bd21f94050d5a76b07fbb355ede7aac
+2026-12-24T22:09:10Z stage 0 5a495ddc T13 strict prior capture; typed review only
+2026-12-24T22:09:10Z stage 0 3e33fa27 T10 actual main compatibility PG/Git50+1skip
