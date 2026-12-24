@@ -1547,3 +1547,4 @@
 2026-12-24T02:39:00Z blocked trust_ci #563 loopback18080 live/ready refused; Jira343/12725
 2026-12-24T02:40:38Z intake 0 #1165 submitted7 skipped7 rejected0; exact task pending report; Jira258/12724
 2026-12-24T02:42:22Z task 0 #1165 ready_for_human Nemotron :free; no failure; Jira258/12726
+2026-12-24T02:47:00Z ci 0 PR#1069 exact d0821076 Linux Windows live-acceptance PASS; Jira265/12727
