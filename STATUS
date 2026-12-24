@@ -1905,3 +1905,9 @@
 2026-12-24T20:04:39Z review 0 PR#1199 1e381243fe5ab6d8ec7f53db2b6426e52cbace64
 2026-12-24T20:04:39Z review 0 PR#1206 09da09620ce402b82a72504042d0d9fa7d134c7a
 2026-12-24T20:04:39Z review 0 PR#1208 5c66b36f70fa7f74598e2942439440275788619d
+2026-12-24T20:09:08Z merge 0 PR#1200 62b8ac9a exact App+CI; deployment pending
+2026-12-24T20:09:08Z merge 0 PR#1203 0caa3dad exact App+CI; deployment pending
+2026-12-24T20:09:08Z review 0 PR#1211 758774fad0efb5fb2be5a7db8e35859059aa0b01
+2026-12-24T20:09:08Z stage 0 be634d04 T09 exact candidate grant reader PG+FIT PASS
+2026-12-24T20:09:08Z stage 0 316db5a0 T11 inactive CI policy reader green
+2026-12-24T20:09:08Z stage 0 c97bb520 T14 whole DB idle p0 observation PG17; no grant
