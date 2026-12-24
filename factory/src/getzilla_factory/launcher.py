@@ -48,6 +48,7 @@ from .workspace import (
     WorkspaceReleaseOutcome,
 )
 from .worker import WorkerProcess, compose_worker_from_environment
+from .workflow import NATIVE_WRITER_TEMPLATE_DIGEST, WorkflowRejected, native_model_window_is_exact, native_writer_scope
 from .writer_confine import BubblewrapConfine, WriterConfine
 from .writer_port import WriterPort
 
@@ -567,6 +568,13 @@ def default_writer_port(profile: WorkerProfile, confine: WriterConfine | None, *
     The composition refuses a provider with a model that has no boundary: the boundary of the writer
     is the acceptance condition of T06, and the isolation of the worker stays off by default.
     """
+    native = profile.selection.prompt_template_digest == NATIVE_WRITER_TEMPLATE_DIGEST
+    if native and (type(confine) is not BubblewrapConfine or profile.model is None
+                   or profile.selection.provider.provider_id == LOCAL_WRITER_PROVIDER_ID
+                   or profile.model.model_id != profile.selection.provider.model_id
+                   or not packet_client.valid_response_model(profile.model.model_id)
+                   or profile.model.price_table != PriceTableV1(1, 0, 0, 0, 0, 0)):
+        raise LauncherError("native_writer_free_confined_profile_required")
     if profile.selection.provider.provider_id != LOCAL_WRITER_PROVIDER_ID:
         if confine is None:
             raise LauncherError("model_writer_requires_boundary")
@@ -575,7 +583,7 @@ def default_writer_port(profile: WorkerProfile, confine: WriterConfine | None, *
         try:
             return local_model_writer(
                 repository=profile.repository_root, runtime=profile.runtime_root, checks=profile.checks,
-                model=profile.model, confine=confine, proxy_lock=proxy_lock,
+                model=profile.model, confine=confine, proxy_lock=proxy_lock, closed_files_only=native,
             )
         except ModelWriterError as exc:
             raise LauncherError(str(exc)) from exc
@@ -696,6 +704,22 @@ class LocalWriterDispatch:
             self._release_run_failed(grant.lease, FailureClass.DATABASE_UNAVAILABLE, diagnostic)
             raise LauncherError(diagnostic) from exc
         self._require_parent_results(grant, parents)
+        native_prompt = None
+        if self.profile.selection.prompt_template_digest == NATIVE_WRITER_TEMPLATE_DIGEST:
+            try:
+                context = self.service.workflow_context(lease, actor=self.actor)
+                keys = [key for key, task in context['factory_bindings'].items() if task == packet.task_id]
+                if len(keys) != 1:
+                    raise WorkflowRejected('native-writer-scope-mismatch')
+                scope = native_writer_scope(context, packet.task_id, keys[0], packet.authority.exact_base_sha,
+                    packet.authority.exact_head_sha, packet.acceptance_ids, self.profile.selection.capability_policy.allowed_paths)
+                if (scope.files != packet.capability_policy.allowed_paths
+                        or scope.digest != packet.authority.prompt_template_digest or scope.green not in self.profile.checks):
+                    raise WorkflowRejected('native-writer-scope-mismatch')
+                native_prompt = scope.prompt
+            except (WorkflowRejected, StoreError, KeyError, TypeError, AttributeError) as exc:
+                self._release_run_failed(lease, FailureClass.VALIDATION, 'native-writer-scope-mismatch')
+                raise LauncherError('native-writer-scope-mismatch') from exc
         model = self.profile.model
         if model is not None:
             if self.proxy_lock is None:
@@ -723,7 +747,7 @@ class LocalWriterDispatch:
         try:
             with _Pulse(renew, renewal_seconds(lease, self.pulse_seconds), stop=stop) as pulse:
                 writer = self.writer_port(self.profile, self.confine)
-                prompt = self.profile.prompt
+                prompt = native_prompt if native_prompt is not None else self.profile.prompt
                 if packet.provider.adapter_id == packet_client.CLIENT:
                     prompt = packet_scope.prompt(packet_scope.verify_packet(packet))
                 result = writer.run(packet, prompt, stop=stop, parent_results=parents)
@@ -759,6 +783,9 @@ class LocalWriterDispatch:
             except (ModelProxyError, ModelWriterError) as exc:
                 self._quarantine_unknown_usage(handle, pulse.lease or lease, str(exc))
                 raise LauncherError(str(exc)) from exc
+            if native_prompt is not None and not native_model_window_is_exact(records, model.model_id):
+                self._quarantine_unknown_usage(handle, pulse.lease or lease, 'native-writer-usage-unqualified')
+                raise LauncherError('native-writer-usage-unqualified')
             model_usage = [0, 0, 0, 0, 0]
             for record in records:
                 fact = record.get("usage") or {}

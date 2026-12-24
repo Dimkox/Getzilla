@@ -902,6 +902,51 @@ class WriterPortTests(TemporaryRoot):
 
 class DispatchPortTests(DispatchFixture, unittest.TestCase):
     """The dispatch calls the port, and a model provider never reaches a zero usage record."""
+    def native_context_and_profile(self):
+        from factory.tests.test_native_writer_scope import context, KEY
+        from getzilla_factory.workflow import NATIVE_WRITER_TEMPLATE_DIGEST, native_writer_scope
+
+        c = context()
+        c['factory_bindings'][KEY] = PACKET.task_id
+        c['base_sha'][KEY] = PACKET.authority.exact_base_sha
+        c['head_sha'] = PACKET.authority.exact_head_sha
+        node = c['graph']['tasks'][0]
+        node['files'] = ['factory/src/main.py']
+        node['covers'] = list(PACKET.acceptance_ids)
+        node['red'] = node['green'] = list(self.profile.checks[0])
+        profile = replace(self.profile, selection=replace(self.profile.selection,
+            prompt_template_digest=NATIVE_WRITER_TEMPLATE_DIGEST))
+        scope = native_writer_scope(c, PACKET.task_id, KEY, PACKET.authority.exact_base_sha,
+            PACKET.authority.exact_head_sha, PACKET.acceptance_ids, profile.selection.capability_policy.allowed_paths)
+        self.service.workflow_context.return_value = c
+        return profile, scope
+
+    def test_native_scope_mismatch_refuses_before_writer_or_model(self):
+        profile, _ = self.native_context_and_profile()
+        port = Mock()
+        dispatch = self.dispatch(profile=profile, writer_port=port)
+        dispatch(EXECUTION, PACKET, self.renew)
+        self.assertIn('native-writer-scope-mismatch', dispatch.last_error)
+        port.assert_not_called()
+        self.admit.assert_not_called()
+        self.service.advance_execution.assert_not_called()
+        self.service.release.assert_called_once()
+
+    def test_native_dispatch_uses_bound_node_prompt_not_static_profile(self):
+        profile, scope = self.native_context_and_profile()
+        data = PACKET.to_dict(include_digest=False)
+        data['capability_policy']['allowed_paths'] = list(scope.files)
+        data['authority']['prompt_template_digest'] = scope.digest
+        packet = TaskPacketV1.from_dict(data)
+        execution = replace(EXECUTION, packet_digest=packet.packet_digest)
+        writer = FakeWriter(profile.repository_root, profile.runtime_root, (), ())
+        with patch.object(writer, 'run', wraps=writer.run) as called:
+            dispatch = self.dispatch(profile=profile, writer_port=lambda *_: writer)
+            dispatch(execution, packet, self.renew)
+        self.assertIsNone(dispatch.last_error)
+        self.assertEqual(called.call_args.args[1], scope.prompt)
+        self.assertNotEqual(called.call_args.args[1], profile.prompt)
+
     def test_a_passed_run_is_admitted_completed_finalized_and_released(self):
         dispatch = self.dispatch()
         dispatch(EXECUTION, PACKET, self.renew)
