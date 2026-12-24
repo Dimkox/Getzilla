@@ -1531,3 +1531,6 @@
 2026-12-24T01:17:02Z verify 0 PR#1168 native binding GREEN173 FIT pass; Jira265/12707
 2026-12-24T01:17:02Z review 0 PR#1168 88be42d502bb100fe816efa2d008f1ef1e60f6a5
 2026-12-24T01:32:00Z ci 0 PR#1168 exact 88be42d5 Linux Windows live-acceptance PASS
+2026-12-24T01:35:39Z intake deferred #1165 github_rate_limited retry02:30:41Z; absent; timer02:35:39Z
+2026-12-24T01:41:32Z verify 0 PR#1169 new admission fairness RED1 GREEN52 FIT; Jira265/12710
+2026-12-24T01:41:32Z review 0 PR#1169 be483c8c3739fc44e62ff362710cc78c0474aff8
