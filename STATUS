@@ -1595,3 +1595,4 @@
 2026-12-24T05:11:00Z coordinate 0 #418 Grok reviews1178/rotator6 then native base-green negative control
 2026-12-24T05:13:42Z verdict APPROVE PR#1178 c8003b6c6511df33791a6af4ce45d141fb5f703f Grok; Jira265/12758
 2026-12-24T05:13:42Z verdict APPROVE PR#6 9f032d11ebef192605f683022e3d3eb6a1be0844 qwen-model-rotator Grok; Jira265/12759
+2026-12-24T05:14:37Z verify 0 native base-already-green full worker PG17/bwrap fixed-response on 4b6fd65be4f61138eb0263ef607165cce3fd708b (main+#1166+#1173+#1174+#1175+#1176+#1177+#1179): RED on input HEAD rc0 OK, model wrote valid code, run failed, task needs_human, checks_failed, result rejected, no result ref, not ready_for_human; control ready_for_human; no defect, no draft PR; Jira265/12760
