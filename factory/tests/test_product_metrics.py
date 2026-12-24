@@ -188,6 +188,30 @@ class ProductPhaseTimingTests(TestCase):
                     'recovery_open': None,
                 })
 
+    def test_malformed_timeline_rows_return_unknown_timing(self):
+        from datetime import UTC, datetime, timedelta
+
+        from getzilla_factory.product_reporting import project_root_phase_timing
+
+        origin = datetime(2026, 12, 1, tzinfo=UTC)
+        cutoff = origin + timedelta(seconds=20)
+        unknown = {
+            "scope": "root_lifecycle",
+            "phase_duration_micros": None,
+            "completed_recovery_micros": None,
+            "recovery_open": None,
+        }
+        for timeline in (
+            [(2, "observing")],
+            [(2, "observing", "unavailable", "extra")],
+            [None],
+            [(2, "observing", "unavailable"), None],
+        ):
+            with self.subTest(timeline=timeline):
+                self.assertEqual(
+                    project_root_phase_timing(origin, cutoff, timeline), unknown
+                )
+
 
 class InvalidPhaseTimezoneTests(TestCase):
     def test_invalid_offset_is_unknown(self):
