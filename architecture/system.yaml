@@ -3820,6 +3820,7 @@
         "factory/src/getzilla_factory/service.py",
         "factory/src/getzilla_factory/repair_child_broker.py",
         "factory/src/getzilla_factory/verification_runner.py",
+        "factory/src/getzilla_factory/native_verification.py",
         "factory/src/getzilla_factory/gz_reviewer.py",
         "factory/src/getzilla_factory/gz_reviewer_execute.py",
         "factory/src/getzilla_factory/gz_reviewer_runtime.py",
