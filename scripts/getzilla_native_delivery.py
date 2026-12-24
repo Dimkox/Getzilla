@@ -110,3 +110,33 @@ class NativeDeliveryHost:
             raise DeliveryError('native_delivery_accepted_candidate_unavailable') from exc
         return self.deliver_verified(service, result, verdict.subject_digest, actor, transport, stage,
                                      enabled=True, reconcile_only=reconcile_only)
+
+    def verify_and_deliver(self, service, result, scratch, plan_path, plan_digest, *,
+                           coordinator_actor, validator_actor, adjudicator_actor, delivery_actor,
+                           transport, stage, enabled=False, reconcile_only=True):
+        """One explicit independent verification -> guarded delivery step.
+
+        A repair/needs-human verdict is returned without even observing the
+        transport. No repair is scheduled and no grant is issued here. The
+        existing root-qualified T07 host supplies the exact typed verdict,
+        and deliver_accepted re-reads the immutable result and grant.
+        """
+        from getzilla_factory.github_delivery import DeliveryError
+        from getzilla_factory.models import Actor
+        from getzilla_factory.native_verification_host import verify_qualified_native_result
+
+        boundary = self._checked_host(service, transport, stage, enabled, reconcile_only)
+        actors = (coordinator_actor, validator_actor, adjudicator_actor, delivery_actor)
+        if (any(type(actor) is not Actor for actor in actors)
+                or len({actor.actor_id for actor in actors}) != 4
+                or delivery_actor.kind != 'operator'
+                or delivery_actor.scopes != frozenset({'task:read', 'semantic:read'})
+                or delivery_actor.repositories != frozenset({boundary.repository_id})):
+            raise DeliveryError('native_delivery_role_binding')
+        verdict = verify_qualified_native_result(service, result, self.root, scratch, plan_path, plan_digest,
+            actor=coordinator_actor, validator_actor=validator_actor, adjudicator_actor=adjudicator_actor,
+            enabled=True)
+        if verdict.decision != 'pass':
+            return verdict, None
+        return verdict, self.deliver_accepted(service, result.task_id, verdict, delivery_actor, transport, stage,
+                                              enabled=True, reconcile_only=reconcile_only)
