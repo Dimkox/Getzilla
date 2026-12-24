@@ -1508,3 +1508,8 @@
 2026-12-24T00:39:13Z verdict APPROVE PR#4 fb6371b48bf04f2ba296324c9e974039cf964dad qwen-model-rotator
 2026-12-24T00:39:13Z verdict REQUEST_CHANGES PR#1158 52a6a8426626fcec30b93a5650103fff5a983606
 2026-12-24T00:39:13Z verdict APPROVE PR#1162 8ed02d04a1502ff5e4ac98256757f5c167a16d44
+2026-12-24T00:44:06Z verify 0 PR#1158 distinct owner RED3 GREEN65 FIT pass; Jira265/12694
+2026-12-24T00:44:06Z review 0 PR#1158 1cb6ba75d58f95ee1e3288c9bc1080acfcf973d9
+2026-12-24T00:44:06Z defect model_proxy_usage_journal_failed #1164 needs_human00:35:12; Jira400/12695
+2026-12-24T00:44:06Z ask 0 #1164 inode stable; OPTIONS403 healthy now; no restart, 12695
+2026-12-24T00:44:06Z fix 0 #563 reviewer exact Linux CI metadata; Jira258/12693
