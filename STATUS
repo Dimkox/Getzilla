@@ -1834,3 +1834,6 @@
 2026-12-24T17:52:31Z review 0 PR#1195 2e57925408ade2ddb50e3082a492e7691235b0b4
 2026-12-24T17:55:18Z t09_branch 0 PR#1198 7043901f PG23/23 qualified inventory
 2026-12-24T17:55:18Z t09_ci 0 PR#1199 66cf93f2 actual exact read-only CI/threads PASS
+2026-12-24T18:36:32Z refuse 1 #1196 answer_not_json nemotron; second generation closed
+2026-12-24T18:36:32Z t08_port 0 PR#1200 PG/bwrap/Git repair chain44.638s; FIT pass
+2026-12-24T18:36:32Z review 0 PR#1200 44b2b89b1309118415b5044a77271a309beec51e
