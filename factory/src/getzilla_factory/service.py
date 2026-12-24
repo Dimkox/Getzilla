@@ -318,6 +318,14 @@ class FactoryService:
         packet = material.get("packet")
         if not isinstance(packet, TaskPacketV1) or packet.repository_id != task.repository_id:
             raise ExecutionContractError("semantic_repository_mismatch")
+        from .workflow import NativeWorkflowBoundary
+
+        if type(getattr(self.store, "workflow_boundary", None)) is NativeWorkflowBoundary:
+            if packet.task_id != task_id:
+                raise ExecutionContractError("semantic_native_binding_mismatch")
+            expected = self.store.workflow_semantic_requirements(packet)
+            if frozenset(value.key for value in inputs.requirements) != expected:
+                raise ExecutionContractError("semantic_native_requirement_set_mismatch")
         record = build_semantic_subject(**material, validation_inputs=inputs)
         return self.semantic_store.publish_subject(
             material, record, idempotency_key=idempotency_key
