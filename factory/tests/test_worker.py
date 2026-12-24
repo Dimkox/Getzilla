@@ -73,6 +73,23 @@ class FactoryWorkerTests(unittest.TestCase):
         self.assertEqual((result.transition, result.reason), ('idle', 'stale-candidate'))
         service.claim_execution.assert_called_once()
 
+    def test_deployment_gate_defer_does_not_mask_other_store_outages(self):
+        from getzilla_factory.store import DeploymentGateHeld, StoreUnavailable
+        service = Mock(spec=FactoryService)
+        service.workflow_ready.side_effect = DeploymentGateHeld("fixture gate")
+        paused = worker(service).step(NOW)
+        self.assertEqual((paused.transition, paused.reason), ("idle", "deployment-gate-held"))
+        service.workflow_ready.side_effect = StoreUnavailable("fixture outage")
+        with self.assertRaises(StoreUnavailable):
+            worker(service).step(NOW)
+        recovery = Mock()
+        process = WorkerProcess(worker(service, actor=RENEWING_WORKER), recovery, Mock())
+        recovery.reconcile.side_effect = DeploymentGateHeld("fixture gate")
+        self.assertEqual(process.cycle(Event())[0].reason, "deployment-gate-held")
+        recovery.reconcile.side_effect = StoreUnavailable("fixture outage")
+        with self.assertRaises(StoreUnavailable):
+            process.cycle(Event())
+
     def test_idle_wait_can_stop_without_claiming_or_resolving_a_provider(self):
         service = Mock(spec=FactoryService)
         service.workflow_ready.return_value = dict(ready=[], blocked={'b': ['dependency:a']}, snapshot_digest=SNAPSHOT)

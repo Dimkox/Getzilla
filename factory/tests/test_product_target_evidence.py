@@ -541,6 +541,168 @@ with open(sys.argv[1],"a+",encoding="utf-8") as merge:
             # This creates only a real local claim. No workspace cleanup
             # effect is executed or recorded; the disposable DB is discarded.
 
+    def test_optin_store_gate_acquires_shared_before_mutation_and_exclusive_is_bounded(self):
+        import psycopg
+        from fastapi.testclient import TestClient
+        from factory.tests.test_contracts import valid_intake
+        from factory.tests.test_postgres_integration import OPERATOR, WORKER, NOW
+        from getzilla_factory.api import Authenticator, create_app
+        from getzilla_factory.service import FactoryService
+        from getzilla_factory.store import DeploymentGateHeld, PostgresFactoryStore, StoreError
+
+        store=PostgresFactoryStore(self.fixture.runtime_url,native_deployment_gate=True)
+        other=PostgresFactoryStore(self.fixture.runtime_url,native_deployment_gate=True)
+        legacy=self.fixture.runtime_store()
+        from getzilla_factory.store import PostgresResultDispatcherStore
+        for rejected_flag in (1,"true",None):
+            with self.assertRaises(StoreError):
+                PostgresFactoryStore(self.fixture.runtime_url,native_deployment_gate=rejected_flag)
+        with self.assertRaises(StoreError):
+            PostgresResultDispatcherStore(self.fixture.runtime_url,native_deployment_gate=True)
+        with self.assertRaises(StoreError), legacy._native_deployment_exclusion():
+            self.fail("default store cannot act as experimental controller")
+        # A real shared transaction precedes all existing command/row locks.
+        with store._transaction() as db:
+            db.execute("SELECT current_user")
+            self.assertEqual(db.fetchone(),("factory_runtime",))
+            with self.assertRaises(DeploymentGateHeld), other._native_deployment_exclusion():
+                self.fail("exclusive controller must refuse an in-flight writer")
+        with self.assertRaisesRegex(RuntimeError,"fixture abort"), store._native_deployment_exclusion():
+            raise RuntimeError("fixture abort")
+        service=FactoryService(store)
+        app=create_app(service,Authenticator({"fixture-operator":OPERATOR,"fixture-worker":WORKER}))
+        payload=valid_intake()
+        payload.update(request_id="optin-gate-intake",source_id="optin-gate-source")
+        payload["m0_authority"]["observed_at"]=NOW.isoformat()
+        operator_headers={"Authorization":"Bearer fixture-operator","Idempotency-Key":payload["request_id"],
+                          "X-Correlation-ID":"optin-gate-admission"}
+        worker_headers={"Authorization":"Bearer fixture-worker","Idempotency-Key":"optin-gate-claim",
+                        "X-Correlation-ID":"optin-gate-worker"}
+        with TestClient(app) as client:
+            with store._native_deployment_exclusion():
+                with self.assertRaises(DeploymentGateHeld), other._native_deployment_exclusion():
+                    self.fail("exclusive controller cannot overlap")
+                self.assertEqual(client.get("/health/ready").status_code,200)
+                self.assertEqual(store.get_task(self.root).task_id,self.root)
+                self.assertTrue(any(task.task_id==self.root for task in store.list_tasks()))
+                self.assertEqual(store.product_report(self.root,self.repository,self.target)["phase"],"received")
+                store.list_task_runs(self.root,limit=10,cursor_run_id=None)
+                store.list_task_events(self.root,limit=10,cursor_sequence=None)
+                self.assertEqual(store.task_results(self.root),[])
+                self.assertFalse(store.verify_audit_chain(self.root))
+                self.assertIsInstance(store.metrics(),dict)
+                # An exempt actual READ ONLY transaction cannot mutate.
+                with self.assertRaises(psycopg.errors.ReadOnlySqlTransaction), store._transaction(consistent_read=True) as db:
+                    db.execute("UPDATE factory.tasks SET state=state WHERE task_id=%s",(self.root,))
+                # A private shared cursor cannot evade the opted store gate
+                # even if supplied by an unopted transaction.
+                from getzilla_factory.contracts import TaskIntakeV1
+                intake=TaskIntakeV1.from_dict(payload,now=NOW)
+                with self.assertRaises(DeploymentGateHeld), legacy._transaction() as db:
+                    store._intake_transaction(intake,OPERATOR,correlation_id="gated-shared-cursor",
+                                              shared_cursor=db)
+                rejected=client.post("/v1/tasks",json=payload,headers=operator_headers)
+                self.assertEqual(rejected.status_code,503,rejected.text)
+                rejected=client.post("/v1/claims",json={"role":"writer",
+                    "repositories":[payload["repository_id"]],"lease_seconds":60},headers=worker_headers)
+                self.assertEqual(rejected.status_code,503,rejected.text)
+                with self.assertRaises(DeploymentGateHeld):
+                    store.reconcile(OPERATOR,NOW,10,None,idempotency_key="a"*64)
+            # Same request IDs were not consumed by a denied gate.
+            accepted=client.post("/v1/tasks",json=payload,headers=operator_headers)
+            self.assertEqual(accepted.status_code,201,accepted.text)
+            claimed=client.post("/v1/claims",json={"role":"writer",
+                "repositories":[payload["repository_id"]],"lease_seconds":60},headers=worker_headers)
+            self.assertEqual(claimed.status_code,200,claimed.text)
+            self.assertEqual(claimed.json()["grant"]["task_id"],accepted.json()["task"]["task_id"])
+        # Explicitly demonstrate the current deployment is NOT coordinated:
+        # a legacy, nonopted composition still admits while this key is held.
+        with store._native_deployment_exclusion():
+            self.assertIsNotNone(self.fixture.submit("default-store-still-uncoordinated"))
+
+    def test_optin_store_gate_refuses_lease_replay_and_recovery_then_resumes(self):
+        from factory.tests.test_postgres_integration import OPERATOR, WORKER, NOW
+        from getzilla_factory.models import RunRole
+        from getzilla_factory.service import FactoryService
+        from getzilla_factory.store import DeploymentGateHeld, PostgresFactoryStore
+
+        store=PostgresFactoryStore(self.fixture.runtime_url,native_deployment_gate=True)
+        service=FactoryService(store)
+        task=self.fixture.submit("gated-live-lease")
+        key="a"*64
+        claim_args=dict(owner=WORKER.actor_id,role=RunRole.WRITER,repositories=(task.repository_id,),
+                        lease_seconds=60,actor=WORKER,now=NOW,idempotency_key=key)
+        lease=service.claim(**claim_args)
+        self.assertEqual(lease.task_id,task.task_id)
+        with store._native_deployment_exclusion():
+            # Even exact command replay is deferred before any M4 lock.
+            with self.assertRaises(DeploymentGateHeld):
+                service.claim(**claim_args)
+            with self.assertRaises(DeploymentGateHeld):
+                store.heartbeat(lease,WORKER,NOW,idempotency_key="b"*64)
+            with self.assertRaises(DeploymentGateHeld):
+                service.cancel(task.task_id,reason="fixture",idempotency_key="c"*64,actor=OPERATOR,now=NOW)
+        self.assertEqual(service.claim(**claim_args),lease)
+        self.assertEqual(store.heartbeat(lease,WORKER,NOW,idempotency_key="b"*64).run_id,lease.run_id)
+        service.cancel(task.task_id,reason="fixture",idempotency_key="c"*64,actor=OPERATOR,now=NOW)
+        task,execution=self.fixture.claim_execution(
+            "gated-recovery",capabilities=["notes","structured_output"])
+        self.fixture.service.cancel(task.task_id,reason="fixture cancellation",idempotency_key="d"*64,
+                                   actor=OPERATOR,now=NOW)
+        candidates=store.execution_recovery_candidates(limit=10,cursor=None).candidates
+        self.assertEqual(len(candidates),1)
+        self.assertEqual(candidates[0].run_id,execution.lease.run_id)
+        with store._native_deployment_exclusion():
+            with self.assertRaises(DeploymentGateHeld):
+                store.claim_execution_recovery(candidates[0],OPERATOR)
+        claimed=store.claim_execution_recovery(candidates[0],OPERATOR)
+        self.assertIsNotNone(claimed)
+        self.assertEqual(claimed.transition,"cancelled")
+
+    def test_optin_store_gate_worker_defers_without_restart_at_real_db_boundary(self):
+        from contextlib import nullcontext
+        from threading import Event
+        from unittest.mock import Mock
+        from factory.tests.test_postgres_integration import OPERATOR, WORKER, NOW
+        from getzilla_factory.models import RunRole
+        from getzilla_factory.recovery import ExecutionRecovery, ExecutionRecoveryCursor
+        from getzilla_factory.service import FactoryService
+        from getzilla_factory.store import PostgresFactoryStore
+        from getzilla_factory.worker import FactoryWorker, WorkerProcess
+
+        boundary=Mock()
+        boundary.repository_id="owner/repository"
+        boundary.locked.return_value=nullcontext()
+        store=PostgresFactoryStore(self.fixture.runtime_url,workflow_boundary=boundary,
+                                   native_deployment_gate=True)
+        worker=FactoryWorker(FactoryService(store),actor=WORKER,repository=boundary.repository_id,
+            role=RunRole.WRITER,selection=self.fixture.selection(capabilities=["notes"]),lease_seconds=60,
+            max_steps=1,clock=lambda:NOW)
+        workspace=Mock()
+        dispatch=Mock()
+        recovery=ExecutionRecovery(store,workspace,OPERATOR)
+        process=WorkerProcess(worker,recovery,dispatch)
+        saved_cursor=ExecutionRecoveryCursor(NOW,str(uuid4()))
+        process.cursor=saved_cursor
+        with store._native_deployment_exclusion():
+            step=worker.step(NOW)
+            self.assertEqual((step.transition,step.reason),("idle","deployment-gate-held"))
+            boundary._snapshot.assert_not_called()
+            steps=process.cycle(Event())
+            self.assertEqual([(item.transition,item.reason) for item in steps],
+                             [("idle","deployment-gate-held")])
+            self.assertEqual(process.cursor,saved_cursor)
+            workspace.release.assert_not_called()
+            dispatch.assert_not_called()
+        boundary._snapshot.return_value=({"owner":WORKER.actor_id},{})
+        boundary.ready.return_value={"ready":[],"blocked":{},"snapshot_digest":"a"*64}
+        steps=process.cycle(Event())
+        self.assertEqual([(item.transition,item.reason) for item in steps],
+                         [("idle","no-ready-task")])
+        boundary._snapshot.assert_called_once()
+        workspace.release.assert_not_called()
+        dispatch.assert_not_called()
+
     def test_native_p0_existing_audit_report_roles_cannot_observe_complete_effect_census(self):
         import psycopg
         tables=("tasks","runs","capacity_allocations","capacity_counters","execution_manifests",

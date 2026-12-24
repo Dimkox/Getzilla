@@ -117,6 +117,10 @@ class StoreUnavailable(StoreError):
     pass
 
 
+class DeploymentGateHeld(StoreUnavailable):
+    """The explicitly enabled local deployment advisory gate is busy."""
+
+
 class TransitionError(StoreError):
     pass
 
@@ -1183,6 +1187,10 @@ class PostgresFactoryStore:
     _CAPABILITY_LABEL = "runtime"
     _RECONCILIATION_TIMEOUT_SECONDS = 5.0
     _RECONCILIATION_COMMIT_RESERVE_SECONDS = 0.1
+    # Two-int namespace is distinct from the existing bigint intent locks.
+    # This optional in-process protocol is not a deployment authority.
+    _NATIVE_DEPLOYMENT_KEY = (0x475A5044, 1)
+    _native_deployment_gate = False
 
     @staticmethod
     def _apply_task_transition(
@@ -1244,9 +1252,15 @@ class PostgresFactoryStore:
 
     def __init__(self, database_url: str, *, workflow_boundary=None, workflow_root=None, workflow_repository=None,
                  workflow_product_root=None, t03_pdf_bytes: bytes | None = None,
-                 t03_session_id: uuid.UUID | None = None) -> None:
+                 t03_session_id: uuid.UUID | None = None,
+                 native_deployment_gate: bool = False) -> None:
         if not database_url:
             raise StoreError("database URL is required")
+        if type(native_deployment_gate) is not bool or (
+            native_deployment_gate and self._CAPABILITY_ROLE != "factory_runtime"
+        ):
+            raise StoreError("invalid native deployment gate composition")
+        self._native_deployment_gate = native_deployment_gate
         self.database_url = database_url
         if workflow_root is not None:
             from .workflow import NativeWorkflowBoundary
@@ -1386,6 +1400,8 @@ class PostgresFactoryStore:
                         statement_timeout=statement_timeout,
                         transaction_timeout=transaction_timeout,
                     )
+                    if not consistent_read:
+                        self._require_native_deployment_shared(cursor)
                     yield cursor
         except (StoreUnavailable, IntegrityError):
             raise
@@ -1400,8 +1416,44 @@ class PostgresFactoryStore:
         ) as exc:
             raise StoreUnavailable("database unavailable") from exc
 
+    def _require_native_deployment_shared(self, cursor) -> None:
+        if not self._native_deployment_gate:
+            return
+        cursor.execute("SELECT pg_try_advisory_xact_lock_shared(%s,%s)", self._NATIVE_DEPLOYMENT_KEY)
+        if cursor.fetchone() != (True,):
+            raise DeploymentGateHeld("native deployment gate held")
+
+    def _inspection(self):
+        # Exempt only actual read-only PostgreSQL transactions in the opt-in
+        # composition. A mislabeled mutator still cannot write in this mode.
+        return (self._transaction(consistent_read=True) if self._native_deployment_gate
+                else self._transaction())
+
+    @contextmanager
+    def _native_deployment_exclusion(self):
+        """Experimental existing-runtime session lock, not a deploy grant.
+
+        Only cooperating opt-in stores observe the lock; no live controller
+        composes this helper. Session loss releases it, so it must never be
+        used as proof of continuing deployment authority.
+        """
+        if not self._native_deployment_gate:
+            raise StoreError("native deployment gate is disabled")
+        connection = self._connect()
+        try:
+            with connection.cursor() as cursor:
+                cursor.execute("SELECT pg_try_advisory_lock(%s,%s)", self._NATIVE_DEPLOYMENT_KEY)
+                if cursor.fetchone() != (True,):
+                    raise DeploymentGateHeld("native deployment gate held")
+            # Session lock survives transaction commit; no idle transaction
+            # is required. Closing this dedicated connection releases it.
+            connection.commit()
+            yield
+        finally:
+            connection.close()
+
     def readiness(self) -> dict[str, object]:
-        with self._transaction() as cursor:
+        with self._inspection() as cursor:
             cursor.execute(
                 "SELECT session_user,current_user,COALESCE(max(version),0) "
                 "FROM factory.schema_migrations GROUP BY session_user,current_user"
@@ -2233,6 +2285,11 @@ class PostgresFactoryStore:
 
     def _intake_transaction(self, intake, actor, *, correlation_id, shared_cursor=None) -> IntakeResult:
         with self._transaction() if shared_cursor is None else nullcontext(shared_cursor) as cursor:
+            if shared_cursor is not None:
+                # Workflow publication already acquired the shared gate in
+                # its outer transaction. Any private shared-cursor caller
+                # still has to participate before this intake's own locks.
+                self._require_native_deployment_shared(cursor)
             audit_correlation = correlation_id or intake.request_id
             command_key = self._intake_command_key(intake.request_id)
             replay, prior, request_digest = self._command_replay(
@@ -2479,7 +2536,7 @@ class PostgresFactoryStore:
             return result
 
     def get_task(self, task_id: str) -> TaskProjection:
-        with self._transaction() as cursor:
+        with self._inspection() as cursor:
             return self._get_task(cursor, task_id)
 
     def _get_task(self, cursor, task_id: str) -> TaskProjection:
@@ -2502,7 +2559,7 @@ class PostgresFactoryStore:
             conditions.append("t.task_id>%s")
             params.append(cursor_task_id)
         where = " WHERE " + " AND ".join(conditions) if conditions else ""
-        with self._transaction() as db:
+        with self._inspection() as db:
             db.execute(self._task_select() + where + " ORDER BY t.task_id LIMIT %s", (*params, limit))
             return tuple(self._projection(row) for row in db.fetchall())
 
@@ -2521,7 +2578,7 @@ class PostgresFactoryStore:
                 cursor_run_id = self._history_uuid(cursor_run_id)
             except (TypeError, ValueError) as exc:
                 raise ValueError("invalid run cursor") from exc
-        with self._transaction() as cursor:
+        with self._inspection() as cursor:
             task = self._get_task(cursor, task_id)
             if authorize_repository is not None:
                 authorize_repository(task.repository_id)
@@ -2601,7 +2658,7 @@ class PostgresFactoryStore:
             )
         ):
             raise ValueError("cursor must be nonnegative")
-        with self._transaction() as cursor:
+        with self._inspection() as cursor:
             task = self._get_task(cursor, task_id)
             if authorize_repository is not None:
                 authorize_repository(task.repository_id)
@@ -2797,7 +2854,7 @@ class PostgresFactoryStore:
         )
 
     def verify_audit_chain(self, task_id: str) -> bool:
-        with self._transaction() as cursor:
+        with self._inspection() as cursor:
             cursor.execute(
                 """SELECT previous_digest,current_digest,task_id,run_id,correlation_id,actor_id,action,resource,reason,created_at,metadata,digest_version
                 FROM factory.audit_log WHERE task_id=%s ORDER BY audit_id LIMIT 100001""",
@@ -4107,7 +4164,7 @@ class PostgresFactoryStore:
             )
 
     def workspace_result(self, task_id: str, workspace_result_digest: str):
-        with self._transaction() as cursor:
+        with self._inspection() as cursor:
             cursor.execute("SET LOCAL statement_timeout='5s'")
             cursor.execute(
                 "SELECT factory.execution_result_by_digest(%s,%s)",
@@ -4123,7 +4180,7 @@ class PostgresFactoryStore:
 
     def task_results(self, task_id: str) -> list[dict]:
         """The results of the finished runs of one task, for the person who accepts the node."""
-        with self._transaction() as cursor:
+        with self._inspection() as cursor:
             cursor.execute("SET LOCAL statement_timeout='5s'")
             cursor.execute(
                 "SELECT run_id,fence,workspace_result_digest,terminal_stage,exact_head_sha,created_at,"

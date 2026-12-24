@@ -15,7 +15,7 @@ from .models import Actor, ExecutionGrant, LeaseGrant, RunRole
 from . import packet_client, packet_scope
 from .recovery import ExecutionRecovery, ExecutionRecoveryCursor
 from .service import FactoryService
-from .store import FenceError
+from .store import DeploymentGateHeld, FenceError
 from .workflow import WorkflowRejected
 
 
@@ -93,6 +93,8 @@ class FactoryWorker:
                 )
                 if grant is not None:
                     return WorkerStep('prepared', grant.lease.task_id, grant.lease.run_id, now, grant=grant)
+        except DeploymentGateHeld:
+            return WorkerStep('idle', task_id=task_id, next_due_at=due, reason='deployment-gate-held')
         except WorkflowRejected as exc:
             return WorkerStep('idle', task_id=task_id, next_due_at=due, reason=str(exc))
 
@@ -177,7 +179,13 @@ class WorkerProcess:
             return ()
         FactoryService.require_heartbeat_scope(self.worker.actor, self.worker.repository)
         self.stop_event = stop_event
-        self.cursor = self.recovery.reconcile(cursor=self.cursor).cursor
+        try:
+            self.cursor = self.recovery.reconcile(cursor=self.cursor).cursor
+        except DeploymentGateHeld:
+            # The opt-in deployment gate deferred the recovery scan before
+            # any claim. Preserve its cursor and use the normal idle delay.
+            return (WorkerStep('idle', next_due_at=self.worker.clock() + self.worker.idle_delay,
+                               reason='deployment-gate-held'),)
         return self.worker.run_until_idle(stop_event, dispatch=self._dispatch)
 
     def run(self, stop_event: Event) -> None:

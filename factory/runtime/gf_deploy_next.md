@@ -231,3 +231,34 @@ a complete coherent outstanding-effect census. Future reviewed read-only
 aggregate/boolean function(s) in the existing capability boundary must cover
 all unresolved states without exposing task details or adding broad table
 permissions; they must be consumed under the actual independently held fence.
+
+### Experimental cooperating runtime store (default disabled)
+
+A separate local candidate adds only a constructor opt-in
+`PostgresFactoryStore(..., native_deployment_gate=True)` for the existing runtime
+capability. It is not wired into settings, server, launcher, separate intake
+processes or deployment; default composition is unchanged. Before executing
+any operation SQL inside its common transaction boundary, an opted-in store
+tries the fixed two-int shared transaction lock, except for a genuine
+PostgreSQL READ ONLY transaction. A refused lock is a specific bounded
+`DeploymentGateHeld`, with no new command replay/partial effect; the existing
+HTTP unavailable response remains retryable. The one private nested intake
+cursor also participates. Health and selected read-only task/result/audit
+inspection run in an actual read-only snapshot while opted in; product reports
+already use one. The worker's scheduling and recovery-discovery entry points
+defer only that specific error as normal idle with the usual delay, preserving
+its recovery cursor. Other store failures are not swallowed.
+
+The corresponding internal session-exclusive helper uses only the existing
+runtime connection, tries the same key without waiting, commits setup (no
+idle-in-transaction requirement), and closes its dedicated session on exit.
+It creates no new login, DB grant, deploy authority, public API or evidence
+that the connection remains alive throughout an external effect. The opt-in
+does not reorder pre-existing workflow filesystem locks; the DB try-lock
+does not wait behind them. Do not treat this partial local protocol as a
+universal gate: ordinary constructors still function without it, direct SQL/
+other capability roles, specialized semantic/artifact/dispatcher stores,
+filesystem/external publisher and independently authorized merges remain
+outside. A complete independently observed outstanding-effect census,
+controller custody and remote main rereads are still required; none of those
+are activated here.
