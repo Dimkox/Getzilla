@@ -1884,3 +1884,5 @@
 2026-12-24T19:33:31Z ci 1 PR#1192 c0024520 two unqualified PG skips; fixing inventory
 2026-12-24T19:35:16Z approve 0 PR#1180 0906cb93 App exact green; Jira258/13122
 2026-12-24T19:35:16Z approve 0 PR#1190 00dd8928 App exact green; Jira258/13123
+2026-12-24T19:37:34Z merge 0 PR#1187 85dd4e8e ordinary review+CI; deployment pending
+2026-12-24T19:37:34Z merge 0 PR#1189 21fdcf37 ordinary review+CI; deployment pending
