@@ -1945,3 +1945,7 @@
 2026-12-24T20:54:00Z stage 0 e2f3410e T14 PG30 normal cleanup/recovery gap
 2026-12-24T20:54:00Z hold 1 #1188 T07 host candidate lost /tmp reset; rebuild persistent
 2026-12-24T20:56:16Z merge 0 PR#1205 d085c48e ordinary exact automerge; deployment pending
+2026-12-24T21:03:12Z review 0 PR#1208 437ac84f1cedf7aa8fa80477d49bdf0845a32c19
+2026-12-24T21:03:12Z stage 0 be37078f T07 reconstructed actual PG26 verifier host
+2026-12-24T21:03:12Z stage 0 d924afc7 T11 explicit inactive artifact grant reader
+2026-12-24T21:03:12Z stage 0 3097ae96 T14 uninstalled durable cleanup obligation
