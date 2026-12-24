@@ -1534,3 +1534,4 @@
 2026-12-24T01:35:39Z intake deferred #1165 github_rate_limited retry02:30:41Z; absent; timer02:35:39Z
 2026-12-24T01:41:32Z verify 0 PR#1169 new admission fairness RED1 GREEN52 FIT; Jira265/12710
 2026-12-24T01:41:32Z review 0 PR#1169 be483c8c3739fc44e62ff362710cc78c0474aff8
+2026-12-24T02:01:00Z retry 0 PR#1169 known T21 shard0 only attempt1; Jira265/12711
