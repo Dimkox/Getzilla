@@ -466,6 +466,42 @@ class CheckedOpenApiContractTests(unittest.TestCase):
         for name in ("total_attempts", "known_subtotal_usd_micros"):
             self.assertEqual(set(usage["properties"][name]["type"]), {"integer", "null"})
 
+    def test_product_status_contract_matches_the_runtime_route(self):
+        from types import SimpleNamespace
+
+        contract = Path(__file__).resolve().parents[1] / "contracts/openapi/factory-product.v1.json"
+        path = "/v1/tasks/{task_id}/product-status"
+        expected = json.loads(contract.read_text())["paths"][path]["get"]
+        self.assertEqual(expected["operationId"], "productStatus")
+        self.assertEqual(expected["x-required-scope"], "task:read")
+        principal = Actor("reader", "operator", frozenset({"task:read"}), frozenset({"repo"}))
+        app = create_app(
+            SimpleNamespace(product_scope=("repo", "root", "target", ())),
+            Authenticator({"contract-reader-token": principal}),
+        )
+        observed = app.openapi()["paths"][path]["get"]
+        self.assertEqual(observed["operationId"], "productStatus")
+        parameters = {item["name"]: item for item in expected["parameters"]}
+        self.assertEqual(set(parameters), {"task_id"})
+        self.assertTrue(parameters["task_id"]["required"])
+        summary = expected["responses"]["200"]["content"]["application/json"]["schema"]
+        self.assertFalse(summary["additionalProperties"])
+        self.assertEqual(set(summary["required"]), {
+            "phase", "health", "accepted_before", "currently_working", "attempts",
+            "required_questions", "voluntary_new_goals", "cost",
+            "cost_per_working_product_micros", "recovery_open",
+        })
+        self.assertEqual(set(summary["properties"]), set(summary["required"]))
+        self.assertEqual(set(summary["properties"]["cost"]["properties"]), {
+            "known", "priced", "whole_product_cost_micros", "known_subtotal_micros",
+            "token_units", "cost_per_completed_product_micros",
+        })
+        self.assertFalse(summary["properties"]["cost"]["additionalProperties"])
+        self.assertEqual(set(summary["properties"]["attempts"]["properties"]), {
+            "complete", "total", "completed",
+        })
+        self.assertFalse(summary["properties"]["attempts"]["additionalProperties"])
+
     def test_contract_uses_only_inline_closed_object_schemas(self):
         self.assertNotIn("schemas", self.document.get("components", {}))
         for node in _walk(self.document):
