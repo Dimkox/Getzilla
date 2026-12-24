@@ -28,7 +28,7 @@ def source_data(root):
 
 
 def graph(*nodes):
-    return {"tasks": [{"key": name, "files": [f"src/{name}.py"], "green": green} for name, green in nodes]}
+    return {"tasks": [{"key": name, "files": [f"src/{name}.py"], "red": green, "green": green} for name, green in nodes]}
 
 
 class NativeProfileCase(TemporaryRoot):
@@ -126,6 +126,15 @@ class NativeProfileTests(NativeProfileCase):
         self.assertEqual(set(loaded.checks), set(original.checks))
         self.assertEqual(loaded.selection.capability_policy.allowed_paths,
                          ('src/later.py', 'src/report.py', 'src/retention.py'))
+
+    def test_profile_keeps_a_distinct_granted_red_command(self):
+        red = ['python3', '-m', 'unittest', 'tests.other']
+        value = graph(('retention', GREEN))
+        value['tasks'][0]['red'] = red
+        self.write_graph(value)
+        self.install()
+        loaded = launcher.load_worker_profile(self.destination)
+        self.assertEqual(set(loaded.checks), {tuple(GREEN), tuple(red)})
 
     def test_a_graph_that_the_writer_cannot_run_is_refused(self):
         other = GREEN[:-1] + ["tests.test_report"]

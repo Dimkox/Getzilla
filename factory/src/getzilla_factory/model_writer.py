@@ -331,6 +331,7 @@ class LocalModelWriter:
         self._writer = LocalWriter(
             repository, runtime, command, (("/usr/bin/false",),) if packet_only else checks,
             confine=_ProxySocketConfine(confine, socket_path, ro_paths, packet_only=packet_only or closed_files_only),
+            native_regression=closed_files_only,
             # The proof of the run keeps the client, the model, the tooling and the operating
             # system: the client command and the checks are hashed beside them, and the OS is
             # added here.
@@ -367,6 +368,7 @@ class LocalModelWriter:
             writer = LocalWriter(
                 writer.repository, writer.runtime, command, checks,
                 confine=writer.confine, identity_extra=writer.identity_extra,
+                native_regression=writer.native_regression,
             )
         # The model writer starts on the same verified parents as the writer without a model.
         return writer.run(packet, prompt, stop=stop, parent_results=parent_results)

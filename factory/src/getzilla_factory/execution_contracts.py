@@ -35,11 +35,19 @@ NATIVE_WRITER_TEMPLATE_DIGEST = hashlib.sha256(NATIVE_WRITER_TEMPLATE.encode()).
 class NativeWriterScope:
     files: tuple[str, ...]
     prompt: str
+    red: tuple[str, ...]
     green: tuple[str, ...]
 
     @property
     def digest(self):
         return hashlib.sha256(self.prompt.encode()).hexdigest()
+
+
+def native_unittest_command(command):
+    """The first native verification profile supports one explicit unittest selector."""
+    return (len(command) == 4 and tuple(command[:3]) == ('python3', '-m', 'unittest')
+            and isinstance(command[3], str)
+            and re.fullmatch(r'[A-Za-z_][A-Za-z_0-9]*(?:\.[A-Za-z_][A-Za-z_0-9]*)*', command[3]) is not None)
 
 
 def native_writer_scope(context, task_id, node_key, base, head, acceptance, permitted):
@@ -94,7 +102,7 @@ def native_writer_scope(context, task_id, node_key, base, head, acceptance, perm
                                                               separators=(',', ':'), allow_nan=False)
         if len(prompt.encode()) > 262144:
             raise ValueError()
-        return NativeWriterScope(files, prompt, tuple(green))
+        return NativeWriterScope(files, prompt, tuple(red), tuple(green))
     except (KeyError, TypeError, ValueError, AttributeError, RecursionError) as exc:
         raise ExecutionContractError('native_writer_scope_mismatch') from exc
 
