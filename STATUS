@@ -1753,3 +1753,8 @@
 2026-12-24T13:24:00Z verify 0 PR#1187 actual bwrap GREEN4 FIT pass
 2026-12-24T13:24:00Z review 0 PR#1187 029350634413bcb785f592abf569ca7923c43b07
 2026-12-24T13:28:00Z verify 0 PR#1186 exact Linux/Windows PASS
+2026-12-24T13:40:53Z verify 0 PR#1187 5aba2bab ownership/drift PASS
+2026-12-24T13:43:56Z verify 0 PR#1188 76a12d48 GREEN44 FIT pass draft
+2026-12-24T13:50:00Z repair P1 PR#1187 separate trusted probe verdict
+2026-12-24T13:50:00Z repair P1 PR#1188 preserve supplied context identity
+2026-12-24T13:55:20Z deploy 0 88deebe51d61084e0f647dc30f7e5554eaee902b HTTP200 worker active NRestarts0
