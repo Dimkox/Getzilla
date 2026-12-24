@@ -1954,3 +1954,6 @@
 2026-12-24T21:09:20Z hold 1 PR#1208 legacy receipt custody concern; observer-only revision
 2026-12-24T21:09:20Z stage 0 831c0940 T11 disabled guarded host PG28, zero reservations
 2026-12-24T21:09:20Z stage 0 61abf85d T07 independent original holdout provenance PG27
+2026-12-24T21:11:42Z hold 1 PR#1214 actual roster+integrated-parent dispatch defects
+2026-12-24T21:11:42Z stage 0 42cf18bd T07-to-T09 PG/Git proof; simulated outbound
+2026-12-24T21:11:42Z stage 0 89aca403 T14 independent cleanup readback proposal
