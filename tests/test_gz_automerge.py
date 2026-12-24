@@ -893,6 +893,22 @@ class AutoMergeTest(unittest.TestCase):
         self.assertEqual([], self.api.merges)
         self.notification.assert_not_called()
 
+    def test_batch_budget_scales_and_is_bounded(self):
+        for count, expected in ((0, 90), (1, 90), (10, 360), (22, 540), (100, 540)):
+            with self.subTest(count=count):
+                self.assertEqual(expected, automerge.batch_budget_seconds(count))
+
+    def test_batch_budget_defers_only_between_prs_and_resumes(self):
+        self.api.reviews.append(review(number=2))
+        with patch("time.monotonic", side_effect=[0, 121, 121]):
+            output = self.main("--execute")
+        self.assertEqual([1], [number for number, _ in self.api.merges])
+        self.assertIn("отложено 1 PR", output)
+        state = json.loads(self.state.read_text())
+        self.assertEqual({"1": f"# 1: слит SHA {SHA}"}, state)
+        self.main("--execute")
+        self.assertEqual([1, 2], [number for number, _ in self.api.merges])
+
     def test_merge_and_notification_failures_do_not_stop_the_next_pr(self):
         self.api.reviews.append(review(number=2))
         self.api.merge_errors.add(1)
