@@ -103,27 +103,43 @@ class GhDraftTransport:
         if (not isinstance(repo, dict) or repo.get("full_name") != value.repository_id
                 or repo.get("default_branch") != value.base_ref):
             raise DeliveryError("github_repository_binding")
-        base_sha = self._ref(value, value.base_ref)
-        head_sha = self._ref(value, value.head_ref, optional=True)
+        observed_base_sha = self._ref(value, value.base_ref)
+        observed_head_sha = self._ref(value, value.head_ref, optional=True)
         owner = value.repository_id.split("/")[0]
         prs = self._run("GET", f"repos/{value.repository_id}/pulls",
             fields=("state=all", f"head={owner}:{value.head_ref}", "per_page=100"))
         if not isinstance(prs, list) or len(prs) >= 100:
             raise DeliveryError("github_proposal_inventory_unbounded")
+        def proposal_facts(pr):
+            number, state, draft = pr["number"], pr["state"], pr["draft"]
+            body = pr.get("body")
+            if (type(number) is not int or number <= 0 or state not in ("open", "closed")
+                    or type(draft) is not bool or not (body is None or isinstance(body, str))):
+                raise ValueError("invalid proposal")
+            head, base = pr["head"], pr["base"]
+            return (number, state, draft, body, head["repo"]["full_name"], head["ref"], head["sha"],
+                    base["repo"]["full_name"], base["ref"], base["sha"])
+
         observations = []
         for pr in prs:
             try:
-                head, base = pr["head"], pr["base"]
-                body = pr.get("body")
+                listed = proposal_facts(pr)
+                number, state, draft, body, head_repo, head_ref, head_sha, base_repo, base_ref, base_sha = listed
+                # GitHub's pull-list shape omits maintainer_can_modify. Only the
+                # exact individual PR supplies that field; reject a moving view.
+                detail = self._run("GET", f"repos/{value.repository_id}/pulls/{number}")
+                permission = detail["maintainer_can_modify"]
+                if (proposal_facts(detail) != listed or type(permission) is not bool
+                        or "maintainer_can_modify" in pr and pr["maintainer_can_modify"] is not permission):
+                    raise ValueError("proposal detail mismatch")
                 marks = _MARKER.findall(body) if isinstance(body, str) else []
-                observations.append(ProposalObservation(pr["number"], head["repo"]["full_name"],
-                    base["ref"], base["sha"], head["ref"], head["sha"], marks[0] if len(marks) == 1 else "",
-                    pr["state"].upper(), pr["draft"] is True and pr.get("maintainer_can_modify") is False
-                    and base["repo"]["full_name"] == value.repository_id))
+                observations.append(ProposalObservation(number, head_repo, base_ref, base_sha, head_ref, head_sha,
+                    marks[0] if len(marks) == 1 else "", state.upper(),
+                    draft and permission is False and base_repo == value.repository_id))
             except (TypeError, ValueError, KeyError, AttributeError) as exc:
                 raise DeliveryError("github_proposal_observation_invalid") from exc
-        return PublicationSnapshot(value.repository_id, value.base_ref, base_sha, value.head_ref,
-            head_sha, tuple(observations))
+        return PublicationSnapshot(value.repository_id, value.base_ref, observed_base_sha, value.head_ref,
+            observed_head_sha, tuple(observations))
 
     def create_draft(self, subject, operation_key):
         value = self._subject(subject)
@@ -198,7 +214,12 @@ class GhBranchTransport(GhDraftTransport):
         # Disallow an effective URL rewrite before sending an exact public URL.
         # Neither Git hooks nor branch protection are disabled.
         self._git("config", "--get-regexp", r"^url\..*\.(insteadof|pushinsteadof)$", expected=1)
+        target = f"https://github.com/{value.repository_id}.git"
+        # Git accepts URL-shaped remote aliases. An alias can redirect even a
+        # literal HTTPS argument without a url.insteadOf/pushInsteadOf rule.
+        if target.encode("ascii") in self._git("remote").splitlines():
+            raise DeliveryError("github_git_remote_alias")
         self._git("-c", "credential.helper=", "-c",
             f"credential.https://github.com.helper=!{self.gh_path} auth git-credential",
-            "push", "--porcelain", "--no-force", "--", f"https://github.com/{value.repository_id}.git",
+            "push", "--porcelain", "--no-force", "--no-follow-tags", "--recurse-submodules=no", "--", target,
             f"{value.head_sha}:refs/heads/{value.head_ref}")
