@@ -1821,3 +1821,7 @@
 2026-12-24T16:28:51Z issue 0 #1194 RED1 GREEN34 planner/scope pass factory
 2026-12-24T16:41:55Z t08_fit 1 ca2ddb8b baseline workflow production_import; Jira267/13085
 2026-12-24T16:52:09Z t08_lab 0 43cac8eca broker trigger PG/bwrap 32.433s Jira267/13086
+2026-12-24T17:17:08Z intake 0 #1194 submitted=2 skipped=16 rejected=0; leased 17:08:19Z
+2026-12-24T17:17:08Z refuse 1 #1194 answer_not_json nemotron; second generation #1196
+2026-12-24T17:17:08Z t09 0 PR#1195 PG9/9 FIT pass Jira268/13088
+2026-12-24T17:17:08Z review 0 PR#1195 a4a773b6aabd258910ab85866f12783a8344f201
