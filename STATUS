@@ -1666,3 +1666,8 @@
 2026-12-24T10:14:00Z owner 0 #563 9 fresh canonical approvals+delegated decisions; Jira258/12831-39
 2026-12-24T10:14:00Z review_active 0 PR#1069 fresh exact App complete; native recheck; Jira258/12840
 2026-12-24T10:14:53Z review_result APPROVE PR#1069 d0821076ebd12277ba98bf295cbd627dc6bead64 exact App clean Linux/Windows SUCCESS
+2026-12-24T10:15:53Z merge 0 PR#1098 0c3b2dc2fdf16b094db0ad852a77c2af91610e95; Jira258/12847
+2026-12-24T10:16:17Z merge 0 PR#1152 8f8c25e1f534d4e60c29bbb10431455fc2c2076f; Jira258/12847
+2026-12-24T10:16:37Z merge 0 PR#1155 5f7303ae8fca4bea0abca184404f53684beaf81d; Jira258/12847
+2026-12-24T10:19:00Z owner 0 PR#1069 fresh canonical and delegated exact confirmation; Jira258/12846
+2026-12-24T10:20:00Z deploy 0 #563 automerge timeout90→600s; no interruption; Jira258/12849
