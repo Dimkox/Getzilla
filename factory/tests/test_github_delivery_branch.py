@@ -12,7 +12,7 @@ import unittest
 from unittest.mock import Mock
 
 from factory.tests.test_github_delivery import FakeTransport, MemoryJournal, subject
-from getzilla_factory.github_delivery import DeliveryError, GitHubBranchDelivery
+from getzilla_factory.github_delivery import BranchObservation, DeliveryError, GitHubBranchDelivery
 
 
 class BranchTransport(FakeTransport):
@@ -36,9 +36,15 @@ class BranchDeliveryTests(unittest.TestCase):
         self.delivery = GitHubBranchDelivery(self.journal, self.transport)
 
     def test_unknown_branch_push_reconciles_exact_ref_once(self):
+        self.transport.observe = Mock(wraps=self.transport.observe)
         first = self.delivery.advance(self.value, authority=self.authority)
         self.assertEqual(first.state, "branch_observed")
         self.assertNotEqual(first.operation_key, self.value.operation_key)
+        self.assertEqual(self.transport.observe.call_count, 3)
+        self.assertEqual(self.journal.observed, {
+            first.operation_key: BranchObservation(self.value.repository_id, self.value.base_ref,
+                self.value.base_sha, self.value.head_ref, self.value.head_sha),
+        })
         restarted = GitHubBranchDelivery(self.journal, self.transport)
         self.assertEqual(restarted.advance(self.value, authority=self.authority), first)
         self.assertEqual(self.transport.pushed, 1)
@@ -63,11 +69,16 @@ class BranchDeliveryTests(unittest.TestCase):
         self.assertEqual(self.transport.pushed, 0)
 
     def test_unknown_absent_branch_never_blind_repush(self):
+        self.transport.observe = Mock(wraps=self.transport.observe)
         self.transport.push_exact = Mock(side_effect=TimeoutError("unknown"))
         self.assertEqual(self.delivery.advance(self.value, authority=self.authority).state, "unknown")
-        self.assertEqual(GitHubBranchDelivery(self.journal, self.transport).advance(
-            self.value, authority=self.authority).state, "unknown")
-        self.transport.push_exact.assert_called_once()
+        self.assertEqual(self.transport.observe.call_count, 3)
+        self.assertEqual(self.journal.prepared, {self.value.branch_operation_key: self.value.branch_request()})
+        self.assertFalse(self.journal.observed)
+        restarted = GitHubBranchDelivery(self.journal, self.transport)
+        self.assertEqual(restarted.advance(self.value, authority=self.authority).state, "unknown")
+        self.assertFalse(self.journal.observed)
+        self.transport.push_exact.assert_called_once_with(self.value, self.value.branch_operation_key)
 
     def test_reconcile_read_only_and_refused_authority(self):
         self.assertEqual(self.delivery.reconcile(self.value, authority=self.authority).state, "unknown")
