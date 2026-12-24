@@ -407,6 +407,19 @@ class AutoMergeTest(unittest.TestCase):
                 self.api.paths = [{"filename": "ordinary.py", "previous_filename": name}]
                 self.assert_refused("защищённая область")
 
+    def test_sensitive_paths_require_explicit_condition_for_all_reviewers(self):
+        self.api.paths = [{"filename": "ordinary.py", "previous_filename": "trust-ci/README.md"}]
+        for reviewer in ("Claude", "Codex", "Grok"):
+            with self.subTest(reviewer=reviewer):
+                conditional = review(decision="одобрено с условиями")["body"].replace("Claude", reviewer)
+                self.api.reviews = [comment(conditional)]
+                self.assert_refused("защищённая область")
+                explicit = review(decision="одобрено с условиями", tail="\nпосле подтверждения владельца")
+                explicit["body"] = explicit["body"].replace("Claude", reviewer)
+                self.api.reviews = [explicit]
+                self.assertIn("сухой прогон слияние разрешено", self.main("--dry-run", "--pr", "1"))
+                self.assertEqual([], self.api.merges)
+
     def test_owner_confirmation_allows_protected_conditional_approval(self):
         self.api.reviews = [review(decision="одобрено с условиями", tail="\nпосле подтверждения владельца")]
         self.api.confirmations = [comment(

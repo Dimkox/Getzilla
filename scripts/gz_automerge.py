@@ -370,12 +370,12 @@ def evaluate(number: int, verdict: dict, dry_run: bool) -> str:
     if pull.get("base", {}).get("ref") != "main":
         return f"# {number}: отказ base не main"
     body = " ".join(verdict["body"].lower().split())
-    needs_confirmation = verdict.get("requires_owner_confirmation", False) or any(
+    explicit_owner_condition = any(
         word in body for word in ("не сливать", "после подтверждения владельца")
     )
     # Keep the existing protected conditional-approval rule. A reviewer label
     # is not an identity: every approval also needs a separate exact owner decision.
-    if decision != "одобрено" and protected(files(number)) and not needs_confirmation:
+    if decision != "одобрено" and protected(files(number)) and not explicit_owner_condition:
         return f"# {number}: отказ защищённая область требует прямого одобрения"
     if not owner_confirmed(number, sha, verdict["created"]):
         return f"# {number}: отказ условие требует подтверждения владельца"
