@@ -1618,3 +1618,6 @@
 2026-12-24T06:33:00Z review_result REQUEST_CHANGES PR#1180 57041930e118cd42ed4f1ec3853b0d51eef7cd27 Dot lab harness guard; Jira265/12777
 2026-12-24T06:33:00Z ci fail PR#1180 native installers 010.log unavailable; Jira265/12777
 2026-12-24T06:35:00Z diagnose 0 PR#1180 x64+arm64 wheel closure read timeout; Jira265/12778
+2026-12-24T06:48:00Z owner 0 PR#1158 shared account permitted; exact decisions remain; Jira400/12779,12780
+2026-12-24T06:50:00Z verify 0 PR#1158 shared-account opt-in RED3 GREEN66 FIT pass; Jira265/12781
+2026-12-24T06:50:00Z review 0 PR#1158 35ec32611f7aa938b4380babcd8ea6c460fd847d
