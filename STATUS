@@ -1938,3 +1938,6 @@
 2026-12-24T20:43:15Z stage 0 9bac27b0 T09 exact persisted verifier-result host selector
 2026-12-24T20:43:15Z stage 0 06c68942 T10 corrected integration stack; relative FIT only
 2026-12-24T20:43:15Z stage 0 ad8cb190 T14 actual PG/outbox/publisher census gaps
+2026-12-24T20:48:31Z stage 0 042e103d T11 typed repeat tag absence, not permission
+2026-12-24T20:48:31Z stage 0 0ec69a4a T11 qualified fresh/known tag PG23; no reservation
+2026-12-24T20:48:31Z stage 0 9107acdf T14 PG29 external cleanup session-loss proof
