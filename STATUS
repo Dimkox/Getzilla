@@ -1640,3 +1640,4 @@
 2026-12-24T09:00:00Z ci startup_failure PR#1158 4c01d90c run51549355618 no Linux/Windows; Jira265/12804
 2026-12-24T09:03:00Z verify 0 PR#1158 independence P1 RED3 GREEN68 FIT pass; Jira265/12806
 2026-12-24T09:03:00Z review 0 PR#1158 855220a3d7fe109aebfa23aa93893be4fccd72ef
+2026-12-24T08:50:00Z review_result INCONCLUSIVE PR#1158 855220a3d7fe109aebfa23aa93893be4fccd72ef exact Linux+Windows checks absent startup_failure 51551264354
