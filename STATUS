@@ -1596,3 +1596,7 @@
 2026-12-24T05:13:42Z verdict APPROVE PR#1178 c8003b6c6511df33791a6af4ce45d141fb5f703f Grok; Jira265/12758
 2026-12-24T05:13:42Z verdict APPROVE PR#6 9f032d11ebef192605f683022e3d3eb6a1be0844 qwen-model-rotator Grok; Jira265/12759
 2026-12-24T05:14:37Z verify 0 native base-already-green full worker PG17/bwrap fixed-response on 4b6fd65be4f61138eb0263ef607165cce3fd708b (main+#1166+#1173+#1174+#1175+#1176+#1177+#1179): RED on input HEAD rc0 OK, model wrote valid code, run failed, task needs_human, checks_failed, result rejected, no result ref, not ready_for_human; control ready_for_human; no defect, no draft PR; Jira265/12760
+2026-12-24T05:30:00Z ci 0 PR#1178 Linux Windows live-acceptance PASS; Jira265/12761
+2026-12-24T05:30:00Z ci 0 PR#1179 Linux Windows live-acceptance PASS; Jira265/12761
+2026-12-24T05:31:00Z coordinate 0 #418 Grok real native two-node DAG worker A→B, fixed upstream
+2026-12-24T05:33:00Z verify 0 PR#6 native→unix proxy→rotator exact 4 scenarios PASS; Jira265/12761
