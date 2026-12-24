@@ -1915,3 +1915,10 @@
 2026-12-24T20:16:48Z review 0 PR#1208 e1dc3cca4519eba74c5c9f5f9595517a64f40de9
 2026-12-24T20:16:48Z review 0 PR#1212 b3b85d13a18f37515ac28b9c1232a6c74c99bf1e
 2026-12-24T20:16:48Z stage 0 99ba5432 T12 read-only source evidence; no live qualification
+2026-12-24T20:23:34Z approve 0 PR#1195 e4a76e82 exact App+CI; Jira265/13159 258/13160
+2026-12-24T20:23:34Z merge 0 PR#1195 5ce68d79 ordinary automerge; deployment pending
+2026-12-24T20:23:34Z review 0 PR#1197 445c8b79084bfe69215a111c6eda3b4fda42f087
+2026-12-24T20:23:34Z review 0 PR#1198 4a1b4919b32baed76ee974881c7aca57855b62c8
+2026-12-24T20:23:34Z review 0 PR#1213 1cbc5330364c6c944f70d7d6cbce7191dffa94f2
+2026-12-24T20:23:34Z stage 0 f4da5bf5 T11 selected source CI facts; no grant
+2026-12-24T20:23:34Z stage 0 e115921b T14 PG24 gate characterization; no activation
