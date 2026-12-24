@@ -1617,3 +1617,4 @@
 2026-12-24T06:33:00Z verify 0 PR#1180 57041930 GREEN157; parent/replay fixed; Jira265/12777
 2026-12-24T06:33:00Z review_result REQUEST_CHANGES PR#1180 57041930e118cd42ed4f1ec3853b0d51eef7cd27 Dot lab harness guard; Jira265/12777
 2026-12-24T06:33:00Z ci fail PR#1180 native installers 010.log unavailable; Jira265/12777
+2026-12-24T06:35:00Z diagnose 0 PR#1180 x64+arm64 wheel closure read timeout; Jira265/12778
