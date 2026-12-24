@@ -44,6 +44,26 @@ class NativeWorkflowPort:
                 os.close(descriptor)
                 artifacts.fsx.close_dir(directory)
 
+    def delivery_context(self, route, repository, input_head, result_ref, candidate_head):
+        """Re-read the owned context and detached result. This conveys no grant."""
+        from . import state
+        from .continuity import context_binding, has_task_context, scope_gaps
+        from .util import git_output
+
+        try:
+            if (not has_task_context(route) or state.current_session() != route['session_id']
+                    or state.require_route_owner(self.root) != route
+                    or scope_gaps(self.root, route)
+                    or state._repository_identity(self.root) != repository
+                    or git_output(self.root, 'rev-parse', 'HEAD') != input_head
+                    or git_output(self.root, 'rev-parse', '--verify', result_ref) != candidate_head
+                    or git_output(self.root, 'cat-file', '-t', candidate_head) != 'commit'
+                    or git_output(self.root, 'merge-base', '--is-ancestor', input_head, candidate_head) is None):
+                raise ValueError('native delivery source mismatch')
+            return context_binding(self.root, route)
+        except (OSError, ValueError, RuntimeError, TypeError, KeyError) as exc:
+            raise NativeWorkflowPortError('native-delivery-context-unavailable') from exc
+
     def read(self, product_root, digest):
         from . import workflow_artifacts as artifacts
         from .spec import canonical_spec_digest

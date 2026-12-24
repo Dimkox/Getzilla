@@ -106,6 +106,76 @@ class VerifiedDeliveryAuthority:
 
 
 @dataclass(frozen=True)
+class NativeDeliverySourceBinding:
+    """Read-only source observation, not an external-write grant or credential."""
+    subject: DeliverySubject
+    operation_key: str
+    product_root_task_id: str
+    node_key: str
+    route_id: str
+    logical_task_id: str
+    principal: str
+    authority_epoch: int
+    context_revision: int
+    context_digest: str
+    graph_digest: str
+    authority_digest: str
+    input_head_sha: str
+
+
+class NativeDeliverySourceReader:
+    """Revalidate an initial native publication and current accepted result.
+
+    This is trusted host composition, never returned as permission. A future
+    exact grant authorizer must read it afresh before any external effect.
+    """
+    def __init__(self, service, result, actor):
+        self.service, self.result, self.actor = service, result, actor
+
+    def read(self, subject, operation_key):
+        from .workflow import NativeWorkflowBoundary
+        from .launcher import result_ref
+
+        try:
+            current_subject = DeliverySubject.from_verified(self.service, self.result, subject.subject_digest,
+                base_ref=subject.base_ref, actor=self.actor)
+            if current_subject != subject or operation_key not in (subject.operation_key, subject.branch_operation_key):
+                raise ValueError('subject mismatch')
+            store = self.service.store
+            boundary = store.workflow_boundary
+            if (type(boundary) is not NativeWorkflowBoundary or not boundary.product_root
+                    or boundary.repository_id != subject.repository_id):
+                raise ValueError('native root mismatch')
+            with boundary.locked(), store._transaction() as cursor:
+                # _snapshot checks the exact initial workflow.publish/v1 receipt and current SQL proof.
+                snapshot, _ = boundary._snapshot(cursor)
+                current = boundary._native_inputs()
+                if (current['authority_digest'] != snapshot['authority_digest']
+                        or current['graph']['graph_digest'] != snapshot['graph_digest']):
+                    raise ValueError('publication mismatch')
+                key, = [key for key, task_id in snapshot['bindings'].items() if task_id == subject.task_id]
+                proof = snapshot['accepted'][key]['evidence']
+                if (not boundary._accepted_current(snapshot, key)
+                        or (proof['run_id'], proof['fence'], proof['result_digest'], proof['verdict_digest'], proof['packet_digest'])
+                        != (subject.run_id, subject.fence, subject.workspace_result_digest, subject.verdict_digest, self.result.task_packet_digest)
+                        or snapshot['context']['base_sha'][key] != subject.base_sha
+                        or snapshot['context']['head_sha'] != current['head']
+                        or snapshot['owner'] != current['route']['session_id']):
+                    raise ValueError('accepted result mismatch')
+                context = boundary.native_port.delivery_context(current['route'], subject.repository_id,
+                    current['head'], result_ref(subject.task_id, subject.run_id), subject.head_sha)
+                if (context['change_id'] != current['change']
+                        or context['spec_digest'] != current['authority']['spec_digest']):
+                    raise ValueError('native context mismatch')
+                return NativeDeliverySourceBinding(subject, operation_key, boundary.product_root, key,
+                    context['route_id'], context['logical_task_id'], current['route']['session_id'],
+                    context['authority_epoch'], context['context_revision'], context['digest'],
+                    snapshot['graph_digest'], snapshot['authority_digest'], current['head'])
+        except (OSError, RuntimeError, ValueError, TypeError, KeyError, AttributeError) as exc:
+            raise DeliveryError('native_delivery_source_unavailable') from exc
+
+
+@dataclass(frozen=True)
 class ProposalObservation:
     number: int
     repository_id: str
