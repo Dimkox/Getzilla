@@ -160,6 +160,16 @@ def _read_response(opener, url, deadline, maximum):
     request = urllib.request.Request(url, method='GET', headers={
         'Accept': 'application/vnd.github+json', 'Accept-Encoding': 'identity',
         'User-Agent': 'Getzilla-metadata', 'X-GitHub-Api-Version': '2022-11-28'})
+    encoded = _read_raw_response(opener, request, deadline, maximum)
+    _json(encoded, maximum)
+    _check_time(deadline)
+    return encoded
+
+
+def _read_raw_response(opener, request, deadline, maximum):
+    # Both closed workers construct their own fixed request. This only bounds
+    # raw response I/O; it cannot select a destination or credentials.
+    _check_time(deadline)
     with opener.open(request, timeout=min(5, deadline - time.monotonic())) as response:
         _check_time(deadline)
         if response.status != 200:
@@ -187,10 +197,7 @@ def _read_response(opener, url, deadline, maximum):
             blocks.append(block)
         if declared is not None and int(declared) != length:
             raise MetadataUnavailable('response-length')
-        encoded = b''.join(blocks)
-        _json(encoded, maximum)
-        _check_time(deadline)
-        return encoded
+        return b''.join(blocks)
 
 
 def _command():
@@ -203,15 +210,27 @@ def _command():
     return [sys.executable, '-I', '-S', '-B', '-c', bootstrap, str(Path(getzilla.__file__).resolve().parents[1])]
 
 
-def _run_owned(payload, deadline):
+def _review_command():
+    bootstrap = ('import os;os.environ.pop("__CF_USER_TEXT_ENCODING",None);'
+                 'import sys;sys.path.insert(0,sys.argv.pop(1));'
+                 'from getzilla.github_metadata import _review_worker_main;raise SystemExit(_review_worker_main())')
+    return [sys.executable, '-I', '-S', '-B', '-c', bootstrap, str(Path(getzilla.__file__).resolve().parents[1])]
+
+
+def _run_review_owned(payload, deadline):
+    return _run_owned(payload, deadline, review_worker=True)
+
+
+def _run_owned(payload, deadline, *, review_worker=False):
     """Signal only the owned unreaped group; cleanup uses this same deadline."""
-    if (os.name != 'posix' or not all(hasattr(os, name) for name in ('killpg', 'set_blocking'))
+    if (type(review_worker) is not bool or os.name != 'posix' or not all(hasattr(os, name) for name in ('killpg', 'set_blocking'))
             or len(payload) > 65536 or deadline - time.monotonic() <= 0.2):
         raise MetadataUnavailable('worker-boundary-unavailable')
     proc, streams = None, []
     output, error = bytearray(), bytearray()
     try:
-        proc = subprocess.Popen(_command(), stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+        proc = subprocess.Popen(_review_command() if review_worker else _command(),
+                                stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                                 start_new_session=True, env={'PATH': os.defpath, 'LANG': 'C.UTF-8'})
         streams = [proc.stdin, proc.stdout, proc.stderr]
         work_deadline = deadline - 0.15
@@ -379,3 +398,83 @@ class AnonymousGitHubMetadata:
         _check_time(deadline)
         self._failed = False
         return value
+
+
+# Separately composed authenticated review worker, not part of anonymous metadata.
+_REVIEW_REPOSITORY = "Dimkox/Getzilla"
+_REVIEW_QUERY = """
+query($number: Int!, $cursor: String) {
+  repository(owner: "Dimkox", name: "Getzilla") {
+    databaseId nameWithOwner
+    pullRequest(number: $number) {
+      number headRefOid
+      reviewThreads(first: 100, after: $cursor) {
+        nodes { id isResolved }
+        pageInfo { hasNextPage endCursor }
+      }
+    }
+  }
+}
+"""
+
+
+def valid_review_cursor(value):
+    return value is None or (type(value) is str and 0 < len(value) <= 512
+                             and all(32 < ord(char) < 127 for char in value))
+
+
+def valid_review_credential(value):
+    return type(value) is str and 0 < len(value) <= 4096 and all(32 < ord(char) < 127 for char in value)
+
+
+def review_request_spec(request):
+    if (type(request) is not dict or set(request) != {
+            "operation", "number", "page", "cursor", "credential", "remaining_ns", "maximum"}
+            or type(request["number"]) is not int or not 1 <= request["number"] <= 2**31 - 1
+            or not valid_review_credential(request["credential"])
+            or type(request["remaining_ns"]) is not int or not 0 < request["remaining_ns"] <= 5_000_000_000
+            or type(request["maximum"]) is not int or not 0 < request["maximum"] <= 1048576):
+        raise ValueError("review_worker_scope")
+    number, page, cursor = request["number"], request["page"], request["cursor"]
+    if request["operation"] == "comments" and type(page) is int and 1 <= page <= 19 and cursor is None:
+        method, url, body = ("GET", f"https://api.github.com/repos/{_REVIEW_REPOSITORY}/issues/{number}/comments"
+                             f"?per_page=100&page={page}", None)
+    elif request["operation"] == "threads" and page is None and valid_review_cursor(cursor):
+        method, url = "POST", "https://api.github.com/graphql"
+        body = json.dumps({"query": _REVIEW_QUERY, "variables": {"number": number, "cursor": cursor}},
+                          separators=(",", ":")).encode("utf-8")
+    else:
+        raise ValueError("review_worker_scope")
+    headers = {"Accept": "application/vnd.github+json", "Content-Type": "application/json",
+               "Authorization": "Bearer " + request["credential"], "User-Agent": "Getzilla-release-review",
+               "X-GitHub-Api-Version": "2022-11-28"}
+    return method, url, body, headers
+
+
+def _review_worker_main():
+    try:
+        request = _json(sys.stdin.buffer.read(65537), 65536)
+        method, url, body, headers = review_request_spec(request)
+
+        def no_children(event, args):
+            if event in {"subprocess.Popen", "os.fork", "os.forkpty", "os.posix_spawn", "os.posix_spawnp", "os.system"}:
+                raise ValueError("review_worker_descendant_refused")
+
+        sys.addaudithook(no_children)
+        deadline = time.monotonic() + request["remaining_ns"] / 1_000_000_000
+        headers["Accept-Encoding"] = "identity"
+        raw = _read_raw_response(_opener(), urllib.request.Request(url, data=body, headers=headers, method=method),
+                                 deadline, request["maximum"])
+        if request["operation"] == "comments":
+            wrapper = _json(b'{"rows":' + raw + b'}', request["maximum"] + 9)
+            if set(wrapper) != {"rows"} or type(wrapper["rows"]) is not list:
+                raise MetadataUnavailable("review-worker-response")
+        else:
+            _json(raw, request["maximum"])
+        _check_time(deadline)
+        sys.stdout.buffer.write(struct.pack("!II", 200, len(raw)) + raw)
+        sys.stdout.buffer.flush()
+        return 0
+    except Exception:
+        sys.stderr.write("release-review-worker-refused\n")
+        return 1
