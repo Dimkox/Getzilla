@@ -1,9 +1,11 @@
 """Actual native publication, finalized candidate and semantic proof on disposable PG."""
-from datetime import datetime, timezone
+from copy import deepcopy
+from dataclasses import asdict
+from datetime import datetime, timedelta, timezone
 import json
 import subprocess
 import uuid
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from factory.tests.test_contracts import valid_intake
 from factory.tests.test_execution_contracts import valid_packet
@@ -11,7 +13,8 @@ from factory.tests.test_execution_service import trusted_registry
 from factory.tests.test_verification_runner_postgres import (
     DATABASE_URL, OPERATOR, WORKER, TrustedSnapshotBroker, VerificationRunnerPostgresTests,
 )
-from getzilla_factory.github_delivery import DeliveryError, DeliverySubject, NativeDeliverySourceReader
+from getzilla_factory.github_delivery import (DeliveryError, DeliverySubject, NativeDeliveryGrantReader,
+                                               NativeDeliverySourceReader)
 from getzilla_factory.launcher import result_ref
 from getzilla_factory.models import ExecutionStage, RunRole
 from getzilla_factory.service import FactoryService
@@ -119,7 +122,9 @@ class NativeDeliverySourcePostgresTests(VerificationRunnerPostgresTests):
             self.assertEqual(observed.graph_digest, plan['graph_digest'])
             self.assertNotEqual(base, subject.head_sha)
             self.assertIsNot(observed, True)
-            self.assertEqual(reader.read(subject, subject.branch_operation_key).subject, subject)
+            branch = reader.read(subject, subject.branch_operation_key)
+            self.assertEqual(branch.subject, subject)
+            self.exercise_explicit_grants(root, fixture, result, subject, observed, branch)
             with self.assertRaisesRegex(DeliveryError, 'native_delivery_source_unavailable'):
                 reader.read(subject, 'f' * 64)
             with patch('getzilla.state.current_session', return_value='foreign-owner'):
@@ -128,3 +133,123 @@ class NativeDeliverySourcePostgresTests(VerificationRunnerPostgresTests):
             git(root, 'update-ref', result_ref(result.task_id, result.run_id), base)
             with self.assertRaisesRegex(DeliveryError, 'native_delivery_source_unavailable'):
                 reader.read(subject, subject.operation_key)
+
+    def exercise_explicit_grants(self, root, fixture, result, subject, observed, branch):
+        from getzilla import state
+        from getzilla.operational_policy import OperationalPolicyV2, OperationalRuleV2
+
+        draft_resource = f'github-api:POST github.com/repos/{subject.repository_id}/pulls'
+        branch_resource = f'https://github.com/{subject.repository_id}.git {subject.head_ref}'
+        rules = (OperationalRuleV2('external-write', 'external-write', draft_resource),
+                 OperationalRuleV2('production', 'git-push-branch', branch_resource))
+        now = datetime.now(timezone.utc)
+        policy = OperationalPolicyV2(2, 'owner-policy', 7, observed.principal, subject.repository_id,
+                                     'local-test-host', rules, 600, now + timedelta(hours=1), 'owner-revocation')
+        parent_data = asdict(policy)
+        parent_data['expires_at'] = policy.expires_at.isoformat()
+        parent_snapshot = dict(policy=parent_data, revoked=False)
+
+        def row(binding, rule):
+            return dict(binding=asdict(binding), scope=rule.scope, action=rule.action, resource=rule.resource,
+                        policy_id=policy.policy_id, policy_revision=policy.revision, policy_digest=policy.digest,
+                        environment_id=policy.environment_id, revocation_ref=policy.revocation_ref,
+                        issued_at=(now-timedelta(seconds=1)).isoformat(),
+                        expires_at=(now+timedelta(minutes=5)).isoformat(), revoked=False)
+
+        grants = dict(schema_version=1, grants=[row(observed, rules[0]), row(branch, rules[1])])
+        data = deepcopy(grants)
+
+        def local_snapshot():
+            return json.dumps(data).encode()
+
+        def parent_file(_root, relative, **options):
+            self.assertEqual(options, dict(limit=65_536, single_link=True, public_source=True))
+            self.assertEqual(relative, 'getzilla/operational-policy.json')
+            return json.dumps(parent_snapshot).encode()
+
+        grant_reader = NativeDeliveryGrantReader(fixture.service, result, fixture.coordinator_actor)
+        # This isolated PG host uses mapped non-root ownership for /etc, so simulate
+        # only the operator custody owner and bytes; the actual Core baseline remains real.
+        operator = Mock(spec=type(root))
+        operator.lstat.return_value.st_uid = 0
+        with (patch('getzilla.workflow_factory_port._DELIVERY_OPERATOR_ROOT', operator),
+              patch('getzilla.operational_policy_reader._OPERATOR_ROOT', operator),
+              patch('getzilla.workflow_factory_port._read_delivery_grant_file', side_effect=local_snapshot),
+              patch('getzilla.operational_policy_reader.read_package_file', side_effect=parent_file)):
+            # An explicitly qualified candidate is still insufficient without the existing Core grant.
+            self.assertFalse(grant_reader(subject, subject.operation_key))
+            for rule in rules:
+                state.add_approval(root, rule.scope, 'disposable explicit baseline', 5,
+                                   actions=[rule.action], resources=[rule.resource])
+            from getzilla.operational_admission import current_policy
+            self.assertEqual(current_policy(policy.policy_id), policy)
+            for rule in rules:
+                self.assertTrue(state.has_valid_approval(root, rule.scope, action=rule.action, resource=rule.resource), rule.scope)
+            self.assertEqual(grant_reader.read(subject, subject.operation_key), observed)
+            self.assertTrue(grant_reader(subject, subject.operation_key))
+            self.assertTrue(grant_reader(subject, subject.branch_operation_key))
+            # The root HEAD still differs from the candidate. A root-only approval cannot substitute.
+            for field, altered in (
+                ('principal', 'foreign'), ('authority_epoch', observed.authority_epoch+1),
+                ('authority_epoch', bool(observed.authority_epoch)),
+                ('context_revision', observed.context_revision+1), ('context_digest', 'f'*64),
+                ('product_root_task_id', str(uuid.uuid4())), ('graph_digest', 'f'*64),
+                ('input_head_sha', 'a'*40), ('authority_digest', 'e'*64),
+            ):
+                with self.subTest(field=field):
+                    data['grants'][0]['binding'][field] = altered
+                    self.assertFalse(grant_reader(subject, subject.operation_key))
+                    data['grants'] = deepcopy(grants['grants'])
+            for field, altered in (
+                ('head_sha', observed.input_head_sha), ('base_ref', 'different'),
+                ('base_sha', 'f'*40), ('repository_id', 'foreign/repo'),
+            ):
+                with self.subTest(subject_field=field):
+                    data['grants'][0]['binding']['subject'][field] = altered
+                    self.assertFalse(grant_reader(subject, subject.operation_key))
+                    data['grants'] = deepcopy(grants['grants'])
+            for field, altered in (
+                ('scope', 'production'), ('resource', 'github-api:POST github.com/repos/foreign/repo/pulls'),
+                ('revoked', True), ('policy_revision', 8), ('policy_digest', 'f'*64),
+                ('expires_at', (now-timedelta(seconds=2)).isoformat()),
+                ('issued_at', (now+timedelta(seconds=30)).isoformat()),
+                ('environment_id', 'another-host'), ('revocation_ref', 'another-revocation'),
+            ):
+                with self.subTest(grant_field=field):
+                    data['grants'][0][field] = altered
+                    self.assertFalse(grant_reader(subject, subject.operation_key))
+                    data['grants'] = deepcopy(grants['grants'])
+            parent_snapshot['revoked'] = True
+            self.assertFalse(grant_reader(subject, subject.operation_key))
+            parent_snapshot['revoked'] = False
+            parent_snapshot['policy']['revision'] = 8
+            self.assertFalse(grant_reader(subject, subject.operation_key))
+            parent_snapshot['policy']['revision'] = policy.revision
+            data['grants'] = [deepcopy(grants['grants'][1])]
+            self.assertFalse(grant_reader(subject, subject.operation_key))
+            self.assertTrue(grant_reader(subject, subject.branch_operation_key))
+            data['grants'] = [deepcopy(grants['grants'][0]), deepcopy(grants['grants'][0])]
+            self.assertFalse(grant_reader(subject, subject.operation_key))
+            data['grants'] = deepcopy(grants['grants'])
+            # Snapshot changed between observations: no cached decision.
+            changed = deepcopy(data)
+            changed['grants'][0]['revoked'] = True
+            with patch('getzilla.workflow_factory_port._read_delivery_grant_file', side_effect=[
+                json.dumps(data).encode(), json.dumps(changed).encode()]):
+                self.assertFalse(grant_reader(subject, subject.operation_key))
+            with patch('getzilla.workflow_factory_port._read_delivery_grant_file', side_effect=FileNotFoundError()):
+                self.assertFalse(grant_reader(subject, subject.operation_key))
+            with patch('getzilla.workflow_factory_port._read_delivery_grant_file', return_value=b'{"schema_version":1,"schema_version":1,"grants":[]}'):
+                self.assertFalse(grant_reader(subject, subject.operation_key))
+            operator.lstat.return_value.st_uid = 1000
+            self.assertFalse(grant_reader(subject, subject.operation_key))
+            operator.lstat.return_value.st_uid = 0
+            self.assertTrue(grant_reader(subject, subject.operation_key))
+            with patch('getzilla.state.current_session', return_value='foreign-owner'):
+                self.assertFalse(grant_reader(subject, subject.operation_key))
+            ref = result_ref(result.task_id, result.run_id)
+            git(root, 'update-ref', ref, observed.input_head_sha)
+            try:
+                self.assertFalse(grant_reader(subject, subject.operation_key))
+            finally:
+                git(root, 'update-ref', ref, subject.head_sha)

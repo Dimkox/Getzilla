@@ -42,6 +42,32 @@ class OperationalPolicyTests(unittest.TestCase):
         self.resolve = Mock(return_value=self.parent)
         self.authority = OperationalAuthority(self.resolve)
 
+    def test_policy_facts_and_legacy_authority_share_exact_draft(self):
+        from getzilla import operational_policy_facts as facts
+        from getzilla.operational_admission import current_policy as legacy_reader
+        from getzilla.operational_policy_reader import current_policy
+
+        self.assertIs(facts.OperationalPolicyV2, OperationalPolicyV2)
+        self.assertIs(facts.OperationalRuleV2, OperationalRuleV2)
+        self.assertIs(facts.OperationalContextV2, OperationalContextV2)
+        self.assertIs(legacy_reader, current_policy)
+        pure = facts.derive_operational_grant("owner", self.context, self.parent, now=NOW)
+        self.assertEqual(pure, self.authority.derive_grant("owner", self.context, now=NOW))
+        self.assertEqual(pure.operational_binding(), self.authority.derive_grant(
+            "owner", self.context, now=NOW).operational_binding())
+
+    def test_resource_validation_reloads_the_exact_state_contract(self):
+        from unittest.mock import patch
+        from getzilla import state
+
+        with patch.object(state, "_normalize_grant_resource", return_value="normalized") as normalize:
+            normalized = OperationalRuleV2("external-write", "external-write", "original")
+            normalize.assert_called_once_with("external-write", "original")
+            self.assertEqual(normalized.resource, "normalized")
+        with patch.object(state, "SCOPE_ACTIONS", {"external-write": set()}):
+            with self.assertRaisesRegex(ValueError, "unsupported grant scope or action"):
+                OperationalRuleV2("external-write", "external-write", "original")
+
     def test_derives_exact_draft_from_current_parent(self):
         grant = self.authority.derive_grant("owner", self.context, now=NOW)
         self.resolve.assert_called_once_with("owner")

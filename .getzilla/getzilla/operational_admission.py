@@ -7,39 +7,11 @@ from pathlib import Path
 
 from . import state
 from .continuity import context_binding, scope_gaps
-from .operational_policy import OperationalAuthority, OperationalContextV2, OperationalPolicyV2, OperationalRuleV2
-from .package_status import read_package_file
-from .spec import _pairs_object, _reject_constant
+from .operational_policy_facts import OperationalContextV2, derive_operational_grant
+from .operational_policy_reader import current_policy
 
-_OPERATOR_ROOT = Path("/etc")
-_OPERATOR_FILE = "getzilla/operational-policy.json"
 KIND = "operator-operational-grant-v2"
 AUTHORIZATION = "delegated-operational-grant"
-
-
-def current_policy(policy_id: str) -> OperationalPolicyV2 | None:
-    """Open one fresh policy and revocation observation from the operator."""
-    try:
-        if _OPERATOR_ROOT.lstat().st_uid != 0:
-            raise ValueError("operator root is not root-owned")
-        raw = json.loads(
-            read_package_file(_OPERATOR_ROOT, _OPERATOR_FILE, limit=65_536,
-                              single_link=True, public_source=True),
-            object_pairs_hook=_pairs_object, parse_constant=_reject_constant,
-        )
-        if (type(raw) is not dict or set(raw) != {"policy", "revoked"}
-                or type(raw["revoked"]) is not bool or type(raw["policy"]) is not dict
-                or type(raw["policy"].get("rules")) is not list):
-            raise ValueError("invalid operator snapshot")
-        if raw["revoked"]:
-            return None
-        policy = dict(raw["policy"])
-        policy["rules"] = tuple(OperationalRuleV2(**rule) for rule in policy["rules"])
-        policy["expires_at"] = datetime.fromisoformat(policy["expires_at"])
-        parent = OperationalPolicyV2(**policy)
-        return parent if parent.policy_id == policy_id else None
-    except (OSError, ValueError, TypeError, KeyError, OverflowError, RecursionError, AttributeError) as exc:
-        raise ValueError("current operator policy is unavailable") from exc
 
 
 def _derive(root: Path, route: dict, record: dict, policy_id: str) -> tuple[dict, str]:
@@ -63,7 +35,7 @@ def _derive(root: Path, route: dict, record: dict, policy_id: str) -> tuple[dict
         artifact_sha=record["git_head"], environment_id=parent.environment_id,
         requested_ttl_seconds=int((expires - issued).total_seconds()),
     )
-    draft = OperationalAuthority(lambda _: parent).derive_grant(policy_id, context, now=issued)
+    draft = derive_operational_grant(policy_id, context, parent, now=issued)
     if draft.expires_at != expires:
         raise ValueError("operator grant lifetime is not exact")
     return draft.operational_binding(), bound["digest"]

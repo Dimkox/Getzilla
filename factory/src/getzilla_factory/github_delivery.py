@@ -133,6 +133,9 @@ class NativeDeliverySourceReader:
         self.service, self.result, self.actor = service, result, actor
 
     def read(self, subject, operation_key):
+        return self._resolve(subject, operation_key)
+
+    def _resolve(self, subject, operation_key, verify=None):
         from .workflow import NativeWorkflowBoundary
         from .launcher import result_ref
 
@@ -167,12 +170,32 @@ class NativeDeliverySourceReader:
                 if (context['change_id'] != current['change']
                         or context['spec_digest'] != current['authority']['spec_digest']):
                     raise ValueError('native context mismatch')
-                return NativeDeliverySourceBinding(subject, operation_key, boundary.product_root, key,
+                binding = NativeDeliverySourceBinding(subject, operation_key, boundary.product_root, key,
                     context['route_id'], context['logical_task_id'], current['route']['session_id'],
                     context['authority_epoch'], context['context_revision'], context['digest'],
                     snapshot['graph_digest'], snapshot['authority_digest'], current['head'])
+                return binding if verify is None else verify(boundary.native_port, binding)
         except (OSError, RuntimeError, ValueError, TypeError, KeyError, AttributeError) as exc:
             raise DeliveryError('native_delivery_source_unavailable') from exc
+
+
+class NativeDeliveryGrantReader(NativeDeliverySourceReader):
+    """Opt-in trusted authority adapter. No caller-supplied policy or grant paths."""
+
+    def __call__(self, subject, operation_key):
+        def verify(port, binding):
+            if binding.operation_key == binding.subject.branch_operation_key:
+                scope, action = 'production', 'git-push-branch'
+                resource = f'https://github.com/{binding.subject.repository_id}.git {binding.subject.head_ref}'
+            else:
+                scope, action = 'external-write', 'external-write'
+                resource = f'github-api:POST github.com/repos/{binding.subject.repository_id}/pulls'
+            return port.delivery_grant(asdict(binding), scope, action, resource) is True
+
+        try:
+            return self._resolve(subject, operation_key, verify=verify) is True
+        except DeliveryError:
+            return False
 
 
 @dataclass(frozen=True)

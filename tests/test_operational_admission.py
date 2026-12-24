@@ -62,8 +62,8 @@ class OperationalAdmissionTests(unittest.TestCase):
             300, datetime.now(timezone.utc) + timedelta(hours=1), "revocation-1",
         ))
         parent["expires_at"] = parent["expires_at"].isoformat()
-        with patch("getzilla.operational_admission._OPERATOR_ROOT") as custody, patch(
-            "getzilla.operational_admission.read_package_file",
+        with patch("getzilla.operational_policy_reader._OPERATOR_ROOT") as custody, patch(
+            "getzilla.operational_policy_reader.read_package_file",
         ) as read:
             custody.lstat.return_value.st_uid = 0
             read.return_value = json.dumps({"policy": parent, "revoked": False}).encode()
