@@ -16,7 +16,8 @@ from .execution_contracts import WorkspaceResultV1
 from .gz_reviewer_runtime import _bounded_call, _git_call
 from .launcher import result_ref
 from .models import Actor
-from .semantic_contracts import RequirementRefV1, ValidatorIdentityV1
+from .semantic_contracts import RequirementRefV1, SemanticVerdictV1, ValidatorIdentityV1
+from .semantic_repair import SemanticRepairRequestV1
 from .verification_runner import VerificationCheckV1, VerificationRunner
 from .workspace import WorkspaceError
 from .writer_confine import BubblewrapConfine, WriterSpec
@@ -256,3 +257,39 @@ def verify_native_result(service, result, repository: Path, scratch: Path, plan:
     return VerificationRunner(service, verifier=verifier, validator_actor=validator_actor,
                               check_provider=checks, adjudicator_actor=adjudicator_actor).verify(
                                   result, inputs, actor=actor)
+
+
+def request_native_repair(service, result: WorkspaceResultV1, verdict: SemanticVerdictV1, *, actor: Actor):
+    """Submit the first repair cycle of a verified native result through its existing broker.
+
+    The host must have independently obtained the verdict. The service and store
+    still enforce the persisted verdict, current authority, limits and exact
+    child binding. Replaying a request uses the identical operation key.
+    """
+    if not isinstance(result, WorkspaceResultV1) or not isinstance(verdict, SemanticVerdictV1):
+        raise ContractError("native_repair_result_mismatch")
+    if verdict.decision != "repair":
+        return None
+    if not isinstance(actor, Actor) or actor.kind != "operator" or "semantic:repair" not in actor.scopes:
+        raise ContractError("native_repair_actor_invalid")
+    record = service.get_semantic_subject(result.task_id, verdict.subject_digest, actor=actor)
+    subject, binding = record.subject, record.binding
+    verdict.validate_for(subject)
+    if ((binding.task_id, binding.run_id, binding.workspace_result_digest, binding.exact_head_sha)
+            != (result.task_id, result.run_id, result.workspace_result_digest, result.exact_head_sha)
+            or subject.exact_head_sha != result.exact_head_sha
+            or subject.exact_base_sha != binding.exact_base_sha):
+        raise ContractError("native_repair_result_mismatch")
+    request = SemanticRepairRequestV1.from_dict({
+        "schema_version": 1, "subject_digest": subject.digest, "verdict_digest": verdict.digest,
+        "requested_cycle": 1, "previous_child_proposal_digest": None,
+        "writer_id": subject.original_writer_id,
+        "context_digest": canonical_digest({"repair": subject.digest, "verdict": verdict.digest}),
+        "expected_workspace_result_digest": result.workspace_result_digest, "expected_fence": binding.fence,
+        "expected_head_sha": subject.exact_head_sha, "expected_base_sha": subject.exact_base_sha,
+        "expected_architecture_digest": subject.architecture_digest,
+        "expected_authority_digest": subject.authority_digest, "expected_diff_digest": subject.diff_digest,
+        "expected_risk_level": subject.risk_level,
+    })
+    return service.request_semantic_repair(result.task_id, request, actor=actor,
+        idempotency_key=canonical_digest({"repair_request": request.to_dict()}))

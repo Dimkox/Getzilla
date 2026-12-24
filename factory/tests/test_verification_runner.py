@@ -589,3 +589,53 @@ class TwoVerifierTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class NativeRepairTriggerTests(unittest.TestCase):
+    def ready(self):
+        from unittest.mock import Mock
+        from getzilla_factory.native_verification import request_native_repair
+        fixture = runner_fixture()
+        coordinator = replace(fixture.coordinator_actor,
+            scopes=fixture.coordinator_actor.scopes | {"semantic:repair"})
+        runner = VerificationRunner(fixture.service, verifier=fixture.verifier,
+            validator_actor=fixture.validator_actor, adjudicator_actor=fixture.adjudicator_actor,
+            check_provider=lambda subject: tuple(VerificationCheckV1(item,
+                "unproven" if item.requirement_id == "AC-001" else "proven",
+                evidence_refs=("check:independent-holdout",)) for item in subject.requirements))
+        verdict = runner.verify(fixture.result, replace(fixture.specification, risk_level="medium"),
+            actor=coordinator)
+        self.assertEqual(verdict.decision, "repair")
+        fixture.service.request_semantic_repair = Mock(return_value="stored-repair")
+        return fixture, coordinator, verdict, request_native_repair
+
+    def test_exact_subject_result_and_repeat_reuse_same_request(self):
+        fixture, actor, verdict, trigger = self.ready()
+        first = trigger(fixture.service, fixture.result, verdict, actor=actor)
+        second = trigger(fixture.service, fixture.result, verdict, actor=actor)
+        self.assertEqual(first, second)
+        service = fixture.service.request_semantic_repair
+        self.assertEqual(service.call_count, 2)
+        self.assertEqual(service.call_args_list[0], service.call_args_list[1])
+        task, request = service.call_args.args
+        self.assertEqual(task, fixture.result.task_id)
+        self.assertEqual(request.expected_workspace_result_digest, fixture.result.workspace_result_digest)
+        self.assertEqual(request.expected_fence, fixture.coordinator.published.binding.fence)
+        self.assertEqual(request.expected_head_sha, fixture.result.exact_head_sha)
+        self.assertEqual(request.verdict_digest, verdict.digest)
+        self.assertEqual(request.requested_cycle, 1)
+        self.assertIsNone(request.previous_child_proposal_digest)
+
+    def test_stale_result_never_requests_repair(self):
+        fixture, actor, verdict, trigger = self.ready()
+        result = replace(fixture.result, exact_head_sha="f" * 40)
+        with self.assertRaisesRegex(ContractError, "native_repair_result_mismatch"):
+            trigger(fixture.service, result, verdict, actor=actor)
+        fixture.service.request_semantic_repair.assert_not_called()
+
+    def test_nonrepair_verdict_does_not_dispatch(self):
+        fixture, actor, verdict, trigger = self.ready()
+        for decision in ("pass", "needs_human"):
+            self.assertIsNone(trigger(fixture.service, fixture.result,
+                replace(verdict, decision=decision), actor=actor))
+        fixture.service.request_semantic_repair.assert_not_called()

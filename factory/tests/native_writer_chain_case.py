@@ -470,7 +470,7 @@ class NativeDagChain(NativeWriterChain):
         from getzilla_factory.acceptance import completed_result
         from getzilla_factory.api import Authenticator
         from getzilla_factory.contracts import canonical_digest
-        from getzilla_factory.native_verification import verify_native_result
+        from getzilla_factory.native_verification import request_native_repair, verify_native_result
         from getzilla_factory.semantic_contracts import ValidatorIdentityV1
         from getzilla_factory.server import load_actors
         from getzilla_factory.store import (PostgresFactoryStore, PostgresSemanticCoordinatorStore,
@@ -526,18 +526,7 @@ class NativeDagChain(NativeWriterChain):
                                  frozenset({"task:submit"}), frozenset({REPOSITORY}))
             service.repair_child_broker = FactoryRepairChildBroker(
                 service, actor=broker_actor, prepare=store.prepare_repair_child_intake)
-            request = {"schema_version": 1, "subject_digest": subject.digest,
-                       "verdict_digest": verdict.digest, "requested_cycle": 1,
-                       "previous_child_proposal_digest": None, "writer_id": subject.original_writer_id,
-                       "context_digest": canonical_digest({"repair": subject.digest, "verdict": verdict.digest}),
-                       "expected_workspace_result_digest": material["result"].workspace_result_digest,
-                       "expected_fence": subject_record.binding.fence, "expected_head_sha": subject.exact_head_sha,
-                       "expected_base_sha": subject.exact_base_sha,
-                       "expected_architecture_digest": subject.architecture_digest,
-                       "expected_authority_digest": subject.authority_digest,
-                       "expected_diff_digest": subject.diff_digest, "expected_risk_level": subject.risk_level}
-            repair = service.request_semantic_repair(task_id, request, actor=coordinator,
-                idempotency_key=canonical_digest({"repair_request": request}))
+            repair = request_native_repair(service, material["result"], verdict, actor=coordinator)
             self.assertEqual(repair.decision, "repair")
             binding = store.repair_child_binding(repair.child_proposal, repository_id=REPOSITORY)
             self.assertIsNotNone(binding)
