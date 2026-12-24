@@ -1535,3 +1535,5 @@
 2026-12-24T01:41:32Z verify 0 PR#1169 new admission fairness RED1 GREEN52 FIT; Jira265/12710
 2026-12-24T01:41:32Z review 0 PR#1169 be483c8c3739fc44e62ff362710cc78c0474aff8
 2026-12-24T02:01:00Z retry 0 PR#1169 known T21 shard0 only attempt1; Jira265/12711
+2026-12-24T02:06:00Z preflight 0 #563 10 PR composition GREEN243; intake pair55; Jira258/12713
+2026-12-24T02:06:00Z gap t08 #418 server broker absent; exact observed M0 required; Jira267/12712
