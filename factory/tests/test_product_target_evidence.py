@@ -841,6 +841,107 @@ with open(sys.argv[1],"a+",encoding="utf-8") as merge:
                         allow_claim.set()
                         allow_cleanup.set()
 
+    @unittest.skipUnless(os.name=="posix","POSIX local Git and cleanup")
+    def test_normal_terminal_results_cannot_enter_existing_recovery_queue(self):
+        """Existing normal finalization is not an orphan/cancel recovery job."""
+        import json
+        from pathlib import Path
+        from tempfile import TemporaryDirectory
+        from factory.tests.test_execution_persistence_postgres import RecordingSnapshotBroker
+        from factory.tests.test_launcher import init_repository,git_strict
+        from factory.tests.test_postgres_integration import OPERATOR,WORKER
+        from getzilla_factory.models import ExecutionStage
+        from getzilla_factory.launcher import WorkspaceJanitor
+        from getzilla_factory.recovery import ExecutionRecovery,ExecutionRecoveryCandidate
+        from getzilla_factory.service import FactoryService
+        from getzilla_factory.workspace import TrustedWorkspaceBroker,WorkspaceHandle,WorkspacePolicy
+
+        runtime=self.fixture.runtime_store()
+        for stage in ("completed","failed"):
+            with self.subTest(stage=stage), TemporaryDirectory() as directory:
+                root=Path(directory).resolve()
+                repository=root/"repo"
+                head=init_repository(repository)
+                task,execution=self.fixture.claim_execution("normal-cleanup-"+stage,
+                    capabilities=["notes","structured_output","usage"])
+                lease=execution.lease
+                handle=WorkspaceHandle(task.task_id,lease.run_id,execution.workspace_handle)
+                broker=TrustedWorkspaceBroker()
+                janitor=WorkspaceJanitor(root/"runs",broker,repository=repository)
+                run=janitor.run_directory(handle)
+                run.mkdir(parents=True,mode=0o700)
+                git_strict(repository,"worktree","add","-q","--detach",str(run/"workspace"),head)
+                broker.register(handle,WorkspacePolicy(("factory",),(),(),()),run/"workspace")
+                snapshot=RecordingSnapshotBroker()
+                service=FactoryService(runtime,snapshot_broker=snapshot)
+                sequence=1
+                if stage=="completed":
+                    # The normal completed contract requires independently observed
+                    # usage. Local synthetic fixture only; no provider request.
+                    service.commit_execution_proposal(lease,packet_digest=execution.packet_digest,
+                        sequence=1,event_type="usage.reported",actor=WORKER,
+                        payload={"provider_call_id":"normal-cleanup-fixture","price_table_digest":"d"*64,
+                            "input_tokens":10,"output_tokens":5,"reasoning_tokens":0,
+                            "cost_usd_micros":25,"output_bytes":20})
+                    service.observe_usage(lease,provider_call_id="normal-cleanup-fixture",
+                        price_table_digest="d"*64,cost_usd_micros=25,token_units=15,output_bytes=20,
+                        actor=WORKER,idempotency_key=canonical_digest({"usage":lease.run_id}))
+                    sequence=2
+                service.commit_execution_proposal(lease,packet_digest=execution.packet_digest,
+                    sequence=sequence,event_type="run."+stage,
+                    payload=({"summary":"fixture completed"} if stage=="completed" else
+                        {"failure_class":"validation","diagnostic":"fixture failed"}),actor=WORKER)
+                if stage=="completed":
+                    for next_stage in (ExecutionStage.RUNNING,ExecutionStage.COLLECTING):
+                        service.advance_execution(lease,packet_digest=execution.packet_digest,
+                                                  stage=next_stage,actor=WORKER)
+                finalization_key=canonical_digest({"fixture":lease.run_id})
+                def finalize():
+                    return service.finalize_execution(lease,packet_digest=execution.packet_digest,
+                        actor=WORKER,idempotency_key=finalization_key)
+                result=finalize()
+                self.assertEqual(result.terminal_stage,stage)
+                # Observe authoritative fixture DB identity; no writes to protected rows.
+                self.cursor.execute("""SELECT trim(m.manifest_digest),m.workspace_handle,m.updated_at,
+                    m.terminal_at IS NOT NULL,r.released_at IS NOT NULL,a.released_at IS NOT NULL,
+                    EXISTS(SELECT 1 FROM factory.workspace_results w WHERE w.run_id=r.run_id),
+                    EXISTS(SELECT 1 FROM factory.execution_recovery_jobs j WHERE j.run_id=r.run_id)
+                    FROM factory.execution_manifests m JOIN factory.runs r USING(run_id)
+                    JOIN factory.capacity_allocations a USING(run_id) WHERE r.run_id=%s""",(lease.run_id,))
+                digest,workspace,updated,*facts=self.cursor.fetchone()
+                self.conn.commit()
+                self.assertEqual(facts,[True,True,True,True,False])
+                self.assertTrue(run.exists())
+                self.assertEqual(runtime.execution_recovery_candidates(limit=10,cursor=None).candidates,())
+                candidate=ExecutionRecoveryCandidate(task.task_id,lease.run_id,digest,workspace,updated)
+                self.assertIsNone(runtime.claim_execution_recovery(candidate,OPERATOR))
+                # The actual cancellation helper does not qualify a normal terminal result.
+                with runtime._transaction() as cursor:
+                    cursor.execute("SET LOCAL statement_timeout='2s'; SET LOCAL lock_timeout='500ms'; "
+                                   "SET LOCAL transaction_timeout='3s'")
+                    cursor.execute("SELECT factory.execution_recovery_cancel_task(%s)",(task.task_id,))
+                    self.assertEqual(cursor.fetchone(),("no_execution",))
+                reconcile=ExecutionRecovery(runtime,janitor,OPERATOR).reconcile(limit=10)
+                self.assertEqual(reconcile.candidates,0)
+                self.assertTrue(run.exists())
+                self.assertEqual(finalize().workspace_result_digest,result.workspace_result_digest)
+                self.assertEqual(snapshot.calls,1)
+                # Actual local cleanup is possible after a lost in-memory broker, but cannot
+                # discover its authority from the queue. This is a manually supplied test handle.
+                report={"status":"checks_failed"} if stage=="failed" else {
+                    "status":"checks_passed","input_head_sha":head,"result_head_sha":head}
+                (run/"result.json").write_text(json.dumps(report),encoding="utf-8")
+                restarted=WorkspaceJanitor(root/"runs",TrustedWorkspaceBroker(),repository=repository)
+                self.assertEqual(restarted.release(handle,timeout_seconds=15).status,"released")
+                self.assertFalse(run.exists())
+                self.assertEqual(restarted.release(handle,timeout_seconds=15).status,"already_absent")
+                self.assertEqual(git_strict(repository,"worktree","list","--porcelain").count("worktree "),1)
+                self.assertEqual(finalize().workspace_result_digest,result.workspace_result_digest)
+                self.cursor.execute("SELECT count(*) FROM factory.execution_recovery_jobs WHERE run_id=%s",
+                                    (lease.run_id,))
+                self.assertEqual(self.cursor.fetchone(),(0,))
+                self.conn.commit()
+
     def test_native_p0_due_recovery_projection_hides_future_and_claimed_work(self):
         """Actual cancelled run creates durable cleanup outside the core idle cut."""
         from factory.runtime.gf_native_p0_verifier import observe_database_cut

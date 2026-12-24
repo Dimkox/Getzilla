@@ -406,3 +406,54 @@ lock is not a worker-accessible lifetime port; do not broaden its permissions,
 give the deployer runtime credentials or repurpose migration authority.
 Exact scoped authority and durable reconciliation are still prerequisites,
 along with remote main verification and complete non-core effect participation.
+
+### Normal terminal cleanup is not an existing recovery job
+
+The existing migration 017 contract cannot be reused for a completed or
+failed canonical execution without changing its semantics. The authoritative
+015 finalization transaction inserts the immutable workspace result, terminalizes
+the manifest, releases the run and capacity, and clears the task's current
+run/fence. That is the only transaction in which a new normal-cleanup obligation
+could be recorded without a commit-to-record crash gap. It currently does not
+write a recovery job. The existing recovery job has a closed terminal_stage
+of orphaned/cancelled; a fresh claim requires no terminal manifest and no
+workspace result, and retry claims require the existing orphan/cancel stage
+and no workspace result. The cancel helper requires a cancelled/superseded
+released run with a nonterminal manifest. Runtime has EXECUTE on these
+specific functions, not direct recovery-table write access. In particular,
+the context helper can return released=true for the exact normal terminal
+identity; the subsequent actual claim still correctly refuses.
+
+The disposable PG fixture exercises real canonical completed and failed
+finalization with the existing snapshot fixture (not a qualified live result),
+exact authoritative final manifest timestamps, empty due discovery, refused
+normal recovery claim and cancel helper, no actual reconciler candidate,
+unchanged idempotent finalization replay, and no job row before or after actual
+local Git cleanup. A freshly constructed janitor with the exact fixture handle
+removes the worktree and a second invocation reports already_absent; no
+existing scan derives that handle as a cleanup obligation. The preceding
+session-loss fixture exercises actual cleanup after the disposable DB backend
+has vanished, and the cleanup error preserves the original worktree.
+
+A future separately reviewed migration/contract would have to distinguish
+normal terminal cleanup from abandonment, bind the original exact task/run/
+lease fence, terminal immutable manifest/workspace and result identity under
+the same canonical finalization transaction, and leave all terminal/result,
+capacity, task status, and accounting decisions unchanged. Never reuse an
+orphaned/cancelled label: that misrepresents a legitimate execution and would
+change recovery counters/meaning. Preserve one stable obligation per run and
+exact replay, including finalization commit/response loss. The claim authority
+needs a distinct normal-cleanup transition and fresh fencing, not the expired
+execution lease; the existing recovery claim/outcome, typed Python decoding,
+reconcile scheduling, and complete idle census would need explicit compatible
+handling. Never invoke the normal janitor outside that authority as a second
+independent cleanup owner; the normal path and periodic recovery must coordinate
+the same exact obligation, including claim expiry, session loss, and externally
+unfinished cleanup. A stale claim cannot settle a newer one. A restarted
+worker must use custody-verified exact local paths, anchor/verify retained
+result refs and preserve quarantine; an absent run directory alone cannot prove
+its retained ref or Git worktree metadata safe (current janitor intentionally
+may defer Git pruning). Only successful actual cleanup/readback may settle an
+obligation; a quarantine, ambiguous loss, cleanup error or absent/mismatched
+identity cannot silently be treated as deployment idle. No cleanup authority,
+protected result, schema, counter, state or production behavior is changed here.
