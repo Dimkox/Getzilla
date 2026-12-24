@@ -459,12 +459,18 @@ class FirstMergePostgresTests(unittest.TestCase):
         self.assertEqual(ready["ready"], ["b"])
         candidate = store.workflow_ready(owner="worker", node_key="b")
         self.assertEqual(candidate.factory_task_id, new_b)
-        report = store.product_report(root, value.repository_id, 'fixture-target', mission_children=())
+        report = store.product_report(root, value.repository_id, 'fixture-target', mission_children=(a, b))
         self.assertEqual(report['mission_attempts']['expected_tasks'], 4)
         from getzilla_factory.models import Actor, RunRole
         from getzilla_factory.service import FactoryService
-        worker = Actor("worker", "worker", frozenset({"task:claim"}), frozenset({value.repository_id}))
-        lease = FactoryService(store).claim(owner="worker", role=RunRole.WRITER,
+        worker = Actor("worker", "worker", frozenset({"task:claim", "task:release", "task:budget", "task:read"}),
+                       frozenset({value.repository_id}))
+        service = FactoryService(store, product_scope=(value.repository_id, root, "fixture-target", (a, b)),
+                                 product_grant_check=lambda actor, task_id: actor == worker and task_id == root)
+        root_lease = service.claim(owner="worker", role=RunRole.READER, repositories=(value.repository_id,),
+                                   lease_seconds=60, actor=worker, now=sample.now)
+        self.assertEqual(root_lease.task_id, root)
+        lease = service.claim(owner="worker", role=RunRole.WRITER,
             repositories=(value.repository_id,), lease_seconds=60, actor=worker, now=sample.now,
             workflow_candidate=candidate)
         self.assertEqual(lease.task_id, new_b)
@@ -476,3 +482,60 @@ class FirstMergePostgresTests(unittest.TestCase):
             self.assertEqual(budget[1:], old_budget[1:])
             self.assertEqual(conn.execute("SELECT count(*) FROM factory.command_results WHERE idempotency_key=%s",
                                           (root_workflow_continuation_key(root),)).fetchone()[0], 1)
+
+        from getzilla_factory.store import AuthorityError, TransitionError, StoreUnavailable
+        observed = service.observe_usage(lease, provider_call_id="native-rebound-usage",
+            price_table_digest="2" * 64, cost_usd_micros=3, token_units=1, output_bytes=0, actor=worker)
+        root_observed = service.observe_usage(root_lease, provider_call_id="root-is-not-child",
+            price_table_digest="2" * 64, cost_usd_micros=0, token_units=0, output_bytes=0, actor=worker)
+
+        def charge(reference, *, revision=0, key="1" * 64):
+            return service.record_product_transition(root_lease, expected_revision=revision, kind="child_usage",
+                evidence_ref=reference, actor=worker, idempotency_key=key)
+
+        foreign = fixture.submit(repository=value.repository_id, source="unrelated-native-mission").task
+        foreign_lease = service.claim(owner="worker", role=RunRole.READER, repositories=(value.repository_id,),
+                                      lease_seconds=60, actor=worker, now=sample.now)
+        self.assertEqual(foreign_lease.task_id, foreign.task_id)
+        foreign_observed = service.observe_usage(foreign_lease, provider_call_id="unrelated-usage",
+            price_table_digest="2" * 64, cost_usd_micros=7, token_units=1, output_bytes=0, actor=worker)
+        for excluded in (root_observed.observation_id, foreign_observed.observation_id, b, str(uuid4())):
+            with self.assertRaises(AuthorityError):
+                charge(excluded, key="2" * 64)
+        projected = charge(observed.observation_id)
+        self.assertEqual(projected["revision"], 1)
+        self.assertEqual(projected["remaining_budget"], sample.root.limits.max_cost_usd_micros - 3)
+        self.assertEqual(charge(observed.observation_id), projected)
+        with self.assertRaises(TransitionError):
+            charge(observed.observation_id, revision=1, key="3" * 64)
+        report = service.product_report(root, actor=worker, mission_attempts=True, provider_usage=True)
+        self.assertEqual(report["mission_attempts"]["expected_tasks"], 4)
+        self.assertEqual(report["provider_usage"]["known_subtotal_usd_micros"], 3)
+        # A's fixture proof has no qualified attempt history or cost observation.
+        self.assertFalse(report["provider_usage"]["attempt_history_complete"])
+        self.assertIsNone(report["provider_usage"]["total_attempts"])
+        self.assertIsNone(report["whole_product_cost_micros"])
+        # The static original roster permits only the exact, durable successor,
+        # never an arbitrary child list or a later unrelated generation.
+        service.product_scope = (value.repository_id, root, "fixture-target", (a, str(uuid4())))
+        with self.assertRaises(StoreUnavailable):
+            service.product_report(root, actor=worker, mission_attempts=True)
+
+        service.product_scope = (value.repository_id, root, "fixture-target", (a, b))
+        pending = service.observe_usage(lease, provider_call_id="unattached-usage",
+            price_table_digest="2" * 64, cost_usd_micros=1, token_units=1, output_bytes=0, actor=worker)
+        with psycopg.connect(DATABASE_URL) as conn:
+            body = conn.execute("""SELECT i.body FROM factory.tasks t JOIN factory.accepted_intents i
+                ON i.intent_id=t.intent_id WHERE t.task_id=%s""", (new_b,)).fetchone()[0]
+        changed = {k: v for k, v in body.items() if k not in {"intent_digest", "idempotency_key"}}
+        changed["m0_authority"] = {k: v for k, v in changed["m0_authority"].items() if v is not None}
+        changed.update(request_id=str(uuid4()), source_digest="0" * 64)
+        # No ordinary intake is allowed to create a later native generation.
+        with self.assertRaisesRegex(WorkflowRejected, "root-workflow-publication-required"):
+            store.intake(TaskIntakeV1.from_dict(changed, now=sample.now), sample.actor, sample.now)
+        from getzilla_factory.models import FailureClass
+        from getzilla_factory.store import FenceError
+
+        service.release(root_lease, outcome=FailureClass.WORKER_LOST, actor=worker, now=sample.now)
+        with self.assertRaises(FenceError):
+            charge(pending.observation_id, revision=1, key="4" * 64)
