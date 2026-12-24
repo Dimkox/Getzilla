@@ -62,6 +62,18 @@ class ProductMissionReportPostgresTests(unittest.TestCase):
             "fixture-foreign": Actor("foreign", "operator", scopes, frozenset({FOREIGN_REPOSITORY})),
         })), headers={"Authorization": "Bearer fixture-reader"})
 
+    def test_deployment_idle_counts_other_repository_and_open_run(self):
+        from scripts.getzilla_factory_report import DEPLOYMENT_IDLE_QUERY
+
+        self.submit("deploy-other", repository=FOREIGN_REPOSITORY)
+        with self.fixture_type.runtime_store()._transaction(consistent_read=True) as cursor:
+            cursor.execute(DEPLOYMENT_IDLE_QUERY)
+            observed = cursor.fetchall()
+            cursor.execute("SELECT current_database()='factory_lab'")
+            is_lab = cursor.fetchone()[0]
+        # The same SQL must report exact counts independently of the test DB name.
+        self.assertEqual(observed, [(is_lab, 2, 1, 0)])
+
     def test_product_report_summarizes_only_configured_mission_attempts(self):
         from getzilla_factory.models import FailureClass
 
