@@ -457,3 +457,51 @@ may defer Git pruning). Only successful actual cleanup/readback may settle an
 obligation; a quarantine, ambiguous loss, cleanup error or absent/mismatched
 identity cannot silently be treated as deployment idle. No cleanup authority,
 protected result, schema, counter, state or production behavior is changed here.
+
+### Disabled normal-cleanup capture proposal
+
+This experiment is intentionally outside auto-discovered migrations. The SQL
+proposal must not be installed on a deployed DB or included in a release
+until independently reviewed and separately approved. Its insert trigger is
+on the canonical workspace-result insert; it captures only authoritative
+joined task/intent/source, execution packet/manifest/workspace, run owner and
+original lease fence, input/result head and digest. The capture verifies the
+run, capacity, task current fence and nonterminal manifest are still live
+before lease release. It leaves the canonical result/manifest/release logic
+and old orphan/cancel recovery rows and counters untouched. A capture refusal
+must roll back canonical finalization rather than let cleanup disappear.
+The immutable per-run identity is hashed with domain separation inside PG.
+Finalization replay sees the existing canonical result; it cannot mint a
+second obligation. A pre-existing estate needs explicit reconciliation of
+historical completed runs; installing a trigger cannot retroactively prove
+old effects finished.
+
+A claim proposal binds the exact persisted identity, bounded request UUID,
+actual runtime session principal and selected runtime capability. It reserves
+one durable claim epoch and returns the token only for the same live request
+and principal. No auto-reclaim after expiry, no clear-on-session-close, and
+no automatic filesystem mutation. A lost session or ambiguous cleanup remains
+outstanding indefinitely until independently reconciled; a retry must not
+repeat uncertain work. The currently shared runtime credential authenticates
+its capability, not a particular worker process. Consequently it cannot
+alone qualify a Git/filesystem observation or authorize effect execution.
+The new DB claim function is **not granted** in the SQL proposal. No test capability enablement is performed; real runtime invocation is
+refused by existing privileges, and a disposable owner probe is not runtime
+authority. Positive claim/reclaim behavior is unqualified.
+
+The companion read-only local observer is an experimental factual probe, not
+an authenticated settlement authority. It checks fixed trusted local paths,
+exact task/run-derived directory absence, quarantine absence, actual Git
+worktree registration absence, both exact commits, and exact retained result
+ref. A mismatch or uncertain observation refuses; it cannot remove a path,
+write a ref or mark an obligation settled. Its result binds the input identity
+but cannot prove that the caller supplied a genuine persisted identity or
+trusted path. The probe must ultimately be fed by the independently trusted
+fixed host custody port under a live process/claim fence, with exact DB-bound
+identity and repeated readback before authorized settlement. It does not
+handle ownership of retained result refs, remnant quarantine, stale worktree
+metadata or ambiguous effects by pruning/deleting data. No settlement function,
+worker scheduling hook, enabled migration or grant is present here. A complete
+aggregate must count these obligations unresolved until an independent
+settlement port exists and must fail closed if this proposal is absent or not
+qualified. The proposal is deliberately not a working deploy gate.
