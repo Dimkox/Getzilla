@@ -173,3 +173,39 @@ class NativeDispatchBindingTests(DispatchFixture, unittest.TestCase):
         self.assertIsNone(dispatch.last_error)
         self.assertEqual(called.call_args.args[1], scope.prompt)
         self.assertNotEqual(called.call_args.args[1], profile.prompt)
+
+    def test_native_dispatch_selects_only_the_bound_node_green(self):
+        profile, scope = self.native_context_and_profile()
+        other = ('python3', '-m', 'unittest', 'tests.other_node')
+        profile = replace(profile, checks=(other, scope.green))
+        data = PACKET.to_dict(include_digest=False)
+        data['capability_policy']['allowed_paths'] = list(scope.files)
+        data['authority']['prompt_template_digest'] = scope.digest
+        packet = TaskPacketV1.from_dict(data)
+        execution = replace(EXECUTION, packet_digest=packet.packet_digest)
+        selected = []
+
+        def port(bound_profile, confine):
+            selected.extend(bound_profile.checks)
+            return FakeWriter(bound_profile.repository_root, bound_profile.runtime_root, (), (), confine)
+
+        dispatch = self.dispatch(profile=profile, writer_port=port)
+        dispatch(execution, packet, self.renew)
+        self.assertIsNone(dispatch.last_error)
+        self.assertEqual(selected, [scope.green])
+        self.assertEqual(profile.checks, (other, scope.green))
+
+    def test_native_dispatch_refuses_a_green_not_in_the_profile(self):
+        profile, scope = self.native_context_and_profile()
+        profile = replace(profile, checks=(('python3', '-m', 'unittest', 'tests.other_node'),))
+        data = PACKET.to_dict(include_digest=False)
+        data['capability_policy']['allowed_paths'] = list(scope.files)
+        data['authority']['prompt_template_digest'] = scope.digest
+        packet = TaskPacketV1.from_dict(data)
+        execution = replace(EXECUTION, packet_digest=packet.packet_digest)
+        port = Mock()
+        dispatch = self.dispatch(profile=profile, writer_port=port)
+        dispatch(execution, packet, self.renew)
+        self.assertIn('native-writer-scope-mismatch', dispatch.last_error)
+        port.assert_not_called()
+        self.admit.assert_not_called()
