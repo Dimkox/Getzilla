@@ -1671,3 +1671,4 @@
 2026-12-24T10:16:37Z merge 0 PR#1155 5f7303ae8fca4bea0abca184404f53684beaf81d; Jira258/12847
 2026-12-24T10:19:00Z owner 0 PR#1069 fresh canonical and delegated exact confirmation; Jira258/12846
 2026-12-24T10:20:00Z deploy 0 #563 automerge timeout90→600s; no interruption; Jira258/12849
+2026-12-24T10:20:44Z merge 0 PR#1069 017f870825a26989ad78add99631bf51d177f17a; Jira258/12851
