@@ -250,6 +250,376 @@ class ClawTargetEvidencePostgresTests(unittest.TestCase):
         with self.assertRaisesRegex(DeployRefused,"native_p0_not_idle"):
             read_cut(scope)
 
+    @unittest.skipUnless(os.name=="posix","POSIX process flock characterization")
+    def test_native_p0_existing_process_locks_do_not_exclude_authenticated_api(self):
+        """Characterize the real coordination gap; change when a universal gate exists."""
+        import fcntl
+        from pathlib import Path
+        import selectors
+        import subprocess
+        import sys
+        from tempfile import TemporaryDirectory
+        from fastapi.testclient import TestClient
+        from factory.runtime.gf_deploy_next import DeployRefused
+        from factory.runtime.gf_native_p0_verifier import observe_database_cut
+        from factory.tests.test_contracts import valid_intake
+        from factory.tests.test_postgres_integration import OPERATOR, WORKER, NOW
+        from getzilla_factory.api import Authenticator, create_app
+        from getzilla_factory.github_intake import initialize_admission_state
+        from scripts import gz_automerge
+        from scripts.getzilla_factory_intake import scan_lock
+
+        scope=dict(repository=self.repository,root=self.root,intent=self.intent,
+            source_digest=self.key,spec_digest=self.key,target=self.target,revision=0)
+        def read_cut():
+            with self.conn.transaction():
+                self.cursor.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
+                self.cursor.execute("SET LOCAL ROLE factory_runtime")
+                return observe_database_cut(self.cursor,scope)
+
+        # Real local lock files and separate processes. The child invokes
+        # only the actual SQLite scan lock, never the scheduled network
+        # intake or executable automerge. Its merge flock is the exact lock
+        # protocol from gz_automerge.main, on a private fixture inode.
+        hold = """
+import fcntl, sys
+from pathlib import Path
+from scripts.getzilla_factory_intake import scan_lock
+with open(sys.argv[1],"a+",encoding="utf-8") as merge:
+    fcntl.flock(merge,fcntl.LOCK_EX)
+    with scan_lock(Path(sys.argv[2])):
+        print("held",flush=True)
+        sys.stdin.buffer.read(1)
+"""
+        repository=Path(__file__).resolve().parents[2]
+        with TemporaryDirectory() as directory:
+            base=Path(directory).resolve()
+            ledger=base/"admission.sqlite"
+            initialize_admission_state(ledger)
+            state=base/gz_automerge.STATE_FILE.name
+            merge_path=state.with_name(state.name+".merge.lock")
+            process=subprocess.Popen([sys.executable,"-c",hold,str(merge_path),str(ledger)],
+                cwd=repository,env={"PATH":"/usr/bin:/bin","LANG":"C.UTF-8",
+                    "PYTHONPATH":os.pathsep.join(str(repository/p) for p in ("factory/src",".getzilla",".")),
+                    "PYTHONDONTWRITEBYTECODE":"1"},
+                stdin=subprocess.PIPE,stdout=subprocess.PIPE,stderr=subprocess.DEVNULL,text=True)
+            try:
+                with selectors.DefaultSelector() as selector:
+                    selector.register(process.stdout,selectors.EVENT_READ)
+                    self.assertTrue(selector.select(timeout=10),"fixture lock holder not ready")
+                self.assertEqual(process.stdout.readline().strip(),"held")
+                self.assertIsNone(process.poll())
+                with merge_path.open("a+",encoding="utf-8") as stream:
+                    with self.assertRaises(BlockingIOError):
+                        fcntl.flock(stream,fcntl.LOCK_EX | fcntl.LOCK_NB)
+                with self.assertRaises(BlockingIOError), scan_lock(ledger):
+                    self.fail("scheduled intake lock must exclude the second process")
+
+                self.assertEqual(read_cut().root,self.root)
+                # Same actual service API/authorization/store database, but
+                # this legitimate fixture admission does not touch either file.
+                app=create_app(self.fixture.service,Authenticator({
+                    "fixture-operator":OPERATOR,"fixture-worker":WORKER}))
+                with TestClient(app) as client:
+                    payload=valid_intake()
+                    payload.update(request_id="p0-lock-race-intake",source_id="p0-lock-race-source")
+                    payload["m0_authority"]["observed_at"]=NOW.isoformat()
+                    response=client.post("/v1/tasks",json=payload,headers={
+                        "Authorization":"Bearer fixture-operator","Idempotency-Key":payload["request_id"],
+                        "X-Correlation-ID":"p0-lock-race-admission"})
+                    self.assertEqual(response.status_code,201,response.text)
+                    admitted=response.json()["task"]["task_id"]
+                    response=client.post("/v1/claims",json={"role":"writer",
+                        "repositories":[payload["repository_id"]],"lease_seconds":60},headers={
+                        "Authorization":"Bearer fixture-worker","Idempotency-Key":"p0-lock-race-claim",
+                        "X-Correlation-ID":"p0-lock-race-worker"})
+                    self.assertEqual(response.status_code,200,response.text)
+                    self.assertEqual(response.json()["grant"]["task_id"],admitted)
+                self.assertIsNone(process.poll(),"locks must be held during actual intake and claim")
+                with self.assertRaisesRegex(DeployRefused,"native_p0_not_idle"):
+                    read_cut()
+            finally:
+                if process.poll() is None:
+                    process.stdin.write("x")
+                    process.stdin.flush()
+                    try:
+                        process.wait(timeout=5)
+                    except subprocess.TimeoutExpired:
+                        process.kill()
+                        process.wait(timeout=5)
+                process.stdin.close()
+                process.stdout.close()
+            self.assertEqual(process.returncode,0)
+            # Locks really are released when the holding process exits.
+            with merge_path.open("a+",encoding="utf-8") as stream, scan_lock(ledger):
+                fcntl.flock(stream,fcntl.LOCK_EX | fcntl.LOCK_NB)
+
+    def test_native_p0_relation_lock_requires_unavailable_operational_privilege(self):
+        """Actual migrated runtime/audit roles cannot hold this prospective gate."""
+        import psycopg
+        for role in ("factory_runtime","factory_audit_reader","factory_migrator"):
+            for table in ("tasks","runs","capacity_allocations","capacity_counters"):
+                with self.subTest(role=role,table=table), psycopg.connect(DATABASE_URL) as gate:
+                    with self.assertRaises(psycopg.errors.InsufficientPrivilege), gate.transaction():
+                        gate.execute("SET LOCAL ROLE "+role)
+                        gate.execute("LOCK TABLE factory."+table+" IN SHARE ROW EXCLUSIVE MODE NOWAIT")
+
+    def test_native_p0_relation_lock_fixture_owner_conflict_health_and_admission_liveness(self):
+        """Disposable DB owner only, not an available production deploy grant."""
+        import psycopg
+        import time
+        from fastapi.testclient import TestClient
+        from factory.runtime.gf_native_p0_verifier import observe_database_cut
+        from factory.tests.test_contracts import valid_intake
+        from factory.tests.test_postgres_integration import OPERATOR, WORKER, NOW
+        from getzilla_factory.api import Authenticator, create_app
+
+        lock_sql="""LOCK TABLE factory.tasks,factory.runs,factory.capacity_allocations,
+                    factory.capacity_counters IN SHARE ROW EXCLUSIVE MODE NOWAIT"""
+        scope=dict(repository=self.repository,root=self.root,intent=self.intent,
+            source_digest=self.key,spec_digest=self.key,target=self.target,revision=0)
+        def read_cut():
+            with self.conn.transaction():
+                self.cursor.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
+                self.cursor.execute("SET LOCAL ROLE factory_runtime")
+                return observe_database_cut(self.cursor,scope)
+        with psycopg.connect(DATABASE_URL) as gate, psycopg.connect(DATABASE_URL) as inflight:
+            try:
+                inflight.execute("SET LOCAL ROLE factory_runtime")
+                inflight.execute("UPDATE factory.tasks SET state=state WHERE task_id=%s",(self.root,))
+                started=time.monotonic()
+                with self.assertRaises(psycopg.errors.LockNotAvailable), gate.transaction():
+                    gate.execute(lock_sql)
+                self.assertLess(time.monotonic()-started,3.0)
+            finally:
+                inflight.rollback()
+
+            app=create_app(self.fixture.service,Authenticator({
+                "fixture-operator":OPERATOR,"fixture-worker":WORKER}))
+            payload=valid_intake()
+            payload.update(request_id="p0-rel-lock-intake",source_id="p0-rel-lock-source")
+            payload["m0_authority"]["observed_at"]=NOW.isoformat()
+            headers={"Authorization":"Bearer fixture-operator","Idempotency-Key":payload["request_id"],
+                     "X-Correlation-ID":"p0-rel-lock-admission"}
+            worker_headers={"Authorization":"Bearer fixture-worker","Idempotency-Key":"p0-rel-lock-claim",
+                            "X-Correlation-ID":"p0-rel-lock-worker"}
+            claim={"role":"writer","repositories":[payload["repository_id"]],"lease_seconds":60}
+            with TestClient(app) as client:
+                with gate.transaction():
+                    # Existing disposable database owner, **never** grant
+                    # this identity to a deployed service/deployer.
+                    gate.execute(lock_sql)
+                    self.assertEqual(read_cut().root,self.root)
+                    health=client.get("/health/ready")
+                    self.assertEqual(health.status_code,200,health.text)
+                    self.assertEqual(health.json()["status"],"ready")
+                    started=time.monotonic()
+                    refused=client.post("/v1/tasks",json=payload,headers=headers)
+                    self.assertEqual(refused.status_code,503,refused.text)
+                    self.assertLess(time.monotonic()-started,12.0)
+                    # Idle claim does not activate anything. It may return
+                    # no work normally, or the pre-existing capacity path
+                    # may fail promptly while the lock is held.
+                    started=time.monotonic()
+                    attempt=client.post("/v1/claims",json=claim,headers=worker_headers)
+                    self.assertIn(attempt.status_code,(200,503),attempt.text)
+                    if attempt.status_code==200:
+                        self.assertIsNone(attempt.json()["grant"])
+                    self.assertLess(time.monotonic()-started,12.0)
+                    self.assertEqual(read_cut().root,self.root)
+                # Same idempotent admission succeeds after rollback/release;
+                # no partial task was created during the timed out request.
+                accepted=client.post("/v1/tasks",json=payload,headers=headers)
+                self.assertEqual(accepted.status_code,201,accepted.text)
+                worker_headers["Idempotency-Key"]="p0-rel-lock-claim-after"
+                granted=client.post("/v1/claims",json=claim,headers=worker_headers)
+                self.assertEqual(granted.status_code,200,granted.text)
+                self.assertEqual(granted.json()["grant"]["task_id"],accepted.json()["task"]["task_id"])
+
+    def test_native_p0_relation_lock_fixture_owner_nonidle_claim_and_recovery_refused(self):
+        """Negative feasibility test only; a real qualifier must refuse this nonidle cut."""
+        import psycopg
+        import time
+        from fastapi.testclient import TestClient
+        from factory.runtime.gf_deploy_next import DeployRefused
+        from factory.runtime.gf_native_p0_verifier import observe_database_cut
+        from factory.tests.test_postgres_integration import OPERATOR, WORKER, NOW
+        from getzilla_factory.api import Authenticator, create_app
+        from getzilla_factory.models import RunRole
+
+        first=self.fixture.submit("p0-recovery-fixture")
+        lease=self.fixture.service.claim(owner=WORKER.actor_id,role=RunRole.WRITER,
+            repositories=(first.repository_id,),lease_seconds=60,actor=WORKER,now=NOW)
+        self.assertEqual(lease.task_id,first.task_id)
+        second=self.fixture.submit("p0-claim-fixture")
+        # Expire only this disposable lease to create a real recovery candidate.
+        self.cursor.execute("UPDATE factory.runs SET lease_expires_at=now()-interval '1 second' WHERE run_id=%s",
+                            (lease.run_id,))
+        self.conn.commit()
+        scope=dict(repository=self.repository,root=self.root,intent=self.intent,
+            source_digest=self.key,spec_digest=self.key,target=self.target,revision=0)
+        with self.conn.transaction():
+            self.cursor.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
+            self.cursor.execute("SET LOCAL ROLE factory_runtime")
+            with self.assertRaisesRegex(DeployRefused,"native_p0_not_idle"):
+                observe_database_cut(self.cursor,scope)
+
+        app=create_app(self.fixture.service,Authenticator({
+            "fixture-operator":OPERATOR,"fixture-worker":WORKER}))
+        worker_headers={"Authorization":"Bearer fixture-worker","Idempotency-Key":"p0-rel-lock-active-claim",
+                        "X-Correlation-ID":"p0-rel-lock-active-worker"}
+        reconcile_headers={"Authorization":"Bearer fixture-operator","Idempotency-Key":"p0-rel-lock-recovery",
+                           "X-Correlation-ID":"p0-rel-lock-recovery-run"}
+        claim={"role":"reader","repositories":[second.repository_id],"lease_seconds":60}
+        with psycopg.connect(DATABASE_URL) as gate, TestClient(app) as client:
+            with gate.transaction():
+                gate.execute("""LOCK TABLE factory.tasks,factory.runs,factory.capacity_allocations,
+                                factory.capacity_counters IN SHARE ROW EXCLUSIVE MODE NOWAIT""")
+                time_started=time.monotonic()
+                attempt=client.post("/v1/claims",json=claim,headers=worker_headers)
+                self.assertEqual(attempt.status_code,503,attempt.text)
+                self.assertLess(time.monotonic()-time_started,12.0)
+                time_started=time.monotonic()
+                recovery=client.post("/v1/reconcile",json={"limit":10},headers=reconcile_headers)
+                self.assertIn(recovery.status_code,(200,503),recovery.text)
+                if recovery.status_code==200:
+                    self.assertEqual(recovery.json()["repaired"],0)
+                self.assertLess(time.monotonic()-time_started,12.0)
+                self.cursor.execute("SELECT state,released_at FROM factory.runs WHERE run_id=%s",(lease.run_id,))
+                self.assertEqual(self.cursor.fetchone(),("leased",None))
+                self.cursor.execute("SELECT count(*) FROM factory.runs WHERE task_id=%s",(second.task_id,))
+                self.assertEqual(self.cursor.fetchone(),(0,))
+                self.conn.commit()
+            worker_headers["Idempotency-Key"]="p0-rel-lock-active-after"
+            claim_result=client.post("/v1/claims",json=claim,headers=worker_headers)
+            self.assertEqual(claim_result.status_code,200,claim_result.text)
+            self.assertEqual(claim_result.json()["grant"]["task_id"],second.task_id)
+            reconcile_headers["Idempotency-Key"]="p0-rel-lock-recovery-after"
+            repaired=client.post("/v1/reconcile",json={"limit":10},headers=reconcile_headers)
+            self.assertEqual(repaired.status_code,200,repaired.text)
+            self.assertGreaterEqual(repaired.json()["repaired"],1)
+
+    def test_native_p0_relation_lock_does_not_exclude_cancelled_execution_cleanup(self):
+        """Four core tables are not all of the asynchronous recovery authority."""
+        import psycopg
+        from factory.runtime.gf_native_p0_verifier import observe_database_cut
+        from factory.tests.test_postgres_integration import OPERATOR, NOW
+
+        task,execution=self.fixture.claim_execution(
+            "p0-cancelled-execution",capabilities=["notes","structured_output"])
+        cancelled=self.fixture.service.cancel(task.task_id,reason="fixture cancellation",
+            idempotency_key="8"*64,actor=OPERATOR,now=NOW)
+        self.assertEqual(cancelled.status.value,"cancelled")
+        store=self.fixture.runtime_store()
+        candidates=store.execution_recovery_candidates(limit=10,cursor=None).candidates
+        self.assertEqual(len(candidates),1)
+        self.assertEqual(candidates[0].run_id,execution.lease.run_id)
+        scope=dict(repository=self.repository,root=self.root,intent=self.intent,
+            source_digest=self.key,spec_digest=self.key,target=self.target,revision=0)
+        def read_cut():
+            with self.conn.transaction():
+                self.cursor.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
+                self.cursor.execute("SET LOCAL ROLE factory_runtime")
+                return observe_database_cut(self.cursor,scope)
+        # Task cancelled and lease/capacity released; the current local cut
+        # only describes these core tables, not cleanup jobs or effects.
+        self.assertEqual(read_cut().root,self.root)
+        with psycopg.connect(DATABASE_URL) as gate, gate.transaction():
+            gate.execute("""LOCK TABLE factory.tasks,factory.runs,factory.capacity_allocations,
+                            factory.capacity_counters IN SHARE ROW EXCLUSIVE MODE NOWAIT""")
+            claim=store.claim_execution_recovery(candidates[0],OPERATOR)
+            self.assertIsNotNone(claim)
+            self.assertEqual(claim.transition,"cancelled")
+            self.assertEqual(read_cut().root,self.root)
+            self.cursor.execute("SELECT status FROM factory.execution_recovery_jobs WHERE run_id=%s",
+                                (execution.lease.run_id,))
+            self.assertEqual(self.cursor.fetchone(),("claimed",))
+            self.conn.commit()
+            # Existing due-candidate API can be empty even while the actual
+            # cleanup claim is outstanding; it is not a full idle census.
+            self.assertEqual(store.execution_recovery_candidates(limit=10,cursor=None).candidates,())
+            # This creates only a real local claim. No workspace cleanup
+            # effect is executed or recorded; the disposable DB is discarded.
+
+    def test_native_p0_existing_audit_report_roles_cannot_observe_complete_effect_census(self):
+        import psycopg
+        tables=("tasks","runs","capacity_allocations","capacity_counters","execution_manifests",
+                "execution_recovery_jobs","execution_recovery_claims","execution_recovery_outcomes",
+                "next_model_request_outbox_v1")
+        functions=("factory.execution_recovery_candidates(integer,timestamptz,uuid)",
+                   "factory.read_combined_metrics_snapshot()",
+                   "factory.claim_model_requests_v1(text,integer,integer)")
+        with psycopg.connect(DATABASE_URL) as conn:
+            def permissions(role):
+                with conn.transaction():
+                    conn.execute("SET LOCAL ROLE "+role)
+                    # Inspect actual migrated privileges; never read restricted rows.
+                    table_rights={name:conn.execute(
+                        "SELECT has_table_privilege(current_user,%s,'SELECT')",
+                        ("factory."+name,)).fetchone()[0] for name in tables}
+                    function_rights={name:conn.execute(
+                        "SELECT has_function_privilege(current_user,%s,'EXECUTE')",
+                        (name,)).fetchone()[0] for name in functions}
+                    return table_rights,function_rights
+            audit,af=permissions("factory_audit_reader")
+            self.assertTrue(audit["tasks"] and audit["runs"])
+            self.assertFalse(any(audit[name] for name in tables[2:]))
+            self.assertFalse(any(af.values()))
+            runtime,rf=permissions("factory_runtime")
+            self.assertTrue(all(runtime[name] for name in tables[:4]))
+            self.assertTrue(runtime["next_model_request_outbox_v1"])
+            self.assertFalse(any(runtime[name] for name in
+                ("execution_recovery_jobs","execution_recovery_claims","execution_recovery_outcomes")))
+            self.assertTrue(rf[functions[0]] and rf[functions[1]])
+            self.assertFalse(rf[functions[2]])
+            dispatcher,df=permissions("factory_result_dispatcher")
+            self.assertFalse(dispatcher["execution_recovery_jobs"])
+            self.assertTrue(df[functions[2]])
+            self.assertFalse(df[functions[0]] or df[functions[1]])
+
+    def test_native_p0_unwired_runtime_advisory_namespace_does_not_exclude_api(self):
+        """The proposed fixed key is usable but not a gate the mutators honor."""
+        import psycopg
+        from fastapi.testclient import TestClient
+        from factory.tests.test_contracts import valid_intake
+        from factory.tests.test_postgres_integration import OPERATOR, WORKER, NOW
+        from getzilla_factory.api import Authenticator, create_app
+
+        # Hypothetical versioned two-int namespace (GZPD,1), fixture only.
+        # Avoid collisions with existing one-bigint per-intent locks.
+        namespace=(0x475A5044,1)
+        app=create_app(self.fixture.service,Authenticator({
+            "fixture-operator":OPERATOR,"fixture-worker":WORKER}))
+        with psycopg.connect(DATABASE_URL) as gate, psycopg.connect(DATABASE_URL) as peer, TestClient(app) as client:
+            with gate.transaction():
+                gate.execute("SET LOCAL ROLE factory_runtime")
+                self.assertEqual(gate.execute("SELECT pg_try_advisory_xact_lock(%s,%s)",namespace).fetchone(),(True,))
+                with peer.transaction():
+                    peer.execute("SET LOCAL ROLE factory_runtime")
+                    self.assertEqual(peer.execute("SELECT pg_try_advisory_xact_lock_shared(%s,%s)",namespace).fetchone(),
+                                     (False,))
+                payload=valid_intake()
+                payload.update(request_id="p0-advisory-race-intake",source_id="p0-advisory-race-source")
+                payload["m0_authority"]["observed_at"]=NOW.isoformat()
+                accepted=client.post("/v1/tasks",json=payload,headers={
+                    "Authorization":"Bearer fixture-operator","Idempotency-Key":payload["request_id"],
+                    "X-Correlation-ID":"p0-advisory-race-admission"})
+                self.assertEqual(accepted.status_code,201,accepted.text)
+                claimed=client.post("/v1/claims",json={"role":"writer",
+                    "repositories":[payload["repository_id"]],"lease_seconds":60},headers={
+                    "Authorization":"Bearer fixture-worker","Idempotency-Key":"p0-advisory-race-claim",
+                    "X-Correlation-ID":"p0-advisory-race-worker"})
+                self.assertEqual(claimed.status_code,200,claimed.text)
+                self.assertEqual(claimed.json()["grant"]["task_id"],accepted.json()["task"]["task_id"])
+                with peer.transaction():
+                    peer.execute("SET LOCAL ROLE factory_runtime")
+                    self.assertEqual(peer.execute("SELECT pg_try_advisory_xact_lock_shared(%s,%s)",namespace).fetchone(),
+                                     (False,))
+            with peer.transaction():
+                peer.execute("SET LOCAL ROLE factory_runtime")
+                self.assertEqual(peer.execute("SELECT pg_try_advisory_xact_lock_shared(%s,%s)",namespace).fetchone(),
+                                 (True,))
+
     @unittest.skipUnless(os.name=="posix","POSIX fixture custody")
     def test_native_p0_local_cut_real_git_root_input_and_postgres(self):
         from hashlib import sha256

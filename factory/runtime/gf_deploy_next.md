@@ -90,3 +90,144 @@ existing merge and intake exclusion across the complete observation, qualified
 artifact verification, transaction and stable intake handoff; service inactivity
 or a sampled report is not enough. This producer, privilege/host configuration,
 lease reacquisition and live qualification are still absent.
+
+## Proven exclusion gap and prospective coordination design (not installed)
+
+The source-defined locks today cover different processes, not the whole
+deployment. `scripts/gz_automerge.py main --execute` holds
+`gz-automerge-state.json.merge.lock` within the operator's scratch directory.
+`scripts/getzilla_factory_intake.py scan_lock()` holds an exclusive nonblocking
+flock of the existing private SQLite ledger for scheduled admission and the
+owner retry; the sync service separately locks its checkout. Neither is
+the coordinator's root-owned `deploy-next.lock`. The current
+`HostOps.check_quiet()` checks only an incomplete report and intake service
+inactivity. The hourly intake timer and separate ten-minute publication /
+five-minute reconciliation timers are not coordinated by that root lock.
+`gz_publish.py` has its own output-journal directory lock; it may create a
+remote PR for a completed task without an active Factory lease. GitHub owner,
+UI/API and independently authorized merges cannot honor a local POSIX flock.
+
+The actual process/PG regression holds both the existing merge-file lock
+protocol and real `scan_lock` in a separate process, observes a real core-idle
+database cut, and then authenticates to the existing fixture `/v1/tasks` and
+`/v1/claims`. Both succeed while those flocks exclude second contenders. This
+is a negative characterization, not an authorization or a test of a production
+merge. Local locks alone are not a deploy gate.
+
+A four-table PostgreSQL `SHARE ROW EXCLUSIVE MODE NOWAIT` lock is self-exclusive
+and prevents ordinary RowExclusive writers, but the migrated runtime/audit/
+migrator roles cannot acquire it. Do not grant the service or deployer a
+migration/owner/database-superuser capability. The disposable DB owner experiment
+demonstrates real read health, refusal against an in-flight write, bounded
+admission/claim/reconciliation refusal and resumed progress on release. It also
+demonstrates the fatal coverage gap: after an execution is cancelled and its
+run/allocation are released, `execution_recovery_claim` can still claim actual
+cleanup under those core locks. That SQL uses RowShare-compatible
+`SELECT ... FOR UPDATE` on core tables, then mutates execution manifests, stage
+events, recovery jobs/claims and counters. The current local core-idle cut remains
+true; it must not be interpreted as no asynchronous work. The runtime cannot
+directly read all recovery job/claim rows (migration 017 deliberately revokes
+that access); its due-candidate API is bounded and does not expose all future,
+already claimed or failed cleanup. Do not bypass these privileges.
+
+A prospective narrower cross-process protocol, **not an implementation or
+approval**, could reserve a versioned two-int advisory namespace
+`(0x475A5044, 1)` after checking the whole lock inventory (existing per-intent
+locks use a separate bigint key space). In a disposable migrated fixture the
+runtime can obtain exclusive and shared locks on that key, and they exclude
+each other, yet the current API admits and claims under the exclusive lock:
+a cooperative key is not a gate until every relevant mutator participates.
+
+The minimum reviewable design has these requirements:
+
+1. Acquire a transaction-scoped shared, nonblocking admission/activity fence
+   **before** any existing command replay, intent, capacity or row lock in every
+   actual activation/mutation entry. This includes ordinary intake, root
+   workflow/repair-child intake and scheduled poller using `_intake_transaction`;
+   ordinary and execution claims; heartbeat/renewal, cancellation, release,
+   retry, reconciliation, and recovery. SQL definer functions and every other
+   writer/privileged actor must enforce the same shared fence, not just Python
+   call sites. Prove coverage from the actual schema and enabled runtime, and
+   refuse an unrecognized write path, role or configuration. Read-only health
+   and inspection must not acquire the writer fence. Use existing bounded
+   transaction rollback and an explicit normal deferral/no-grant result, not a
+   generic exception that restarts the worker or poisons idempotency.
+
+2. Extend the *independent* complete-outstanding census beyond tasks/runs/
+   allocation/counters. Recovery manifests with no terminal time, every
+   non-succeeded recovery job (pending, claimed, failed, including those not
+   due yet), and outstanding/ambiguous external effect claims must refuse.
+   For `next_model_request_outbox_v1`, pending, claimed, sending, unknown and
+   blocked dispatch phases are unresolved; result admission/claim/send/readback/
+   reconcile operate through separate SQL capabilities and actor. Audit all
+   enabled workspace cleanup, publishing, artifact, result, semantic, access
+   and landing effects rather than assume they share the core lease. A reviewed
+   minimal boolean census in the existing authorized data boundary is needed
+   for restricted recovery/dispatcher data; no new raw-row read grant,
+   credential exposure or sampled-count substitution. The actor handoff must
+   hold a shared session fence through any external effect, or durably record
+   its unresolved intent before releasing the transaction fence, so the complete
+   census refuses even after the DB lease was released. Publisher and
+   non-database filesystem/remote effects require their actual coordinated
+   authority too. A statement-level DB fence or equivalent independently proven
+   invariant would cover direct DML, but attaching triggers/migrating authority
+   is a separate reviewed change, not proposed as an active mutation here.
+
+3. A separately authorized deploy controller would acquire the matching
+   exclusive fence NOWAIT with no new privilege and hold its actual session
+   from fresh complete idle observation through independently qualified
+   artifacts, p0–4 and the stable handoff. No root lease may be kept across zero
+   active work. A lost session releases a DB advisory lock; the supervisor must
+   independently prove continued custody and fail/roll back safely if the fence
+   is lost. No caller `idle=true`, local process PID, stdout or expired snapshot
+   proves it. Authenticating that controller and binding the existing fixed
+   privileged deploy command to live held authority are still missing; the
+   current runtime DB credential is not a deployer credential. Do not allocate
+   additional roles or repurpose the migrator to fill this gap.
+
+4. Even with proven database/local exclusion, independently reread the actual
+   exact remote main commit/tree immediately before the first deployment
+   mutation and after the verified host effect, and before acceptance. An
+   intervening remote merge cannot be ruled out by the local gate; mismatch,
+   timeout or ambiguous source observation refuses a current-source acceptance
+   and enters explicit reviewed reconciliation/requalification rather than
+   silently treating an older qualified deployment as current. Do not change
+   branch protection or stop arbitrary services to simulate a remote lock.
+
+5. Prove bounded concurrent mutation refusal, rollback/idempotent retry,
+   complete-outstanding recovery/outbox refusal, process/session loss, genuine
+   unchanged read health and worker startup/idle behavior, external source
+   change and exact resumed progress before any live qualification. The tests
+   here characterize missing coverage only; no shared-fence mutation,
+   trigger, permission, timer or deployment is installed.
+
+### Coverage inventory of the current source
+
+| Path | Actual current boundary | Outstanding effect / missing coordination |
+| --- | --- | --- |
+| Scheduled GitHub intake/retry | getzilla_factory_intake.scheduled/scan_lock/retry_packet; SQLite ledger flock; locked_clone on checkout | Direct HTTP intake and other accepted sources do not honor this flock; live stage and sync are separate units. |
+| Manual/API, root workflow and repair-child intake | api.submit/publish_root_workflow → FactoryService.intake/publish_root_workflow → PostgresFactoryStore._intake_transaction (including shared cursor in workflow publish); per-intent advisory lock | Acquire common shared fence before idempotency/replay and task insert across all paths and separate authorized repair actor. |
+| Ordinary and native execution claims | /v1/claims, /v1/execution/claims, /v2/execution/claims → service.claim/claim_execution → store.claim; capacity_eligible_repositories/capacity_allocate | Actual run, attempt and allocation creation plus state update; common fence at entry and DB-enforced coverage of direct mutators. |
+| Lease lifecycle and cancellation | store.heartbeat/transition_phase/_release_locked/cancel, canonical execution persistence (015_execution_canonical_persistence.sql), capacity functions (007_capacity_authority.sql) | Outstanding run/allocation/attempt/budget mutations; no bypass via SQL definer or release/retry paths. Normal idle/terminal claims must not crash the worker. |
+| Deadline reconciliation | getzilla-factory-reconcile.service/timer → /v1/reconcile → store.reconcile; per-run capacity and row locks | In-flight candidate may mutate run/task/allocations or terminalize queued task; complete once or fail closed before exclusive gate acquisition. |
+| Execution workspace cleanup | store.claim_execution_recovery/record_execution_cleanup_success/failure → execution_recovery_*() (017) | Existing cancelled/released run can claim cleanup while core tables idle. Check manifests with no terminal time, every recovery job except succeeded, claims and unresolved external cleanup; mere due-candidate scan excludes already-claimed/future work. |
+| Native result/model dispatch | admit_result_v1 (024), claim_model_requests_v1, send/observation/reconcile (025), separate factory_result_dispatcher | Every unresolved phase (pending, claimed, sending, unknown, blocked) or claim not authoritatively terminal must refuse. Shared fence before SQL admissions and claims; durable intent until send/readback/reconcile, including ambiguous response. |
+| Local export / remote PR publication | getzilla_factory_publish.py select/export services and gz_publish.py service, private output journal flock | Completed ready_for_human task can have unfinished export, branch/ref/PR effect even without lease; require verified journal/remote reconciliation and coordinated exclusion of those services. |
+| Remote merge and exact source | gz_automerge.py main --execute local flock, GitHub protection and other authorized remote actors | Cannot universally lock remote branch with DB/OS; actual independent main reread before and after deployment and before acceptance, refusing stale/unknown. |
+| Additional enabled semantic, artifact, access, landing or model workers | Separate DB/SQLite capability and process profiles | Inventory actual enabled actors and external-effect boundaries before choosing deploy scope; absence cannot be inferred from core tables or a fixture. |
+
+The bounded report service uses the same restricted runtime capability via
+lab_transaction, a repository-filtered query capped at 20 rows; it is not
+a privileged full observation. Actual migrated PG capability tests show
+factory_audit_reader sees tasks/runs but not core capacity, recovery tables,
+execution manifests or native outbox; it cannot execute the recovery/combined
+metrics/dispatch functions. factory_runtime sees core tables and the native
+outbox but not recovery job/claim/outcome rows; its recovery candidates are
+only due and bounded, and combined metrics are cumulative/saturating, not a
+complete outstanding-effect projection. The dispatcher has a separate claim
+port, not full recovery visibility. A real claimed cancelled-execution cleanup
+can leave the candidate query empty. No current audit/report reader supplies
+a complete coherent outstanding-effect census. Future reviewed read-only
+aggregate/boolean function(s) in the existing capability boundary must cover
+all unresolved states without exposing task details or adding broad table
+permissions; they must be consumed under the actual independently held fence.
