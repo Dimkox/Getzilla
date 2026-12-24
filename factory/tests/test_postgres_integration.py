@@ -576,9 +576,64 @@ class PostgresFactoryTests(unittest.TestCase):
             snapshot = store.workflow_ready(owner=WORKER.actor_id)
             self.assertEqual(snapshot['ready'], ['a'])
             self.assertEqual(snapshot['blocked']['b'], ['dependency:a'])
-            report = store.product_report(root_id, root.repository_id, 'claw', mission_children=())
+            default_report = store.product_report(root_id, root.repository_id, 'claw')
+            report = store.product_report(root_id, root.repository_id, 'claw', mission_children=(), provider_usage=True)
             self.assertTrue(report['mission_attempts']['complete'])
             self.assertEqual(report['mission_attempts']['observed_tasks'], 3)
+            self.assertEqual(report['provider_usage'], {
+                'attempt_history_complete': True, 'total_attempts': 0, 'known_attempts': 0,
+                'attempts_with_observations': 0, 'known_subtotal_usd_micros': None,
+            })
+            # The report's authorization alone does not establish that the roster
+            # is the exact persisted graph publication. Corrupt only this local
+            # disposable database's response, leaving real admissions untouched.
+            from getzilla_factory.workflow import root_workflow_publication_key
+
+            key = root_workflow_publication_key(root_id)
+            original = success.json()
+            for forged in (
+                dict(original, nodes={'a': roster['b'], 'b': roster['a']}),
+                dict(original, nodes={'a': roster['a']}),
+                dict(original, graph_digest='0' * 64),
+            ):
+                with self.subTest(forged=forged):
+                    with psycopg.connect(DATABASE_URL) as connection:
+                        connection.execute("UPDATE factory.command_results SET result=%s::jsonb WHERE idempotency_key=%s",
+                                           (json.dumps(forged), key))
+                    try:
+                        with self.assertRaisesRegex(StoreUnavailable, 'product workflow roster unavailable'):
+                            store.product_report(root_id, root.repository_id, 'claw',
+                                                 mission_children=(), provider_usage=True)
+                    finally:
+                        with psycopg.connect(DATABASE_URL) as connection:
+                            connection.execute("UPDATE factory.command_results SET result=%s::jsonb WHERE idempotency_key=%s",
+                                               (json.dumps(original), key))
+                    self.assertEqual(store.product_report(root_id, root.repository_id, 'claw'), default_report)
+            # Even an intact publication and correlated intake receipt need the
+            # original persisted child admission event and generation.
+            with psycopg.connect(DATABASE_URL) as connection:
+                connection.execute("UPDATE factory.task_events SET action='fixture_missing_intake' "
+                                   "WHERE task_id=%s AND action='intake_queued'", (roster['a'],))
+            try:
+                with self.assertRaisesRegex(StoreUnavailable, 'product workflow roster unavailable'):
+                    store.product_report(root_id, root.repository_id, 'claw', mission_children=())
+            finally:
+                with psycopg.connect(DATABASE_URL) as connection:
+                    connection.execute("UPDATE factory.task_events SET action='intake_queued' "
+                                       "WHERE task_id=%s AND action='fixture_missing_intake'", (roster['a'],))
+            with psycopg.connect(DATABASE_URL) as connection:
+                previous_generation = connection.execute(
+                    "SELECT generation FROM factory.tasks WHERE task_id=%s", (roster['a'],)).fetchone()[0]
+                connection.execute("UPDATE factory.tasks SET generation=generation+1 WHERE task_id=%s", (roster['a'],))
+            try:
+                with self.assertRaisesRegex(StoreUnavailable, 'product workflow roster unavailable'):
+                    store.product_report(root_id, root.repository_id, 'claw', mission_children=())
+            finally:
+                with psycopg.connect(DATABASE_URL) as connection:
+                    connection.execute("UPDATE factory.tasks SET generation=%s WHERE task_id=%s",
+                                       (previous_generation, roster['a']))
+            self.assertTrue(store.product_report(root_id, root.repository_id, 'claw',
+                                                 mission_children=())['mission_attempts']['complete'])
             # After the publication the graph does not depend on the deadline of the root.
             with psycopg.connect(DATABASE_URL) as connection:
                 connection.execute("UPDATE factory.tasks SET deadline_at=clock_timestamp()-interval '1 hour' WHERE task_id=%s",

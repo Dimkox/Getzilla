@@ -4688,6 +4688,78 @@ class PostgresFactoryStore:
         observed, subtotal = cursor.fetchone()
         return observed, int(subtotal) if subtotal is not None else None
 
+    def _load_native_report_roster(self, cursor, root, repository, change_id, as_of, configured):
+        from .workflow import NativeWorkflowBoundary, root_workflow_publication_key
+
+        key = root_workflow_publication_key(root)
+        cursor.execute('''SELECT actor_id,request_digest,correlation_id,result
+            FROM factory.command_results
+            WHERE idempotency_key=%s AND action='workflow.publish/v1' AND created_at<=%s''',
+            (key, as_of))
+        try:
+            actor, request_digest, correlation, receipt = cursor.fetchone()
+            graph, authority, nodes = receipt['graph_digest'], receipt['authority_digest'], receipt['nodes']
+            request = dict(root_task_id=root, graph_digest=graph, authority_digest=authority)
+            if (set(receipt) != set(request) | {'nodes'} or receipt['root_task_id'] != root
+                    or not isinstance(change_id, str) or not change_id
+                    or not HEX64.fullmatch(graph) or not HEX64.fullmatch(authority)
+                    or request_digest != canonical_digest(request) or correlation != key
+                    or type(nodes) is not dict or not 1 <= len(nodes) <= 500):
+                raise ValueError('inconsistent roster')
+            roster = tuple(nodes.values())
+            if (root in roster or len(set(roster)) != len(roster)
+                    or any(str(uuid.UUID(task_id)) != task_id for task_id in roster)
+                    or (configured and set(configured) != set(roster))):
+                raise ValueError('inconsistent roster')
+            expected = []
+            for node, task_id in nodes.items():
+                if not isinstance(node, str) or not 1 <= len(node) <= 128:
+                    raise ValueError('inconsistent roster')
+                identity = canonical_digest(dict(root=root, authority=authority, graph=graph, node=node))
+                request_id = str(uuid.uuid5(uuid.NAMESPACE_URL, identity))
+                expected.append((task_id, self._intake_command_key(request_id),
+                                 NativeWorkflowBoundary.source_id(change_id, node, root),
+                                 NativeWorkflowBoundary.intent_source_digest(graph, authority, node),
+                                 request_id))
+        except (AttributeError, KeyError, TypeError, ValueError) as exc:
+            raise StoreUnavailable('product workflow roster unavailable') from exc
+
+        # Publication and child intake commands are committed in the same transaction.
+        # The complete immutable correlation detects both omitted and substituted nodes.
+        cursor.execute('''SELECT idempotency_key,actor_id,result->>'task_id' FROM factory.command_results
+            WHERE action='intake' AND correlation_id=%s AND created_at<=%s LIMIT 501''', (key, as_of))
+        witnessed = cursor.fetchall()
+        if (len(witnessed) != len(expected)
+                or set(witnessed) != {(command, actor, task) for task, command, *_ in expected}):
+            raise StoreUnavailable('product workflow roster unavailable')
+
+        # Bind every receipt entry to its actual graph-derived source, accepted intent
+        # and intake event. A subsequent generation cannot inherit this receipt.
+        cursor.execute('''
+            SELECT count(*)
+            FROM unnest(%s::uuid[],%s::text[],%s::text[],%s::text[],%s::text[])
+                 AS expected(task_id,command_key,source_id,source_digest,request_id)
+            JOIN factory.tasks t ON t.task_id=expected.task_id AND t.repository_id=%s
+                AND t.source_type='api' AND t.source_id=expected.source_id
+            JOIN factory.accepted_intents i ON i.intent_id=t.intent_id
+                AND i.repository_id=t.repository_id AND i.source_type=t.source_type
+                AND i.source_id=t.source_id AND i.source_digest=expected.source_digest
+                AND i.body->>'request_id'=expected.request_id
+            JOIN factory.command_results c ON c.idempotency_key=expected.command_key
+                AND c.result->>'repository_id'=t.repository_id
+                AND c.result->>'intent_digest'=i.intent_digest
+                AND c.result->>'generation'=t.generation::text
+            JOIN factory.task_events e ON e.task_id=t.task_id AND e.idempotency_key=i.idempotency_key
+                AND e.action='intake_queued' AND e.actor_id=c.actor_id AND e.created_at<=%s
+                AND e.metadata->>'generation'=t.generation::text
+            WHERE t.generation=(SELECT max(newer.generation) FROM factory.tasks newer
+                WHERE newer.repository_id=t.repository_id AND newer.source_type=t.source_type
+                    AND newer.source_id=t.source_id)
+        ''', (*map(list, zip(*expected)), repository, as_of))
+        if cursor.fetchone()[0] != len(roster):
+            raise StoreUnavailable('product workflow roster unavailable')
+        return roster
+
     def product_report(
         self, root: str, repository: str, target: str, *, attempt_details: bool = False,
         phase_timing: bool = False, mission_children: tuple[str, ...] | None = None,
@@ -4703,7 +4775,7 @@ class PostgresFactoryStore:
             cursor.execute("""
                 SELECT t.intent_id,t.cost_limit_micros,
                        CASE WHEN %s AND isfinite(t.created_at) THEN t.created_at END,
-                       statement_timestamp()
+                       statement_timestamp(),i.body->>'change_id'
                 FROM factory.tasks t
                 JOIN factory.accepted_intents i
                   ON i.intent_id=t.intent_id AND i.repository_id=t.repository_id
@@ -4712,7 +4784,7 @@ class PostgresFactoryStore:
             identity = cursor.fetchone()
             if identity is None:
                 raise KeyError(root)
-            intent, budget, created_at, as_of = identity
+            intent, budget, created_at, as_of, change_id = identity
             timeline = [] if phase_timing else None
             try:
                 lifecycle = read_product_lifecycle(
@@ -4736,39 +4808,9 @@ class PostgresFactoryStore:
             if mission_children is not None:
                 boundary = self.workflow_boundary
                 if getattr(boundary, 'product_root', None) == root:
-                    from .workflow import root_workflow_publication_key, root_workflow_continuation_key
-
-                    cursor.execute('''SELECT result FROM factory.command_results
-                        WHERE idempotency_key=%s AND action='workflow.publish/v1' ''',
-                        (root_workflow_publication_key(root),))
-                    publication = cursor.fetchone()
-                    try:
-                        receipt = publication[0]
-                        roster = tuple(receipt['nodes'].values())
-                        cursor.execute('''SELECT result FROM factory.command_results
-                            WHERE idempotency_key=%s AND action='workflow.continue/v1' ''',
-                            (root_workflow_continuation_key(root),))
-                        continuation_row = cursor.fetchone()
-                        if continuation_row is not None:
-                            continuation = continuation_row[0]
-                            active = continuation['nodes']
-                            a = continuation['merged_node']
-                            if (continuation['predecessor'] != receipt or continuation['root_task_id'] != root
-                                    or set(active) != set(receipt['nodes']) or len(active) != 2
-                                    or active[a] != receipt['nodes'][a]
-                                    or len(set(active.values()) & set(roster)) != 1):
-                                raise ValueError('inconsistent continuation roster')
-                            # Preserve old attempts and observations, including
-                            # the superseded unstarted successor, in the same mission.
-                            roster = tuple(dict.fromkeys((*roster, *active.values())))
-                        if (receipt['root_task_id'] != root or root in roster or not 1 <= len(roster) <= 500
-                                or len(set(roster)) != len(roster)
-                                or any(str(uuid.UUID(task_id)) != task_id for task_id in roster)
-                                or (mission_children and set(mission_children) != set(roster))):
-                            raise ValueError('inconsistent roster')
-                    except (AttributeError, KeyError, TypeError, ValueError) as exc:
-                        raise StoreUnavailable('product workflow roster unavailable') from exc
-                    mission_children = roster
+                    mission_children = self._load_native_report_roster(
+                        cursor, root, repository, change_id, as_of, mission_children,
+                    )
                 histories = [attempts]
                 if mission_children:
                     histories.extend(self._load_mission_child_attempts(cursor, repository, mission_children))
