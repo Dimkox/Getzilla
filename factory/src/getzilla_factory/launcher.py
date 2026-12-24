@@ -8,7 +8,7 @@ packet, proposal, admission and finalization keeps its own check in the service 
 from __future__ import annotations
 
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from functools import partial
 import hashlib
 import json
@@ -708,6 +708,7 @@ class LocalWriterDispatch:
             raise LauncherError(diagnostic) from exc
         self._require_parent_results(grant, parents)
         native_prompt = None
+        writer_profile = self.profile
         if self.profile.selection.prompt_template_digest == NATIVE_WRITER_TEMPLATE_DIGEST:
             try:
                 context = self.service.workflow_context(lease, actor=self.actor)
@@ -720,6 +721,8 @@ class LocalWriterDispatch:
                         or scope.digest != packet.authority.prompt_template_digest or scope.green not in self.profile.checks):
                     raise WorkflowRejected('native-writer-scope-mismatch')
                 native_prompt = scope.prompt
+                # Native installation grants the graph check set; each bound node runs its exact GREEN.
+                writer_profile = replace(self.profile, checks=(scope.green,))
             except (ExecutionContractError, WorkflowRejected, StoreError, KeyError, TypeError, AttributeError) as exc:
                 self._release_run_failed(lease, FailureClass.VALIDATION, 'native-writer-scope-mismatch')
                 raise LauncherError('native-writer-scope-mismatch') from exc
@@ -749,7 +752,7 @@ class LocalWriterDispatch:
             watcher.start()
         try:
             with _Pulse(renew, renewal_seconds(lease, self.pulse_seconds), stop=stop) as pulse:
-                writer = self.writer_port(self.profile, self.confine)
+                writer = self.writer_port(writer_profile, self.confine)
                 prompt = native_prompt if native_prompt is not None else self.profile.prompt
                 if packet.provider.adapter_id == packet_client.CLIENT:
                     prompt = packet_scope.prompt(packet_scope.verify_packet(packet))
