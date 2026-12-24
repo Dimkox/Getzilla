@@ -1631,3 +1631,4 @@
 2026-12-24T08:19:00Z owner 0 #563 10 exact heads approved; standing delegation; Jira400/12787,258/12789-12798
 2026-12-24T08:30:00Z merge blocked #563 old parser stale SHA after owner approval; Jira258/12799
 2026-12-24T08:30:00Z review_app 0 PR#1158 Codex App exact 35ec3261 request 8026624148
+2026-12-24T08:31:00Z review_active 0 PR#1158 native independent Codex turn admitted; Jira258/12800
