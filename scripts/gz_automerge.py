@@ -11,6 +11,7 @@ import os
 import re
 import sys
 import tempfile
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -64,6 +65,11 @@ PROTECTED_FILES = {
 }
 GH_TOKEN_FILE = Path(os.environ.get("GH_TOKEN_FILE", "/home/pall/.config/gh/hosts.yml"))
 STATE_FILE = Path("/home/pall/projects/getzilla/.getzilla/runtime/scratch/gz-automerge-state.json")
+# Observed normal merge latency is 19–25s/PR. The 600s service hard stop
+# remains a failsafe; leave a minute for the last operation and cleanup.
+BATCH_PR_SECONDS = 30
+BATCH_MIN_SECONDS = 90
+BATCH_MAX_SECONDS = 540
 
 
 class MergeAttemptUncertain(RuntimeError):
@@ -532,6 +538,10 @@ def save_state(state: dict) -> None:
             temporary_path.unlink(missing_ok=True)
 
 
+def batch_budget_seconds(count: int) -> int:
+    return min(BATCH_MAX_SECONDS, max(BATCH_MIN_SECONDS, 60 + BATCH_PR_SECONDS * count))
+
+
 def main() -> int:
     # Full option names only: an abbreviation must not turn the dry run into execution.
     parser = argparse.ArgumentParser(allow_abbrev=False)
@@ -541,6 +551,7 @@ def main() -> int:
     parser.set_defaults(dry_run=True)
     parser.add_argument("--pr", type=pr_argument)
     args = parser.parse_args()
+    batch_started_at = time.monotonic() if not args.dry_run and not args.pr else None
     merge_lock_file = None
     if not args.dry_run:
         merge_lock_path = STATE_FILE.with_name(STATE_FILE.name + ".merge.lock")
@@ -582,7 +593,13 @@ def main() -> int:
             open_numbers = set()
             print(f"# -: отказ ошибка списка PR: {type(exc).__name__}", file=sys.stderr, flush=True)
         selected = sorted(open_numbers | recovering)
-    for number in selected:
+    deadline = None if batch_started_at is None else batch_started_at + batch_budget_seconds(len(selected))
+    for index, number in enumerate(selected):
+        # Never cut off an active merge or write an attempt marker for a deferred PR.
+        # The next timer run re-lists open work and reconciles saved entries as usual.
+        if index and deadline is not None and time.monotonic() + BATCH_PR_SECONDS > deadline:
+            print(f"# -: отложено {len(selected) - index} PR: бюджет пакета исчерпан", flush=True)
+            break
         pending_key = f"__jira_pending__:{number}"
         attempt_key = f"__merge_attempt__:{number}"
         if attempt_key in state:
