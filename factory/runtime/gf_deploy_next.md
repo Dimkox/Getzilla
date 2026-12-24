@@ -356,3 +356,53 @@ profile, timeout, unproven terminal observation or an unaccounted external
 effect means unknown/refuse. No such complete aggregate or combined census is
 implemented here; no privilege, accounting, route, state, receipt or deployed
 configuration is changed.
+
+### Worker effect-tail session proof and failure limit (fixture, not activated)
+
+The normal scope for a cooperating worker's hypothetical shared session fence
+would begin **before** each scheduler step/claim, encompass packet materialization,
+external dispatch, fenced finalization and the launcher's finally-block janitor
+cleanup, and end only after the actual effect returns, before idle wait
+(the existing scheduler loop must not hold an exclusive-blocking session
+while idling). Recovery needs an equivalent scope beginning before candidate
+discovery and ending after claim, actual workspace release and durable outcome.
+The currently opted common STORE transaction lock cannot cover these external
+tails. No worker guard is installed by this proposal.
+
+The disposable integrated fixture uses the existing runtime role's real
+session-level shared advisory lock before an actual execution claim, commits
+an actual failed canonical finalization (terminal needs_human and released DB
+run/allocation), and creates a real private Git worktree for the corresponding
+run. It pauses the existing WorkspaceJanitor at the real cleanup boundary.
+While that session is alive, the exclusive key refuses both before the claim
+and while the local cleanup remains pending, even though the core idle cut
+is true. Normal cleanup actually removes the Git worktree then closes the
+session; a real unanchored-result WorkspaceError preserves the directory but
+the closed session releases the key. Neither key release proves a successful
+terminal effect.
+
+The third fixture deliberately terminates **only its own disposable PG
+backend** while the existing janitor is paused. The exclusive key then
+succeeds despite the pending local worktree, and the actual Git removal
+executes while that exclusive lock is held. This is a counterexample to
+assuming a connection-scoped advisory lock covers the full lifetime of a
+filesystem/external operation. The fixture never invokes deployment, kills a
+production process, claims cleanup for production or changes any authority.
+A shared session helper alone would still permit this race, so none is
+composed into the worker here.
+
+A reviewed robust continuation must either durably record exact unresolved
+workspace/effect intent before the DB lease can be released (bound to run,
+manifest, workspace and effect identity, with only actual authoritative
+cleanup acknowledgment settling it), or use an independently held second
+trusted fence/supervisor that covers the real local/external process lifetime
+and refuses if custody, process stop or effect readback becomes uncertain.
+A DB session loss, worker crash or cleanup exception must leave a durable
+unresolved obligation that the independent census can see; it must not be
+treated as idle just because an advisory lock vanished. Recovery/retention
+must reuse existing operator-owned cleanup rules, never remove quarantine
+or reissue an uncertain external effect. The present root-only deployment
+lock is not a worker-accessible lifetime port; do not broaden its permissions,
+give the deployer runtime credentials or repurpose migration authority.
+Exact scoped authority and durable reconciliation are still prerequisites,
+along with remote main verification and complete non-core effect participation.

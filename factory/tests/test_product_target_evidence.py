@@ -703,6 +703,144 @@ with open(sys.argv[1],"a+",encoding="utf-8") as merge:
         workspace.release.assert_not_called()
         dispatch.assert_not_called()
 
+    @unittest.skipUnless(os.name=="posix","POSIX local Git and process coordination")
+    def test_worker_effect_session_lock_covers_live_session_but_not_backend_loss(self):
+        """Actual PG claim/finalize + local janitor, no worker/deploy activation."""
+        import json
+        import psycopg
+        from concurrent.futures import ThreadPoolExecutor
+        from pathlib import Path
+        from tempfile import TemporaryDirectory
+        from threading import Event
+        from factory.runtime.gf_native_p0_verifier import observe_database_cut
+        from factory.tests.test_execution_persistence_postgres import TrustedSnapshotBroker
+        from factory.tests.test_execution_service import trusted_registry
+        from factory.tests.test_launcher import init_repository,git_strict
+        from factory.tests.test_postgres_integration import WORKER,NOW
+        from getzilla_factory.launcher import WorkspaceJanitor
+        from getzilla_factory.models import RunRole
+        from getzilla_factory.service import FactoryService
+        from getzilla_factory.store import DeploymentGateHeld,PostgresFactoryStore
+        from getzilla_factory.workspace import TrustedWorkspaceBroker,WorkspaceError,WorkspaceHandle,WorkspacePolicy
+
+        runtime=PostgresFactoryStore(self.fixture.runtime_url,native_deployment_gate=True)
+        scope=dict(repository=self.repository,root=self.root,intent=self.intent,
+            source_digest=self.key,spec_digest=self.key,target=self.target,revision=0)
+        def core_cut():
+            with self.conn.transaction():
+                self.cursor.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
+                self.cursor.execute("SET LOCAL ROLE factory_runtime")
+                return observe_database_cut(self.cursor,scope)
+        for scenario in ("success","cleanup-error","session-loss"):
+            with self.subTest(scenario=scenario), TemporaryDirectory() as directory:
+                root=Path(directory).resolve()
+                repository=root/"repo"
+                head=init_repository(repository)
+                task=self.fixture.submit("effect-session-"+scenario)
+                selection=self.fixture.selection(capabilities=["notes","structured_output"])
+                service=FactoryService(runtime,execution_registry=trusted_registry(selection),
+                                       snapshot_broker=TrustedSnapshotBroker())
+                broker=TrustedWorkspaceBroker()
+                janitor=WorkspaceJanitor(root/"runs",broker,repository=repository)
+                held,allow_claim,cleanup_started,allow_cleanup=Event(),Event(),Event(),Event()
+                witness={}
+                def worker_effect():
+                    # Existing least-privilege runtime connection, fixture
+                    # guard only. Session-level shared lock before any claim.
+                    connection=runtime._connect()
+                    try:
+                        with connection.cursor() as cursor:
+                            cursor.execute("SELECT pg_try_advisory_lock_shared(%s,%s)",runtime._NATIVE_DEPLOYMENT_KEY)
+                            self.assertEqual(cursor.fetchone(),(True,))
+                        connection.commit()
+                        witness["backend_pid"]=connection.info.backend_pid
+                        held.set()
+                        self.assertTrue(allow_claim.wait(5))
+                        execution=service.claim_execution(owner=WORKER.actor_id,role=RunRole.WRITER,
+                            repositories=(task.repository_id,),lease_seconds=60,selection=selection,
+                            actor=WORKER,now=NOW)
+                        self.assertEqual(execution.lease.task_id,task.task_id)
+                        handle=WorkspaceHandle(task.task_id,execution.lease.run_id,execution.workspace_handle)
+                        run=janitor.run_directory(handle)
+                        run.mkdir(parents=True,mode=0o700)
+                        git_strict(repository,"worktree","add","-q","--detach",str(run/"workspace"),head)
+                        broker.register(handle,WorkspacePolicy(("factory",),(),(),()),run/"workspace")
+                        # Actual finalized DB failure, then actual janitor
+                        # tail, matching the ordering of launcher finally.
+                        service.commit_execution_proposal(execution.lease,
+                            packet_digest=execution.packet_digest,sequence=1,event_type="run.failed",
+                            payload={"failure_class":"validation","diagnostic":"fixture failed checks"},
+                            actor=WORKER)
+                        result=service.finalize_execution(execution.lease,
+                            packet_digest=execution.packet_digest,actor=WORKER)
+                        self.assertEqual(result.m4_status,"needs_human")
+                        if scenario=="cleanup-error":
+                            report={"status":"checks_passed","input_head_sha":head,"result_head_sha":"9"*40}
+                        else:
+                            report={"status":"checks_failed"}
+                        (run/"result.json").write_text(json.dumps(report),encoding="utf-8")
+                        witness["run"]=run
+                        original=janitor._remove
+                        def barrier(*args):
+                            cleanup_started.set()
+                            self.assertTrue(allow_cleanup.wait(5))
+                            return original(*args)
+                        with patch.object(janitor,"_remove",side_effect=barrier):
+                            return janitor.release(handle,timeout_seconds=15)
+                    finally:
+                        connection.close()
+
+                with ThreadPoolExecutor(max_workers=1) as pool:
+                    pending=pool.submit(worker_effect)
+                    try:
+                        self.assertTrue(held.wait(5))
+                        # No lease yet. The session fence prevents the gap
+                        # between scheduler claim and external dispatch.
+                        with self.assertRaises(DeploymentGateHeld), runtime._native_deployment_exclusion():
+                            self.fail("exclusive acquired before claim")
+                        allow_claim.set()
+                        self.assertTrue(cleanup_started.wait(10))
+                        self.assertEqual(core_cut().root,self.root)
+                        run=witness["run"]
+                        self.assertTrue((run/"workspace").is_dir())
+                        self.assertEqual(git_strict(repository,"worktree","list","--porcelain").count("worktree "),2)
+                        with self.assertRaises(DeploymentGateHeld), runtime._native_deployment_exclusion():
+                            self.fail("exclusive acquired during live held cleanup")
+                        if scenario=="session-loss":
+                            # Kill only the known disposable fixture backend.
+                            # Worker Git/filesystem tail is paused and alive,
+                            # so DB session lock alone cannot prove exclusion.
+                            with psycopg.connect(DATABASE_URL) as owner:
+                                self.assertEqual(owner.execute("SELECT pg_terminate_backend(%s,5000)",
+                                    (witness["backend_pid"],)).fetchone(),(True,))
+                            with runtime._native_deployment_exclusion():
+                                self.assertTrue(run.exists())
+                                self.assertFalse(pending.done())
+                                self.assertEqual(core_cut().root,self.root)
+                                allow_cleanup.set()
+                                self.assertEqual(pending.result(timeout=10).status,"released")
+                                self.assertFalse(run.exists())
+                        elif scenario=="cleanup-error":
+                            allow_cleanup.set()
+                            with self.assertRaises(WorkspaceError):
+                                pending.result(timeout=10)
+                            self.assertTrue(run.exists())
+                            # The local failure releases the DB session lock
+                            # but does not prove a terminal cleanup result.
+                            with runtime._native_deployment_exclusion():
+                                self.assertEqual(core_cut().root,self.root)
+                                self.assertTrue(run.exists())
+                        else:
+                            allow_cleanup.set()
+                            self.assertEqual(pending.result(timeout=10).status,"released")
+                            self.assertFalse(run.exists())
+                            self.assertEqual(git_strict(repository,"worktree","list","--porcelain").count("worktree "),1)
+                            with runtime._native_deployment_exclusion():
+                                self.assertEqual(core_cut().root,self.root)
+                    finally:
+                        allow_claim.set()
+                        allow_cleanup.set()
+
     def test_native_p0_due_recovery_projection_hides_future_and_claimed_work(self):
         """Actual cancelled run creates durable cleanup outside the core idle cut."""
         from factory.runtime.gf_native_p0_verifier import observe_database_cut
