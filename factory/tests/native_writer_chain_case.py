@@ -1,9 +1,15 @@
 """The native :free writer chain on one host: publish a product intent, install the profile, run the worker.
 
-Run it on a disposable PostgreSQL whose database is named factory_lab, on a host with bubblewrap:
+Run only in a disposable, private mount namespace (unshare --mount --propagation private),
+with a fresh tmpfs over /run, mount mode 0700 owned by the non-root lab user, and the exact native
+client staged in an isolated tool directory/mount at the approved path. Never use a host /run or
+stage into a host system tool directory. After creating the private mounts, run as the lab user
+against a disposable PostgreSQL database named factory_lab:
 
-    FACTORY_TEST_DATABASE_URL=postgresql://.../factory_lab \\
-        python3 -m factory.tests.native_writer_chain_case
+    GETZILLA_NATIVE_CHAIN_LAB=1 FACTORY_TEST_DATABASE_URL=postgresql://.../factory_lab python3 -m factory.tests.native_writer_chain_case
+
+The harness checks the private /run mount and refuses an existing approved proxy parent before
+starting the database fixture; it does not create, unlink or reuse any host proxy path.
 
 The server, the publish command, the model proxy, the worker, the sandbox, git and PostgreSQL are real processes.
 Only the answer of the model is fixed: a local HTTP server stands behind the proxy, and no model is called.
@@ -16,6 +22,7 @@ import os
 from pathlib import Path
 import signal
 import site
+import stat
 import subprocess
 import sys
 from tempfile import TemporaryDirectory
@@ -36,6 +43,49 @@ BASE_SOURCE = "def days():\n    return 0\n\n\ndef report():\n    return ''\n"
 CANDIDATE = BASE_SOURCE.replace("return 0", "return 7")
 # The writer is the staged native client of this release: native_install stage, run as root, puts it in
 # /usr/local/libexec. The profile names exactly that file, its digest and the approved proxy socket.
+
+
+def validate_lab_run(mountinfo, run_stat, uid, explicit):
+    """Require the actual /run mount to be a private, lab-owned tmpfs."""
+    if (not explicit or uid == 0 or run_stat.st_uid != uid
+            or stat.S_IMODE(run_stat.st_mode) != 0o700 or not stat.S_ISDIR(run_stat.st_mode)):
+        raise RuntimeError("native chain requires explicit non-root private lab /run")
+    device = f"{os.major(run_stat.st_dev)}:{os.minor(run_stat.st_dev)}"
+    matches = []
+    for line in mountinfo.splitlines():
+        left, sep, right = line.partition(" - ")
+        fields, filesystem = left.split(), right.split()
+        if sep and len(fields) >= 6 and fields[2:5] == [device, "/", "/run"] and filesystem:
+            matches.append((fields[6:], filesystem[0]))
+    if (len(matches) != 1 or matches[0][1] != "tmpfs"
+            or any(x.startswith(("shared:", "master:", "propagate_from:")) for x in matches[0][0])):
+        raise RuntimeError("native chain requires private tmpfs mounted at /run")
+
+
+def create_lab_proxy_link(parent, target):
+    """Create exclusively and return cleanup for this link, never another."""
+    parent.symlink_to(target)  # EEXIST refuses an existing link, file, or directory.
+    # Pin the symlink inode even if it is removed, so inode reuse cannot make
+    # a replacement at the same path look like the link that we created.
+    fd = os.open(parent, os.O_PATH | os.O_NOFOLLOW)
+    created = os.fstat(fd)
+
+    def cleanup():
+        nonlocal fd
+        if fd is None:
+            return
+        try:
+            current = parent.lstat()
+            if ((current.st_dev, current.st_ino) == (created.st_dev, created.st_ino)
+                    and stat.S_ISLNK(current.st_mode) and os.readlink(parent) == str(target)):
+                parent.unlink()
+        except FileNotFoundError:
+            pass
+        finally:
+            os.close(fd)
+            fd = None
+
+    return cleanup
 
 
 def git(root, *arguments):
@@ -176,6 +226,15 @@ class NativeWriterChain(unittest.TestCase):
         from factory.tests.product_workflow_fixture import OWNER
         from getzilla_factory.launcher import load_worker_profile
         from getzilla_factory.packet_install import install_native_profile
+        from getzilla_factory import native_client, native_install
+
+        validate_lab_run(Path("/proc/self/mountinfo").read_text(), Path("/run").stat(),
+                         os.geteuid(), os.environ.get("GETZILLA_NATIVE_CHAIN_LAB") == "1")
+        socket_path = Path(native_install.PROXY)
+        lab = socket_path.parent
+        if os.path.lexists(lab):
+            raise FileExistsError(f"native lab proxy parent already exists: {lab}")
+        tool, digest = native_install.verify_client()
 
         self.fixture.setUp()
         self.addCleanup(self.fixture.doCleanups)
@@ -225,16 +284,8 @@ class NativeWriterChain(unittest.TestCase):
         upstream.start()
         self.addCleanup(upstream.stop)
         self.upstream = upstream
-        from getzilla_factory import native_client, native_install
-
-        # The staged client of this release, verified as the service account, and the approved proxy socket.
-        tool, digest = native_install.verify_client()
-        socket_path = Path(native_install.PROXY)
-        lab = socket_path.parent
-        if lab.is_symlink():
-            lab.unlink()
-        lab.symlink_to(self.private / "proxy")
-        self.addCleanup(lambda: lab.is_symlink() and lab.unlink())
+        # Exclusively create the approved lab proxy parent, after the preflight above.
+        self.addCleanup(create_lab_proxy_link(lab, self.private / "proxy"))
         data = source_data(self.private)
         data["selection"]["provider"].update(adapter_id=native_client.CLIENT, adapter_digest=digest,
                                              native_digest=digest, adapter_version="1.0.0", native_version="1.0.0")
