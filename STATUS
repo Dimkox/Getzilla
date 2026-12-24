@@ -1837,3 +1837,8 @@
 2026-12-24T18:36:32Z refuse 1 #1196 answer_not_json nemotron; second generation closed
 2026-12-24T18:36:32Z t08_port 0 PR#1200 PG/bwrap/Git repair chain44.638s; FIT pass
 2026-12-24T18:36:32Z review 0 PR#1200 44b2b89b1309118415b5044a77271a309beec51e
+2026-12-24T18:39:48Z issue 0 #1201 RED1 GREEN15 planner/scope pass factory
+2026-12-24T18:39:48Z push 0 PR#1202 71e24f00 timeout adaptive, JSON codes; FIT pass
+2026-12-24T18:39:48Z review 0 PR#1202 71e24f00bdef1ca18a718a9fb5f094c218b1997c
+2026-12-24T18:39:48Z push 0 rotator#8 5f3cd83e strict adaptive 300-540s; 161+50
+2026-12-24T18:39:48Z review 0 PR#8 5f3cd83e0083c8661b94549b28bd6c442ec206c7 qwen-model-rotator
