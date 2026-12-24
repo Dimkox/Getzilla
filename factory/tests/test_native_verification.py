@@ -1,5 +1,6 @@
 from pathlib import Path
 import subprocess
+import sys
 from tempfile import TemporaryDirectory
 import unittest
 
@@ -11,6 +12,7 @@ from getzilla_factory.workspace import WorkspaceError
 from .test_semantic_bridge import bridge_material
 
 
+@unittest.skipUnless(sys.platform == "linux", "native read-only Bubblewrap holdout is Linux-only")
 class NativeHoldoutTests(unittest.TestCase):
     def setUp(self):
         self.temp = TemporaryDirectory()
