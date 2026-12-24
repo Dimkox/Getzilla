@@ -1807,3 +1807,5 @@
 2026-12-24T15:44:00Z deploy 0 rotator#6 d41ecd82 strict8 HTTP400 Factory200
 2026-12-24T15:44:00Z verify 0 #1190 repair claim PG2/2 FIT budget split
 2026-12-24T15:50:15Z review_result INCONCLUSIVE PR#1190 00dd892825133a8b95815e9b44f447da6cf26ad7 Linux rerun pending; Windows green, inert T08 slice
+2026-12-24T15:50:00Z push 0 PR#1192 c0024520 PG2/2 stacked FIT pass
+2026-12-24T15:52:48Z issue 0 #1193 RED1 GREEN16 planner/scope pass factory
