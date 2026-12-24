@@ -1,6 +1,6 @@
 """Actual native publication, finalized candidate and semantic proof on disposable PG."""
 from copy import deepcopy
-from dataclasses import asdict
+from dataclasses import asdict, replace
 from datetime import datetime, timedelta, timezone
 import json
 import subprocess
@@ -124,7 +124,7 @@ class NativeDeliverySourcePostgresTests(VerificationRunnerPostgresTests):
             self.assertIsNot(observed, True)
             branch = reader.read(subject, subject.branch_operation_key)
             self.assertEqual(branch.subject, subject)
-            self.exercise_explicit_grants(root, fixture, result, subject, observed, branch)
+            self.exercise_explicit_grants(root, fixture, result, verdict, subject, observed, branch)
             with self.assertRaisesRegex(DeliveryError, 'native_delivery_source_unavailable'):
                 reader.read(subject, 'f' * 64)
             with patch('getzilla.state.current_session', return_value='foreign-owner'):
@@ -134,7 +134,7 @@ class NativeDeliverySourcePostgresTests(VerificationRunnerPostgresTests):
             with self.assertRaisesRegex(DeliveryError, 'native_delivery_source_unavailable'):
                 reader.read(subject, subject.operation_key)
 
-    def exercise_explicit_grants(self, root, fixture, result, subject, observed, branch):
+    def exercise_explicit_grants(self, root, fixture, result, verdict, subject, observed, branch):
         from getzilla import state
         from getzilla.operational_policy import OperationalPolicyV2, OperationalRuleV2
 
@@ -179,9 +179,15 @@ class NativeDeliverySourcePostgresTests(VerificationRunnerPostgresTests):
             # An explicitly qualified candidate is still insufficient without the existing Core grant.
             self.assertFalse(grant_reader(subject, subject.operation_key))
             host, transport, remote = self.delivery_fixture(root, subject)
-            def deliver(stage, **options):
-                return host.deliver_verified(fixture.service, result, subject.subject_digest,
-                    fixture.coordinator_actor, transport, stage, **options)
+            delivery_actor = replace(fixture.coordinator_actor,
+                                     scopes=fixture.coordinator_actor.scopes | {'task:read'})
+            def deliver(stage, *, selected_task=subject.task_id, selected_verdict=verdict,
+                        selected_actor=delivery_actor, **options):
+                return host.deliver_accepted(fixture.service, selected_task, selected_verdict,
+                    selected_actor, transport, stage, **options)
+            with patch.object(fixture.service, 'get_semantic_subject', side_effect=AssertionError('disabled must not read')):
+                with self.assertRaisesRegex(DeliveryError, 'native_delivery_disabled'):
+                    deliver('branch')
             with self.assertRaisesRegex(DeliveryError, 'native_delivery_disabled'):
                 deliver('branch')
             with self.assertRaisesRegex(DeliveryError, 'native_delivery_disabled'):
@@ -206,6 +212,41 @@ class NativeDeliverySourcePostgresTests(VerificationRunnerPostgresTests):
             self.assertEqual(grant_reader.read(subject, subject.operation_key), observed)
             self.assertTrue(grant_reader(subject, subject.operation_key))
             self.assertTrue(grant_reader(subject, subject.branch_operation_key))
+            # The persisted typed verdict, not a result or manual acceptance JSON,
+            # selects the actual immutable workspace through scoped service reads.
+            for options in (
+                {'selected_verdict': verdict.to_dict()},
+                {'selected_verdict': replace(verdict, subject_digest='f'*64)},
+                {'selected_verdict': replace(verdict, residual_risk='low' if verdict.residual_risk != 'low' else 'high')},
+                {'selected_task': str(uuid.uuid4())},
+                {'selected_actor': replace(delivery_actor, scopes=frozenset({'semantic:read'}))},
+                {'selected_actor': replace(delivery_actor, repositories=frozenset({'foreign/repo'}))},
+            ):
+                with self.subTest(selection=tuple(options)):
+                    with self.assertRaisesRegex(DeliveryError, 'native_delivery_accepted_candidate_unavailable'):
+                        deliver('branch', enabled=True, reconcile_only=False, **options)
+            service = fixture.service
+            material = service.get_workspace_result(subject.task_id, subject.workspace_result_digest, actor=delivery_actor)
+            for altered in (
+                {**material, 'result': replace(material['result'], exact_head_sha=observed.input_head_sha)},
+                {**material, 'result': replace(material['result'], workspace_result_digest='f'*64)},
+                {**material, 'packet': replace(material['packet'], fence=material['packet'].fence+1)},
+                {**material, 'packet': replace(material['packet'], owner='foreign-owner')},
+            ):
+                with patch.object(service, 'get_workspace_result', return_value=altered):
+                    with self.assertRaisesRegex(DeliveryError, 'native_delivery_accepted_candidate_unavailable'):
+                        deliver('branch', enabled=True, reconcile_only=False)
+            with patch.object(service, 'get_workspace_result', side_effect=KeyError('missing persisted evidence')):
+                with self.assertRaisesRegex(DeliveryError, 'native_delivery_accepted_candidate_unavailable'):
+                    deliver('branch', enabled=True, reconcile_only=False)
+            with patch.object(service, 'get_semantic_verdict', side_effect=KeyError('missing persisted verdict')):
+                with self.assertRaisesRegex(DeliveryError, 'native_delivery_accepted_candidate_unavailable'):
+                    deliver('branch', enabled=True, reconcile_only=False)
+            with patch('getzilla.state.current_session', return_value='foreign-owner'):
+                with self.assertRaisesRegex(DeliveryError, 'delivery_authority_refused'):
+                    deliver('branch', enabled=True, reconcile_only=False)
+            self.assertEqual(remote.calls, [])
+            self.assertEqual(remote.effects, [])
             # The actual host composes the pinned transport and existing PG journal;
             # only the external command runner simulates effects. No network is used.
             self.assertEqual(deliver('branch', enabled=True).state, 'unknown')

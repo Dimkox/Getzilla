@@ -13,18 +13,9 @@ class NativeDeliveryHost:
         if not self.root.is_dir():
             raise ValueError("native delivery repository root must be a directory")
 
-    def deliver_verified(self, service, result, subject_digest, actor, transport, stage, *,
-                         enabled=False, reconcile_only=True):
-        """Explicit trusted-host composition; not a CLI option or default server behavior.
-
-        The trusted caller provisions the pinned transport and existing grants. The
-        native package never constructs credentials, grants or merge authority here.
-        """
+    def _checked_host(self, service, transport, stage, enabled, reconcile_only):
         from getzilla.workflow_factory_port import NativeWorkflowPort
-        from getzilla_factory.github_delivery import (
-            DeliveryError, DeliverySubject, GitHubBranchDelivery, GitHubDelivery,
-            NativeDeliveryGrantReader, PostgresDeliveryJournal, VerifiedDeliveryAuthority,
-        )
+        from getzilla_factory.github_delivery import DeliveryError
         from getzilla_factory.github_delivery_transport import GhBranchTransport
         from getzilla_factory.service import FactoryService
         from getzilla_factory.store import PostgresFactoryStore
@@ -43,6 +34,21 @@ class NativeDeliveryHost:
                 or boundary.native_port.root != self.root or not boundary.product_root
                 or boundary.repository_id != transport.repository_id):
             raise DeliveryError('native_delivery_host_binding')
+        return boundary
+
+    def deliver_verified(self, service, result, subject_digest, actor, transport, stage, *,
+                         enabled=False, reconcile_only=True):
+        """Explicit trusted-host composition; not a CLI option or default server behavior.
+
+        The trusted caller provisions the pinned transport and existing grants. The
+        native package never constructs credentials, grants or merge authority here.
+        """
+        from getzilla_factory.github_delivery import (
+            DeliveryError, DeliverySubject, GitHubBranchDelivery, GitHubDelivery,
+            NativeDeliveryGrantReader, PostgresDeliveryJournal, VerifiedDeliveryAuthority,
+        )
+
+        boundary = self._checked_host(service, transport, stage, enabled, reconcile_only)
         subject = DeliverySubject.from_verified(service, result, subject_digest,
             base_ref=transport.base_ref, actor=actor)
         if subject.repository_id != boundary.repository_id:
@@ -53,3 +59,54 @@ class NativeDeliveryHost:
         delivery = (GitHubBranchDelivery if stage == 'branch' else GitHubDelivery)(journal, transport)
         operation = delivery.reconcile if reconcile_only else delivery.advance
         return operation(subject, authority=authority)
+
+    def deliver_accepted(self, service, task_id, verdict, actor, transport, stage, *,
+                         enabled=False, reconcile_only=True):
+        """Select the immutable result of an exact, persisted verification verdict.
+
+        The trusted caller is the independently composed verifier/controller,
+        which supplies its typed verdict, never execution-result JSON. This
+        selector cannot attest who performed the external verification session.
+        It re-reads the existing accepted material, then runs the exact grant
+        checks of deliver_verified. No job is scheduled or enabled by default.
+        """
+        from uuid import UUID
+
+        from getzilla_factory.github_delivery import DeliveryError
+        from getzilla_factory.models import Actor
+        from getzilla_factory.semantic_contracts import SemanticVerdictV1
+
+        boundary = self._checked_host(service, transport, stage, enabled, reconcile_only)
+        try:
+            if (type(task_id) is not str or str(UUID(task_id)) != task_id
+                    or type(verdict) is not SemanticVerdictV1
+                    or SemanticVerdictV1.from_dict(verdict.to_dict()) != verdict
+                    or verdict.decision != 'pass'
+                    or type(actor) is not Actor or actor.kind != 'operator'
+                    or not {'task:read', 'semantic:read'} <= actor.scopes
+                    or boundary.repository_id not in actor.repositories):
+                raise ValueError('invalid accepted selection')
+            record = service.get_semantic_subject(task_id, verdict.subject_digest, actor=actor)
+            binding = record.binding
+            verdict.validate_for(record.subject)
+            current = service.get_semantic_verdict(task_id, verdict.subject_digest, actor=actor)
+            if (current['verdict_digest'] != verdict.digest
+                    or current['subject_digest'] != verdict.subject_digest
+                    or current['verdict'] != verdict.to_dict()
+                    or binding.task_id != task_id or binding.repository_id != boundary.repository_id):
+                raise ValueError('selected verdict mismatch')
+            material = service.get_workspace_result(task_id, binding.workspace_result_digest, actor=actor)
+            result, packet = material['result'], material['packet']
+            if ((result.task_id, result.run_id, result.workspace_result_digest, result.exact_head_sha,
+                    result.task_packet_digest, result.workspace_snapshot_digest, result.run_manifest_digest)
+                    != (binding.task_id, binding.run_id, binding.workspace_result_digest, binding.exact_head_sha,
+                        binding.task_packet_digest, binding.workspace_snapshot_digest, binding.run_manifest_digest)
+                    or (packet.task_id, packet.run_id, packet.fence, packet.owner, packet.repository_id, packet.packet_digest)
+                    != (binding.task_id, binding.run_id, binding.fence, binding.owner, binding.repository_id, binding.task_packet_digest)
+                    or (packet.authority.exact_base_sha, packet.authority.exact_head_sha)
+                    != (binding.exact_base_sha, binding.input_head_sha)):
+                raise ValueError('selected result mismatch')
+        except (OSError, RuntimeError, ValueError, TypeError, KeyError, AttributeError) as exc:
+            raise DeliveryError('native_delivery_accepted_candidate_unavailable') from exc
+        return self.deliver_verified(service, result, verdict.subject_digest, actor, transport, stage,
+                                     enabled=True, reconcile_only=reconcile_only)
