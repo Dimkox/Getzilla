@@ -219,6 +219,166 @@ class ClawTargetEvidencePostgresTests(unittest.TestCase):
         self.observed=replace(self.observed,worker_invocation="d"*32)
         self.assertIsNone(self.read(self.provider,self.root,"target_observed",ref))
 
+    def test_native_p0_database_cut_requires_actual_readonly_snapshot_and_global_idle(self):
+        from factory.runtime.gf_native_p0_verifier import observe_database_cut
+        from factory.runtime.gf_deploy_next import DeployRefused
+        scope=dict(repository=self.repository,root=self.root,intent=self.intent,
+            source_digest=self.key,spec_digest=self.key,target=self.target,revision=0)
+        def read_cut(value):
+            with self.conn.transaction():
+                self.cursor.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
+                self.cursor.execute("SET LOCAL ROLE factory_runtime")
+                return observe_database_cut(self.cursor,value)
+        with self.assertRaises(DeployRefused):
+            self.read(observe_database_cut,scope)
+        first=read_cut(scope)
+        self.assertEqual((first.root,first.intent,first.source_digest,first.spec_digest,first.revision),
+                         (self.root,self.intent,self.key,self.key,0))
+        for changed in (dict(root=str(uuid4())),dict(intent=str(uuid4())),dict(source_digest="f"*64),
+                        dict(spec_digest="e"*64),dict(revision=1),dict(target="foreign")):
+            with self.subTest(changed=changed), self.assertRaises(DeployRefused):
+                read_cut({**scope,**changed})
+        # A foreign repository's queued task also blocks deployment. A
+        # snapshot can intentionally remain stable while another transaction
+        # admits work: this cut is not proof of held external gates.
+        with self.conn.transaction():
+            self.cursor.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
+            self.cursor.execute("SET LOCAL ROLE factory_runtime")
+            self.assertEqual(observe_database_cut(self.cursor,scope),first)
+            self.fixture.submit("unrelated-active")
+            self.assertEqual(observe_database_cut(self.cursor,scope),first)
+        with self.assertRaisesRegex(DeployRefused,"native_p0_not_idle"):
+            read_cut(scope)
+
+    @unittest.skipUnless(os.name=="posix","POSIX fixture custody")
+    def test_native_p0_local_cut_real_git_root_input_and_postgres(self):
+        from hashlib import sha256
+        from pathlib import Path
+        import json
+        import subprocess
+        import time
+        from tempfile import TemporaryDirectory
+        from types import SimpleNamespace
+        from factory.runtime import gf_deploy_next as coordinator
+        from factory.runtime.gf_native_p0_verifier import observe_local_p0
+        from tests.test_gf_deploy_next import qualification
+
+        real_lstat=Path.lstat
+        real_fstat=os.fstat
+        def owned(info):
+            return SimpleNamespace(**{key:getattr(info,key) for key in
+                ("st_ino","st_size","st_mode","st_nlink","st_mtime_ns","st_ctime_ns")},st_uid=0)
+        def local_git(repo,*args):
+            return subprocess.check_output(["/usr/bin/git","-C",str(repo),*args],
+                                           stderr=subprocess.DEVNULL).decode().strip()
+        with TemporaryDirectory() as directory:
+            base=Path(directory).resolve()
+            root=base/"installation"
+            inbox=root/"deploy-next"
+            inbox.mkdir(parents=True)
+            repo=base/"repository"
+            repo.mkdir()
+            local_git(repo,"init","-b","main")
+            local_git(repo,"config","user.email","fixture@example.invalid")
+            local_git(repo,"config","user.name","Fixture")
+            local_git(repo,"commit","--allow-empty","-m","base")
+            previous=local_git(repo,"rev-parse","HEAD")
+            local_git(repo,"checkout","-b","review")
+            local_git(repo,"commit","--allow-empty","-m","review")
+            head=local_git(repo,"rev-parse","HEAD")
+            local_git(repo,"checkout","main")
+            local_git(repo,"merge","--no-ff","review","-m","merge")
+            release=local_git(repo,"rev-parse","HEAD")
+            tree=local_git(repo,"rev-parse","HEAD^{tree}")
+            old=root/"releases"/previous
+            old.mkdir(parents=True)
+            (old/"RELEASE_SHA").write_bytes(previous.encode("ascii")+b"\n")
+            (root/"current").symlink_to(old)
+            bundle=inbox/"release.bundle"
+            local_git(repo,"bundle","create",str(bundle),"main")
+            source=inbox/("source-"+release+"-fixture")
+            subprocess.check_call(["/usr/bin/git","clone","-q","--bare",str(bundle),str(source)])
+            bundle_digest=sha256(bundle.read_bytes()).hexdigest()
+            data=qualification()
+            now=int(time.time())
+            data.update(schema_version=2,previous_sha=previous,main_sha=release,tree=tree,
+                bundle_sha256=bundle_digest,verified_at=now-1,expires_at=now+120,
+                approvals=[dict(pr=77,head_sha=head,merge_sha=release,verdict_id=1234)],
+                native_scope=dict(repository=self.repository,root=self.root,intent=self.intent,
+                    source_digest=self.key,spec_digest=self.key,target=self.target,revision=0))
+            approval=inbox/"qualified.json"
+            def write(value):
+                approval.write_text(json.dumps(value),encoding="utf-8")
+                approval.chmod(0o600)
+            write(data)
+            def read(path=source):
+                with self.conn.transaction():
+                    self.cursor.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
+                    self.cursor.execute("SET LOCAL ROLE factory_runtime")
+                    return observe_local_p0(self.cursor,path)
+            def simulate_lstat(path,*args,**kwargs):
+                info=real_lstat(path,*args,**kwargs)
+                return owned(info) if path==root or root in path.parents else info
+            # Actual Git/PG/files, only UID=0 simulated on this executor.
+            with (patch.object(coordinator,"ROOT",root),patch.object(coordinator,"INBOX",inbox),
+                  patch.object(Path,"lstat",simulate_lstat),
+                  patch.object(os,"fstat",side_effect=lambda fd:owned(real_fstat(fd)))):
+                result=read()
+                self.assertEqual((result.release,result.previous_release,result.source_tree,result.bundle_digest),
+                                 (release,previous,tree,bundle_digest))
+                self.assertEqual(result.qualification_digest,sha256(approval.read_bytes()).hexdigest())
+                self.assertEqual(result.database.root,self.root)
+                self.assertFalse(hasattr(result,"qualified"))
+                with self.assertRaisesRegex(coordinator.DeployRefused,"native_p0_source_invalid"):
+                    read(repo)
+                wrong={**data,"approvals":[dict(pr=77,head_sha=previous,merge_sha=release,verdict_id=1234)]}
+                write(wrong)
+                with self.assertRaisesRegex(coordinator.DeployRefused,"native_p0_history_mismatch"):
+                    read()
+                write(data)
+                approval.chmod(0o666)
+                with self.assertRaises(coordinator.DeployRefused):
+                    read()
+                write(data)
+                bundle.write_bytes(bundle.read_bytes()+b"changed")
+                with self.assertRaisesRegex(coordinator.DeployRefused,"native_p0_bundle_mismatch"):
+                    read()
+                write({k:v for k,v in {**data,"schema_version":1}.items() if k!="native_scope"})
+                with self.assertRaisesRegex(coordinator.DeployRefused,"native_p0_scope_required"):
+                    read()
+
+    def test_native_p0_database_cut_refuses_residual_lease_with_terminal_task(self):
+        from factory.runtime.gf_native_p0_verifier import observe_database_cut
+        from factory.runtime.gf_deploy_next import DeployRefused
+
+        scope=dict(repository=self.repository,root=self.root,intent=self.intent,
+            source_digest=self.key,spec_digest=self.key,target=self.target,revision=0)
+        run=str(uuid4())
+        self.cursor.execute("""INSERT INTO factory.runs
+            (run_id,task_id,owner_id,role,packet_digest,fence,state,lease_expires_at,deadline_at)
+            VALUES (%s,%s,'fixture-owner','writer',%s,1,'leased',now()+interval '1 minute',now()+interval '1 minute')""",
+            (run,self.root,self.key))
+        self.conn.commit()
+
+        def refused_idle():
+            with self.conn.transaction():
+                self.cursor.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
+                self.cursor.execute("SET LOCAL ROLE factory_runtime")
+                with self.assertRaisesRegex(DeployRefused,"native_p0_not_idle"):
+                    observe_database_cut(self.cursor,scope)
+
+        refused_idle()
+        self.cursor.execute("UPDATE factory.runs SET state='completed',released_at=now() WHERE run_id=%s",(run,))
+        self.cursor.execute("""INSERT INTO factory.capacity_allocations
+            (allocation_id,run_id,task_id,repository_id,role)
+            VALUES (%s,%s,%s,%s,'writer')""",(str(uuid4()),run,self.root,self.repository))
+        self.conn.commit()
+        refused_idle()
+        self.cursor.execute("UPDATE factory.capacity_allocations SET released_at=now() WHERE run_id=%s",(run,))
+        self.cursor.execute("UPDATE factory.capacity_counters SET active_count=1 WHERE scope_key='global:writer'")
+        self.conn.commit()
+        refused_idle()
+
     @unittest.skipUnless(os.name=="posix","POSIX deployment effect file custody")
     def test_native_deploy_effect_exact_real_file_and_database_binding(self):
         from pathlib import Path

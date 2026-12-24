@@ -54,3 +54,39 @@ the existing transaction. It is not automatically composed with
 controller must legitimately reacquire its root lease after deployment, then
 the existing authorized product transition may use a separately reviewed and
 explicitly composed resolver. The default packet profile is not altered.
+
+## Local p0 observation is not the independent qualification (disabled)
+
+The separate proposed `gf_native_p0_verifier.observe_local_p0` reads an already
+independently staged root-owned version-2 input. It never writes that input,
+reads no credentials, makes no API calls, and is not connected to the fixed
+coordinator. It verifies the current previous release, immutable qualified
+input and bundle digest, and the actual exact main/tree and first-parent
+reviewed-head ancestry in the preflight-style bare clone. It also checks the
+persisted exact native root/intent/source/spec/revision against a single
+repeatable-read or serializable read-only `factory_runtime` database snapshot:
+*all* repositories must have only terminal tasks, no live/unreleased run,
+allocation or active capacity counter. The root must be `ready_for_human`, not
+leased across the deployment. RLS-limited visibility is refused. This yields
+only local facts; even a real snapshot becoming stale while admission begins
+does not authorize an effect. Actual complete held merge/intake exclusion and
+independent remote observations remain prerequisites.
+
+The existing authenticated `scripts/gz_automerge.py` readers are the intended
+separately reviewed authority reuse point, but are not a persisted p0 producer.
+`verdicts()` discards Jira comment identifiers; `owner_confirmed()` only
+returns a boolean; `checks()` only returns conclusions; `evaluate()` refuses
+already-merged PRs. A reviewed **read-only** extension under the existing
+authorized operator must recover exact positive/latest verdict ID and separate
+owner confirmation for each exact PR head, with timestamps before the actual
+merge, the pinned independent GitHub App evidence when accounts coincide,
+resolved discussions, and actual protected merge identity/parents/current main.
+It must independently read the actual exact-main GitHub Actions workflow run
+identity and Linux/Windows job status on that SHA, with complete pagination and
+trusted source bindings; neither a PR-head status nor caller status text proves
+main CI. The anonymous installed intake reader is not this port. No credential
+or new endpoint permission is added here. The orchestrator must hold the
+existing merge and intake exclusion across the complete observation, qualified
+artifact verification, transaction and stable intake handoff; service inactivity
+or a sampled report is not enough. This producer, privilege/host configuration,
+lease reacquisition and live qualification are still absent.
