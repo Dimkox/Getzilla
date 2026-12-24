@@ -6,9 +6,41 @@ import unittest
 
 from getzilla_factory.execution_contracts import WorkspaceResultV1
 from getzilla_factory.launcher import anchor_result, result_ref
-from getzilla_factory.native_verification import NativeBehaviorProbe, execute_native_probe
+from getzilla_factory.native_verification import NativeBehaviorProbe, _probe, execute_native_probe
 from getzilla_factory.workspace import WorkspaceError
 from .test_semantic_bridge import bridge_material
+
+
+@unittest.skipUnless(sys.platform == "linux", "actual holdout child uses the system Python")
+class NativeObservationBoundaryTests(unittest.TestCase):
+    def test_child_cannot_forge_result_during_module_import_and_early_exit(self):
+        from types import SimpleNamespace
+
+        class TestProcessOnly:
+            # Synthetic local test of the actual closed child protocol, not production confinement.
+            def command(self, spec):
+                return ()
+
+        with TemporaryDirectory() as temporary:
+            workspace = Path(temporary)
+            spec = SimpleNamespace(workspace=workspace)
+            probe = NativeBehaviorProbe("observe", "answer", "answer", "[]", "42")
+            source = workspace / "answer.py"
+            forged = '{"value":42,"arguments":[]}'
+            for candidate, status in (
+                ("def answer():\n    return 42\n", 0),
+                ("def answer():\n    return 41\n", 10),
+                (f"import os\nprint({forged!r}, flush=True)\nos._exit(0)\n", 1),
+                (f"def answer():\n    return 41\nprint({forged!r}, flush=True)\nraise SystemExit(0)\n", 1),
+                ("def answer():\n    return abs(-42)\n", 0),
+                ("def helper(value):\n    return value * 2\ndef answer():\n    return helper(21)\n", 0),
+                ("def answer():\n    return __builtins__['eval']('42')\n", 1),
+                ("def answer():\n    return (0).__class__\n", 1),
+                ("def answer():\n    import os\n    os._exit(0)\n", 1),
+            ):
+                with self.subTest(candidate=candidate):
+                    source.write_text(candidate, encoding="utf-8")
+                    self.assertEqual(_probe(TestProcessOnly(), spec, probe)[0], status)
 
 
 @unittest.skipUnless(sys.platform == "linux", "native read-only Bubblewrap holdout is Linux-only")
@@ -60,7 +92,8 @@ class NativeHoldoutTests(unittest.TestCase):
         self.assertFalse(list(self.scratch.iterdir()))
 
     def test_candidate_cannot_claim_completion_before_behavior(self):
-        head = self.commit("import os\nprint('getzilla-review-check-complete', flush=True)\nos._exit(0)\n")
+        forged = '{"value":42,"arguments":[]}'
+        head = self.commit(f"import os\nprint({forged!r}, flush=True)\nos._exit(0)\n")
         facts = self.result.to_dict(include_digest=False)
         facts["exact_head_sha"] = head
         self.result = WorkspaceResultV1.from_facts(facts)
