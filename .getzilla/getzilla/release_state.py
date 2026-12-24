@@ -10,10 +10,14 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import re
+import stat
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Iterable, Mapping
+
+from .github_metadata import AnonymousGitHubMetadata, MetadataUnavailable
 
 SCHEMA = 'release-state-v1'
 OID = re.compile(r'^(?:[0-9a-f]{40}|[0-9a-f]{64})$')
@@ -186,6 +190,8 @@ def artifact_receipt(decision: ReleaseDecision, artifact: Path, *, built_from_tr
 
 def record_artifact(receipts: Path, receipt: ReleaseArtifactReceipt) -> Path:
     """Store the receipt beside, never inside, the artifact; refuse another digest for one release."""
+    if receipt.publication_status != 'built':
+        raise ReleaseStateError('only a built artifact can be recorded without publication readback')
     receipts.mkdir(parents=True, exist_ok=True)
     path = receipts / f'release-{receipt.version}.json'
     if path.exists():
@@ -198,11 +204,137 @@ def record_artifact(receipts: Path, receipt: ReleaseArtifactReceipt) -> Path:
     return path
 
 
-def mark_publication(receipts: Path, version: str, *, published: bool, url: str | None = None) -> dict[str, Any]:
+_PUBLIC_RELEASE_REPOSITORY = 'Dimkox/Getzilla'
+
+
+def _readback_refused() -> ReleaseStateError:
+    return ReleaseStateError('exact release publication was not observed')
+
+
+def _tag_object(value: Any) -> tuple[str, str]:
+    if (type(value) is not dict or value.get('type') not in ('tag', 'commit')
+            or type(value.get('sha')) is not str or not re.fullmatch(r'[0-9a-f]{40}', value['sha'])):
+        raise _readback_refused()
+    return value['type'], value['sha']
+
+
+def _tag_ref(metadata: AnonymousGitHubMetadata, tag: str) -> tuple[str, str]:
+    result = metadata.tag_ref(tag)
+    if result.get('ref') != 'refs/tags/' + tag:
+        raise _readback_refused()
+    return _tag_object(result.get('object'))
+
+
+def _release_asset(value: Any, name: str, digest: str, size: int | None) -> tuple[int, int]:
+    if (type(value) is not dict or value.get('name') != name or value.get('state') != 'uploaded'
+            or value.get('digest') != 'sha256:' + digest
+            or type(value.get('id')) is not int or not 0 < value['id'] <= 2**63 - 1
+            or type(value.get('size')) is not int or not 0 < value['size'] <= 2**63 - 1
+            or (size is not None and value['size'] != size)):
+        raise _readback_refused()
+    return value['id'], value['size']
+
+
+def _release_identity(value: Mapping[str, Any], tag: str, name: str,
+                      digest: str, size: int | None) -> tuple[int, int, int]:
+    if (value.get('tag_name') != tag or value.get('draft') is not False or value.get('prerelease') is not False
+            or type(value.get('id')) is not int or not 0 < value['id'] <= 2**63 - 1
+            or type(value.get('assets')) is not list
+            or any(type(asset) is not dict for asset in value['assets'])):
+        raise _readback_refused()
+    matches = [asset for asset in value['assets'] if asset.get('name') == name]
+    if len(matches) != 1:
+        raise _readback_refused()
+    return value['id'], *_release_asset(matches[0], name, digest, size)
+
+
+def observe_release(version: str, *, source_commit: str, source_tree: str, artifact_name: str,
+                    artifact_sha256: str, artifact_size: int | None = None) -> dict[str, Any]:
+    """Read the exact current public Getzilla release; never upload or authorize an effect."""
+    if (type(version) is not str or not VERSION.fullmatch(version)
+            or any(type(oid) is not str or not re.fullmatch(r'[0-9a-f]{40}', oid)
+                   for oid in (source_commit, source_tree))
+            or type(artifact_name) is not str or not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9._-]{0,127}', artifact_name)
+            or type(artifact_sha256) is not str or not SHA256.fullmatch(artifact_sha256)
+            or (artifact_size is not None and (type(artifact_size) is not int or artifact_size <= 0))):
+        raise _readback_refused()
+    tag = 'v' + version
+    metadata = AnonymousGitHubMetadata(_PUBLIC_RELEASE_REPOSITORY)
+    try:
+        original = _tag_ref(metadata, tag)
+        kind, oid = original
+        # A Git ref can name an annotated tag. Peel only bounded immutable objects.
+        for _ in range(4):
+            if kind == 'commit':
+                break
+            annotated = metadata.tag_object(oid)
+            if annotated.get('sha') != oid:
+                raise _readback_refused()
+            kind, oid = _tag_object(annotated.get('object'))
+        if kind != 'commit' or oid != source_commit:
+            raise _readback_refused()
+        commit = metadata.commit(source_commit)
+        if (commit.get('sha') != source_commit or type(commit.get('tree')) is not dict
+                or commit['tree'].get('sha') != source_tree):
+            raise _readback_refused()
+        release_id, asset_id, size = identity = _release_identity(
+            metadata.release(tag), tag, artifact_name, artifact_sha256, artifact_size)
+        if _release_asset(metadata.release_asset(asset_id), artifact_name, artifact_sha256, size) != (asset_id, size):
+            raise _readback_refused()
+        # A mutable tag/release may change while observing the asset.
+        if (_release_identity(metadata.release(tag), tag, artifact_name, artifact_sha256, size) != identity
+                or _tag_ref(metadata, tag) != original):
+            raise _readback_refused()
+    except MetadataUnavailable:
+        raise _readback_refused() from None
+    return {'repository': _PUBLIC_RELEASE_REPOSITORY, 'tag': tag, 'tag_object': original[1],
+            'source_commit': source_commit, 'source_tree': source_tree, 'release_id': release_id,
+            'asset_id': asset_id, 'artifact_name': artifact_name, 'artifact_sha256': artifact_sha256,
+            'artifact_size': size, 'url': f'https://github.com/{_PUBLIC_RELEASE_REPOSITORY}/releases/tag/{tag}'}
+
+
+def _measure_artifact(artifact: Path) -> tuple[str, int]:
+    try:
+        if not stat.S_ISREG(artifact.lstat().st_mode):
+            raise _readback_refused()
+        flags = os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW
+        with os.fdopen(os.open(artifact, flags), 'rb') as stream:
+            before = os.fstat(stream.fileno())
+            if not stat.S_ISREG(before.st_mode):
+                raise _readback_refused()
+            digest = hashlib.file_digest(stream, 'sha256').hexdigest()
+            after = os.fstat(stream.fileno())
+        if (before.st_size, before.st_mtime_ns, before.st_ctime_ns) != (
+                after.st_size, after.st_mtime_ns, after.st_ctime_ns):
+            raise _readback_refused()
+        return digest, before.st_size
+    except (OSError, AttributeError):
+        raise _readback_refused() from None
+
+
+def mark_publication(receipts: Path, version: str, *, published: bool, url: str | None = None,
+                     artifact: Path | None = None) -> dict[str, Any]:
+    if type(version) is not str or not VERSION.fullmatch(version):
+        raise _readback_refused()
     path = receipts / f'release-{version}.json'
-    record = json.loads(path.read_text(encoding='utf-8'))
-    record['publication_status'] = 'published' if published else 'failed'
-    if url:
+    original_record = path.read_bytes()
+    record = json.loads(original_record)
+    if published:
+        if (artifact is None or record.get('schema_version') != 'release-artifact-receipt-v1'
+                or record.get('version') != version or record.get('artifact_name') != artifact.name):
+            raise _readback_refused()
+        digest, size = _measure_artifact(artifact)
+        if digest != record.get('artifact_sha256'):
+            raise _readback_refused()
+        observed = observe_release(version, source_commit=record.get('source_commit'),
+                                   source_tree=record.get('source_tree'), artifact_name=artifact.name,
+                                   artifact_sha256=digest, artifact_size=size)
+        if ((url is not None and url != observed['url']) or _measure_artifact(artifact) != (digest, size)
+                or path.read_bytes() != original_record):
+            raise _readback_refused()
+        record.setdefault('details', {}).update(url=observed['url'], readback=observed)
+    elif url:
         record.setdefault('details', {})['url'] = url
+    record['publication_status'] = 'published' if published else 'failed'
     path.write_text(json.dumps(record, sort_keys=True, indent=2) + '\n', encoding='utf-8', newline='\n')
     return record

@@ -47,7 +47,11 @@ class MetadataTests(unittest.TestCase):
         metadata = self.module.AnonymousGitHubMetadata('Dimkox/Getzilla')
         with patch.object(self.module, '_run_owned', return_value=self.frame()) as worker:
             for method, args, suffix in (('repository', (), ''), ('pull', (622,), '/pulls/622'),
-                                        ('commit', ('a' * 40,), '/git/commits/' + 'a' * 40)):
+                                        ('commit', ('a' * 40,), '/git/commits/' + 'a' * 40),
+                                        ('tag_ref', ('v2.3.1',), '/git/ref/tags/v2.3.1'),
+                                        ('tag_object', ('b' * 40,), '/git/tags/' + 'b' * 40),
+                                        ('release', ('v2.3.1',), '/releases/tags/v2.3.1'),
+                                        ('release_asset', (123,), '/releases/assets/123')):
                 self.assertEqual(getattr(metadata, method)(*args), {'id': 1})
                 payload, deadline = worker.call_args.args
                 url, remaining, maximum = self.module._decode_request(payload)
@@ -61,7 +65,10 @@ class MetadataTests(unittest.TestCase):
                 self.module.AnonymousGitHubMetadata(slug)
         with patch.object(self.module, '_run_owned') as worker:
             for method, argument in (('pull', True), ('pull', 0), ('pull', '1'),
-                                     ('commit', 'main'), ('commit', 'A' * 40)):
+                                     ('commit', 'main'), ('commit', 'A' * 40),
+                                     ('tag_ref', 'v2.3.1/../main'), ('tag_ref', 'main'),
+                                     ('release', 'v2.3.1?x=y'), ('tag_object', 'main'),
+                                     ('release_asset', True), ('release_asset', -1)):
                 with self.subTest(method=method, argument=argument), self.assertRaises(self.module.MetadataUnavailable):
                     getattr(self.module.AnonymousGitHubMetadata('o/r'), method)(argument)
             worker.assert_not_called()
