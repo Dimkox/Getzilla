@@ -4,16 +4,19 @@ The caller supplies the operator's immutable probe, never source from the
 writer or the request. The candidate and its exact input are fetched by
 object identity into disposable, read-only checkouts.
 """
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from hashlib import sha256
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
-from .contracts import HEX40, canonical_digest
+from .contracts import ContractError, HEX40, HEX64, canonical_digest
 from .execution_contracts import WorkspaceResultV1
 from .gz_reviewer_execute import BoundaryProbe, _PROBE
 from .gz_reviewer_runtime import _bounded_call, _git_call
 from .launcher import result_ref
+from .models import Actor
+from .semantic_contracts import RequirementRefV1, ValidatorIdentityV1
+from .verification_runner import VerificationCheckV1, VerificationRunner
 from .workspace import WorkspaceError
 from .writer_confine import BubblewrapConfine, WriterSpec
 
@@ -99,3 +102,77 @@ def execute_native_probe(repository: Path, scratch: Path, result: WorkspaceResul
         return NativeProbeObservation(result.workspace_result_digest, expected, input_head_sha,
                                       canonical_digest({"name": probe.name, "source": probe.source}),
                                       base_status, head_status, base_digest, head_digest)
+
+
+@dataclass(frozen=True)
+class NativeProbeBinding:
+    requirement: RequirementRefV1
+    source_digest: str
+    probe: BoundaryProbe
+
+    def __post_init__(self):
+        if (not isinstance(self.requirement, RequirementRefV1)
+                or not isinstance(self.source_digest, str) or not HEX64.fullmatch(self.source_digest)
+                or not isinstance(self.probe, BoundaryProbe)):
+            raise ContractError("native_verification_plan_invalid")
+
+
+def verify_native_result(service, result, repository: Path, scratch: Path, plan: tuple[NativeProbeBinding, ...],
+                         *, verifier: ValidatorIdentityV1, validator_actor, adjudicator_actor, actor,
+                         risk_level: str, diff_limit: int):
+    """Drive the existing semantic workflow with actual independent read-only probe evidence.
+
+    Plan bindings come from the trusted verifier configuration, never the writer.
+    Unmapped original obligations remain unproven under VerificationRunner.
+    """
+    if (not isinstance(result, WorkspaceResultV1) or type(plan) is not tuple
+            or not 1 <= len(plan) <= 16 or any(not isinstance(item, NativeProbeBinding) for item in plan)
+            or len({item.requirement.key for item in plan}) != len(plan)):
+        raise ContractError("native_verification_plan_invalid")
+    if (not isinstance(verifier, ValidatorIdentityV1)
+            or not all(isinstance(value, Actor) for value in (actor, validator_actor, adjudicator_actor))
+            or validator_actor.actor_id != verifier.validator_id
+            or validator_actor.scopes != frozenset({"semantic:validate"})
+            or len({actor.actor_id, validator_actor.actor_id, adjudicator_actor.actor_id}) != 3):
+        raise ContractError("verification_validator_actor_conflict")
+    if (risk_level not in {"low", "medium", "high", "critical"}
+            or type(diff_limit) is not int or not 1 <= diff_limit <= 1_000_000):
+        raise ContractError("native_verification_plan_invalid")
+    material, source = service.native_verification_source(
+        result.task_id, result.workspace_result_digest, actor=actor)
+    packet, snapshot = material["packet"], material["snapshot"]
+    if (material["result"] != result or snapshot.result_head_sha != result.exact_head_sha
+            or snapshot.input_head_sha != packet.authority.exact_head_sha
+            or packet.owner == verifier.validator_id):
+        raise ContractError("native_verification_result_stale")
+    for item in plan:
+        record = source.get(item.requirement.key)
+        if (not isinstance(record, dict) or not isinstance(record.get("statement"), str) or not record["statement"].strip()
+                or canonical_digest(record) != item.source_digest):
+            raise ContractError("native_verification_source_mismatch")
+    observations = tuple(execute_native_probe(repository, scratch, result, snapshot.input_head_sha, item.probe)
+                         for item in plan)
+    plan_digest = canonical_digest([{"requirement": item.requirement.key, "source": item.source_digest,
+                                     "probe": item.probe.name, "code": item.probe.source} for item in plan])
+    evidence_digest = canonical_digest([item.evidence_digest for item in observations])
+    verifier = replace(verifier, context_digest=canonical_digest(
+        {"source": source, "plan": plan_digest, "result": result.workspace_result_digest}))
+    requirements = [RequirementRefV1.from_dict(
+        {"kind": key.split(":", 1)[0], "requirement_id": key.split(":", 1)[1]}).to_dict()
+        for key in sorted(source)]
+    inputs = {"schema_version": 1, "workspace_result_digest": result.workspace_result_digest,
+              "requirements": requirements, "holdout_evidence_digest": evidence_digest,
+              "review_evidence_digest": canonical_digest({"plan": plan_digest, "evidence": evidence_digest}),
+              "original_writer_context_digest": packet.authority.prompt_template_digest,
+              "risk_level": risk_level, "diff_limit": diff_limit}
+
+    def checks(subject):
+        if subject.exact_head_sha != result.exact_head_sha or set(subject.requirement_keys) != set(source):
+            raise ContractError("native_verification_source_mismatch")
+        return tuple(VerificationCheckV1(item.requirement, "proven" if observed.passed else "unproven",
+                                         evidence_refs=("native-holdout:" + observed.evidence_digest,))
+                     for item, observed in zip(plan, observations, strict=True))
+
+    return VerificationRunner(service, verifier=verifier, validator_actor=validator_actor,
+                              check_provider=checks, adjudicator_actor=adjudicator_actor).verify(
+                                  result, inputs, actor=actor)

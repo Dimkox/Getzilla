@@ -3195,7 +3195,7 @@ class PostgresFactoryStore:
                 raise WorkflowRejected("owner")
             return state['context']
 
-    def workflow_semantic_requirements(self, packet):
+    def workflow_semantic_requirements(self, packet, *, include_source=False):
         """Read the exact source-bound native node requirements after writer finalization."""
         from .acceptance import AcceptanceError, requirement_ref
         from .execution_contracts import ExecutionContractError
@@ -3225,7 +3225,9 @@ class PostgresFactoryStore:
                     raise ValueError()
                 # Match the writer's source scope: node-specific ACs and global invariants/forbidden outcomes.
                 required = covers | {value for value in requirements if value.startswith(("INV-", "FORBID-"))}
-                return frozenset(RequirementRefV1.from_dict(requirement_ref(value)).key for value in required)
+                bound = {RequirementRefV1.from_dict(requirement_ref(value)).key: requirements[value]
+                         for value in required}
+                return bound if include_source else frozenset(bound)
         except (WorkflowRejected, AcceptanceError, KeyError, TypeError, ValueError, AttributeError) as exc:
             raise ExecutionContractError("semantic_native_binding_mismatch") from exc
 
