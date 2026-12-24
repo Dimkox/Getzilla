@@ -1498,3 +1498,5 @@
 2026-12-24T00:25:50Z review_result INCONCLUSIVE PR#1158 52a6a8426626fcec30b93a5650103fff5a983606
 2026-12-24T00:25:53Z verify native_profile_gap PR#1166 packet worker cannot claim native; Jira258/12686
 2026-12-24T00:25:53Z coordinate 0 #563 Grok: continue real free native writer profile; no scope bypass
+2026-12-24T00:31:15Z verify 0 PR#1167 global idle witness GREEN14 FIT pass; Jira265/12687
+2026-12-24T00:31:15Z review 0 PR#1167 f910e1703bf61f80380e79a0e883395e40a02bd8
