@@ -1572,3 +1572,5 @@
 2026-12-24T04:00:07Z coordinate 0 #563 Grok reviews1173/1174 then native client; Jira258/12743
 2026-12-24T04:02:00Z verify gap #418 native lacks RED witness; real local base0/checks_passed; Jira252/12742
 2026-12-24T04:13:50Z review 0 PR#1175 e0e9ba2f961bfbfed818036bbd77782031367af0 draft native client GREEN13 FIT pass; Jira265/12744
+2026-12-24T04:31:45Z review_result APPROVE PR#1175 e0e9ba2f961bfbfed818036bbd77782031367af0 Dot standalone only; Jira265/12745
+2026-12-24T04:32:10Z coordinate 0 #418 Grok native actual digest/command and offline package; no activation
