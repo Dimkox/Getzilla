@@ -1,0 +1,823 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:getzilla:requirement-intake:v3",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "version",
+    "identity",
+    "policy",
+    "spec",
+    "scope",
+    "dependencies",
+    "permissions",
+    "sources",
+    "requirements",
+    "measurements"
+  ],
+  "$defs": {
+    "id": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 128,
+      "pattern": "^[A-Za-z0-9_.:/-]+$"
+    },
+    "text": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 4096
+    },
+    "hash": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{64}$"
+    },
+    "texts": {
+      "type": "array",
+      "maxItems": 100,
+      "items": {
+        "$ref": "#/$defs/text"
+      }
+    },
+    "fact": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "subject",
+        "scope",
+        "facet",
+        "operator",
+        "value",
+        "unit"
+      ],
+      "properties": {
+        "subject": {
+          "$ref": "#/$defs/id"
+        },
+        "scope": {
+          "$ref": "#/$defs/id"
+        },
+        "facet": {
+          "$ref": "#/$defs/id"
+        },
+        "operator": {
+          "enum": [
+            "equals",
+            "at_least",
+            "at_most",
+            "requires",
+            "forbids"
+          ]
+        },
+        "value": {
+          "type": [
+            "string",
+            "integer"
+          ],
+          "maxLength": 512,
+          "minimum": -9007199254740991,
+          "maximum": 9007199254740991
+        },
+        "unit": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "maxLength": 64
+        }
+      }
+    },
+    "measurement_reference": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "id",
+        "version",
+        "sha256"
+      ],
+      "properties": {
+        "id": {
+          "$ref": "#/$defs/id"
+        },
+        "version": {
+          "$ref": "#/$defs/id"
+        },
+        "sha256": {
+          "$ref": "#/$defs/hash"
+        }
+      }
+    },
+    "measurement_condition": {
+      "oneOf": [
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "kind",
+            "ref"
+          ],
+          "properties": {
+            "kind": {
+              "const": "ref"
+            },
+            "ref": {
+              "$ref": "#/$defs/measurement_reference"
+            }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "kind",
+            "reason",
+            "source_id"
+          ],
+          "properties": {
+            "kind": {
+              "const": "not_applicable"
+            },
+            "reason": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 512,
+              "pattern": "\\S"
+            },
+            "source_id": {
+              "$ref": "#/$defs/id"
+            }
+          }
+        }
+      ]
+    },
+    "measurement": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "id",
+        "requirement_id",
+        "criterion_id",
+        "component",
+        "operation",
+        "scope",
+        "metric",
+        "target",
+        "conditions",
+        "verification"
+      ],
+      "properties": {
+        "id": {
+          "$ref": "#/$defs/id"
+        },
+        "requirement_id": {
+          "$ref": "#/$defs/id"
+        },
+        "criterion_id": {
+          "type": "string",
+          "pattern": "^AC-[0-9]{3,6}$"
+        },
+        "component": {
+          "$ref": "#/$defs/id"
+        },
+        "operation": {
+          "$ref": "#/$defs/id"
+        },
+        "scope": {
+          "$ref": "#/$defs/id"
+        },
+        "metric": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "id",
+            "statistic",
+            "dimension",
+            "unit"
+          ],
+          "properties": {
+            "id": {
+              "$ref": "#/$defs/id"
+            },
+            "statistic": {
+              "enum": [
+                "value",
+                "count",
+                "min",
+                "max",
+                "mean",
+                "p50",
+                "p90",
+                "p95",
+                "p99"
+              ]
+            },
+            "dimension": {
+              "enum": [
+                "duration",
+                "count",
+                "size",
+                "ratio"
+              ]
+            },
+            "unit": {
+              "enum": [
+                "ms",
+                "seconds",
+                "hours",
+                "days",
+                "count",
+                "bytes",
+                "ratio",
+                "percent"
+              ]
+            }
+          },
+          "allOf": [
+            {
+              "if": {
+                "properties": {
+                  "dimension": {
+                    "const": "duration"
+                  }
+                }
+              },
+              "then": {
+                "properties": {
+                  "unit": {
+                    "enum": [
+                      "ms",
+                      "seconds",
+                      "hours",
+                      "days"
+                    ]
+                  }
+                }
+              }
+            },
+            {
+              "if": {
+                "properties": {
+                  "dimension": {
+                    "const": "count"
+                  }
+                }
+              },
+              "then": {
+                "properties": {
+                  "unit": {
+                    "enum": [
+                      "count"
+                    ]
+                  }
+                }
+              }
+            },
+            {
+              "if": {
+                "properties": {
+                  "dimension": {
+                    "const": "size"
+                  }
+                }
+              },
+              "then": {
+                "properties": {
+                  "unit": {
+                    "enum": [
+                      "bytes"
+                    ]
+                  }
+                }
+              }
+            },
+            {
+              "if": {
+                "properties": {
+                  "dimension": {
+                    "const": "ratio"
+                  }
+                }
+              },
+              "then": {
+                "properties": {
+                  "unit": {
+                    "enum": [
+                      "ratio",
+                      "percent"
+                    ]
+                  }
+                }
+              }
+            }
+          ]
+        },
+        "target": {
+          "oneOf": [
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "required": [
+                "kind",
+                "comparator",
+                "value",
+                "source_id"
+              ],
+              "properties": {
+                "kind": {
+                  "const": "absolute"
+                },
+                "comparator": {
+                  "enum": [
+                    "equals",
+                    "at_least",
+                    "at_most"
+                  ]
+                },
+                "value": {
+                  "type": "string",
+                  "minLength": 1,
+                  "maxLength": 32,
+                  "pattern": "^(?:0|[1-9][0-9]{0,15})(?:\\.[0-9]{0,14}[1-9])?$",
+                  "not": {
+                    "pattern": "[\\r\\n]"
+                  }
+                },
+                "source_id": {
+                  "$ref": "#/$defs/id"
+                }
+              }
+            },
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "required": [
+                "kind",
+                "comparator",
+                "value",
+                "source_id",
+                "relative_unit",
+                "baseline"
+              ],
+              "properties": {
+                "kind": {
+                  "const": "relative"
+                },
+                "comparator": {
+                  "enum": [
+                    "equals",
+                    "at_least",
+                    "at_most"
+                  ]
+                },
+                "value": {
+                  "type": "string",
+                  "minLength": 1,
+                  "maxLength": 32,
+                  "pattern": "^(?:0|[1-9][0-9]{0,15})(?:\\.[0-9]{0,14}[1-9])?$",
+                  "not": {
+                    "pattern": "[\\r\\n]"
+                  }
+                },
+                "source_id": {
+                  "$ref": "#/$defs/id"
+                },
+                "relative_unit": {
+                  "enum": [
+                    "ratio",
+                    "percent"
+                  ]
+                },
+                "baseline": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "required": [
+                    "reference",
+                    "metric_digest",
+                    "conditions_digest"
+                  ],
+                  "properties": {
+                    "reference": {
+                      "$ref": "#/$defs/measurement_reference"
+                    },
+                    "metric_digest": {
+                      "$ref": "#/$defs/hash"
+                    },
+                    "conditions_digest": {
+                      "$ref": "#/$defs/hash"
+                    }
+                  }
+                }
+              }
+            }
+          ]
+        },
+        "conditions": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "environment",
+            "workload",
+            "window",
+            "population"
+          ],
+          "properties": {
+            "environment": {
+              "$ref": "#/$defs/measurement_reference"
+            },
+            "workload": {
+              "$ref": "#/$defs/measurement_reference"
+            },
+            "window": {
+              "$ref": "#/$defs/measurement_condition"
+            },
+            "population": {
+              "$ref": "#/$defs/measurement_condition"
+            }
+          }
+        },
+        "verification": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "kind",
+            "reference"
+          ],
+          "properties": {
+            "kind": {
+              "enum": [
+                "test",
+                "producer"
+              ]
+            },
+            "reference": {
+              "$ref": "#/$defs/measurement_reference"
+            }
+          }
+        }
+      },
+      "if": {
+        "properties": {
+          "metric": {
+            "properties": {
+              "statistic": {
+                "enum": [
+                  "p50",
+                  "p90",
+                  "p95",
+                  "p99"
+                ]
+              }
+            }
+          }
+        }
+      },
+      "then": {
+        "properties": {
+          "conditions": {
+            "properties": {
+              "window": {
+                "properties": {
+                  "kind": {
+                    "const": "ref"
+                  }
+                }
+              },
+              "population": {
+                "properties": {
+                  "kind": {
+                    "const": "ref"
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  },
+  "properties": {
+    "version": {
+      "type": "integer",
+      "const": 3
+    },
+    "identity": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "repository",
+        "logical_task_id",
+        "authority_epoch"
+      ],
+      "properties": {
+        "repository": {
+          "$ref": "#/$defs/id"
+        },
+        "logical_task_id": {
+          "$ref": "#/$defs/id"
+        },
+        "authority_epoch": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 9007199254740991
+        }
+      }
+    },
+    "policy": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "version",
+        "digest",
+        "decision_required"
+      ],
+      "properties": {
+        "version": {
+          "$ref": "#/$defs/id"
+        },
+        "digest": {
+          "$ref": "#/$defs/hash"
+        },
+        "decision_required": {
+          "type": "boolean"
+        },
+        "question_limits": {
+          "type": [
+            "object",
+            "null"
+          ],
+          "additionalProperties": false,
+          "required": [
+            "max_questions_per_round",
+            "max_question_rounds"
+          ],
+          "properties": {
+            "max_questions_per_round": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 32
+            },
+            "max_question_rounds": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 32
+            }
+          }
+        }
+      }
+    },
+    "spec": {
+      "type": "object"
+    },
+    "product_intent_digest": {
+      "$ref": "#/$defs/hash"
+    },
+    "scope": {
+      "type": "array",
+      "maxItems": 100,
+      "uniqueItems": true,
+      "items": {
+        "type": "string",
+        "minLength": 1,
+        "maxLength": 512
+      }
+    },
+    "dependencies": {
+      "type": "array",
+      "maxItems": 100,
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "id",
+          "status"
+        ],
+        "properties": {
+          "id": {
+            "$ref": "#/$defs/id"
+          },
+          "status": {
+            "enum": [
+              "satisfied",
+              "unknown",
+              "blocked"
+            ]
+          }
+        }
+      }
+    },
+    "permissions": {
+      "type": "array",
+      "maxItems": 100,
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "operation",
+          "resource",
+          "status"
+        ],
+        "properties": {
+          "operation": {
+            "$ref": "#/$defs/id"
+          },
+          "resource": {
+            "$ref": "#/$defs/id"
+          },
+          "status": {
+            "enum": [
+              "required",
+              "unknown",
+              "denied"
+            ]
+          }
+        }
+      }
+    },
+    "sources": {
+      "type": "array",
+      "maxItems": 256,
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "id",
+          "uri",
+          "version",
+          "sha256",
+          "locator"
+        ],
+        "properties": {
+          "id": {
+            "$ref": "#/$defs/id"
+          },
+          "uri": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 512
+          },
+          "version": {
+            "$ref": "#/$defs/id"
+          },
+          "sha256": {
+            "$ref": "#/$defs/hash"
+          },
+          "imported_status": {
+            "type": "string",
+            "maxLength": 128
+          },
+          "locator": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "kind",
+              "path",
+              "start",
+              "end"
+            ],
+            "properties": {
+              "kind": {
+                "const": "lines"
+              },
+              "path": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 512
+              },
+              "start": {
+                "type": "integer",
+                "minimum": 1,
+                "maximum": 20000
+              },
+              "end": {
+                "type": "integer",
+                "minimum": 1,
+                "maximum": 20000
+              }
+            }
+          }
+        }
+      }
+    },
+    "requirements": {
+      "type": "array",
+      "maxItems": 500,
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "id",
+          "source_id",
+          "criterion_ids",
+          "action_key",
+          "facts",
+          "interpretations",
+          "proposals",
+          "assumptions",
+          "owner_ref"
+        ],
+        "properties": {
+          "id": {
+            "$ref": "#/$defs/id"
+          },
+          "source_id": {
+            "$ref": "#/$defs/id"
+          },
+          "criterion_ids": {
+            "type": "array",
+            "maxItems": 100,
+            "uniqueItems": true,
+            "items": {
+              "type": "string",
+              "pattern": "^AC-[0-9]{3,6}$"
+            }
+          },
+          "action_key": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "minLength": 1,
+            "maxLength": 128,
+            "pattern": "^[A-Za-z0-9_.:/-]+$"
+          },
+          "facts": {
+            "type": "array",
+            "maxItems": 100,
+            "items": {
+              "$ref": "#/$defs/fact"
+            }
+          },
+          "interpretations": {
+            "$ref": "#/$defs/texts"
+          },
+          "proposals": {
+            "$ref": "#/$defs/texts"
+          },
+          "assumptions": {
+            "$ref": "#/$defs/texts"
+          },
+          "owner_ref": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "maxLength": 128
+          }
+        }
+      }
+    },
+    "measurements": {
+      "type": "array",
+      "minItems": 1,
+      "maxItems": 500,
+      "uniqueItems": true,
+      "items": {
+        "$ref": "#/$defs/measurement"
+      }
+    },
+    "supplemental_source": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "id",
+        "path",
+        "commit",
+        "sha256",
+        "media_type",
+        "requirement_ids"
+      ],
+      "properties": {
+        "id": {
+          "$ref": "#/$defs/id"
+        },
+        "path": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 512
+        },
+        "commit": {
+          "type": "string",
+          "pattern": "^(?:[0-9a-f]{40}|[0-9a-f]{64})$"
+        },
+        "sha256": {
+          "$ref": "#/$defs/hash"
+        },
+        "media_type": {
+          "type": "string",
+          "pattern": "^[a-z0-9][a-z0-9.+-]{0,62}/[a-z0-9][a-z0-9.+-]{0,62}$",
+          "not": {
+            "const": "text/markdown"
+          }
+        },
+        "requirement_ids": {
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 500,
+          "uniqueItems": true,
+          "items": {
+            "$ref": "#/$defs/id"
+          }
+        }
+      }
+    }
+  }
+}
