@@ -2,9 +2,14 @@
 
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
+import json
 import os
+from pathlib import Path
+import struct
+import subprocess
+from tempfile import TemporaryDirectory
 import unittest
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 from getzilla_factory.models import Actor
 from getzilla_factory.release_dispatch import (
@@ -98,6 +103,96 @@ class ReleaseDispatchPostgresTests(unittest.TestCase):
         self.assertEqual(self.journal(observe_tag=observer).reserve(value, "release"), "reserved")
         self.assertEqual(self.journal().reserve(value, "release"), "unknown")
         self.assertEqual(observer.call_count, 2)
+
+    def test_readback_port_peels_real_git_tag_and_fences_release(self):
+        from getzilla import github_metadata
+        from scripts.getzilla_factory_release_readback import build_readback_journal, observe_exact_tag
+
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+
+            def git(*args):
+                return subprocess.run(
+                    ["git", "-C", str(root), *args], check=True, capture_output=True,
+                    text=True, env={**os.environ, "GIT_CONFIG_GLOBAL": os.devnull,
+                                    "GIT_CONFIG_SYSTEM": os.devnull}).stdout.strip()
+
+            git("init", "--quiet")
+            git("config", "user.name", "local readback fixture")
+            git("config", "user.email", "fixture@example.invalid")
+            (root / "README.md").write_text("source")
+            git("add", "README.md")
+            git("commit", "--quiet", "-m", "exact candidate")
+            commit, tree = git("rev-parse", "HEAD"), git("rev-parse", "HEAD^{tree}")
+            value = replace(intent("9.0.105"), source_commit=commit, source_tree=tree)
+            git("tag", "-a", value.tag, "-m", "immutable local fixture", commit)
+            tag_oid = git("rev-parse", "refs/tags/" + value.tag)
+            calls = []
+
+            def metadata_worker(payload, _deadline):
+                url, _, _ = github_metadata._decode_request(payload)
+                prefix = "https://api.github.com/repos/Dimkox/Getzilla"
+                self.assertTrue(url.startswith(prefix))
+                path = url.removeprefix(prefix)
+                calls.append(path)
+                if path == f"/git/ref/tags/{value.tag}":
+                    oid = git("rev-parse", "refs/tags/" + value.tag)
+                    response = dict(ref="refs/tags/" + value.tag,
+                                    object=dict(type=git("cat-file", "-t", oid), sha=oid))
+                elif path == f"/git/tags/{tag_oid}":
+                    lines = git("cat-file", "-p", tag_oid).splitlines()
+                    response = dict(sha=tag_oid, object=dict(
+                        sha=lines[0].removeprefix("object "), type=lines[1].removeprefix("type ")))
+                elif path == f"/git/commits/{commit}":
+                    response = dict(sha=commit, tree=dict(sha=git("rev-parse", commit + "^{tree}")))
+                else:
+                    # No remote release exists in this local Git fixture.
+                    return struct.pack("!II", 404, 0)
+                data = json.dumps(response).encode()
+                return struct.pack("!II", 200, len(data)) + data
+
+            with patch.object(github_metadata, "_run_owned", side_effect=metadata_worker):
+                self.assertEqual(observe_exact_tag(value).tag_object, tag_oid)
+                with self.assertRaisesRegex(ReleaseDispatchError, "tag_readback_conflict"):
+                    observe_exact_tag(replace(value, source_tree="f" * 40))
+            with patch.object(github_metadata, "_run_owned", return_value=struct.pack("!II", 404, 0)):
+                self.assertIsNone(observe_exact_tag(value))
+
+            refs = 0
+
+            def moved(payload, deadline):
+                nonlocal refs
+                url, _, _ = github_metadata._decode_request(payload)
+                if url.endswith("/git/ref/tags/" + value.tag):
+                    refs += 1
+                    if refs == 2:
+                        response = dict(ref="refs/tags/" + value.tag, object=dict(type="commit", sha=commit))
+                        data = json.dumps(response).encode()
+                        return struct.pack("!II", 200, len(data)) + data
+                return metadata_worker(payload, deadline)
+
+            with patch.object(github_metadata, "_run_owned", side_effect=moved):
+                with self.assertRaisesRegex(ReleaseDispatchError, "tag_readback_conflict"):
+                    observe_exact_tag(value)
+            calls.clear()
+            store = self.fixture.runtime_store()
+            journal = build_readback_journal(store, ACTOR, authority=Mock(return_value=True))
+            self.assertEqual(journal.reserve(value, "tag"), "reserved")
+            with patch.object(github_metadata, "_run_owned", side_effect=metadata_worker):
+                self.assertEqual(journal.reserve(value, "release"), "reserved")
+                self.assertEqual(journal.reserve(value, "release"), "unknown")
+                self.assertEqual(calls, [
+                    f"/git/ref/tags/{value.tag}", f"/git/tags/{tag_oid}",
+                    f"/git/commits/{commit}", f"/git/ref/tags/{value.tag}",
+                ])
+                self.assertEqual(journal.complete(value), "unknown")
+            with store._transaction() as cursor:
+                cursor.execute("SELECT result FROM factory.command_results WHERE idempotency_key=%s",
+                               (value.key("release"),))
+                self.assertEqual(cursor.fetchone()[0]["tag_object"], tag_oid)
+                cursor.execute("SELECT count(*) FROM factory.command_results WHERE idempotency_key=%s",
+                               (value.key("observed"),))
+                self.assertEqual(cursor.fetchone()[0], 0)
 
     def test_completion_checks_exact_independent_release_readback(self):
         value = intent("9.0.104")
