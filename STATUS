@@ -1693,3 +1693,4 @@
 2026-12-24T10:38:48Z review_result INCONCLUSIVE PR#1180 fc83ee9f09f6da455664a03a1b225a00a05d4e9c draft CI/lab safety unverified
 2026-12-24T11:04:00Z deploy 0 62b7a23f HTTP200 both active; Jira258/12886
 2026-12-24T11:05:44Z review_result APPROVE PR#1181 41f48ad69d1d62d4916474ab90b5838a55efc519 exact Linux/Windows SUCCESS
+2026-12-24T11:06:00Z review_result REQUEST_CHANGES PR#1180 fc83ee9f09f6da455664a03a1b225a00a05d4e9c unresolved App finding 8030005491 and Linux failure
