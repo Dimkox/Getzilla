@@ -99,8 +99,8 @@ class GhDraftTransport:
         if (not isinstance(repo, dict) or repo.get("full_name") != value.repository_id
                 or repo.get("default_branch") != value.base_ref):
             raise DeliveryError("github_repository_binding")
-        base_sha = self._ref(value, value.base_ref)
-        head_sha = self._ref(value, value.head_ref, optional=True)
+        observed_base_sha = self._ref(value, value.base_ref)
+        observed_head_sha = self._ref(value, value.head_ref, optional=True)
         owner = value.repository_id.split("/")[0]
         prs = self._run("GET", f"repos/{value.repository_id}/pulls",
             fields=("state=all", f"head={owner}:{value.head_ref}", "per_page=100"))
@@ -134,8 +134,8 @@ class GhDraftTransport:
                     draft and permission is False and base_repo == value.repository_id))
             except (TypeError, ValueError, KeyError, AttributeError) as exc:
                 raise DeliveryError("github_proposal_observation_invalid") from exc
-        return PublicationSnapshot(value.repository_id, value.base_ref, base_sha, value.head_ref,
-            head_sha, tuple(observations))
+        return PublicationSnapshot(value.repository_id, value.base_ref, observed_base_sha, value.head_ref,
+            observed_head_sha, tuple(observations))
 
     def create_draft(self, subject, operation_key):
         value = self._subject(subject)
