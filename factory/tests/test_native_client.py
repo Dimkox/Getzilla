@@ -210,13 +210,31 @@ class NativeClientProxyTests(NativeClientCase):
             time.sleep(0.02)
 
     def boundary(self):
-        """The sandbox prefix of the native writer, or none on a host that cannot start bubblewrap."""
+        """Require confinement; only known unavailable host capabilities can skip."""
         if not BubblewrapConfine._binary.is_file():
-            return ()
+            self.skipTest("bubblewrap unavailable")
+        boundary = BubblewrapConfine()
+        prerequisite = subprocess.run([str(boundary._binary), "--unshare-user", "--ro-bind", "/usr", "/usr",
+                                       "--ro-bind", "/lib", "/lib", "--ro-bind-try", "/lib64", "/lib64",
+                                       "--", "/usr/bin/true"], capture_output=True, timeout=10)
+        if prerequisite.returncode and b"Operation not permitted" in prerequisite.stderr:
+            self.assertIn(b"bwrap:", prerequisite.stderr)
+            self.skipTest("user namespaces unavailable")
+        self.assertEqual(prerequisite.returncode, 0, prerequisite.stderr)
         spec = WriterSpec(self.repo, self.tree, self.home, packet_files=tuple(self.names))
-        prefix = _ProxySocketConfine(BubblewrapConfine(), self.socket, packet_only=True).command(spec)
+        prefix = _ProxySocketConfine(boundary, self.socket, packet_only=True).command(spec)
+        self.assertTrue(prefix)
         probe = subprocess.run([*prefix, "/usr/bin/true"], capture_output=True, timeout=10)
-        return prefix if probe.returncode == 0 else ()
+        self.assertEqual(probe.returncode, 0, probe.stderr)
+        return prefix
+
+    def test_bad_boundary_probe_cannot_return_unconfined_prefix(self):
+        with patch.object(BubblewrapConfine, "_binary", Path("/usr/bin/true")), patch.object(
+                _ProxySocketConfine, "command", return_value=("/usr/bin/false",)), patch.object(
+                subprocess, "run", side_effect=[subprocess.CompletedProcess([], 0, b"", b""),
+                                                   subprocess.CompletedProcess([], 1, b"", b"bad mount")]):
+            with self.assertRaises(AssertionError):
+                self.boundary()
 
     def run_client(self, reply, prefix=()):
         self.upstream.payload = json.dumps(reply).encode()
@@ -224,8 +242,14 @@ class NativeClientProxyTests(NativeClientCase):
         return subprocess.run([*prefix, "/usr/bin/python3", "-IBS", "-c", source, str(self.socket), *self.names],
                               cwd=self.tree, input=json.dumps(self.task).encode(), capture_output=True, timeout=30)
 
+    def test_the_client_writes_through_the_real_proxy(self):
+        self.assert_proxy_round_trip(())
+
     def test_the_client_writes_through_the_real_proxy_inside_the_boundary(self):
-        done = self.run_client(self.reply(), self.boundary())
+        self.assert_proxy_round_trip(self.boundary())
+
+    def assert_proxy_round_trip(self, prefix):
+        done = self.run_client(self.reply(), prefix)
         self.assertEqual((done.returncode, done.stdout, done.stderr), (0, b"", b""))
         self.assertEqual(self.answer.read_text(encoding="utf-8"), AFTER)
         self.assertEqual(self.private.read_text(encoding="utf-8"), "private text")
@@ -239,7 +263,7 @@ class NativeClientProxyTests(NativeClientCase):
             self.assertNotIn(hidden, call["body"].decode())
 
     def test_a_refusal_prints_only_its_code_and_changes_nothing(self):
-        done = self.run_client(self.content("TEXT OF THE MODEL"), self.boundary())
+        done = self.run_client(self.content("TEXT OF THE MODEL"))
         self.assertEqual((done.returncode, done.stdout, done.stderr), (1, b"", b"answer_invalid\n"))
         self.assertEqual(self.answer.read_text(encoding="utf-8"), BEFORE)
         self.assertEqual(len(self.upstream.calls), 1)
