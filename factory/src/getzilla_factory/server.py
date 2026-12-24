@@ -151,6 +151,7 @@ def build_app(
     workflow_root=None,
     workflow_repository=None,
     workflow_product_root=None,
+    native_workflow_port=None,
     product_evidence=None,
     product_profile=None,
     access_sources=None,
@@ -163,11 +164,13 @@ def build_app(
     t03_session_id: UUID | None = None,
 ):
     settings.validate_landing()
+    if (workflow_root is None) != (native_workflow_port is None):
+        raise ServerError("native workflow runtime unavailable")
     if packet_boundary is not None:
         from .packet_scope import PacketBoundary
         if (type(packet_boundary) is not PacketBoundary or not settings.execution_enabled
                 or any(item is not None for item in (worker_factory, worker_store, product_profile, workflow_root,
-                                                     workflow_repository, workflow_product_root, t03_pdf_bytes))):
+                                                     workflow_repository, workflow_product_root, native_workflow_port, t03_pdf_bytes))):
             raise ServerError("invalid packet worker configuration")
     if (t03_pdf_bytes is None) != (t03_session_id is None) or (
         t03_pdf_bytes is not None and (worker_store is not None or not t03_pdf_bytes.startswith(b"%PDF-"))
@@ -182,6 +185,7 @@ def build_app(
         or workflow_root is not None
         or workflow_repository is not None
         or workflow_product_root is not None
+        or native_workflow_port is not None
     ):
         raise ServerError("worker requires a workflow-bound runtime store")
     if worker_store is not None and worker_factory is None:
@@ -199,7 +203,7 @@ def build_app(
     try:
         workflow_options = (
             {"workflow_root": workflow_root, "workflow_repository": workflow_repository,
-             "workflow_product_root": workflow_product_root}
+             "workflow_product_root": workflow_product_root, "native_workflow_port": native_workflow_port}
             if workflow_root is not None else {}
         )
         if t03_session_id is not None:
@@ -343,6 +347,7 @@ def main(
     access_destinations=None,
     worker_factory=None,
     worker_store=None,
+    native_workflow_port_factory=None,
 ) -> int:
     settings = FactorySettings.from_environment()
     packet_boundary = None
@@ -364,6 +369,8 @@ def main(
                      ("ROOT", "REPOSITORY", "ROOT_TASK"))
     if any(workflow) and (not all(workflow) or not Path(workflow[0]).is_absolute()):
         raise ServerError("incomplete Factory root workflow profile")
+    if all(workflow) and not callable(native_workflow_port_factory):
+        raise ServerError("native workflow runtime unavailable")
     t03_pdf = os.environ.get("FACTORY_CLAW_T03_BOOTSTRAP_PDF")
     t03_session = os.environ.get("FACTORY_CLAW_T03_BOOTSTRAP_SESSION")
     if bool(t03_pdf) != bool(t03_session):
@@ -382,7 +389,8 @@ def main(
         landing_service=landing_service,
         **({"packet_boundary": packet_boundary} if packet_boundary is not None else {}),
         **({"workflow_root": Path(workflow[0]), "workflow_repository": workflow[1],
-            "workflow_product_root": workflow[2]} if all(workflow) else {}),
+            "workflow_product_root": workflow[2],
+            "native_workflow_port": native_workflow_port_factory(Path(workflow[0]))} if all(workflow) else {}),
         **({"worker_factory": worker_factory, "worker_store": worker_store}
            if worker_factory is not None or worker_store is not None else {}),
         **({"product_profile": profile, "product_evidence": product_evidence} if any(profile) else {}),

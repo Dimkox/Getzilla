@@ -1019,15 +1019,18 @@ def _packet_boundary(settings, profile):
                                      settings.actors_file)
 
 
-def _worker_store(settings, profile, workflow_root):
+def _worker_store(settings, profile, workflow_root, native_workflow_port_factory=None):
     from .store import PostgresFactoryStore
 
     boundary = _packet_boundary(settings, profile)
     if boundary is None:
+        if not callable(native_workflow_port_factory):
+            raise LauncherError("native workflow runtime unavailable")
         store = PostgresFactoryStore(
             settings.database_url, workflow_root=Path(workflow_root),
             workflow_repository=settings.worker_repository,
             workflow_product_root=os.environ.get("FACTORY_WORKFLOW_ROOT_TASK") or None,
+            native_workflow_port=native_workflow_port_factory(Path(workflow_root)),
         )
         if _native_profile(profile):
             # The native profile is for the lab only: no other database can supply its claims.
@@ -1040,7 +1043,7 @@ def _worker_store(settings, profile, workflow_root):
     return store
 
 
-def worker_from_environment() -> WorkerProcess:
+def worker_from_environment(*, native_workflow_port_factory=None) -> WorkerProcess:
     """Compose the regular worker from the environment, or refuse before a cycle runs.
 
     ``FactorySettings`` names the database, the actors, the worker and its recovery actor. The worker
@@ -1097,8 +1100,10 @@ def worker_from_environment() -> WorkerProcess:
             raise LauncherError(str(exc)) from exc
     default_writer_port(profile, confine, proxy_lock=proxy_lock)
     try:
-        store = _worker_store(settings, profile, workflow_root)
+        store = _worker_store(settings, profile, workflow_root, native_workflow_port_factory)
         runtime_session = _runtime_readiness(store).get("session_user")
+    except LauncherError:
+        raise
     except Exception as exc:
         raise LauncherError("database_not_ready") from exc
     try:

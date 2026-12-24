@@ -1243,7 +1243,7 @@ class PostgresFactoryStore:
         return current
 
     def __init__(self, database_url: str, *, workflow_boundary=None, workflow_root=None, workflow_repository=None,
-                 workflow_product_root=None, t03_pdf_bytes: bytes | None = None,
+                 workflow_product_root=None, native_workflow_port=None, t03_pdf_bytes: bytes | None = None,
                  t03_session_id: uuid.UUID | None = None) -> None:
         if not database_url:
             raise StoreError("database URL is required")
@@ -1254,9 +1254,9 @@ class PostgresFactoryStore:
                 raise StoreError("workflow native configuration is ambiguous")
             workflow_boundary = NativeWorkflowBoundary(
                 workflow_root, workflow_repository, verify_authority=self._verify_m0_authority,
-                product_root=workflow_product_root,
+                product_root=workflow_product_root, native_port=native_workflow_port,
             )
-        elif workflow_product_root is not None:
+        elif workflow_product_root is not None or native_workflow_port is not None:
             raise StoreError("workflow product root requires native configuration")
         self.workflow_boundary = workflow_boundary
         self._t03_session_id = t03_session_id

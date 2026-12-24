@@ -268,9 +268,13 @@ class NativeWorkflowBoundary(WorkflowBoundary):
     supersession rules. No separate workflow task or result ledger is created.
     """
 
-    def __init__(self, root, repository_id, *, verify_authority, product_root=None):
+    def __init__(self, root, repository_id, *, verify_authority, product_root=None, native_port=None):
         from pathlib import Path
         self.root = Path(root).resolve(strict=True)
+        if (native_port is None or getattr(native_port, 'root', None) != self.root
+                or not all(callable(getattr(native_port, name, None)) for name in ('locked', 'read', 'owner'))):
+            raise WorkflowRejected('native-runtime-unavailable')
+        self.native_port = native_port
         self.repository_id = repository_id
         self.verify_authority = verify_authority
         if product_root is not None and str(UUID(product_root)) != product_root:
@@ -281,23 +285,13 @@ class NativeWorkflowBoundary(WorkflowBoundary):
     @contextmanager
     def locked(self):
         try:
-            from getzilla.state import task_transition
-            from getzilla import workflow_artifacts as artifacts
-        except ImportError as exc:
-            raise WorkflowRejected('native-runtime-unavailable') from exc
-        with task_transition(self.root):
-            try:
-                change = artifacts.load_runtime_authority(self.root, 'change')['change_id']
-                descriptor, directory = artifacts._acquire_cas_lock(self.root, change, 'task-graph.json')
-            except artifacts.WorkflowArtifactError as exc:
-                raise WorkflowRejected('native-' + exc.code) from exc
-            try:
+            with self.native_port.locked():
                 yield
-            finally:
-                artifacts.fsx.unlock_file(descriptor)
-                import os
-                os.close(descriptor)
-                artifacts.fsx.close_dir(directory)
+        except ValueError as exc:
+            code = getattr(exc, 'workflow_code', None)
+            if code is None:
+                raise
+            raise WorkflowRejected(code) from exc
 
     @staticmethod
     def source_id(change_id, node_key, product_root=None):
@@ -310,45 +304,13 @@ class NativeWorkflowBoundary(WorkflowBoundary):
         return value
 
     def _native_inputs(self):
-        import json as json
-        from getzilla import workflow_artifacts as artifacts
-        from getzilla.spec import canonical_spec_digest
-        from getzilla.util import git_head
-
         try:
-            route = artifacts.load_runtime_authority(self.root, 'route')
-            from getzilla.continuity import scope_gaps
-            if scope_gaps(self.root, route):
-                raise WorkflowRejected('scope-sync-required')
-            change = artifacts.load_runtime_authority(self.root, 'change')['change_id']
-            native = artifacts._load_native_spec(self.root, change)
-            paths = artifacts.workflow_paths(self.root, change)
-            bundle = artifacts.load_source_manifest(self.root, paths['manifest'])
-            stored = artifacts.validate_task_graph(artifacts._load_stored(self.root, paths['graph']))
-            graph = artifacts.compile_task_graph(self.root, change, bundle, route, stored_graph=stored)
-            head = git_head(self.root)
-            authority = dict(route=route, spec_digest=canonical_spec_digest(native), head_sha=head)
-            if self.product_root is not None:
-                authority['product_root_task_id'] = self.product_root
-            authority_digest = canonical_digest(authority)
-            report = artifacts.converge(
-                self.root, change, bundle, graph, route,
-                current_fingerprint=authority_digest,
-                # Native/imported status never grants execution completion here.
-                receipt_errors=['Factory semantic acceptance is required per node'],
-            )
-            if stored != graph:
-                raise WorkflowRejected('stale-source')
-        except WorkflowRejected:
-            raise
-        except artifacts.WorkflowArtifactError as exc:
-            raise WorkflowRejected('native-' + exc.code) from exc
-        except (ValueError, OSError, KeyError, TypeError) as exc:
-            raise WorkflowRejected('native-source-unavailable') from exc
-        if not head or not route.get('session_id') or route.get('status') in {'cancelled', 'complete', 'completed', 'released', 'archived'}:
-            raise WorkflowRejected('owner-unavailable')
-        return dict(route=route, change=change, native=native, graph=graph, head=head,
-                    authority=authority, authority_digest=authority_digest, report=report, bundle=bundle)
+            return self.native_port.read(self.product_root, canonical_digest)
+        except ValueError as exc:
+            code = getattr(exc, 'workflow_code', None)
+            if code is None:
+                raise
+            raise WorkflowRejected(code) from exc
 
     @staticmethod
     def intent_source_digest(graph_digest, authority_digest, node_key):
@@ -412,8 +374,7 @@ class NativeWorkflowBoundary(WorkflowBoundary):
         return intake
 
     def validate(self, cursor, candidate, owner, task_id):
-        from getzilla import workflow_artifacts as artifacts
-        if artifacts.load_runtime_authority(self.root, 'route').get('session_id') != owner:
+        if self.native_port.owner() != owner:
             raise WorkflowRejected('owner')
         return super().validate(cursor, candidate, owner, task_id)
 

@@ -144,7 +144,21 @@ class NativeBoundaryTests(unittest.TestCase):
             intake = TaskIntakeV1.from_dict(body)
             self.rows.append((f'00000000-0000-0000-0000-{i:012d}', 'queued', None, intake.to_dict()))
         self.cursor = NativeCursor(self.rows)
-        self.boundary = NativeWorkflowBoundary(self.root, 'owner/repository', verify_authority=lambda c, i: True)
+        from getzilla.workflow_factory_port import NativeWorkflowPort
+        self.boundary = NativeWorkflowBoundary(self.root, 'owner/repository', verify_authority=lambda c, i: True,
+                                               native_port=NativeWorkflowPort(self.root))
+
+    def test_native_boundary_requires_explicit_host_port(self):
+        from getzilla_factory.workflow import NativeWorkflowBoundary
+        with self.assertRaisesRegex(WorkflowRejected, "native-runtime-unavailable"):
+            NativeWorkflowBoundary(self.root, 'owner/repository', verify_authority=lambda c, i: True)
+
+    def test_native_boundary_refuses_port_of_other_root(self):
+        from getzilla_factory.workflow import NativeWorkflowBoundary
+        from getzilla.workflow_factory_port import NativeWorkflowPort
+        with self.assertRaisesRegex(WorkflowRejected, "native-runtime-unavailable"):
+            NativeWorkflowBoundary(self.root, 'owner/repository', verify_authority=lambda c, i: True,
+                                   native_port=NativeWorkflowPort(self.root.parent))
 
     def test_native_boundary_admits_exact_legacy_graph(self):
         from contextlib import redirect_stdout
