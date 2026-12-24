@@ -1745,3 +1745,4 @@
 2026-12-24T13:09:00Z review 0 PR#1186 a6151d580b424cdac1f479bc87af44aa3f7781e4
 2026-12-24T13:16:02Z review_result APPROVE PR#1179 4b6fd65be4f61138eb0263ef607165cce3fd708b exact App clean Linux aggregate/Windows PASS merge-tree clean
 2026-12-24T13:19:19Z review_result INCONCLUSIVE PR#1179 c49c05f2f171675d2c1bc01b8100942987fb864f supersedes 4b6fd65b; fresh exact CI pending
+2026-12-24T13:27:19Z review_result APPROVE PR#1186 a6151d580b424cdac1f479bc87af44aa3f7781e4 exact App clean Linux aggregate/Windows PASS PG scenario
