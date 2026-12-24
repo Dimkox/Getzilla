@@ -1,0 +1,244 @@
+"""T14 fixture evidence: fabricated inputs stay confined to tests."""
+
+from dataclasses import replace
+import os
+import unittest
+from unittest.mock import patch
+from uuid import uuid4
+
+from getzilla_factory.contracts import canonical_digest
+from getzilla_factory.gf_target_observation import TargetObservation
+from getzilla_factory.product_lifecycle import project_product_lifecycle
+from getzilla_factory.product_target_evidence import ClawTargetEvidence
+
+
+DATABASE_URL = os.environ.get("FACTORY_TEST_DATABASE_URL")
+SHA = "a" * 40
+
+
+class ClawTargetEvidenceUnitTests(unittest.TestCase):
+    def setUp(self):
+        self.root, self.intent = str(uuid4()), str(uuid4())
+        self.rows, self.events = [], []
+        self.observed = TargetObservation(SHA, "b" * 32, "c" * 32, 1)
+        outer = self
+
+        class Cursor:
+            def execute(self, query, values):
+                if "accepted_intents" in query:
+                    assert values == (outer.root, "Dimkox/Getzilla")
+                else:
+                    assert values == (outer.root, 1001)
+
+            def fetchone(self):
+                return outer.intent, 10
+
+            def __iter__(self):
+                return iter(outer.rows)
+
+        self.cursor = Cursor()
+        self.provider = ClawTargetEvidence(("Dimkox/Getzilla", self.root, "claw", ()))
+        self.addCleanup(patch.stopall)
+        self.probe = patch("getzilla_factory.gf_target_observation.observe_factory_target",
+                           side_effect=lambda sha: self.observed).start()
+        patch("getzilla_factory.gf_target_observation.recheck_factory_target", side_effect=lambda o: o).start()
+
+    def append(self, kind, release, **details):
+        rev = len(self.events)
+        ref = details["acceptance_ref"] if kind == "acceptance" else details["observation_ref"]
+        key = canonical_digest(dict(root=self.root, revision=rev))
+        event = dict(kind=kind, expected_revision=rev, key=key, root=self.root, intent=self.intent,
+                     target="claw", release=release, **details)
+        self.events.append(event)
+        projection = project_product_lifecycle(self.root, self.intent, "claw", 10, self.events)
+        metadata = dict(evidence_digest=canonical_digest(dict(kind=kind,evidence_ref=ref)))
+        digest = canonical_digest(dict(root=self.root, expected_revision=rev, kind=kind,
+                                       evidence_ref=ref, target="claw"))
+        self.rows.append((key,metadata,digest,dict(event=event,projection=projection)))
+
+    def test_server_default_only_for_explicit_native_profile(self):
+        from pathlib import Path
+        from getzilla_factory.server import build_app
+        from getzilla_factory.settings import FactorySettings
+
+        settings = FactorySettings("postgresql://runtime", Path("/run/factory.sock"), Path("/run/actors.json"))
+        cases = (None, (Path("/repo"),"Dimkox/Getzilla",self.root,"claw",""),
+                 (Path("/repo"),"Dimkox/Getzilla",self.root,"other",""),
+                 (Path("/repo"),"other/repo",self.root,"claw",""))
+        with (
+            patch("getzilla_factory.server.PostgresFactoryStore"),
+            patch("getzilla_factory.server._runtime_readiness"),
+            patch("getzilla_factory.server.load_actors",return_value={}),
+            patch("getzilla_factory.server.Authenticator"),
+            patch("getzilla_factory.server.create_app",side_effect=lambda service, _auth, **options: service),
+        ):
+            for profile in cases:
+                service=build_app(settings,product_profile=profile)
+                self.assertEqual(isinstance(service.product_evidence,ClawTargetEvidence),profile==cases[1])
+            def existing(cursor,root,kind,ref):
+                return None
+            self.assertIs(build_app(settings,product_profile=cases[1],
+                                    product_evidence=existing).product_evidence,existing)
+        self.probe.assert_not_called()
+
+    def test_exact_native_scope_and_unaccepted_reference_never_probe(self):
+        for scope in (("other/repo",self.root,"claw",()), ("Dimkox/Getzilla",self.root,"other",())):
+            with self.assertRaises(ValueError):
+                ClawTargetEvidence(scope)
+        self.assertIsNone(self.provider.reference(self.cursor,self.root))
+        self.assertIsNone(self.provider(self.cursor,self.root,"target_observed","a"*64))
+        self.probe.assert_not_called()
+
+    def test_reference_is_bound_to_current_accepted_release_and_invocations(self):
+        self.append("acceptance",SHA,acceptance_ref="verified-fixture")
+        ref=self.provider.reference(self.cursor,self.root)
+        self.assertEqual(self.provider(self.cursor,self.root,"target_observed",ref),
+                         dict(target="claw",release=SHA,observation_ref=ref,checks_passed=True))
+        self.assertIsNone(self.provider(self.cursor,self.root,"acceptance",ref))
+        self.assertIsNone(self.provider(self.cursor,str(uuid4()),"target_observed",ref))
+        self.observed=replace(self.observed,server_invocation="d"*32)
+        self.assertIsNone(self.provider(self.cursor,self.root,"target_observed",ref))
+        fresh=self.provider.reference(self.cursor,self.root)
+        self.assertNotEqual(ref,fresh)
+        self.append("target_observed",SHA,observation_ref=fresh,checks_passed=True)
+        self.assertIsNone(self.provider.reference(self.cursor,self.root))
+
+    def test_paired_immutable_evidence_and_foreign_target_required(self):
+        self.append("acceptance",SHA,acceptance_ref="verified-fixture")
+        key, metadata, digest, result=self.rows[-1]
+        self.rows[-1]=(key,metadata,digest,None)
+        self.assertIsNone(self.provider.reference(self.cursor,self.root))
+        result["event"]["target"]="foreign"
+        self.rows[-1]=(key,metadata,digest,result)
+        self.assertIsNone(self.provider.reference(self.cursor,self.root))
+        self.probe.assert_not_called()
+
+    def test_new_pending_release_and_unready_refuse_old_reference(self):
+        from getzilla_factory.gf_target_observation import DeployRefused
+
+        self.append("acceptance",SHA,acceptance_ref="first-fixture")
+        old=self.provider.reference(self.cursor,self.root)
+        new="e"*40
+        self.append("acceptance",new,acceptance_ref="later-fixture")
+        self.assertIsNone(self.provider(self.cursor,self.root,"target_observed",old))
+        self.observed=replace(self.observed,release_sha=new)
+        self.assertNotEqual(self.provider.reference(self.cursor,self.root),old)
+        self.probe.side_effect=DeployRefused("server_unready")
+        self.assertIsNone(self.provider.reference(self.cursor,self.root))
+
+
+@unittest.skipUnless(DATABASE_URL, "requires disposable Factory PostgreSQL")
+class ClawTargetEvidencePostgresTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        from factory.tests.test_execution_persistence_postgres import ExecutionPersistencePostgresTests
+
+        cls.fixture_type = ExecutionPersistencePostgresTests
+        cls.fixture_type.setUpClass()
+        cls.addClassCleanup(cls.fixture_type.tearDownClass)
+
+    def setUp(self):
+        import psycopg
+        self.fixture = self.fixture_type()
+        self.fixture.setUp()
+        self.root, self.intent = str(uuid4()), str(uuid4())
+        self.repository, self.target = "Dimkox/Getzilla", "claw"
+        self.key = canonical_digest(self.root)
+        self.observed = TargetObservation(SHA, "b" * 32, "c" * 32, 1)
+        self.conn = psycopg.connect(DATABASE_URL)
+        self.addCleanup(self.conn.close)
+        self.cursor = self.conn.cursor()
+        self.addCleanup(self.cursor.close)
+        key = self.key
+        self.cursor.execute("INSERT INTO factory.intake_identities VALUES (%s,'manual',%s)",
+                            (self.repository, self.root))
+        self.cursor.execute("""INSERT INTO factory.accepted_intents
+            (intent_id,intent_digest,idempotency_key,repository_id,source_type,source_id,source_digest,
+             exact_base_sha,spec_digest,architecture_digest,governance_digest,policy_digest,body)
+            VALUES (%s,%s,%s,%s,'manual',%s,%s,%s,%s,%s,%s,%s,'{}')""",
+            (self.intent,key,key,self.repository,self.root,key,key[:40],key,key,key,key))
+        self.cursor.execute("""INSERT INTO factory.tasks
+            (task_id,intent_id,repository_id,source_type,source_id,state,generation,packet_digest,
+             deadline_at,cost_limit_micros,token_limit,output_limit_bytes,event_limit,
+             repair_limit,wall_limit_seconds,infrastructure_retries,intake_actor_kind,intake_actor_id)
+            VALUES (%s,%s,%s,'manual',%s,'ready_for_human',1,%s,now()+interval '1 minute',
+                    10,10,10,10,1,60,0,'operator','fixture-controller')""",
+            (self.root,self.intent,self.repository,self.root,key))
+        self.conn.commit()
+        self.provider = ClawTargetEvidence((self.repository, self.root, self.target, ()))
+        self.events = []
+        patchers = (
+            patch("getzilla_factory.gf_target_observation.observe_factory_target", side_effect=self.probe),
+            patch("getzilla_factory.gf_target_observation.recheck_factory_target", side_effect=lambda o: o),
+        )
+        for patcher in patchers:
+            patcher.start()
+            self.addCleanup(patcher.stop)
+
+    def probe(self, sha):
+        self.assertEqual(sha, self.observed.release_sha)
+        return self.observed
+
+    def append(self, kind, release, *, target=None, command=True, **details):
+        import json
+        rev = len(self.events)
+        reference = details["acceptance_ref"] if kind == "acceptance" else details["observation_ref"]
+        key = canonical_digest({"root": self.root, "revision": rev})
+        event = dict(kind=kind, expected_revision=rev, key=key, root=self.root, intent=self.intent,
+                     target=target or self.target, release=release, **details)
+        projection = project_product_lifecycle(self.root, self.intent, event["target"], 10, [*self.events,event])
+        action = "product.transition.v1"
+        request = dict(root=self.root, expected_revision=rev, kind=kind, evidence_ref=reference, target=event["target"])
+        self.cursor.execute("""INSERT INTO factory.task_events
+            (event_id,task_id,event_sequence,idempotency_key,actor_id,action,metadata)
+            VALUES (%s,%s,%s,%s,'fixture-controller',%s,%s::jsonb)""",
+            (str(uuid4()),self.root,rev+1,key,action,
+             json.dumps({"evidence_digest":canonical_digest(dict(kind=kind,evidence_ref=reference))})))
+        if command:
+            self.cursor.execute("""INSERT INTO factory.command_results
+                (idempotency_key,actor_id,action,request_digest,correlation_id,result)
+                VALUES (%s,'fixture-controller',%s,%s,%s,%s::jsonb)""",
+                (key,action,canonical_digest(request),key,json.dumps(dict(event=event,projection=projection))))
+        self.conn.commit()
+        self.events.append(event)
+
+    def read(self, function, *args):
+        with self.conn.transaction():
+            self.cursor.execute("SET LOCAL ROLE factory_runtime")
+            return function(self.cursor, *args)
+
+    def test_exact_persisted_acceptance_and_observation_reference(self):
+        self.assertIsNone(self.read(self.provider.reference,self.root))
+        self.append("acceptance",SHA,acceptance_ref="verified-fixture")
+        ref=self.read(self.provider.reference,self.root)
+        self.assertIsNotNone(ref)
+        self.assertEqual(self.read(self.provider,self.root,"target_observed",ref),
+            dict(target="claw", release=SHA, observation_ref=ref, checks_passed=True))
+        self.assertIsNone(self.read(self.provider,self.root,"acceptance",ref))
+        self.assertIsNone(self.read(self.provider,str(uuid4()),"target_observed",ref))
+        self.observed=replace(self.observed,worker_invocation="d"*32)
+        self.assertIsNone(self.read(self.provider,self.root,"target_observed",ref))
+
+    def test_consumed_acceptance_cannot_be_reused(self):
+        self.append("acceptance",SHA,acceptance_ref="verified-fixture")
+        ref=self.read(self.provider.reference,self.root)
+        self.append("target_observed",SHA,observation_ref=ref,checks_passed=True)
+        self.assertIsNone(self.read(self.provider.reference,self.root))
+        self.assertIsNone(self.read(self.provider,self.root,"target_observed",ref))
+
+    def test_foreign_acceptance_refused(self):
+        self.append("acceptance",SHA,target="foreign-target",acceptance_ref="fixture")
+        self.assertIsNone(self.read(self.provider.reference,self.root))
+
+    def test_missing_command_pair_refused(self):
+        self.append("acceptance",SHA,acceptance_ref="fixture",command=False)
+        self.assertIsNone(self.read(self.provider.reference,self.root))
+
+    def test_older_release_invalid_after_new_acceptance(self):
+        self.append("acceptance",SHA,acceptance_ref="first-fixture")
+        old=self.read(self.provider.reference,self.root)
+        new="e"*40
+        self.append("acceptance",new,acceptance_ref="later-fixture")
+        self.observed=replace(self.observed,release_sha=new)
+        self.assertIsNone(self.read(self.provider,self.root,"target_observed",old))
+        self.assertNotEqual(self.read(self.provider.reference,self.root),old)

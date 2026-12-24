@@ -3813,6 +3813,8 @@
         "factory/src/getzilla_factory/product_delivery.py",
         "factory/src/getzilla_factory/product_intake.py",
         "factory/src/getzilla_factory/product_lifecycle.py",
+        "factory/src/getzilla_factory/product_target_evidence.py",
+        "factory/src/getzilla_factory/gf_target_observation.py",
         "factory/src/getzilla_factory/product_reporting.py",
         "factory/src/getzilla_factory/recovery.py",
         "factory/src/getzilla_factory/retrieval_context_contracts.py",

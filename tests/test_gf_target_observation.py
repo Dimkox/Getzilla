@@ -10,7 +10,8 @@ import unittest
 from unittest.mock import patch
 
 from factory.runtime import gf_deploy_next as deploy
-from factory.runtime import gf_target_observation as module
+from factory.runtime import gf_target_observation as facade
+from getzilla_factory import gf_target_observation as module
 
 
 SHA = "a" * 40
@@ -57,6 +58,13 @@ class TargetObservationTests(unittest.TestCase):
 
     def read_properties(self, unit, *fields):
         return {key: self.properties[unit][key] for key in fields}
+
+    def test_fixed_installed_observer_and_legacy_facade(self):
+        self.assertEqual((module.SERVER, module.WORKER), (deploy.SERVER, deploy.WORKER))
+        self.assertIs(facade.TargetObservation, module.TargetObservation)
+        observed = facade.observe_factory_target(SHA)
+        self.assertIsInstance(observed, module.TargetObservation)
+        self.assertEqual(facade.recheck_factory_target(observed).release_sha, SHA)
 
     def test_identity_predicate_parity_with_existing_deploy_verify(self):
         # The deployment path is not modified: compare its actual verify

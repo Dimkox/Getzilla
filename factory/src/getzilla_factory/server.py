@@ -263,6 +263,10 @@ def build_app(
             raise ServerError("invalid Factory product lifecycle membership")
         product = dict(product_grant_check=partial(verify_native_product_grant, Path(root).resolve()),
                        product_scope=(repository, task_id, target, tuple(children)))
+        if product_evidence is None and (repository, target) == ("Dimkox/Getzilla", "claw"):
+            from .product_target_evidence import ClawTargetEvidence
+
+            product_evidence = ClawTargetEvidence(product["product_scope"])
     factory_service = FactoryService(
         store,
         execution_registry=execution_registry if settings.execution_enabled else None,
