@@ -1784,3 +1784,5 @@
 2026-12-24T14:54:02Z verify 0 PR#1190 PG17.6 repair broker GREEN2 local30
 2026-12-24T14:56:40Z deploy 0 0c984d6d17bc05bc54f9f7515b04a6adda381e50 HTTP200 NRestarts0
 2026-12-24T14:57:30Z repair P2 rotator#4 actual RED2 deadline/cooldown
+2026-12-24T15:05:16Z review_result APPROVE qwen-model-rotator PR#4 e109d675019305d20e3dfb2c5db9c27c4eca1605 pytest 148 passed 30 subtests
+2026-12-24T15:05:16Z review_result APPROVE PR#1189 84a06f1096dfe4b2324f7484616e7d3ad237f44c exact Linux/Windows SUCCESS fixture-only
