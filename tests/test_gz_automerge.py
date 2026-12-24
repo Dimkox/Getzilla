@@ -19,6 +19,7 @@ OWNER = "owner-account"
 CONFIG = {
     "GZ_AUTOMERGE_REVIEWER_ACCOUNT_ID": REVIEWER,
     "GZ_AUTOMERGE_OWNER_ACCOUNT_ID": OWNER,
+    "GZ_AUTOMERGE_ALLOW_SHARED_ACCOUNT": "0",
 }
 
 
@@ -196,6 +197,31 @@ class AutoMergeTest(unittest.TestCase):
         ]
         with patch.dict(os.environ, {"GZ_AUTOMERGE_OWNER_ACCOUNT_ID": REVIEWER}):
             self.assert_refused("условие требует подтверждения владельца")
+
+    def test_explicit_shared_account_still_requires_exact_later_owner_confirmation(self):
+        later = "2026-12-10T12:01:00+00:00"
+        shared = {"GZ_AUTOMERGE_OWNER_ACCOUNT_ID": REVIEWER,
+                  "GZ_AUTOMERGE_ALLOW_SHARED_ACCOUNT": "1"}
+        for reviewer in ("Codex", "Grok", "Claude"):
+            with self.subTest(reviewer=reviewer), patch.dict(os.environ, shared):
+                self.api.reviews = [comment(f"Ревью {reviewer}, #1 на `{SHA}` — одобрено")]
+                self.api.confirmations = []
+                self.assert_refused("условие требует подтверждения владельца")
+                self.api.confirmations = [
+                    comment(f"Подтверждаю слияние PR #1 на `{OTHER}`.", REVIEWER, later),
+                    comment(f"Подтверждаю слияние PR #2 на `{SHA}`.", REVIEWER, later),
+                    comment(f"Подтверждаю слияние PR #1 на `{SHA}`.", "other-account", later),
+                    comment(f"Подтверждаю слияние PR #1 на `{SHA}`.", REVIEWER),
+                    comment(f"Ревью {reviewer}, #1 на `{SHA}` — одобрено", REVIEWER, later),
+                ]
+                self.assert_refused("условие требует подтверждения владельца")
+                self.api.confirmations.append(comment(
+                    f"Подтверждаю слияние PR #1 на `{SHA}`.", REVIEWER, later))
+                self.assertIn("сухой прогон слияние разрешено", self.main("--dry-run", "--pr", "1"))
+                self.assertEqual([], self.api.merges)
+                self.api.runs = [run("linux", 1, conclusion="failure"), run("windows", 2)]
+                self.assert_refused("linux=failure")
+                self.api.runs = [run("linux", 1), run("windows", 2)]
 
     def native_review(self, *changes):
         review_state = {"commit_sha": SHA, "has_any_findings": False,

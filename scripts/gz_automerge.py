@@ -32,6 +32,7 @@ CONFIRMATION_RE = re.compile(
 )
 REVIEWER_ACCOUNT_ENV = "GZ_AUTOMERGE_REVIEWER_ACCOUNT_ID"
 OWNER_ACCOUNT_ENV = "GZ_AUTOMERGE_OWNER_ACCOUNT_ID"
+SHARED_ACCOUNT_ENV = "GZ_AUTOMERGE_ALLOW_SHARED_ACCOUNT"
 PROTECTED_DIRECTORIES = (
     ".github/",
     ".getzilla/",
@@ -226,7 +227,11 @@ def verdicts() -> dict[int, dict]:
 def owner_confirmed(number: int, sha: str, review_created: str) -> bool:
     owner = os.environ.get(OWNER_ACCOUNT_ENV, "").strip()
     reviewer = os.environ.get(REVIEWER_ACCOUNT_ENV, "").strip()
-    if not owner or not reviewer or owner == reviewer:
+    if not owner or not reviewer:
+        return False
+    # Owner explicitly permits shared Jira ownership only in opt-in deployments.
+    # This never substitutes for the separate, later exact PR/SHA confirmation.
+    if owner == reviewer and os.environ.get(SHARED_ACCOUNT_ENV) != "1":
         return False
     try:
         earliest = datetime.fromisoformat(review_created)
@@ -369,7 +374,7 @@ def evaluate(number: int, verdict: dict, dry_run: bool) -> str:
         word in body for word in ("не сливать", "после подтверждения владельца")
     )
     # Keep the existing protected conditional-approval rule. A reviewer label
-    # is not an identity: every approval also needs a distinct exact owner.
+    # is not an identity: every approval also needs a separate exact owner decision.
     if decision != "одобрено" and protected(files(number)) and not needs_confirmation:
         return f"# {number}: отказ защищённая область требует прямого одобрения"
     if not owner_confirmed(number, sha, verdict["created"]):
