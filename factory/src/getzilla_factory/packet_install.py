@@ -138,7 +138,8 @@ def _native_scope(graph, granted, checks):
         nodes = json.loads(graph)["tasks"]
         files = sorted({name for node in nodes for name in node["files"]})
         commands = {tuple(node[key]) for node in nodes for key in ('red', 'green')}
-        if not all(execution_contracts.native_unittest_command(cmd) for cmd in commands):
+        if (not all(execution_contracts.native_unittest_command(cmd) for cmd in commands)
+                or not all(execution_contracts.native_red_command(node['red'], node['files']) for node in nodes)):
             raise ValueError('unsupported native verification command')
         packet_client.validate_names(files)
     except (ValueError, KeyError, TypeError, AttributeError) as exc:

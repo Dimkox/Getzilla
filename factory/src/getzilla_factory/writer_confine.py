@@ -1,13 +1,128 @@
 """The opt-in Linux boundary for a Factory writer and its checks."""
 
+import configparser
+import csv
 from dataclasses import dataclass
 from hashlib import sha256
 from itertools import combinations
-from pathlib import Path
+from pathlib import Path, PurePosixPath
+import re
 import stat
 import sys
 from typing import Protocol
 
+
+def _excluded(name: str) -> bool:
+    lowered = name.casefold()
+    return (lowered == "__pycache__" or lowered == "pip" or lowered.startswith("pip-")
+            or lowered.startswith(("getzilla_", "getzilla-")))
+
+
+def _registered_console_script(info: Path, path: PurePosixPath) -> bool:
+    # pip RECORD includes platform-installed console scripts, not dependencies
+    # to mount. Only the canonical venv/bin form and exact entry point qualify.
+    if (len(path.parts) != 5 or path.parts[:4] != ("..", "..", "..", "bin")
+            or not re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9_.-]*", path.name)):
+        return False
+    metadata = info / "entry_points.txt"
+    if metadata.is_symlink() or not metadata.is_file():
+        return False
+    parser = configparser.ConfigParser(interpolation=None)
+    parser.optionxform = str
+    try:
+        with metadata.open(encoding="utf-8") as stream:
+            parser.read_file(stream)
+    except (OSError, UnicodeError, configparser.Error):
+        return False
+    return parser.has_option("console_scripts", path.name)
+
+
+def dependency_entries(root: Path) -> tuple[Path, ...]:
+    """Return dependency-only top-level paths; RECORD does not grant mounts outside root."""
+    records = set()
+    for info in sorted(root.glob("*.dist-info")):
+        if _excluded(info.name):
+            continue
+        record = info / "RECORD"
+        if info.is_symlink() or record.is_symlink() or not record.is_file():
+            raise ValueError("checker_dependency_record_invalid")
+        with record.open(newline="", encoding="utf-8") as stream:
+            for row in csv.reader(stream):
+                if len(row) != 3 or not row[0]:
+                    raise ValueError("checker_dependency_record_invalid")
+                path = PurePosixPath(row[0])
+                if path.is_absolute() or path.as_posix() != row[0]:
+                    raise ValueError("checker_dependency_record_invalid")
+                if ".." in path.parts:
+                    if not _registered_console_script(info, path):
+                        raise ValueError("checker_dependency_record_invalid")
+                    continue  # registered scripts are never mounted or executed
+                if not path.parts:
+                    raise ValueError("checker_dependency_record_invalid")
+                if _excluded(path.parts[0]):
+                    if path.parts[0] == "__pycache__":
+                        continue
+                    raise ValueError("checker_dependency_project_fallback")
+                if path.suffix == ".pth" or path.parts[0] in {"sitecustomize", "sitecustomize.py", "usercustomize", "usercustomize.py"}:
+                    raise ValueError("checker_dependency_autoexec")
+                records.add(path.as_posix())
+    names = {PurePosixPath(record).parts[0] for record in records}
+    if not names or {p.name for p in root.iterdir() if not _excluded(p.name)} != names:
+        raise ValueError("checker_dependency_unrecorded_entry")
+    entries = tuple(root / name for name in sorted(names))
+    observed = set()
+    for entry in entries:
+        for path in (entry, *entry.rglob("*")):
+            if path.is_symlink() or not (path.is_dir() or path.is_file()):
+                raise ValueError("checker_dependency_unsafe_entry")
+            if path.is_file():
+                observed.add(path.relative_to(root).as_posix())
+    if observed != records:
+        raise ValueError("checker_dependency_unrecorded_file")
+    return entries
+
+
+def release_dependency_mounts(prefix: Path | None = None):
+    """Use only the immutable, root-owned Factory release, never an arbitrary venv."""
+    import hashlib
+    import stat
+    import sys
+
+    releases = Path("/opt/getzilla-factory/releases")
+    venv = Path(sys.prefix if prefix is None else prefix).resolve(strict=True)
+    if not venv.is_relative_to(releases):
+        return None, ()
+    release = venv.parent
+    if (release.parent != releases or venv.name != "venv"
+            or not re.fullmatch(r"[0-9a-f]{40}", release.name)):
+        raise ValueError("checker_dependency_release_invalid")
+
+    def custody(path):
+        info = path.lstat()
+        if (info.st_uid != 0 or info.st_mode & 0o022 or
+                not (stat.S_ISDIR(info.st_mode) or stat.S_ISREG(info.st_mode))):
+            raise ValueError("checker_dependency_custody_invalid")
+        return info
+
+    version = f"python{sys.version_info.major}.{sys.version_info.minor}"
+    root = venv / "lib" / version / "site-packages"
+    for path in (root, *root.parents):
+        custody(path)
+    marker = release / "RELEASE_SHA"
+    custody(marker)
+    if marker.read_text(encoding="ascii").strip() != release.name:
+        raise ValueError("checker_dependency_release_invalid")
+    entries = dependency_entries(root)
+    digest = hashlib.sha256(release.name.encode("ascii"))
+    for entry in entries:
+        for path in sorted((entry, *entry.rglob("*"))):
+            info = custody(path)
+            if stat.S_ISREG(info.st_mode):
+                digest.update(b"\0" + path.relative_to(root).as_posix().encode("utf-8") + b"\0")
+                with path.open("rb") as stream:
+                    digest.update(hashlib.file_digest(stream, "sha256").digest())
+    destination = Path("/usr/local/lib") / version / "dist-packages"
+    return digest.hexdigest(), tuple((entry, destination / entry.name) for entry in entries)
 
 @dataclass(frozen=True)
 class WriterSpec:
@@ -34,6 +149,7 @@ class WriterConfine(Protocol):
 
 class BubblewrapConfine:
     _binary = Path('/usr/bin/bwrap')
+    _checker_mounts = ()
     _system_paths = ('/usr/bin', '/usr/lib', '/usr/lib64', '/usr/share', '/bin', '/lib', '/lib64')
 
     def __init__(self):
@@ -45,6 +161,9 @@ class BubblewrapConfine:
                     or binary_stat.st_mode & 0o6022 or not binary_stat.st_mode & 0o111):
                 raise ValueError('bubblewrap binary is outside trusted system custody')
             self.identity = 'bubblewrap/v1:' + sha256(self._binary.read_bytes()).hexdigest()
+            dependency_digest, self._checker_mounts = release_dependency_mounts()
+            if dependency_digest is not None:
+                self.identity += ':checker-deps:' + dependency_digest
         except OSError as exc:
             raise ValueError('trusted bubblewrap binary is unavailable') from exc
 
@@ -92,6 +211,11 @@ class BubblewrapConfine:
         if spec.read_only_check:
             if not spec.checking or binds or ro_mounts or spec.packet_files is not None:
                 raise ValueError('unexpected packet check mount')
+            for source, target in self._checker_mounts:
+                if any(source.is_relative_to(root) or root.is_relative_to(source)
+                       for root in (repository, workspace, home)):
+                    raise ValueError('checker dependency mount roots overlap')
+                args.extend(('--ro-bind', str(source), str(target)))
             args.extend(('--dir', '/home/writer', '--ro-bind', str(workspace), '/work',
                          '--remount-ro', '/', '--chdir', '/work', '--'))
             return tuple(args)

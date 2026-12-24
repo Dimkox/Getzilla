@@ -4,7 +4,12 @@ import unittest
 
 from getzilla_factory.contracts import ContractError
 from getzilla_factory.semantic_adjudication import adjudicate
-from getzilla_factory.semantic_contracts import SemanticCoverageV1, SemanticFindingV1, SemanticSubjectV1
+from getzilla_factory.semantic_contracts import (
+    MAX_ITEMS,
+    SemanticCoverageV1,
+    SemanticFindingV1,
+    SemanticSubjectV1,
+)
 from .test_semantic_contracts import coverage, finding, subject, validator
 
 
@@ -154,6 +159,32 @@ class SemanticAdjudicationTests(unittest.TestCase):
         bad = parsed_coverage(root, validator=validator(validator_id="writer-1"))
         with self.assertRaisesRegex(ContractError, "validator_is_original_writer"):
             adjudicate(root, (), (bad,))
+
+    def test_findings_stop_consuming_at_first_item_beyond_limit(self):
+        root = parsed_subject()
+        consumed = {"n": 0}
+
+        def findings():
+            for index in range(MAX_ITEMS + 4):
+                consumed["n"] += 1
+                yield parsed_finding(root, finding_id=f"finding-{index}")
+
+        with self.assertRaisesRegex(ContractError, "semantic_items_exceeded"):
+            adjudicate(root, findings(), (parsed_coverage(root),))
+        self.assertEqual(consumed["n"], MAX_ITEMS + 1)
+
+    def test_coverages_stop_consuming_at_first_item_beyond_limit(self):
+        root = parsed_subject()
+        consumed = {"n": 0}
+
+        def coverages():
+            for index in range(MAX_ITEMS + 4):
+                consumed["n"] += 1
+                yield parsed_coverage(root)
+
+        with self.assertRaisesRegex(ContractError, "semantic_items_exceeded"):
+            adjudicate(root, (), coverages())
+        self.assertEqual(consumed["n"], MAX_ITEMS + 1)
 
 
 if __name__ == "__main__":

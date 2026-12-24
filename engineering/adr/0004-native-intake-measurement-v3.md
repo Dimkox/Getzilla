@@ -1,0 +1,21 @@
+# ADR 0004 — quantitative native intake snapshot v3 (proposed)
+
+Status: Proposed data contract for T04 / GZDEV-263 / #160 Slice B. This change publishes an inert JSON Schema and its tests; it does not activate a reader, grant execution, publish native state, or qualify a measurement.
+
+## Decision
+
+The 26 November specification named snapshot v2, but current main already reserves that version for `supplemental_source` (T03). Preserve the historical v1 schema byte-for-byte, the v2 supplemental runtime contract and the existing spec `intake.version: 1` link/protocol. Use explicit snapshot **version 3** for measurement-bearing input; old readers refuse it. A v3 snapshot may also carry a separately validated supplemental source. New cross-reference and supplemental semantics are not implemented by this data-contract PR.
+
+`measurements` is a closed nonempty array. Each row has an ID, requirement and AC references, component, operation, scope, metric and statistic, target, conditions, and existing verification pointer. IDs are matched to current requirements, criteria and trusted source at runtime. Duplicate measurement IDs and missing or stale references must be reported by the existing readiness reducer, not guessed by a model.
+
+Supported metric dimensions are duration (`ms`, `seconds`, `hours`, `days`), count (`count`), size (`bytes`) and relative (`ratio`, `percent`); no implicit conversion between units. Statistics are explicitly named (`value`, `count`, `min`, `max`, `mean`, `p50`, `p90`, `p95`, `p99`). A target is a nonnegative canonical decimal **string**, no exponent, sign, leading zero, trailing fractional zero or whitespace, bounded to 16 integral / 15 fractional digits; parse with exact decimal arithmetic in the future reader, never binary floats. The comparator and supporting source ID are mandatory. Legacy v1 dimensionless facts, supported counts/days/hours/bytes and ordinal rules retain their existing interpretation. No SLO is assumed.
+
+References carry `id`, `version`, `sha256`. Environment and workload are mandatory; window and population are either versioned refs or explicit nonapplicability with nonblank source-backed reason and source ID. Quantiles require references for both. Relative targets keep immutable baseline reference, metric digest and condition digest; the target unit is ratio or percent, separate from the metric's dimension. Future comparison requires identical canonical metric and conditions (or explicitly versioned existing policy), not inferred significance. The verification pointer names a test or registered producer; a declaration is never execution evidence.
+
+## Runtime follow-up — not implemented here
+
+Define canonical v3 normalization with stable measurement identity and a separate `substantive-draft-v3` digest over all current measurement fields, source and references, retaining existing v1/v2 digest semantics. Canonical metric and condition digests use `measurement-metric-v1` and `measurement-conditions-v1`. Bind existing native publication/read/decision/trace to that selected version, not a second store or queue. Cross-reference checks, numeric semantic bounds, applicability validation and exact baseline resolution belong to the existing deterministic validator/readiness boundary. Once a trusted current cut contains a measurement obligation, omitting it (even alongside down-versioning to v1/v2) cannot qualify admission without a current authorized scope amendment through the existing decision protocol. Old readers must fail closed; historical cut readback remains version aware. Never transfer approval, manufacture a receipt or claim benchmark success from metadata. Maintain current gates, limits and owner authority.
+
+## Evidence and review
+
+This schema uses standard Draft 2020-12 JSON Schema for closed shape, conditional choices and dimension/unit matching; the existing smaller runtime validator is not expanded in this PR. Tests validate v3 wire structure, compatible dimensionless v1 and supplemental v2 behavior, old runtime refusal, mandatory fields, invalid units/booleans/noncanonical values, missing relative baseline, quantile applicability and absence of authority fields. Runtime crossrefs, trusted downgrade rejection, actual readiness, execution and live qualification remain explicitly pending independent review.

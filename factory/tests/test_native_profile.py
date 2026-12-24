@@ -17,7 +17,7 @@ TEMPLATE = ("Factory native writer v1. Implement only this bound DAG node within
 
 
 def source_data(root):
-    data = model_worker_profile_data(root, checks=[["python3", "-m", "unittest", "tests.other"], GREEN])
+    data = model_worker_profile_data(root, checks=[["python3", "-m", "unittest", "tests.test_other"], GREEN])
     data["selection"]["provider"]["model_id"] = MODEL
     data["selection"]["capability_policy"]["allowed_paths"] = ["src", "tests"]
     data["model"].update(
@@ -116,7 +116,7 @@ class NativeProfileTests(NativeProfileCase):
         self.assertFalse(self.destination.exists())
 
     def test_profile_keeps_the_exact_union_of_granted_node_checks(self):
-        other = ['python3', '-m', 'unittest', 'tests.other']
+        other = ['python3', '-m', 'unittest', 'tests.test_other']
         self.write_graph(graph(('retention', GREEN), ('report', other), ('later', GREEN)))
         source = self.install()
         original = launcher.load_worker_profile(source)
@@ -128,13 +128,23 @@ class NativeProfileTests(NativeProfileCase):
                          ('src/later.py', 'src/report.py', 'src/retention.py'))
 
     def test_profile_keeps_a_distinct_granted_red_command(self):
-        red = ['python3', '-m', 'unittest', 'tests.other']
+        red = ['python3', '-m', 'unittest', 'tests.test_other']
         value = graph(('retention', GREEN))
         value['tasks'][0]['red'] = red
         self.write_graph(value)
         self.install()
         loaded = launcher.load_worker_profile(self.destination)
         self.assertEqual(set(loaded.checks), {tuple(GREEN), tuple(red)})
+
+    def test_refuses_a_selected_noncanonical_changed_regression_module(self):
+        red = ["python3", "-m", "unittest", "tests.other.AnswerTests.test_value"]
+        value = graph(("retention", GREEN))
+        value["tasks"][0]["files"].append("tests/other.py")
+        value["tasks"][0]["red"] = red
+        data = source_data(self.root)
+        data["checks"].append(red)
+        self.write_graph(value)
+        self.refuse("native_profile_graph_invalid", data)
 
     def test_a_graph_that_the_writer_cannot_run_is_refused(self):
         other = GREEN[:-1] + ["tests.test_report"]

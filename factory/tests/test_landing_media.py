@@ -180,5 +180,29 @@ class PdfTextVersionTests(unittest.TestCase):
                 landing_media.extract_pdf_text(b"%PDF-1.7")
 
 
+class PdfWorkerAvailabilityTests(unittest.TestCase):
+    def test_missing_worker_is_domain_error_before_spawn(self):
+        from pathlib import Path
+        import tempfile
+        with tempfile.TemporaryDirectory() as directory:
+            missing = Path(directory) / "missing-worker.py"
+            for extractor, field in ((landing_media.extract_pdf_text, "PDF_WORKER"),
+                                     (landing_media.extract_pdf_pages, "PDF_PAGES_WORKER")):
+                with self.subTest(field=field), patch.object(landing_media, field, missing), patch.object(
+                    landing_media.subprocess, "Popen"
+                ) as spawn:
+                    with self.assertRaisesRegex(landing_media.LandingMediaError, "^pdf_decoder_unavailable$"):
+                        extractor(b"%PDF-1.7")
+                    spawn.assert_not_called()
+
+    def test_spawn_oserror_is_domain_error(self):
+        for extractor in (landing_media.extract_pdf_text, landing_media.extract_pdf_pages):
+            with self.subTest(extractor=extractor), patch.object(
+                landing_media.subprocess, "Popen", side_effect=OSError("unavailable")
+            ):
+                with self.assertRaisesRegex(landing_media.LandingMediaError, "^pdf_decoder_unavailable$"):
+                    extractor(b"%PDF-1.7")
+
+
 if __name__ == "__main__":
     unittest.main()

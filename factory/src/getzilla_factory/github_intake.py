@@ -10,6 +10,7 @@ from contextlib import closing
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, replace
 from datetime import datetime
+from itertools import zip_longest
 from pathlib import Path
 from threading import Event
 from typing import Any
@@ -329,6 +330,34 @@ class GitHubIssuePoller:
     def _label(self, projection: GitHubIssueProjection) -> _LabelEvent:
         return owner_label(self._pages(f"/{projection.number}/events"))
 
+    def _historical_snapshot(self, projection, owner_label, updated_at):
+        """Only skip an already verified old-base snapshot; never admit a task.
+
+        The current detail and owner event must match the pin. A label recheck
+        is still mandatory on every path that could deliver or update a pin.
+        """
+        if (not self.packet_only or not isinstance(self.packet_base, str)
+                or not re.fullmatch(r"[0-9a-f]{40}", self.packet_base)
+                or updated_at > owner_label.created_at):
+            return False
+        from .packet_scope import historical_pin
+        try:
+            with closing(_open_admission_state(self._state, readonly=True)) as db:
+                prior = db.execute(
+                    "SELECT event_id, labeled_at, digest, context FROM issue_admission WHERE repository=? AND number=?",
+                    (projection.repository, projection.number),
+                ).fetchone()
+            if not prior or prior[:3] != (owner_label.id, owner_label.created_at, projection.source_digest):
+                return False
+            saved = json.loads(prior[3])
+            if (not isinstance(saved, dict) or type(saved.get("packet_version")) is not int
+                    or saved["packet_version"] != 2):
+                return False
+            return historical_pin(saved, projection, self.packet_base)
+        except (OSError, sqlite3.Error, ValueError, TypeError, KeyError, RecursionError):
+            # Missing/legacy/corrupt pins retain the original checked path.
+            return False
+
     def _pin(self, projection, owner_label, updated_at, build_intake, prepare_context=None):
         key = (projection.repository, projection.number)
         with closing(_open_admission_state(self._state)) as db, db:
@@ -421,6 +450,27 @@ class GitHubIssuePoller:
                 projections[projection.number] = projection
         return projections, skipped
 
+    def _admission_order(self, projections):
+        """Share the bounded HTTP budget between fresh work and replay recovery.
+
+        Membership is only a scheduling hint: every item still needs both label
+        reads, exact issue detail, pin validation and the regular delivery path.
+        """
+        if not self.packet_only or len(projections) < 2:
+            yield from projections.values()
+            return
+        fresh, replay = [], []
+        with closing(_open_admission_state(self._state, readonly=True)) as db:
+            db.execute("BEGIN")
+            for projection in projections.values():
+                pinned = db.execute(
+                    "SELECT 1 FROM issue_admission WHERE repository=? AND number=?",
+                    (projection.repository, projection.number),
+                ).fetchone()
+                (replay if pinned else fresh).append(projection)
+        for pair in zip_longest(fresh, replay):
+            yield from (projection for projection in pair if projection is not None)
+
     def _submit(
         self,
         service: FactoryService,
@@ -433,7 +483,7 @@ class GitHubIssuePoller:
         complete_context: Callable[[Mapping[str, Any]], Mapping[str, Any]] | None = None,
     ) -> GitHubPollResult:
         submitted = 0
-        for projection in projections.values():
+        for projection in self._admission_order(projections):
             stage = "label"
             try:
                 owner_label = self._label(projection)
@@ -442,11 +492,15 @@ class GitHubIssuePoller:
                 if _project(self._repository, current) != projection:
                     raise IssueRejected("issue changed during scan")
                 updated_at = _github_time(current.get("updated_at"))
+                if self.packet_only:
+                    projection = replace(projection, owner_label=(owner_label.id, owner_label.created_at))
+                    if complete_context is not None and self._historical_snapshot(projection, owner_label, updated_at):
+                        skipped += 1
+                        self.progress = GitHubPollResult(submitted, skipped)
+                        continue
                 stage = "label_recheck"
                 if self._label(projection) != owner_label:
                     raise IssueRejected("factory label changed during scan")
-                if self.packet_only:
-                    projection = replace(projection, owner_label=(owner_label.id, owner_label.created_at))
 
                 def build_intake(context):
                     payload = dict(complete_context(context) if complete_context else prepare(projection))
