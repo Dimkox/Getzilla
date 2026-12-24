@@ -1961,3 +1961,7 @@
 2026-12-24T21:13:47Z hold 1 #1214 integrated-parent/roster/review-scope issues
 2026-12-24T21:16:19Z stage 0 7221c027 T08 persisted repair, absent candidate authority deny
 2026-12-24T21:16:19Z hold 1 #1193 read-only AC evidence, unknown usage no retry
+2026-12-24T21:20:25Z ready 0 PR#1208 d058038d read-only scope independent clean, CI pending
+2026-12-24T21:20:25Z stage 0 855ead3c T10 exact integrated parent writer start PG/Git
+2026-12-24T21:20:25Z stage 0 f22e36dc T10 native active roster usage/report PG37
+2026-12-24T21:20:25Z stage 0 c73beb8e T07 fixed package observer; bwrap unqualified
