@@ -447,10 +447,8 @@ class PostgresFactoryTests(unittest.TestCase):
             graph = artifacts.compile_task_graph(checkout, root.change_id, bundle, route)
             artifacts.workflow_paths(checkout, root.change_id)['graph'].write_bytes(artifacts.canonical_json(graph))
 
-            from getzilla.workflow_factory_port import NativeWorkflowPort
             store = PostgresFactoryStore(self.runtime_url, workflow_root=checkout,
-                                         workflow_repository=root.repository_id, workflow_product_root=root_id,
-                                         native_workflow_port=NativeWorkflowPort(checkout))
+                                         workflow_repository=root.repository_id, workflow_product_root=root_id)
             service = FactoryService(store)
             plan = store.workflow_intake_bindings(owner=WORKER.actor_id)
             from getzilla_factory.workflow import WorkflowRejected

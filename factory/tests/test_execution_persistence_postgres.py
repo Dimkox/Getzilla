@@ -78,11 +78,6 @@ from factory.tests.postgres_fixture_reset import reset_fixture_tables
 from factory.tests.recovery_fixtures import recovery_candidate_for_run
 
 
-def _native_port(root):
-    from getzilla.workflow_factory_port import NativeWorkflowPort
-    return NativeWorkflowPort(root)
-
-
 def _pre_revision_is_killed(cursor, repositories):
     """Historical claim consumer, only for constructing pre-026 fixture rows."""
     scopes = ['global', *(f'repository:{item}' for item in repositories)]
@@ -705,7 +700,7 @@ class ExecutionPersistencePostgresTests(unittest.TestCase):
         self.assertIsNone(self.service.claim(owner=WORKER.actor_id, role=RunRole.WRITER,
             repositories=('owner/repository',), lease_seconds=60, actor=WORKER, now=NOW))
         boundary = NativeWorkflowBoundary(fixture.root, 'owner/repository',
-            verify_authority=self.store._verify_m0_authority, native_port=_native_port(fixture.root))
+            verify_authority=self.store._verify_m0_authority)
         self.store.workflow_boundary = boundary
         # Database locks and actual SKIP LOCKED claim run here, rather than a
         # second in-memory queue or a fixture-written accepted result.
@@ -789,7 +784,7 @@ class ExecutionPersistencePostgresTests(unittest.TestCase):
                 """A new store, boundary and service, as after a restart of the process."""
                 return FactoryService(PostgresFactoryStore(
                     self.runtime_url, workflow_root=host.root, workflow_repository='owner/repository',
-                    workflow_product_root=root, native_workflow_port=_native_port(host.root)), execution_registry=trusted_registry(selection))
+                    workflow_product_root=root), execution_registry=trusted_registry(selection))
 
             def step():
                 return FactoryWorker(factory(), actor=worker, repository='owner/repository', role=RunRole.WRITER,
@@ -944,7 +939,7 @@ class ExecutionPersistencePostgresTests(unittest.TestCase):
         fixture.route['session_id'] = WORKER.actor_id
         (fixture.root / '.getzilla/runtime/active-route.json').write_text(json.dumps(fixture.route))
         boundary = NativeWorkflowBoundary(fixture.root, 'owner/repository',
-            verify_authority=self.store._verify_m0_authority, native_port=_native_port(fixture.root))
+            verify_authority=self.store._verify_m0_authority)
         self.store.workflow_boundary = boundary
         descriptors = {node['source_id']: node for node in boundary.describe()['nodes']}
         tasks = {}
@@ -1177,7 +1172,7 @@ class ExecutionPersistencePostgresTests(unittest.TestCase):
         def start(dispatch, *, max_steps=1):
             store = self.runtime_store()
             store.workflow_boundary = NativeWorkflowBoundary(
-                fixture.root, "owner/repository", verify_authority=store._verify_m0_authority, native_port=_native_port(fixture.root),
+                fixture.root, "owner/repository", verify_authority=store._verify_m0_authority,
             )
             service = FactoryService(
                 store, execution_registry=trusted_registry(selection),

@@ -57,8 +57,7 @@ def _publish_product(args, native, publish):
     )["publication"]
 
 
-def main(argv: list[str] | None = None, *, worker_process=None, native_product=None,
-         native_workflow_port_factory=None) -> int:
+def main(argv: list[str] | None = None, *, worker_process=None, native_product=None) -> int:
     parser = argparse.ArgumentParser(prog="getzilla-factory")
     parser.add_argument("--socket", default="/run/getzilla-factory/control.sock")
     parser.add_argument("--token-file")
@@ -181,8 +180,7 @@ def main(argv: list[str] | None = None, *, worker_process=None, native_product=N
             # The regular worker: composed from the environment under operator custody, or refused.
             from .launcher import LauncherError, worker_from_environment
             try:
-                worker_process = worker_from_environment(**({"native_workflow_port_factory": native_workflow_port_factory}
-                    if native_workflow_port_factory is not None else {}))
+                worker_process = worker_from_environment()
             except (LauncherError, SettingsError) as exc:
                 parser.error(f"run-worker requires trusted worker composition from the environment: {exc}")
         if not isinstance(worker_process, WorkerProcess):

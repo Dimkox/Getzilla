@@ -7,6 +7,7 @@ commit. Imported status and model output are never accepted result evidence.
 """
 from dataclasses import dataclass
 from contextlib import contextmanager
+from threading import Lock
 from collections.abc import Callable, Mapping
 from uuid import UUID, NAMESPACE_URL, uuid5
 
@@ -15,6 +16,25 @@ from .contracts import HEX64, TaskIntakeV1, canonical_digest
 
 class WorkflowRejected(ValueError):
     pass
+
+
+_native_port_factory = None
+_native_port_lock = Lock()
+
+
+def configure_native_workflow_port(factory):
+    """Seal the native runtime provider at trusted host startup.
+
+    There is no request/config/module-name loader. The standalone packet
+    worker does not need this provider; a native graph refuses without it.
+    """
+    global _native_port_factory
+    if not callable(factory):
+        raise WorkflowRejected('native-runtime-unavailable')
+    with _native_port_lock:
+        if _native_port_factory is not None and _native_port_factory is not factory:
+            raise WorkflowRejected('native-runtime-already-configured')
+        _native_port_factory = factory
 
 
 def is_root_workflow_source(source_id):
@@ -271,6 +291,8 @@ class NativeWorkflowBoundary(WorkflowBoundary):
     def __init__(self, root, repository_id, *, verify_authority, product_root=None, native_port=None):
         from pathlib import Path
         self.root = Path(root).resolve(strict=True)
+        if native_port is None and _native_port_factory is not None:
+            native_port = _native_port_factory(self.root)
         if (native_port is None or getattr(native_port, 'root', None) != self.root
                 or not all(callable(getattr(native_port, name, None)) for name in ('locked', 'read', 'owner'))):
             raise WorkflowRejected('native-runtime-unavailable')

@@ -149,9 +149,17 @@ class NativeBoundaryTests(unittest.TestCase):
                                                native_port=NativeWorkflowPort(self.root))
 
     def test_native_boundary_requires_explicit_host_port(self):
+        from unittest.mock import patch
         from getzilla_factory.workflow import NativeWorkflowBoundary
-        with self.assertRaisesRegex(WorkflowRejected, "native-runtime-unavailable"):
-            NativeWorkflowBoundary(self.root, 'owner/repository', verify_authority=lambda c, i: True)
+
+        with patch("getzilla_factory.workflow._native_port_factory", None):
+            with self.assertRaisesRegex(WorkflowRejected, "native-runtime-unavailable"):
+                NativeWorkflowBoundary(self.root, 'owner/repository', verify_authority=lambda c, i: True)
+
+    def test_host_port_registration_cannot_be_replaced(self):
+        from getzilla_factory.workflow import configure_native_workflow_port
+        with self.assertRaisesRegex(WorkflowRejected, "native-runtime-already-configured"):
+            configure_native_workflow_port(lambda root: None)
 
     def test_native_boundary_refuses_port_of_other_root(self):
         from getzilla_factory.workflow import NativeWorkflowBoundary

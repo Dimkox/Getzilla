@@ -200,17 +200,16 @@ class NativeWorkerTests(NativeProfileCase):
 
     def test_only_the_lab_database_serves_the_native_profile(self):
         from getzilla_factory.store import AuthorityError
-        from getzilla.workflow_factory_port import NativeWorkflowPort
 
         source = self.install()
         settings = SimpleNamespace(database_url="postgresql://unused", worker_repository="owner/repository")
         with patch("getzilla_factory.store.PostgresFactoryStore") as store, patch.dict(os.environ, {}, clear=True):
             fence = store.return_value.require_claw_lab_database
-            launcher._worker_store(settings, launcher.load_worker_profile(source), self.root, NativeWorkflowPort)
+            launcher._worker_store(settings, launcher.load_worker_profile(source), self.root)
             fence.assert_not_called()
             fence.side_effect = AuthorityError("another database")
             with self.assertRaises(AuthorityError):
-                launcher._worker_store(settings, launcher.load_worker_profile(self.destination), self.root, NativeWorkflowPort)
+                launcher._worker_store(settings, launcher.load_worker_profile(self.destination), self.root)
 
 
 if __name__ == "__main__":

@@ -94,12 +94,14 @@ class NativeProduct(NativeWorkflowPort):
 def main(argv=None):
     from getzilla_factory.cli import main as factory_main
 
+    from getzilla_factory.workflow import configure_native_workflow_port
+
+    configure_native_workflow_port(NativeWorkflowPort)
     args = sys.argv[1:] if argv is None else argv
     if args == ["serve-native"]:
         from getzilla_factory.server import main as serve
-        return serve(native_workflow_port_factory=NativeWorkflowPort)
-    return factory_main(args, native_product=NativeProduct(ROOT),
-                        native_workflow_port_factory=NativeWorkflowPort)
+        return serve()
+    return factory_main(args, native_product=NativeProduct(ROOT))
 
 
 if __name__ == "__main__":

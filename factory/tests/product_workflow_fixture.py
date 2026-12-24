@@ -22,6 +22,9 @@ class ProductHost:
     def __init__(self, root):
         from getzilla import state
         from getzilla.util import git_head
+        from getzilla.workflow_factory_port import NativeWorkflowPort
+        from getzilla_factory.workflow import configure_native_workflow_port
+        configure_native_workflow_port(NativeWorkflowPort)
         from tests.test_intake_publication import PublicationTests
 
         self.root = root

@@ -1728,7 +1728,7 @@ class WorkerEnvironmentTests(TemporaryRoot):
                 patch("getzilla_factory.store.PostgresFactoryStore"), \
                 patch("getzilla_factory.store.PostgresArtifactAttestationStore", return_value=attestor), \
                 patch("getzilla_factory.server._runtime_readiness", return_value={"session_user": "runtime-session"}):
-            yield launcher.worker_from_environment(native_workflow_port_factory=lambda root: Mock(root=Path(root))), socket_path, lock_path
+            yield launcher.worker_from_environment(), socket_path, lock_path
 
     def test_the_composed_model_worker_keeps_the_lock_before_reading_the_journal(self):
         import fcntl
@@ -1826,7 +1826,7 @@ class WorkerEnvironmentTests(TemporaryRoot):
                 patch("getzilla_factory.store.PostgresArtifactAttestationStore", return_value=attestor), \
                 patch("getzilla_factory.server._runtime_readiness",
                       return_value={"session_user": "runtime-session"}):
-            worker_from_environment(native_workflow_port_factory=lambda root: Mock(root=Path(root)))
+            worker_from_environment()
         # The composition holds exactly one writer instance of the early refusal check; the run of
         # the packet below builds its own writer through the port factory instead of calling it.
         self.assertEqual(len(made), 1)
