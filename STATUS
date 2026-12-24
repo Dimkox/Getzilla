@@ -1957,3 +1957,5 @@
 2026-12-24T21:11:42Z hold 1 PR#1214 actual roster+integrated-parent dispatch defects
 2026-12-24T21:11:42Z stage 0 42cf18bd T07-to-T09 PG/Git proof; simulated outbound
 2026-12-24T21:11:42Z stage 0 89aca403 T14 independent cleanup readback proposal
+2026-12-24T21:13:47Z review 0 PR#1208 d058038d4def84fe4360f9341f8574ee341277fd
+2026-12-24T21:13:47Z hold 1 #1214 integrated-parent/roster/review-scope issues
