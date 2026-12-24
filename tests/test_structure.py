@@ -255,6 +255,7 @@ class StructureTests(unittest.TestCase):
             ".getzilla/getzilla/workflow_artifacts.py",
             "schemas/workflow-source-v1.schema.json",
             "schemas/workflow-task-graph-v1.schema.json",
+            "schemas/workflow-task-graph-v2.schema.json",
             "schemas/workflow-convergence-report-v1.schema.json",
             "factory/src/getzilla_factory/semantic_contracts.py",
             "factory/src/getzilla_factory/semantic_adjudication.py",
