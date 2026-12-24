@@ -1600,3 +1600,5 @@
 2026-12-24T05:30:00Z ci 0 PR#1179 Linux Windows live-acceptance PASS; Jira265/12761
 2026-12-24T05:31:00Z coordinate 0 #418 Grok real native two-node DAG worker A→B, fixed upstream
 2026-12-24T05:33:00Z verify 0 PR#6 native→unix proxy→rotator exact 4 scenarios PASS; Jira265/12761
+2026-12-24T05:34:00Z verify gap #154 T07 runner has no live caller/check provider; Jira266/12762
+2026-12-24T05:35:00Z verify gap #565 T09 publisher packet-only; native output path missing; Jira268/12763
