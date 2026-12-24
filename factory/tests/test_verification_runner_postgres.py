@@ -7,6 +7,10 @@ refused before anything is written, so the semantic tables stay empty.
 """
 
 import os
+import subprocess
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from unittest.mock import patch
 import unittest
 import uuid
 from dataclasses import replace
@@ -38,7 +42,11 @@ from getzilla_factory.verification_runner import (
     VerificationRunner,
     VerificationStaleError,
 )
-from getzilla_factory.workspace import WorkspaceSnapshotV1
+from getzilla_factory.workspace import WorkspaceSnapshotV1, TrustedGitBroker, TrustedWorkspaceBroker, WorkspaceHandle, WorkspacePolicy
+from getzilla_factory.launcher import anchor_result
+from getzilla_factory import native_verification_host as host
+from getzilla_factory.native_verification import NativeProbeBinding, NativeBehaviorProbe
+from getzilla_factory.contracts import ContractError
 
 DATABASE_URL = os.environ.get("FACTORY_TEST_DATABASE_URL")
 
@@ -206,7 +214,7 @@ class VerificationRunnerPostgresTests(unittest.TestCase):
         self.store = PostgresFactoryStore(self.runtime_url)
         self.service = FactoryService(self.store)
 
-    def finalized_writer_result(self, source):
+    def finalized_writer_result(self, source, repo=None, base=None):
         """Intake one task and run the writer to a finalized, verified-ready result."""
         import psycopg
 
@@ -221,7 +229,7 @@ class VerificationRunnerPostgresTests(unittest.TestCase):
                     uuid.uuid4(),
                     now,
                     "adaptive-trust-ci/verified@06ecf1c875bc",
-                    "3" * 40,
+                    base or "3" * 40,
                     "external-trust-ci-api",
                     canonical_digest({"fixture": source}),
                     "owner/repository",
@@ -233,6 +241,11 @@ class VerificationRunnerPostgresTests(unittest.TestCase):
         payload["repository_id"] = "owner/repository"
         payload["source_id"] = source
         payload["m0_authority"]["observed_at"] = now.isoformat()
+        if base:
+            payload["exact_base_sha"] = base
+            for key in ("architecture", "governance"):
+                payload[key].update(exact_base_sha=base, exact_head_sha=base)
+            payload["m0_authority"]["exact_head_sha"] = base
         task = self.service.intake(payload, actor=OPERATOR, now=now).task
         packet = valid_packet()
         packet["provider"]["capabilities"] = ["structured_output", "usage"]
@@ -304,8 +317,15 @@ class VerificationRunnerPostgresTests(unittest.TestCase):
                 actor=WORKER,
                 idempotency_key=str(index) * 64,
             )
+        snapshot_broker = TrustedSnapshotBroker()
+        if repo:
+            workspace = TrustedWorkspaceBroker()
+            workspace.register(WorkspaceHandle(execution.lease.task_id, execution.lease.run_id,
+                                              execution.workspace_handle),
+                               WorkspacePolicy(("answer.py",), ("read", "write"), (), ()), repo)
+            snapshot_broker = TrustedGitBroker(workspace)
         result = FactoryService(
-            self.store, snapshot_broker=TrustedSnapshotBroker()
+            self.store, snapshot_broker=snapshot_broker
         ).finalize_execution(
             execution.lease,
             packet_digest=execution.packet_digest,
@@ -413,6 +433,70 @@ class VerificationRunnerPostgresTests(unittest.TestCase):
             inputs=inputs,
             coordinator_actor=coordinator_actor,
         )
+
+    def _qualified_host_fixture(self, expected, decision):
+        # Real Git commits and role-separated PG. Source plan and subprocess
+        # confinement are synthetic fixture custody, not a live qualification.
+        temp = TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        root = Path(temp.name).resolve()
+        repo, scratch = root / "repo", root / "scratch"
+        repo.mkdir()
+        scratch.mkdir()
+
+        def git(*args):
+            return subprocess.check_output(("git", "-C", str(repo), *args), text=True).strip()
+
+        git("init", "-q")
+        git("config", "user.name", "fixture")
+        git("config", "user.email", "fixture@example.invalid")
+        for value in (0, 41):
+            (repo / "answer.py").write_text(f"def answer():\n    return {value}\n")
+            git("add", "answer.py")
+            git("commit", "-qm", "fixture")
+            if value == 0:
+                base = git("rev-parse", "HEAD")
+        task, result = self.finalized_writer_result("t07-qualified-fixture", repo, base)
+        self.assertEqual(result.exact_head_sha, git("rev-parse", "HEAD"))
+        anchor_result(repo, result.task_id, result.run_id, result.exact_head_sha)
+        fixture = self.verification_fixture(task, result)
+        keys = (("acceptance_criterion", "AC-001"), ("acceptance_criterion", "AC-002"),
+                ("forbidden_outcome", "FORBID-001"), ("invariant", "INV-001"))
+        source = {f"{kind}:{name}": {"id": name, "statement": "synthetic expectation " + expected}
+                  for kind, name in keys}
+        plan = tuple(NativeProbeBinding(RequirementRefV1(kind, name), canonical_digest(source[f"{kind}:{name}"]),
+                                       NativeBehaviorProbe(name, "answer", "answer", "[]", expected))
+                     for kind, name in keys)
+        qualified = {"repository_id": task.repository_id, "task_id": task.task_id,
+                     "result_digest": result.workspace_result_digest, "head_sha": result.exact_head_sha,
+                     "input_head_sha": base, "bindings": plan, "risk_level": "low", "diff_limit": 100}
+
+        class TestProcessOnly:
+            def command(self, spec):
+                return ()
+
+        validator = Actor("t07-verifier", "validator", frozenset({"semantic:validate"}),
+                          frozenset({task.repository_id}))
+        adjudicator = Actor("t07-adjudicator", "adjudicator", frozenset({"semantic:adjudicate"}),
+                            frozenset({task.repository_id}))
+        host._check_role_ports(fixture.service)
+        with patch.object(host, "_read_qualification", return_value=qualified), patch.object(
+            self.store, "workflow_semantic_requirements", return_value=source
+        ), patch("getzilla_factory.native_verification.BubblewrapConfine", TestProcessOnly):
+            verdict = host.verify_qualified_native_result(fixture.service, result, repo, scratch, None, "a" * 64,
+                actor=fixture.coordinator_actor, validator_actor=validator, adjudicator_actor=adjudicator, enabled=True)
+        self.assertEqual(verdict.decision, decision)
+        self.assertEqual(fixture.service.get_semantic_verdict(task.task_id, verdict.subject_digest,
+                         actor=fixture.coordinator_actor)["verdict"], verdict.to_dict())
+        fixture.service.semantic_validator_store = fixture.service.semantic_store
+        with self.assertRaisesRegex(ContractError, "native_verification_role_ports_invalid"):
+            host._check_role_ports(fixture.service)
+
+    def test_qualified_host_wrong_independent_expectation_is_repair(self):
+        self._qualified_host_fixture("42", "repair")
+
+    def test_qualified_host_matching_independent_expectation_passes_fixture(self):
+        self._qualified_host_fixture("41", "pass")
 
     def test_verified_candidate_publishes_verdict_readable_from_store(self):
         task, result = self.finalized_writer_result("t07-runner-e2e")
