@@ -1012,14 +1012,30 @@ class ExecutionPersistencePostgresTests(unittest.TestCase):
         coordinator_store = PostgresSemanticCoordinatorStore(self.parent_coordinator_url)
         coordinator = Actor('semantic-coordinator', 'operator',
             frozenset({'semantic:publish', 'semantic:read'}), frozenset({'owner/repository'}))
-        published = FactoryService(self.store, semantic_store=coordinator_store).publish_semantic_subject(
-            task_a.task_id, result.workspace_result_digest,
-            {'schema_version': 1, 'workspace_result_digest': result.workspace_result_digest,
-             'requirements': [{'kind': 'acceptance_criterion', 'requirement_id': 'AC-001'}],
-             'holdout_evidence_digest': canonical_digest({'parent-e2e': 'holdout'}),
-             'review_evidence_digest': canonical_digest({'parent-e2e': 'review'}),
-             'original_writer_context_digest': 'd' * 64, 'risk_level': 'high', 'diff_limit': 100},
-            actor=coordinator, idempotency_key=canonical_digest({'parent-e2e': 'subject'}))
+        from getzilla_factory.execution_contracts import ExecutionContractError
+
+        semantic_service = FactoryService(self.store, semantic_store=coordinator_store)
+        inputs = {'schema_version': 1, 'workspace_result_digest': result.workspace_result_digest,
+                  'requirements': [{'kind': 'acceptance_criterion', 'requirement_id': 'AC-001'}],
+                  'holdout_evidence_digest': canonical_digest({'parent-e2e': 'holdout'}),
+                  'review_evidence_digest': canonical_digest({'parent-e2e': 'review'}),
+                  'original_writer_context_digest': 'd' * 64, 'risk_level': 'high', 'diff_limit': 100}
+        # NativeBoundaryTests explicitly binds AC-001, INV-001 and FORBID-001.
+        # The old AC-only publication must fail before any durable publication.
+        subject_key = canonical_digest({'parent-e2e': 'subject'})
+        with self.assertRaisesRegex(ExecutionContractError, 'semantic_native_requirement_set_mismatch'):
+            semantic_service.publish_semantic_subject(
+                task_a.task_id, result.workspace_result_digest, inputs,
+                actor=coordinator, idempotency_key=subject_key)
+        inputs['requirements'].extend([
+            {'kind': 'forbidden_outcome', 'requirement_id': 'FORBID-001'},
+            {'kind': 'invariant', 'requirement_id': 'INV-001'},
+        ])
+        published = semantic_service.publish_semantic_subject(
+            task_a.task_id, result.workspace_result_digest, inputs,
+            actor=coordinator, idempotency_key=subject_key)
+        self.assertEqual({requirement.requirement_id for requirement in published.subject.requirements},
+                         {'AC-001', 'INV-001', 'FORBID-001'})
         validator = ValidatorIdentityV1.from_dict(
             {'validator_id': 'validator-parent-e2e', 'role': 'semantic_validator',
              'capabilities': ['repository_read', 'semantic_validate'],
