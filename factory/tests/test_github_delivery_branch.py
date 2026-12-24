@@ -77,7 +77,7 @@ class BranchDeliveryTests(unittest.TestCase):
             self.delivery.advance(self.value, authority=self.authority)
         self.assertEqual(self.transport.pushed, 0)
 
- 
+
 @unittest.skipUnless(sys.platform == "linux", "native pinned Git transport is Linux-hosted")
 class BranchGitTransportTests(unittest.TestCase):
     def setUp(self):
