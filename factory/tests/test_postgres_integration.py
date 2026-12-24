@@ -316,6 +316,74 @@ class PostgresFactoryTests(unittest.TestCase):
         self.store = self.runtime_store()
         self.service = FactoryService(self.store)
 
+    def test_github_delivery_concurrent_reservations_and_restarted_readback(self):
+        from concurrent.futures import ThreadPoolExecutor
+        from threading import Barrier
+        from getzilla_factory.github_delivery import (DeliveryError, DeliverySubject, PostgresDeliveryJournal, ProposalObservation)
+        from getzilla_factory.models import Actor
+        from getzilla_factory.store import StoreError
+        import uuid
+
+        value = DeliverySubject("Dimkox/Getzilla", str(uuid.uuid4()), str(uuid.uuid4()), 2,
+            "1" * 64, "2" * 64, "3" * 64, "a" * 40, "b" * 40, "main")
+        actor = Actor("delivery-test", "operator", frozenset({"semantic:read"}),
+            frozenset({value.repository_id}))
+        key, request = value.operation_key, value.request()
+        barrier = Barrier(2)
+
+        def reserve():
+            journal = PostgresDeliveryJournal(self.runtime_store(), actor)
+            barrier.wait(timeout=5)
+            return journal.prepare(key, request)
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            outcomes = list(pool.map(lambda _: reserve(), range(2)))
+        self.assertEqual(sorted(outcomes), [False, True])
+        journal = PostgresDeliveryJournal(self.runtime_store(), actor)
+        pr = ProposalObservation(42, value.repository_id, value.base_ref, value.base_sha,
+            value.head_ref, value.head_sha, key, "OPEN", True)
+        journal.complete(key, request, pr)
+        journal.complete(key, request, pr)
+        with self.assertRaises(DeliveryError):
+            journal.complete(key, request, replace(pr, head_sha="c" * 40))
+        with self.assertRaises(StoreError):
+            journal.complete(key, request, replace(pr, number=43))
+        with self.runtime_store()._transaction() as cursor:
+            cursor.execute("SELECT action, result FROM factory.command_results WHERE correlation_id=%s ORDER BY action", (key,))
+            rows = cursor.fetchall()
+        self.assertEqual(len(rows), 2)
+        self.assertEqual({action for action, _ in rows},
+            {"github.delivery.prepare/v1", "github.delivery.observed/v1"})
+
+    def test_github_delivery_branch_and_proposal_have_distinct_immutable_effects(self):
+        from getzilla_factory.github_delivery import (BranchObservation, DeliveryError, DeliverySubject, PostgresDeliveryJournal, ProposalObservation)
+        from getzilla_factory.models import Actor
+        import uuid
+
+        value = DeliverySubject("Dimkox/Getzilla", str(uuid.uuid4()), str(uuid.uuid4()), 2,
+            "1" * 64, "2" * 64, "3" * 64, "a" * 40, "b" * 40, "main")
+        actor = Actor("delivery-test", "operator", frozenset({"semantic:read"}),
+            frozenset({value.repository_id}))
+        journal = PostgresDeliveryJournal(self.runtime_store(), actor)
+        branch_key, branch_request = value.branch_operation_key, value.branch_request()
+        self.assertNotEqual(branch_key, value.operation_key)
+        self.assertTrue(journal.prepare(branch_key, branch_request))
+        ref = BranchObservation(value.repository_id, value.base_ref, value.base_sha, value.head_ref, value.head_sha)
+        journal.complete(branch_key, branch_request, ref)
+        journal.complete(branch_key, branch_request, ref)
+        self.assertFalse(journal.prepare(branch_key, branch_request))
+        with self.assertRaises(DeliveryError):
+            journal.complete(branch_key, branch_request, replace(ref, head_sha="c" * 40))
+        self.assertTrue(journal.prepare(value.operation_key, value.request()))
+        pr = ProposalObservation(42, value.repository_id, value.base_ref, value.base_sha,
+            value.head_ref, value.head_sha, value.operation_key, "OPEN", True)
+        journal.complete(value.operation_key, value.request(), pr)
+        with self.runtime_store()._transaction() as cursor:
+            cursor.execute("SELECT correlation_id, result->>'state' FROM factory.command_results WHERE correlation_id IN (%s,%s)", (branch_key, value.operation_key))
+            rows = set(cursor.fetchall())
+        self.assertEqual(rows, {(branch_key, "prepared"), (branch_key, "branch_observed"),
+            (value.operation_key, "prepared"), (value.operation_key, "proposal_observed")})
+
     def test_t03_pdf_bootstrap_checks_bytes_and_consumes_only_committed_root(self):
         from hashlib import sha256
         from io import BytesIO
