@@ -265,11 +265,14 @@ class LocalModelWriter:
     def __init__(self, *, repository: Path, runtime: Path, model: ModelPort, proxy_socket: Path,
                  checks: tuple[tuple[str, ...], ...], confine: WriterConfine,
                  proxy_lock: ModelProxyLock | None = None,
-                 sandbox_ro_paths: tuple[Path, ...] = ()):
+                 sandbox_ro_paths: tuple[Path, ...] = (), closed_files_only: bool = False):
         if confine is None:
             # The boundary of the writer is the acceptance condition of T06: a provider with a model
             # never runs without it, and isolation stays off by default.
             raise ModelWriterError("model_writer_requires_boundary")
+        native_command = model.command(proxy_socket.resolve()) if closed_files_only else None
+        if native_command is not None and _files_marker(native_command) is None:
+            raise ModelWriterError("native_writer_files_marker_required")
         self._proxy_lock = proxy_lock if proxy_lock is not None else ModelProxyLock(proxy_socket)
         socket_path = self._proxy_lock.socket_path
         if socket_path != proxy_socket.resolve():
@@ -306,10 +309,12 @@ class LocalModelWriter:
             if canonical not in mounts:
                 mounts.append(canonical)
         ro_paths = tuple(sorted(mounts, key=str))
-        command = model.command(socket_path)
+        command = native_command if native_command is not None else model.command(socket_path)
         # A custom adapter may carry the files placeholder too: the composition refuses a
         # misplaced one before any run can start.
         self._files_index = _files_marker(command)
+        if closed_files_only and self._files_index is None:
+            raise ModelWriterError("native_writer_files_marker_required")
         packet_only = model.identity.client_id == CLIENT
         if packet_only:
             text = Path(__file__).with_name("packet_client.py").read_bytes()
@@ -325,12 +330,13 @@ class LocalModelWriter:
         self.proxy_socket = socket_path
         self._writer = LocalWriter(
             repository, runtime, command, (("/usr/bin/false",),) if packet_only else checks,
-            confine=_ProxySocketConfine(confine, socket_path, ro_paths, packet_only=packet_only),
+            confine=_ProxySocketConfine(confine, socket_path, ro_paths, packet_only=packet_only or closed_files_only),
             # The proof of the run keeps the client, the model, the tooling and the operating
             # system: the client command and the checks are hashed beside them, and the OS is
             # added here.
             identity_extra={"model_client": model.identity.to_dict(),
-                            "runtime_os": f"{platform.system()}/{platform.release()}/{platform.machine()}"},
+                            "runtime_os": f"{platform.system()}/{platform.release()}/{platform.machine()}",
+                            **({"closed_files_only": True} if closed_files_only else {})},
         )
 
     @property
@@ -368,7 +374,7 @@ class LocalModelWriter:
 
 def local_model_writer(*, repository: Path, runtime: Path, checks: tuple[tuple[str, ...], ...],
                        model: ModelWriterProfile, confine: WriterConfine,
-                       proxy_lock: ModelProxyLock | None = None) -> LocalModelWriter:
+                       proxy_lock: ModelProxyLock | None = None, closed_files_only: bool = False) -> LocalModelWriter:
     """Compose the model writer of one operator profile behind the default adapter."""
     if not isinstance(model, ModelWriterProfile):
         raise ModelWriterError("model_writer_profile_invalid")
@@ -378,5 +384,5 @@ def local_model_writer(*, repository: Path, runtime: Path, checks: tuple[tuple[s
     return LocalModelWriter(
         repository=repository, runtime=runtime, model=client, proxy_socket=model.proxy_socket,
         checks=checks, confine=confine, proxy_lock=proxy_lock,
-        sandbox_ro_paths=model.sandbox_ro_paths,
+        sandbox_ro_paths=model.sandbox_ro_paths, closed_files_only=closed_files_only,
     )
