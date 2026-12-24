@@ -1622,3 +1622,6 @@
 2026-12-24T06:50:00Z verify 0 PR#1158 shared-account opt-in RED3 GREEN66 FIT pass; Jira265/12781
 2026-12-24T06:50:00Z review 0 PR#1158 35ec32611f7aa938b4380babcd8ea6c460fd847d
 2026-12-24T07:00:06Z intake 0 #1171 submitted7 skipped7 rate_limited retry07:55:13; Jira258/12782
+2026-12-24T07:02:00Z ci 0 PR#1158 35ec3261 Linux/Windows PASS; review pending; Jira258/12783
+2026-12-24T07:02:00Z ci fail PR#1167 exact b619a0ef osv:crates.io SSL handshake timeout; Jira258/12783
+2026-12-24T07:02:00Z check 0 #563 10 reviewed exact PRs green; owner decision inventory Jira258/12783
