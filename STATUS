@@ -1645,3 +1645,5 @@
 2026-12-24T09:09:48Z intake 0 #1171 replay7 skipped7 rate_limited; Jira258/12809
 2026-12-24T09:28:00Z ci started PR#1158 email verified; reopened exact SHA run51555696720; Jira258/12809
 2026-12-24T09:30:00Z review_app 0 PR#1158 exact code review no findings; 2 threads resolved; Jira265/12810
+2026-12-24T10:00:00Z ci 0 PR#1158 exact Linux/Windows PASS run51555696720; Jira258/12811
+2026-12-24T10:00:00Z review_active 0 PR#1158 native reviewer exact final recheck; Jira258/12811
