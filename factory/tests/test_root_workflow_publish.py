@@ -61,3 +61,418 @@ class RootWorkflowPublicationTests(unittest.TestCase):
         self.assertEqual([item.m0_authority.expires_at for _, item in records],
                          [(self.now + timedelta(hours=2))] * 2)
         self.assertEqual([item.policy_digest for _, item in records], [self.root.policy_digest] * 2)
+
+
+class FirstSuccessorRebindTests(RootWorkflowPublicationTests):
+    def setUp(self):
+        super().setUp()
+        self.previous = build_root_workflow_intakes(
+            self.root, self.root_id, self.plan, self.proof, now=self.now)[1][1]
+        self.merge = "9" * 40
+        self.node = dict(self.plan["nodes"][1], exact_head_sha=self.merge, source_digest="f" * 64)
+        self.handoffs = {
+            "architecture": dict(self.previous.to_dict()["architecture"], exact_base_sha=self.merge,
+                                 exact_head_sha=self.merge, architecture_evidence_digest="8" * 64),
+            "governance": dict(self.previous.to_dict()["governance"], exact_base_sha=self.merge,
+                               exact_head_sha=self.merge, governance_evidence_digest="7" * 64),
+            "m0_authority": dict(self.proof, exact_head_sha=self.merge),
+        }
+
+    def rebound(self, **overrides):
+        from getzilla_factory.workflow import build_rebound_workflow_intake
+        arguments = dict(node=self.node, handoffs=self.handoffs, remaining_seconds=100,
+                         operation_key="4" * 64, now=self.now)
+        arguments.update(overrides)
+        return build_rebound_workflow_intake(self.previous, self.root_id, **arguments)
+
+    def test_exact_unspent_successor_keeps_source_and_never_renews_budget(self):
+        result = self.rebound()
+        self.assertEqual(result.source_id, self.previous.source_id)
+        self.assertEqual(result.acceptance_ids, self.previous.acceptance_ids)
+        self.assertEqual(result.spec_digest, self.previous.spec_digest)
+        self.assertEqual(result.policy_digest, self.previous.policy_digest)
+        self.assertEqual(result.exact_base_sha, self.merge)
+        self.assertEqual(result.architecture.exact_head_sha, self.merge)
+        self.assertEqual(result.governance.exact_head_sha, self.merge)
+        self.assertEqual(result.m0_authority.exact_head_sha, self.merge)
+        self.assertEqual(result.limits.wall_seconds, 100)
+        self.assertEqual(result.limits.max_token_units, self.previous.limits.max_token_units)
+        self.assertEqual(result.limits.max_cost_usd_micros, self.previous.limits.max_cost_usd_micros)
+        self.assertEqual(result, self.rebound())
+
+    def test_old_head_handoff_and_changed_obligations_refuse(self):
+        for changes in ({"node": dict(self.node, spec_digest="0" * 64)},
+                        {"node": dict(self.node, acceptance_ids=["AC-001"])},
+                        {"handoffs": dict(self.handoffs, architecture=self.previous.to_dict()["architecture"])},
+                        {"handoffs": dict(self.handoffs, governance=self.previous.to_dict()["governance"])},
+                        {"handoffs": dict(self.handoffs, m0_authority=self.proof)},
+                        {"remaining_seconds": 0}):
+            with self.subTest(changes=changes), self.assertRaises((WorkflowRejected, ValueError)):
+                self.rebound(**changes)
+
+
+class FirstMergeTransactionTests(unittest.TestCase):
+    """Actual native compiler/Git merge and observer; controlled SQL cursor.
+
+    The test proves the transaction's decisions and resumed ready set, not
+    the external GitHub effect or PostgreSQL concurrency qualification.
+    """
+
+    def setUp(self):
+        from contextlib import contextmanager
+        from dataclasses import replace
+        from unittest.mock import patch
+        import json
+
+        from factory.tests.test_github_delivery_merge import MergedEffectTests
+        from factory.tests.workflow_fixture import workflow_root
+        from getzilla import workflow_artifacts as artifacts
+        from getzilla.workflow_factory_port import NativeWorkflowPort
+        from getzilla_factory.models import Actor
+        from getzilla_factory.store import PostgresFactoryStore
+        from getzilla_factory.workflow import root_workflow_continuation_key, root_workflow_publication_key
+
+        fixture = MergedEffectTests("test_exact_merge_observation_and_advanced_base")
+        fixture.setUp()
+        self.addCleanup(fixture.doCleanups)
+        self.fixture = fixture
+        self.now = datetime.now(timezone.utc)
+        self.root_id, self.a, self.b, self.new_b, self.run_id = [str(uuid4()) for _ in range(5)]
+        fixture.value = replace(fixture.value, task_id=self.a, run_id=self.run_id)
+        fixture.expectation = replace(fixture.expectation, subject=fixture.value)
+        fixture.pr["body"] = "<!-- getzilla-delivery:" + fixture.value.operation_key + " -->"
+        root = fixture.observer.transport.repository_root
+        fixture.run("checkout", "-q", "--detach", fixture.value.base_sha)
+        tasks = [dict(key=key, title="Task " + key, depends_on=deps,
+                      covers=["AC-001", "INV-001", "FORBID-001"], files=[key + ".py"],
+                      interfaces=["api"], red=["python3", "-m", "unittest"],
+                      green=["python3", "-m", "unittest"], status="pending")
+                 for key, deps in (("a", []), ("b", ["a"]))]
+        checkout, bundle = workflow_root(artifacts, str(root), [("spec-kit", "tasks", ".specify/specs/tasks.md",
+            "".join("<!-- AGB-TASK " + json.dumps(task) + " -->\n" for task in tasks))])
+        route = dict(route_id="route", session_id="worker", write_agent="writer",
+                     review_agents=["reviewer"], required_evidence=["verification"])
+        runtime = checkout / ".getzilla/runtime"
+        (runtime / "active-route.json").write_text(json.dumps(route))
+        (runtime / "active-change.json").write_text(json.dumps(dict(change_id="change",
+            path=".getzilla/runtime/changes/change")))
+        graph = artifacts.compile_task_graph(checkout, "change", bundle, route)
+        artifacts.workflow_paths(checkout, "change")["graph"].write_bytes(artifacts.canonical_json(graph))
+        self.actor = Actor("operator", "operator", frozenset({"task:submit", "semantic:read"}),
+                           frozenset({fixture.value.repository_id}))
+        self.boundary = NativeWorkflowBoundary(root, fixture.value.repository_id, product_root=self.root_id,
+            verify_authority=lambda _cursor, intake: intake.governance.exact_head_sha == fixture.expectation.merge_sha,
+            native_port=NativeWorkflowPort(root))
+        previous = self.boundary._native_inputs()
+        payload = valid_intake()
+        old = fixture.value.base_sha
+        payload.update(repository_id=fixture.value.repository_id, route_id="route", change_id="change",
+                       exact_base_sha=old, spec_digest=previous["authority"]["spec_digest"])
+        for name in ("architecture", "governance"):
+            payload[name].update(exact_base_sha=old, exact_head_sha=old)
+        payload["m0_authority"].update(observed_at=self.now.isoformat(), exact_head_sha=old)
+        self.root = TaskIntakeV1.from_dict(payload, now=self.now)
+        plan = self.boundary.describe(previous)
+        prior = dict(build_root_workflow_intakes(self.root, self.root_id, plan,
+                                                 payload["m0_authority"], now=self.now))
+        self.prior_b = prior["b"]
+        self.initial = dict(root_task_id=self.root_id, nodes={"a": self.a, "b": self.b},
+                            graph_digest=plan["graph_digest"], authority_digest=plan["authority_digest"])
+        value = fixture.value
+        self.proof = dict(result_digest=value.workspace_result_digest, verdict_digest=value.verdict_digest,
+                          packet_digest="5" * 64, run_id=self.run_id, fence=value.fence)
+        self.publication = None
+        self.merge_key = root_workflow_continuation_key(self.root_id)
+        self.root_key = root_workflow_publication_key(self.root_id)
+        self.rows = {self.a: ("ready_for_human", None, prior["a"].to_dict(), self.now, 200, True, True),
+                     self.b: ("queued", None, prior["b"].to_dict(), self.now, 150, False, True)}
+        self.intakes = []
+        self.proposal = dict(state="proposal_observed", observation=dict(number=42, repository_id=value.repository_id,
+            base_ref=value.base_ref, base_sha=value.base_sha, head_ref=value.head_ref, head_sha=value.head_sha,
+            operation_key=value.operation_key, state="OPEN", draft=True))
+        fixture.run("checkout", "-q", "--detach", fixture.expectation.merge_sha)
+        head = fixture.expectation.merge_sha
+        self.handoffs = {
+            "architecture": dict(payload["architecture"], exact_base_sha=head, exact_head_sha=head,
+                                 architecture_evidence_digest="8" * 64),
+            "governance": dict(payload["governance"], exact_base_sha=head, exact_head_sha=head,
+                               governance_evidence_digest="7" * 64),
+            "m0_authority": dict(payload["m0_authority"], exact_head_sha=head),
+        }
+        outer = self
+
+        class Cursor:
+            result = None
+
+            def execute(self, query, values):
+                if "pg_advisory_xact_lock" in query:
+                    return
+                if "SELECT i.body, t.intake_actor_kind" in query:
+                    self.result = (outer.root.to_dict(), outer.actor.kind, outer.actor.actor_id, outer.now)
+                elif "action='workflow.publish/v1'" in query:
+                    self.result = (outer.initial,)
+                elif "action='workflow.continue/v1'" in query:
+                    self.result = (outer.publication,) if outer.publication else None
+                elif "action='github.delivery.observed/v1'" in query:
+                    self.result = (outer.proposal,) if outer.proposal else None
+                elif "SELECT t.state,t.current_run_id,i.body" in query:
+                    self.result = outer.rows.get(values[0])
+                elif "workflow_prerequisite_evidence_v1" in query:
+                    self.result = ({"proof": outer.proof} if values[0] == outer.a and
+                                   values[-1] == fixture.value.base_sha else None,)
+                elif "SELECT t.task_id,t.state,t.current_run_id,i.body" in query:
+                    ids = [outer.a, outer.new_b if outer.publication else outer.b]
+                    self.result = [(task, *outer.rows[task][:4]) for task in ids]
+                else:
+                    raise AssertionError(query)
+
+            def fetchone(self):
+                return self.result
+
+            def fetchall(self):
+                return self.result
+
+        self.cursor = Cursor()
+        self.store = PostgresFactoryStore.__new__(PostgresFactoryStore)
+        self.store.workflow_boundary = self.boundary
+
+        @contextmanager
+        def tx():
+            yield self.cursor
+
+        def intake(replacement, actor, *, correlation_id, shared_cursor):
+            from types import SimpleNamespace
+            self.assertIs(shared_cursor, self.cursor)
+            self.assertEqual(correlation_id, self.merge_key)
+            self.intakes.append(replacement)
+            self.rows[self.new_b] = ("queued", None, replacement.to_dict(), self.now, 150, False, True)
+            return SimpleNamespace(task=SimpleNamespace(task_id=self.new_b), created=True)
+
+        def record(cursor, key, actor, action, digest, correlation, response):
+            self.assertEqual((key, action), (self.merge_key, "workflow.continue/v1"))
+            self.assertIsNone(self.publication)
+            self.publication = response
+
+        self.patches = [
+            patch.object(self.store, "_transaction", tx),
+            patch.object(self.store, "_command_replay",
+                side_effect=lambda *args: (self.publication is not None, self.publication, "a" * 64)),
+            patch.object(self.store, "_record_command", side_effect=record),
+            patch.object(self.store, "_intake_transaction", side_effect=intake),
+            patch.object(self.store, "_verify_m0_authority", return_value=True),
+            patch("getzilla.state.current_session", return_value=None),
+        ]
+        for item in self.patches:
+            item.start()
+            self.addCleanup(item.stop)
+
+    def refresh(self):
+        return self.store.refresh_workflow_after_integration(self.root_id, self.fixture.expectation,
+            expected_intent_digest=self.root.intent_digest, observer=self.fixture.observer,
+            authority=self.fixture.authority, handoffs=self.handoffs, actor=self.actor, now=self.now)
+
+    def test_exact_merge_rebinds_unspent_successor_and_unlocks_same_workflow(self):
+        result = self.refresh()
+        self.assertEqual(result["predecessor"], self.initial)
+        self.assertEqual(result["nodes"], {"a": self.a, "b": self.new_b})
+        self.assertEqual(len(self.intakes), 1)
+        self.assertEqual(self.intakes[0].limits.max_cost_usd_micros, self.prior_b.limits.max_cost_usd_micros)
+        self.assertEqual(self.intakes[0].limits.wall_seconds, 150)
+        self.assertEqual(self.refresh(), result)
+        self.assertEqual(len(self.intakes), 1)
+        state, nodes = self.boundary._snapshot(self.cursor)
+        self.assertFalse(self.boundary._accepted_current(state, "a"))
+        self.assertEqual(self.boundary._ready(state, nodes)["ready"], ["b"])
+        self.assertEqual(self.boundary.parent_results(self.cursor, self.new_b, "worker"),
+            (dict(task_id=self.a, run_id=self.run_id, fence=self.proof["fence"],
+                  result_digest=self.proof["result_digest"]),))
+
+    def test_spent_successor_is_refused_before_any_new_intake(self):
+        self.rows[self.b] = (*self.rows[self.b][:5], True, True)
+        with self.assertRaisesRegex(WorkflowRejected, "successor-already-spent"):
+            self.refresh()
+        self.assertEqual(self.intakes, [])
+        self.assertIsNone(self.publication)
+
+    def test_missing_durable_proposal_or_failed_authority_never_rebinds(self):
+        self.proposal = None
+        with self.assertRaisesRegex(WorkflowRejected, "proposal-unavailable"):
+            self.refresh()
+        self.assertEqual(self.intakes, [])
+        self.assertIsNone(self.publication)
+
+
+    def test_not_finalized_or_revoked_merged_dependency_cannot_unlock(self):
+        old = self.rows[self.a]
+        self.rows[self.a] = ("reviewing", self.run_id, *old[2:])
+        with self.assertRaisesRegex(WorkflowRejected, "merged-evidence-unavailable"):
+            self.refresh()
+        self.assertEqual(self.intakes, [])
+        self.rows[self.a] = old
+        self.refresh()
+        self.proof = dict(self.proof, verdict_digest="0" * 64)
+        with self.assertRaisesRegex(WorkflowRejected, "merged-evidence-unavailable"):
+            self.boundary._snapshot(self.cursor)
+
+    def test_missing_current_m0_proof_never_rebinds(self):
+        from getzilla_factory.store import AuthorityError
+        self.store._verify_m0_authority.return_value = False
+        with self.assertRaises(AuthorityError):
+            self.refresh()
+        self.assertEqual(self.intakes, [])
+        self.assertIsNone(self.publication)
+
+
+@unittest.skipUnless(__import__("os").getenv("FACTORY_TEST_DATABASE_URL"), "requires disposable Factory PostgreSQL")
+class FirstMergePostgresTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        from factory.tests.test_postgres_integration import PostgresFactoryTests
+        cls.fixture_type = PostgresFactoryTests
+        cls.fixture_type.setUpClass()
+        cls.addClassCleanup(cls.fixture_type.tearDownClass)
+
+    def test_real_postgres_rebind_rolls_back_replays_and_exposes_only_successor(self):
+        from dataclasses import replace
+        from unittest.mock import patch
+        import psycopg
+        from psycopg.types.json import Jsonb
+        from factory.tests.test_postgres_integration import DATABASE_URL
+        from getzilla.workflow_factory_port import NativeWorkflowPort
+        from getzilla_factory.github_delivery import PostgresDeliveryJournal, ProposalObservation
+        from getzilla_factory.workflow import root_workflow_continuation_key
+
+        # Actual isolated Git merge and native graph; synthetic external REST.
+        sample = FirstMergeTransactionTests("test_exact_merge_rebinds_unspent_successor_and_unlocks_same_workflow")
+        sample.setUp()
+        self.addCleanup(sample.doCleanups)
+        for item in reversed(sample.patches):
+            item.stop()
+        fixture = self.fixture_type()
+        fixture.setUp()
+        store = fixture.runtime_store()
+        observer_fixture = sample.fixture
+        observer_fixture.run("checkout", "-q", "--detach", observer_fixture.value.base_sha)
+        root_payload = sample.root.to_dict()
+        root_payload["m0_authority"] = {k: v for k, v in root_payload["m0_authority"].items() if v is not None}
+        fixture.record_authority(root_payload)
+        root = store.intake(sample.root, sample.actor, sample.now).task.task_id
+        path = observer_fixture.observer.transport.repository_root
+        boundary = NativeWorkflowBoundary(path, sample.root.repository_id, product_root=root,
+            verify_authority=store._verify_m0_authority, native_port=NativeWorkflowPort(path))
+        store.workflow_boundary = boundary
+        plan = store.workflow_intake_bindings(owner="worker")
+        published = store.publish_root_workflow(root, plan["graph_digest"], plan["authority_digest"],
+            root_payload["m0_authority"], actor=sample.actor, now=sample.now)
+        a, b = published["nodes"]["a"], published["nodes"]["b"]
+        run = str(uuid4())
+        value = replace(observer_fixture.value, task_id=a, run_id=run)
+        observer_fixture.value = value
+        observer_fixture.expectation = replace(observer_fixture.expectation, subject=value)
+        observer_fixture.pr["body"] = "<!-- getzilla-delivery:" + value.operation_key + " -->"
+
+        # Seed the durable historical semantic PASS in the disposable database.
+        # The production SQL prerequisite reader and all subsequent writes are
+        # real; this test does not qualify the earlier semantic writer itself.
+        with psycopg.connect(DATABASE_URL) as conn, conn.cursor() as cur:
+            cur.execute("SELECT i.body, t.packet_digest FROM factory.tasks t JOIN factory.accepted_intents i ON i.intent_id=t.intent_id WHERE t.task_id=%s", (a,))
+            body, legacy = cur.fetchone()
+            packet, manifest, terminal, snapshot = "5" * 64, "6" * 64, "7" * 64, "8" * 64
+            cur.execute("""INSERT INTO factory.runs(run_id,task_id,owner_id,role,packet_digest,fence,state,
+                lease_expires_at,deadline_at,released_at) VALUES (%s,%s,'worker','writer',%s,%s,'completed',
+                now(),now(),now())""", (run, a, legacy, value.fence))
+            cur.execute("""INSERT INTO factory.execution_packets(packet_digest,task_id,run_id,legacy_packet_digest,provider_id,body)
+                VALUES (%s,%s,%s,%s,'fixture',%s)""", (packet, a, run, legacy, Jsonb(dict(
+                    legacy_intent_digest=body["intent_digest"], authority=dict(exact_head_sha=value.base_sha,
+                    spec_digest=body["spec_digest"]), acceptance_ids=body["acceptance_ids"]))))
+            cur.execute("""INSERT INTO factory.execution_manifests(manifest_digest,task_id,run_id,packet_digest,
+                workspace_handle,stage,body,terminal_at) VALUES (%s,%s,%s,%s,%s,'completed','{}',now())""",
+                (manifest, a, run, packet, "workspace:" + "9" * 64))
+            cur.execute("""INSERT INTO factory.execution_proposals(proposal_id,task_id,run_id,packet_digest,
+                producer_sequence,idempotency_key,proposal_kind,body) VALUES (%s,%s,%s,%s,1,%s,'terminal','{}')""",
+                (uuid4(), a, run, packet, terminal))
+            cur.execute("""INSERT INTO factory.workspace_results(workspace_result_digest,task_id,run_id,
+                task_packet_digest,run_manifest_digest,exact_head_sha,workspace_snapshot_digest,terminal_stage,
+                terminal_proposal_digest,artifact_manifest_digest,note_manifest_digest,usage_evidence_digest,
+                diagnostics_digest,workspace_snapshot,body,terminal_proposal_kind,m4_status)
+                VALUES (%s,%s,%s,%s,%s,%s,%s,'completed',%s,%s,%s,%s,%s,'{}','{}','terminal','ready_for_human')""",
+                (value.workspace_result_digest, a, run, packet, manifest, value.head_sha, snapshot, terminal,
+                 "a" * 64, "b" * 64, "c" * 64, "d" * 64))
+            cur.execute("""INSERT INTO factory.semantic_subjects(subject_digest,envelope_digest,execution_binding_digest,
+                validation_inputs_digest,workspace_result_digest,task_id,run_id,fence,owner_id,repository_id,
+                task_packet_digest,run_manifest_digest,workspace_snapshot_digest,terminal_proposal_digest,
+                exact_base_sha,input_head_sha,exact_head_sha,publish_request_digest,
+                execution_binding_body,validation_inputs_body,subject_body,envelope_body)
+                VALUES (%s,%s,%s,%s,%s,%s,%s,%s,'worker',%s,%s,%s,%s,%s,%s,%s,%s,%s,'{}','{}','{}','{}')""",
+                (value.subject_digest, "e" * 64, "f" * 64, "0" * 64, value.workspace_result_digest,
+                 a, run, value.fence, value.repository_id, packet, manifest, snapshot, terminal,
+                 value.base_sha, value.base_sha, value.head_sha, "a" * 64))
+            cur.execute("""INSERT INTO factory.semantic_verdicts(verdict_digest,subject_digest,evidence_set_digest,
+                request_digest,body) VALUES (%s,%s,%s,%s,%s)""", (value.verdict_digest, value.subject_digest,
+                "b" * 64, "c" * 64, Jsonb(dict(decision="pass", decision_source="deterministic_adjudicator"))))
+            cur.execute("UPDATE factory.tasks SET state='ready_for_human' WHERE task_id=%s", (a,))
+            cur.execute("SELECT deadline_at, cost_limit_micros, token_limit FROM factory.tasks WHERE task_id=%s", (b,))
+            old_budget = cur.fetchone()
+        journal = PostgresDeliveryJournal(store, sample.actor)
+        self.assertTrue(journal.prepare(value.operation_key, value.request()))
+        journal.complete(value.operation_key, value.request(), ProposalObservation(
+            42, value.repository_id, value.base_ref, value.base_sha, value.head_ref, value.head_sha,
+            value.operation_key, "OPEN", True))
+        observer_fixture.run("checkout", "-q", "--detach", observer_fixture.expectation.merge_sha)
+        fixture.record_authority(dict(root_payload, m0_authority=sample.handoffs["m0_authority"]))
+        args = dict(expected_intent_digest=sample.root.intent_digest, observer=observer_fixture.observer,
+            authority=observer_fixture.authority, handoffs=sample.handoffs, actor=sample.actor, now=sample.now)
+
+        def refresh():
+            return store.refresh_workflow_after_integration(root, observer_fixture.expectation, **args)
+
+        original = store._record_command
+
+        def interrupt(cursor, key, actor, action, digest, correlation, response):
+            if action == "workflow.continue/v1":
+                raise RuntimeError("interrupt continuation")
+            return original(cursor, key, actor, action, digest, correlation, response)
+
+        with patch.object(store, "_record_command", side_effect=interrupt):
+            with self.assertRaisesRegex(RuntimeError, "interrupt continuation"):
+                refresh()
+        with psycopg.connect(DATABASE_URL) as conn:
+            self.assertEqual(conn.execute("SELECT state FROM factory.tasks WHERE task_id=%s", (b,)).fetchone()[0], "queued")
+            self.assertEqual(conn.execute("SELECT count(*) FROM factory.tasks").fetchone()[0], 3)
+        from concurrent.futures import ThreadPoolExecutor
+        from threading import Barrier
+        barrier = Barrier(2)
+
+        def compete():
+            barrier.wait(timeout=5)
+            return refresh()
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            first, second = [pool.submit(compete) for _ in range(2)]
+            result = first.result(timeout=15)
+            self.assertEqual(second.result(timeout=15), result)
+        self.assertEqual(refresh(), result)
+        new_b = result["nodes"]["b"]
+        self.assertNotEqual(new_b, b)
+        self.assertEqual(result["predecessor"], published)
+        ready = store.workflow_ready(owner="worker")
+        self.assertEqual(ready["ready"], ["b"])
+        candidate = store.workflow_ready(owner="worker", node_key="b")
+        self.assertEqual(candidate.factory_task_id, new_b)
+        report = store.product_report(root, value.repository_id, 'fixture-target', mission_children=())
+        self.assertEqual(report['mission_attempts']['expected_tasks'], 4)
+        from getzilla_factory.models import Actor, RunRole
+        from getzilla_factory.service import FactoryService
+        worker = Actor("worker", "worker", frozenset({"task:claim"}), frozenset({value.repository_id}))
+        lease = FactoryService(store).claim(owner="worker", role=RunRole.WRITER,
+            repositories=(value.repository_id,), lease_seconds=60, actor=worker, now=sample.now,
+            workflow_candidate=candidate)
+        self.assertEqual(lease.task_id, new_b)
+        with psycopg.connect(DATABASE_URL) as conn:
+            self.assertEqual(conn.execute("SELECT count(*) FROM factory.tasks").fetchone()[0], 4)
+            self.assertEqual(conn.execute("SELECT state FROM factory.tasks WHERE task_id=%s", (b,)).fetchone()[0], "superseded")
+            budget = conn.execute("SELECT deadline_at,cost_limit_micros,token_limit FROM factory.tasks WHERE task_id=%s", (new_b,)).fetchone()
+            self.assertLessEqual(budget[0], old_budget[0])
+            self.assertEqual(budget[1:], old_budget[1:])
+            self.assertEqual(conn.execute("SELECT count(*) FROM factory.command_results WHERE idempotency_key=%s",
+                                          (root_workflow_continuation_key(root),)).fetchone()[0], 1)
