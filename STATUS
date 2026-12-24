@@ -1681,3 +1681,4 @@
 2026-12-24T10:23:00Z plan 0 #563 adaptive automerge timeout GZDEV-406; final main deploy pending
 2026-12-24T10:27:00Z verify 0 PR#1181 GZDEV-406 RED1 GREEN70 FIT pass; Jira406/12861
 2026-12-24T10:27:00Z review 0 PR#1181 41f48ad69d1d62d4916474ab90b5838a55efc519
+2026-12-24T10:28:38Z review_result INCONCLUSIVE PR#1181 41f48ad69d1d62d4916474ab90b5838a55efc519 CI queued Linux/Windows unverified
