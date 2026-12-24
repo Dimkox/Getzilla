@@ -1967,3 +1967,6 @@
 2026-12-24T21:20:25Z stage 0 c73beb8e T07 fixed package observer; bwrap unqualified
 2026-12-24T21:24:25Z stage 0 ffe19d1d T14 effect census PG39; completeness false
 2026-12-24T21:24:25Z hold 1 e1afec0c T12 native profile/target authority gap PG32
+2026-12-24T21:26:30Z stage 0 766f0a20 integrated T10 PG/Git22; scoped FIT pass
+2026-12-24T21:26:30Z hold 1 #1214 aggregate FIT exceeds AST/bytes; split
+2026-12-24T21:26:30Z red 0 #1201 real PG cleanup persistence defect confirmed
