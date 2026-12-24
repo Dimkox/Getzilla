@@ -1401,6 +1401,18 @@ class PostgresFactoryStore:
         ) as exc:
             raise StoreUnavailable("database unavailable") from exc
 
+    def runtime_effect_inventory(self):
+        """Read only the existing runtime model-effect visibility, never idle."""
+        from .effect_inventory import read_runtime_effect_inventory
+
+        if self._CAPABILITY_ROLE != "factory_runtime":
+            raise AuthorityError("runtime effect inventory requires runtime capability")
+        with self._transaction(
+            consistent_read=True, connect_timeout=2, lock_timeout="500ms",
+            statement_timeout="2s", transaction_timeout="3s",
+        ) as cursor:
+            return read_runtime_effect_inventory(cursor)
+
     def readiness(self) -> dict[str, object]:
         with self._transaction() as cursor:
             cursor.execute(

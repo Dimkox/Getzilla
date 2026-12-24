@@ -39,6 +39,7 @@ from getzilla_factory.service import (
 )
 from getzilla_factory.state import TransitionDecision
 from getzilla_factory.store import (
+    AuthorityError,
     BudgetError,
     FenceError,
     PostgresFactoryStore,
@@ -1661,6 +1662,74 @@ class PostgresFactoryTests(unittest.TestCase):
             ))
         self.assertEqual(sum(isinstance(item, ResultAdmission) for item in competing_results), 1)
         self.assertEqual(sum(isinstance(item, StoreError) for item in competing_results), 1)
+
+    def test_runtime_effect_inventory_counts_future_and_ambiguous_dispatch_without_claiming_recovery(self):
+        import psycopg
+        from unittest.mock import patch
+        from getzilla_factory import effect_inventory
+        from getzilla_factory.result_broker import ResultBroker
+        from getzilla_factory.result_dispatch import DispatchOutcome
+        from getzilla_factory.effect_inventory import read_runtime_effect_inventory
+        task=self.submit(source="fixture-runtime-effect-inventory").task
+        grant=self.service.claim(owner=WORKER.actor_id,role=RunRole.READER,
+            repositories=(task.repository_id,),lease_seconds=60,actor=WORKER,now=NOW)
+        with psycopg.connect(DATABASE_URL) as connection:
+            attempt_id=str(connection.execute("SELECT attempt_id FROM factory.attempts WHERE run_id=%s",(grant.run_id,)).fetchone()[0])
+        envelope=ResultBroker(policy_version="result-sanitizer/1").sanitize_candidate(
+            identity={"repository_id":task.repository_id,"task_id":task.task_id,"run_id":grant.run_id,
+                "fence":grant.fence,"packet_digest":grant.packet_digest,"attempt_id":attempt_id,
+                "source_operation":"tool.call/effect-inventory-fixture","source_digest":"d"*64},
+            channel="native_tool_result",content_type="text/plain",chunks=(b"safe fixture",))
+        admitted=self.service.admit_result(grant,envelope,actor=WORKER,idempotency_key="d"*64,
+            correlation_id="effect-inventory-fixture")
+        self.assertFalse(admitted.outbox_created)
+        runtime=PostgresFactoryStore(self.runtime_url)
+        def census():
+            result=runtime.runtime_effect_inventory()
+            self.assertIsNotNone(result)
+            self.assertFalse(result.complete)
+            self.assertFalse(result.idle)
+            self.assertIsNone(result.recovery_count)
+            self.assertFalse(result.recovery_relations_readable)
+            return result
+        before=census()
+        self.assertEqual(before.get("source_without_outbox"),1)
+        self.assertEqual(before.get("ordinary_pending"),0)
+        digest=self.seed_result_dispatch(envelope)  # dormant producer fixture; no model request
+        pending=census()
+        self.assertEqual(pending.get("ordinary_pending"),1)
+        self.assertNotEqual(pending.snapshot_digest,before.snapshot_digest)
+        with patch.object(effect_inventory,"_MAX_COUNT",0):
+            self.assertIsNone(runtime.runtime_effect_inventory())
+        with patch.object(effect_inventory,"discover_migrations",return_value=()):
+            self.assertIsNone(runtime.runtime_effect_inventory())
+        with psycopg.connect(DATABASE_URL) as connection:
+            connection.execute("UPDATE factory.next_model_request_outbox_v1 SET available_at=now()+interval '1 hour' WHERE request_digest=%s",(digest,))
+        self.assertEqual(census().get("ordinary_future"),1)
+        with psycopg.connect(DATABASE_URL) as connection:
+            connection.execute("UPDATE factory.next_model_request_outbox_v1 SET available_at=now() WHERE request_digest=%s",(digest,))
+        dispatcher=self.result_dispatcher_store()
+        with self.assertRaises(AuthorityError):
+            dispatcher.runtime_effect_inventory()
+        with runtime._transaction(consistent_read=True,connect_timeout=2,lock_timeout="500ms",
+                                  statement_timeout="2s",transaction_timeout="3s") as cursor:
+            old=read_runtime_effect_inventory(cursor)
+            self.assertEqual(old.get("ordinary_pending"),1)
+            claim=dispatcher.claim_model_requests("fixture-inventory",limit=1,lease_seconds=5)[0]
+            self.assertEqual(read_runtime_effect_inventory(cursor),old)  # snapshot is not a held effect fence
+        self.assertEqual(census().get("ordinary_claimed"),1)
+        dispatcher.start_model_request_dispatch(claim)
+        self.assertEqual(census().get("ordinary_sending"),1)
+        dispatcher.record_model_request_dispatch(claim,DispatchOutcome("unknown","post_outcome_ambiguous",None))
+        self.assertEqual(census().get("ordinary_unknown"),1)
+        with runtime._transaction() as cursor:
+            self.assertIsNone(read_runtime_effect_inventory(cursor))  # writable transaction
+        with runtime._transaction(consistent_read=True) as cursor:
+            self.assertIsNone(read_runtime_effect_inventory(cursor))  # unbounded read-only transaction
+        with psycopg.connect(DATABASE_URL) as owner, owner.transaction():
+            owner.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
+            owner.execute("SET LOCAL statement_timeout='2s'; SET LOCAL lock_timeout='500ms'; SET LOCAL transaction_timeout='3s'")
+            self.assertIsNone(read_runtime_effect_inventory(owner.cursor()))  # no owner substitution
 
     def test_result_dispatch_is_fenced_restart_safe_and_never_blindly_reposts_unknown(self):
         import psycopg

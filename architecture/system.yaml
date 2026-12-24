@@ -3827,6 +3827,7 @@
         "factory/src/getzilla_factory/gz_reviewer_runtime.py",
         "factory/src/getzilla_factory/state.py",
         "factory/src/getzilla_factory/store.py",
+        "factory/src/getzilla_factory/effect_inventory.py",
         "factory/src/getzilla_factory/v15_contracts.py",
         "factory/tests",
         "tests/test_factory_v15_decisions.py",
