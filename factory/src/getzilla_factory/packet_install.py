@@ -1,4 +1,8 @@
-"""Install the ordinary worker profile as the service account. Keep the prototype intact."""
+"""Install a worker profile as the service account. Keep the source profile intact.
+
+Without arguments this installs the ordinary packet profile. ``native GRAPH`` writes the :free profile of the
+native DAG writer for one task graph. It selects no profile, unit or environment: the operator does that.
+"""
 
 import hashlib
 import json
@@ -6,13 +10,17 @@ import os
 from pathlib import Path
 import re
 import stat
+import sys
 import tempfile
 
-from . import packet_client, packet_scope
-from .launcher import MAX_PROFILE_BYTES, load_worker_profile
+from . import execution_contracts, packet_client, packet_scope
+from .launcher import MAX_PROFILE_BYTES, NATIVE_PROFILE_TEMPLATE_DIGEST, load_worker_profile
+from .model_writer import FILES_PLACEHOLDER
+from .pricing import PriceTableV1
 from .settings import read_private_file
 
 TOOLS = Path("/usr/local/libexec")
+MAX_GRAPH_BYTES = 1024 * 1024
 
 
 def _create(path, raw):
@@ -116,6 +124,93 @@ def install_profile(source, destination):
     load_worker_profile(destination)
 
 
-if __name__ == "__main__":
+def _native_template():
+    """The template of this release, or a refusal when the release binds no node or another template."""
+    text = getattr(execution_contracts, "NATIVE_WRITER_TEMPLATE", None)
+    if not isinstance(text, str) or hashlib.sha256(text.encode()).hexdigest() != NATIVE_PROFILE_TEMPLATE_DIGEST:
+        raise ValueError("native_writer_binding_unavailable")
+    return text.encode()
+
+
+def _native_scope(graph, granted, checks):
+    """The exact files and the one check of a graph. Both only narrow what the source profile holds."""
+    try:
+        nodes = json.loads(graph)["tasks"]
+        files = sorted({name for node in nodes for name in node["files"]})
+        greens = {tuple(node["green"]) for node in nodes}
+        packet_client.validate_names(files)
+    except (ValueError, KeyError, TypeError, AttributeError) as exc:
+        raise ValueError("native_profile_graph_invalid") from exc
+    if any(not any(name == path or name.startswith(path + "/") for path in granted) for name in files):
+        raise ValueError("native_profile_files_outside_grant")
+    # The writer of a profile runs every check of the profile on each node. A graph with several GREEN
+    # commands would fail its first node on the check of a later one.
+    if len(greens) != 1:
+        raise ValueError("native_profile_checks_mixed")
+    green = list(greens.pop())
+    if green not in checks:
+        raise ValueError("native_profile_check_outside_grant")
+    return files, [green]
+
+
+def _native(data, files, checks, prompt_file):
+    data = json.loads(json.dumps(data))
+    data["selection"]["capability_policy"]["allowed_paths"] = files
+    data["selection"]["prompt_template_digest"] = NATIVE_PROFILE_TEMPLATE_DIGEST
+    data.update(prompt_file=str(prompt_file), checks=checks)
+    return (json.dumps(data, sort_keys=True) + "\n").encode()
+
+
+def install_native_profile(source, destination, graph):
+    """Derive the native :free profile of one graph from the qualified source profile, or refuse.
+
+    The client, the proxy, the prices and the limits of the source stay as they are. A source with a paid model,
+    a price, another role or an open file list is refused, never corrected.
+    """
+    template = _native_template()
+    data = json.loads(read_private_file(source, MAX_PROFILE_BYTES, single_link=True))
+    loaded = load_worker_profile(source)
+    model, provider = loaded.model, loaded.selection.provider
+    if data["allowed_roles"] != ["writer"] or model is None or packet_client.CLIENT in (
+            model.client_id, provider.adapter_id):
+        raise ValueError("unsupported worker profile")
+    if (model.model_id != provider.model_id or not packet_client.valid_response_model(model.model_id)
+            or model.price_table != PriceTableV1(1, 0, 0, 0, 0, 0)):
+        raise ValueError("native_profile_model_not_free")
+    if model.client_command[-1] != FILES_PLACEHOLDER:
+        raise ValueError("native_profile_files_marker_required")
+    with Path(graph).open("rb") as stream:
+        content = stream.read(MAX_GRAPH_BYTES + 1)
+    if len(content) > MAX_GRAPH_BYTES:
+        raise ValueError("native_profile_graph_invalid")
+    files, checks = _native_scope(content, loaded.selection.capability_policy.allowed_paths, data["checks"])
+    prompt_file = destination.with_suffix(".prompt")
+    raw = _native(data, files, checks, prompt_file)
+    if len(raw) > MAX_PROFILE_BYTES:
+        raise ValueError("oversized native profile")
+    with tempfile.TemporaryDirectory(dir=destination.parent) as stage:
+        candidate = Path(stage) / "candidate.json"
+        _create(Path(stage) / "candidate.prompt", template)
+        _create(candidate, _native(data, files, checks, Path(stage) / "candidate.prompt"))
+        load_worker_profile(candidate)
+    # An installed profile of another graph is a conflict. The operator removes it with its worker stopped.
+    if (destination.exists() or destination.is_symlink()) and read_private_file(
+            destination, MAX_PROFILE_BYTES, single_link=True) != raw:
+        raise ValueError("conflicting native profile")
+    _create(prompt_file, template)
+    _create(destination, raw)
+    load_worker_profile(destination)
+
+
+def main(arguments):
     root = Path("/etc/getzilla-factory")
-    install_profile(root / "worker-profile.json", root / "worker-profile-packet-v2.json")
+    if not arguments:
+        install_profile(root / "worker-profile.json", root / "worker-profile-packet-v2.json")
+    elif len(arguments) == 2 and arguments[0] == "native":
+        install_native_profile(root / "worker-profile.json", root / "worker-profile-native-v1.json", Path(arguments[1]))
+    else:
+        raise SystemExit("usage: packet_install [native GRAPH]")
+
+
+if __name__ == "__main__":
+    main(sys.argv[1:])

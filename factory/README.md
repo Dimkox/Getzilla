@@ -312,3 +312,22 @@ packet creation, replay, contention, cancellation and handoff. The disposable
 PostgreSQL case additionally exercises actual locks, task generations and retry
 fences when `FACTORY_TEST_DATABASE_URL` is supplied. These fixtures do not qualify
 a live writer or a production execution profile.
+
+### Install the native free writer profile
+
+The native writer runs the nodes of one published graph with a `:free` model. It is for `factory_lab` only.
+The release must contain the native node binding and `publish-product`.
+
+1. Publish the product graph. Stop the packet worker, because one model proxy serves one worker.
+2. Run `python -m getzilla_factory.packet_install native /absolute/task-graph.json` as the service account.
+   It reads `worker-profile.json` and writes `worker-profile-native-v1.json`. It does not select the profile.
+3. For the server and the worker, set `FACTORY_WORKER_PROFILE_FILE` to the new profile and
+   `FACTORY_WORKFLOW_ROOT_TASK` to the product root. For the worker, set `FACTORY_WORKER_ISOLATION=bubblewrap`.
+
+The profile grants only the files and the GREEN command of the graph. The source profile must already grant them.
+The installer refuses a paid model, a price that is not zero, a client command without a final `{files}`,
+a graph with more than one GREEN command, and a release with a different writer template.
+The worker refuses to start without bubblewrap, without a product root, or on another database.
+
+`factory/tests/native_writer_chain_case.py` runs the chain from the intent to the completed node on a disposable
+PostgreSQL. The model answer in this case is fixed. The case does not qualify a live model.

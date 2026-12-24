@@ -72,6 +72,8 @@ RESULT_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}")
 HEX40 = re.compile(r"[0-9a-f]{40}")
 # The local writer calls no model. Its closed price table has zero rates, so its usage fact is exact.
 LOCAL_WRITER_PRICE_DIGEST = price_table_digest(PriceTableV1(1, 0, 0, 0, 0, 0))
+# The sha256 of the native DAG writer template that the native :free profile is qualified for.
+NATIVE_PROFILE_TEMPLATE_DIGEST = "6eb0abfed045a371b34feda5aed0684de2bde34c4a41353aaf42f4e4afde146b"
 
 
 class LauncherError(RuntimeError):
@@ -993,6 +995,10 @@ def configured_writer_confine(value: str) -> WriterConfine | None:
         raise LauncherError('worker_isolation_unavailable') from exc
 
 
+def _native_profile(profile: WorkerProfile) -> bool:
+    return profile.selection.prompt_template_digest == NATIVE_PROFILE_TEMPLATE_DIGEST
+
+
 def _packet_boundary(settings, profile):
     from .store import PostgresFactoryStore
 
@@ -1012,11 +1018,15 @@ def _worker_store(settings, profile, workflow_root):
 
     boundary = _packet_boundary(settings, profile)
     if boundary is None:
-        return PostgresFactoryStore(
+        store = PostgresFactoryStore(
             settings.database_url, workflow_root=Path(workflow_root),
             workflow_repository=settings.worker_repository,
             workflow_product_root=os.environ.get("FACTORY_WORKFLOW_ROOT_TASK") or None,
         )
+        if _native_profile(profile):
+            # The native profile is for the lab only: no other database can supply its claims.
+            store.require_claw_lab_database()
+        return store
     if os.environ.get("FACTORY_WORKER_ISOLATION") != "bubblewrap":
         raise ValueError("packet_worker_configuration")
     store = PostgresFactoryStore(settings.database_url, workflow_boundary=boundary)
@@ -1047,6 +1057,10 @@ def worker_from_environment() -> WorkerProcess:
     if not workflow_root or not Path(workflow_root).is_absolute():
         raise LauncherError("worker_workflow_root_required")
     profile = load_worker_profile(Path(profile_path))
+    if _native_profile(profile) and (type(confine) is not BubblewrapConfine
+                                     or not os.environ.get("FACTORY_WORKFLOW_ROOT_TASK")):
+        # The native writer runs one published product root behind the boundary, or it does not start.
+        raise LauncherError("native_worker_configuration")
     actors, worker, token_file, token = _worker_actor(settings)
     runtime_root = private_runtime_root(profile.runtime_root)
     validate_writer_boundary(
