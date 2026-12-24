@@ -138,6 +138,56 @@ class FactoryIntakeRunnerTests(unittest.TestCase):
         self.assertEqual(replay[:2], accepted)
         self.assertEqual(len(set(replay)), 4)
 
+    def test_scheduled_scan_admits_new_issue_before_rate_limited_replay(self):
+        from factory.tests import packet_fixture as fixture
+
+        self.environment["FACTORY_PACKET_BASE"] = context.BASE
+        self.events = {857: feed.event(fixture.LABEL[0], at=fixture.LABEL[1]), 963: feed.event(42)}
+        self.issues = [feed.issue(number=857, title=fixture.TITLE, body=fixture.BODY)]
+        with patch.object(runner, "schedule_guard"):
+            self.invoke(0, scheduled=True)
+            original = self.store.intake.call_args.args[0]
+            self.store.reset_mock()
+            self.requests.clear()
+            self.issues.append(feed.issue(number=963, title="Another issue", body=fixture.OTHER_BODY))
+            self.rate_path = "/repos/dimkox/getzilla/issues/857/events"
+            self.rate_status = 429
+            self.rate_headers = {"retry-after": "120"}
+            _, result = self.invoke(0, scheduled=True)
+            self.assertEqual(result["deferred"], "github_rate_limited")
+            self.assertEqual(result["submitted"], 1)
+            new = self.store.intake.call_args.args[0]
+            self.assertEqual(new.source_id, "dimkox/getzilla/issues/963")
+            self.assertEqual(self.requests[-1], self.rate_path)
+            self.store.reset_mock()
+            self.requests.clear()
+            self.rate_path = None
+            _, result = self.invoke(0, scheduled=True)
+            self.assertEqual(result, dict(submitted=2, skipped=0, rejected=0))
+            self.assertEqual([call.args[0] for call in self.store.intake.call_args_list], [original, new])
+
+    def test_scheduled_scan_reserves_replay_turn_with_new_backlog(self):
+        from factory.tests import packet_fixture as fixture
+
+        self.environment["FACTORY_PACKET_BASE"] = context.BASE
+        self.events = {857: feed.event(fixture.LABEL[0], at=fixture.LABEL[1]),
+                       963: feed.event(42), 964: feed.event(43)}
+        self.issues = [feed.issue(number=857, title=fixture.TITLE, body=fixture.BODY)]
+        with patch.object(runner, "schedule_guard"):
+            self.invoke(0, scheduled=True)
+            original = self.store.intake.call_args.args[0]
+            self.store.reset_mock()
+            self.issues.extend([feed.issue(number=963, title="Another issue", body=fixture.OTHER_BODY),
+                                feed.issue(number=964, title="Third issue", body=fixture.OTHER_BODY)])
+            self.rate_path = "/repos/dimkox/getzilla/issues/964/events"
+            self.rate_status = 429
+            self.rate_headers = {"retry-after": "120"}
+            _, result = self.invoke(0, scheduled=True)
+            self.assertEqual((result["deferred"], result["submitted"]), ("github_rate_limited", 2))
+            new, replay = [call.args[0] for call in self.store.intake.call_args_list]
+            self.assertEqual(new.source_id, "dimkox/getzilla/issues/963")
+            self.assertEqual(replay, original)
+
     def test_last_successful_response_with_zero_remaining_stops_before_next_read(self):
         self.rate_path = "/repos/dimkox/getzilla/issues"
         self.rate_status = 200
@@ -248,56 +298,6 @@ class FactoryIntakeRunnerTests(unittest.TestCase):
             with db:
                 db.execute("UPDATE issue_admission SET context=json_set(context,'$.spec_digest','bad') WHERE number=857")
             self.assertEqual(self.invoke(1, scheduled=True)[1]["rejected"], 1)
-
-    def test_scheduled_scan_admits_new_issue_before_rate_limited_replay(self):
-        from factory.tests import packet_fixture as fixture
-
-        self.environment["FACTORY_PACKET_BASE"] = context.BASE
-        self.events = {857: feed.event(fixture.LABEL[0], at=fixture.LABEL[1]), 963: feed.event(42)}
-        self.issues = [feed.issue(number=857, title=fixture.TITLE, body=fixture.BODY)]
-        with patch.object(runner, "schedule_guard"):
-            self.invoke(0, scheduled=True)
-            original = self.store.intake.call_args.args[0]
-            self.store.reset_mock()
-            self.requests.clear()
-            self.issues.append(feed.issue(number=963, title="Another issue", body=fixture.OTHER_BODY))
-            self.rate_path = "/repos/dimkox/getzilla/issues/857/events"
-            self.rate_status = 429
-            self.rate_headers = {"retry-after": "120"}
-            _, result = self.invoke(0, scheduled=True)
-            self.assertEqual(result["deferred"], "github_rate_limited")
-            self.assertEqual(result["submitted"], 1)
-            new = self.store.intake.call_args.args[0]
-            self.assertEqual(new.source_id, "dimkox/getzilla/issues/963")
-            self.assertEqual(self.requests[-1], self.rate_path)
-            self.store.reset_mock()
-            self.requests.clear()
-            self.rate_path = None
-            _, result = self.invoke(0, scheduled=True)
-            self.assertEqual(result, dict(submitted=2, skipped=0, rejected=0))
-            self.assertEqual([call.args[0] for call in self.store.intake.call_args_list], [original, new])
-
-    def test_scheduled_scan_reserves_replay_turn_with_new_backlog(self):
-        from factory.tests import packet_fixture as fixture
-
-        self.environment["FACTORY_PACKET_BASE"] = context.BASE
-        self.events = {857: feed.event(fixture.LABEL[0], at=fixture.LABEL[1]),
-                       963: feed.event(42), 964: feed.event(43)}
-        self.issues = [feed.issue(number=857, title=fixture.TITLE, body=fixture.BODY)]
-        with patch.object(runner, "schedule_guard"):
-            self.invoke(0, scheduled=True)
-            original = self.store.intake.call_args.args[0]
-            self.store.reset_mock()
-            self.issues.extend([feed.issue(number=963, title="Another issue", body=fixture.OTHER_BODY),
-                                feed.issue(number=964, title="Third issue", body=fixture.OTHER_BODY)])
-            self.rate_path = "/repos/dimkox/getzilla/issues/964/events"
-            self.rate_status = 429
-            self.rate_headers = {"retry-after": "120"}
-            _, result = self.invoke(0, scheduled=True)
-            self.assertEqual((result["deferred"], result["submitted"]), ("github_rate_limited", 2))
-            new, replay = [call.args[0] for call in self.store.intake.call_args_list]
-            self.assertEqual(new.source_id, "dimkox/getzilla/issues/963")
-            self.assertEqual(replay, original)
 
     def test_scheduled_scan_checks_scope_and_authority_on_replay(self):
         from factory.tests import packet_fixture as fixture
