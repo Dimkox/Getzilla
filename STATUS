@@ -1965,3 +1965,5 @@
 2026-12-24T21:20:25Z stage 0 855ead3c T10 exact integrated parent writer start PG/Git
 2026-12-24T21:20:25Z stage 0 f22e36dc T10 native active roster usage/report PG37
 2026-12-24T21:20:25Z stage 0 c73beb8e T07 fixed package observer; bwrap unqualified
+2026-12-24T21:24:25Z stage 0 ffe19d1d T14 effect census PG39; completeness false
+2026-12-24T21:24:25Z hold 1 e1afec0c T12 native profile/target authority gap PG32
