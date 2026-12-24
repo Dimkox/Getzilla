@@ -126,6 +126,53 @@ def build_root_workflow_intakes(root, root_id, plan, authority, *, now):
     return result
 
 
+def build_rebound_workflow_intake(previous, root_id, *, node, handoffs, remaining_seconds,
+                                    operation_key, now):
+    """Replace an unspent node only with fresh exact-head intake handoffs.
+
+    The caller must lock and prove that the historical task has never had a run.
+    The existing intake authority is independently checked by the store.
+    """
+    if (not isinstance(previous, TaskIntakeV1) or previous.source_type != 'api'
+            or (node['repository_id'], node['route_id'], node['change_id'], node['source_type'],
+                node['source_id'], node['spec_digest'], tuple(node['acceptance_ids'])) != (
+                previous.repository_id, previous.route_id, previous.change_id, previous.source_type,
+                previous.source_id, previous.spec_digest, previous.acceptance_ids)
+            or node['source_id'] != NativeWorkflowBoundary.source_id(previous.change_id, node['node_key'], root_id)
+            or node['exact_head_sha'] == previous.governance.exact_head_sha
+            or node['source_digest'] == previous.source_digest
+            or not isinstance(handoffs, dict) or set(handoffs) != {'architecture', 'governance', 'm0_authority'}
+            or not isinstance(handoffs['m0_authority'], dict) or set(handoffs['m0_authority']) != OBSERVED_AUTHORITY
+            or type(remaining_seconds) is not int or remaining_seconds <= 0):
+        raise WorkflowRejected('continuation-intake-mismatch')
+    template = previous.to_dict()
+    template.pop('intent_digest')
+    template.pop('idempotency_key')
+    limits = dict(template['limits'], wall_seconds=min(previous.limits.wall_seconds, remaining_seconds))
+    request = canonical_digest({'action': 'workflow.rebind/v1', 'root': root_id,
+                                'operation': operation_key, 'node': node['node_key']})
+    rebound = TaskIntakeV1.from_dict(dict(dict(template, **handoffs), request_id=str(uuid5(NAMESPACE_URL, request)),
+        source_digest=node['source_digest'], exact_base_sha=node['exact_head_sha'], limits=limits), now=now)
+    head = node['exact_head_sha']
+    if (rebound.architecture.exact_base_sha != head or rebound.architecture.exact_head_sha != head
+            or rebound.m0_authority.exact_head_sha != head
+            or rebound.architecture.architecture_digest != previous.architecture.architecture_digest
+            or rebound.governance.governance_digest != previous.governance.governance_digest):
+        raise WorkflowRejected('continuation-intake-mismatch')
+    return rebound
+
+
+def root_workflow_continuation_key(root_id):
+    """First exact integration only; the original publication is never overwritten."""
+    return canonical_digest({'action': 'workflow.continue/v1', 'root_task_id': root_id})
+
+
+def predecessor_workflow_inputs(current, old_head):
+    """Reconstruct only the authority of an otherwise unchanged published graph."""
+    authority = dict(current['authority'], head_sha=old_head)
+    return dict(current, head=old_head, authority=authority, authority_digest=canonical_digest(authority))
+
+
 @dataclass(frozen=True)
 class WorkflowCandidate:
     node_key: str
@@ -208,10 +255,13 @@ class WorkflowBoundary:
         expected = self.acceptance_binding(state, key)
         return isinstance(record, dict) and {field: record.get(field) for field in expected} == expected
 
+    def _satisfied_dependency(self, state, key):
+        return self._accepted_current(state, key)
+
     def _ready(self, state, nodes):
         ready, blocked = [], {}
         for key, node in sorted(nodes.items()):
-            if self._accepted_current(state, key):
+            if self._satisfied_dependency(state, key):
                 continue
             reasons = []
             if node.get('enrichment_required') or not any(value.startswith('AC-') for value in node.get('covers', [])):
@@ -222,7 +272,7 @@ class WorkflowBoundary:
                 reasons.append('requirements-conflict')
             for dependency in sorted(node['depends_on']):
                 accepted = state['accepted'].get(dependency)
-                if not self._accepted_current(state, dependency):
+                if not self._satisfied_dependency(state, dependency):
                     reasons.append(('stale-result:' if accepted is not None else 'dependency:') + dependency)
             if reasons:
                 blocked[key] = sorted(set(reasons))
@@ -400,14 +450,67 @@ class NativeWorkflowBoundary(WorkflowBoundary):
             raise WorkflowRejected('owner')
         return super().validate(cursor, candidate, owner, task_id)
 
+    def _satisfied_dependency(self, state, key):
+        if super()._satisfied_dependency(state, key):
+            return True
+        record = state['accepted'].get(key)
+        integration = state['context'].get('observed_integration')
+        return (isinstance(record, dict) and isinstance(integration, dict)
+                and key == integration['merged_node']
+                and record.get('historical_integration') == integration['operation_key']
+                and record.get('factory_task_id') == state['bindings'][key]
+                and record.get('graph_digest') == state['graph_digest']
+                and integration['current_head_sha'] == state['context']['head_sha'])
+
+    def _continuation_publication(self, cursor, initial, current):
+        """Read the durable first-merge relation; it cannot mint a current PASS."""
+        from .github_delivery import DeliveryError, DeliverySubject
+        from .github_delivery_merge import MergeExpectation, MergedEffectObservation
+
+        cursor.execute("""SELECT result FROM factory.command_results
+            WHERE idempotency_key=%s AND action='workflow.continue/v1'""",
+            (root_workflow_continuation_key(self.product_root),))
+        row = cursor.fetchone()
+        if row is None:
+            return None, current
+        record = row[0]
+        try:
+            observation = record['observation']
+            expectation = MergeExpectation(DeliverySubject(**observation['subject']),
+                observation['proposal_number'], observation['merge_sha'], observation['merge_tree'])
+            effect = MergedEffectObservation(expectation, observation['observed_base_tip'])
+            previous = predecessor_workflow_inputs(current, expectation.subject.base_sha)
+            a = record['merged_node']
+            old_nodes, new_nodes = initial['nodes'], record['nodes']
+            proof = record['merged_evidence']
+            if (record['predecessor'] != initial or initial['root_task_id'] != self.product_root
+                    or record['root_task_id'] != self.product_root or initial['graph_digest'] != current['graph']['graph_digest']
+                    or record['graph_digest'] != initial['graph_digest']
+                    or initial['authority_digest'] != previous['authority_digest']
+                    or record['authority_digest'] != current['authority_digest']
+                    or expectation.merge_sha != current['head'] or effect.observed_base_tip != current['head']
+                    or effect.to_dict() != observation or record['operation_key'] != effect.operation_key
+                    or set(old_nodes) != set(new_nodes) or len(old_nodes) != 2 or a not in old_nodes
+                    or new_nodes[a] != old_nodes[a] or old_nodes[a] != expectation.subject.task_id
+                    or len(set(new_nodes.values()) & set(old_nodes.values())) != 1
+                    or expectation.subject.repository_id != self.repository_id
+                    or (proof['run_id'], proof['fence'], proof['result_digest'], proof['verdict_digest']) != (
+                    expectation.subject.run_id, expectation.subject.fence,
+                    expectation.subject.workspace_result_digest, expectation.subject.verdict_digest)):
+                raise ValueError()
+        except (DeliveryError, ValueError, KeyError, TypeError, AttributeError) as exc:
+            raise WorkflowRejected('continuation-publication-mismatch') from exc
+        return record, previous
+
     def _load_native(self, cursor):
         import json
         from .contracts import TaskIntakeV1
         current = self._native_inputs()
-        publication = None
+        publication = continuation = None
+        predecessor = current
         if self.product_root is not None:
-            # The receipt below proves the admission. The deadline of the root does not stop the graph.
-            self.admitted_root(cursor, current, live=False, verify=False)
+            # The receipt below proves admission. The root's old authority is
+            # historical only after a separately observed exact integration.
             cursor.execute('''SELECT result FROM factory.command_results
                 WHERE idempotency_key=%s AND action='workflow.publish/v1' ''',
                 (root_workflow_publication_key(self.product_root),))
@@ -415,6 +518,12 @@ class NativeWorkflowBoundary(WorkflowBoundary):
             if row is None:
                 raise WorkflowRejected('root-publication-unavailable')
             publication = row[0]
+            continuation, predecessor = self._continuation_publication(cursor, publication, current)
+            root = self.admitted_root(cursor, predecessor, live=False, verify=False)
+            if continuation is not None:
+                if root.intent_digest != continuation['root_intent_digest']:
+                    raise WorkflowRejected('continuation-original-intent-mismatch')
+                publication = {k: continuation[k] for k in ('root_task_id', 'nodes', 'graph_digest', 'authority_digest')}
         route, change, native, graph, head = (current[key] for key in ('route', 'change', 'native', 'graph', 'head'))
         authority, authority_digest, report, bundle = (current[key] for key in ('authority', 'authority_digest', 'report', 'bundle'))
         nodes = graph['tasks']
@@ -446,6 +555,7 @@ class NativeWorkflowBoundary(WorkflowBoundary):
             by_source[body['source_id']] = (str(task_id), task_state, run_id, body,
                                             row[4] if len(row) > 4 else None)
         permission = 'allow'
+        integrated_key = continuation['merged_node'] if continuation else None
         for node in nodes:
             row = by_source.get(source_ids[node['key']])
             if row is None:
@@ -455,9 +565,12 @@ class NativeWorkflowBoundary(WorkflowBoundary):
             admitted_at = row[4] if len(row) > 4 else None
             if task_state in {'cancelled', 'superseded', 'dead'}:
                 raise WorkflowRejected('task-cancelled')
-            if (body['source_digest'] != self.intent_source_digest(graph['graph_digest'], authority_digest, node['key']) or body['route_id'] != route['route_id']
+            historical = node['key'] == integrated_key
+            node_authority = predecessor['authority_digest'] if historical else authority_digest
+            node_head = predecessor['head'] if historical else head
+            if (body['source_digest'] != self.intent_source_digest(graph['graph_digest'], node_authority, node['key']) or body['route_id'] != route['route_id']
                     or body['change_id'] != change or body['spec_digest'] != authority['spec_digest']
-                    or body['governance']['exact_head_sha'] != head
+                    or body['governance']['exact_head_sha'] != node_head
                     or sorted(body['acceptance_ids']) != sorted(value for value in node['covers'] if value.startswith('AC-'))):
                 raise WorkflowRejected('stale-intent')
             intake_data = {key: value for key, value in body.items()
@@ -470,7 +583,7 @@ class NativeWorkflowBoundary(WorkflowBoundary):
             except ValueError as exc:
                 raise WorkflowRejected('permission') from exc
             if (intake.intent_digest != body['intent_digest']
-                    or not self.verify_authority(cursor, intake)):
+                    or (not historical and not self.verify_authority(cursor, intake))):
                 permission = 'deny'
             bindings[node['key']] = task_id
             limits[node['key']] = body['limits']
@@ -487,6 +600,9 @@ class NativeWorkflowBoundary(WorkflowBoundary):
                        limits=limits, graph=graph,
                        sources=bundle.to_dict(),
                        source_documents=[dict(identity=source.to_dict(), content=source.content) for source in bundle.sources])
+        if continuation is not None:
+            context['observed_integration'] = dict(merged_node=integrated_key,
+                operation_key=continuation['operation_key'], current_head_sha=head)
         state = dict(graph_digest=graph['graph_digest'], authority_digest=authority_digest,
                      owner=route['session_id'], permission=permission, source_current=True,
                      convergence=report['status'], nodes=nodes, bindings=bindings, accepted=accepted,
@@ -495,12 +611,23 @@ class NativeWorkflowBoundary(WorkflowBoundary):
             task_id, _, run_id, _, _ = by_source[source_ids[node['key']]]
             # A current, fenced completed result plus deterministic semantic pass is
             # acceptance. A terminal proposal or external phase alone cannot pass.
+            historical = node['key'] == integrated_key
+            node_authority = predecessor['authority_digest'] if historical else authority_digest
+            node_head = predecessor['head'] if historical else head
             cursor.execute('SELECT factory.workflow_prerequisite_evidence_v1(%s,%s,%s,%s,%s)',
-                           (task_id, self.repository_id, self.intent_source_digest(graph['graph_digest'], authority_digest, node['key']), authority['spec_digest'], head))
+                           (task_id, self.repository_id, self.intent_source_digest(graph['graph_digest'], node_authority, node['key']), authority['spec_digest'], node_head))
             value = cursor.fetchone()[0]
             if isinstance(value, str):
                 value = json.loads(value)
-            if value is not None and 'proof' in value:
+            if historical:
+                if not isinstance(value, dict) or value.get('proof') != continuation['merged_evidence']:
+                    raise WorkflowRejected('continuation-merged-evidence-unavailable')
+                # Keep the old authority digest: this is a preserved dependency
+                # from an observed identical-tree merge, not a new semantic PASS.
+                binding = self.acceptance_binding(state, node['key'])
+                accepted[node['key']] = dict(binding, authority_digest=node_authority,
+                    evidence=value['proof'], historical_integration=continuation['operation_key'])
+            elif value is not None and 'proof' in value:
                 accepted[node['key']] = dict(self.acceptance_binding(state, node['key']), evidence=value['proof'])
             elif value is not None and value.get('stale') is True:
                 accepted[node['key']] = {'stale': True}
