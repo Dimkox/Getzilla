@@ -30,6 +30,38 @@ def _check_time(deadline):
         raise MetadataUnavailable('metadata-deadline')
 
 
+_SOURCE_CI_OPERATIONS = frozenset({
+    'source_workflow_blob', 'source_workflow_runs', 'source_run', 'source_attempt',
+    'source_jobs', 'source_suite', 'source_check',
+})
+
+
+def _source_ci_suffix(operation, argument):
+    def identifier(value):
+        return type(value) is int and 0 < value <= 9223372036854775807
+
+    def sha(value):
+        return type(value) is str and re.fullmatch(r'[0-9a-f]{40}', value) is not None
+
+    if operation == 'source_workflow_blob' and type(argument) is dict and set(argument) == {'path', 'sha'}:
+        path = argument['path']
+        if (type(path) is str and re.fullmatch(r'\.github/workflows/[A-Za-z0-9][A-Za-z0-9_.-]{0,127}\.ya?ml', path)
+                and sha(argument['sha'])):
+            return f"/contents/{path}?ref={argument['sha']}"
+    elif operation == 'source_workflow_runs' and type(argument) is dict and set(argument) == {'workflow', 'sha'}:
+        if identifier(argument['workflow']) and sha(argument['sha']):
+            return (f"/actions/workflows/{argument['workflow']}/runs?branch=main&event=push"
+                    f"&head_sha={argument['sha']}&per_page=100&page=1")
+    elif operation in ('source_run', 'source_suite', 'source_check') and identifier(argument):
+        prefix = {'source_run': '/actions/runs/', 'source_suite': '/check-suites/', 'source_check': '/check-runs/'}[operation]
+        return prefix + str(argument)
+    elif operation in ('source_attempt', 'source_jobs') and type(argument) is dict and set(argument) == {'run', 'attempt'}:
+        if identifier(argument['run']) and identifier(argument['attempt']):
+            path = f"/actions/runs/{argument['run']}/attempts/{argument['attempt']}"
+            return path if operation == 'source_attempt' else path + '/jobs?per_page=100&page=1'
+    raise MetadataUnavailable('metadata-operation')
+
+
 def _url(repository, operation, argument):
     if (type(repository) is not str or not re.fullmatch(r'[A-Za-z0-9_.-]{1,100}/[A-Za-z0-9_.-]{1,100}', repository)
             or any(part in {'.', '..'} for part in repository.split('/'))):
@@ -46,6 +78,8 @@ def _url(repository, operation, argument):
         suffix = '/git/tags/' + argument
     elif operation == 'release_asset' and type(argument) is int and 0 < argument <= 9223372036854775807:
         suffix = '/releases/assets/' + str(argument)
+    elif repository == 'Dimkox/Getzilla' and operation in _SOURCE_CI_OPERATIONS:
+        suffix = _source_ci_suffix(operation, argument)
     else:
         raise MetadataUnavailable('metadata-operation')
     return 'https://api.github.com/repos/' + repository + suffix
@@ -297,6 +331,27 @@ class AnonymousGitHubMetadata:
 
     def release_asset(self, asset_id):
         return self._request('release_asset', asset_id)
+
+    def source_workflow_blob(self, path, exact_sha):
+        return self._request('source_workflow_blob', {'path': path, 'sha': exact_sha})
+
+    def source_workflow_runs(self, workflow_id, exact_sha):
+        return self._request('source_workflow_runs', {'workflow': workflow_id, 'sha': exact_sha})
+
+    def source_run(self, run_id):
+        return self._request('source_run', run_id)
+
+    def source_attempt(self, run_id, attempt):
+        return self._request('source_attempt', {'run': run_id, 'attempt': attempt})
+
+    def source_jobs(self, run_id, attempt):
+        return self._request('source_jobs', {'run': run_id, 'attempt': attempt})
+
+    def source_suite(self, suite_id):
+        return self._request('source_suite', suite_id)
+
+    def source_check(self, check_id):
+        return self._request('source_check', check_id)
 
     def _request(self, operation, argument):
         if self._failed:
