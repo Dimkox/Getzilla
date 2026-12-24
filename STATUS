@@ -1951,3 +1951,6 @@
 2026-12-24T21:03:12Z stage 0 3097ae96 T14 uninstalled durable cleanup obligation
 2026-12-24T21:06:15Z review 0 PR#1214 73317aaa0d53c1d8ffabd492b8d122dc3d2abfc8
 2026-12-24T21:06:15Z ready 0 PR#1212 b3b85d13 exact App clean, required CI pending
+2026-12-24T21:09:20Z hold 1 PR#1208 legacy receipt custody concern; observer-only revision
+2026-12-24T21:09:20Z stage 0 831c0940 T11 disabled guarded host PG28, zero reservations
+2026-12-24T21:09:20Z stage 0 61abf85d T07 independent original holdout provenance PG27
