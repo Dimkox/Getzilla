@@ -1648,3 +1648,6 @@
 2026-12-24T10:00:00Z ci 0 PR#1158 exact Linux/Windows PASS run51555696720; Jira258/12811
 2026-12-24T10:00:00Z review_active 0 PR#1158 native reviewer exact final recheck; Jira258/12811
 2026-12-24T09:10:00Z review_result APPROVE PR#1158 855220a3d7fe109aebfa23aa93893be4fccd72ef exact Linux+Windows SUCCESS App review clean
+2026-12-24T10:01:00Z owner 0 PR#1158 delegated exact approval; Jira400/12813,258/12814
+2026-12-24T10:02:00Z preflight 0 PR#1158 exact dry-run permitted; Jira258/12815
+2026-12-24T10:03:33Z merge 0 PR#1158 59ad0747afdc26db57dfd97c22a4b09c337e9eda; Jira258/12817
