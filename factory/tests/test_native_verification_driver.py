@@ -3,6 +3,7 @@ from dataclasses import replace
 from pathlib import Path
 from tempfile import TemporaryDirectory
 import subprocess
+import sys
 import unittest
 
 from getzilla_factory.contracts import ContractError, canonical_digest
@@ -18,6 +19,7 @@ from .test_semantic_bridge import bridge_material
 from .test_verification_runner import CoordinatorStore, ValidatorStore, AdjudicatorStore, verifier_identity
 
 
+@unittest.skipUnless(sys.platform == "linux", "native read-only Bubblewrap holdout is Linux-only")
 class NativeDriverTests(unittest.TestCase):
     def setUp(self):
         temp = TemporaryDirectory()
