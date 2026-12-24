@@ -1,11 +1,211 @@
 """Bind product scenarios and delivery to the native task graph."""
 
+import ast
 from functools import partial
-from hashlib import sha256
+from hashlib import sha1, sha256
+import os
+from pathlib import Path
+import re
+import shutil
+import subprocess
+import tomllib
+from uuid import UUID
 
-from .contracts import ContractError
+from .contracts import ContractError, HEX40, canonical_digest
 from .product_intake import ProductIntent, publish_product_intake
 from .workflow import NativeWorkflowBoundary, WorkflowRejected
+
+
+
+_CLAW_SOURCE_FILES = (
+    "factory/runtime/gf_deploy.sh",
+    "factory/runtime/gf_deploy_next.py",
+    "factory/runtime/getzilla-factory.service.in",
+    "factory/runtime/getzilla-factory-worker.service.in",
+    "factory/pyproject.toml",
+    "factory/src/getzilla_factory/server.py",
+)
+_CLAW_LAYOUT = {
+    "releases": "/opt/getzilla-factory/releases",
+    "current": "/opt/getzilla-factory/current",
+    "persistent_data": "/var/lib/getzilla-factory",
+    "configuration": "/etc/getzilla-factory",
+    "runtime": "/run/getzilla-factory",
+    "database_volume": "getzilla-factory-pgdata",
+}
+
+
+def _claw_profile(profile):
+    try:
+        if type(profile) is not tuple or len(profile) != 5 or any(not isinstance(item, str) for item in profile):
+            raise ValueError
+        directory, repository, task_id, target, child_ids = profile
+        root = Path(directory)
+        children = child_ids.split(",") if child_ids else []
+        if (repository != "Dimkox/Getzilla" or target != "claw"
+                or not root.is_absolute() or str(root) != directory or root.resolve(strict=True) != root
+                or not (root / ".git").is_dir() or (root / ".git").is_symlink()
+                or len(children) > 500 or len(set(children)) != len(children) or task_id in children
+                or any(str(UUID(value)) != value for value in (task_id, *children))):
+            raise ValueError
+    except (OSError, ValueError, RuntimeError) as exc:
+        raise ContractError("native_target_profile") from exc
+    return root
+
+
+def _claw_source_blobs(root, expected_sha, expected_tree):
+    if any(not isinstance(value, str) or not HEX40.fullmatch(value) for value in (expected_sha, expected_tree)):
+        raise ContractError("native_target_source_identity")
+    executable = shutil.which("git")
+    if executable is None:
+        raise ContractError("native_target_source_unavailable")
+    environment = {
+        "HOME": str(root), "PATH": os.defpath, "LC_ALL": "C",
+        "GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": os.devnull,
+        "GIT_NO_REPLACE_OBJECTS": "1", "GIT_NO_LAZY_FETCH": "1",
+        "GIT_ALLOW_PROTOCOL": "", "GIT_OPTIONAL_LOCKS": "0", "GIT_TERMINAL_PROMPT": "0",
+    }
+    if os.name == "nt" and "SYSTEMROOT" in os.environ:
+        environment["SYSTEMROOT"] = os.environ["SYSTEMROOT"]
+
+    def git(*args):
+        try:
+            result = subprocess.run((executable, *args), cwd=root, env=environment,
+                                    stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=15, check=False)
+        except (OSError, subprocess.SubprocessError) as exc:
+            raise ContractError("native_target_source_unavailable") from exc
+        if result.returncode or len(result.stdout) > 262144:
+            raise ContractError("native_target_source_unavailable")
+        return result.stdout
+
+    def fingerprint():
+        return (git("rev-parse", "HEAD").strip(), git("rev-parse", "HEAD^{tree}").strip())
+
+    before = fingerprint()
+    if before != (expected_sha.encode("ascii"), expected_tree.encode("ascii")):
+        raise ContractError("native_target_source_mismatch")
+    facts, documents = {}, {}
+    try:
+        for path in _CLAW_SOURCE_FILES:
+            entry = git("ls-tree", expected_sha, "--", path).decode("ascii").strip()
+            metadata, selected = entry.split("\t", 1)
+            mode, kind, object_name = metadata.split()
+            if (selected != path or mode not in {"100644", "100755"} or kind != "blob"
+                    or not HEX40.fullmatch(object_name)):
+                raise ValueError
+            size = int(git("cat-file", "-s", object_name))
+            if not 0 < size <= 262144:
+                raise ValueError
+            body = git("cat-file", "blob", object_name)
+            if (len(body) != size or sha1(f"blob {size}\0".encode() + body,
+                                        usedforsecurity=False).hexdigest() != object_name):
+                raise ValueError
+            documents[path] = body.decode("utf-8")
+            facts[path] = {"object_id": object_name, "sha256": sha256(body).hexdigest(), "mode": mode}
+    except (UnicodeError, ValueError) as exc:
+        raise ContractError("native_target_source_unavailable") from exc
+    if fingerprint() != before:
+        raise ContractError("native_target_source_mismatch")
+    return documents, facts
+
+
+def _unit_service(text):
+    section, values = None, {}
+    for raw in text.splitlines():
+        line = raw.strip()
+        if line.startswith("[") and line.endswith("]"):
+            section = line
+        elif section == "[Service]" and line and not line.startswith(("#", ";")):
+            key, separator, value = line.partition("=")
+            if not separator:
+                raise ContractError("native_target_layout_unsupported")
+            values.setdefault(key, []).append(value)
+    return values
+
+
+def _check_claw_source_layout(documents):
+    deployment = documents[_CLAW_SOURCE_FILES[0]]
+    shell_facts = {
+        "release_root": "/opt/getzilla-factory", "state": _CLAW_LAYOUT["persistent_data"],
+        "etc": _CLAW_LAYOUT["configuration"], "service_user": "getzilla-factory",
+        "pg_volume": _CLAW_LAYOUT["database_volume"], "repository": "Dimkox/Getzilla",
+    }
+    if any(re.findall(rf"^{key}=(.*)$", deployment, re.MULTILINE) != [value]
+           for key, value in shell_facts.items()):
+        raise ContractError("native_target_layout_unsupported")
+    for path, executable, environments, runtime in (
+        (_CLAW_SOURCE_FILES[2], "python -m getzilla_factory.server", ["factory.env"], ["getzilla-factory"]),
+        (_CLAW_SOURCE_FILES[3], "getzilla-factory run-worker", ["factory.env", "worker.env"], None),
+    ):
+        service = _unit_service(documents[path])
+        expected = {
+            "User": ["getzilla-factory"], "Group": ["getzilla-factory"],
+            "StateDirectory": ["getzilla-factory"], "WorkingDirectory": [_CLAW_LAYOUT["persistent_data"]],
+            "ExecStart": ["/opt/getzilla-factory/current/venv/bin/" + executable],
+            "EnvironmentFile": ["/etc/getzilla-factory/" + value for value in environments],
+            "ProtectSystem": ["strict"], "ProtectHome": ["true"], "NoNewPrivileges": ["true"],
+        }
+        if (any(service.get(key) != value for key, value in expected.items())
+                or service.get("RuntimeDirectory") != runtime
+                or {"RootDirectory", "RootImage", "BindPaths", "BindReadOnlyPaths", "ReadWritePaths"} & service.keys()):
+            raise ContractError("native_target_layout_unsupported")
+    try:
+        coordinator = ast.parse(documents[_CLAW_SOURCE_FILES[1]])
+        constants = {node.targets[0].id: node.value for node in coordinator.body
+                     if isinstance(node, ast.Assign) and len(node.targets) == 1
+                     and isinstance(node.targets[0], ast.Name)}
+        if any(ast.dump(constants.get(name)) != ast.dump(ast.parse(value, mode="eval").body)
+               for name, value in {
+                   "ROOT": 'Path("/opt/getzilla-factory")',
+                   "CLONE": 'Path("/var/lib/getzilla-factory/repo")',
+                   "SERVER": '"getzilla-factory.service"',
+                   "WORKER": '"getzilla-factory-worker.service"',
+               }.items()):
+            raise ValueError
+        deploy = next(node for node in coordinator.body if isinstance(node, ast.FunctionDef) and node.name == "deploy")
+        # Recognize the actual unconditional p1-4 packet path, not a mention
+        # of its name in an unreachable branch, docstring or fallback.
+        staged_effects = [
+            tuple(stmt.value.func.attr for stmt in block.body
+                  if isinstance(stmt, ast.Expr) and isinstance(stmt.value, ast.Call)
+                  and isinstance(stmt.value.func, ast.Attribute)
+                  and isinstance(stmt.value.func.value, ast.Name) and stmt.value.func.value.id == "ops")
+            for block in deploy.body if isinstance(block, ast.Try)
+        ]
+        scripts = tomllib.loads(documents[_CLAW_SOURCE_FILES[4]])["project"]["scripts"]
+        server = ast.parse(documents[_CLAW_SOURCE_FILES[5]])
+        main = next(node for node in server.body if isinstance(node, ast.FunctionDef) and node.name == "main")
+        expected_profile = ast.parse(
+            'profile = tuple(os.environ.get(f"FACTORY_PRODUCT_{name}", "") for name in '
+            '("REPOSITORY_ROOT", "REPOSITORY", "ROOT_TASK", "TARGET", "CHILD_TASKS"))'
+        ).body[0]
+        field_contract = any(ast.dump(node) == ast.dump(expected_profile) for node in main.body)
+    except (ValueError, KeyError, TypeError, SyntaxError, StopIteration) as exc:
+        raise ContractError("native_target_layout_unsupported") from exc
+    if (("preflight", "backup") not in staged_effects
+            or ("release", "import_bundle", "packet_worker", "units", "restart", "verify") not in staged_effects
+            or scripts.get("getzilla-factory") != "getzilla_factory.cli:main"
+            or scripts.get("getzilla-factory-server") != "getzilla_factory.server:main"
+            or not field_contract):
+        raise ContractError("native_target_layout_unsupported")
+
+
+def describe_claw_target_source(profile, expected_sha, expected_tree):
+    """Disabled source discovery for Claw; never a deployment or authority producer."""
+    root = _claw_profile(profile)
+    documents, facts = _claw_source_blobs(root, expected_sha, expected_tree)
+    _check_claw_source_layout(documents)
+    return {
+        "schema_version": 1, "state": "blocked_native_authority",
+        "adapter": "fixed-claw-factory-release", "source_mode": "packet-worker",
+        "repository": profile[1], "target": profile[3],
+        "product_profile_digest": canonical_digest({"contract": "factory.claw.source-profile/v1", "fields": profile}),
+        "source_sha": expected_sha, "source_tree": expected_tree, "source_files": facts,
+        "layout": dict(_CLAW_LAYOUT),
+        "reasons": ["native_product_deploy_profile_not_proven", "runtime_target_authority_unverified"],
+        "qualified": False, "activation_enabled": False, "host_verified": False, "runtime_profile_verified": False,
+        "remote_ref_verified": False, "worktree_verified": False,
+    }
 
 
 def compile_product_delivery(
