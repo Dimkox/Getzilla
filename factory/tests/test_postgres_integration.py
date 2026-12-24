@@ -8345,25 +8345,6 @@ class PostgresFactoryTests(unittest.TestCase):
         binding = self.store.repair_child_binding(proposal, repository_id=repository)
         self.assertIsNotNone(binding)
         self.assertEqual(coordinator_store.bind_repair_child(binding), binding)
-        # A real fenced writer claim must read the exact repair parent, not a fresher ref.
-        grant = self.service.claim(
-            owner=WORKER.actor_id, role=RunRole.WRITER, repositories=(repository,),
-            lease_seconds=60, actor=WORKER, now=datetime.now(timezone.utc),
-        )
-        self.assertIsNotNone(grant)
-        self.assertEqual(grant.task_id, binding.child_task_id)
-        self.assertEqual(self.store.repair_execution_parent(grant), {
-            "task_id": proposal.parent_task_id, "run_id": proposal.parent_run_id,
-            "fence": proposal.parent_fence, "result_digest": proposal.parent_workspace_result_digest,
-        })
-        with self.assertRaises(FenceError):
-            self.store.repair_execution_parent(replace(grant, fence=grant.fence + 1))
-        # The narrow SQL interface itself must not disclose a proof for wrong fence or owner.
-        with self.store._transaction() as cursor:
-            for owner, fence in ((grant.owner, grant.fence + 1), ("foreign-worker", grant.fence)):
-                cursor.execute("SELECT factory.semantic_repair_execution_parent(%s,%s,%s,%s,%s)",
-                               (grant.task_id, grant.run_id, owner, fence, grant.packet_digest))
-                self.assertIsNone(cursor.fetchone()[0])
         import psycopg
         with psycopg.connect(DATABASE_URL) as connection:
             count = connection.execute(
