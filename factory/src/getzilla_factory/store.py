@@ -27,7 +27,7 @@ from .brokers import (
     proposal_idempotency_key,
 )
 from .execution_contracts import RunManifestV1, TaskPacketV1, WorkspaceResultV1, workspace_evidence_digest
-from .migrations import discover_migrations
+from .migrations import AppliedMigration, MigrationError, discover_migrations, plan_migrations
 from .models import (
     Actor,
     ExecutionGrant,
@@ -1402,16 +1402,26 @@ class PostgresFactoryStore:
             raise StoreUnavailable("database unavailable") from exc
 
     def readiness(self) -> dict[str, object]:
-        with self._transaction() as cursor:
+        available = discover_migrations()
+        with self._transaction(consistent_read=True) as cursor:
+            cursor.execute("SELECT session_user,current_user")
+            session_user, role = cursor.fetchone()
+            # Bound the migration ledger read and reuse the exact migrator's
+            # immutable contiguous name/checksum contract, not just its maximum.
             cursor.execute(
-                "SELECT session_user,current_user,COALESCE(max(version),0) "
-                "FROM factory.schema_migrations GROUP BY session_user,current_user"
+                "SELECT version,name,sha256 FROM factory.schema_migrations ORDER BY version DESC LIMIT %s",
+                (len(available) + 1,),
             )
-            session_user, role, version = cursor.fetchone()
+            applied = tuple(AppliedMigration(*row) for row in reversed(cursor.fetchall()))
+            version = applied[-1].version if applied else 0
+            try:
+                schema_complete = not plan_migrations(available, applied)
+            except MigrationError:
+                schema_complete = False
             capacity_consistent = self._capacity_consistent(cursor)
             accounting_consistent = self._accounting_consistent(cursor)
             return {
-                "status": "ready" if version == len(discover_migrations()) and capacity_consistent and accounting_consistent else "not_ready",
+                "status": "ready" if schema_complete and capacity_consistent and accounting_consistent else "not_ready",
                 "session_user": session_user,
                 "database_role": role,
                 "schema_version": version,
