@@ -1728,3 +1728,6 @@
 2026-12-24T12:22:00Z verify 0 PR#1184 Linux/Windows PASS
 2026-12-24T12:27:30Z verify 0 PR#1177 GREEN51 FIT pass; mergeable
 2026-12-24T12:27:30Z review 0 PR#1177 6a334c06f91886daed465b6b1f7508d5061fedc4
+2026-12-24T12:38:00Z verify 0 PR#1186 RED5 GREEN74 FIT pass; native source bind
+2026-12-24T12:38:00Z review 0 PR#1186 c0df8eda5bac9de39a28507d92a01b6d04c8abbb
+2026-12-24T12:38:00Z fix_pending 0 PR#1177 prior P2 RED selector mismatch
