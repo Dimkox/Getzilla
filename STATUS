@@ -1878,3 +1878,4 @@
 2026-12-24T19:24:08Z review_result STATIC_APPROVE PR#1207 cc83c5aaf1bc7faeccd908fc8d3b462fcb4117ec App exact; CI pending
 2026-12-24T19:24:08Z review_result STATIC_APPROVE PR#1209 ecde83945f812f632e096d8aebf9f566bd6bdb09 App exact; CI pending
 2026-12-24T19:24:08Z review_result STATIC_APPROVE PR#1210 64314b02b62a72841bc95c49bab6658339d5010b App exact; CI pending
+2026-12-24T19:26:47Z t16_pg 0 PR#1207 cc83c5aa actual PG17.12 lifecycle/report GREEN23
