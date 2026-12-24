@@ -1866,3 +1866,5 @@
 2026-12-24T19:00:13Z review_result STATIC_APPROVE PR#1204 0cc938079d8768226e30b7b6d9bde2ddf07cc4b1 App exact; CI pending
 2026-12-24T19:00:13Z review_result STATIC_APPROVE PR#1205 fad48b072792515abbe69db9a92b78ede048ee09 App exact; CI pending
 2026-12-24T19:05:58Z t09_merge_observe 0 PR#1206 09da0962 real Git readback GREEN35 FIT pass
+2026-12-24T19:09:33Z t16_observe 0 PR#1207 cc83c5aa real API CLI flags GREEN15 FIT pass
+2026-12-24T19:09:33Z review 0 PR#1207 cc83c5aaf1bc7faeccd908fc8d3b462fcb4117ec
