@@ -24,6 +24,12 @@ CLIENT = "getzilla-native"
 LIMIT = 1024 * 1024
 RESPONSE_LIMIT = 4 * LIMIT
 REQUEST_TIMEOUT = 300
+# Match the packet writer's standalone request budget. The parent's absolute
+# packet deadline still governs the entire writer and checks.
+REQUEST_TIMEOUT_STEP = 30
+REQUEST_BYTES_PER_STEP = 32 * 1024
+REQUEST_TIMEOUT_MAX = 540
+PROXY_RESPONSE_MARGIN = 30
 # The Host that the unit of the existing proxy already admits for the packet client.
 HOST = "127.0.0.1:18791"
 INSTRUCTIONS = (
@@ -98,6 +104,12 @@ def read_files(opened):
     return sources
 
 
+def _socket_timeout(body_size):
+    model_seconds = min(REQUEST_TIMEOUT_MAX, REQUEST_TIMEOUT + REQUEST_TIMEOUT_STEP
+                        * ((max(1, body_size) - 1) // REQUEST_BYTES_PER_STEP))
+    return model_seconds + PROXY_RESPONSE_MARGIN
+
+
 def request(proxy, model, prompt, sources):
     body = json.dumps({"model": model, "stream": False, "messages": [
         {"role": "system", "content": INSTRUCTIONS},
@@ -112,7 +124,7 @@ def request(proxy, model, prompt, sources):
         if not proxy.is_absolute() or not stat.S_ISSOCK(proxy.lstat().st_mode):
             raise Refusal("proxy_unavailable")
         with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as client:
-            client.settimeout(REQUEST_TIMEOUT)
+            client.settimeout(_socket_timeout(len(body)))
             client.connect(str(proxy))
             client.sendall(head + body)
             with client.makefile("rb") as stream:

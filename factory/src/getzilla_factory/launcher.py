@@ -680,6 +680,38 @@ class LocalWriterDispatch:
         self._release_run_failed(grant.lease, FailureClass.PROVIDER_TRANSPORT_UNAVAILABLE, diagnostic[:500])
         raise LauncherError("parent_result_unavailable")
 
+    def _verified_parent_starts(self, parents) -> tuple[str, ...]:
+        """The exact result commit of the one accepted parent, from the stored result of that run.
+
+        The acceptance proof names the parent task, the run, its fence and the digest of its stored
+        workspace result. The stored result of that run names the commit that was finalized. The
+        result ref of the parent run must still name that commit: anchor_result replaces a ref
+        without an old-value condition, so the ref alone is not the accepted commit. Several parents
+        have no single start commit.
+        """
+        if len(parents) != 1:
+            raise LauncherError("parent_result_ambiguous")
+        parent = parents[0]
+        rows = [row for row in self.service.store.task_results(parent["task_id"])
+                if row["run_id"] == parent["run_id"]]
+        if len(rows) != 1:
+            raise LauncherError("parent_result_unverified")
+        (row,) = rows
+        head = row["exact_head_sha"]
+        if (row["fence"] != parent["fence"] or row["workspace_result_digest"] != parent["result_digest"]
+                or row["terminal_stage"] != "completed" or not isinstance(head, str)
+                or not HEX40.fullmatch(head)):
+            raise LauncherError("parent_result_unverified")
+        ref = result_ref(parent["task_id"], parent["run_id"])
+        try:
+            anchored = _git(self.profile.repository_root, "rev-parse", "--verify", "-q",
+                            ref + "^{commit}").decode("ascii", "strict").strip()
+        except (OSError, subprocess.SubprocessError, UnicodeDecodeError) as exc:
+            raise LauncherError("parent_result_unavailable") from exc
+        if anchored != head:
+            raise LauncherError("parent_result_ref_mismatch")
+        return (head,)
+
     def _release_run_failed(self, lease: LeaseGrant, failure: FailureClass, diagnostic: str) -> None:
         """Terminate the claimed run as an infrastructure failure with its exact reason."""
         self.service.release(
@@ -759,7 +791,21 @@ class LocalWriterDispatch:
                 prompt = native_prompt if native_prompt is not None else self.profile.prompt
                 if packet.provider.adapter_id == packet_client.CLIENT:
                     prompt = packet_scope.prompt(packet_scope.verify_packet(packet))
-                result = writer.run(packet, prompt, stop=stop, parent_results=parents)
+                parent_starts: tuple[str, ...] = ()
+                if parents and native_prompt is not None:
+                    try:
+                        parent_starts = self._verified_parent_starts(parents)
+                        _git(self.profile.repository_root, "merge-base", "--is-ancestor",
+                             packet.authority.exact_head_sha, parent_starts[0])
+                    except (LauncherError, StoreError, OSError, subprocess.SubprocessError) as exc:
+                        diagnostic = exc.args[0] if isinstance(exc, LauncherError) else "parent_result_unverified"
+                        self._release_run_failed(lease, FailureClass.VALIDATION, str(diagnostic)[:500])
+                        raise LauncherError(str(diagnostic)) from exc
+                if parent_starts:
+                    result = writer.run(packet, prompt, stop=stop, parent_results=parents,
+                                        parent_starts=parent_starts)
+                else:
+                    result = writer.run(packet, prompt, stop=stop, parent_results=parents)
         except Exception:
             if stop.triggered:
                 # A stopped writer keeps its worktree: the janitor moves the run to quarantine, and
