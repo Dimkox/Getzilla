@@ -16,3 +16,41 @@ This is the reviewed **offline execution transaction**, not an authorization pro
 - Preflight uses unique source and backup directories; pre-mutation failure removes only directories created by the invocation. No predictable backup directory blocks retrying the same SHA.
 - HUP, TERM and INT request rollback; further signals are ignored while rollback and old-release verification are executing. Systemctl has a 150-second timeout, beyond the unit stop deadline. A stop failure does not skip restoring files or the current pointer, but an incomplete restoration is not reported as success.
 - Tests use real private temporary files and a Git bundle for mode/owner/content restore, source-link substitution, rejected staging names, failed stop, repeated attempts, checksum and unqualified history; signal handlers are invoked only within tests. No host service or sudo is exercised by these tests.
+
+## Optional native deployment effect (local proposal, not activated)
+
+Version 1 qualification and output remain unchanged. Version 2 is an opt-in
+extension of the *same* independently produced root-owned qualification, not a
+new source of authority. It requires the exact repository/root/intent, accepted
+source and specification digests, lifecycle revision, and fixed target `claw`.
+The actual independent qualification producer still needs to read and bind these
+facts while maintaining complete-batch idle and holding the existing merge/intake
+gates; do not generate this envelope from an unverified caller or stdout. No
+producer or permission is installed by this proposal.
+
+The designated operator would need to pre-provision the fixed root-owned,
+non-writable-by-worker effect directory under the existing Factory installation,
+readable by the explicitly authorized installed lifecycle reader. Version 2
+preflight refuses absent/untrusted custody. No runtime configuration or
+permissions are changed in this proposal.
+
+Only after existing p0–4 successfully return, the fixed coordinator confirms
+fresh exact release and both systemd invocation IDs around its bounded readiness
+probe, and stores the closed canonical effect with the digest of the actual
+qualification bytes. The data file is fsynced, read-only and published without
+overwriting an existing reference, then the directory is fsynced. The returned
+effect digest is only a locator, not evidence supplied by caller stdout. The
+existing version-1 p1–4 rollback is unchanged; neither verified rollback nor a
+failed rollback emits a native effect. If post-effect recording fails after
+successful p4, report `deployment_effect_unavailable`; do not auto-retry or
+silently roll back a possibly already published verified effect. An absent,
+ambiguous or mutable effect is never accepted.
+
+The proposed installed read-only `resolve_deployment_acceptance` checks the
+content-addressed fixed file, exact live invocation/release and the matching
+persisted accepted intent, source/spec digests and current lifecycle revision in
+the existing transaction. It is not automatically composed with
+`ClawTargetEvidence`, nor does it create or replace a product grant. The
+controller must legitimately reacquire its root lease after deployment, then
+the existing authorized product transition may use a separately reviewed and
+explicitly composed resolver. The default packet profile is not altered.

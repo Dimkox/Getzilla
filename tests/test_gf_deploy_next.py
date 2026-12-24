@@ -43,6 +43,135 @@ class DeployNextTests(unittest.TestCase):
             with self.subTest(changes=changes), self.assertRaises(module.DeployRefused):
                 self.manifest(**changes)
 
+    def native_scope(self):
+        return dict(repository="Dimkox/Getzilla", root="11111111-1111-4111-8111-111111111111",
+                    intent="22222222-2222-4222-8222-222222222222",
+                    source_digest="4"*64, spec_digest="5"*64, revision=3, target="claw")
+
+    def test_qualification_native_scope_is_strict_opt_in(self):
+        scope = self.native_scope()
+        self.assertIsNone(self.manifest().native_scope)
+        self.assertEqual(self.manifest(schema_version=2,native_scope=scope).native_scope,scope)
+        for changes in (dict(schema_version=1,native_scope=scope), dict(schema_version=2),
+                        dict(schema_version=2,native_scope={**scope,"target":"foreign"}),
+                        dict(schema_version=2,native_scope={**scope,"revision":True}),
+                        dict(schema_version=2,native_scope={**scope,"root":"not-uuid"}),
+                        dict(schema_version=2,native_scope={**scope,"passed":True}),
+                        dict(schema_version=2,native_scope={**scope,"source_digest":""})):
+            with self.subTest(changes=changes), self.assertRaises(module.DeployRefused):
+                self.manifest(**changes)
+
+    def test_native_terminal_publication_is_after_successful_p0_to_p4(self):
+        ops = Mock()
+        q = self.manifest(schema_version=2,native_scope=self.native_scope())
+        module.deploy(ops,q,qualification_digest="6"*64)
+        self.assertEqual(ops.method_calls[-2:],
+                         [call.verify(q.main_sha),call.publish_native_effect(q,"6"*64)])
+        for stage in ("preflight","backup","release","import_bundle","packet_worker","units","restart","verify"):
+            with self.subTest(stage=stage):
+                ops=Mock()
+                getattr(ops,stage).side_effect=[OSError("private"),None]
+                with self.assertRaises((OSError,module.DeployRefused)):
+                    module.deploy(ops,q,qualification_digest="6"*64)
+                ops.publish_native_effect.assert_not_called()
+        ops=Mock()
+        ops.publish_native_effect.side_effect=OSError("private")
+        with self.assertRaisesRegex(module.DeployRefused,"deployment_effect_unavailable"):
+            module.deploy(ops,q,qualification_digest="6"*64)
+        ops.rollback.assert_not_called()
+
+    @unittest.skipUnless(os.name=="posix","POSIX atomic effect publication")
+    def test_native_effect_uses_real_immutable_file_and_refuses_duplicate(self):
+        from hashlib import sha256
+        from unittest.mock import patch
+
+        with TemporaryDirectory() as directory:
+            effects=Path(directory)
+            q=self.manifest(schema_version=2,native_scope=self.native_scope())
+            ops=module.HostOps()
+            with (patch.object(module,"NATIVE_EFFECTS",effects),
+                  patch.object(module,"root_directory"),
+                  patch.object(ops,"_native_identity",return_value=("7"*32,"8"*32)) as identity,
+                  patch.object(ops,"_native_health") as health):
+                ref=ops.publish_native_effect(q,"6"*64)
+                actual=effects/(ref+".json")
+                self.assertEqual(sha256(actual.read_bytes()).hexdigest(),ref)
+                self.assertEqual(actual.stat().st_mode & 0o777,0o444)
+                self.assertEqual(actual.stat().st_nlink,1)
+                self.assertEqual(len(list(effects.iterdir())),1)
+                record=json.loads(actual.read_bytes())
+                self.assertEqual(record["scope"],q.native_scope)
+                self.assertEqual(record["qualification_digest"],"6"*64)
+                self.assertEqual(record["worker_invocation"],"7"*32)
+                self.assertEqual(identity.call_count,2)
+                health.assert_called_once()
+                with self.assertRaises(FileExistsError):
+                    ops.publish_native_effect(q,"6"*64)
+                self.assertEqual(len(list(effects.iterdir())),1)
+                identity.side_effect=[("7"*32,"8"*32),("9"*32,"8"*32)]
+                with self.assertRaises(module.DeployRefused):
+                    ops.publish_native_effect(q,"7"*64)
+                self.assertEqual(len(list(effects.iterdir())),1)
+
+    @unittest.skipUnless(os.name=="posix","POSIX exact release identity")
+    def test_native_identity_reads_exact_marker_and_systemd_invocations(self):
+        from types import SimpleNamespace
+        from unittest.mock import patch
+
+        with TemporaryDirectory() as directory:
+            root=Path(directory).resolve()
+            release=root/"releases"/HEAD
+            release.mkdir(parents=True)
+            marker=release/"RELEASE_SHA"
+            marker.write_bytes(HEAD.encode("ascii")+b"\n")
+            current=root/"current"
+            current.symlink_to(release)
+            original=Path.lstat
+            def owned_link(path,*args,**kwargs):
+                info=original(path,*args,**kwargs)
+                if path==current:
+                    return SimpleNamespace(st_mode=info.st_mode,st_uid=0)
+                return info
+            worker=dict(ActiveState="active",SubState="running",NRestarts="0",
+                        StatusText=f"Factory packet v2 {HEAD} "+"7"*32,InvocationID="7"*32)
+            server=dict(ActiveState="active",SubState="running",NRestarts="0",InvocationID="8"*32)
+            ops=module.HostOps()
+            with (patch.object(module,"ROOT",root),
+                  patch.object(module,"root_directory"),
+                  patch.object(module,"root_regular",lambda p:p.stat()),
+                  patch.object(Path,"lstat",owned_link),
+                  patch.object(ops,"_native_properties",side_effect=lambda unit,*fields:
+                      {k:(worker if unit==module.WORKER else server)[k] for k in fields})):
+                self.assertEqual(ops._native_identity(HEAD),("7"*32,"8"*32))
+                server["InvocationID"]=""
+                with self.assertRaises(module.DeployRefused):
+                    ops._native_identity(HEAD)
+                server["InvocationID"]="8"*32
+                marker.write_bytes(BEFORE.encode("ascii"))
+                with self.assertRaises(module.DeployRefused):
+                    ops._native_identity(HEAD)
+
+    def test_native_systemd_and_readiness_reads_are_bounded(self):
+        from unittest.mock import patch
+        ops=module.HostOps()
+        with patch.object(module,"command",return_value=b"InvocationID="+b"a"*32) as command:
+            self.assertEqual(ops._native_properties(module.SERVER,"InvocationID"),{"InvocationID":"a"*32})
+            command.assert_called_once_with(["/usr/bin/systemctl","show",module.SERVER,"-p","InvocationID"],
+                                            timeout=3)
+        with patch.object(module,"command",return_value=b"InvocationID=one\nInvocationID=two"):
+            with self.assertRaises(module.DeployRefused):
+                ops._native_properties(module.SERVER,"InvocationID")
+        with patch.object(module,"command",return_value=b"503"):
+            with self.assertRaises(module.DeployRefused):
+                ops._native_health()
+
+    def test_native_without_qualification_digest_refuses_before_mutation(self):
+        ops=Mock()
+        q=self.manifest(schema_version=2,native_scope=self.native_scope())
+        with self.assertRaises(module.DeployRefused):
+            module.deploy(ops,q)
+        self.assertEqual(ops.method_calls,[])
+
     def test_qualification_rejects_duplicate_keys(self):
         raw = json.dumps(qualification()).replace('"schema_version": 1', '"schema_version": 1, "schema_version": 1')
         with self.assertRaises(module.DeployRefused):
@@ -312,6 +441,102 @@ class DeployNextTests(unittest.TestCase):
                     with self.assertRaisesRegex(module.DeployRefused, "unqualified_history"):
                         next_op.preflight(q)
                 next_op.discard_preflight()
+
+    @unittest.skipUnless(os.name=="posix","POSIX private bundle staging")
+    def test_import_bundle_private_installation_parent_real_git_and_cleanup(self):
+        import dataclasses
+        import pwd
+        import subprocess
+        from types import SimpleNamespace
+        from unittest.mock import patch
+
+        with TemporaryDirectory() as directory:
+            base=Path(directory).resolve()
+            root=base/"installation"
+            root.mkdir(mode=0o755)
+            inbox=root/"inbox"
+            inbox.mkdir()
+            unrelated=root/"gf-deploy-next-existing"
+            unrelated.mkdir()
+            witness=unrelated/"keep"
+            witness.write_bytes(b"untouched")
+            source=base/"source"
+            source.mkdir()
+            clone=base/"clone"
+            def git(repo,*args):
+                return subprocess.check_output(["/usr/bin/git","-C",str(repo),*args],stderr=subprocess.DEVNULL)
+            git(source,"init","-b","main")
+            git(source,"config","user.email","test@example.invalid")
+            git(source,"config","user.name","Test")
+            git(source,"commit","--allow-empty","-m","base")
+            subprocess.check_call(["/usr/bin/git","clone","-q",str(source),str(clone)])
+            old=(git(clone,"rev-parse","HEAD"),git(clone,"show-ref"))
+            git(source,"commit","--allow-empty","-m","next")
+            sha=git(source,"rev-parse","HEAD").decode().strip()
+            git(source,"bundle","create",str(inbox/"release.bundle"),"main")
+            q=dataclasses.replace(self.manifest(),main_sha=sha)
+            stages=[]
+            fail=False
+            real_lstat=Path.lstat
+
+            def simulated_parent_owner(path,*args,**kwargs):
+                info=real_lstat(path,*args,**kwargs)
+                if path==root:
+                    # Executor lacks root; retain the real file type/mode
+                    # and simulate only the privileged installation owner.
+                    return SimpleNamespace(st_mode=info.st_mode,st_uid=0)
+                return info
+
+            def worker_command(argv,*,timeout):
+                self.assertEqual(argv[:7],["/usr/sbin/runuser","-u","getzilla-factory","--",
+                                         "/usr/bin/git","-C",str(clone)])
+                self.assertEqual(timeout,120)
+                args=argv[7:]
+                if args[:2]==["bundle","verify"]:
+                    path=Path(args[2])
+                    self.assertEqual(path.parent.parent,root)
+                    self.assertEqual(path.parent.stat().st_mode & 0o777,0o700)
+                    self.assertEqual(path.stat().st_mode & 0o777,0o600)
+                    self.assertEqual(path.read_bytes(),(inbox/"release.bundle").read_bytes())
+                    stages.append(path.parent)
+                    if fail:
+                        raise subprocess.CalledProcessError(1,argv)
+                return git(clone,*args)
+
+            with (patch.object(module,"ROOT",root),patch.object(module,"INBOX",inbox),
+                  patch.object(module,"CLONE",clone),
+                  patch.object(Path,"lstat",simulated_parent_owner),
+                  patch.object(pwd,"getpwnam",return_value=SimpleNamespace(pw_uid=os.getuid(),pw_gid=os.getgid())),
+                  patch.object(module.os,"chown",side_effect=lambda path,uid,gid:
+                        self.assertEqual((uid,gid),(os.getuid(),os.getgid()))) as ownership,
+                  patch.object(module,"command",side_effect=worker_command) as commands):
+                op=module.HostOps()
+                op.import_bundle(q)
+                self.assertEqual((git(clone,"rev-parse","HEAD"),git(clone,"show-ref")),old)
+                git(clone,"cat-file","-e",sha+"^{commit}")
+                self.assertEqual([item.args[0] for item in ownership.call_args_list],
+                                 [stages[0]/"release.bundle",stages[0]])
+                self.assertFalse(stages[0].exists())
+                fail=True
+                with self.assertRaises(subprocess.CalledProcessError):
+                    op.import_bundle(q)
+                self.assertFalse(stages[1].exists())
+                root.chmod(0o777)
+                commands.reset_mock()
+                try:
+                    with self.assertRaisesRegex(module.DeployRefused,"untrusted_input"):
+                        op.import_bundle(q)
+                    commands.assert_not_called()
+                    self.assertEqual(list(root.glob("gf-deploy-next-*")),[unrelated])
+                    self.assertEqual(witness.read_bytes(),b"untouched")
+                finally:
+                    root.chmod(0o755)
+                alias=base/"installation-alias"
+                alias.symlink_to(root)
+                with patch.object(module,"ROOT",alias):
+                    with self.assertRaisesRegex(module.DeployRefused,"untrusted_input"):
+                        op.import_bundle(q)
+                    commands.assert_not_called()
 
     @unittest.skipUnless(os.name == "posix", "POSIX descriptor validation")
     def test_backup_rejects_source_symlink_swap_before_open(self):

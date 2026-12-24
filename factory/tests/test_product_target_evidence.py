@@ -219,6 +219,73 @@ class ClawTargetEvidencePostgresTests(unittest.TestCase):
         self.observed=replace(self.observed,worker_invocation="d"*32)
         self.assertIsNone(self.read(self.provider,self.root,"target_observed",ref))
 
+    @unittest.skipUnless(os.name=="posix","POSIX deployment effect file custody")
+    def test_native_deploy_effect_exact_real_file_and_database_binding(self):
+        from pathlib import Path
+        from tempfile import TemporaryDirectory
+        from types import SimpleNamespace
+        import json
+        from factory.runtime import gf_deploy_next as coordinator
+        from tests.test_gf_deploy_next import qualification, NOW
+        from getzilla_factory import native_deploy_effect as reader
+
+        device_uid = os.getuid()
+        real_fstat = os.fstat
+
+        def simulated_custody(fd):
+            info = real_fstat(fd)
+            # Executor is not root. Preserve every actual file/mutation
+            # attribute, simulating only the custody identity in this test.
+            fields = ("st_ino","st_size","st_mode","st_nlink","st_mtime_ns","st_ctime_ns")
+            return SimpleNamespace(**{key:getattr(info,key) for key in fields},
+                                   st_uid=0 if info.st_uid==device_uid else info.st_uid)
+
+        data = qualification()
+        data.update(schema_version=2,native_scope=dict(repository=self.repository,root=self.root,
+            intent=self.intent,source_digest=self.key,spec_digest=self.key,target=self.target,revision=0))
+        q=coordinator.Qualification.decode(json.dumps(data).encode(),now=NOW)
+        ops=coordinator.HostOps()
+        product_scope=(self.repository,self.root,self.target,())
+        with TemporaryDirectory() as directory:
+            effects=Path(directory)
+            with (patch.object(coordinator,"NATIVE_EFFECTS",effects),
+                  patch.object(coordinator,"root_directory"),
+                  patch.object(ops,"_native_identity",return_value=("b"*32,"c"*32)),
+                  patch.object(ops,"_native_health")):
+                ref=ops.publish_native_effect(q,"6"*64)
+                wrong=coordinator.Qualification.decode(json.dumps({
+                    **data,"native_scope":{**data["native_scope"],"source_digest":"f"*64}}).encode(),now=NOW)
+                wrong_ref=ops.publish_native_effect(wrong,"7"*64)
+                stale=coordinator.Qualification.decode(json.dumps({
+                    **data,"native_scope":{**data["native_scope"],"revision":1}}).encode(),now=NOW)
+                stale_ref=ops.publish_native_effect(stale,"8"*64)
+            with (patch.object(reader,"_EFFECTS",effects),
+                  patch.object(reader.host,"root_directory"),
+                  patch.object(reader.os,"fstat",side_effect=simulated_custody)):
+                resolve=reader.resolve_deployment_acceptance
+                self.assertEqual(self.read(resolve,product_scope,self.root,ref),
+                    dict(target="claw",release=SHA,acceptance_ref=ref))
+                self.assertIsNone(self.read(resolve,product_scope,self.root,wrong_ref))
+                self.assertIsNone(self.read(resolve,product_scope,self.root,stale_ref))
+                self.assertIsNone(self.read(resolve,product_scope,str(uuid4()),ref))
+                self.assertIsNone(self.read(resolve,product_scope,self.root,"a"*64))
+                self.observed=replace(self.observed,worker_invocation="d"*32)
+                self.assertIsNone(self.read(resolve,product_scope,self.root,ref))
+                self.observed=replace(self.observed,worker_invocation="b"*32)
+                file=effects/(ref+".json")
+                file.chmod(0o644)
+                self.assertIsNone(self.read(resolve,product_scope,self.root,ref))
+                file.chmod(0o444)
+                hardlink=effects/"linked"
+                os.link(file,hardlink)
+                self.assertIsNone(self.read(resolve,product_scope,self.root,ref))
+                hardlink.unlink()
+                self.append("acceptance",SHA,acceptance_ref=ref)
+                self.assertIsNone(self.read(resolve,product_scope,self.root,ref))
+                # Default target resolver remains incapable of creating
+                # acceptance from an effect record until explicitly wired.
+                self.assertIsNone(self.read(self.provider,self.root,"acceptance",ref))
+
     def test_terminal_failure_requires_active_release_and_fresh_host_proof(self):
         from getzilla_factory.gf_target_observation import DeployRefused, TargetFailureObservation
 

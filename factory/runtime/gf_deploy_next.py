@@ -18,11 +18,13 @@ import stat
 import subprocess
 import sys
 import time
+from uuid import UUID
 
 
 ROOT = Path("/opt/getzilla-factory")
 INBOX = ROOT / "deploy-next"
 BACKUPS = ROOT / "deploy-next-backups"
+NATIVE_EFFECTS = ROOT / "native-deploy-effects"
 CLONE = Path("/var/lib/getzilla-factory/repo")
 REPORT = Path("/var/lib/getzilla-factory-report/report.json")
 SERVER = "getzilla-factory.service"
@@ -81,6 +83,7 @@ class Qualification:
     active_tasks: int
     merge_quiesced: bool
     intake_quiesced: bool
+    native_scope: dict | None = None
 
     @classmethod
     def decode(cls, raw, *, now):
@@ -88,9 +91,23 @@ class Qualification:
             if type(raw) is not bytes or len(raw) > 65536:
                 raise ValueError()
             d = json.loads(raw, object_pairs_hook=closed_pairs)
-            if type(d) is not dict or set(d) != {f.name for f in dataclasses.fields(cls)}:
+            required = {f.name for f in dataclasses.fields(cls)} - {"native_scope"}
+            if type(d) is not dict or type(d.get("schema_version")) is not int:
                 raise ValueError()
-            if type(d["schema_version"]) is not int or d["schema_version"] != 1:
+            version = d["schema_version"]
+            if version == 1 and set(d) == required:
+                pass
+            elif version == 2 and set(d) == required | {"native_scope"}:
+                scope = d["native_scope"]
+                if (type(scope) is not dict or set(scope) != {
+                        "repository", "root", "intent", "source_digest", "spec_digest", "revision", "target"}
+                        or scope["repository"] != "Dimkox/Getzilla" or scope["target"] != "claw"
+                        or not all(type(scope[k]) is str and str(UUID(scope[k])) == scope[k]
+                                   for k in ("root", "intent"))
+                        or not all(hex_string(scope[k], 64) for k in ("source_digest","spec_digest"))
+                        or type(scope["revision"]) is not int or not 0 <= scope["revision"] <= 1000):
+                    raise ValueError()
+            else:
                 raise ValueError()
             if not all(hex_string(d[x], 40) for x in ("previous_sha", "main_sha", "tree")):
                 raise ValueError()
@@ -154,8 +171,10 @@ def rollback_signals():
             signal.signal(sig, handler)
 
 
-def deploy(ops, manifest):
+def deploy(ops, manifest, *, qualification_digest=None):
     """No mutation until p0 is verified; rollback on any partial p1–4 failure."""
+    if manifest.native_scope is not None and not hex_string(qualification_digest, 64):
+        raise DeployRefused("qualification_invalid")
     try:
         ops.preflight(manifest)
         ops.backup(manifest)
@@ -177,6 +196,14 @@ def deploy(ops, manifest):
         except BaseException:
             raise DeployRefused("rollback_failed") from None
         raise DeployRefused("deployment_rolled_back") from exc
+    if manifest.native_scope is not None:
+        # p1–4 already verified successfully. A recording fault is not a
+        # failed deployment; report a separate uncertain evidence outcome,
+        # never roll back an already published effect or auto-retry.
+        try:
+            return ops.publish_native_effect(manifest, qualification_digest)
+        except Exception as exc:
+            raise DeployRefused("deployment_effect_unavailable") from exc
 
 
 def root_regular(path):
@@ -273,6 +300,8 @@ class HostOps:
     def preflight(self, q):
         root_directory(ROOT)
         root_directory(INBOX)
+        if q.native_scope is not None:
+            root_directory(NATIVE_EFFECTS)
         for name, digest in (
             ("release.bundle", q.bundle_sha256), ("gf_deploy.sh", q.deploy_sha256),
             ("gf_bootstrap.py", q.bootstrap_sha256), ("constraints", q.constraints_sha256),
@@ -370,6 +399,11 @@ class HostOps:
         command([str(target / "venv/bin/python"), "-m", "pip", "check"], timeout=60)
 
     def import_bundle(self, q):
+        # The installed release root is already traversable by the worker
+        # and root-owned/non-writable. Reverify before allocating the private
+        # bundle directory so no unprivileged user can replace its top level.
+        root_directory(ROOT)
+
         def worker_git(*args):
             return command(["/usr/sbin/runuser", "-u", "getzilla-factory", "--", "/usr/bin/git",
                             "-C", str(CLONE), *args], timeout=120)
@@ -377,7 +411,7 @@ class HostOps:
         # Bundle copy is readable by only the existing worker identity.
         import pwd
         identity = pwd.getpwnam("getzilla-factory")
-        with tempfile.TemporaryDirectory(prefix="gf-deploy-next-", dir="/tmp") as work:
+        with tempfile.TemporaryDirectory(prefix="gf-deploy-next-", dir=ROOT) as work:
             folder = Path(work)
             path = folder / "release.bundle"
             # Copy while the directory is root-only; ownership changes last.
@@ -442,6 +476,86 @@ class HostOps:
             time.sleep(1)
         raise DeployRefused("worker_unready")
 
+    def _native_properties(self, unit, *fields):
+        raw = command(["/usr/bin/systemctl","show",unit,"-p",",".join(fields)],timeout=3)
+        if len(raw)>4096:
+            raise DeployRefused("deployment_effect_changed")
+        pairs=[line.split("=",1) for line in raw.decode("ascii").splitlines()]
+        result=dict(pairs)
+        if set(result)!=set(fields) or len(pairs)!=len(fields):
+            raise DeployRefused("deployment_effect_changed")
+        return result
+
+    def _native_health(self):
+        status=command(["/usr/sbin/runuser","-u","getzilla-factory","--","/usr/bin/curl",
+                        "--disable","--silent","--show-error","--max-time","3","--unix-socket",
+                        "/run/getzilla-factory/control.sock","--output","/dev/null",
+                        "--write-out","%{http_code}","http://localhost/health/ready"],timeout=4)
+        if status!=b"200":
+            raise DeployRefused("server_unready")
+
+    def _native_identity(self, sha):
+        target = ROOT / "releases" / sha
+        for directory in (ROOT, ROOT / "releases", target):
+            root_directory(directory)
+        current = ROOT / "current"
+        link = current.lstat()
+        if (not stat.S_ISLNK(link.st_mode) or link.st_uid != 0
+                or current.resolve(strict=True) != target):
+            raise DeployRefused("release_mismatch")
+        marker = target / "RELEASE_SHA"
+        if root_regular(marker).st_size not in (40,41) or marker.read_bytes() not in (
+                sha.encode("ascii"), sha.encode("ascii")+b"\n"):
+            raise DeployRefused("release_mismatch")
+        worker = self._native_properties(WORKER, "ActiveState", "SubState", "NRestarts", "StatusText", "InvocationID")
+        server = self._native_properties(SERVER, "ActiveState", "SubState", "NRestarts", "InvocationID")
+        invocations = worker.get("InvocationID"), server.get("InvocationID")
+        if (worker.get("ActiveState") != "active" or server.get("ActiveState") != "active"
+                or worker.get("SubState") != "running" or server.get("SubState") != "running"
+                or worker.get("NRestarts") != "0" or server.get("NRestarts") != "0"
+                or not all(hex_string(invocation,32) for invocation in invocations)
+                or worker.get("StatusText") != f"Factory packet v2 {sha} {invocations[0]}"):
+            raise DeployRefused("worker_unready")
+        return invocations
+
+    def publish_native_effect(self, q, qualification_digest):
+        # This method is called only by the fixed root command under its
+        # deployment lock, after p0–4. Directory provisioning is a separate
+        # reviewed operation and never performed by this command.
+        root_directory(NATIVE_EFFECTS)
+        start = time.monotonic_ns()
+        before = self._native_identity(q.main_sha)
+        self._native_health()
+        after = self._native_identity(q.main_sha)
+        if before != after or not 0 <= time.monotonic_ns()-start <= 15_000_000_000:
+            raise DeployRefused("deployment_effect_changed")
+        value = dict(schema="factory.native-deploy-effect/v1", scope=q.native_scope,
+            qualification_digest=qualification_digest, previous_release=q.previous_sha,
+            release=q.main_sha, tree=q.tree, bundle_sha256=q.bundle_sha256,
+            worker_invocation=after[0], server_invocation=after[1])
+        raw = json.dumps(value,ensure_ascii=False,sort_keys=True,separators=(",",":")).encode("utf-8")
+        digest = hashlib.sha256(raw).hexdigest()
+        destination = NATIVE_EFFECTS / (digest + ".json")
+        # A same-digest file is not overwritten; incomplete or ambiguous I/O
+        # is reported as unavailable. Atomic link publishes only a completed
+        # file. The reader requires canonical bytes, mode, owner and nlink=1.
+        fd, name = tempfile.mkstemp(prefix=".effect-", dir=NATIVE_EFFECTS)
+        try:
+            with os.fdopen(fd,"wb") as stream:
+                stream.write(raw)
+                stream.flush()
+                os.fchmod(stream.fileno(),0o444)
+                os.fsync(stream.fileno())
+            os.link(name,destination,follow_symlinks=False)
+        finally:
+            os.unlink(name)
+        directory_fd = os.open(NATIVE_EFFECTS,os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        try:
+            os.fsync(directory_fd)
+        finally:
+            os.close(directory_fd)
+        return digest
+
     def rollback(self, q):
         # If p4 never started, the previous processes are still running. In
         # particular, do not stop an unexpectedly active worker merely to undo p0–3.
@@ -498,10 +612,16 @@ def main():
         approval = INBOX / "qualified.json"
         if root_regular(approval).st_size > 65536:
             raise DeployRefused("qualification_invalid")
-        q = Qualification.decode(approval.read_bytes(), now=int(time.time()))
+        raw = approval.read_bytes()
+        q = Qualification.decode(raw, now=int(time.time()))
         with deployment_signals():
-            deploy(HostOps(), q)
-        print(json.dumps({"result": "deployed", "sha": q.main_sha}))
+            effect_ref = deploy(HostOps(), q, qualification_digest=hashlib.sha256(raw).hexdigest())
+        result = {"result": "deployed", "sha": q.main_sha}
+        if q.native_scope is not None:
+            # Locator only. Native acceptance must read the independently
+            # protected canonical record and verify current host/database.
+            result["effect_ref"] = effect_ref
+        print(json.dumps(result))
 
 
 if __name__ == "__main__":
