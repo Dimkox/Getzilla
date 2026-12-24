@@ -92,13 +92,18 @@ def stage_client():
     return verify_client()
 
 
-def verify_binding(profile):
-    """Return the staged client and its sha256 when the trusted profile runs exactly it, or refuse."""
+def verify_loaded_binding(loaded):
+    """Return the staged client and its sha256 when an already loaded profile runs exactly it, or refuse.
+
+    The caller passes the profile object that it loaded and will use. This function reads no profile file, so
+    the verified facts are the facts of that one snapshot.
+    """
     tool, digest = verify_client()
-    roles = json.loads(read_private_file(profile, MAX_PROFILE_BYTES, single_link=True))["allowed_roles"]
-    loaded = load_worker_profile(profile)
-    model, provider = loaded.model, loaded.selection.provider
-    if (roles != ["writer"] or model is None or (model.client_id, provider.adapter_id) != (CLIENT, CLIENT)
+    provider = loaded.selection.provider
+    trusted = loaded.registry._profiles.get(provider.provider_id)
+    roles = () if trusted is None else trusted.allowed_roles
+    model = loaded.model
+    if (roles != ("writer",) or model is None or (model.client_id, provider.adapter_id) != (CLIENT, CLIENT)
             or {model.client_version, provider.adapter_version, provider.native_version} != {CLIENT_VERSION}):
         raise ValueError("native_client_identity_mismatch")
     if (provider.adapter_digest, provider.native_digest) != (digest, digest):
@@ -112,6 +117,12 @@ def verify_binding(profile):
             or model.price_table != PriceTableV1(1, 0, 0, 0, 0, 0)):
         raise ValueError("native_client_model_not_free")
     return tool, digest
+
+
+def verify_binding(profile):
+    """Return the staged client and its sha256 when the trusted profile runs exactly it, or refuse."""
+    read_private_file(profile, MAX_PROFILE_BYTES, single_link=True)
+    return verify_loaded_binding(load_worker_profile(profile))
 
 
 def main(arguments):

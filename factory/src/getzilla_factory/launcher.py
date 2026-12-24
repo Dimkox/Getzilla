@@ -1068,6 +1068,15 @@ def worker_from_environment() -> WorkerProcess:
         # The native writer runs one published product root behind the boundary, or it does not start.
         raise LauncherError("native_worker_configuration")
     actors, worker, token_file, token = _worker_actor(settings)
+    if _native_profile(profile):
+        # The native lab worker runs the staged client of this release that its own loaded profile names, or it
+        # does not start. The check reads the snapshot above and never the profile file again.
+        from .native_install import verify_loaded_binding
+
+        try:
+            verify_loaded_binding(profile)
+        except ValueError as exc:
+            raise LauncherError(str(exc)) from exc
     runtime_root = private_runtime_root(profile.runtime_root)
     validate_writer_boundary(
         repository_root=profile.repository_root, runtime_root=runtime_root, socket_path=settings.socket_path,
