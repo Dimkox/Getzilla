@@ -1662,3 +1662,6 @@
 2026-12-24T10:09:51Z review_result APPROVE PR#1168 88be42d502bb100fe816efa2d008f1ef1e60f6a5 exact App clean Linux/Windows SUCCESS
 2026-12-24T10:09:51Z review_result APPROVE PR#1169 be483c8c3739fc44e62ff362710cc78c0474aff8 exact App clean Linux/Windows SUCCESS
 2026-12-24T10:09:51Z review_result APPROVE PR#1170 d0ed1947b6c2fc6cf2a606c05da72b27776fb66c exact App clean Linux/Windows SUCCESS
+2026-12-24T10:09:50Z intake fail #1171 checkout_unavailable main_changed; Jira258/12840
+2026-12-24T10:14:00Z owner 0 #563 9 fresh canonical approvals+delegated decisions; Jira258/12831-39
+2026-12-24T10:14:00Z review_active 0 PR#1069 fresh exact App complete; native recheck; Jira258/12840
