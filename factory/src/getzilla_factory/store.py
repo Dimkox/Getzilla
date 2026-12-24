@@ -69,6 +69,7 @@ from .semantic_contracts import (
     ValidatorIdentityV1,
 )
 from .semantic_repair import (
+    RepairChildProposalV1,
     RepairChildTaskBindingV1,
     RepairLifecycleResult,
     SemanticRepairRequestV1,
@@ -2230,6 +2231,39 @@ class PostgresFactoryStore:
         if intake.source_type == 'api' and is_root_workflow_source(intake.source_id):
             raise WorkflowRejected('root-workflow-publication-required')
         return self._intake_transaction(intake, actor, correlation_id=correlation_id)
+
+    def repair_child_binding(self, proposal: RepairChildProposalV1, *, repository_id: str):
+        """Observe an existing repair-child intake; never reserve or create another task."""
+        if not isinstance(proposal, RepairChildProposalV1) or proposal != RepairChildProposalV1.from_dict(
+                proposal.to_dict()):
+            raise StoreError("repair child proposal is invalid")
+        with self._transaction() as cursor:
+            cursor.execute("SELECT repository_id FROM factory.tasks WHERE task_id=%s", (proposal.parent_task_id,))
+            parent = cursor.fetchone()
+            if parent is None or parent[0] != repository_id:
+                raise StoreError("repair child repository mismatch")
+            cursor.execute(
+                """SELECT t.task_id::text,trim(i.intent_digest),trim(i.source_digest),
+                         t.intake_actor_kind,t.intake_actor_id,i.body->'governance'->>'exact_head_sha'
+                   FROM factory.tasks t JOIN factory.accepted_intents i ON i.intent_id=t.intent_id
+                   WHERE t.repository_id=%s AND i.repository_id=t.repository_id
+                     AND i.source_type='api' AND i.source_id=%s
+                   ORDER BY t.task_id LIMIT 2""",
+                (repository_id, proposal.digest),
+            )
+            rows = cursor.fetchall()
+        if not rows:
+            return None
+        if len(rows) != 1:
+            raise StoreError("repair child intake ambiguous")
+        task_id, intent_digest, source_digest, kind, actor_id, head = rows[0]
+        if (source_digest != proposal.digest or kind != "repair_broker"
+                or actor_id != "semantic-repair-child-broker" or head != proposal.parent_exact_head_sha):
+            raise StoreError("repair child intake proof mismatch")
+        return RepairChildTaskBindingV1.from_dict({
+            "schema_version": 1, "child_proposal_digest": proposal.digest,
+            "child_task_id": task_id, "child_intent_digest": intent_digest,
+        })
 
     def _intake_transaction(self, intake, actor, *, correlation_id, shared_cursor=None) -> IntakeResult:
         with self._transaction() if shared_cursor is None else nullcontext(shared_cursor) as cursor:

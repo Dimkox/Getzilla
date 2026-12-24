@@ -8227,6 +8227,124 @@ class PostgresFactoryTests(unittest.TestCase):
             self.assertEqual(cursor.fetchone()[0], "bound")
 
 
+    def test_repair_child_reconciliation_recovers_intake_before_binding(self):
+        fixture = self.semantic_repair_fixture(
+            namespace="broker-reconcile-root", source_id="broker-reconcile-root",
+            result_head_sha="4" * 40,
+        )
+        coordinator_store = PostgresSemanticCoordinatorStore(self.semantic_coordinator_url)
+        request = self.semantic_repair_request(fixture)
+        repair = coordinator_store.request_repair(
+            fixture["task"].task_id, request, idempotency_key=canonical_digest({"broker": "reconcile"}),
+        )
+        self.assertEqual(repair.decision, "repair")
+        proposal = repair.child_proposal
+        repository = fixture["task"].repository_id
+        self.assertIsNone(self.store.repair_child_binding(proposal, repository_id=repository))
+        child = self.semantic_repair_fixture(
+            namespace="broker-reconcile-child", source_id=proposal.digest,
+            child_source_digest=proposal.digest, parent_repair=repair,
+            result_head_sha="5" * 40, intake_only=True,
+        )
+        expected = RepairChildTaskBindingV1.from_dict({
+            "schema_version": 1, "child_proposal_digest": proposal.digest,
+            "child_task_id": child["task"].task_id, "child_intent_digest": child["intent_digest"],
+        })
+        # A crash after intake but before binding must not enqueue another child.
+        self.assertEqual(self.store.repair_child_binding(proposal, repository_id=repository), expected)
+        from getzilla_factory.repair_child_broker import FactoryRepairChildBroker
+
+        def no_duplicate_prepare(*_):
+            raise AssertionError("an already admitted child must be reconciled, not prepared again")
+
+        service = FactoryService(self.store, semantic_store=coordinator_store)
+        service.repair_child_broker = FactoryRepairChildBroker(
+            service, actor=REPAIR_CHILD_BROKER, prepare=no_duplicate_prepare,
+        )
+        coordinator_actor = Actor("repair-coordinator", "operator", frozenset({"semantic:repair"}),
+                                  frozenset({repository}))
+        for _ in range(2):
+            self.assertEqual(service.request_semantic_repair(
+                fixture["task"].task_id, request, actor=coordinator_actor,
+                idempotency_key=canonical_digest({"broker": "reconcile"}),
+            ), repair)
+        self.assertEqual(self.store.repair_child_binding(proposal, repository_id=repository), expected)
+        with self.assertRaises(StoreError):
+            self.store.repair_child_binding(proposal, repository_id="other/repository")
+        import psycopg
+        with psycopg.connect(DATABASE_URL) as connection:
+            count = connection.execute(
+                "SELECT count(*) FROM factory.tasks WHERE repository_id=%s AND source_id=%s",
+                (repository, proposal.digest),
+            ).fetchone()[0]
+        self.assertEqual(count, 1)
+
+    def test_repair_broker_intakes_exact_authorized_child_once(self):
+        from getzilla_factory.execution_contracts import ExecutionContractError
+        from getzilla_factory.repair_child_broker import FactoryRepairChildBroker
+
+        fixture = self.semantic_repair_fixture(
+            namespace="broker-new-root", source_id="broker-new-root", result_head_sha="4" * 40,
+        )
+        coordinator_store = PostgresSemanticCoordinatorStore(self.semantic_coordinator_url)
+        request = self.semantic_repair_request(fixture)
+        key = canonical_digest({"broker": "new-child"})
+        repair = coordinator_store.request_repair(fixture["task"].task_id, request, idempotency_key=key)
+        proposal = repair.child_proposal
+        repository = fixture["task"].repository_id
+        service = FactoryService(self.store, semantic_store=coordinator_store)
+        calls = []
+        bad = True
+
+        def prepare(proof, packet, now):
+            calls.append(proof.digest)
+            body = self.payload(repository=repository, source=proof.digest, authority_at=now)
+            body.update(request_id=proof.digest, source_type="api", source_digest=proof.digest,
+                        route_id=packet.authority.route_id, change_id=packet.authority.change_id,
+                        exact_base_sha=proof.exact_base_sha, spec_digest=packet.authority.spec_digest,
+                        policy_digest=packet.authority.policy_digest,
+                        acceptance_ids=list(packet.acceptance_ids[:-1] if bad else packet.acceptance_ids))
+            body["architecture"].update(exact_head_sha=proof.parent_exact_head_sha,
+                                        architecture_digest=packet.authority.architecture_digest)
+            body["governance"].update(exact_head_sha=proof.parent_exact_head_sha,
+                                      architecture_digest=packet.authority.architecture_digest,
+                                      governance_digest=packet.authority.governance_digest)
+            body["m0_authority"].update(observed_at=now.isoformat(), exact_head_sha=proof.parent_exact_head_sha)
+            caps = dict(max_cost_usd_micros=proof.max_cost_usd_micros, max_token_units=proof.max_token_units,
+                        max_output_bytes=proof.max_output_bytes, max_events=proof.max_events,
+                        infrastructure_retries=proof.infrastructure_retries_remaining,
+                        semantic_repairs=proof.budget_remaining_units,
+                        wall_seconds=int((proof.deadline_at - now).total_seconds()) - 120)
+            body["limits"] = {name: min(value, getattr(packet.limits, name), caps[name])
+                              for name, value in body["limits"].items()}
+            # This is the disposable fixture's existing exact trusted-authority observation.
+            return self.record_authority(body)
+
+        service.repair_child_broker = FactoryRepairChildBroker(
+            service, actor=REPAIR_CHILD_BROKER, prepare=prepare,
+        )
+        actor = Actor("repair-coordinator", "operator", frozenset({"semantic:repair"}),
+                      frozenset({repository}))
+        with self.assertRaisesRegex(ExecutionContractError, "repair_child_intake_mismatch"):
+            service.request_semantic_repair(fixture["task"].task_id, request, actor=actor, idempotency_key=key)
+        self.assertIsNone(self.store.repair_child_binding(proposal, repository_id=repository))
+        bad = False
+        for _ in range(2):
+            self.assertEqual(service.request_semantic_repair(
+                fixture["task"].task_id, request, actor=actor, idempotency_key=key,
+            ), repair)
+        self.assertEqual(calls, [proposal.digest, proposal.digest])
+        binding = self.store.repair_child_binding(proposal, repository_id=repository)
+        self.assertIsNotNone(binding)
+        self.assertEqual(coordinator_store.bind_repair_child(binding), binding)
+        import psycopg
+        with psycopg.connect(DATABASE_URL) as connection:
+            count = connection.execute(
+                "SELECT count(*) FROM factory.tasks WHERE repository_id=%s AND source_id=%s",
+                (repository, proposal.digest),
+            ).fetchone()[0]
+        self.assertEqual(count, 1)
+
     def test_repair_source_identity_and_claim_owner_are_atomic(self):
         import psycopg
 
