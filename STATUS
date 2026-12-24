@@ -1825,3 +1825,5 @@
 2026-12-24T17:17:08Z refuse 1 #1194 answer_not_json nemotron; second generation #1196
 2026-12-24T17:17:08Z t09 0 PR#1195 PG9/9 FIT pass Jira268/13088
 2026-12-24T17:17:08Z review 0 PR#1195 a4a773b6aabd258910ab85866f12783a8344f201
+2026-12-24T17:28:43Z fix 0 PR#1195 a867d423 undeclared_source ownership FIT/drift pass
+2026-12-24T17:28:43Z review 0 PR#1195 a867d423a8832b8a2f5dcc950210eb4c819c6027
