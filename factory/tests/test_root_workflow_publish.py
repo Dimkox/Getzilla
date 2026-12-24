@@ -8,7 +8,8 @@ from getzilla_factory.workflow import NativeWorkflowBoundary, WorkflowRejected, 
 from factory.tests.test_contracts import valid_intake
 
 
-class RootWorkflowPublicationTests(unittest.TestCase):
+class _RootWorkflowFixture:
+    """Share setup without inheriting another concrete test case."""
     def setUp(self):
         self.now = datetime.now(timezone.utc)
         payload = valid_intake()
@@ -26,6 +27,8 @@ class RootWorkflowPublicationTests(unittest.TestCase):
                         acceptance_ids=[criterion]) for key, criterion in [('a', 'AC-001'), ('b', 'AC-002')]],
         )
 
+
+class RootWorkflowPublicationTests(_RootWorkflowFixture, unittest.TestCase):
     def test_nodes_keep_the_root_handoffs_and_divide_spend(self):
         records = build_root_workflow_intakes(self.root, self.root_id, self.plan, self.proof, now=self.now)
         repeat = build_root_workflow_intakes(self.root, self.root_id, self.plan, self.proof, now=self.now)
@@ -63,7 +66,7 @@ class RootWorkflowPublicationTests(unittest.TestCase):
         self.assertEqual([item.policy_digest for _, item in records], [self.root.policy_digest] * 2)
 
 
-class FirstSuccessorRebindTests(RootWorkflowPublicationTests):
+class FirstSuccessorRebindTests(_RootWorkflowFixture, unittest.TestCase):
     def setUp(self):
         super().setUp()
         self.previous = build_root_workflow_intakes(
