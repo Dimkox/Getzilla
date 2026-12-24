@@ -8298,33 +8298,41 @@ class PostgresFactoryTests(unittest.TestCase):
 
         def prepare(proof, packet, now):
             calls.append(proof.digest)
-            body = self.payload(repository=repository, source=proof.digest, authority_at=now)
-            body.update(request_id=proof.digest, source_type="api", source_digest=proof.digest,
-                        route_id=packet.authority.route_id, change_id=packet.authority.change_id,
-                        exact_base_sha=proof.exact_base_sha, spec_digest=packet.authority.spec_digest,
-                        policy_digest=packet.authority.policy_digest,
-                        acceptance_ids=list(packet.acceptance_ids[:-1] if bad else packet.acceptance_ids))
-            body["architecture"].update(exact_head_sha=proof.parent_exact_head_sha,
-                                        architecture_digest=packet.authority.architecture_digest)
-            body["governance"].update(exact_head_sha=proof.parent_exact_head_sha,
-                                      architecture_digest=packet.authority.architecture_digest,
-                                      governance_digest=packet.authority.governance_digest)
-            body["m0_authority"].update(observed_at=now.isoformat(), exact_head_sha=proof.parent_exact_head_sha)
-            caps = dict(max_cost_usd_micros=proof.max_cost_usd_micros, max_token_units=proof.max_token_units,
-                        max_output_bytes=proof.max_output_bytes, max_events=proof.max_events,
-                        infrastructure_retries=proof.infrastructure_retries_remaining,
-                        semantic_repairs=proof.budget_remaining_units,
-                        wall_seconds=int((proof.deadline_at - now).total_seconds()) - 120)
-            body["limits"] = {name: min(value, getattr(packet.limits, name), caps[name])
-                              for name, value in body["limits"].items()}
-            # This is the disposable fixture's existing exact trusted-authority observation.
-            return self.record_authority(body)
+            body = self.store.prepare_repair_child_intake(proof, packet, now)
+            if bad:
+                body["acceptance_ids"] = body["acceptance_ids"][:-1]
+            return body
 
         service.repair_child_broker = FactoryRepairChildBroker(
             service, actor=REPAIR_CHILD_BROKER, prepare=prepare,
         )
         actor = Actor("repair-coordinator", "operator", frozenset({"semantic:repair"}),
                       frozenset({repository}))
+        with self.assertRaisesRegex(StoreError, "repair child authority unavailable"):
+            service.request_semantic_repair(fixture["task"].task_id, request, actor=actor, idempotency_key=key)
+        self.assertIsNone(self.store.repair_child_binding(proposal, repository_id=repository))
+        # A stale or foreign-issuer observation must not prepare a child.
+        stale = self.payload(repository=repository, authority_at=datetime.now(timezone.utc) - timedelta(seconds=301))
+        stale["m0_authority"]["exact_head_sha"] = proposal.parent_exact_head_sha
+        self.record_authority(stale)
+        import psycopg
+        with psycopg.connect(DATABASE_URL) as connection:
+            connection.execute(
+                """INSERT INTO factory.m0_authority_observations
+                   (observation_id,observed_at,check_name,exact_head_sha,issuer,evidence_digest,repository_id,policy_digest)
+                   VALUES (%s,%s,%s,%s,%s,%s,%s,%s)""",
+                (uuid.uuid4(), datetime.now(timezone.utc), stale["m0_authority"]["check_name"],
+                 proposal.parent_exact_head_sha, "foreign-fixture-issuer", uuid.uuid4().hex * 2,
+                 repository, stale["policy_digest"]),
+            )
+        with self.assertRaisesRegex(StoreError, "repair child authority unavailable"):
+            service.request_semantic_repair(fixture["task"].task_id, request, actor=actor, idempotency_key=key)
+        self.assertIsNone(self.store.repair_child_binding(proposal, repository_id=repository))
+        # Only the existing trusted observation producer may qualify the parent result.
+        # This disposable PG fixture records its own explicit observation.
+        qualified = self.payload(repository=repository, authority_at=datetime.now(timezone.utc))
+        qualified["m0_authority"]["exact_head_sha"] = proposal.parent_exact_head_sha
+        self.record_authority(qualified)
         with self.assertRaisesRegex(ExecutionContractError, "repair_child_intake_mismatch"):
             service.request_semantic_repair(fixture["task"].task_id, request, actor=actor, idempotency_key=key)
         self.assertIsNone(self.store.repair_child_binding(proposal, repository_id=repository))
@@ -8333,7 +8341,7 @@ class PostgresFactoryTests(unittest.TestCase):
             self.assertEqual(service.request_semantic_repair(
                 fixture["task"].task_id, request, actor=actor, idempotency_key=key,
             ), repair)
-        self.assertEqual(calls, [proposal.digest, proposal.digest])
+        self.assertEqual(calls, [proposal.digest] * 4)
         binding = self.store.repair_child_binding(proposal, repository_id=repository)
         self.assertIsNotNone(binding)
         self.assertEqual(coordinator_store.bind_repair_child(binding), binding)
