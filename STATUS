@@ -1629,3 +1629,5 @@
 2026-12-24T08:03:00Z preflight 0 #563 11 exact PRs clean tree; GREEN250; Jira258/12785
 2026-12-24T08:04:53Z intake 0 #1171 submitted7 skipped7 rate_limited retry09:00:12; Jira258/12786
 2026-12-24T08:19:00Z owner 0 #563 10 exact heads approved; standing delegation; Jira400/12787,258/12789-12798
+2026-12-24T08:30:00Z merge blocked #563 old parser stale SHA after owner approval; Jira258/12799
+2026-12-24T08:30:00Z review_app 0 PR#1158 Codex App exact 35ec3261 request 8026624148
