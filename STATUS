@@ -1879,3 +1879,6 @@
 2026-12-24T19:24:08Z review_result STATIC_APPROVE PR#1209 ecde83945f812f632e096d8aebf9f566bd6bdb09 App exact; CI pending
 2026-12-24T19:24:08Z review_result STATIC_APPROVE PR#1210 64314b02b62a72841bc95c49bab6658339d5010b App exact; CI pending
 2026-12-24T19:26:47Z t16_pg 0 PR#1207 cc83c5aa actual PG17.12 lifecycle/report GREEN23
+2026-12-24T19:33:31Z approve 0 PR#1189 84a06f10 exact App and mandatory CI; Jira258/13117
+2026-12-24T19:33:31Z approve 0 PR#1187 8283936d exact App and mandatory CI; Jira265/13118 Jira258/13119
+2026-12-24T19:33:31Z ci 1 PR#1192 c0024520 two unqualified PG skips; fixing inventory
