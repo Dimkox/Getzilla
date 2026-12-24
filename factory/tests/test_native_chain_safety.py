@@ -6,12 +6,26 @@ import sys
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 import unittest
+from unittest import mock
 
 from factory.tests import native_writer_chain_case as chain
 
 
 @unittest.skipUnless(sys.platform == "linux", "native lab mount and symlink semantics are Linux-only")
 class NativeChainSafetyTest(unittest.TestCase):
+    def test_invalid_lab_never_constructs_database_fixture(self):
+        class Probe(chain.NativeWriterChain):
+            pass
+
+        try:
+            with mock.patch.dict(os.environ, {"GETZILLA_NATIVE_CHAIN_LAB": "0"}), mock.patch.object(
+                    chain.postgres, "ExecutionPersistencePostgresTests") as database:
+                with self.assertRaises(RuntimeError):
+                    Probe.setUpClass()
+                database.assert_not_called()
+        finally:
+            Probe.doClassCleanups()
+
     def test_existing_unrelated_symlink_is_never_removed(self):
         with TemporaryDirectory() as work:
             parent = Path(work) / "proxy"

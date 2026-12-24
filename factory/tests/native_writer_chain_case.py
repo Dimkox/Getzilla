@@ -62,6 +62,22 @@ def validate_lab_run(mountinfo, run_stat, uid, explicit):
         raise RuntimeError("native chain requires private tmpfs mounted at /run")
 
 
+def require_lab_preflight():
+    """Validate the lab before any fixture writes, and again before each chain."""
+    from getzilla_factory import native_install
+
+    if os.environ.get("GETZILLA_NATIVE_CHAIN_LAB") != "1":
+        raise RuntimeError("native chain requires explicit non-root private lab /run")
+    validate_lab_run(Path("/proc/self/mountinfo").read_text(), Path("/run").stat(),
+                     os.geteuid(), True)
+    socket_path = Path(native_install.PROXY)
+    lab = socket_path.parent
+    if os.path.lexists(lab):
+        raise FileExistsError(f"native lab proxy parent already exists: {lab}")
+    tool, digest = native_install.verify_client()
+    return socket_path, lab, tool, digest
+
+
 def create_lab_proxy_link(parent, target):
     """Create exclusively and return cleanup for this link, never another."""
     parent.symlink_to(target)  # EEXIST refuses an existing link, file, or directory.
@@ -144,6 +160,7 @@ def native_host(dag=None):
 class NativeWriterChain(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
+        require_lab_preflight()
         cls.fixture = postgres.ExecutionPersistencePostgresTests()
         cls.fixture.setUpClass()
         cls.addClassCleanup(cls.fixture.tearDownClass)
@@ -228,13 +245,7 @@ class NativeWriterChain(unittest.TestCase):
         from getzilla_factory.packet_install import install_native_profile
         from getzilla_factory import native_client, native_install
 
-        validate_lab_run(Path("/proc/self/mountinfo").read_text(), Path("/run").stat(),
-                         os.geteuid(), os.environ.get("GETZILLA_NATIVE_CHAIN_LAB") == "1")
-        socket_path = Path(native_install.PROXY)
-        lab = socket_path.parent
-        if os.path.lexists(lab):
-            raise FileExistsError(f"native lab proxy parent already exists: {lab}")
-        tool, digest = native_install.verify_client()
+        socket_path, lab, tool, digest = require_lab_preflight()
 
         self.fixture.setUp()
         self.addCleanup(self.fixture.doCleanups)
