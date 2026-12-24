@@ -602,7 +602,10 @@ class NativeWorkflowBoundary(WorkflowBoundary):
                        source_documents=[dict(identity=source.to_dict(), content=source.content) for source in bundle.sources])
         if continuation is not None:
             context['observed_integration'] = dict(merged_node=integrated_key,
-                operation_key=continuation['operation_key'], current_head_sha=head)
+                operation_key=continuation['operation_key'], current_head_sha=head,
+                old_base_sha=continuation['observation']['subject']['base_sha'],
+                parent_head_sha=continuation['observation']['subject']['head_sha'],
+                merge_tree=continuation['observation']['merge_tree'])
         state = dict(graph_digest=graph['graph_digest'], authority_digest=authority_digest,
                      owner=route['session_id'], permission=permission, source_current=True,
                      convergence=report['status'], nodes=nodes, bindings=bindings, accepted=accepted,
