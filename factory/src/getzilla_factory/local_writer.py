@@ -4,7 +4,7 @@ Factory admission, model qualification and publication remain with the caller.
 """
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
 import fcntl
 import hashlib
 import json
@@ -29,6 +29,53 @@ from .workspace import WorkspaceSnapshotV1
 if TYPE_CHECKING:
     from .result_contracts import ResultEnvelopeV2
     from .writer_confine import WriterConfine
+
+
+@dataclass(frozen=True)
+class IntegratedParentStart:
+    """Trusted dispatch of the one historical dependency across its observed exact merge."""
+
+    operation_key: str
+    parent_proof_digest: str
+    old_base_sha: str
+    parent_sha: str
+    merge_sha: str
+    merge_tree: str
+
+    def verify(self, packet, parent_results, parent_starts, git) -> str:
+        # A merge is not a general ancestry exception: the exact reviewed parent
+        # and its unchanged tree must be the second parent of the observed merge.
+        try:
+            if (not all(isinstance(value, str) and re.fullmatch(r'[0-9a-f]{64}', value)
+                        for value in (self.operation_key, self.parent_proof_digest))
+                    or not all(isinstance(value, str) and re.fullmatch(r'[0-9a-f]{40}', value)
+                               for value in (self.old_base_sha, self.parent_sha, self.merge_sha, self.merge_tree))
+                    or len({self.old_base_sha, self.parent_sha, self.merge_sha}) != 3
+                    or packet.authority.exact_base_sha != self.merge_sha
+                    or packet.authority.exact_head_sha != self.merge_sha
+                    or len(parent_results) != 1
+                    or canonical_digest(parent_results[0]) != self.parent_proof_digest
+                    or parent_starts != (self.parent_sha,)):
+                raise ValueError()
+            parent = parent_results[0]
+            if not all(isinstance(parent[key], str) and re.fullmatch(r'[a-zA-Z0-9_-]+', parent[key])
+                       for key in ('task_id', 'run_id')):
+                raise ValueError()
+            ref = 'refs/getzilla-factory/results/' + parent['task_id'] + '/' + parent['run_id']
+            def exact(*args):
+                return git('--no-replace-objects', *args).decode('ascii', 'strict').strip()
+            headers = git('--no-replace-objects', 'cat-file', 'commit', self.merge_sha).split(b'\n\n', 1)[0].splitlines()
+            parents = [line[7:].decode('ascii', 'strict') for line in headers if line.startswith(b'parent ')]
+            if (exact('for-each-ref', 'refs/replace')
+                    or exact('rev-parse', '--verify', ref + '^{commit}') != self.parent_sha
+                    or exact('rev-parse', self.parent_sha + '^{tree}') != self.merge_tree
+                    or exact('rev-parse', self.merge_sha + '^{tree}') != self.merge_tree
+                    or parents != [self.old_base_sha, self.parent_sha]):
+                raise ValueError()
+            exact('merge-base', '--is-ancestor', self.old_base_sha, self.parent_sha)
+        except (ValueError, KeyError, TypeError, OSError, subprocess.SubprocessError) as exc:
+            raise ValueError('integrated parent proof mismatch') from exc
+        return self.merge_sha
 
 
 @dataclass(frozen=True)
@@ -411,7 +458,8 @@ class LocalWriter:
         return 'packet_process_failed'
 
     def run(self, packet: TaskPacketV1, prompt: str, stop: WriterStop | None = None,
-            parent_results: tuple[dict, ...] = (), parent_starts: tuple[str, ...] = ()) -> LocalWriterResult:
+            parent_results: tuple[dict, ...] = (), parent_starts: tuple[str, ...] = (),
+            integrated_parent: IntegratedParentStart | None = None) -> LocalWriterResult:
         """Run the writer for one packet.
 
         ``parent_results`` carries the exact task and run of the accepted results behind the node,
@@ -441,6 +489,11 @@ class LocalWriter:
         elif parent_starts:
             raise ValueError('parent starts belong to a native node with a parent result')
         expected = packet.authority.exact_head_sha
+        if integrated_parent is not None:
+            if not self.native_regression or type(integrated_parent) is not IntegratedParentStart:
+                raise ValueError('integrated parent requires native dispatch')
+            integrated_parent.verify(packet, parent_results, parent_starts,
+                                     lambda *args: self._git(self.repository, *args))
         if self._git(self.repository, 'rev-parse', expected + '^{commit}').decode().strip() != expected:
             raise ValueError('packet source commit unavailable')
         identity = hashlib.sha256((packet.task_id + '\0' + packet.run_id).encode()).hexdigest()
@@ -451,6 +504,8 @@ class LocalWriter:
             # Replay identity binds the verified parent proof and the actual start commit.
             command_identity.append({'parent_results': [dict(item) for item in parent_results],
                                      'parent_starts': list(parent_starts)})
+        if integrated_parent is not None:
+            command_identity.append({'integrated_parent': asdict(integrated_parent)})
         if self.tcp_connect_ports is not None:
             command_identity.append({'tcp_connect_ports': self.tcp_connect_ports})
         if self.confine is not None:
@@ -484,7 +539,10 @@ class LocalWriter:
                 raise ValueError('interrupted run requires recovery; not executing twice')
             deadline = time.monotonic() + packet.limits.wall_seconds
             start = expected
-            if parent_starts:
+            if integrated_parent is not None:
+                start = integrated_parent.verify(packet, parent_results, parent_starts,
+                                                  lambda *args: self._git(self.repository, *args))
+            elif parent_starts:
                 # A native node starts from the verified result commit of its accepted parent run, so the
                 # dependent node sees the parent's change. The packet head stays the recorded input:
                 # the store binds the snapshot to packet.authority.exact_head_sha. The ref of the parent
@@ -496,7 +554,8 @@ class LocalWriter:
                 if anchored != start:
                     raise ValueError('parent result ref does not name the verified accepted commit')
                 self._git(self.repository, 'merge-base', '--is-ancestor', expected, start)
-            self._git(self.repository, 'worktree', 'add', '--detach', str(workspace), start)
+            git_prefix = ('--no-replace-objects',) if integrated_parent is not None else ()
+            self._git(self.repository, *git_prefix, 'worktree', 'add', '--detach', str(workspace), start)
             (run / 'home').mkdir(mode=0o700)
             task = run / 'task.json'
             task_input = {'packet': packet.to_dict(), 'prompt': prompt,
