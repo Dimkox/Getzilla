@@ -25,7 +25,7 @@ class ClawTargetEvidence:
             raise ValueError("native target scope invalid")
         self.root = root
 
-    def _pending(self, cursor, root):
+    def _pending(self, cursor, root, *, failure=False):
         if root != self.root:
             return None
         cursor.execute("""SELECT i.intent_id,t.cost_limit_micros FROM factory.tasks t
@@ -42,7 +42,7 @@ class ClawTargetEvidence:
             WHERE e.task_id=%s AND e.action='product.transition.v1'
             ORDER BY e.event_sequence LIMIT %s""", (root, _MAX_EVENTS + 1))
         events, records = [], []
-        pending = None
+        pending = active = None
         for key, metadata, request_digest, result in cursor:
             if (len(events) >= _MAX_EVENTS or not isinstance(result, dict)
                     or set(result) != {"event", "projection"} or not isinstance(metadata, dict)
@@ -75,13 +75,24 @@ class ClawTargetEvidence:
                 pending = event
             elif (kind in ("target_observed", "product_failure") and pending is not None
                     and event.get("release") == pending["release"]):
+                if kind == "target_observed":
+                    active = pending
                 pending = None
             events.append(event)
             records.append(recorded_projection)
-        if not events or pending is None:
+        if not events:
             return None
         state = project_product_lifecycle(root, intent, _TARGET, budget, events)
-        if records[-1] != state or state["phase"] != "observing":
+        if records[-1] != state:
+            return None
+        if failure:
+            # Only a successfully observed active release can fail.
+            # Do not blame the old release for a new unresolved deployment.
+            if (state["phase"] != "ready" or state["operational_health"] != "healthy"
+                    or active is None or state["active_release"] != active["release"]):
+                return None
+            pending = active
+        elif pending is None or state["phase"] != "observing":
             return None
         return dict(repository=_REPOSITORY, root=root, intent=intent, target=_TARGET,
                     revision=state["revision"], acceptance_ref=pending["acceptance_ref"],
@@ -110,15 +121,44 @@ class ClawTargetEvidence:
         except (ValueError, KeyError, TypeError, DeployRefused):
             return None
 
+    def _failure_reference(self, cursor, root):
+        active = self._pending(cursor, root, failure=True)
+        if active is None:
+            return None
+        first = host.observe_factory_failure(active["release"])
+        observed = host.recheck_factory_failure(first)
+        if (not isinstance(first, host.TargetFailureObservation)
+                or not isinstance(observed, host.TargetFailureObservation)
+                or first.release_sha != active["release"] or observed.release_sha != active["release"]
+                or (first.worker_invocation, first.restart_count, first.failure_epoch) !=
+                   (observed.worker_invocation, observed.restart_count, observed.failure_epoch)):
+            return None
+        reference = canonical_digest(dict(contract="factory.claw.target-failure/v1", **active,
+            worker_invocation=observed.worker_invocation, restart_count=observed.restart_count,
+            failure_epoch=observed.failure_epoch, reason="worker.start-limit-hit"))
+        return active, reference
+
+    def failure_reference(self, cursor, root):
+        """Read-only terminal failure reference; unknown and transient refuse."""
+        try:
+            result = self._failure_reference(cursor, root)
+            return result[1] if result is not None else None
+        except (ValueError, KeyError, TypeError, DeployRefused):
+            return None
+
     def __call__(self, cursor, root, kind, evidence_ref):
-        if (kind != "target_observed" or not isinstance(evidence_ref, str)
+        if (kind not in ("target_observed", "product_failure") or not isinstance(evidence_ref, str)
                 or not HEX64.fullmatch(evidence_ref)):
             return None
         try:
-            result = self._reference(cursor, root)
+            result = (self._failure_reference(cursor, root) if kind == "product_failure"
+                      else self._reference(cursor, root))
             if result is not None and result[1] == evidence_ref:
                 pending, reference = result
-                return dict(target=_TARGET, release=pending["release"], observation_ref=reference, checks_passed=True)
+                evidence = dict(target=_TARGET, release=pending["release"], observation_ref=reference)
+                if kind == "target_observed":
+                    evidence["checks_passed"] = True
+                return evidence
             return None
         except (ValueError, KeyError, TypeError, DeployRefused):
             return None

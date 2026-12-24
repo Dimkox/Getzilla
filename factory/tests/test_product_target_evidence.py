@@ -219,6 +219,64 @@ class ClawTargetEvidencePostgresTests(unittest.TestCase):
         self.observed=replace(self.observed,worker_invocation="d"*32)
         self.assertIsNone(self.read(self.provider,self.root,"target_observed",ref))
 
+    def test_terminal_failure_requires_active_release_and_fresh_host_proof(self):
+        from getzilla_factory.gf_target_observation import DeployRefused, TargetFailureObservation
+
+        failure = TargetFailureObservation(SHA, "b" * 32, 5, 123456, 1)
+        with (
+            patch("getzilla_factory.gf_target_observation.observe_factory_failure", return_value=failure) as probe,
+            patch("getzilla_factory.gf_target_observation.recheck_factory_failure", return_value=failure) as recheck,
+        ):
+            self.assertIsNone(self.read(self.provider.failure_reference,self.root))
+            self.append("acceptance",SHA,acceptance_ref="verified-fixture")
+            self.assertIsNone(self.read(self.provider.failure_reference,self.root))
+            probe.assert_not_called()
+            ready=self.read(self.provider.reference,self.root)
+            self.append("target_observed",SHA,observation_ref=ready,checks_passed=True)
+            ref=self.read(self.provider.failure_reference,self.root)
+            self.assertIsNotNone(ref)
+            self.assertEqual(self.read(self.provider,self.root,"product_failure",ref),
+                dict(target="claw",release=SHA,observation_ref=ref))
+            self.assertIsNone(self.read(self.provider,self.root,"target_observed",ref))
+            self.assertIsNone(self.read(self.provider,str(uuid4()),"product_failure",ref))
+            recheck.return_value=replace(failure,failure_epoch=654321)
+            self.assertIsNone(self.read(self.provider,self.root,"product_failure",ref))
+            recheck.return_value=failure
+            probe.side_effect=DeployRefused("target_failure_unavailable")
+            self.assertIsNone(self.read(self.provider,self.root,"product_failure",ref))
+            probe.side_effect=None
+            self.append("product_failure",SHA,observation_ref=ref)
+            self.assertIsNone(self.read(self.provider.failure_reference,self.root))
+            self.assertIsNone(self.read(self.provider,self.root,"product_failure",ref))
+
+    def test_terminal_failure_refuses_unpaired_or_foreign_acceptance(self):
+        with patch("getzilla_factory.gf_target_observation.observe_factory_failure") as probe:
+            self.append("acceptance",SHA,acceptance_ref="verified-fixture")
+            ready=self.read(self.provider.reference,self.root)
+            self.append("target_observed",SHA,observation_ref=ready,checks_passed=True,command=False)
+            self.assertIsNone(self.read(self.provider.failure_reference,self.root))
+            self.assertIsNone(self.read(self.provider,self.root,"product_failure","a"*64))
+            probe.assert_not_called()
+
+    def test_terminal_failure_refuses_new_pending_and_foreign_host_release(self):
+        from getzilla_factory.gf_target_observation import TargetFailureObservation
+
+        failure = TargetFailureObservation(SHA, "b" * 32, 5, 123456, 1)
+        with (
+            patch("getzilla_factory.gf_target_observation.observe_factory_failure", return_value=failure) as probe,
+            patch("getzilla_factory.gf_target_observation.recheck_factory_failure", return_value=failure) as recheck,
+        ):
+            self.append("acceptance",SHA,acceptance_ref="verified-fixture")
+            ready=self.read(self.provider.reference,self.root)
+            self.append("target_observed",SHA,observation_ref=ready,checks_passed=True)
+            ref=self.read(self.provider.failure_reference,self.root)
+            probe.return_value=recheck.return_value=replace(failure,release_sha="f"*40)
+            self.assertIsNone(self.read(self.provider,self.root,"product_failure",ref))
+            probe.return_value=recheck.return_value=failure
+            self.append("acceptance","e"*40,acceptance_ref="second-fixture")
+            self.assertIsNone(self.read(self.provider,self.root,"product_failure",ref))
+            self.assertIsNone(self.read(self.provider.failure_reference,self.root))
+
     def test_consumed_acceptance_cannot_be_reused(self):
         self.append("acceptance",SHA,acceptance_ref="verified-fixture")
         ref=self.read(self.provider.reference,self.root)

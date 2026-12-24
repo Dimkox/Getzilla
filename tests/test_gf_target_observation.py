@@ -102,6 +102,66 @@ class TargetObservationTests(unittest.TestCase):
                     if unit:
                         self.properties[unit][name] = original
 
+    def mark_terminal_worker_failure(self):
+        self.properties[module.WORKER].update(
+            ActiveState="failed", SubState="failed", Result="start-limit-hit",
+            NRestarts="5", StateChangeTimestampMonotonic="123456")
+
+    def test_exact_terminal_failure_and_recheck(self):
+        self.mark_terminal_worker_failure()
+        first = module.observe_factory_failure(SHA)
+        self.assertEqual(first.release_sha, SHA)
+        self.assertEqual(first.worker_invocation, WORK)
+        self.assertEqual(first.restart_count, 5)
+        self.assertEqual(module.recheck_factory_failure(first).failure_epoch, 123456)
+        self.assertEqual(self.requests, [])
+
+    def test_transient_unknown_and_wrong_release_are_not_failures(self):
+        self.mark_terminal_worker_failure()
+        cases = (("ActiveState", "activating"), ("SubState", "auto-restart"),
+                 ("Result", "exit-code"), ("InvocationID", ""),
+                 ("StatusText", "wrong-release"), ("StateChangeTimestampMonotonic", "0"),
+                 ("NRestarts", "-1"))
+        for key, changed in cases:
+            with self.subTest(key=key):
+                original = self.properties[module.WORKER][key]
+                self.properties[module.WORKER][key] = changed
+                with self.assertRaises(module.DeployRefused):
+                    module.observe_factory_failure(SHA)
+                self.properties[module.WORKER][key] = original
+        with patch.object(module, "_target_properties", side_effect=OSError):
+            with self.assertRaises(module.DeployRefused):
+                module.observe_factory_failure(SHA)
+        self.marker.write_text("f" * 40, encoding="ascii")
+        with self.assertRaises(module.DeployRefused):
+            module.observe_factory_failure(SHA)
+
+    def test_failure_identity_changes_or_recovers_are_refused(self):
+        self.mark_terminal_worker_failure()
+        first = module.observe_factory_failure(SHA)
+        self.properties[module.WORKER]["StateChangeTimestampMonotonic"] = "654321"
+        with self.assertRaises(module.DeployRefused):
+            module.recheck_factory_failure(first)
+        stale = dataclasses.replace(first, observed_monotonic_ns=1)
+        with self.assertRaises(module.DeployRefused):
+            module.recheck_factory_failure(stale)
+        self.properties[module.WORKER]["ActiveState"] = "active"
+        with self.assertRaises(module.DeployRefused):
+            module.observe_factory_failure(SHA)
+
+    def test_release_drift_after_failed_state_is_refused(self):
+        self.mark_terminal_worker_failure()
+        original = self.read_properties
+
+        def changed(unit, *fields):
+            result = original(unit, *fields)
+            self.marker.write_text("f" * 40, encoding="ascii")
+            return result
+
+        with patch.object(module, "_target_properties", changed):
+            with self.assertRaises(module.DeployRefused):
+                module.observe_factory_failure(SHA)
+
     def test_exact_ready_and_recheck(self):
         observed = module.observe_factory_target(SHA)
         self.assertEqual(observed.release_sha, SHA)

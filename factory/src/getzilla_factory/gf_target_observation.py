@@ -80,7 +80,7 @@ def _current_link_owner(path):
     return info.st_uid
 
 
-def _target_identity(sha):
+def _verify_release(sha):
     if not hex_string(sha, 40):
         raise DeployRefused("release_mismatch")
     target = ROOT / "releases" / sha
@@ -95,6 +95,10 @@ def _target_identity(sha):
     with marker.open("rb") as stream:
         if stream.read(42) not in (sha.encode("ascii"), sha.encode("ascii") + b"\n"):
             raise DeployRefused("release_mismatch")
+
+
+def _target_identity(sha):
+    _verify_release(sha)
     worker = _target_properties(WORKER, "ActiveState", "SubState", "NRestarts", "StatusText", "InvocationID")
     server = _target_properties(SERVER, "ActiveState", "SubState", "NRestarts", "InvocationID")
     invocation = _ready_invocation(worker, server, sha)
@@ -150,3 +154,60 @@ def recheck_factory_target(observation):
     return current
 
 
+
+@dataclasses.dataclass(frozen=True)
+class TargetFailureObservation:
+    release_sha: str
+    worker_invocation: str
+    restart_count: int
+    failure_epoch: int
+    observed_monotonic_ns: int
+
+
+def _failed_worker(sha):
+    _verify_release(sha)
+    worker = _target_properties(WORKER, "ActiveState", "SubState", "Result",
+        "NRestarts", "StatusText", "InvocationID", "StateChangeTimestampMonotonic")
+    _verify_release(sha)
+    invocation = worker["InvocationID"]
+    restart_count = worker["NRestarts"]
+    failure_epoch = worker["StateChangeTimestampMonotonic"]
+    # On a Restart=on-failure service, only a definitively exhausted
+    # restart policy is positive failure evidence. Neither a readiness
+    # timeout, a transient exit, nor a missing invocation proves failure.
+    if (worker["ActiveState"] != "failed" or worker["SubState"] != "failed"
+            or worker["Result"] != "start-limit-hit"
+            or not hex_string(invocation, 32)
+            or worker["StatusText"] != f"Factory packet v2 {sha} {invocation}"
+            or re.fullmatch(r"[0-9]{1,10}", restart_count) is None
+            or re.fullmatch(r"[0-9]{1,20}", failure_epoch) is None
+            or int(failure_epoch) == 0):
+        raise DeployRefused("target_failure_unconfirmed")
+    return invocation, int(restart_count), int(failure_epoch)
+
+
+def observe_factory_failure(sha):
+    """Prove only a stable, terminal worker failure on the exact local release."""
+    started = time.monotonic_ns()
+    try:
+        before = _failed_worker(sha)
+        after = _failed_worker(sha)
+        if before != after or not 0 <= time.monotonic_ns() - started <= TARGET_MAX_PROBE_NS:
+            raise DeployRefused("target_failure_changed")
+        return TargetFailureObservation(sha, *after, started)
+    except (OSError, ValueError, subprocess.SubprocessError) as exc:
+        raise DeployRefused("target_failure_unavailable") from exc
+
+
+def recheck_factory_failure(observation):
+    """Re-observe terminal state; any recovery, identity drift or age refuses."""
+    if (not isinstance(observation, TargetFailureObservation)
+            or type(observation.observed_monotonic_ns) is not int
+            or not 0 <= time.monotonic_ns() - observation.observed_monotonic_ns <= TARGET_MAX_AGE_NS):
+        raise DeployRefused("target_failure_stale")
+    current = observe_factory_failure(observation.release_sha)
+    if (dataclasses.replace(current, observed_monotonic_ns=observation.observed_monotonic_ns)
+            != observation
+            or not 0 <= time.monotonic_ns() - observation.observed_monotonic_ns <= TARGET_MAX_AGE_NS):
+        raise DeployRefused("target_failure_changed")
+    return current
