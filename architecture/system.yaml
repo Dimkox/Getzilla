@@ -3836,6 +3836,7 @@
         "factory/src/getzilla_factory/writer_port.py",
         "factory/src/getzilla_factory/model_writer.py",
         "factory/src/getzilla_factory/packet_client.py",
+        "factory/src/getzilla_factory/native_client.py",
         "factory/src/getzilla_factory/packet_install.py",
         "factory/src/getzilla_factory/packet_scope.py",
         "factory/src/getzilla_factory/model_proxy.py",
