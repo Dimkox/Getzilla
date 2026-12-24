@@ -16,3 +16,23 @@ This is the reviewed **offline execution transaction**, not an authorization pro
 - Preflight uses unique source and backup directories; pre-mutation failure removes only directories created by the invocation. No predictable backup directory blocks retrying the same SHA.
 - HUP, TERM and INT request rollback; further signals are ignored while rollback and old-release verification are executing. Systemctl has a 150-second timeout, beyond the unit stop deadline. A stop failure does not skip restoring files or the current pointer, but an incomplete restoration is not reported as success.
 - Tests use real private temporary files and a Git bundle for mode/owner/content restore, source-link substitution, rejected staging names, failed stop, repeated attempts, checksum and unqualified history; signal handlers are invoked only within tests. No host service or sudo is exercised by these tests.
+
+## Explicit local publisher diagnostic
+
+Once the corresponding reviewed package is available, the existing
+repository operator can run `python -m getzilla_factory.publish_inventory`
+with the Factory venv. This is read-only and offline, never needs sudo,
+creates no directories/files or credentials, and does not change the
+publisher's existing delivery/retry behavior. It separately inventories
+actual worker outbox and operator-private journal (including journal entries
+whose export is missing) with bounded all-entry double reads, exact manifest
+identity, actual bundle header and stale fingerprint comparison. It reports
+run/issue and coarse stage/condition only, no source payload, and distinguishes
+ambiguous publication, mismatched export and locally reviewed-but-unverified
+remote. Unknown/missing scope or malformed/over-limit scans are not empty or
+idle. The selector's private admissions and actual GitHub/Jira state are
+unobserved by this tool. `complete` and `idle` are always false. Do not use
+this local diagnostic to authorize deployment, reset a journal, or replay an
+uncertain operation; independently verify the authoritative remote and
+existing operational custody. No service, timer, permission or production
+configuration is installed or modified by this diagnostic.
