@@ -4584,7 +4584,7 @@ class PostgresFactoryStore:
             except ValueError as exc:
                 raise StoreUnavailable("product report is unavailable") from exc
             report["attempts"]["scope"] = "root_task"
-            report["attempts"]["root_history_complete"] = True
+            report["attempts"]["root_history_complete"] = bool(valid_mission_histories([attempts]))
             if attempt_details:
                 report["attempts"]["details"] = project_root_attempt_details(attempts)
             if timeline is not None:
