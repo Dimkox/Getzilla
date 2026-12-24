@@ -1521,3 +1521,6 @@
 2026-12-24T00:56:09Z review_result INCONCLUSIVE PR#1167 b619a0ef1abcc76ffd61c5b6212b168edcdc4dd4
 2026-12-24T00:57:44Z verify 0 PR#5 qwen-model-rotator RED2 GREEN148+30; Jira265/12700
 2026-12-24T00:57:44Z review 0 PR#5 c80221206deccd217b4927038f80bcfa06e5cc5a qwen-model-rotator
+2026-12-24T01:01:31Z verify 0 PR#1167 exact archived installer 1795/1795 pass; Jira265/12702
+2026-12-24T01:01:31Z claim 0 #563 Dot native DAG task-specific writer scope/prompt; Grok profile/acceptance
+2026-12-24T01:01:31Z report 0 #563 23Dec Factory 14 merged, sampled failures5; Jira258/12701
