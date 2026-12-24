@@ -1987,3 +1987,9 @@
 2026-12-24T21:42:08Z merge 0 PR#1204 2a1b6d4c normal automerge; deploy pending
 2026-12-24T21:42:29Z merge 0 PR#1209 1af62433 normal automerge; deploy pending
 2026-12-24T21:44:55Z hold 1 PR#1217 exact App P1 Git path P2 tree membership
+2026-12-24T21:48:30Z review 0 PR#1220 2d715811e2e8ff77920db5e01773af710208d357
+2026-12-24T21:48:30Z review 0 PR#1221 1dedbd5ca28da0bec1010d2e63b42ee5a8618a1b
+2026-12-24T21:48:30Z review 0 PR#1222 15245ca50e75edcc95db87ca78eab3b53badacd6
+2026-12-24T21:48:30Z review 0 PR#1217 a88cc7ac7a672759f1dd25cbdae207c7b3712314
+2026-12-24T21:48:30Z stage 0 5fd5d280 T10 dormant reader PG/Git68; stacked
+2026-12-24T21:48:30Z hold 1 827ecb49 T11 source proof requires tree custody fix
