@@ -235,6 +235,17 @@ class CompositionTests(unittest.TestCase):
         arguments.update(changes)
         return LocalModelWriter(**arguments)
 
+    def test_native_model_writer_requires_file_marker_and_uses_closed_file_mounts(self):
+        with self.assertRaisesRegex(ModelWriterError, "^native_writer_files_marker_required$"):
+            self.writer(closed_files_only=True)
+        client = HeadlessModelClient(identity(model_id="vendor/example:free"),
+            (sys.executable, "-c", ANSWER_CLIENT, MODEL_PROXY_SOCKET_PLACEHOLDER, "{files}"))
+        writer = self.writer(model=client, proxy_socket=self.real_socket(self.root / "native-proxy"),
+                             closed_files_only=True)
+        self.assertTrue(writer._writer.confine.packet_only)
+        self.assertTrue(writer.identity_extra['closed_files_only'])
+        self.assertEqual(writer._writer.checks, ((sys.executable, "-c", "pass"),))
+
     def test_a_model_writer_without_a_boundary_is_refused(self):
         with self.assertRaisesRegex(ModelWriterError, "^model_writer_requires_boundary$"):
             self.writer(confine=None)
