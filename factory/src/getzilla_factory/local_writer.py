@@ -22,7 +22,7 @@ from typing import TYPE_CHECKING
 
 from ._payload_engine import PayloadError, redact
 from .contracts import canonical_digest
-from .execution_contracts import TaskPacketV1, native_unittest_command
+from .execution_contracts import TaskPacketV1, native_red_command, native_unittest_command
 from .packet_client import CLIENT as PACKET_CLIENT, REFUSAL_CODES
 from .workspace import WorkspaceSnapshotV1
 
@@ -427,6 +427,7 @@ class LocalWriter:
             raise ValueError('parent results must name the task, the run, the fence and the result digest')
         if self.native_regression and (not all(native_unittest_command(cmd) for cmd in self.checks)
                 or len(self.checks) not in (2, 3) or self.checks[0] != self.checks[1]
+                or not native_red_command(self.checks[0], packet.capability_policy.allowed_paths)
                 or (len(self.checks) == 3 and self.checks[0] == self.checks[2])):
             raise ValueError('native verification plan is incomplete or unsupported')
         expected = packet.authority.exact_head_sha

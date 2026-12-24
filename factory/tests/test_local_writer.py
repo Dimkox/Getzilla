@@ -186,6 +186,16 @@ class LocalWriterTests(unittest.TestCase):
         self.assertIn(b'+    return 42', result.patch.read_bytes())
         self.assertIn('7 != 42', (result.report.parent / report['checks'][0]['error_log']).read_text())
 
+    def test_native_regression_refuses_unsupported_red_module_before_writer(self):
+        from getzilla_factory.local_writer import LocalWriter
+
+        command = ("python3", "-m", "unittest", "answer.AnswerTests.test_value")
+        runner = LocalWriter(self.repo, self.root / "native", (sys.executable, str(self.writer)),
+                             (command, command), native_regression=True)
+        with self.assertRaisesRegex(ValueError, "native verification plan"):
+            runner.run(self.packet, "Return 42")
+        self.assertFalse(runner.runtime.exists())
+
     def test_native_regression_refuses_incomplete_check_plan_before_writer(self):
         from getzilla_factory.local_writer import LocalWriter
 

@@ -50,6 +50,25 @@ def native_unittest_command(command):
             and re.fullmatch(r'[A-Za-z_][A-Za-z_0-9]*(?:\.[A-Za-z_][A-Za-z_0-9]*)*', command[3]) is not None)
 
 
+def native_red_command(command, files):
+    """Match the first RED profile to the test_*.py files retained by LocalWriter."""
+    if not native_unittest_command(command):
+        return False
+    selector = tuple(command[3].split("."))
+    if not any(part.startswith("test_") for part in selector):
+        return False
+    # A test method named test_* does not make its non-test module a retained file.
+    # Refuse any selected writable non-test module, including a src-layout suffix.
+    for name in files:
+        path = PurePosixPath(name)
+        if path.suffix != ".py" or path.name.startswith("test_"):
+            continue
+        parts = path.with_suffix("").parts
+        if any(selector[:len(parts[index:])] == parts[index:] for index in range(len(parts))):
+            return False
+    return True
+
+
 def native_writer_scope(context, task_id, node_key, base, head, acceptance, permitted):
     """Project a verified NativeWorkflowBoundary context to one exact writer packet.
 
@@ -91,6 +110,8 @@ def native_writer_scope(context, task_id, node_key, base, head, acceptance, perm
         red, green = node['red'], node['green']
         if any(not isinstance(cmd, list) or not cmd or any(not isinstance(arg, str) or not arg or '\0' in arg
                 for arg in cmd) for cmd in (red, green)):
+            raise ValueError()
+        if not native_red_command(red, files):
             raise ValueError()
         relevant = {key: value for key, value in requirements.items()
                     if key in covers or key.startswith(('INV-', 'FORBID-'))}
