@@ -24,7 +24,9 @@ ROOT = Path(__file__).resolve().parents[1]
 
 class ArchitectureProgressTests(unittest.TestCase):
     def fixture(self):
-        temporary = tempfile.TemporaryDirectory(prefix='owned-arch-journal-', dir=ROOT/'.getzilla/runtime/scratch')
+        scratch = ROOT/'.getzilla/runtime/scratch'
+        scratch.mkdir(parents=True, exist_ok=True)
+        temporary = tempfile.TemporaryDirectory(prefix='owned-arch-journal-', dir=scratch)
         self.addCleanup(temporary.cleanup)
         return Path(temporary.name)
 

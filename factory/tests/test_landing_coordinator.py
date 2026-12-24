@@ -199,6 +199,69 @@ class LandingCoordinatorTests(unittest.TestCase):
             self.assertIsNone(result.candidate)
             self.assertEqual(len(result.attempts), 1)
 
+    def test_build_is_bracketed_by_attempt_timestamps(self):
+        from types import SimpleNamespace
+        events = []
+        clock = TickClock()
+
+        def timestamp():
+            events.append("clock")
+            return clock()
+
+        def build(*args, **kwargs):
+            events.append("build")
+            return SimpleNamespace(
+                source_sha="1" * 40, candidate_sha="2" * 40,
+                candidate_tree="3" * 40,
+                workspace_result_digest="4" * 64, renderer_digest="5" * 64,
+            )
+
+        workspace = SimpleNamespace(build_candidate=build)
+        run = LandingCoordinator(
+            workspace, DeterministicLandingRenderer(),
+            ScriptedEvaluator((("pass", ()),)), clock=timestamp,
+        ).run(landing_spec(), profile_digest="7" * 64)
+        self.assertEqual(run.disposition, "candidate_ready")
+        self.assertEqual(events, ["clock", "build", "clock"])
+
+    def test_backward_attempt_clock_is_refused_before_evaluation(self):
+        from types import SimpleNamespace
+        from getzilla_factory.landing_coordinator import LandingCoordinatorError
+        ticks = iter((START, START - timedelta(microseconds=1)))
+        candidate = SimpleNamespace(
+            source_sha="1" * 40, candidate_sha="2" * 40,
+            candidate_tree="3" * 40, workspace_result_digest="4" * 64,
+            renderer_digest="5" * 64,
+        )
+        evaluator = ScriptedEvaluator((("pass", ()),))
+        workspace = SimpleNamespace(build_candidate=lambda *a, **k: candidate)
+        coordinator = LandingCoordinator(
+            workspace, DeterministicLandingRenderer(), evaluator,
+            clock=lambda: next(ticks),
+        )
+        with self.assertRaisesRegex(LandingCoordinatorError, "^clock$"):
+            coordinator.run(landing_spec(), profile_digest="7" * 64)
+        self.assertEqual(evaluator.calls, 0)
+
+    def test_forward_attempt_clock_with_fractional_second_is_accepted(self):
+        from types import SimpleNamespace
+        ticks = iter((START, START + timedelta(milliseconds=400)))
+        candidate = SimpleNamespace(
+            source_sha="1" * 40, candidate_sha="2" * 40,
+            candidate_tree="3" * 40, workspace_result_digest="4" * 64,
+            renderer_digest="5" * 64,
+        )
+        evaluator = ScriptedEvaluator((("pass", ()),))
+        workspace = SimpleNamespace(build_candidate=lambda *a, **k: candidate)
+        coordinator = LandingCoordinator(
+            workspace, DeterministicLandingRenderer(), evaluator,
+            clock=lambda: next(ticks),
+        )
+        result = coordinator.run(landing_spec(), profile_digest="7" * 64)
+        self.assertEqual(result.disposition, "candidate_ready")
+        self.assertEqual(evaluator.calls, 1)
+        self.assertEqual(result.attempts[0].started_at, START)
+        self.assertEqual(result.attempts[0].completed_at, START + timedelta(milliseconds=400))
 
 if __name__ == "__main__":
     unittest.main()

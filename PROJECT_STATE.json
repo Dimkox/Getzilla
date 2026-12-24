@@ -7,12 +7,12 @@
   "product_version": "2.3.1",
   "latest_published_release": "v2.3.1",
   "source_installers": {
-    "record_scope": "Installer bytes in the published v2.3.1 tag.",
-    "status": "published",
+    "record_scope": "Installer bytes in the current unpublished v2.3.1 source candidate; published release remains unchanged.",
+    "status": "source_candidate",
     "version": "2.3.1",
     "installers": {
       "scripts/install.sh": {
-        "sha256": "8ce2a62a057a75f4c38017bf58d11be293d65e46815d5b6c1cea604c69b86b62"
+        "sha256": "6a3c26adebb0a421a24a697e2fcf787f6923eff344a9ce94368c60c81652a1fa"
       },
       "scripts/install.ps1": {
         "sha256": "2d61a5efa2267e07be4f61016acc99d29d3ffaff0588d4d4b2ea171dd14ff5cf"

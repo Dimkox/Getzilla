@@ -168,6 +168,7 @@ class SemanticBridgeTests(unittest.TestCase):
             "landing-backend-capability.v1.schema.json",
             "landing-backend-capability.v2.schema.json",
             "landing-backend-capability.v3.schema.json",
+            "landing-backend-capability.v4.schema.json",
             "landing-attempt-status.v1.schema.json",
             "landing-failover-config.v1.schema.json",
             "landing-failover-config.v2.schema.json",
@@ -210,6 +211,7 @@ class SemanticBridgeTests(unittest.TestCase):
             "landing-backend-capability.v1.schema.json": 1,
             "landing-backend-capability.v2.schema.json": 2,
             "landing-backend-capability.v3.schema.json": 3,
+            "landing-backend-capability.v4.schema.json": 4,
             "landing-attempt-status.v1.schema.json": 1,
             "landing-failover-config.v1.schema.json": 1,
             "landing-failover-config.v2.schema.json": 2,
@@ -424,6 +426,20 @@ class SemanticBridgeTests(unittest.TestCase):
         with self.assertRaises(ContractError) as duplicate:
             SemanticExecutionBindingV1.from_json(raw)
         self.assertEqual(duplicate.exception.code, "duplicate_json_key")
+
+
+class SemanticValidationInputsRiskLevelTests(unittest.TestCase):
+    def test_unhashable_risk_level_list_yields_contract_refusal(self):
+        inputs = dict(bridge_material()[-1])
+        inputs["risk_level"] = ["high"]
+        with self.assertRaisesRegex(ContractError, "risk_level"):
+            SemanticValidationInputsV1.from_dict(inputs)
+
+    def test_unhashable_risk_level_mapping_yields_contract_refusal(self):
+        inputs = dict(bridge_material()[-1])
+        inputs["risk_level"] = {"level": "high"}
+        with self.assertRaisesRegex(ContractError, "risk_level"):
+            SemanticValidationInputsV1.from_dict(inputs)
 
 
 if __name__ == "__main__":

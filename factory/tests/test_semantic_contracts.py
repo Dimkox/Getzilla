@@ -106,6 +106,7 @@ class SemanticContractTests(unittest.TestCase):
             "landing-backend-capability.v1.schema.json",
             "landing-backend-capability.v2.schema.json",
             "landing-backend-capability.v3.schema.json",
+            "landing-backend-capability.v4.schema.json",
             "landing-attempt-status.v1.schema.json",
             "landing-failover-config.v1.schema.json",
             "landing-failover-config.v2.schema.json",
@@ -162,6 +163,7 @@ class SemanticContractTests(unittest.TestCase):
         versions["context-manifest.v2.schema.json"] = 2
         versions["landing-backend-capability.v2.schema.json"] = 2
         versions["landing-backend-capability.v3.schema.json"] = 3
+        versions["landing-backend-capability.v4.schema.json"] = 4
         versions["landing-provider-evidence.v2.schema.json"] = 2
         versions["result-envelope.v2.schema.json"] = 2
         for name, version in versions.items():

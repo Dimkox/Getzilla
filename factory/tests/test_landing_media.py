@@ -107,6 +107,25 @@ class ExtractPdfTextProtocolFailureTests(unittest.TestCase):
                 raise AssertionError("extract_pdf_text did not raise LandingMediaError") from None
             else:
                 raise AssertionError("extract_pdf_text did not raise")
+
+    def test_invalid_normalized_pdf_text_uses_protocol_error(self):
+        import json
+        for invalid in ("   ", "a\x01b"):
+            with self.subTest(invalid=invalid):
+                output = json.dumps(
+                    {"schema_version": 1, "text": invalid}
+                ).encode("utf-8")
+                with patch.object(landing_media, "_run_pdf_worker", return_value=output):
+                    try:
+                        landing_media.extract_pdf_text(b"%PDF-1.7")
+                    except landing_media.LandingMediaError as exc:
+                        self.assertEqual(exc.code, "pdf_decoder_protocol")
+                    except Exception:
+                        raise AssertionError(
+                            "extract_pdf_text leaked non-domain error"
+                        ) from None
+                    else:
+                        self.fail("extract_pdf_text accepted invalid text")
 class SurrogatePdfTextTests(unittest.TestCase):
     def test_lone_surrogate_in_pdf_text_is_refused_with_protocol_error(self):
         output = b'{"schema_version": 1, "text": "line-\\ud800"}'
@@ -135,6 +154,30 @@ class WorkerErrorValueTests(unittest.TestCase):
                     raise AssertionError("extract_pdf_text did not raise LandingMediaError") from None
                 else:
                     raise AssertionError("extract_pdf_text did not raise")
+
+
+class PdfTextVersionTests(unittest.TestCase):
+    def test_worker_version_must_be_integer_one(self):
+        for version in (b"true", b"1.0"):
+            for field in (b'"text":"Valid PDF brief"', b'"error":"pdf_invalid"'):
+                with self.subTest(version=version, field=field):
+                    output = b'{"schema_version":' + version + b',' + field + b'}'
+                    with patch.object(landing_media, "_run_pdf_worker", return_value=output):
+                        try:
+                            landing_media.extract_pdf_text(b"%PDF-1.7")
+                        except landing_media.LandingMediaError as exc:
+                            self.assertEqual(exc.code, "pdf_decoder_protocol")
+                        else:
+                            self.fail("non-integer schema version accepted")
+
+    def test_integer_version_preserves_text_and_known_error(self):
+        with patch.object(landing_media, "_run_pdf_worker",
+                          return_value=b'{"schema_version":1,"text":"Valid PDF brief"}'):
+            self.assertEqual(landing_media.extract_pdf_text(b"%PDF-1.7"), "Valid PDF brief")
+        with patch.object(landing_media, "_run_pdf_worker",
+                          return_value=b'{"schema_version":1,"error":"pdf_invalid"}'):
+            with self.assertRaisesRegex(landing_media.LandingMediaError, "^pdf_invalid$"):
+                landing_media.extract_pdf_text(b"%PDF-1.7")
 
 
 if __name__ == "__main__":

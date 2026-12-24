@@ -10,10 +10,10 @@ from datetime import datetime, timezone
 from pathlib import Path
 from threading import Event
 
-from getzilla_factory.github_intake import GitHubIssuePoller, GitHubPollResult
+from getzilla_factory.github_intake import GitHubIssuePoller, GitHubPollResult, GitHubIssueRejection
 from getzilla_factory.github_intake_context import HEADS_URL, REPOSITORY, RepositoryIntakeContextSource
 from getzilla_factory.github_intake_preparer import run_installed
-from getzilla_factory.github_transport import PublicGitHubTransport, read_public
+from getzilla_factory.github_transport import GitHubRateLimited, PublicGitHubTransport, read_public
 
 RELEASE_ROOT = Path("/opt/getzilla-factory")
 # The root-supervised retry operation was authorized for this exact historical
@@ -298,6 +298,10 @@ def scheduled(*, check=False):
                     schedule_guard(policy)
                     return 0
                 return main(scheduled=True, policy=policy, source=source, actors=actors)
+    except GitHubRateLimited as exc:
+        print(json.dumps(dict(submitted=0, skipped=0, rejected=0,
+                              deferred="github_rate_limited", retry_at=exc.retry_at), sort_keys=True))
+        return 0
     except Exception:
         return schedule_refused(stage)
 
@@ -310,8 +314,16 @@ def main(*, clock=utcnow, scheduled=False, policy=None, source=None, actors=None
     def observe(event):
         if isinstance(event, GitHubPollResult):
             result.update(submitted=event.submitted, skipped=event.skipped)
+            if event.deferred_until is not None:
+                result.update(deferred="github_rate_limited", retry_at=event.deferred_until)
         else:
             result["rejected"] += 1
+            if isinstance(event, GitHubIssueRejection):
+                result.setdefault("rejections", []).append({
+                    "issue_number": event.issue_number,
+                    "stage": event.stage,
+                    "reason_code": event.reason_code,
+                })
         # The poller checks the event after the current scan, including on read failure.
         stop.set()
 

@@ -385,7 +385,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        shard: [0, 1, 2, 3]
+        shard: [0, 1, 2, 3, 4, 5]
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     steps:
@@ -846,16 +846,22 @@ jobs:
       - name: Record startup capacity
         run: python scripts/getzilla_startup_cpu.py --no-probe
       - name: Doctor
-        run: python scripts/getzilla_doctor.py
+        env:
+          GETZILLA_CI_PIN_MANIFEST: ${{ github.workspace }}/scripts/ci-inputs.json
+        run: |
+          export GETZILLA_CI_PIN_SHA256="$(python -c 'import hashlib, os, pathlib; print(hashlib.sha256(pathlib.Path(os.environ["GETZILLA_CI_PIN_MANIFEST"]).read_bytes()).hexdigest())')"
+          python scripts/getzilla_doctor.py
       - name: Windows-ported tests
-        run: python -m unittest tests.test_fsx tests.test_install_scripts tests.test_workflow_sources tests.test_ci_gate tests.test_review_source tests.test_neutral_hooks tests.test_windows_machine_uninstall tests.test_machine_uninstall_preview tests.test_windows_snapshot_store tests.test_windows_hook_launchers tests.test_installer_cache_cleanup tests.test_installer_windows_current tests.test_installer_windows_nonadmin tests.test_managed_pyyaml tests.test_local_grants tests.test_workflow_baseline_fresh_install tests.test_updater_lock tests.test_native_lifecycle_ci tests.test_release_deadline tests.test_updater_progress tests.test_updater_output tests.test_github_metadata_boundary tests.test_execution_store.LateRegistryObservationTests tests.test_duplicates tests.test_installer_managed_npm.ManagedNpmTests.test_jscpd_windows_activation_publishes_probed_native_bytes tests.test_installer_software_join.SoftwareJoinTests.test_jscpd_qualified_latest_install_and_final_native_probe
+        run: python -m unittest tests.test_ci_input_pins tests.test_fsx tests.test_install_scripts tests.test_workflow_sources tests.test_ci_gate tests.test_review_source tests.test_neutral_hooks tests.test_windows_machine_uninstall tests.test_machine_uninstall_preview tests.test_windows_snapshot_store tests.test_windows_hook_launchers tests.test_installer_cache_cleanup tests.test_installer_windows_current tests.test_installer_windows_nonadmin tests.test_managed_pyyaml tests.test_local_grants tests.test_workflow_baseline_fresh_install tests.test_updater_lock tests.test_native_lifecycle_ci tests.test_release_deadline tests.test_updater_progress tests.test_updater_output tests.test_github_metadata_boundary tests.test_execution_store.LateRegistryObservationTests tests.test_duplicates tests.test_installer_managed_npm.ManagedNpmTests.test_jscpd_windows_activation_publishes_probed_native_bytes tests.test_installer_software_join.SoftwareJoinTests.test_jscpd_qualified_latest_install_and_final_native_probe
       - name: Native uninstall preservation fixtures
         run: python -m unittest -v tests.test_machine_uninstall_e2e
       - name: Hooks and CLI smoke
         env:
           GETZILLA_SESSION_ID: ci
+          GETZILLA_CI_PIN_MANIFEST: ${{ github.workspace }}/scripts/ci-inputs.json
         run: |
           set -euo pipefail
+          export GETZILLA_CI_PIN_SHA256="$(python -c 'import hashlib, os, pathlib; print(hashlib.sha256(pathlib.Path(os.environ["GETZILLA_CI_PIN_MANIFEST"]).read_bytes()).hexdigest())')"
           exec > >(tee "$RUNNER_TEMP/smoke.log") 2>&1
           set -x
           workspace="$RUNNER_TEMP/smoke"

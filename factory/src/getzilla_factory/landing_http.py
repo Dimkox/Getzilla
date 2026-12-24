@@ -138,7 +138,7 @@ class HttpLandingProfile:
 
     @classmethod
     def for_provider(cls, provider_id: str, *, available: bool = False):
-        if provider_id not in HTTP_PROFILES:
+        if type(provider_id) is not str or provider_id not in HTTP_PROFILES:
             raise LandingProviderError("http_profile_identity")
         provider, endpoint, model, streaming, media = HTTP_PROFILES[provider_id]
         return cls(provider, endpoint, model, available=available,

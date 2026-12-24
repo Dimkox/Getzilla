@@ -10,6 +10,7 @@ import sys
 from pathlib import Path
 
 from . import latest_releases as releases
+from .ci_inputs import git_target
 from .managed_environment import PROJECTS, execute
 from .managed_npm import install_npm, install_agent, publish_command
 from .managed_runtime import install as install_runtime
@@ -50,15 +51,23 @@ def _github_tool(component, fetch, system, arch):
     return releases.github_asset(release, name, component=component)
 
 
-def plan(fetch, *, system, arch, agent, tools):
+def plan(fetch, *, system, arch, agent, tools, git_install=None):
     selected = set(tools)
     if selected - TOOLS:
         raise ValueError('unknown selected managed tools: '+','.join(sorted(selected-TOOLS)))
     if 'composer' in selected:
         selected.add('php')
+    def resolve_git():
+        pinned = git_target(system, arch, git_install)
+        if pinned is not None:
+            return pinned
+        if system == 'windows':
+            return releases.git_windows(fetch, arch)
+        return releases.git_source(fetch, **({'installed': git_install} if git_install is not None else {}))
+
     resolvers = {
         'python': lambda: releases.python_windows(fetch, arch) if system == 'windows' else releases.python_source(fetch),
-        'git': lambda: releases.git_windows(fetch, arch) if system == 'windows' else releases.git_source(fetch),
+        'git': resolve_git,
         'node': lambda: releases.node_release(fetch, system, arch),
         'npm': lambda: releases.npm_release('npm', fetch),
     }
@@ -120,13 +129,21 @@ def verify_environment(home, fetch):
 
 
 def install_software(root, home, *, agent=None, tools=(), fetch=None, run=execute, which=shutil.which,
-                     system=None, architecture=None, verify_only=False):
+                     system=None, architecture=None, verify_only=False, git_install=None, environment_verifier=None,
+                     archive_reader=None):
     from .release_transport import _release_fetch
     fetch = fetch or _release_fetch
     system, arch = _host(system, architecture)
-    targets, records = plan(fetch, system=system, arch=arch, agent=agent, tools=tools)
+    if git_install is not None and (not verify_only or system == 'windows'):
+        raise ValueError('Git install resolution is only for the Unix final probe')
+    targets, records = plan(fetch, system=system, arch=arch, agent=agent, tools=tools,
+                            **({'git_install': git_install} if git_install is not None else {}))
     root.mkdir(parents=True, exist_ok=True, mode=0o700)
     paths = {}
+
+    def archive(target):
+        return fetch(target.url) if archive_reader is None else archive_reader(target, fetch)
+
     if not verify_only:
         os.environ['PATH'] = str(root/'bin')+os.pathsep+os.environ.get('PATH', '')
     for component in ('python', 'git', 'pwsh', 'node', 'npm', 'php', 'composer', 'syft', 'trivy', 'cosign', 'gh', 'jscpd',
@@ -163,12 +180,12 @@ def install_software(root, home, *, agent=None, tools=(), fetch=None, run=execut
                 paths[component] = Path(path)
             elif component == 'npm':
                 node = paths['node']
-                path = install_npm(target, fetch(target.url), root, node, run=run, node_version=targets['node'].version)
+                path = install_npm(target, archive(target), root, node, run=run, node_version=targets['node'].version)
                 paths[component] = path
                 publish_command(root, 'npm', [str(node), str(path)])
                 publish_command(root, 'npx', [str(node), str(path.parent/'npx-cli.js')])
             elif component == 'agent:claude':
-                path = install_runtime(target, fetch(target.url), root, executable=target.filename, run=run, observation=observation)
+                path = install_runtime(target, archive(target), root, executable=target.filename, run=run, observation=observation)
                 paths[component] = path
                 publish_command(root, 'claude', [str(path)])
             elif component.startswith('agent:') or component == 'jscpd':
@@ -182,7 +199,7 @@ def install_software(root, home, *, agent=None, tools=(), fetch=None, run=execut
                 parts = [int(p) for p in (version or '0.0.0').split('.')]
                 if result.returncode or (parts+[0, 0])[:3][0]*10000+(parts+[0, 0])[:3][1]*100+(parts+[0, 0])[:3][2] < target.requirements['php']:
                     raise ValueError('current Composer is incompatible with actual PHP; no LTS fallback')
-                path = install_runtime(target, fetch(target.url), root, executable='composer.phar', launcher=(str(php),), run=run)
+                path = install_runtime(target, archive(target), root, executable='composer.phar', launcher=(str(php),), run=run)
                 paths[component] = path
                 publish_command(root, 'composer', [str(php), str(path)])
             else:
@@ -194,15 +211,15 @@ def install_software(root, home, *, agent=None, tools=(), fetch=None, run=execut
                     if probe.returncode == 0 and parse_tool_version('python3', probe.stdout or '') == target.version:
                         path = base
                     else:
-                        path = install_source(target, fetch(target.url), root, run=run)
+                        path = install_source(target, archive(target), root, run=run)
                 elif component in {'git', 'php'} and system != 'windows':
-                    path = install_source(target, fetch(target.url), root, run=run)
+                    path = install_source(target, archive(target), root, run=run)
                 else:
                     executable = {'git': 'cmd/git.exe', 'gh': 'bin/gh.exe' if system == 'windows' else 'bin/gh',
                                   'node': 'node.exe' if system == 'windows' else 'bin/node'}.get(component,
                                   component+('.exe' if system == 'windows' else ''))
                     args = ('-v',) if component == 'php' else ('version',) if component in {'syft', 'cosign'} else ('--version',)
-                    path = install_runtime(target, fetch(target.url), root, executable=executable, run=run, version_args=args)
+                    path = install_runtime(target, archive(target), root, executable=executable, run=run, version_args=args)
                 if component == 'git':
                     probe_git_https(path, root, os.environ)
                 paths[component] = path
@@ -210,10 +227,21 @@ def install_software(root, home, *, agent=None, tools=(), fetch=None, run=execut
                     publish_command(root, command, [str(path)])
             records.append(dict(component=component, status='complete', target=target.version, actual=observation.get('actual', target.version),
                                 path=str(paths[component]), origin=target.metadata_url, metadata_sha256=target.metadata_sha256))
+            if component == 'git' and system != 'windows':
+                records[-1].update(archive_sha256=target.sha256)
+                for key in ('announced_version', 'checksum_lag', 'install_resolution'):
+                    if key in target.requirements:
+                        records[-1][key] = target.requirements[key]
         except (OSError, ValueError, KeyError, TypeError) as exc:
             records.append(dict(component=component, status='incomplete', target=target.version, error=str(exc), **observation))
     try:
-        records.append(verify_environment(home, fetch))
+        if environment_verifier is None:
+            records.append(verify_environment(home, fetch))
+        elif verify_only or 'python' not in paths:
+            raise ValueError('environment refresh requires a verified current Python installation')
+        else:
+            records.append(environment_verifier(home, fetch, python=paths['python'],
+                                                python_version=targets['python'].version, run=run))
     except (OSError, ValueError, importlib.metadata.PackageNotFoundError) as exc:
         records.append(dict(component='python-environment', status='incomplete', error=str(exc)))
     return dict(status='complete' if all(r['status'] == 'complete' for r in records) else 'incomplete',

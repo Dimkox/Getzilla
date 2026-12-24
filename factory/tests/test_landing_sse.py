@@ -333,6 +333,19 @@ class QwenOmniStreamDecoderTests(unittest.TestCase):
                     chunked.feed(stream[start:start + size])
                 self.assertEqual(b"split stream", chunked.finish().stdout)
 
+    def test_malformed_frame_json_raises_provider_result_error(self):
+        for invalid in (b"{", b"[]"):
+            with self.subTest(invalid=invalid):
+                decoder = QwenOmniStreamDecoder(profile())
+                try:
+                    decoder.feed(b"data: " + invalid + b"\n\n")
+                except LandingProviderError as exc:
+                    self.assertEqual(str(exc), "executor_result")
+                except Exception:
+                    raise AssertionError("SSE feed did not raise LandingProviderError") from None
+                else:
+                    self.fail("SSE feed accepted invalid JSON")
+
 
 class FinishReasonValueTests(unittest.TestCase):
     def test_unhashable_finish_reason_is_refused_with_provider_error(self):
@@ -347,6 +360,38 @@ class FinishReasonValueTests(unittest.TestCase):
                 raise AssertionError("feed did not raise LandingProviderError") from None
             else:
                 raise AssertionError("feed did not raise")
+
+class SseJoinedSizeTests(unittest.TestCase):
+    def test_joined_event_limit_includes_line_separator(self):
+        decoder = QwenOmniStreamDecoder(profile())
+        decoder.feed(b"data: " + b"x" * (LINE_LIMIT // 2) + b"\n")
+        with self.assertRaisesRegex(LandingProviderError, "^executor_sse_event_size$"):
+            decoder.feed(b"data: " + b"y" * (LINE_LIMIT // 2) + b"\n")
+
+    def test_joined_event_exact_boundary_is_accepted(self):
+        decoder = QwenOmniStreamDecoder(profile())
+        decoder.feed(b"data: " + b"x" * (LINE_LIMIT // 2 - 1) + b"\n")
+        decoder.feed(b"data: " + b"y" * (LINE_LIMIT // 2) + b"\n")
+
+
+class SseIncrementalSizeTests(unittest.TestCase):
+    def test_event_size_is_counted_without_rescanning_prior_data(self):
+        class CountedData(list):
+            visits = 0
+            def __iter__(self):
+                for part in super().__iter__():
+                    self.visits += 1
+                    yield part
+        decoder = QwenOmniStreamDecoder(profile())
+        data = CountedData()
+        decoder._data = data
+        for _ in range(1000):
+            decoder.feed(b"data:\n")
+        decoder.feed(frame(content="kept") + b"\n\n")
+        self.assertLessEqual(data.visits, 2002)
+        self.assertEqual(bytes(decoder._content), b"kept")
+        feed_all(decoder, (stop_event(), usage_event(), b"data: [DONE]"))
+        self.assertEqual(decoder.finish().stdout, b"kept")
 
 if __name__ == "__main__":
     unittest.main()

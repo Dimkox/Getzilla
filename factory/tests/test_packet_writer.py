@@ -38,6 +38,120 @@ class PacketClientTests(unittest.TestCase):
             packet_client.apply(self.task, self.paths if paths is None else paths, root=self.tree)
             return call
 
+    def retry_task(self, seconds=500):
+        import time
+
+        self.task["packet"]["limits"]["wall_seconds"] = 600
+        self.task["packet"]["plan"] = {"stages": [
+            {"name": "prepare", "wall_seconds": 30},
+            {"name": "invoke", "wall_seconds": 510},
+            {"name": "collect", "wall_seconds": 30},
+            {"name": "finalize", "wall_seconds": 30},
+        ]}
+        self.task["deadline_monotonic"] = time.monotonic() + seconds
+
+    def bad_json_reply(self):
+        return dict(self.reply, choices=[dict(finish_reason="stop",
+                    message=dict(content="INCORRECT RESPONSE NOT TO ECHO"))])
+
+    def test_json_refusal_retries_once_and_applies_valid_reply(self):
+        self.retry_task()
+        with patch.object(packet_client, "request", side_effect=[self.bad_json_reply(), self.reply]) as call:
+            packet_client.apply(self.task, self.paths, root=self.tree)
+        self.assertEqual(call.call_count, 2)
+        self.assertEqual(call.call_args_list[0].args, call.call_args_list[1].args)
+        self.assertEqual(call.call_args_list[0].kwargs, {})
+        self.assertEqual(call.call_args_list[1].kwargs, {"retry": True})
+        self.assertNotIn("INCORRECT RESPONSE", str(call.call_args_list))
+        self.assertEqual((self.tree / "answer.py").read_text(), "value = 2\n")
+
+    def test_two_non_json_answers_refuse_without_edit(self):
+        self.retry_task()
+        bad = self.bad_json_reply()
+        with patch.object(packet_client, "request", side_effect=[bad, bad]) as call:
+            with self.assertRaisesRegex(packet_client.Refusal, "^answer_not_json$"):
+                packet_client.apply(self.task, self.paths, root=self.tree)
+        self.assertEqual(call.call_count, 2)
+        self.assertEqual((self.tree / "answer.py").read_text(), "value = 1\n")
+
+    def test_retry_transport_failure_preserves_first_refusal(self):
+        self.retry_task()
+        with patch.object(packet_client, "request", side_effect=[self.bad_json_reply(), OSError("private")]) as call:
+            with self.assertRaisesRegex(packet_client.Refusal, "^answer_not_json$"):
+                packet_client.apply(self.task, self.paths, root=self.tree)
+        self.assertEqual(call.call_count, 2)
+        self.assertEqual((self.tree / "answer.py").read_text(), "value = 1\n")
+
+    def test_retry_error_envelope_preserves_first_refusal(self):
+        self.retry_task()
+        for second in ({"error": {"message": "private transport output"}}, None):
+            with self.subTest(second=second), patch.object(
+                    packet_client, "request", side_effect=[self.bad_json_reply(), second]) as call:
+                with self.assertRaisesRegex(packet_client.Refusal, "^answer_not_json$"):
+                    packet_client.apply(self.task, self.paths, root=self.tree)
+            self.assertEqual(call.call_count, 2)
+            self.assertEqual((self.tree / "answer.py").read_text(), "value = 1\n")
+
+    def test_retry_request_changes_only_fixed_system_sentence(self):
+        import socket
+
+        raw = json.dumps(self.reply).encode()
+        response = b"HTTP/1.1 200 OK\r\nContent-Length: " + str(len(raw)).encode() + b"\r\n\r\n" + raw
+        with patch.object(socket, "socket") as sock:
+            client = sock.return_value.__enter__.return_value
+            client.makefile.return_value.__enter__.return_value.read.return_value = response
+            packet_client.request("same task", {"answer.py": "value = 1"})
+            packet_client.request("same task", {"answer.py": "value = 1"}, retry=True)
+            sent = [json.loads(c.args[0].split(b"\r\n\r\n", 1)[1]) for c in client.sendall.call_args_list]
+            self.assertEqual(client.settimeout.call_count, 2)
+            self.assertEqual(client.connect.call_count, 2)
+        self.assertEqual(sent[0]["model"], sent[1]["model"])
+        self.assertEqual(sent[0]["messages"][1], sent[1]["messages"][1])
+        self.assertEqual(sent[1]["messages"][0]["content"], sent[0]["messages"][0]["content"]
+                         + " The response must be a JSON object only, without explanation.")
+
+    def test_retry_rejects_different_actual_free_model(self):
+        self.retry_task()
+        other = dict(self.reply, model="nvidia/nemotron-3.5-super-vl:free")
+        with patch.object(packet_client, "request", side_effect=[self.bad_json_reply(), other]) as call:
+            with self.assertRaisesRegex(packet_client.Refusal, "^model_id_mismatch$"):
+                packet_client.apply(self.task, self.paths, root=self.tree)
+        self.assertEqual(call.call_count, 2)
+        self.assertEqual((self.tree / "answer.py").read_text(), "value = 1\n")
+
+    def test_retry_uses_second_edit_refusal_without_third_request(self):
+        self.retry_task()
+        second = dict(self.reply, choices=[dict(finish_reason="stop",
+                    message=dict(content='{"edits":[]}'))])
+        with patch.object(packet_client, "request", side_effect=[self.bad_json_reply(), second]) as call:
+            with self.assertRaisesRegex(packet_client.Refusal, "^invalid_edits$"):
+                packet_client.apply(self.task, self.paths, root=self.tree)
+        self.assertEqual(call.call_count, 2)
+        self.assertEqual((self.tree / "answer.py").read_text(), "value = 1\n")
+
+    def test_retry_needs_remaining_wall_and_check_budget(self):
+        self.retry_task(seconds=359)
+        with patch.object(packet_client, "request", side_effect=[self.bad_json_reply()]) as call:
+            with self.assertRaisesRegex(packet_client.Refusal, "^answer_not_json$"):
+                packet_client.apply(self.task, self.paths, root=self.tree)
+        call.assert_called_once()
+
+    def test_other_refusals_do_not_retry_even_with_time(self):
+        self.retry_task()
+        choices = lambda content, reason="stop": [dict(finish_reason=reason, message=dict(content=content))]
+        for expected, response in (
+            ("model_id_mismatch", dict(self.reply, model="vendor/model")),
+            ("finish_reason_not_stop", dict(self.reply, choices=choices("{}", "length"))),
+            ("invalid_edits", dict(self.reply, choices=choices('{"edits":[]}'))),
+            ("non_unique_edit", dict(self.reply, choices=choices('{"edits":[{"path":"answer.py","old":"not found","new":"x"}]}'))),
+            ("model_response_unavailable", OSError("transport")),
+        ):
+            with self.subTest(expected=expected), patch.object(packet_client, "request", side_effect=[response]) as call:
+                with self.assertRaisesRegex(packet_client.Refusal, "^" + expected + "$"):
+                    packet_client.apply(self.task, self.paths, root=self.tree)
+                call.assert_called_once()
+                self.assertEqual((self.tree / "answer.py").read_text(), "value = 1\n")
+
     def test_only_named_file_and_task_prompt_reach_model(self):
         call = self.run_client()
         call.assert_called_once()

@@ -79,6 +79,7 @@ main() {
   python="$home/.venv/bin/python"
   export PATH="$home/.venv/bin:$PATH"
   [ -x "$python" ] || fail "Getzilla's managed Python environment is missing."
+  local git_install_report=""
   install_agent "$home" "$python" "$agent"
 
   local agent_status=0
@@ -111,7 +112,7 @@ main() {
   for tool in "${selected[@]-}"; do
     [ -z "$tool" ] || final+=(--tool "$tool")
   done
-  "$python" "$home/scripts/getzilla_install_managed.py" "${final[@]}" </dev/null \
+  printf '%s\n' "$git_install_report" | "$python" "$home/scripts/getzilla_install_managed.py" "${final[@]}" --verify-git-install \
     || fail "Actual managed software/PATH changed or latest metadata is unavailable."
   local doctor_status=0
   (cd "$home" && "$python" scripts/getzilla_doctor.py --offer-install) || doctor_status=$?
@@ -321,8 +322,11 @@ install_agent() {
   for tool in "${selected[@]-}"; do
     [ -z "$tool" ] || arguments+=(--tool "$tool")
   done
-  "$python" "$home/scripts/getzilla_install_managed.py" "${arguments[@]}" </dev/null \
-    || fail "Current selected managed software is incomplete; see exact target/path/error above."
+  if ! git_install_report="$("$python" "$home/scripts/getzilla_install_managed.py" "${arguments[@]}" </dev/null)"; then
+    printf '%s\n' "$git_install_report"
+    fail "Current selected managed software is incomplete; see exact target/path/error above."
+  fi
+  printf '%s\n' "$git_install_report"
   export PATH="${GETZILLA_STATE_HOME:-$HOME/.getzilla}/bin:$PATH"
   hash -r
 }

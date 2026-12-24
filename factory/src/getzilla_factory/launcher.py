@@ -778,11 +778,18 @@ class LocalWriterDispatch:
                 self._quarantine_unknown_usage(handle, pulse.lease or lease,
                                                "model_writer_usage_unavailable: no completed model call")
                 raise LauncherError("model_writer_usage_unavailable")
-            # The packet client sends one request. Attribute only an unambiguous proxy record.
-            if model.client_id == packet_client.CLIENT and len(records) == 1:
-                actual = records[0].get("model")
-                if packet_client.valid_response_model(actual):
+            # The packet client sends one request, or exactly one retry after invalid JSON.
+            # The locked journal is ordered; the final complete answer supplies the outcome model.
+            if model.client_id == packet_client.CLIENT and len(records) in (1, 2):
+                actual = records[-1].get("model")
+                if (packet_client.valid_response_model(actual) and (len(records) == 1 or all(
+                        record.get("status") == 200 and packet_client.valid_response_model(record.get("model"))
+                        for record in records))):
                     model_note = f" (model={actual})"
+                if len(records) == 2:
+                    # No response text or new report fields: count retry and result in the worker journal.
+                    print(f"factory worker: run {packet.run_id} packet retry requests=2 result={result.status}",
+                          file=sys.stderr)
         # The result commit gets its ref before anything else can fail or end this process.
         anchored = None
         if result.status == "checks_passed" and result.result_head_sha != result.input_head_sha:

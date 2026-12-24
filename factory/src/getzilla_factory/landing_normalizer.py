@@ -373,6 +373,7 @@ class CodexLandingNormalizer:
             or not isinstance(result.stdout, bytes)
             or len(result.stdout) > self._profile.max_stdout_bytes
             or not HEX64.fullmatch(result.stderr_digest)
+            or type(result.exit_code) is not int
             or result.exit_code != 0
             or type(result.elapsed_ms) is not int
             or not 0 <= result.elapsed_ms <= self._profile.timeout_seconds * 1_000

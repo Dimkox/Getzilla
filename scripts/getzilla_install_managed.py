@@ -21,12 +21,30 @@ from getzilla.interpreter import venv_python
 from getzilla.updater import _release_fetch, home_dir, update_lock
 
 
+def git_install_resolution(stream):
+    """Read the successful install's report from the parent installer's pipe."""
+    data = stream.read(1024 * 1024 + 1)
+    if len(data) > 1024 * 1024:
+        raise ValueError('Git install report exceeds bound')
+    report = json.loads(data)
+    if not isinstance(report, dict) or report.get('status') != 'complete':
+        raise ValueError('Git install report is not complete')
+    rows = [row for row in report.get('components', []) if isinstance(row, dict) and row.get('component') == 'git']
+    if len(rows) != 1 or rows[0].get('status') != 'complete' or rows[0].get('target') != rows[0].get('actual'):
+        raise ValueError('Git install report lacks one completed exact Git resolution')
+    version, checksum = rows[0].get('target'), rows[0].get('archive_sha256')
+    if not isinstance(version, str) or not isinstance(checksum, str):
+        raise ValueError('Git install report lacks version or checksum')
+    return version, checksum
+
+
 def main(argv=None):
     original_argv = list(sys.argv[1:] if argv is None else argv)
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--environment-only', action='store_true')
     parser.add_argument('--if-missing', action='store_true', help='Reuse an existing environment with --environment-only')
     parser.add_argument('--verify-only', action='store_true')
+    parser.add_argument('--verify-git-install', action='store_true', help=argparse.SUPPRESS)
     parser.add_argument('--home', type=Path, default=ROOT)
     parser.add_argument('--agent', choices=('qwen', 'codex', 'claude', 'gemini', 'copilot', 'grok'))
     parser.add_argument('--tool', action='append', default=[])
@@ -34,6 +52,8 @@ def main(argv=None):
     args = parser.parse_args(original_argv)
     if args.if_missing and not args.environment_only:
         parser.error('--if-missing requires --environment-only')
+    if args.verify_git_install and (not args.verify_only or args.environment_only):
+        parser.error('--verify-git-install requires --verify-only')
     try:
         if args.environment_only:
             from getzilla.managed_software import ensure_python
@@ -68,7 +88,9 @@ def main(argv=None):
             result = dict(status='complete', python=str(executable), detail=detail)
         else:
             from getzilla.managed_software import install_software
-            result = install_software(home_dir(), args.home, agent=args.agent, tools=args.tool, verify_only=args.verify_only)
+            git_install = git_install_resolution(sys.stdin) if args.verify_git_install else None
+            result = install_software(home_dir(), args.home, agent=args.agent, tools=args.tool, verify_only=args.verify_only,
+                                      **({'git_install': git_install} if git_install is not None else {}))
     except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError, tarfile.TarError, zipfile.BadZipFile) as exc:
         result = dict(status='incomplete', error=str(exc))
         diagnostic = failure_details(exc)

@@ -40,6 +40,7 @@ Dated snapshot from 2026-11-26. Verify it before you rely on it.
 | The route has a Bitrix, API/event, data or AI domain | [domain rules](engineering/runbooks/domain-rules.md) |
 | Bounded local M8 | [commands and boundaries](docs/REFERENCE.md#bounded-local-m8) |
 | L5 runtime | [runtime runbook](engineering/runbooks/l5-production-runtime.md) |
+| Factory intake, review, automerge or claw deployment | [Factory operations](docs/OPS.md) |
 | Release identity or artifact provenance | `PROJECT_STATE.json` fields `published_release`, `prior_published_releases` and `historical_*`; [CHANGELOG.md](CHANGELOG.md) |
 | Milestones and roadmap | [DARK_FACTORY_ROADMAP.md](DARK_FACTORY_ROADMAP.md) and `PROJECT_STATE.json.milestones` |
 | Past decisions or lessons | Search [decisions.md](decisions.md) and [mistakes.md](mistakes.md). Do not read them whole. |

@@ -421,6 +421,45 @@ class StrictJsonLimitTests(unittest.TestCase):
             raise AssertionError("strict_json_object did not raise")
 
 
+class LandingVocabularyTests(unittest.TestCase):
+    def test_choice_rejects_an_unhashable_string_subclass_without_raising(self):
+        from getzilla_factory.contract_choices import is_string_choice
+
+        class UnhashableString(str):
+            __hash__ = None
+
+        choices = frozenset({"hero", "proof"})
+        self.assertTrue(is_string_choice("hero", choices))
+        self.assertFalse(is_string_choice("unknown", choices))
+        self.assertFalse(is_string_choice(UnhashableString("hero"), choices))
+
+    def test_bad_section_kind_is_reported_as_a_contract_error(self):
+        for kind in ([], {}, 7, None, "not-a-section"):
+            document = spec_facts()
+            document["sections"][0]["kind"] = kind
+            with self.subTest(kind=kind):
+                with self.assertRaises(LandingContractError) as raised:
+                    StaticLandingSpecV1.from_facts(document)
+                self.assertEqual(raised.exception.code, "section_kind")
+
+    def test_direction_attempt_outcome_and_evaluation_keep_their_errors(self):
+        examples = (
+            (StaticLandingSpecV1, spec_facts(direction=[]), "direction"),
+            (LandingAttemptV1, attempt_facts(outcome={}), "attempt_outcome"),
+            (LandingEvaluationV1, evaluation_facts(decision=[]), "evaluation_decision"),
+        )
+        for contract, document, code in examples:
+            with self.subTest(code=code):
+                with self.assertRaises(LandingContractError) as raised:
+                    contract.from_facts(document)
+                self.assertEqual(raised.exception.code, code)
+
+    def test_known_section_and_direction_keep_their_wire_values(self):
+        spec = StaticLandingSpecV1.from_facts(spec_facts(direction="rtl"))
+        self.assertEqual((spec.direction, spec.sections[0].kind), ("rtl", "hero"))
+        self.assertEqual(StaticLandingSpecV1.from_dict(spec.to_dict()), spec)
+
+
 class NamedValueTests(unittest.TestCase):
     def test_a_list_where_a_name_is_expected_is_refused_with_contract_error(self):
         documents = (
@@ -437,6 +476,21 @@ class NamedValueTests(unittest.TestCase):
                 raise AssertionError("from_facts did not raise LandingContractError") from None
             else:
                 raise AssertionError("from_facts did not raise")
+
+    def test_profile_lookup_rejects_unhashable_identifier(self):
+        from getzilla_factory.landing_http import HttpLandingProfile
+        from getzilla_factory.landing_provider import LandingProviderError
+        for invalid in ([], {}):
+            with self.subTest(invalid=invalid):
+                try:
+                    HttpLandingProfile.for_provider(invalid)
+                except LandingProviderError as exc:
+                    self.assertEqual(str(exc), "http_profile_identity")
+                except Exception:
+                    raise AssertionError("profile lookup did not raise LandingProviderError") from None
+                else:
+                    self.fail("profile lookup accepted invalid identifier")
+        self.assertEqual(HttpLandingProfile.for_provider("qwen").profile_id, "qwen")
 
 
 class MediaTypeValueTests(unittest.TestCase):
@@ -464,6 +518,19 @@ class EvaluationDecisionValueTests(unittest.TestCase):
                 raise AssertionError("from_facts did not raise LandingContractError") from None
             else:
                 raise AssertionError("from_facts did not raise")
+
+class JsonFloatRangeTests(unittest.TestCase):
+    def test_float_overflow_is_nonfinite_json(self):
+        for raw in ('{"n":1e309}', '{"nested":[-1e309]}'):
+            with self.subTest(raw=raw):
+                with self.assertRaisesRegex(LandingContractError, 'nonfinite_json'):
+                    landing_contracts.strict_json_object(raw)
+
+    def test_finite_exponents_are_not_rejected(self):
+        self.assertEqual(
+            landing_contracts.strict_json_object('{"n":1e308,"small":-2.5e-2}'),
+            {'n':1e308,'small':-0.025})
+
 
 if __name__ == "__main__":
     unittest.main()
