@@ -13,7 +13,7 @@ _FACT_ID = re.compile(r"(?:FACT|AC|INV|FORBID)-[0-9]{2,6}")
 _LOCATOR = re.compile(r"L([1-9][0-9]{0,6})")
 _MAX_DOCUMENTS = 32
 _MAX_ITEMS = 512
-_MAX_SOURCE_BYTES = 2 * 1024 * 1024
+MAX_SOURCE_BYTES = 2 * 1024 * 1024
 
 
 @dataclass(frozen=True)
@@ -72,9 +72,9 @@ def _documents(rows):
         _record(row, {"id", "version", "content", "sha256"}, "document")
         document_id = _id(row["id"], "document")
         version = _id(row["version"], "version")
-        content = _text(row["content"], "document content", _MAX_SOURCE_BYTES).encode("utf-8")
+        content = _text(row["content"], "document content", MAX_SOURCE_BYTES).encode("utf-8")
         total += len(content)
-        if total > _MAX_SOURCE_BYTES:
+        if total > MAX_SOURCE_BYTES:
             raise ContractError("source_bundle_limit")
         digest = hashlib.sha256(content).hexdigest()
         if row["sha256"] != digest:

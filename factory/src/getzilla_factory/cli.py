@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 from pathlib import Path
 import sys
@@ -25,7 +26,38 @@ def _load(path: str) -> dict:
     return value
 
 
-def main(argv: list[str] | None = None, *, worker_process=None) -> int:
+def _publish_product(args, native, publish):
+    """Run the native half in this process as the task owner; the server publishes the root."""
+    from .contracts import _closed
+    from .product_delivery import publish_product_workflow
+    from .product_intake import MAX_SOURCE_BYTES, normalize_product_intent
+
+    request, observation = _load(args.file), _load(args.observation)
+    _closed(request, {"bundle", "context", "snapshot", "expected_cut", "expected_state", "event_id", "m0_authority"})
+    _closed(observation, {"document_id", "version", "facts", "requirements", "hard_bindings"})
+
+    def observe(_root):
+        # The original bytes come from the source file, not from the request that claims to contain them.
+        with args.source.open("rb") as stream:
+            raw = stream.read(MAX_SOURCE_BYTES + 1)
+        if len(raw) > MAX_SOURCE_BYTES:
+            raise ValueError("source_bundle_limit")
+        document = {"id": observation["document_id"], "version": observation["version"],
+                    "content": raw.decode("utf-8"), "sha256": hashlib.sha256(raw).hexdigest()}
+        return {"documents": [document],
+                **{name: observation[name] for name in ("facts", "requirements", "hard_bindings")}}
+
+    return publish_product_workflow(
+        native, args.repository, args.task_id,
+        normalize_product_intent(request["bundle"], request["context"]), request["snapshot"],
+        target=args.target, observe_sources=observe, expected_cut=request["expected_cut"],
+        expected_state=request["expected_state"], event_id=request["event_id"],
+        publish_root=lambda graph, authority: publish(
+            {"graph_digest": graph, "authority_digest": authority, "m0_authority": request["m0_authority"]}),
+    )["publication"]
+
+
+def main(argv: list[str] | None = None, *, worker_process=None, native_product=None) -> int:
     parser = argparse.ArgumentParser(prog="getzilla-factory")
     parser.add_argument("--socket", default="/run/getzilla-factory/control.sock")
     parser.add_argument("--token-file")
@@ -45,6 +77,17 @@ def main(argv: list[str] | None = None, *, worker_process=None) -> int:
     publish = sub.add_parser("publish-workflow", help="publish the native workflow under an admitted product root")
     publish.add_argument("task_id")
     publish.add_argument("file", help="graph digest, authority digest, and the M0 authority of the nodes: an observation or an installed exception, as JSON")
+    product_workflow = sub.add_parser(
+        "publish-product", help="record a product intent, compile its task graph and publish it under an admitted root",
+    )
+    product_workflow.add_argument("task_id", help="the admitted product root task")
+    product_workflow.add_argument("file", help="closed JSON with bundle, context, snapshot, expected_cut, "
+                                  "expected_state, event_id and the m0_authority of the nodes")
+    product_workflow.add_argument("--repository", required=True)
+    product_workflow.add_argument("--target", required=True, help="delivery target of this environment")
+    product_workflow.add_argument("--source", required=True, type=Path, help="original requirements document")
+    product_workflow.add_argument("--observation", required=True, help="independent JSON inventory of that document: "
+                                  "document_id, version, facts, requirements and hard_bindings")
     show = sub.add_parser("show")
     show.add_argument("task_id")
     listing = sub.add_parser("list")
@@ -173,6 +216,8 @@ def main(argv: list[str] | None = None, *, worker_process=None) -> int:
                 return 2
         print(json.dumps(outcome, sort_keys=True, separators=(",", ":")))
         return 0 if outcome["decision"] == "pass" else 1
+    if args.command == "publish-product" and native_product is None:
+        parser.error("publish-product requires the native task composition; use scripts/getzilla_product_publish.py")
     if args.token_file is None:
         parser.error('--token-file is required for Factory service commands')
     token = read_token_file(Path(args.token_file))
@@ -191,6 +236,13 @@ def main(argv: list[str] | None = None, *, worker_process=None) -> int:
             response = client.post("/v2/workflow/intake-bindings", headers=headers, json={})
         elif args.command == "publish-workflow":
             response = client.post(f"/v2/workflow/{args.task_id}/publish", headers=headers, json=_load(args.file))
+        elif args.command == "publish-product":
+            try:
+                response = _publish_product(args, native_product, lambda body: client.post(
+                    f"/v2/workflow/{args.task_id}/publish", headers=headers, json=body))
+            except (ValueError, KeyError, TypeError, OSError) as exc:
+                print(f"publish-product: {exc}", file=sys.stderr)
+                return 2
         elif args.command == "show":
             response = client.get(f"/v1/tasks/{args.task_id}", headers=headers)
         elif args.command == "list":
