@@ -92,6 +92,12 @@ class NativeDriverTests(unittest.TestCase):
         self.assertFalse(findings)
         self.assertTrue(all(entry.status == "proven" and entry.evidence_refs for entry in coverage[0].entries))
 
+    def test_writer_context_cannot_be_replaced_by_driver(self):
+        writer_context = self.coordinator.material["packet"].authority.prompt_template_digest
+        self.verifier = replace(self.verifier, context_digest=writer_context)
+        with self.assertRaisesRegex(ContractError, "validator_context_not_independent"):
+            self.verify(self.plan)
+
     def test_missing_original_probe_cannot_pass(self):
         verdict = self.verify(self.plan[:-1])
         self.assertEqual(verdict.decision, "repair")

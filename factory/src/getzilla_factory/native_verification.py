@@ -4,7 +4,7 @@ The caller supplies the operator's immutable probe, never source from the
 writer or the request. The candidate and its exact input are fetched by
 object identity into disposable, read-only checkouts.
 """
-from dataclasses import dataclass, replace
+from dataclasses import dataclass
 from hashlib import sha256
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -145,6 +145,8 @@ def verify_native_result(service, result, repository: Path, scratch: Path, plan:
             or snapshot.input_head_sha != packet.authority.exact_head_sha
             or packet.owner == verifier.validator_id):
         raise ContractError("native_verification_result_stale")
+    if verifier.context_digest == packet.authority.prompt_template_digest:
+        raise ContractError("validator_context_not_independent")
     for item in plan:
         record = source.get(item.requirement.key)
         if (not isinstance(record, dict) or not isinstance(record.get("statement"), str) or not record["statement"].strip()
@@ -155,8 +157,6 @@ def verify_native_result(service, result, repository: Path, scratch: Path, plan:
     plan_digest = canonical_digest([{"requirement": item.requirement.key, "source": item.source_digest,
                                      "probe": item.probe.name, "code": item.probe.source} for item in plan])
     evidence_digest = canonical_digest([item.evidence_digest for item in observations])
-    verifier = replace(verifier, context_digest=canonical_digest(
-        {"source": source, "plan": plan_digest, "result": result.workspace_result_digest}))
     requirements = [RequirementRefV1.from_dict(
         {"kind": key.split(":", 1)[0], "requirement_id": key.split(":", 1)[1]}).to_dict()
         for key in sorted(source)]
