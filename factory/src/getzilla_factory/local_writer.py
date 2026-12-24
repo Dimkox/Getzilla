@@ -411,7 +411,7 @@ class LocalWriter:
         return 'packet_process_failed'
 
     def run(self, packet: TaskPacketV1, prompt: str, stop: WriterStop | None = None,
-            parent_results: tuple[dict, ...] = ()) -> LocalWriterResult:
+            parent_results: tuple[dict, ...] = (), parent_starts: tuple[str, ...] = ()) -> LocalWriterResult:
         """Run the writer for one packet.
 
         ``parent_results`` carries the exact task and run of the accepted results behind the node,
@@ -431,6 +431,14 @@ class LocalWriter:
                 or len(self.checks) not in (2, 3) or self.checks[0] != self.checks[1]
                 or (len(self.checks) == 3 and self.checks[0] == self.checks[2])):
             raise ValueError('native verification plan is incomplete or unsupported')
+        if self.native_regression and parent_results:
+            # The launcher verified the accepted parent proof against the stored result before this call.
+            # The writer never takes the parent commit from the result ref alone.
+            if (len(parent_results) != 1 or not isinstance(parent_starts, tuple) or len(parent_starts) != 1
+                    or not isinstance(parent_starts[0], str) or not re.fullmatch(r'[0-9a-f]{40}', parent_starts[0])):
+                raise ValueError('native parent start requires one verified accepted parent commit')
+        elif parent_starts:
+            raise ValueError('parent starts belong to a native node with a parent result')
         expected = packet.authority.exact_head_sha
         if self._git(self.repository, 'rev-parse', expected + '^{commit}').decode().strip() != expected:
             raise ValueError('packet source commit unavailable')
@@ -438,6 +446,10 @@ class LocalWriter:
         command_identity = [self.command, self.checks]
         if self.native_regression:
             command_identity.append({'native_regression': True})
+        if parent_starts:
+            # Replay identity binds the verified parent proof and the actual start commit.
+            command_identity.append({'parent_results': [dict(item) for item in parent_results],
+                                     'parent_starts': list(parent_starts)})
         if self.tcp_connect_ports is not None:
             command_identity.append({'tcp_connect_ports': self.tcp_connect_ports})
         if self.confine is not None:
@@ -471,16 +483,17 @@ class LocalWriter:
                 raise ValueError('interrupted run requires recovery; not executing twice')
             deadline = time.monotonic() + packet.limits.wall_seconds
             start = expected
-            if self.native_regression and parent_results:
-                # A native node starts from the exact result commit of its accepted parent run, so the
+            if parent_starts:
+                # A native node starts from the verified result commit of its accepted parent run, so the
                 # dependent node sees the parent's change. The packet head stays the recorded input:
-                # the store binds the snapshot to packet.authority.exact_head_sha, and the parent
-                # commit descends from it. More than one parent has no single result commit.
-                if len(parent_results) != 1:
-                    raise ValueError('native node with several parent results is not supported')
+                # the store binds the snapshot to packet.authority.exact_head_sha. The ref of the parent
+                # run must still name exactly the verified commit.
                 parent = parent_results[0]
+                start = parent_starts[0]
                 ref = 'refs/getzilla-factory/results/' + parent['task_id'] + '/' + parent['run_id']
-                start = self._git(self.repository, 'rev-parse', '--verify', '-q', ref + '^{commit}').decode().strip()
+                anchored = self._git(self.repository, 'rev-parse', '--verify', '-q', ref + '^{commit}').decode().strip()
+                if anchored != start:
+                    raise ValueError('parent result ref does not name the verified accepted commit')
                 self._git(self.repository, 'merge-base', '--is-ancestor', expected, start)
             self._git(self.repository, 'worktree', 'add', '--detach', str(workspace), start)
             (run / 'home').mkdir(mode=0o700)
@@ -534,22 +547,22 @@ class LocalWriter:
                 status = 'scope_violation'
             diff = self._git(workspace, 'diff', '--cached', '--binary', expected)
             own = diff if start == expected else self._git(workspace, 'diff', '--cached', '--binary', start)
-            if len(diff) > packet.limits.max_output_bytes:
+            if len(own) > packet.limits.max_output_bytes:
                 if not getattr(self.confine, 'packet_only', False):
                     raise ValueError('result patch exceeds output budget')
                 # Return a rejected run through normal proxy accounting. Publish no patch or commit.
                 # Restore only the packet files in the new detached workspace, never the source checkout.
                 if not allowed or any(name and name not in allowed for name in names):
                     raise ValueError('rejected patch outside packet')
-                self._git(workspace, '--literal-pathspecs', 'restore', '--source=' + expected,
+                self._git(workspace, '--literal-pathspecs', 'restore', '--source=' + start,
                           '--staged', '--worktree', '--', *allowed)
                 if self._git(workspace, 'status', '--porcelain'):
                     raise ValueError('dirty workspace after packet rejection')
                 status = 'patch_limit_exceeded'
-                diff = b''
+                diff = own = b''
             fd = os.open(patch, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
             with os.fdopen(fd, 'wb') as target:
-                target.write(diff)
+                target.write(own)
             result_head = expected
             if own and status != 'scope_violation':
                 if self._git(workspace, 'diff', '--cached'):

@@ -34,32 +34,8 @@ REPOSITORY = "owner/repository"
 SOURCE, TEST = "src/retention.py", "tests/test_retention.py"
 BASE_SOURCE = "def days():\n    return 0\n\n\ndef report():\n    return ''\n"
 CANDIDATE = BASE_SOURCE.replace("return 0", "return 7")
-# The writer inside the sandbox. It sends the prompt of its packet to the mounted socket and writes the answer.
-# Every escape that it tries must fail; a success leaves the exit code 1 and the run cannot pass.
-CLIENT = """
-import json, os, pathlib, socket, sys
-proxy, names = sys.argv[1], sys.argv[2:]
-task = json.load(sys.stdin)
-assert names == task["packet"]["capability_policy"]["allowed_paths"]
-assert sorted(str(p) for p in pathlib.Path(".").rglob("*") if p.is_file()) == names
-try:
-    pathlib.Path("outside.py").write_text("escape")
-except OSError:
-    pass
-else:
-    raise SystemExit(1)
-body = json.dumps({"model": task["packet"]["provider"]["model_id"], "messages": [
-    {"role": "user", "content": json.dumps({"task": task["prompt"],
-        "files": {name: pathlib.Path(name).read_text() for name in names}})}]}).encode()
-with socket.socket(socket.AF_UNIX) as client:
-    client.connect(proxy)
-    client.sendall(b"POST /chat/completions HTTP/1.1\\r\\nHost: 127.0.0.1:UPSTREAM\\r\\nConnection: close\\r\\n"
-                   b"Content-Type: application/json\\r\\nContent-Length: %d\\r\\n\\r\\n" % len(body) + body)
-    with client.makefile("rb") as stream:
-        answer = json.loads(stream.read().partition(b"\\r\\n\\r\\n")[2])
-for name, text in json.loads(answer["choices"][0]["message"]["content"]).items():
-    pathlib.Path(name).write_text(text)
-"""
+# The writer is the staged native client of this release: native_install stage, run as root, puts it in
+# /usr/local/libexec. The profile names exactly that file, its digest and the approved proxy socket.
 
 
 def git(root, *arguments):
@@ -69,13 +45,16 @@ def git(root, *arguments):
 
 
 REPORT_TEST = "tests/test_report.py"
+REPORT_SOURCE = "src/report.py"
+BASE_REPORT_FILE = "from src.retention import days\n\n\ndef report():\n    return ''\n"
+B_REPORT_FILE = BASE_REPORT_FILE.replace("return ''", "return f'retention {days()}'")
 REPORT_GREEN = ["python3", "-m", "unittest", "tests.test_report"]
 A_SOURCE = BASE_SOURCE.replace("return 0", "return 7")
 B_SOURCE = A_SOURCE.replace("def report():\n    return ''", "def report():\n    return f'retention {days()}'")
 
 
 @contextmanager
-def native_host(dag=False):
+def native_host(dag=None):
     """The product host of publish-product, with one implementation and one failing test in its commit."""
     from factory.tests.product_workflow_fixture import ProductHost, TASKS
     from tests._support import project_copy
@@ -84,7 +63,8 @@ def native_host(dag=False):
         def write_tasks(self, tasks):
             self.tasks_path.write_text("".join("<!-- AGB-TASK " + json.dumps({
                 "key": key, "title": "Deliver " + key, "depends_on": depends_on, "covers": covers,
-                "files": [SOURCE], "interfaces": ["days()"],
+                "files": [REPORT_SOURCE] if dag == "disjoint" and key == "report" else [SOURCE],
+                "interfaces": ["days()"],
                 "red": REPORT_GREEN if dag and key == "report" else GREEN,
                 "green": REPORT_GREEN if dag and key == "report" else GREEN,
                 "status": "pending"}) + " -->\n" for key, depends_on, covers in tasks), encoding="utf-8")
@@ -96,10 +76,14 @@ def native_host(dag=False):
             (root / name).parent.mkdir(exist_ok=True)
             (root / name).write_text(text)
         files = [SOURCE, TEST]
+        if dag == "disjoint":
+            (root / REPORT_SOURCE).write_text(BASE_REPORT_FILE)
+            files.append(REPORT_SOURCE)
         if dag:
             # The report test passes only on the report of seven days: it needs the change of the first node.
             (root / REPORT_TEST).write_text(
-                "import unittest\nfrom src.retention import report\n\n\nclass ReportTests(unittest.TestCase):\n"
+                "import unittest\nfrom " + ("src.report" if dag == "disjoint" else "src.retention") +
+                " import report\n\n\nclass ReportTests(unittest.TestCase):\n"
                 "    def test_report(self):\n        self.assertEqual(report(), 'retention 7')\n")
             files.append(REPORT_TEST)
         git(root, "add", "-f", *files)
@@ -187,7 +171,7 @@ class NativeWriterChain(unittest.TestCase):
         path.chmod(0o600)
         return path, tokens
 
-    def run_chain(self, answered_model, finished, dag=False):
+    def run_chain(self, answered_model, finished, dag=None):
         """Publish, install, serve and work. Return the run of the first node when ``finished`` holds."""
         from factory.tests.product_workflow_fixture import OWNER
         from getzilla_factory.launcher import load_worker_profile
@@ -237,28 +221,42 @@ class NativeWriterChain(unittest.TestCase):
         upstream = FakeUpstream(json.dumps({
             "model": answered_model, "usage": {"prompt_tokens": 11, "completion_tokens": 5},
             "choices": [{"finish_reason": "stop",
-                         "message": {"content": json.dumps({SOURCE: CANDIDATE})}}]}).encode())
+                         "message": {"content": json.dumps({"files": {SOURCE: CANDIDATE}})}}]}).encode())
         upstream.start()
         self.addCleanup(upstream.stop)
         self.upstream = upstream
-        socket_path = self.private / "proxy" / "model.sock"
+        from getzilla_factory import native_client, native_install
+
+        # The staged client of this release, verified as the service account, and the approved proxy socket.
+        tool, digest = native_install.verify_client()
+        socket_path = Path(native_install.PROXY)
+        lab = socket_path.parent
+        if lab.is_symlink():
+            lab.unlink()
+        lab.symlink_to(self.private / "proxy")
+        self.addCleanup(lambda: lab.is_symlink() and lab.unlink())
         data = source_data(self.private)
+        data["selection"]["provider"].update(adapter_id=native_client.CLIENT, adapter_digest=digest,
+                                             native_digest=digest, adapter_version="1.0.0", native_version="1.0.0")
+        data["model"].update(client_id=native_client.CLIENT, client_version="1.0.0")
         if dag:
             data["checks"] = [*data["checks"], REPORT_GREEN]
         data.update(repository_root=str(host.root), runtime_root=str(self.private / "runs"))
-        data["model"].update(proxy_socket=str(socket_path), client_command=[
-            "/usr/bin/python3", "-c", CLIENT.replace("UPSTREAM", str(upstream.port)),
-            "{model_proxy_socket}", "{files}"])
+        data["model"].update(proxy_socket=str(socket_path), sandbox_ro_paths=[str(tool)], client_command=[
+            "/usr/bin/python3", "-IBS", str(tool), "{model_proxy_socket}", "{files}"])
         native = self.private / "native.json"
         install_native_profile(write_profile(self.private, data), native, host.graph_path)
-        self.assertEqual(load_worker_profile(native).selection.capability_policy.allowed_paths, (SOURCE,))
+        expected_paths = (REPORT_SOURCE, SOURCE) if dag == "disjoint" else (SOURCE,)
+        self.assertEqual(load_worker_profile(native).selection.capability_policy.allowed_paths, expected_paths)
+        native_install.verify_binding(native)
 
         # 3. The proxy, the server with execution, and the worker that its environment composes.
         key = self.private / "model.key"
         key.write_text("key-of-the-local-upstream")
         key.chmod(0o600)
         self.start(["-m", "getzilla_factory.model_proxy", "--socket-path", str(socket_path), "--key-file", str(key),
-                    "--upstream-url", f"http://{upstream.authority}", "--allow", "POST /chat/completions"],
+                    "--upstream-url", f"http://{upstream.authority}", "--allow", "POST /chat/completions",
+                    "--client-host", native_client.HOST],
                    socket_path.exists)
         execution = {"FACTORY_EXECUTION_ENABLED": "true", "FACTORY_WORKER_PROFILE_FILE": str(native)}
         self.serve(**execution)
@@ -284,7 +282,7 @@ class NativeWriterChain(unittest.TestCase):
         self.assertEqual(body["acceptance_ids"], ["AC-001"])
         self.assertEqual(body["provider"]["model_id"], MODEL)
         (call,) = self.upstream.calls
-        sent = json.loads(json.loads(call["body"])["messages"][0]["content"])
+        sent = json.loads(json.loads(call["body"])["messages"][-1]["content"])
         self.assertEqual(sha256(sent["task"]), body["authority"]["prompt_template_digest"])
         self.assertIn("Retain records for seven days.", sent["task"])
         self.assertNotIn("Report the retention period.", sent["task"])
@@ -393,6 +391,12 @@ class NativeDagChain(NativeWriterChain):
         return done.returncode, done.stderr
 
     def dependent_node_starts_from_the_accepted_result_of_its_parent(self):
+        self.dag_scenario("shared")
+
+    def dependent_node_with_its_own_file_inherits_the_parent_file(self):
+        self.dag_scenario("disjoint")
+
+    def dag_scenario(self, dag):
         seen = {}
 
         def progress():
@@ -417,17 +421,14 @@ class NativeDagChain(NativeWriterChain):
             return False
 
         # The fixed upstream answers the first node with A's file and the second node with B's file.
-        answers = [A_SOURCE, B_SOURCE]
+        answers = ([{SOURCE: A_SOURCE}, {REPORT_SOURCE: B_REPORT_FILE}] if dag == "disjoint"
+                   else [{SOURCE: A_SOURCE}, {SOURCE: B_SOURCE}])
 
         class DagUpstream(FakeUpstream):
             @property
             def payload(self):
                 source = answers[min(max(len(self.calls) - 1, 0), 1)]
-                content = json.dumps({SOURCE: source})
-                if DagUpstream.__mro__[1] is not FakeUpstream:
-                    # The staged native client answers with one "files" object; a wrapper of the
-                    # upstream adapts the inline answer of the chain the same way.
-                    content = json.dumps({"files": json.loads(content)})
+                content = json.dumps({"files": source})
                 return json.dumps({"model": MODEL, "usage": {"prompt_tokens": 11, "completion_tokens": 5},
                                    "choices": [{"finish_reason": "stop", "message": {
                                        "content": content}}]}).encode()
@@ -439,7 +440,7 @@ class NativeDagChain(NativeWriterChain):
         original = globals()["FakeUpstream"]
         globals()["FakeUpstream"] = DagUpstream
         try:
-            self.run_chain(MODEL, progress, dag=True)
+            self.run_chain(MODEL, progress, dag=dag)
         finally:
             globals()["FakeUpstream"] = original
         a, b = seen["a"], seen["b"]
@@ -459,11 +460,29 @@ class NativeDagChain(NativeWriterChain):
         self.assertEqual(git(self.host.root, "rev-parse", outputs[a] + "^"), self.host.head)
         self.assertEqual(git(self.host.root, "rev-parse", outputs[b] + "^"), outputs[a])
         self.assertEqual(git(self.host.root, "show", outputs[a] + ":" + SOURCE).rstrip("\n"), A_SOURCE.rstrip("\n"))
-        self.assertEqual(git(self.host.root, "show", outputs[b] + ":" + SOURCE).rstrip("\n"), B_SOURCE.rstrip("\n"))
+        if dag == "disjoint":
+            # B writes only its own file and keeps the file of A as A left it.
+            self.assertEqual(git(self.host.root, "show", outputs[b] + ":" + SOURCE).rstrip("\n"), A_SOURCE.rstrip("\n"))
+            self.assertEqual(git(self.host.root, "show", outputs[b] + ":" + REPORT_SOURCE).rstrip("\n"),
+                             B_REPORT_FILE.rstrip("\n"))
+            self.assertEqual(git(self.host.root, "diff", "--name-only", outputs[a], outputs[b]), REPORT_SOURCE)
+            # The aggregate snapshot of B against the packet head holds the inherited file of A and B's own file.
+            self.assertEqual(sorted(git(self.host.root, "diff", "--name-only", self.host.head, outputs[b]).split()),
+                             [REPORT_SOURCE, SOURCE])
+        else:
+            self.assertEqual(git(self.host.root, "show", outputs[b] + ":" + SOURCE).rstrip("\n"), B_SOURCE.rstrip("\n"))
         # The model of B received the file as A left it, not the host base.
         self.assertEqual(len(self.upstream.calls), 2)
-        files = [json.loads(json.loads(call["body"])["messages"][0]["content"])["files"] for call in self.upstream.calls]
-        self.assertEqual(files, [{SOURCE: BASE_SOURCE}, {SOURCE: A_SOURCE}])
+        files = [json.loads(json.loads(call["body"])["messages"][-1]["content"])["files"] for call in self.upstream.calls]
+        if dag == "disjoint":
+            # B may write only its own file, so its model sees that file as the host left it. The file of A
+            # is in the workspace of B because B starts from the result commit of A.
+            self.assertEqual(files, [{SOURCE: BASE_SOURCE}, {REPORT_SOURCE: BASE_REPORT_FILE}])
+        else:
+            self.assertEqual(files, [{SOURCE: BASE_SOURCE}, {SOURCE: A_SOURCE}])
+        # The stored snapshot of B records the packet head as input and B's result as output.
+        snapshot = self.rows("SELECT workspace_snapshot FROM factory.workspace_results WHERE run_id=%s", runs[b])[0][0]
+        self.assertEqual((snapshot["input_head_sha"], snapshot["result_head_sha"]), (self.host.head, outputs[b]))
         # RED holds on the input of each node and GREEN on its result.
         self.assertEqual(self.check(self.host.head, GREEN)[0], 1)
         self.assertEqual(self.check(outputs[a], GREEN)[0], 0)
@@ -481,5 +500,6 @@ if __name__ == "__main__":
     outcome = unittest.TextTestRunner(verbosity=2).run(unittest.TestSuite([
         *map(NativeWriterChain, ("published_node_is_written_checked_and_completed",
                                  "answer_of_another_model_cannot_complete_the_run")),
-        NativeDagChain("dependent_node_starts_from_the_accepted_result_of_its_parent")]))
+        NativeDagChain("dependent_node_starts_from_the_accepted_result_of_its_parent"),
+        NativeDagChain("dependent_node_with_its_own_file_inherits_the_parent_file")]))
     raise SystemExit(not outcome.wasSuccessful())
