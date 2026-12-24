@@ -1588,3 +1588,8 @@
 2026-12-24T05:02:18Z review 0 PR#1178 c8003b6c6511df33791a6af4ce45d141fb5f703f
 2026-12-24T04:50:27Z intake 0 #1171 submitted7 skipped7 rejected0; rate_limited retry05:45:43; Jira258/12753
 2026-12-24T05:08:42Z review 0 PR#1179 4b6fd65be4f61138eb0263ef607165cce3fd708b native startup binding: RED6 GREEN9 FIT pass (risk red inherited from #1175); PG17/bwrap GREEN2 RED3; Jira265/12754
+2026-12-24T05:09:00Z ci 0 PR#1177 exact6f38a8b0 Linux Windows live-acceptance PASS; Jira265/12755
+2026-12-24T05:10:00Z review_result APPROVE PR#1179 4b6fd65be4f61138eb0263ef607165cce3fd708b Dot lab scope; Jira265/12756
+2026-12-24T05:09:51Z verify 0 PR#6 rotator exact native model RED4 GREEN152; Jira265/12757
+2026-12-24T05:10:00Z review 0 PR#6 9f032d11ebef192605f683022e3d3eb6a1be0844 Dimkox/qwen-model-rotator
+2026-12-24T05:11:00Z coordinate 0 #418 Grok reviews1178/rotator6 then native base-green negative control
