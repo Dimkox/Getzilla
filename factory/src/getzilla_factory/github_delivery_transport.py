@@ -221,5 +221,5 @@ class GhBranchTransport(GhDraftTransport):
             raise DeliveryError("github_git_remote_alias")
         self._git("-c", "credential.helper=", "-c",
             f"credential.https://github.com.helper=!{self.gh_path} auth git-credential",
-            "push", "--porcelain", "--no-force", "--no-follow-tags", "--", target,
+            "push", "--porcelain", "--no-force", "--no-follow-tags", "--recurse-submodules=no", "--", target,
             f"{value.head_sha}:refs/heads/{value.head_ref}")
