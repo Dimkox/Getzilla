@@ -1872,3 +1872,6 @@
 2026-12-24T19:15:24Z t11_readback 0 PR#1208 5c66b36f draft exact FIT red; independent review required
 2026-12-24T19:16:53Z t14_target 0 PR#1209 ecde8394 GREEN33; FIT pass; live not proven
 2026-12-24T19:16:53Z review 0 PR#1209 ecde83945f812f632e096d8aebf9f566bd6bdb09
+2026-12-24T19:22:41Z t10_handoff 0 PR#1210 64314b02 GREEN60 FIT pass
+2026-12-24T19:22:41Z review 0 PR#1210 64314b02b62a72841bc95c49bab6658339d5010b
+2026-12-24T19:22:41Z t10_rebind 0 b5da9213 real PG rollback/replay+new B; staged only
