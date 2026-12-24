@@ -1606,3 +1606,6 @@
 2026-12-24T05:42:00Z preflight 0 #563 native+older T03/T04 composition GREEN159; Jira258/12765
 2026-12-24T05:50:16Z verify 0 native DAG A->B PG17/bwrap staged client fixed-response on #1179 4b6fd65be4f61138eb0263ef607165cce3fd708b: B waits for accept-node A, but B started from host head not A result (defect); fix draft PR#1180 f628e2959d0c617faf8b3b3028e56a251354b176: B result parent = A output, B model saw A file; harness RED base FAIL GREEN 3/3; fitness pass; Jira265/12767
 2026-12-24T05:51:00Z review_result REQUEST_CHANGES PR#1180 f628e2959d0c617faf8b3b3028e56a251354b176 Dot parent proof/harness; Jira265/12768
+2026-12-24T05:53:00Z verify 0 PR#1180 exact GREEN79; review changes remain; Jira258/12769
+2026-12-24T05:53:00Z preflight env #563 installer71/72, same missing jsonschema on base; Jira258/12769
+2026-12-24T05:52:00Z coordinate 0 PR#1180 Grok resolves review then exact #1100–1102 reviews
