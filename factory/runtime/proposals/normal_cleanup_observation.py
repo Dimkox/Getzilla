@@ -40,6 +40,28 @@ def _absent(path: Path) -> bool:
     return False
 
 
+def _direct_owned_ref(repository,ref,expected):
+    # Require a loose direct ref (packed or symbolic refs are conservatively unknown).
+    path=repository/".git"/ref
+    for directory in path.parents:
+        if directory==repository:
+            break
+        if not _trusted_directory(directory):
+            return False
+    fd=os.open(path,os.O_RDONLY|os.O_NOFOLLOW|os.O_NONBLOCK)
+    with os.fdopen(fd,"rb") as stream:
+        info=os.fstat(stream.fileno())
+        if (not stat.S_ISREG(info.st_mode) or info.st_uid!=os.geteuid() or info.st_nlink!=1
+                or info.st_mode & 0o022 or info.st_size!=41):
+            return False
+        raw=stream.read(42)
+        after=os.fstat(stream.fileno())
+    def identity(value):
+        return (value.st_dev,value.st_ino,value.st_uid,value.st_mode,value.st_nlink,
+                value.st_size,value.st_mtime_ns,value.st_ctime_ns)
+    return raw==expected.encode("ascii")+b"\n" and identity(info)==identity(after)==identity(path.lstat())
+
+
 def observe_local_cleanup(*, repository: Path, runtime_root: Path, task_id: str, run_id: str,
                           identity_digest: str, input_head_sha: str,
                           result_head_sha: str) -> LocalCleanupObservation | None:
@@ -81,6 +103,8 @@ def observe_local_cleanup(*, repository: Path, runtime_root: Path, task_id: str,
                     return None
             # Conservative even for unchanged/failed results: if no exact ref
             # exists then this probe cannot establish retained-result custody.
+            if not _direct_owned_ref(repository,ref,result_head_sha):
+                return None
             retained=_git(repository,"rev-parse","--verify",ref,timeout=3).strip()
             if retained!=result_head_sha.encode("ascii"):
                 return None

@@ -141,6 +141,40 @@ class NormalCleanupProposalTests(unittest.TestCase):
                 (run,)).fetchone(),(0,None))
         self.assertEqual(finalize().terminal_stage,"failed")
 
+    def test_actual_unclaimed_durable_obligation_refuses_readback(self):
+        import psycopg
+        from factory.runtime.proposals.normal_cleanup_evidence import (
+            ReadbackCustody, inspect_claimed_readback, read_durable_claim,
+        )
+        _task,execution,_broker,finalize=self.prepare("failed")
+        result=finalize()
+        run=execution.lease.run_id
+        # Actual runtime cannot inspect the proposal; no permission changes.
+        with psycopg.connect(self.fixture.runtime_url) as runtime, runtime.transaction():
+            runtime.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
+            runtime.execute("SET LOCAL ROLE factory_runtime")
+            runtime.execute("SET LOCAL statement_timeout='2s'; SET LOCAL lock_timeout='500ms'; SET LOCAL transaction_timeout='3s'")
+            self.assertIsNone(read_durable_claim(runtime.cursor(),run))
+        with psycopg.connect(DATABASE_URL) as owner:
+            self.assertIsNone(read_durable_claim(owner.cursor(),run))  # writable transaction refused
+        with psycopg.connect(DATABASE_URL) as owner, owner.transaction():
+            owner.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
+            owner.execute("SET LOCAL statement_timeout='2s'; SET LOCAL lock_timeout='500ms'; SET LOCAL transaction_timeout='3s'")
+            self.assertIsNone(read_durable_claim(owner.cursor(),run))
+            self.assertIsNone(read_durable_claim(owner.cursor(),str(uuid4())))
+            self.assertIsNone(inspect_claimed_readback(owner.cursor(),run,"b"*64))
+            with TemporaryDirectory() as directory:
+                empty=Path(directory).resolve()
+                self.assertIsNone(inspect_claimed_readback(owner.cursor(),run,"b"*64,
+                    custody=ReadbackCustody(empty,empty,empty,os.geteuid())))
+        # Connection loss/reconnect cannot fabricate a missing claim.
+        with psycopg.connect(DATABASE_URL) as owner, owner.transaction():
+            owner.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
+            owner.execute("SET LOCAL statement_timeout='2s'; SET LOCAL lock_timeout='500ms'; SET LOCAL transaction_timeout='3s'")
+            self.assertIsNone(read_durable_claim(owner.cursor(),run))
+            self.assertEqual(owner.execute("SELECT claim_fence,claim_token FROM factory.normal_cleanup_proposal WHERE run_id=%s",(run,)).fetchone(),(0,None))
+        self.assertEqual(finalize().workspace_result_digest,result.workspace_result_digest)
+
 
 @unittest.skipUnless(os.name=="posix","local Git fixture")
 class CleanupReadbackProposalTests(unittest.TestCase):
@@ -185,3 +219,109 @@ class CleanupReadbackProposalTests(unittest.TestCase):
             self.assertIsNone(observe_local_cleanup(**{**scope,"run_id":str(uuid4())}))
             anchor_result(repository,task,run,head)
             self.assertIsNone(observe_local_cleanup(**scope))
+
+
+@unittest.skipUnless(os.name=="posix" and Path("/proc/sys/kernel/random/boot_id").is_file(),"Linux process/Git fixture")
+class CleanupEvidenceContractTests(unittest.TestCase):
+    def test_independent_record_readback_is_factual_and_refuses_stale_process_or_ref(self):
+        import hashlib
+        import subprocess
+        import sys
+        import time
+        from dataclasses import replace
+        from factory.tests.test_launcher import init_repository,git_strict,orphan_commit
+        from getzilla_factory.contracts import canonical_json
+        from getzilla_factory.launcher import WorkspaceJanitor,anchor_result,result_ref
+        from getzilla_factory.workspace import TrustedWorkspaceBroker,WorkspaceHandle
+        from factory.runtime.proposals.normal_cleanup_evidence import (
+            ClaimBinding, ReadbackCustody, _process_identity, _read_candidate,
+        )
+        # Claim/supervisor custody modelled for the file-format verifier only.
+        # No PG row, capability, runtime grant or claim is fabricated.
+        with TemporaryDirectory() as directory:
+            root=Path(directory).resolve()
+            repository=root/"repo"
+            head=init_repository(repository)
+            result=orphan_commit(repository)
+            runtime=root/"runs"
+            runtime.mkdir(mode=0o700)
+            custody=root/"supervisor"
+            custody.mkdir(mode=0o700)
+            records=custody/"records"
+            records.mkdir(mode=0o700)
+            task,run=str(uuid4()),str(uuid4())
+            binding=ClaimBinding(task,run,"Dimkox/Getzilla","a"*64,"b"*64,head,result,1,"c"*64)
+            config=ReadbackCustody(custody,repository,runtime,os.geteuid())
+            handle=WorkspaceHandle(task,run,"workspace:"+"d"*64)
+            janitor=WorkspaceJanitor(runtime,TrustedWorkspaceBroker(),repository=repository)
+            local=janitor.run_directory(handle)
+            local.mkdir(mode=0o700)
+            git_strict(repository,"worktree","add","-q","--detach",str(local/"workspace"),head)
+            anchor_result(repository,task,run,result)
+            supervisor=subprocess.Popen([sys.executable,"-c","import time; time.sleep(30)"],
+                stdin=subprocess.DEVNULL,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
+            try:
+                process=_process_identity(supervisor.pid,os.geteuid())
+                self.assertIsNotNone(process)
+                epoch={"schema":"getzilla.normal-cleanup-supervisor/v1","supervisor_id":"cleanup-supervisor",
+                       "epoch":str(uuid4()),**process}
+                def write(path,body):
+                    # Test-owned records only; fixed read-only descriptor contract.
+                    if path.exists():
+                        path.chmod(0o600)
+                    path.write_bytes(canonical_json(body))
+                    path.chmod(0o444)
+                write(custody/"epoch.json",epoch)
+                def record(**overrides):
+                    data={"schema":"getzilla.normal-cleanup-observation/v1","binding":binding.to_dict(),
+                          "supervisor":epoch,"observed_monotonic_ns":time.monotonic_ns(),**overrides}
+                    reference=hashlib.sha256(canonical_json(data)).hexdigest()
+                    write(records/(reference+".json"),data)
+                    return reference
+                reference=record()
+                self.assertIsNone(_read_candidate(config,binding,reference))
+                self.assertEqual(janitor.release(handle,timeout_seconds=15).status,"released")
+                reference=record()
+                facts=_read_candidate(config,binding,reference)
+                self.assertIsNotNone(facts)
+                self.assertEqual((facts.obligation_identity,facts.claim_fence,facts.supervisor_epoch),
+                                 (binding.identity_digest,1,epoch["epoch"]))
+                self.assertIsNone(_read_candidate(config,replace(binding,claim_token_digest="e"*64),reference))
+                self.assertIsNone(_read_candidate(config,replace(binding,claim_fence=2),reference))
+                self.assertIsNone(_read_candidate(config,binding,record(binding={**binding.to_dict(),"claim_fence":True})))
+                self.assertIsNone(_read_candidate(config,binding,"f"*64))
+                record_path=records/(reference+".json")
+                record_path.chmod(0o644)
+                self.assertIsNone(_read_candidate(config,binding,reference))
+                record_path.chmod(0o444)
+                self.assertIsNone(_read_candidate(config,binding,record(observed_monotonic_ns=time.monotonic_ns()-60_000_000_000)))
+                self.assertIsNone(_read_candidate(config,binding,record(binding={"checks_passed":True})))
+                quarantine=runtime/"quarantine"
+                quarantine.mkdir(mode=0o700)
+                (quarantine/local.name).mkdir(mode=0o700)
+                self.assertIsNone(_read_candidate(config,binding,reference))
+                (quarantine/local.name).rmdir()
+                # Ref resolves to the same SHA, but a mutable symbolic alias is not this run's direct ref.
+                git_strict(repository,"update-ref","refs/heads/fixture-retained",result)
+                git_strict(repository,"symbolic-ref",result_ref(task,run),"refs/heads/fixture-retained")
+                self.assertIsNone(_read_candidate(config,binding,reference))
+                git_strict(repository,"update-ref","--no-deref",result_ref(task,run),result)
+                self.assertIsNotNone(_read_candidate(config,binding,reference))
+                write(custody/"epoch.json",{**epoch,"epoch":str(uuid4())})
+                self.assertIsNone(_read_candidate(config,binding,reference))
+                write(custody/"epoch.json",epoch)
+                supervisor.terminate()
+                supervisor.wait(timeout=5)
+                self.assertIsNone(_read_candidate(config,binding,reference))
+                supervisor=subprocess.Popen([sys.executable,"-c","import time; time.sleep(30)"],
+                    stdin=subprocess.DEVNULL,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
+                process=_process_identity(supervisor.pid,os.geteuid())
+                self.assertIsNotNone(process)
+                epoch={**epoch,"epoch":str(uuid4()),**process}
+                write(custody/"epoch.json",epoch)
+                self.assertIsNone(_read_candidate(config,binding,reference))
+                self.assertIsNotNone(_read_candidate(config,binding,record()))
+            finally:
+                if supervisor.poll() is None:
+                    supervisor.terminate()
+                    supervisor.wait(timeout=5)

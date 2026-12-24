@@ -505,3 +505,79 @@ worker scheduling hook, enabled migration or grant is present here. A complete
 aggregate must count these obligations unresolved until an independent
 settlement port exists and must fail closed if this proposal is absent or not
 qualified. The proposal is deliberately not a working deploy gate.
+
+### Independent settlement readback proposal (no settlement authority)
+
+There is no installed cleanup supervisor/effect producer or granted normal
+cleanup claim/settlement port. The existing deploy coordinator's fixed
+systemd invocation only identifies a service release; it cannot establish
+an independently supervised per-run filesystem effect or the actual worker
+process lifetime. The worker's own UID and mutable runtime profile are not
+an independently trusted supervisor. Do not equate any current systemd
+active status, PID, local Git ref, or runtime/model response with settlement.
+
+The uninstalled `normal_cleanup_evidence.py` proposal provides two narrow
+read-only components, deliberately not wired into production. A bounded
+repeatable-read/serializable READ ONLY DB snapshot reads the actual durable
+obligation and exact live claim identity, original execution fence, accepted
+source/intent, manifest, packet, workspace result and released run/capacity.
+It refuses absent authorization/table/claim, unclaimed or elapsed claim,
+wrong identity, mismatched terminal result, writable/unbounded snapshot and
+unknown state. The raw token stays inside SQL; its domain-separated digest
+binds the proposed readback. The existing runtime role lacks these reads;
+no grant is added. Two reads in one snapshot do NOT establish that another
+transaction did not change the claim, so a future trusted settlement needs
+fresh authoritative locking/recheck, not this snapshot alone.
+
+The local candidate record format is strict canonical JSON (immutable 0444,
+owner, regular file, single link, bounded size, digest-named, no symlink,
+identity rechecked). An independently composed fixed supervisor custody port
+would have to supply both the current epoch record and separate effect
+observation binding exact obligation/claim fence/token digest, task/run,
+repository and immutable result/input heads. The observer reads actual Linux
+boot/PID/start ticks/UID, rejects zombie/dead/replaced process/epoch, and
+requires fresh monotonic observation within the same boot. It rechecks
+record/epoch and process after the actual Git reads. It also checks actual
+absence of run and quarantine directory and matching Git worktree metadata,
+and requires a direct owned loose result ref with exact SHA and actual commit
+objects, not a mutable symbolic alias or absent/ambiguous packed ref. No
+Git ref or path is written by the observer. A custody record and live PID
+still do NOT prove an exclusive operation fence was held while the work was
+performed or will stay held. The output is typed factual readback only, not
+an authority/grant or confirmation. No caller-supplied PASS is accepted.
+
+The fixture confirms the real persisted normal obligation remains unclaimed
+and refused by the actual bounded DB reader after reconnect, runtime still
+lacks SELECT, and finalization replay preserves the same result. Separately,
+test-owned file-format records and a synthetic claim binding with an actual
+local process and real Git worktree/ref demonstrate physical readback,
+including stale fence/token, malformed/expired record, wrong ownership mode,
+quarantine, symbolic ref, epoch replacement, dead process and actual new
+process/epoch. This is explicitly NOT a qualified host supervisor, positive
+DB claim, or trusted production acceptance. No synthetic claim is written to
+PG. A missing independently composed custody port refuses by default.
+
+Future independently reviewed integration requires an operator-qualified
+supervisor separate from runtime/model, fixed recorded scope/ownership and a
+real held process-lifetime fence that spans the exact claimed effect. Its
+trusted reader must verify actual stopped/finished external callbacks before
+recording facts, durably publish the canonical observation under its private
+custody, and refuse loss/uncertainty. A distinct authorized settlement
+transaction must then verify the independent fixed port and actual held
+fence, lock the exact obligation and current unexpired claim epoch, reread
+all exact source/result identities, accept only the verified complete
+postcondition, and create a durable closed outcome exactly once. An expired
+or disputed claim remains outstanding; no replay of uncertain external work,
+no quarantine deletion, no inferred ref retention, no owner-role substitution,
+no new ACL or SQL settlement permission. A separate complete affected-runtime
+census and coordination proof remain prerequisites to deployment. Nothing in
+this proposal installs that supervisor, grants its permissions, activates an
+API or changes existing protected receipt/state/route/recovery contracts.
+
+The Git probe deliberately requires the actual repository and loose ref's
+existing owner (effective UID) and actual safe path ownership. On Claw the
+worker repository is worker-owned while an independent supervisor must own
+its own record custody. A future narrow read-only Git/broker channel under
+existing authorized custody is needed if those identities cannot read both
+sides legitimately; never make the repo/ref writable to the supervisor or
+run the Git probe as root over an untrusted worker-configured checkout.
