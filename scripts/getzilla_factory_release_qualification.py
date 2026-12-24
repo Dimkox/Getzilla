@@ -20,7 +20,8 @@ from getzilla.release_state import CheckRun, ReleaseDecision, decide_release, pa
 from getzilla_factory.release_dispatch import ReleaseDispatchError, ReleaseIntent, ReleaseTagObservation
 from scripts.getzilla_factory_release_ci_policy import load_release_ci_policy
 from scripts.getzilla_factory_release_ci_readback import ReleaseCIFacts, observe_source_ci
-from scripts.getzilla_factory_release_readback import observe_current_main_merge, observe_exact_tag
+from scripts.getzilla_factory_release_readback import (ReleaseTagAbsence, observe_absent_tag,
+                                                      observe_current_main_merge, observe_exact_tag)
 from scripts.getzilla_factory_release_review import ReleaseReviewFacts, observe_release_review
 
 
@@ -37,6 +38,12 @@ class ReleaseQualification:
     review: ReleaseReviewFacts
     artifact_sha256: str
     artifact_size: int
+    tag_observation: ReleaseTagAbsence | ReleaseTagObservation
+
+    @property
+    def tag_disposition(self):
+        return ("tag_absence_observed" if type(self.tag_observation) is ReleaseTagAbsence else "reconcile_only")
+
     # An observed decision is not grant issuance, and creates no reservation.
 
 
@@ -120,6 +127,33 @@ def _artifact(root, artifact_root, intent):
     return (artifact.sha256, len(artifact.content), receipt.sha256)
 
 
+def _matches_absence(observation, intent):
+    return (type(observation) is ReleaseTagAbsence and type(observation.repository_id) is int
+            and observation.repository_id == 1404516308
+            and (observation.repository, observation.tag, observation.source_commit, observation.source_tree)
+            == ("Dimkox/Getzilla", intent.tag, intent.source_commit, intent.source_tree))
+
+
+def _observe_tag(intent, pr_number):
+    existing = observe_exact_tag(intent)
+    if existing is not None:
+        if type(existing) is not ReleaseTagObservation or not existing.matches(intent):
+            raise _refuse("release_tag_state_unknown")
+        return existing
+    # An unavailable first read is NOT absence. Only the dedicated observer's
+    # repeated actual 404 and exact public/source identity can prove this state.
+    absent = observe_absent_tag(intent, pr_number)
+    if not _matches_absence(absent, intent):
+        raise _refuse("release_tag_state_unknown")
+    return absent
+
+
+def _repeat_tag(intent, pr_number, original):
+    if type(original) is ReleaseTagAbsence:
+        return observe_absent_tag(intent, pr_number)
+    return observe_exact_tag(intent)
+
+
 def qualify_release(root: Path, artifact_root: Path, intent: ReleaseIntent, pr_number: int, *, credential_provider):
     """Produce source/artifact/CI/review facts only; fail closed on missing tag proof."""
     if type(intent) is not ReleaseIntent:
@@ -142,19 +176,17 @@ def qualify_release(root: Path, artifact_root: Path, intent: ReleaseIntent, pr_n
     selected = tuple((pin.workflow_id, pin.workflow_blob_sha, pin.producer_app_id, pin.required) for pin in policy.required)
     if not required or actual != selected:
         raise _refuse("release_qualification_evidence_conflict")
-    # The legacy metadata reader cannot prove an absent tag. A release-only
-    # decision can be observed for an exact existing tag; no tag reservation.
-    tag = observe_exact_tag(intent)
-    if type(tag) is not ReleaseTagObservation or not tag.matches(intent):
-        raise _refuse("release_tag_state_unknown")
-    if (time.monotonic() - started > 120 or load_release_ci_policy() != policy
+    tag = _observe_tag(intent, pr_number)
+    if (load_release_ci_policy() != policy or _source(root, intent) != state
+            or _artifact(root, artifact_root, intent) != artifact
+            or _repeat_tag(intent, pr_number, tag) != tag
             or observe_current_main_merge(intent, pr_number) != source
-            or _source(root, intent) != state or _artifact(root, artifact_root, intent) != artifact):
+            or load_release_ci_policy() != policy or time.monotonic() - started > 120):
         raise _refuse("release_qualification_stale")
     decision = decide_release(state, source_commit=intent.source_commit, source_tree=intent.source_tree,
                               required_checks=required,
                               checks=[CheckRun(name, "success", source.source_commit) for name in required],
                               review={"tree": review.source.review_tree, "status": "pass"},
-                              existing_tags={intent.tag: tag.source_commit},
+                              existing_tags={intent.tag: tag.source_commit} if type(tag) is ReleaseTagObservation else {},
                               metadata_tree_after_checks=source.source_tree)
-    return ReleaseQualification(decision, policy.digest, ci, review, artifact[0], artifact[1])
+    return ReleaseQualification(decision, policy.digest, ci, review, artifact[0], artifact[1], tag)
