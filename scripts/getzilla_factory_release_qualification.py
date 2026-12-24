@@ -38,6 +38,7 @@ class ReleaseQualification:
     review: ReleaseReviewFacts
     artifact_sha256: str
     artifact_size: int
+    receipt_sha256: str
     tag_observation: ReleaseTagAbsence | ReleaseTagObservation
 
     @property
@@ -189,4 +190,4 @@ def qualify_release(root: Path, artifact_root: Path, intent: ReleaseIntent, pr_n
                               review={"tree": review.source.review_tree, "status": "pass"},
                               existing_tags={intent.tag: tag.source_commit} if type(tag) is ReleaseTagObservation else {},
                               metadata_tree_after_checks=source.source_tree)
-    return ReleaseQualification(decision, policy.digest, ci, review, artifact[0], artifact[1], tag)
+    return ReleaseQualification(decision, policy.digest, ci, review, artifact[0], artifact[1], artifact[2], tag)
