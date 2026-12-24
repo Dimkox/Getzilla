@@ -178,6 +178,24 @@ class NativeDeliverySourcePostgresTests(VerificationRunnerPostgresTests):
               patch('getzilla.operational_policy_reader.read_package_file', side_effect=parent_file)):
             # An explicitly qualified candidate is still insufficient without the existing Core grant.
             self.assertFalse(grant_reader(subject, subject.operation_key))
+            host, transport, remote = self.delivery_fixture(root, subject)
+            def deliver(stage, **options):
+                return host.deliver_verified(fixture.service, result, subject.subject_digest,
+                    fixture.coordinator_actor, transport, stage, **options)
+            with self.assertRaisesRegex(DeliveryError, 'native_delivery_disabled'):
+                deliver('branch')
+            with self.assertRaisesRegex(DeliveryError, 'native_delivery_disabled'):
+                deliver('branch', enabled=1)
+            with self.assertRaisesRegex(DeliveryError, 'native_delivery_host_binding'):
+                deliver('merge', enabled=True)
+            from scripts.getzilla_native_delivery import NativeDeliveryHost
+            with self.assertRaisesRegex(DeliveryError, 'native_delivery_host_binding'):
+                NativeDeliveryHost(root.parent).deliver_verified(fixture.service, result, subject.subject_digest,
+                    fixture.coordinator_actor, transport, 'branch', enabled=True)
+            with self.assertRaisesRegex(DeliveryError, 'delivery_authority_refused'):
+                deliver('branch', enabled=True, reconcile_only=False)
+            self.assertEqual(remote.calls, [])
+            self.assertEqual(remote.effects, [])
             for rule in rules:
                 state.add_approval(root, rule.scope, 'disposable explicit baseline', 5,
                                    actions=[rule.action], resources=[rule.resource])
@@ -188,6 +206,46 @@ class NativeDeliverySourcePostgresTests(VerificationRunnerPostgresTests):
             self.assertEqual(grant_reader.read(subject, subject.operation_key), observed)
             self.assertTrue(grant_reader(subject, subject.operation_key))
             self.assertTrue(grant_reader(subject, subject.branch_operation_key))
+            # The actual host composes the pinned transport and existing PG journal;
+            # only the external command runner simulates effects. No network is used.
+            self.assertEqual(deliver('branch', enabled=True).state, 'unknown')
+            self.assertEqual(remote.effects, [])
+            self.assertEqual(deliver('branch', enabled=True, reconcile_only=False).state, 'branch_observed')
+            self.assertEqual(len(remote.effects), 1)
+            push = remote.effects[0]
+            self.assertIn('--no-force', push)
+            self.assertIn('--no-follow-tags', push)
+            self.assertIn('--recurse-submodules=no', push)
+            self.assertNotIn('--no-verify', push)
+            self.assertEqual(push[-2:], (f'https://github.com/{subject.repository_id}.git',
+                                          subject.head_sha + ':refs/heads/' + subject.head_ref))
+            # Branch authority cannot publish a draft if its exact grant is revoked.
+            data['grants'][0]['revoked'] = True
+            calls = len(remote.calls)
+            with self.assertRaisesRegex(DeliveryError, 'delivery_authority_refused'):
+                deliver('draft', enabled=True, reconcile_only=False)
+            self.assertEqual(len(remote.calls), calls)
+            data['grants'][0]['revoked'] = False
+            self.assertEqual(deliver('draft', enabled=True).state, 'unknown')
+            self.assertEqual(len(remote.effects), 1)
+            proposal = deliver('draft', enabled=True, reconcile_only=False)
+            self.assertEqual((proposal.state, proposal.proposal_number), ('proposal_observed', 42))
+            self.assertEqual(len(remote.effects), 2)
+            self.assertEqual(remote.effects[1], ('POST', f'repos/{subject.repository_id}/pulls'))
+            self.assertEqual(remote.payload['head'], subject.head_ref)
+            self.assertEqual(remote.payload['base'], subject.base_ref)
+            self.assertIs(remote.payload['draft'], True)
+            self.assertIs(remote.payload['maintainer_can_modify'], False)
+            self.assertIn(subject.operation_key, remote.payload['body'])
+            self.assertEqual(deliver('branch', enabled=True, reconcile_only=False).state, 'branch_observed')
+            self.assertEqual(deliver('draft', enabled=True, reconcile_only=False), proposal)
+            self.assertEqual(len(remote.effects), 2)
+            with self.store._transaction() as cursor:
+                cursor.execute("SELECT correlation_id, result->>'state' FROM factory.command_results "
+                               "WHERE correlation_id IN (%s,%s)", (subject.branch_operation_key, subject.operation_key))
+                self.assertEqual(set(cursor.fetchall()), {
+                    (subject.branch_operation_key, 'prepared'), (subject.branch_operation_key, 'branch_observed'),
+                    (subject.operation_key, 'prepared'), (subject.operation_key, 'proposal_observed')})
             # The root HEAD still differs from the candidate. A root-only approval cannot substitute.
             for field, altered in (
                 ('principal', 'foreign'), ('authority_epoch', observed.authority_epoch+1),
@@ -253,3 +311,84 @@ class NativeDeliverySourcePostgresTests(VerificationRunnerPostgresTests):
                 self.assertFalse(grant_reader(subject, subject.operation_key))
             finally:
                 git(root, 'update-ref', ref, subject.head_sha)
+
+    def delivery_fixture(self, root, subject):
+        """Actual Git read-only commands; explicit simulated GitHub boundary and effects."""
+        from hashlib import sha256
+        from pathlib import Path
+        import shutil
+        from tempfile import TemporaryDirectory
+        from types import SimpleNamespace
+        from getzilla_factory.github_delivery_transport import GhBranchTransport
+        from pilot.live_github import SubprocessCommandRunner
+        from scripts.getzilla_native_delivery import NativeDeliveryHost
+
+        directory = Path(self.enterContext(TemporaryDirectory())).resolve()
+        gh = directory / 'fixture-gh'
+        gh.write_bytes(b'local simulated CLI, never executes')
+        gh.chmod(0o700)
+        git_path = Path(shutil.which('git')).resolve()
+        real = SubprocessCommandRunner()
+        outer = self
+
+        class Remote:
+            def __init__(self):
+                self.calls, self.effects, self.proposals = [], [], []
+                self.head = None
+                self.payload = None
+                self.detail = None
+
+            def run(self, **kw):
+                argv = kw['argv']
+                self.calls.append(argv)
+                if argv[0] == str(git_path):
+                    if 'push' in argv:
+                        self.effects.append(argv)
+                        self.head = subject.head_sha
+                        raise TimeoutError('simulated lost reply after exact branch effect')
+                    # No other Git mutation may escape the fake boundary.
+                    outer.assertIn(argv[3], ('rev-parse', 'cat-file', 'merge-base', 'config', 'remote'))
+                    outer.assertEqual(argv[1:3], ('-C', str(root)))
+                    return real.run(**kw)
+                outer.assertEqual(argv[0], str(gh))
+                method = argv[argv.index('--method') + 1]
+                endpoint = argv[argv.index('--method') + 2]
+                prefix = f'repos/{subject.repository_id}'
+                if method == 'POST':
+                    outer.assertEqual(endpoint, prefix + '/pulls')
+                    self.effects.append((method, endpoint))
+                    self.payload = json.loads(kw['stdin'])
+                    def observation(ref, sha):
+                        return {'ref': ref, 'sha': sha, 'repo': {'full_name': subject.repository_id}}
+                    self.detail = {
+                        'number': 42, 'head': observation(subject.head_ref, subject.head_sha),
+                        'base': observation(subject.base_ref, subject.base_sha), 'draft': True,
+                        'state': 'open', 'body': self.payload['body'], 'maintainer_can_modify': False}
+                    self.proposals = [{key: value for key, value in self.detail.items()
+                                       if key != 'maintainer_can_modify'}]
+                    raise TimeoutError('simulated lost reply after exact draft effect')
+                outer.assertEqual(method, 'GET')
+                if endpoint == prefix:
+                    response = {'full_name': subject.repository_id, 'default_branch': subject.base_ref}
+                elif endpoint == prefix + '/pulls':
+                    response = self.proposals
+                elif endpoint == prefix + '/pulls/42':
+                    response = self.detail
+                elif endpoint == prefix + '/git/ref/heads/' + subject.base_ref:
+                    response = {'ref': 'refs/heads/' + subject.base_ref,
+                                'object': {'type': 'commit', 'sha': subject.base_sha}}
+                elif endpoint == prefix + '/git/ref/heads/' + subject.head_ref:
+                    if self.head is None:
+                        return SimpleNamespace(returncode=1, stdout=b'', stderr=b'gh: Not Found (HTTP 404)\n')
+                    response = {'ref': 'refs/heads/' + subject.head_ref,
+                                'object': {'type': 'commit', 'sha': self.head}}
+                else:
+                    raise AssertionError('unexpected simulated endpoint')
+                return SimpleNamespace(returncode=0, stdout=json.dumps(response).encode(), stderr=b'')
+
+        remote = Remote()
+        transport = GhBranchTransport(repository_id=subject.repository_id, base_ref=subject.base_ref,
+            repository_root=root, gh_path=gh, gh_sha256=sha256(gh.read_bytes()).hexdigest(),
+            git_path=git_path, git_sha256=sha256(git_path.read_bytes()).hexdigest(),
+            auth_environment=lambda: {'HOME': str(directory)}, runner=remote)
+        return NativeDeliveryHost(root), transport, remote
