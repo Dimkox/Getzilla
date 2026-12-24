@@ -1924,3 +1924,11 @@
 2026-12-24T20:23:34Z stage 0 e115921b T14 PG24 gate characterization; no activation
 2026-12-24T20:25:33Z review 0 PR#1199 77ecb8163332c9f69810c1ed141d4e1941e56293
 2026-12-24T20:25:33Z rerun 0 PR#1204 T21 exact shard0 job159647117238 retry1
+2026-12-24T20:32:52Z review 0 PR#1198 6ff71ca43a7b5a6779a7433be457938065847ecf
+2026-12-24T20:32:52Z review 0 PR#1199 a7183eb548be46515da2319d415e0f7e138f8a9f
+2026-12-24T20:32:52Z review 0 PR#1206 d5cda1150ee3d4f0424a522c7e3b060eff34f621
+2026-12-24T20:32:52Z stage 0 100a30e3 T11 bounded review facts, inactive
+2026-12-24T20:32:52Z stage 0 39d3edcc T14 PG37 partial opt-in gate, inactive
+2026-12-24T20:32:52Z stage 0 c717ec23 T15 root report completeness PG41
+2026-12-24T20:32:52Z stage 0 e1afec0c T12 Claw source descriptor, native authority absent
+2026-12-24T20:32:52Z stage 0 47ff6801 T13 read-only data recovery plan
