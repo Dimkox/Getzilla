@@ -115,9 +115,21 @@ class NativeProfileTests(NativeProfileCase):
             self.install(data)
         self.assertFalse(self.destination.exists())
 
+    def test_profile_keeps_the_exact_union_of_granted_node_checks(self):
+        other = ['python3', '-m', 'unittest', 'tests.other']
+        self.write_graph(graph(('retention', GREEN), ('report', other), ('later', GREEN)))
+        source = self.install()
+        original = launcher.load_worker_profile(source)
+        loaded = launcher.load_worker_profile(self.destination)
+        self.assertEqual(set(loaded.checks), {tuple(GREEN), tuple(other)})
+        self.assertEqual(len(loaded.checks), 2)
+        self.assertEqual(set(loaded.checks), set(original.checks))
+        self.assertEqual(loaded.selection.capability_policy.allowed_paths,
+                         ('src/later.py', 'src/report.py', 'src/retention.py'))
+
     def test_a_graph_that_the_writer_cannot_run_is_refused(self):
         other = GREEN[:-1] + ["tests.test_report"]
-        cases = [("native_profile_checks_mixed", graph(("retention", GREEN), ("report", other))),
+        cases = [("native_profile_check_outside_grant", graph(("retention", GREEN), ("report", other))),
                  ("native_profile_graph_invalid", {"tasks": []}), ("native_profile_graph_invalid", [])]
         for name in ("src/../outside.py", "src/.env", "/src/a.py"):
             value = graph(("retention", GREEN))

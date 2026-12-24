@@ -324,9 +324,10 @@ The release must contain the native node binding and `publish-product`.
 3. For the server and the worker, set `FACTORY_WORKER_PROFILE_FILE` to the new profile and
    `FACTORY_WORKFLOW_ROOT_TASK` to the product root. For the worker, set `FACTORY_WORKER_ISOLATION=bubblewrap`.
 
-The profile grants only the files and the GREEN command of the graph. The source profile must already grant them.
+The profile grants only the files and the distinct GREEN commands of the graph. The source profile must already grant all of them.
+The release must include per-node GREEN selection so each node runs its own bound command.
 The installer refuses a paid model, a price that is not zero, a client command without a final `{files}`,
-a graph with more than one GREEN command, and a release with a different writer template.
+a graph with any command outside the source grant, and a release with a different writer template.
 The worker refuses to start without bubblewrap, without a product root, or on another database.
 
 `factory/tests/native_writer_chain_case.py` runs the chain from the intent to the completed node on a disposable
