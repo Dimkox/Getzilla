@@ -1,0 +1,152 @@
+"""Read-only native merged-effect proof: synthetic REST, actual local Git."""
+from dataclasses import replace
+from hashlib import sha256
+import json
+from pathlib import Path
+import shutil
+import subprocess
+import sys
+from tempfile import TemporaryDirectory
+from types import SimpleNamespace
+import unittest
+from unittest.mock import Mock
+
+from factory.tests.test_github_delivery import subject
+from getzilla_factory.github_delivery import DeliveryError
+from getzilla_factory.github_delivery_transport import GhBranchTransport
+from getzilla_factory.github_delivery_merge import GhMergeObserver, MergeExpectation
+from pilot.live_github import SubprocessCommandRunner
+
+
+@unittest.skipUnless(sys.platform == "linux", "pinned native Git runs on Linux")
+class MergedEffectTests(unittest.TestCase):
+    def setUp(self):
+        temp = TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        root = Path(temp.name).resolve()
+        repo = root / "repo"
+        repo.mkdir()
+        git = Path(shutil.which("git")).resolve()
+        gh = root / "gh"
+        gh.write_bytes(b"fixture")
+        gh.chmod(0o700)
+
+        def run(*argv):
+            return subprocess.check_output((str(git), "-C", str(repo), *argv),
+                stderr=subprocess.STDOUT).decode("ascii").strip()
+
+        run("init", "-q")
+        run("config", "user.name", "test")
+        run("config", "user.email", "test@example.invalid")
+        for item in ("base", "head"):
+            (repo / "payload.txt").write_text(item, encoding="utf-8", newline="\n")
+            run("add", "payload.txt")
+            run("commit", "-qm", item)
+            if item == "base":
+                base = run("rev-parse", "HEAD")
+        head = run("rev-parse", "HEAD")
+        run("checkout", "-q", "--detach", base)
+        run("merge", "--no-ff", "-m", "fixture merge", head)
+        merged = run("rev-parse", "HEAD")
+        tree = run("rev-parse", "HEAD^{tree}")
+        self.value = replace(subject(), base_sha=base, head_sha=head)
+        self.expectation = MergeExpectation(self.value, 42, merged, tree)
+        self.authority = Mock(return_value=True)
+        self.calls = []
+        self.pr = {
+            "number": 42, "merged": True, "state": "closed", "draft": False,
+            "body": "<!-- getzilla-delivery:" + self.value.operation_key + " -->",
+            "merge_commit_sha": merged, "maintainer_can_modify": False,
+            "base": {"sha": base, "ref": self.value.base_ref, "repo": {"full_name": self.value.repository_id}},
+            "head": {"sha": head, "ref": self.value.head_ref, "repo": {"full_name": self.value.repository_id}},
+        }
+        self.commit = {"sha": merged, "parents": [{"sha": base}, {"sha": head}], "tree": {"sha": tree}}
+        self.inventory = [self.pr]
+        self.tip = merged
+        outer = self
+        real = SubprocessCommandRunner()
+
+        class Runner:
+            def run(self, **kw):
+                argv = kw["argv"]
+                outer.calls.append(argv)
+                if argv[0] == str(git):
+                    return real.run(**kw)
+                if "GET" not in argv:
+                    raise AssertionError("only read operations expected")
+                endpoint = argv[argv.index("GET") + 1]
+                if endpoint.endswith("/pulls/42"):
+                    value = outer.pr
+                elif endpoint.endswith("/git/commits/" + merged):
+                    value = outer.commit
+                elif endpoint.endswith("/pulls"):
+                    value = outer.inventory
+                elif endpoint.endswith("/git/ref/heads/" + outer.value.base_ref):
+                    value = {"ref": "refs/heads/" + outer.value.base_ref,
+                             "object": {"type": "commit", "sha": outer.tip}}
+                elif endpoint.endswith("/git/ref/heads/" + outer.value.head_ref):
+                    return SimpleNamespace(returncode=1, stdout=b"", stderr=b"gh: Not Found (HTTP 404)\n")
+                else:
+                    value = {"full_name": outer.value.repository_id, "default_branch": outer.value.base_ref}
+                return SimpleNamespace(returncode=0, stdout=json.dumps(value).encode(), stderr=b"")
+
+        transport = GhBranchTransport(repository_id=self.value.repository_id, base_ref=self.value.base_ref,
+            gh_path=gh, gh_sha256=sha256(gh.read_bytes()).hexdigest(), repository_root=repo,
+            git_path=git, git_sha256=sha256(git.read_bytes()).hexdigest(), runner=Runner(),
+            auth_environment=lambda: {"HOME": str(root)})
+        self.observer = GhMergeObserver(transport)
+        self.run = run
+
+    def observe(self):
+        return self.observer.observe_merged(self.expectation, authority=self.authority)
+
+    def test_exact_merge_observation_and_advanced_base(self):
+        self.run("commit", "--allow-empty", "-qm", "later")
+        self.tip = self.run("rev-parse", "HEAD")
+        proof = self.observe()
+        self.assertEqual(proof.expectation, self.expectation)
+        self.assertEqual(proof.observed_base_tip, self.tip)
+        self.assertEqual(proof.operation_key, self.expectation.operation_key)
+        self.assertEqual(proof.to_dict()["subject"]["head_sha"], self.value.head_sha)
+        self.assertTrue(all("POST" not in argv and "push" not in argv for argv in self.calls))
+
+    def test_unmerged_and_ambiguous_proposal_refused(self):
+        self.pr["merged"] = False
+        with self.assertRaises(DeliveryError):
+            self.observe()
+        self.pr["merged"] = True
+        self.inventory.append(self.pr.copy())
+        with self.assertRaises(DeliveryError):
+            self.observe()
+
+    def test_wrong_parent_tree_and_base_tip_refused(self):
+        parents = self.commit["parents"]
+        self.commit["parents"] = parents[::-1]
+        with self.assertRaises(DeliveryError):
+            self.observe()
+        self.commit["parents"] = parents
+        tree = self.commit["tree"]
+        self.commit["tree"] = {"sha": "e" * 40}
+        with self.assertRaises(DeliveryError):
+            self.observe()
+        self.commit["tree"] = tree
+        self.tip = self.value.base_sha
+        with self.assertRaises(DeliveryError):
+            self.observe()
+
+    def test_exact_native_marker_and_local_tree_required(self):
+        body = self.pr["body"]
+        self.pr["body"] = body + body
+        with self.assertRaises(DeliveryError):
+            self.observe()
+        self.pr["body"] = body
+        self.expectation = replace(self.expectation, merge_tree="e" * 40)
+        self.commit["tree"] = {"sha": "e" * 40}
+        with self.assertRaisesRegex(DeliveryError, "merge_local_commit_conflict"):
+            self.observe()
+
+    def test_authority_refusal_does_not_read(self):
+        self.authority.return_value = False
+        with self.assertRaises(DeliveryError):
+            self.observe()
+        self.assertFalse(self.calls)
