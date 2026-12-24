@@ -1911,3 +1911,7 @@
 2026-12-24T20:09:08Z stage 0 be634d04 T09 exact candidate grant reader PG+FIT PASS
 2026-12-24T20:09:08Z stage 0 316db5a0 T11 inactive CI policy reader green
 2026-12-24T20:09:08Z stage 0 c97bb520 T14 whole DB idle p0 observation PG17; no grant
+2026-12-24T20:16:48Z review 0 PR#1197 12c9bf7d733c0ece0ae36aaf9a7f15454595c237
+2026-12-24T20:16:48Z review 0 PR#1208 e1dc3cca4519eba74c5c9f5f9595517a64f40de9
+2026-12-24T20:16:48Z review 0 PR#1212 b3b85d13a18f37515ac28b9c1232a6c74c99bf1e
+2026-12-24T20:16:48Z stage 0 99ba5432 T12 read-only source evidence; no live qualification
