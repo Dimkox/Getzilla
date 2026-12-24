@@ -2000,3 +2000,7 @@
 2026-12-24T22:09:10Z review 0 PR#1223 8ad48ec06bd21f94050d5a76b07fbb355ede7aac
 2026-12-24T22:09:10Z stage 0 5a495ddc T13 strict prior capture; typed review only
 2026-12-24T22:09:10Z stage 0 3e33fa27 T10 actual main compatibility PG/Git50+1skip
+2026-12-24T22:30:00Z hold 1 PR#1215 CI Factory inventory qualification; diagnose
+2026-12-24T22:30:00Z hold 1 PR#1216 CI installed import and bytecode; fix
+2026-12-24T22:30:00Z review_result 0 PR#1223 8ad48ec0 exact Codex App clean; CI pending
+2026-12-24T22:30:00Z watch 0 1af62433 main CI queued; #1201 unchanged, no deploy
