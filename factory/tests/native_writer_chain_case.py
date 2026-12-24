@@ -68,8 +68,14 @@ def git(root, *arguments):
                           cwd=root, check=True, capture_output=True, text=True).stdout.strip()
 
 
+REPORT_TEST = "tests/test_report.py"
+REPORT_GREEN = ["python3", "-m", "unittest", "tests.test_report"]
+A_SOURCE = BASE_SOURCE.replace("return 0", "return 7")
+B_SOURCE = A_SOURCE.replace("def report():\n    return ''", "def report():\n    return f'retention {days()}'")
+
+
 @contextmanager
-def native_host():
+def native_host(dag=False):
     """The product host of publish-product, with one implementation and one failing test in its commit."""
     from factory.tests.product_workflow_fixture import ProductHost, TASKS
     from tests._support import project_copy
@@ -78,7 +84,9 @@ def native_host():
         def write_tasks(self, tasks):
             self.tasks_path.write_text("".join("<!-- AGB-TASK " + json.dumps({
                 "key": key, "title": "Deliver " + key, "depends_on": depends_on, "covers": covers,
-                "files": [SOURCE], "interfaces": ["days()"], "red": GREEN, "green": GREEN,
+                "files": [SOURCE], "interfaces": ["days()"],
+                "red": REPORT_GREEN if dag and key == "report" else GREEN,
+                "green": REPORT_GREEN if dag and key == "report" else GREEN,
                 "status": "pending"}) + " -->\n" for key, depends_on, covers in tasks), encoding="utf-8")
 
     with project_copy(git=True) as root:
@@ -87,7 +95,14 @@ def native_host():
                 "    def test_days(self):\n        self.assertEqual(days(), 7)\n"))):
             (root / name).parent.mkdir(exist_ok=True)
             (root / name).write_text(text)
-        git(root, "add", "-f", SOURCE, TEST)
+        files = [SOURCE, TEST]
+        if dag:
+            # The report test passes only on the report of seven days: it needs the change of the first node.
+            (root / REPORT_TEST).write_text(
+                "import unittest\nfrom src.retention import report\n\n\nclass ReportTests(unittest.TestCase):\n"
+                "    def test_report(self):\n        self.assertEqual(report(), 'retention 7')\n")
+            files.append(REPORT_TEST)
+        git(root, "add", "-f", *files)
         git(root, "commit", "-q", "-m", "retention base")
         yield Host(root), [task[0] for task in TASKS]
 
@@ -172,7 +187,7 @@ class NativeWriterChain(unittest.TestCase):
         path.chmod(0o600)
         return path, tokens
 
-    def run_chain(self, answered_model, finished):
+    def run_chain(self, answered_model, finished, dag=False):
         """Publish, install, serve and work. Return the run of the first node when ``finished`` holds."""
         from factory.tests.product_workflow_fixture import OWNER
         from getzilla_factory.launcher import load_worker_profile
@@ -186,7 +201,7 @@ class NativeWriterChain(unittest.TestCase):
         self.addCleanup(self.stop_all)
         for name in ("control", "proxy", "runs"):
             (self.private / name).mkdir(mode=0o700)
-        host_context = native_host()
+        host_context = native_host(dag)
         host, self.nodes = host_context.__enter__()
         self.addCleanup(host_context.__exit__, None, None, None)
         self.host = host
@@ -228,6 +243,8 @@ class NativeWriterChain(unittest.TestCase):
         self.upstream = upstream
         socket_path = self.private / "proxy" / "model.sock"
         data = source_data(self.private)
+        if dag:
+            data["checks"] = [*data["checks"], REPORT_GREEN]
         data.update(repository_root=str(host.root), runtime_root=str(self.private / "runs"))
         data["model"].update(proxy_socket=str(socket_path), client_command=[
             "/usr/bin/python3", "-c", CLIENT.replace("UPSTREAM", str(upstream.port)),
@@ -300,6 +317,160 @@ class NativeWriterChain(unittest.TestCase):
         self.assertIn("native-writer-usage-unqualified", log.read())
 
 
+SEMANTIC_ROLES = {
+    "coordinator": ("coordinator", "operator", ["semantic:assign", "semantic:publish", "task:read"]),
+    "validator": ("human-validator", "validator", ["semantic:validate", "task:read"]),
+    "adjudicator": ("adjudicator", "adjudicator", ["semantic:adjudicate", "task:read"]),
+}
+
+
+class NativeDagChain(NativeWriterChain):
+    """The two-node native DAG retention -> report: B waits for the acceptance of A and starts from A's result."""
+
+    def actors(self, worker):
+        path, tokens = super().actors(worker)
+        records = json.loads(path.read_text())["actors"]
+        for role, (actor_id, kind, scopes) in SEMANTIC_ROLES.items():
+            tokens[role] = self.private / f"{role}.token"
+            tokens[role].write_text(uuid.uuid4().hex)
+            tokens[role].chmod(0o600)
+            records.append({"actor_id": actor_id, "kind": kind, "scopes": scopes,
+                            "repositories": [REPOSITORY], "token_file": str(tokens[role])})
+        path.write_text(json.dumps({"actors": records}))
+        self.tokens = tokens
+        return path, tokens
+
+    def serve(self, **environment):
+        from psycopg.conninfo import conninfo_to_dict, make_conninfo
+        from getzilla_factory import admin
+
+        if not hasattr(type(self), "semantic_urls"):
+            urls = {}
+            for capability in SEMANTIC_ROLES:
+                login = f"factory_chain_{capability}_{os.getpid()}"
+                password = f"local-chain-{capability}-password"
+                getattr(admin, f"provision_semantic_{capability}_login")(postgres.DATABASE_URL, login, password)
+                urls[capability] = make_conninfo(**{**conninfo_to_dict(postgres.DATABASE_URL),
+                                                   "user": login, "password": password})
+            type(self).semantic_urls = urls
+        return super().serve(**environment, **{
+            f"FACTORY_SEMANTIC_{capability.upper()}_DATABASE_URL": url
+            for capability, url in type(self).semantic_urls.items()})
+
+    def rows(self, statement, *values):
+        import psycopg
+
+        with psycopg.connect(postgres.DATABASE_URL) as connection:
+            return connection.execute(statement, values).fetchall()
+
+    def accept(self, task_id):
+        note = self.private / "note.txt"
+        note.write_text("Reviewed the fixed-response result of the node.")
+        done = subprocess.run([
+            sys.executable, "-W", "ignore", "-m", "getzilla_factory.cli", "--socket",
+            self.environment["FACTORY_SOCKET_PATH"], "accept-node", task_id, "--note-file", str(note),
+            "--validator-id", "human-validator",
+            *[item for role in SEMANTIC_ROLES for item in (f"--{role}-token-file", str(self.tokens[role]))]],
+            env=self.environment, capture_output=True, text=True, timeout=60)
+        self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
+        outcome = json.loads(done.stdout)
+        self.assertEqual(outcome["decision"], "pass")
+        return outcome
+
+    def node_states(self):
+        return dict(self.rows("SELECT task_id::text, state FROM factory.tasks "
+                              "WHERE starts_with(source_id, 'workflow:v1:')"))
+
+    def ended_runs(self):
+        return self.query("SELECT count(*) FROM factory.runs WHERE state NOT IN ('leased','running')")[0]
+
+    def check(self, commit, command):
+        with TemporaryDirectory() as checkout:
+            tree = Path(checkout) / "tree"
+            git(self.host.root, "worktree", "add", "-q", "--detach", str(tree), commit)
+            done = subprocess.run(["/usr/bin/python3", *command[1:]], cwd=tree, capture_output=True, text=True)
+            git(self.host.root, "worktree", "remove", "--force", str(tree))
+        return done.returncode, done.stderr
+
+    def dependent_node_starts_from_the_accepted_result_of_its_parent(self):
+        seen = {}
+
+        def progress():
+            if not hasattr(self, "upstream"):
+                return False
+            ended = self.ended_runs()
+            if "a" not in seen and ended >= 1:
+                time.sleep(3)
+                states = self.node_states()
+                (a,) = [task for task, state in states.items() if state == "ready_for_human"]
+                (b,) = [task for task in states if task != a]
+                seen.update(a=a, b=b, b_before_acceptance=states[b], runs_before_acceptance=ended,
+                            calls_before_acceptance=len(self.upstream.calls))
+                seen["accept_a"] = self.accept(a)
+                return False
+            if "a" in seen and ended >= 2:
+                time.sleep(2)
+                seen["accept_b"] = self.accept(seen["b"])
+                return True
+            if "a" in seen and time.monotonic() - seen.setdefault("waited", time.monotonic()) > 60:
+                self.fail("the dependent node did not finish after the acceptance of its parent")
+            return False
+
+        # The fixed upstream answers the first node with A's file and the second node with B's file.
+        answers = [A_SOURCE, B_SOURCE]
+
+        class DagUpstream(FakeUpstream):
+            @property
+            def payload(self):
+                source = answers[min(max(len(self.calls) - 1, 0), 1)]
+                content = json.dumps({SOURCE: source})
+                if DagUpstream.__mro__[1] is not FakeUpstream:
+                    # The staged native client answers with one "files" object; a wrapper of the
+                    # upstream adapts the inline answer of the chain the same way.
+                    content = json.dumps({"files": json.loads(content)})
+                return json.dumps({"model": MODEL, "usage": {"prompt_tokens": 11, "completion_tokens": 5},
+                                   "choices": [{"finish_reason": "stop", "message": {
+                                       "content": content}}]}).encode()
+
+            @payload.setter
+            def payload(self, value):
+                pass
+
+        original = globals()["FakeUpstream"]
+        globals()["FakeUpstream"] = DagUpstream
+        try:
+            self.run_chain(MODEL, progress, dag=True)
+        finally:
+            globals()["FakeUpstream"] = original
+        a, b = seen["a"], seen["b"]
+        # B is not claimed while A is only ready_for_human: the dependent node waits for the acceptance.
+        self.assertEqual((seen["b_before_acceptance"], seen["runs_before_acceptance"],
+                          seen["calls_before_acceptance"]), ("queued", 1, 1))
+        runs = dict(self.rows("SELECT task_id::text, run_id::text FROM factory.runs"))
+        self.assertEqual(set(runs), {a, b})
+        for task in (a, b):
+            self.assertEqual(self.rows("SELECT stage FROM factory.execution_manifests WHERE run_id=%s", runs[task]),
+                             [("completed",)])
+            self.assertEqual(self.node_states()[task], "ready_for_human")
+        refs = {task: f"refs/getzilla-factory/results/{task}/{runs[task]}" for task in (a, b)}
+        outputs = {task: git(self.host.root, "rev-parse", refs[task]) for task in (a, b)}
+        self.assertEqual((seen["accept_a"]["run_id"], seen["accept_b"]["run_id"]), (runs[a], runs[b]))
+        # A starts from the host head. B's result commit is a child of A's exact result commit.
+        self.assertEqual(git(self.host.root, "rev-parse", outputs[a] + "^"), self.host.head)
+        self.assertEqual(git(self.host.root, "rev-parse", outputs[b] + "^"), outputs[a])
+        self.assertEqual(git(self.host.root, "show", outputs[a] + ":" + SOURCE).rstrip("\n"), A_SOURCE.rstrip("\n"))
+        self.assertEqual(git(self.host.root, "show", outputs[b] + ":" + SOURCE).rstrip("\n"), B_SOURCE.rstrip("\n"))
+        # The model of B received the file as A left it, not the host base.
+        self.assertEqual(len(self.upstream.calls), 2)
+        files = [json.loads(json.loads(call["body"])["messages"][0]["content"])["files"] for call in self.upstream.calls]
+        self.assertEqual(files, [{SOURCE: BASE_SOURCE}, {SOURCE: A_SOURCE}])
+        # RED holds on the input of each node and GREEN on its result.
+        self.assertEqual(self.check(self.host.head, GREEN)[0], 1)
+        self.assertEqual(self.check(outputs[a], GREEN)[0], 0)
+        self.assertEqual(self.check(outputs[a], REPORT_GREEN)[0], 1)
+        self.assertEqual(self.check(outputs[b], REPORT_GREEN)[0], 0)
+
+
 def sha256(text):
     import hashlib
 
@@ -307,6 +478,8 @@ def sha256(text):
 
 
 if __name__ == "__main__":
-    outcome = unittest.TextTestRunner(verbosity=2).run(unittest.TestSuite(map(NativeWriterChain, (
-        "published_node_is_written_checked_and_completed", "answer_of_another_model_cannot_complete_the_run"))))
+    outcome = unittest.TextTestRunner(verbosity=2).run(unittest.TestSuite([
+        *map(NativeWriterChain, ("published_node_is_written_checked_and_completed",
+                                 "answer_of_another_model_cannot_complete_the_run")),
+        NativeDagChain("dependent_node_starts_from_the_accepted_result_of_its_parent")]))
     raise SystemExit(not outcome.wasSuccessful())

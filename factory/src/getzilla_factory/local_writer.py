@@ -332,6 +332,8 @@ class LocalWriter:
         if red and implementation:
             self._git(workspace, "--literal-pathspecs", "add", "--", *implementation)
             input_sha = packet.authority.exact_head_sha if self.native_regression else packet.authority.exact_base_sha
+            if self.native_regression:
+                input_sha = self._git(workspace, 'rev-parse', 'HEAD').decode().strip()
             self._git(workspace, "--literal-pathspecs", "restore", "--source=" + input_sha,
                       "--worktree", "--", *implementation)
         try:
@@ -468,7 +470,19 @@ class LocalWriter:
             if workspace.exists():
                 raise ValueError('interrupted run requires recovery; not executing twice')
             deadline = time.monotonic() + packet.limits.wall_seconds
-            self._git(self.repository, 'worktree', 'add', '--detach', str(workspace), expected)
+            start = expected
+            if self.native_regression and parent_results:
+                # A native node starts from the exact result commit of its accepted parent run, so the
+                # dependent node sees the parent's change. The packet head stays the recorded input:
+                # the store binds the snapshot to packet.authority.exact_head_sha, and the parent
+                # commit descends from it. More than one parent has no single result commit.
+                if len(parent_results) != 1:
+                    raise ValueError('native node with several parent results is not supported')
+                parent = parent_results[0]
+                ref = 'refs/getzilla-factory/results/' + parent['task_id'] + '/' + parent['run_id']
+                start = self._git(self.repository, 'rev-parse', '--verify', '-q', ref + '^{commit}').decode().strip()
+                self._git(self.repository, 'merge-base', '--is-ancestor', expected, start)
+            self._git(self.repository, 'worktree', 'add', '--detach', str(workspace), start)
             (run / 'home').mkdir(mode=0o700)
             task = run / 'task.json'
             task_input = {'packet': packet.to_dict(), 'prompt': prompt,
@@ -513,12 +527,13 @@ class LocalWriter:
                 return LocalWriterResult(status, packet.packet_digest, expected, expected,
                                          patch, report, workspace, run_identity)
             self._git(workspace, 'add', '-A')
-            names = self._git(workspace, 'diff', '--cached', '--name-only', '-z').decode().split('\0')
+            names = self._git(workspace, 'diff', '--cached', '--name-only', '-z', start).decode().split('\0')
             allowed = packet.capability_policy.allowed_paths
             if any(name and not any(name == path or name.startswith(path.rstrip('/') + '/') for path in allowed)
                    for name in names):
                 status = 'scope_violation'
             diff = self._git(workspace, 'diff', '--cached', '--binary', expected)
+            own = diff if start == expected else self._git(workspace, 'diff', '--cached', '--binary', start)
             if len(diff) > packet.limits.max_output_bytes:
                 if not getattr(self.confine, 'packet_only', False):
                     raise ValueError('result patch exceeds output budget')
@@ -536,7 +551,7 @@ class LocalWriter:
             with os.fdopen(fd, 'wb') as target:
                 target.write(diff)
             result_head = expected
-            if diff and status != 'scope_violation':
+            if own and status != 'scope_violation':
                 if self._git(workspace, 'diff', '--cached'):
                     self._git(workspace, '-c', 'user.name=Getzilla local writer',
                               '-c', 'user.email=local-writer@example.invalid', '-c', 'commit.gpgsign=false',
