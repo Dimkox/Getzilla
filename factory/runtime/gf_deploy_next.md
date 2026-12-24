@@ -262,3 +262,97 @@ filesystem/external publisher and independently authorized merges remain
 outside. A complete independently observed outstanding-effect census,
 controller custody and remote main rereads are still required; none of those
 are activated here.
+
+### Exact outstanding-effect census remains unavailable (additional evidence)
+
+A new local characterization demonstrates why no complete combiner can be
+enabled against the current role contracts. A real cancelled execution has a
+pending durable cleanup; setting its next eligible time into the future in a
+disposable fixture makes the due-candidate API empty, while a later actual
+claim and a failed future retry are also hidden by that API. The core-idle
+snapshot remains true. Neither an empty due page nor cumulative/saturating
+recovery counters establish that all cleanup is finished.
+
+The runtime can see model outbox rows under its existing read-only capability,
+but the independent dispatcher still advances actual claims and ambiguous
+observations under the experimental runtime-exclusive key. A future-available
+row is outstanding even when the dispatcher returns no claim; the real
+ordinary row transitions pending → claimed → sending → unknown. The native
+callback producer is not activated: these are disposable fixture rows, not
+actual model calls or qualified handoff evidence.
+
+A protected outbox is a different state machine. Migrations 027/029/030 keep
+ordinary dispatch blocked irrespective of access/retirement progress.
+The actual SQL fixture shows prepared, sending, unknown protected access and
+independent retirement sending/unknown while dispatch remains blocked; it
+uses a synthetic destination identity and payload, no recipient transport or
+confirmed effect. A single filter on dispatch_phase would conflate protective
+blocking, unresolved ordinary dispatch, protected native forward and eventual
+retirement. A future complete aggregate must use source_grade and the domain's
+authoritative phase and claim identities, including:
+
+| Domain | Must refuse when outstanding or unknown |
+| --- | --- |
+| Ordinary model dispatch | pending/claimed/sending/unknown/blocked, future availability, stale/ambiguous claims or missing exact terminal observation. Delivered needs the exact independently observed postcondition; failed needs an authorized closed terminal outcome, not assumed failure from timeout. |
+| Protected access/native forward | absent or malformed access binding/phase for a purported release, prepared/sending/unknown, or native-forward claim without exact resolved outcome. Ordinary blocked is expected and cannot prove delivery. |
+| Protected retrieval retirement | retirement sending/unknown; unresolved source/destination identity; expired ephemeral capture without authorized local/recipient retirement completion; missing/mismatched retirement postcondition. Local payload retirement does not prove recipient erasure. |
+| Execution recovery and cleanup | every non-succeeded cleanup job regardless of next_claim_at, unclosed execution manifest, outstanding/unknown cleanup claim, missing exact successful final outcome or inconsistent terminal manifest/job. |
+| Intended delivery not yet staged | a qualified operation that requires a result/outbox/export effect but lacks its durable effect intent/terminal disposition. The dormant result callback does not automatically make every retained result a delivery; the independently verified active profile and exact operation scope must distinguish those cases, otherwise refuse. |
+
+There is an additional non-database tail: launcher finalizes the ordinary
+execution and releases its DB lease before calling janitor.release(handle)
+in its finally block (launcher.py, after finalize_execution). That ordinary
+cleanup does not itself create an execution_recovery_jobs outstanding row.
+Even an exact query over recovery and outbox tables cannot establish this tail
+is done. Cover the actual writer/launcher cleanup under a shared session fence
+through the external cleanup acknowledgment, or durably record its exact
+unresolved effect before finalization and require terminal reconciliation.
+Do not infer workspace deletion from a terminal DB task. An in-memory access
+queue before commit or send similarly needs a durable intent or held session
+proof; the currently separate effect brokers and actors are not covered by
+the experimental runtime gate.
+
+The publisher fixture proves another missing projection with real local
+Git/export files and journal, simulated remote only. Selection may have
+written ready.json with no export; the publisher ignores that batch until
+export. It scans existing outbox folders, not orphan journal files; removing
+an exported folder from that scan leaves a real creating_ref uncertainty
+journal. Subsequent opening_pr and requesting stages are ambiguous until
+independent readback. A reviewed local stage is skipped on rescan; it is not
+a fresh remote observation, approval or merge. No real GitHub/Jira write
+is performed by this characterization.
+
+A complete publisher census would need the actual authorized selector's full
+admission ledger plus consistent read of all corresponding latest accepted
+DB generations/results (invalid/refused/ambiguous pin is unknown, not zero),
+the selector batch and exact exported manifest identities, the worker-owned
+outbox, and the operator-private journal under their existing separately
+verified custody/exclusion. Inventory both directories even if one is empty;
+an orphan, missing export, missing journal, modified manifest, unresolved
+stage or replaced identity refuses. The current ready batch can be
+overwritten; it is not authoritative proof of all expected exports.
+Reconcile remote branch/PR/head and review-request identities with the actual
+authorized independent read port. A locally reviewed stage is terminal only
+for that narrow exact publication request after appropriate verification; it
+never substitutes for the separate exact protected merge and current-main
+observation. No directory access or account credential is granted here.
+
+**Missing safe aggregate/authority:** the restricted runtime cannot directly
+read the complete recovery job/claim/outcome tables; its due scan and metrics
+cannot substitute. The audit role lacks those views as well as native outbox
+and capacity. A future independently reviewed bounded read-only aggregate
+inside the existing capability boundary must return closed per-domain
+zero/outstanding/unknown facts for the complete affected runtime (all
+repositories sharing the restarted service), joined by actual run/attempt/
+operation identity and exact root intent/source/spec/revision where applicable.
+It must execute in one consistent READ ONLY snapshot under actual held
+coordination, enforce fixed schema/search path/visibility and statement
+bounds, and expose no payload, claim token, destination secret or raw source
+row. Use a minimum authorized summary rather than granting direct protected
+table access. Independently authenticated publisher/worker effect custody and
+complete enabled-service participation are separate actual authority ports,
+not caller-supplied booleans. Missing capability, malformed state, unrecognized
+profile, timeout, unproven terminal observation or an unaccounted external
+effect means unknown/refuse. No such complete aggregate or combined census is
+implemented here; no privilege, accounting, route, state, receipt or deployed
+configuration is changed.

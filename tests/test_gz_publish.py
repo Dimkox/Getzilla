@@ -560,6 +560,57 @@ class PublicationTests(unittest.TestCase):
             self.publish()
         self.remote.open_pr.assert_not_called()
 
+    def test_census_empty_export_scan_cannot_disprove_pending_or_ambiguous_journal(self):
+        """Real fixture files/Git, simulated remote only; characterize missing census."""
+        ready=self.root/"ready.json"
+        export.save(ready,{"ready":[self.metadata],"refused":False})
+        # Selection is durable but export has not happened yet. Publisher
+        # does not inspect the ready batch or database at all.
+        self.outbox.mkdir()
+        self.publish()
+        self.assertEqual(json.loads(ready.read_bytes())["ready"],[self.metadata])
+        self.assertEqual(list(self.state.iterdir()),[])
+        self.remote.create_ref.assert_not_called()
+        folder=self.export()
+        journal=self.state/(RUN+".json")
+        self.assertFalse(journal.exists())
+        self.remote.create_ref.side_effect=TimeoutError
+        with self.assertRaises(TimeoutError):
+            self.publish()
+        recorded=json.loads(journal.read_bytes())
+        self.assertEqual(recorded["stage"],"creating_ref")
+        self.assertIsNone(recorded["number"])
+        self.assertEqual(recorded["manifest"]["run_id"],RUN)
+        self.assertEqual(recorded["manifest"]["head"],self.metadata["head"])
+        # An absent export does not erase the existing uncertain journal.
+        moved=self.root/"fixture-export-held"
+        folder.rename(moved)
+        self.publish()
+        self.assertEqual(json.loads(journal.read_bytes()),recorded)
+        self.remote.create_ref.assert_called_once()
+        moved.rename(folder)
+        self.remote.branch.return_value=self.metadata["head"]
+        self.remote.open_pr.side_effect=TimeoutError
+        with self.assertRaises(TimeoutError):
+            self.publish()
+        self.assertEqual(json.loads(journal.read_bytes())["stage"],"opening_pr")
+        self.remote.pr.return_value=31
+        self.remote.request.side_effect=TimeoutError
+        with self.assertRaises(TimeoutError):
+            self.publish()
+        self.assertEqual(json.loads(journal.read_bytes())["stage"],"requesting")
+        self.remote.requested.return_value=True
+        self.publish()
+        reviewed=json.loads(journal.read_bytes())
+        self.assertEqual((reviewed["stage"],reviewed["number"]),("reviewed",31))
+        # Reviewed is a *local publication* stage, not merged and not even
+        # re-observed on the next scan. Never infer remote current authority.
+        checks=self.remote.check_pr.call_count
+        self.remote.check_pr.side_effect=ValueError("remote state changed")
+        self.publish()
+        self.assertEqual(self.remote.check_pr.call_count,checks)
+        self.assertEqual(json.loads(journal.read_bytes()),reviewed)
+
     def test_uncertain_writes_are_only_reconciled(self):
         self.export()
         self.remote.create_ref.side_effect = TimeoutError

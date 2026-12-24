@@ -703,6 +703,52 @@ with open(sys.argv[1],"a+",encoding="utf-8") as merge:
         workspace.release.assert_not_called()
         dispatch.assert_not_called()
 
+    def test_native_p0_due_recovery_projection_hides_future_and_claimed_work(self):
+        """Actual cancelled run creates durable cleanup outside the core idle cut."""
+        from factory.runtime.gf_native_p0_verifier import observe_database_cut
+        from factory.tests.test_postgres_integration import OPERATOR, NOW
+
+        task,execution=self.fixture.claim_execution(
+            "census-future-cleanup",capabilities=["notes","structured_output"])
+        cancelled=self.fixture.service.cancel(task.task_id,reason="fixture cancellation",
+            idempotency_key="7"*64,actor=OPERATOR,now=NOW)
+        self.assertEqual(cancelled.status.value,"cancelled")
+        store=self.fixture.runtime_store()
+        scope=dict(repository=self.repository,root=self.root,intent=self.intent,
+            source_digest=self.key,spec_digest=self.key,target=self.target,revision=0)
+        def core_cut():
+            with self.conn.transaction():
+                self.cursor.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
+                self.cursor.execute("SET LOCAL ROLE factory_runtime")
+                return observe_database_cut(self.cursor,scope)
+        def hidden_status(expected):
+            self.cursor.execute("SELECT status FROM factory.execution_recovery_jobs WHERE run_id=%s",
+                                (execution.lease.run_id,))
+            self.assertEqual(self.cursor.fetchone(),(expected,))
+            self.conn.commit()
+            self.assertEqual(core_cut().root,self.root)
+        hidden_status("pending")
+        self.cursor.execute("UPDATE factory.execution_recovery_jobs SET next_claim_at=now()+interval '1 hour' "
+                            "WHERE run_id=%s",(execution.lease.run_id,))
+        self.conn.commit()
+        self.assertEqual(store.execution_recovery_candidates(limit=10,cursor=None).candidates,())
+        hidden_status("pending")
+        self.cursor.execute("UPDATE factory.execution_recovery_jobs SET next_claim_at=now() "
+                            "WHERE run_id=%s",(execution.lease.run_id,))
+        self.conn.commit()
+        candidate=store.execution_recovery_candidates(limit=10,cursor=None).candidates[0]
+        claim=store.claim_execution_recovery(candidate,OPERATOR)
+        self.assertIsNotNone(claim)
+        hidden_status("claimed")
+        self.assertEqual(store.execution_recovery_candidates(limit=10,cursor=None).candidates,())
+        # Synthetic failure outcome only: do not execute or assert cleanup.
+        store.record_execution_cleanup_failure(claim)
+        self.cursor.execute("UPDATE factory.execution_recovery_jobs SET next_claim_at=now()+interval '1 hour' "
+                            "WHERE run_id=%s",(execution.lease.run_id,))
+        self.conn.commit()
+        hidden_status("failed")
+        self.assertEqual(store.execution_recovery_candidates(limit=10,cursor=None).candidates,())
+
     def test_native_p0_existing_audit_report_roles_cannot_observe_complete_effect_census(self):
         import psycopg
         tables=("tasks","runs","capacity_allocations","capacity_counters","execution_manifests",

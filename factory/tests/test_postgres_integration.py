@@ -1623,6 +1623,66 @@ class PostgresFactoryTests(unittest.TestCase):
         self.assertEqual(sum(isinstance(item, ResultAdmission) for item in competing_results), 1)
         self.assertEqual(sum(isinstance(item, StoreError) for item in competing_results), 1)
 
+    def test_deploy_census_runtime_sees_future_claimed_and_ambiguous_dispatch_not_complete_authority(self):
+        import psycopg
+        from getzilla_factory.result_broker import ResultBroker
+        from getzilla_factory.result_dispatch import DispatchOutcome
+
+        task=self.submit(source="fixture-census-dispatch").task
+        grant=self.service.claim(owner=WORKER.actor_id,role=RunRole.READER,
+            repositories=(task.repository_id,),lease_seconds=60,actor=WORKER,now=NOW)
+        with psycopg.connect(DATABASE_URL) as connection:
+            attempt_id=str(connection.execute("SELECT attempt_id FROM factory.attempts WHERE run_id=%s",
+                                               (grant.run_id,)).fetchone()[0])
+        envelope=ResultBroker(policy_version="result-sanitizer/1").sanitize_candidate(
+            identity={"repository_id":task.repository_id,"task_id":task.task_id,"run_id":grant.run_id,
+                "fence":grant.fence,"packet_digest":grant.packet_digest,"attempt_id":attempt_id,
+                "source_operation":"tool.call/census-fixture","source_digest":"d"*64},
+            channel="native_tool_result",content_type="text/plain",chunks=(b"safe fixture",))
+        result=self.service.admit_result(grant,envelope,actor=WORKER,idempotency_key="d"*64,
+                                         correlation_id="census-dispatch-fixture")
+        self.assertFalse(result.outbox_created)
+        # Native callback producer is dormant; seed only a disposable outbox
+        # row via the existing fixture helper, never a real qualified effect.
+        digest=self.seed_result_dispatch(envelope)
+        runtime=PostgresFactoryStore(self.runtime_url,native_deployment_gate=True)
+        dispatcher=self.result_dispatcher_store()
+
+        def phase():
+            with runtime._transaction(consistent_read=True) as cursor:
+                cursor.execute("""SELECT source_grade,state,dispatch_phase,
+                    available_at>clock_timestamp(),claim_token IS NOT NULL,
+                    access_phase,retirement_state FROM factory.next_model_request_outbox_v1
+                    WHERE request_digest=%s""",(digest,))
+                return cursor.fetchone()
+
+        self.assertEqual(phase()[:3],("ordinary","pending","pending"))
+        with psycopg.connect(DATABASE_URL) as connection:
+            connection.execute("UPDATE factory.next_model_request_outbox_v1 SET available_at=now()+interval '1 hour' "
+                               "WHERE request_digest=%s",(digest,))
+        self.assertEqual(phase(),("ordinary","pending","pending",True,False,None,None))
+        self.assertEqual(dispatcher.claim_model_requests("fixture-census",limit=1,lease_seconds=5),())
+        with psycopg.connect(DATABASE_URL) as connection:
+            connection.execute("UPDATE factory.next_model_request_outbox_v1 SET available_at=now() "
+                               "WHERE request_digest=%s",(digest,))
+        # The dedicated dispatcher role is outside the optional runtime
+        # gate. It can claim and record ambiguous outcomes while the key
+        # remains held; no external request is made in this test.
+        with runtime._native_deployment_exclusion():
+            claim=dispatcher.claim_model_requests("fixture-census",limit=1,lease_seconds=5)[0]
+            self.assertEqual(phase(),("ordinary","claimed","claimed",False,True,None,None))
+            dispatcher.start_model_request_dispatch(claim)
+            self.assertEqual(phase()[2],"sending")
+            dispatcher.record_model_request_dispatch(claim,DispatchOutcome("unknown","post_outcome_ambiguous",None))
+            self.assertEqual(phase()[:3],("ordinary","claimed","unknown"))
+            self.assertFalse(phase()[4])
+        # A future observation retry is still unknown, not idle or delivered.
+        with psycopg.connect(DATABASE_URL) as connection:
+            connection.execute("UPDATE factory.next_model_request_outbox_v1 SET available_at=now()+interval '1 hour' "
+                               "WHERE request_digest=%s",(digest,))
+        self.assertEqual(phase()[:4],("ordinary","claimed","unknown",True))
+        self.assertEqual(dispatcher.claim_model_requests("fixture-census",limit=1,lease_seconds=5),())
+
     def test_result_dispatch_is_fenced_restart_safe_and_never_blindly_reposts_unknown(self):
         import psycopg
         from getzilla_factory.result_broker import ResultBroker
