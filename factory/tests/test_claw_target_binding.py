@@ -6,7 +6,7 @@ import os
 import unittest
 from uuid import uuid4
 
-from factory.tests.test_claw_target_source import FILES, SOURCE, commit, git
+from factory.tests.test_claw_target_source import FILES, SOURCE, commit, git, qualified_fixture_git
 from factory.tests.test_contracts import valid_intake
 from factory.tests import test_postgres_integration as pg
 from getzilla_factory.contracts import TaskIntakeV1
@@ -29,6 +29,7 @@ class NativeTargetBindingTests(unittest.TestCase):
         from tests._support import project_copy
         from tests.test_intake_publication import PublicationTests
 
+        self.enterContext(qualified_fixture_git())
         fixture = pg.PostgresFactoryTests()
         fixture.setUp()
         store = fixture.runtime_store()

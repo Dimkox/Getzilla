@@ -6,7 +6,7 @@ from hashlib import sha1, sha256
 import os
 from pathlib import Path
 import re
-import shutil
+import stat
 import subprocess
 import tomllib
 from uuid import UUID
@@ -53,20 +53,38 @@ def _claw_profile(profile):
     return root
 
 
+def _trusted_host_git():
+    """Only the fixed, canonical root-owned host executable can inspect Claw source."""
+    if os.name != "posix":
+        raise ContractError("native_target_source_unavailable")
+    executable = Path("/usr/bin/git")
+    try:
+        # Never select an executable through the caller's PATH or repository.
+        if executable.resolve(strict=True) != executable:
+            raise ValueError
+        for parent in executable.parents:
+            info = parent.lstat()
+            if not stat.S_ISDIR(info.st_mode) or info.st_uid != 0 or info.st_mode & 0o022:
+                raise ValueError
+        info = executable.lstat()
+        if (not stat.S_ISREG(info.st_mode) or info.st_uid != 0 or info.st_mode & 0o022
+                or not info.st_mode & 0o111):
+            raise ValueError
+    except (OSError, ValueError, RuntimeError) as exc:
+        raise ContractError("native_target_source_unavailable") from exc
+    return str(executable)
+
+
 def _claw_source_blobs(root, expected_sha, expected_tree):
     if any(not isinstance(value, str) or not HEX40.fullmatch(value) for value in (expected_sha, expected_tree)):
         raise ContractError("native_target_source_identity")
-    executable = shutil.which("git")
-    if executable is None:
-        raise ContractError("native_target_source_unavailable")
+    executable = _trusted_host_git()
     environment = {
         "HOME": str(root), "PATH": os.defpath, "LC_ALL": "C",
         "GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": os.devnull,
         "GIT_NO_REPLACE_OBJECTS": "1", "GIT_NO_LAZY_FETCH": "1",
         "GIT_ALLOW_PROTOCOL": "", "GIT_OPTIONAL_LOCKS": "0", "GIT_TERMINAL_PROMPT": "0",
     }
-    if os.name == "nt" and "SYSTEMROOT" in os.environ:
-        environment["SYSTEMROOT"] = os.environ["SYSTEMROOT"]
 
     def git(*args):
         try:
@@ -81,28 +99,64 @@ def _claw_source_blobs(root, expected_sha, expected_tree):
     def fingerprint():
         return (git("rev-parse", "HEAD").strip(), git("rev-parse", "HEAD^{tree}").strip())
 
+    def object_bytes(kind, oid):
+        if not HEX40.fullmatch(oid):
+            raise ValueError
+        size = int(git("cat-file", "-s", oid))
+        if not 0 < size <= 262144:
+            raise ValueError
+        raw = git("cat-file", kind, oid)
+        if (len(raw) != size or sha1(f"{kind} {size}\0".encode() + raw,
+                                    usedforsecurity=False).hexdigest() != oid):
+            raise ValueError
+        return raw
+
+    trees = {}
+
+    def tree_entries(oid):
+        if oid not in trees:
+            raw = object_bytes("tree", oid)
+            entries = {}
+            offset = 0
+            while offset < len(raw):
+                space = raw.find(b" ", offset)
+                nul = raw.find(b"\0", space + 1)
+                if space < 0 or nul < 0 or nul + 21 > len(raw):
+                    raise ValueError
+                mode, name = raw[offset:space], raw[space + 1:nul]
+                if (mode not in {b"40000", b"100644", b"100755", b"120000", b"160000"}
+                        or not name or name in {b".", b".."} or b"/" in name or name in entries):
+                    raise ValueError
+                entries[name] = (mode, raw[nul + 1:nul + 21].hex())
+                offset = nul + 21
+            trees[oid] = entries
+        return trees[oid]
+
     before = fingerprint()
     if before != (expected_sha.encode("ascii"), expected_tree.encode("ascii")):
         raise ContractError("native_target_source_mismatch")
     facts, documents = {}, {}
     try:
+        headers = object_bytes("commit", expected_sha).split(b"\n\n", 1)[0].splitlines()
+        tree_header = b"tree " + expected_tree.encode("ascii")
+        if not headers or headers[0] != tree_header or sum(line.startswith(b"tree ") for line in headers) != 1:
+            raise ValueError
         for path in _CLAW_SOURCE_FILES:
-            entry = git("ls-tree", expected_sha, "--", path).decode("ascii").strip()
-            metadata, selected = entry.split("\t", 1)
-            mode, kind, object_name = metadata.split()
-            if (selected != path or mode not in {"100644", "100755"} or kind != "blob"
-                    or not HEX40.fullmatch(object_name)):
+            # Follow and hash every raw Git tree on the fixed path. A blob's
+            # own digest alone cannot establish membership under this commit.
+            directory = expected_tree
+            parts = path.encode("ascii").split(b"/")
+            for part in parts[:-1]:
+                mode, directory = tree_entries(directory)[part]
+                if mode != b"40000":
+                    raise ValueError
+            mode, object_name = tree_entries(directory)[parts[-1]]
+            if mode not in {b"100644", b"100755"}:
                 raise ValueError
-            size = int(git("cat-file", "-s", object_name))
-            if not 0 < size <= 262144:
-                raise ValueError
-            body = git("cat-file", "blob", object_name)
-            if (len(body) != size or sha1(f"blob {size}\0".encode() + body,
-                                        usedforsecurity=False).hexdigest() != object_name):
-                raise ValueError
+            body = object_bytes("blob", object_name)
             documents[path] = body.decode("utf-8")
-            facts[path] = {"object_id": object_name, "sha256": sha256(body).hexdigest(), "mode": mode}
-    except (UnicodeError, ValueError) as exc:
+            facts[path] = {"object_id": object_name, "sha256": sha256(body).hexdigest(), "mode": mode.decode("ascii")}
+    except (UnicodeError, ValueError, KeyError) as exc:
         raise ContractError("native_target_source_unavailable") from exc
     if fingerprint() != before:
         raise ContractError("native_target_source_mismatch")
