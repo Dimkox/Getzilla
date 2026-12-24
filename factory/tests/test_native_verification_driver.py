@@ -7,10 +7,9 @@ import sys
 import unittest
 
 from getzilla_factory.contracts import ContractError, canonical_digest
-from getzilla_factory.gz_reviewer_execute import BoundaryProbe
 from getzilla_factory.launcher import anchor_result
 from getzilla_factory.models import Actor
-from getzilla_factory.native_verification import NativeProbeBinding, verify_native_result
+from getzilla_factory.native_verification import NativeBehaviorProbe, NativeProbeBinding, verify_native_result
 from getzilla_factory.semantic_contracts import RequirementRefV1, ValidatorIdentityV1
 from getzilla_factory.service import FactoryService
 from .test_execution_contracts import valid_packet
@@ -47,10 +46,10 @@ class NativeDriverTests(unittest.TestCase):
         self.result = result
         anchor_result(self.repo, result.task_id, result.run_id, head)
         definitions = [
-            ("acceptance_criterion", "AC-001", "answer is 42", "assert answer() == 42"),
-            ("acceptance_criterion", "AC-002", "answer is positive", "assert answer() > 0"),
-            ("invariant", "INV-001", "answer is an integer", "assert isinstance(answer(), int)"),
-            ("forbidden_outcome", "FORBID-001", "answer is never zero", "assert answer() != 0"),
+            ("acceptance_criterion", "AC-001", "answer is 42", "42"),
+            ("acceptance_criterion", "AC-002", "answer is positive", "42"),
+            ("invariant", "INV-001", "answer is an integer", "42"),
+            ("forbidden_outcome", "FORBID-001", "answer is never zero", "42"),
         ]
         requirements = {key: {"id": key, "statement": statement} for _, key, statement, _ in definitions}
         self.state = {
@@ -64,7 +63,7 @@ class NativeDriverTests(unittest.TestCase):
                         "intent_digests": {"node-a": packet.legacy_intent_digest}},
         }
         self.plan = tuple(NativeProbeBinding(RequirementRefV1(kind, key),
-            canonical_digest(requirements[key]), BoundaryProbe(key.replace("-", "_"), "from answer import answer\n" + code))
+            canonical_digest(requirements[key]), NativeBehaviorProbe(key.replace("-", "_"), "answer", "answer", "[]", code))
             for kind, key, _, code in definitions)
         self.coordinator = CoordinatorStore(dict(packet=packet, manifest=manifest, snapshot=snapshot,
             result=result, terminal_proposal=terminal, artifact_proposals=artifacts, artifact_attestations=attestations))
@@ -110,6 +109,6 @@ class NativeDriverTests(unittest.TestCase):
         self.assertIsNone(self.coordinator.published)
 
     def test_green_writer_but_broken_holdout_requires_repair(self):
-        broken = replace(self.plan[0], probe=BoundaryProbe("expected_43", "from answer import answer\nassert answer() == 43"))
+        broken = replace(self.plan[0], probe=NativeBehaviorProbe("expected_43", "answer", "answer", "[]", "43"))
         verdict = self.verify((broken, *self.plan[1:]))
         self.assertEqual(verdict.decision, "repair")

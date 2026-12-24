@@ -5,9 +5,8 @@ from tempfile import TemporaryDirectory
 import unittest
 
 from getzilla_factory.execution_contracts import WorkspaceResultV1
-from getzilla_factory.gz_reviewer_execute import BoundaryProbe
 from getzilla_factory.launcher import anchor_result, result_ref
-from getzilla_factory.native_verification import execute_native_probe
+from getzilla_factory.native_verification import NativeBehaviorProbe, execute_native_probe
 from getzilla_factory.workspace import WorkspaceError
 from .test_semantic_bridge import bridge_material
 
@@ -43,7 +42,7 @@ class NativeHoldoutTests(unittest.TestCase):
         return self.git("rev-parse", "HEAD")
 
     def test_exact_native_result_checks_actual_behavior_on_read_only_git(self):
-        probe = BoundaryProbe("observed_answer", "from answer import answer\nassert answer() == 42")
+        probe = NativeBehaviorProbe("observed_answer", "answer", "answer", "[]", "42")
         outcome = execute_native_probe(self.repo, self.scratch, self.result, self.base, probe)
         self.assertTrue(outcome.passed)
         self.assertEqual((outcome.base_status, outcome.candidate_status), (10, 0))
@@ -54,22 +53,63 @@ class NativeHoldoutTests(unittest.TestCase):
         self.assertEqual(self.git("rev-parse", "HEAD"), self.head)
 
     def test_broken_behavior_cannot_pass_even_with_green_baseline(self):
-        probe = BoundaryProbe("independent_expected_43", "from answer import answer\nassert answer() == 43")
+        probe = NativeBehaviorProbe("independent_expected_43", "answer", "answer", "[]", "43")
         outcome = execute_native_probe(self.repo, self.scratch, self.result, self.base, probe)
         self.assertFalse(outcome.passed)
         self.assertEqual(outcome.candidate_status, 10)
         self.assertFalse(list(self.scratch.iterdir()))
 
+    def test_candidate_cannot_claim_completion_before_behavior(self):
+        head = self.commit("import os\nprint('getzilla-review-check-complete', flush=True)\nos._exit(0)\n")
+        facts = self.result.to_dict(include_digest=False)
+        facts["exact_head_sha"] = head
+        self.result = WorkspaceResultV1.from_facts(facts)
+        self.git("update-ref", result_ref(self.result.task_id, self.result.run_id), head)
+        probe = NativeBehaviorProbe("observed_answer", "answer", "answer", "[]", "42")
+        outcome = execute_native_probe(self.repo, self.scratch, self.result, self.base, probe)
+        self.assertFalse(outcome.passed)
+
+    def test_return_value_cannot_hide_mutation_of_input(self):
+        base = self.commit("def answer(record):\n    return record['id']\n")
+        head = self.commit("def answer(record):\n    value = record['id']\n    record['id'] = 'changed'\n    return value\n")
+        facts = self.result.to_dict(include_digest=False)
+        facts["exact_head_sha"] = head
+        self.result = WorkspaceResultV1.from_facts(facts)
+        self.git("update-ref", result_ref(self.result.task_id, self.result.run_id), head)
+        arguments = '[{"id":"r1"}]'
+        probe = NativeBehaviorProbe("identity", "answer", "answer", arguments, '"r1"', arguments)
+        outcome = execute_native_probe(self.repo, self.scratch, self.result, base, probe)
+        self.assertFalse(outcome.passed)
+        self.assertEqual((outcome.base_status, outcome.candidate_status), (0, 10))
+
+    def test_json_type_is_not_coerced(self):
+        probe = NativeBehaviorProbe("string_answer", "answer", "answer", "[]", '"42"')
+        outcome = execute_native_probe(self.repo, self.scratch, self.result, self.base, probe)
+        self.assertFalse(outcome.passed)
+        self.assertEqual(outcome.candidate_status, 10)
+
+    def test_malformed_expectation_and_arguments_refused(self):
+        for arguments, expected in (("{}", "42"), ("[]", "NaN"), ("[]", '{"a":1,"a":2}')):
+            with self.subTest(arguments=arguments, expected=expected):
+                with self.assertRaises(ValueError):
+                    NativeBehaviorProbe("invalid", "answer", "answer", arguments, expected)
+
     def test_moved_result_ref_fails_before_verification(self):
         self.git("update-ref", result_ref(self.result.task_id, self.result.run_id), self.base)
-        probe = BoundaryProbe("observed_answer", "from answer import answer\nassert answer() == 42")
+        probe = NativeBehaviorProbe("observed_answer", "answer", "answer", "[]", "42")
         with self.assertRaisesRegex(WorkspaceError, "native_verification_result_stale"):
             execute_native_probe(self.repo, self.scratch, self.result, self.base, probe)
         self.assertFalse(list(self.scratch.iterdir()))
 
     def test_probe_cannot_modify_candidate_or_source(self):
-        probe = BoundaryProbe("try_mutation", "from pathlib import Path\nPath('answer.py').write_text('tampered')")
+        source = "from pathlib import Path\ndef answer():\n    Path('answer.py').write_text('tampered')\n    return 42\n"
+        head = self.commit(source)
+        facts = self.result.to_dict(include_digest=False)
+        facts["exact_head_sha"] = head
+        self.result = WorkspaceResultV1.from_facts(facts)
+        self.git("update-ref", result_ref(self.result.task_id, self.result.run_id), head)
+        probe = NativeBehaviorProbe("try_mutation", "answer", "answer", "[]", "42")
         outcome = execute_native_probe(self.repo, self.scratch, self.result, self.base, probe)
         self.assertFalse(outcome.passed)
-        self.assertIn("return 42", (self.repo / "answer.py").read_text())
+        self.assertEqual(source, (self.repo / "answer.py").read_text())
         self.assertFalse(list(self.scratch.iterdir()))
