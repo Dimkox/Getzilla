@@ -1832,3 +1832,5 @@
 2026-12-24T17:42:02Z t09_branch 0 PR#1198 25a4ebfa PG23/23 local Git; stacked draft
 2026-12-24T17:52:31Z fix 0 PR#1195 2e579254 installed1893/1893 skips278 qualified; PG9/9
 2026-12-24T17:52:31Z review 0 PR#1195 2e57925408ade2ddb50e3082a492e7691235b0b4
+2026-12-24T17:55:18Z t09_branch 0 PR#1198 7043901f PG23/23 qualified inventory
+2026-12-24T17:55:18Z t09_ci 0 PR#1199 66cf93f2 actual exact read-only CI/threads PASS
