@@ -1934,3 +1934,7 @@
 2026-12-24T20:32:52Z stage 0 47ff6801 T13 read-only data recovery plan
 2026-12-24T20:36:21Z review 0 PR#1197 3950a8db14b7cfb0200b95d79b80417ae7ea4303
 2026-12-24T20:36:21Z stage 0 d052e2d2 T09 disabled host composer PG+141; no live writes
+2026-12-24T20:43:15Z stage 0 7e0f3c4c T11 exact immutable release source qualifier; inactive
+2026-12-24T20:43:15Z stage 0 9bac27b0 T09 exact persisted verifier-result host selector
+2026-12-24T20:43:15Z stage 0 06c68942 T10 corrected integration stack; relative FIT only
+2026-12-24T20:43:15Z stage 0 ad8cb190 T14 actual PG/outbox/publisher census gaps
