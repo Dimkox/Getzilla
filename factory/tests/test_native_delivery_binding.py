@@ -194,6 +194,58 @@ class NativeDeliverySourcePostgresTests(VerificationRunnerPostgresTests):
                 self.assertEqual(remote.effects, [])
                 self.assertEqual(fixture.service.get_semantic_verdict(result.task_id, verdict.subject_digest,
                     actor=fixture.coordinator_actor)['verdict'], verdict.to_dict())
+                # The actual original repair verdict can be handed to the
+                # existing T08 broker, but cannot create a child without a
+                # separately observed exact candidate-head M0 authorization.
+                from factory.tests.test_postgres_integration import REPAIR_CHILD_BROKER
+                from getzilla_factory.repair_child_broker import FactoryRepairChildBroker
+                from getzilla_factory.semantic_repair import RepairChildProposalV1
+                from getzilla_factory.store import StoreError
+
+                repair_actor = Actor('repair-coordinator', 'operator', frozenset({'semantic:repair'}),
+                                     frozenset({admitted.repository_id}))
+                broker_actor = replace(REPAIR_CHILD_BROKER, repositories=frozenset({admitted.repository_id}))
+                with self.assertRaisesRegex(DeliveryError, 'native_delivery_disabled'):
+                    host.repair_accepted(fixture.service, result.task_id, verdict, delivery_actor, repair_actor)
+                with self.assertRaisesRegex(DeliveryError, 'native_repair_broker_unavailable'):
+                    host.repair_accepted(fixture.service, result.task_id, verdict, delivery_actor, repair_actor,
+                                         enabled=True)
+                broker = FactoryRepairChildBroker(fixture.service, actor=broker_actor,
+                                                   prepare=self.store.prepare_repair_child_intake)
+                with patch.object(fixture.service, 'repair_child_broker', broker):
+                    # An altered verdict cannot plan a directive, and replay of
+                    # the actual one cannot reserve a duplicate repair child.
+                    with self.assertRaisesRegex(DeliveryError, 'native_delivery_accepted_candidate_unavailable'):
+                        host.repair_accepted(fixture.service, result.task_id, replace(verdict, subject_digest='f'*64),
+                                             delivery_actor, repair_actor, enabled=True)
+                    for _ in range(2):
+                        with self.assertRaisesRegex(StoreError, 'repair child authority unavailable'):
+                            host.repair_accepted(fixture.service, result.task_id, verdict, delivery_actor,
+                                                 repair_actor, enabled=True)
+                with psycopg.connect(DATABASE_URL) as connection:
+                    rows = connection.execute(
+                        "SELECT body FROM factory.semantic_child_proposals WHERE subject_digest=%s",
+                        (verdict.subject_digest,)).fetchall()
+                    self.assertEqual(len(rows), 1)
+                    proposal = RepairChildProposalV1.from_dict(rows[0][0])
+                    self.assertEqual((proposal.parent_task_id, proposal.parent_run_id, proposal.parent_fence,
+                                      proposal.parent_workspace_result_digest, proposal.parent_exact_head_sha),
+                                     (result.task_id, result.run_id, execution.lease.fence,
+                                      result.workspace_result_digest, candidate))
+                    packet_limits = self.store.workspace_result(result.task_id, result.workspace_result_digest)['packet'].limits
+                    for field in ('max_cost_usd_micros', 'max_token_units', 'max_output_bytes', 'max_events'):
+                        self.assertLessEqual(getattr(proposal, field), getattr(packet_limits, field))
+                    self.assertLessEqual(proposal.deadline_at, self.store.get_task(result.task_id).deadline_at)
+                    self.assertEqual(connection.execute(
+                        "SELECT count(*) FROM factory.tasks WHERE source_id=%s", (proposal.digest,)).fetchone()[0], 0)
+                    self.assertEqual(connection.execute(
+                        "SELECT count(*) FROM factory.semantic_child_task_bindings WHERE child_proposal_digest=%s",
+                        (proposal.digest,)).fetchone()[0], 0)
+                    self.assertEqual(connection.execute(
+                        "SELECT count(*) FROM factory.m0_authority_observations WHERE exact_head_sha=%s",
+                        (candidate,)).fetchone()[0], 0)
+                self.assertEqual(remote.calls, [])
+                self.assertEqual(remote.effects, [])
                 with self.store._transaction() as cursor:
                     cursor.execute("SELECT count(*) FROM factory.command_results WHERE action LIKE 'github.delivery.%'")
                     self.assertEqual(cursor.fetchone()[0], 0)

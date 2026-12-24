@@ -13,25 +13,31 @@ class NativeDeliveryHost:
         if not self.root.is_dir():
             raise ValueError("native delivery repository root must be a directory")
 
-    def _checked_host(self, service, transport, stage, enabled, reconcile_only):
+    def _checked_native(self, service, enabled):
         from getzilla.workflow_factory_port import NativeWorkflowPort
         from getzilla_factory.github_delivery import DeliveryError
-        from getzilla_factory.github_delivery_transport import GhBranchTransport
         from getzilla_factory.service import FactoryService
         from getzilla_factory.store import PostgresFactoryStore
         from getzilla_factory.workflow import NativeWorkflowBoundary
 
         if enabled is not True:
             raise DeliveryError('native_delivery_disabled')
-        if (type(reconcile_only) is not bool or stage not in ('branch', 'draft')
-                or type(service) is not FactoryService or type(service.store) is not PostgresFactoryStore
-                or type(transport) is not GhBranchTransport
-                or transport.repository_root != self.root):
+        if type(service) is not FactoryService or type(service.store) is not PostgresFactoryStore:
             raise DeliveryError('native_delivery_host_binding')
         boundary = service.store.workflow_boundary
         if (type(boundary) is not NativeWorkflowBoundary or boundary.root != self.root
                 or type(boundary.native_port) is not NativeWorkflowPort
-                or boundary.native_port.root != self.root or not boundary.product_root
+                or boundary.native_port.root != self.root or not boundary.product_root):
+            raise DeliveryError('native_delivery_host_binding')
+        return boundary
+
+    def _checked_host(self, service, transport, stage, enabled, reconcile_only):
+        from getzilla_factory.github_delivery import DeliveryError
+        from getzilla_factory.github_delivery_transport import GhBranchTransport
+
+        boundary = self._checked_native(service, enabled)
+        if (type(reconcile_only) is not bool or stage not in ('branch', 'draft')
+                or type(transport) is not GhBranchTransport or transport.repository_root != self.root
                 or boundary.repository_id != transport.repository_id):
             raise DeliveryError('native_delivery_host_binding')
         return boundary
@@ -70,18 +76,24 @@ class NativeDeliveryHost:
         It re-reads the existing accepted material, then runs the exact grant
         checks of deliver_verified. No job is scheduled or enabled by default.
         """
+        boundary = self._checked_host(service, transport, stage, enabled, reconcile_only)
+        result, _, _ = self._select_persisted(service, task_id, verdict, actor, boundary, 'pass')
+        return self.deliver_verified(service, result, verdict.subject_digest, actor, transport, stage,
+                                     enabled=True, reconcile_only=reconcile_only)
+
+    @staticmethod
+    def _select_persisted(service, task_id, verdict, actor, boundary, decision):
         from uuid import UUID
 
         from getzilla_factory.github_delivery import DeliveryError
         from getzilla_factory.models import Actor
         from getzilla_factory.semantic_contracts import SemanticVerdictV1
 
-        boundary = self._checked_host(service, transport, stage, enabled, reconcile_only)
         try:
             if (type(task_id) is not str or str(UUID(task_id)) != task_id
                     or type(verdict) is not SemanticVerdictV1
                     or SemanticVerdictV1.from_dict(verdict.to_dict()) != verdict
-                    or verdict.decision != 'pass'
+                    or verdict.decision != decision
                     or type(actor) is not Actor or actor.kind != 'operator'
                     or not {'task:read', 'semantic:read'} <= actor.scopes
                     or boundary.repository_id not in actor.repositories):
@@ -108,8 +120,7 @@ class NativeDeliveryHost:
                 raise ValueError('selected result mismatch')
         except (OSError, RuntimeError, ValueError, TypeError, KeyError, AttributeError) as exc:
             raise DeliveryError('native_delivery_accepted_candidate_unavailable') from exc
-        return self.deliver_verified(service, result, verdict.subject_digest, actor, transport, stage,
-                                     enabled=True, reconcile_only=reconcile_only)
+        return result, record, current
 
     def verify_and_deliver(self, service, result, scratch, plan_path, plan_digest, *,
                            coordinator_actor, validator_actor, adjudicator_actor, delivery_actor,
@@ -140,3 +151,52 @@ class NativeDeliveryHost:
             return verdict, None
         return verdict, self.deliver_accepted(service, result.task_id, verdict, delivery_actor, transport, stage,
                                               enabled=True, reconcile_only=reconcile_only)
+
+
+    def repair_accepted(self, service, task_id, verdict, read_actor, repair_actor, *, enabled=False):
+        """First repair from the independently persisted T07 verdict; no delivery.
+
+        The trusted host must already compose the reserved repair broker and
+        existing semantic:repair operator. The broker reads a fresh exact-head
+        M0 observation; missing authority is a refusal, never created here.
+        This method does not claim or execute a child as a native workflow node.
+        """
+        from getzilla_factory.contracts import canonical_digest
+        from getzilla_factory.github_delivery import DeliveryError
+        from getzilla_factory.models import Actor
+        from getzilla_factory.repair_child_broker import FactoryRepairChildBroker
+        from getzilla_factory.semantic_repair import SemanticRepairRequestV1
+
+        boundary = self._checked_native(service, enabled)
+        broker = service.repair_child_broker
+        if (type(read_actor) is not Actor or type(repair_actor) is not Actor
+                or repair_actor.kind != 'operator' or repair_actor.actor_id == read_actor.actor_id
+                or repair_actor.scopes != frozenset({'semantic:repair'})
+                or repair_actor.repositories != frozenset({boundary.repository_id})):
+            raise DeliveryError('native_repair_role_binding')
+        if (type(broker) is not FactoryRepairChildBroker or broker.service is not service
+                or broker.prepare != service.store.prepare_repair_child_intake
+                or broker.actor.repositories != frozenset({boundary.repository_id})):
+            raise DeliveryError('native_repair_broker_unavailable')
+        result, record, current = self._select_persisted(service, task_id, verdict, read_actor, boundary, 'repair')
+        subject = record.subject
+        # The fresh context is an identity of the actual persisted independent
+        # evidence, specification and parent binding, not caller/model text.
+        context_digest = canonical_digest({
+            'contract': 'factory.native.first-repair-context/v1',
+            'subject': subject.to_dict(), 'binding': record.binding.to_dict(),
+            'validation_inputs': record.validation_inputs.to_dict(), 'verdict': verdict.to_dict(),
+            'evidence_set_digest': current['evidence_set_digest'],
+        })
+        request = SemanticRepairRequestV1.from_dict({
+            'schema_version': 1, 'subject_digest': subject.digest, 'verdict_digest': verdict.digest,
+            'requested_cycle': 1, 'previous_child_proposal_digest': None,
+            'writer_id': subject.original_writer_id, 'context_digest': context_digest,
+            'expected_workspace_result_digest': result.workspace_result_digest, 'expected_fence': record.binding.fence,
+            'expected_head_sha': subject.exact_head_sha, 'expected_base_sha': subject.exact_base_sha,
+            'expected_architecture_digest': subject.architecture_digest, 'expected_authority_digest': subject.authority_digest,
+            'expected_diff_digest': subject.diff_digest, 'expected_risk_level': subject.risk_level,
+        })
+        return service.request_semantic_repair(task_id, request, actor=repair_actor,
+            idempotency_key=canonical_digest({'contract': 'factory.native.first-repair/v1',
+                                              'task_id': task_id, 'request': request.to_dict()}))
