@@ -69,6 +69,7 @@ from .semantic_contracts import (
     ValidatorIdentityV1,
 )
 from .semantic_repair import (
+    RepairChildProposalV1,
     RepairChildTaskBindingV1,
     RepairLifecycleResult,
     SemanticRepairRequestV1,
@@ -2230,6 +2231,122 @@ class PostgresFactoryStore:
         if intake.source_type == 'api' and is_root_workflow_source(intake.source_id):
             raise WorkflowRejected('root-workflow-publication-required')
         return self._intake_transaction(intake, actor, correlation_id=correlation_id)
+
+    def prepare_repair_child_intake(
+        self, proposal: RepairChildProposalV1, packet: TaskPacketV1, now: datetime,
+    ) -> dict:
+        """Read frozen parent handoff lineage and a fresh exact-head M0 observation.
+
+        The repair binding contract preserves parent architecture/governance evidence
+        except for the head pin. It is not a new verification claim; T07 re-verifies
+        the produced child. This method cannot mint an observation or alter lineage.
+        """
+        from datetime import timedelta
+
+        if (not isinstance(proposal, RepairChildProposalV1)
+                or not isinstance(packet, TaskPacketV1)
+                or packet.task_id != proposal.parent_task_id
+                or packet.run_id != proposal.parent_run_id
+                or packet.fence != proposal.parent_fence
+                or packet.packet_digest != proposal.parent_task_packet_digest
+                or now.utcoffset() is None):
+            raise StoreError("repair child parent mismatch")
+        authority = packet.authority
+        with self._transaction() as cursor:
+            cursor.execute(
+                """SELECT i.body, o.issuer, o.check_name
+                   FROM factory.tasks t JOIN factory.accepted_intents i ON i.intent_id=t.intent_id
+                   JOIN factory.m0_authority_observations o
+                     ON o.observed_at=(i.body#>>'{m0_authority,observed_at}')::timestamptz
+                     AND o.check_name=i.body#>>'{m0_authority,check_name}'
+                     AND o.exact_head_sha=(i.body#>>'{m0_authority,exact_head_sha}')::char(40)
+                     AND o.repository_id=i.repository_id AND o.policy_digest=i.policy_digest
+                   WHERE t.task_id=%s AND t.repository_id=%s AND i.repository_id=t.repository_id
+                     AND i.intent_digest=%s AND o.revoked_at IS NULL""",
+                (proposal.parent_task_id, packet.repository_id, packet.legacy_intent_digest),
+            )
+            parent = cursor.fetchone()
+            if parent is None:
+                raise StoreError("repair child parent unavailable")
+            body, issuer, check_name = parent
+            cursor.execute(
+                """SELECT observed_at,check_name,trim(exact_head_sha)
+                   FROM factory.m0_authority_observations
+                   WHERE repository_id=%s AND policy_digest=%s AND exact_head_sha=%s
+                     AND issuer=%s AND check_name=%s
+                     AND observed_at BETWEEN %s AND %s AND revoked_at IS NULL
+                     AND factory.m0_observation_valid(observed_at,check_name,exact_head_sha,
+                                                     repository_id,policy_digest) IS TRUE
+                   ORDER BY observed_at DESC LIMIT 1""",
+                (packet.repository_id, authority.policy_digest, proposal.parent_exact_head_sha,
+                 issuer, check_name, now - timedelta(seconds=300), now),
+            )
+            observation = cursor.fetchone()
+        if observation is None:
+            raise StoreError("repair child authority unavailable")
+        if (body["route_id"] != authority.route_id or body["change_id"] != authority.change_id
+                or body["spec_digest"] != authority.spec_digest
+                or body["policy_digest"] != authority.policy_digest
+                or tuple(body["acceptance_ids"]) != packet.acceptance_ids
+                or body["exact_base_sha"] != proposal.exact_base_sha
+                or body["architecture"]["architecture_digest"] != authority.architecture_digest
+                or body["governance"]["governance_digest"] != authority.governance_digest):
+            raise StoreError("repair child parent mismatch")
+        caps = {
+            "max_cost_usd_micros": proposal.max_cost_usd_micros,
+            "max_token_units": proposal.max_token_units,
+            "max_output_bytes": proposal.max_output_bytes,
+            "max_events": proposal.max_events,
+            "infrastructure_retries": proposal.infrastructure_retries_remaining,
+            "semantic_repairs": proposal.budget_remaining_units,
+            "wall_seconds": int((proposal.deadline_at - now).total_seconds()) - 120,
+        }
+        if caps["wall_seconds"] <= 0:
+            raise StoreError("repair child deadline unavailable")
+        body.pop("intent_digest")
+        body.pop("idempotency_key")
+        body["architecture"]["exact_head_sha"] = proposal.parent_exact_head_sha
+        body["governance"]["exact_head_sha"] = proposal.parent_exact_head_sha
+        body.update(request_id=proposal.digest, source_type="api", source_id=proposal.digest,
+                    source_digest=proposal.digest,
+                    m0_authority={"observed_at": observation[0].isoformat(),
+                                  "check_name": observation[1], "exact_head_sha": observation[2]},
+                    limits={key: min(value, getattr(packet.limits, key), caps[key])
+                            for key, value in body["limits"].items()})
+        return body
+
+    def repair_child_binding(self, proposal: RepairChildProposalV1, *, repository_id: str):
+        """Observe an existing repair-child intake; never reserve or create another task."""
+        if not isinstance(proposal, RepairChildProposalV1) or proposal != RepairChildProposalV1.from_dict(
+                proposal.to_dict()):
+            raise StoreError("repair child proposal is invalid")
+        with self._transaction() as cursor:
+            cursor.execute("SELECT repository_id FROM factory.tasks WHERE task_id=%s", (proposal.parent_task_id,))
+            parent = cursor.fetchone()
+            if parent is None or parent[0] != repository_id:
+                raise StoreError("repair child repository mismatch")
+            cursor.execute(
+                """SELECT t.task_id::text,trim(i.intent_digest),trim(i.source_digest),
+                         t.intake_actor_kind,t.intake_actor_id,i.body->'governance'->>'exact_head_sha'
+                   FROM factory.tasks t JOIN factory.accepted_intents i ON i.intent_id=t.intent_id
+                   WHERE t.repository_id=%s AND i.repository_id=t.repository_id
+                     AND i.source_type='api' AND i.source_id=%s
+                   ORDER BY t.task_id LIMIT 2""",
+                (repository_id, proposal.digest),
+            )
+            rows = cursor.fetchall()
+        if not rows:
+            return None
+        if len(rows) != 1:
+            raise StoreError("repair child intake ambiguous")
+        task_id, intent_digest, source_digest, kind, actor_id, head = rows[0]
+        if (source_digest != proposal.digest or kind != "repair_broker"
+                or actor_id != "semantic-repair-child-broker" or head != proposal.parent_exact_head_sha):
+            raise StoreError("repair child intake proof mismatch")
+        return RepairChildTaskBindingV1.from_dict({
+            "schema_version": 1, "child_proposal_digest": proposal.digest,
+            "child_task_id": task_id, "child_intent_digest": intent_digest,
+        })
 
     def _intake_transaction(self, intake, actor, *, correlation_id, shared_cursor=None) -> IntakeResult:
         with self._transaction() if shared_cursor is None else nullcontext(shared_cursor) as cursor:
