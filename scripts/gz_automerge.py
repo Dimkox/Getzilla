@@ -223,78 +223,15 @@ def verdicts() -> dict[int, dict]:
     return found
 
 
-def native_codex_review_time(number: int, sha: str) -> datetime | None:
-    """Independent review from the already installed GitHub Codex App, not user text."""
-    # Pin identity by both the authenticated GitHub App and its immutable bot ID.
-    candidates = []
-    for page in range(1, 20):
-        rows = gh_api(f"repos/{GITHUB}/issues/{number}/comments?per_page=100&page={page}")
-        if not isinstance(rows, list) or len(rows) > 100:
-            return None
-        for row in rows:
-            if not isinstance(row, dict):
-                return None
-            user, app = row.get("user"), row.get("performed_via_github_app")
-            if (not isinstance(user, dict) or not isinstance(app, dict)
-                    or user.get("id") != 199175422 or user.get("type") != "Bot"
-                    or user.get("login") != "chatgpt-codex-connector[bot]"
-                    or app.get("id") != 1144995 or app.get("slug") != "chatgpt-codex-connector"):
-                continue
-            body = row.get("body")
-            if isinstance(body, str) and body.startswith("<!-- codex-pull-request-review-summary -->"):
-                candidates.append(row)
-        if len(rows) < 100:
-            break
-    else:
-        return None
-    if len(candidates) != 1:
-        return None
-    row = candidates[0]
-    body = row["body"]
-    if len(body) > 65536:
-        return None
-    markers = re.findall(r"^<!-- codex-review-state:v1 (.+) -->$", body, re.MULTILINE)
-    if len(markers) != 1:
-        return None
-
-    def unique_pairs(pairs):
-        result = dict(pairs)
-        if len(result) != len(pairs):
-            raise ValueError("duplicate review state")
-        return result
-
-    try:
-        evidence = json.loads(markers[0], object_pairs_hook=unique_pairs)
-        if not isinstance(evidence, dict) or set(evidence) != {"code_review", "security_review"}:
-            return None
-        for review in evidence.values():
-            if (not isinstance(review, dict) or review.get("commit_sha") != sha
-                    or review.get("status") != "completed"
-                    or review.get("has_any_findings") is not False
-                    or review.get("has_unresolved_findings") is not False):
-                return None
-        observed = datetime.fromisoformat(row["updated_at"])
-        return observed if observed.utcoffset() is not None else None
-    except (ValueError, KeyError, TypeError, RecursionError):
-        return None
-
-
 def owner_confirmed(number: int, sha: str, review_created: str) -> bool:
     owner = os.environ.get(OWNER_ACCOUNT_ENV, "").strip()
     reviewer = os.environ.get(REVIEWER_ACCOUNT_ENV, "").strip()
-    if not owner or not reviewer:
+    if not owner or not reviewer or owner == reviewer:
         return False
     try:
         earliest = datetime.fromisoformat(review_created)
         if earliest.utcoffset() is None:
             return False
-        if owner == reviewer:
-            # Shared Jira identities are insufficient. An independent native
-            # CODE+SECURITY review must be complete before the exact owner reply.
-            independent = native_codex_review_time(number, sha)
-            if independent is None:
-                return False
-            earliest = max(earliest, independent)
     except (ValueError, TypeError):
         return False
     for comment in comments(JIRA_COMMENT_ISSUE):

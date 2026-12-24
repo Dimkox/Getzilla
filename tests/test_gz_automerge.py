@@ -209,37 +209,15 @@ class AutoMergeTest(unittest.TestCase):
                 "body": "<!-- codex-pull-request-review-summary -->\n<!-- codex-review-state:v1 "
                         + json.dumps(state) + " -->"}
 
-    def test_same_jira_account_can_only_use_separate_native_bot_and_owner_confirmation(self):
+    def test_same_jira_account_rejected_even_with_clean_native_reviews(self):
         self.api.confirmations = [comment(
             f"Подтверждаю слияние PR #1 на `{SHA}`.", REVIEWER, "2026-12-10T12:01:00+00:00")]
-        self.api.reviews = [comment(f"Ревью Codex, #1 на `{SHA}` — одобрено")]
         self.api.native_reviews = [self.native_review()]
         with patch.dict(os.environ, {"GZ_AUTOMERGE_OWNER_ACCOUNT_ID": REVIEWER}):
-            self.assertIn("сухой прогон слияние разрешено", self.main("--dry-run", "--pr", "1"))
-            for changed in (self.native_review(("code_review", "commit_sha", OTHER)),
-                            self.native_review(("security_review", "status", "pending")),
-                            self.native_review(("security_review", "has_any_findings", True))):
-                self.api.native_reviews = [changed]
-                self.assert_refused("условие требует подтверждения владельца")
-            spoof = self.native_review()
-            spoof["user"]["id"] = 1
-            wrong_app = self.native_review()
-            wrong_app["performed_via_github_app"]["id"] = 1
-            malformed = self.native_review()
-            malformed["body"] += "\n<!-- codex-review-state:v1 {} -->"
-            for rows in ([spoof], [wrong_app], [malformed], [self.native_review(), self.native_review()]):
-                self.api.native_reviews = rows
-                self.assert_refused("условие требует подтверждения владельца")
-            self.api.native_reviews = [self.native_review()]
-            self.api.runs = [run("linux", 1, conclusion="failure"), run("windows", 2)]
-            self.assert_refused("linux=failure")
-            self.api.runs = [run("linux", 1), run("windows", 2)]
-            self.api.thread_pages = {None: threads(resolved=(False,))}
-            self.assert_refused("проверка веток обсуждения")
-            self.api.thread_pages = {None: threads()}
-            self.api.confirmations = [comment(
-                f"Подтверждаю слияние PR #1 на `{SHA}`.", REVIEWER, "2026-12-10T12:00:10+00:00")]
-            self.assert_refused("условие требует подтверждения владельца")
+            for reviewer in ("Codex", "Grok", "Claude"):
+                with self.subTest(reviewer=reviewer):
+                    self.api.reviews = [comment(f"Ревью {reviewer}, #1 на `{SHA}` — одобрено")]
+                    self.assert_refused("условие требует подтверждения владельца")
 
     def test_grok_approval_requires_exact_later_owner_confirmation(self):
         self.api.confirmations = []
