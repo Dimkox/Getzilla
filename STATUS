@@ -1870,3 +1870,5 @@
 2026-12-24T19:09:33Z review 0 PR#1207 cc83c5aaf1bc7faeccd908fc8d3b462fcb4117ec
 2026-12-24T19:15:24Z t09_pg 0 PR#1206 09da0962 actual PG17.12 GREEN34 no skip
 2026-12-24T19:15:24Z t11_readback 0 PR#1208 5c66b36f draft exact FIT red; independent review required
+2026-12-24T19:16:53Z t14_target 0 PR#1209 ecde8394 GREEN33; FIT pass; live not proven
+2026-12-24T19:16:53Z review 0 PR#1209 ecde83945f812f632e096d8aebf9f566bd6bdb09
