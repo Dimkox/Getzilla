@@ -1,10 +1,12 @@
 """The opt-in Linux boundary for a Factory writer and its checks."""
 
+import configparser
 import csv
 from dataclasses import dataclass
 from hashlib import sha256
 from itertools import combinations
 from pathlib import Path, PurePosixPath
+import re
 import stat
 import sys
 from typing import Protocol
@@ -14,6 +16,25 @@ def _excluded(name: str) -> bool:
     lowered = name.casefold()
     return (lowered == "__pycache__" or lowered == "pip" or lowered.startswith("pip-")
             or lowered.startswith(("getzilla_", "getzilla-")))
+
+
+def _registered_console_script(info: Path, path: PurePosixPath) -> bool:
+    # pip RECORD includes platform-installed console scripts, not dependencies
+    # to mount. Only the canonical venv/bin form and exact entry point qualify.
+    if (len(path.parts) != 5 or path.parts[:4] != ("..", "..", "..", "bin")
+            or not re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9_.-]*", path.name)):
+        return False
+    metadata = info / "entry_points.txt"
+    if metadata.is_symlink() or not metadata.is_file():
+        return False
+    parser = configparser.ConfigParser(interpolation=None)
+    parser.optionxform = str
+    try:
+        with metadata.open(encoding="utf-8") as stream:
+            parser.read_file(stream)
+    except (OSError, UnicodeError, configparser.Error):
+        return False
+    return parser.has_option("console_scripts", path.name)
 
 
 def dependency_entries(root: Path) -> tuple[Path, ...]:
@@ -30,11 +51,12 @@ def dependency_entries(root: Path) -> tuple[Path, ...]:
                 if len(row) != 3 or not row[0]:
                     raise ValueError("checker_dependency_record_invalid")
                 path = PurePosixPath(row[0])
-                if path.is_absolute():
+                if path.is_absolute() or path.as_posix() != row[0]:
                     raise ValueError("checker_dependency_record_invalid")
-                # Wheel entry-point scripts outside site-packages never enter the checker.
                 if ".." in path.parts:
-                    continue
+                    if not _registered_console_script(info, path):
+                        raise ValueError("checker_dependency_record_invalid")
+                    continue  # registered scripts are never mounted or executed
                 if not path.parts:
                     raise ValueError("checker_dependency_record_invalid")
                 if _excluded(path.parts[0]):
@@ -63,7 +85,6 @@ def dependency_entries(root: Path) -> tuple[Path, ...]:
 def release_dependency_mounts(prefix: Path | None = None):
     """Use only the immutable, root-owned Factory release, never an arbitrary venv."""
     import hashlib
-    import re
     import stat
     import sys
 

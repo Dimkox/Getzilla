@@ -57,3 +57,17 @@ class CheckerDependencyTests(unittest.TestCase):
             csv.writer(stream).writerow(("sitecustomize/__init__.py", "", ""))
         with self.assertRaises(ValueError):
             dependency_entries(self.root)
+
+    def test_outside_record_is_refused_except_registered_console_entrypoint(self):
+        info = self.root / "httpx-0.28.1.dist-info"
+        record = info / "RECORD"
+        original = record.read_text()
+        for path in ("../outside.py", "../../../bin/unregistered", "../../../lib/escape.py"):
+            with self.subTest(path=path):
+                record.write_text(original + path + ",,\n")
+                with self.assertRaises(ValueError):
+                    dependency_entries(self.root)
+        (info / "entry_points.txt").write_text("[console_scripts]\nhttpx = httpx:main\n")
+        record.write_text(original + "httpx-0.28.1.dist-info/entry_points.txt,,\n../../../bin/httpx,,\n")
+        self.assertEqual(["httpx", "httpx-0.28.1.dist-info"],
+                         [p.name for p in dependency_entries(self.root)])
