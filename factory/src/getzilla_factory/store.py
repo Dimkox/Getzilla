@@ -3385,6 +3385,26 @@ class PostgresFactoryStore:
             except (KeyError, TypeError) as exc:
                 raise StoreError("accepted intent cannot build an execution packet") from exc
 
+    def repair_execution_parent(self, grant: LeaseGrant) -> dict[str, object] | None:
+        """Observe the immutable exact parent behind one current bound repair writer."""
+        with self._transaction() as cursor:
+            self._lock_grant(cursor, grant)
+            cursor.execute(
+                "SELECT intake_actor_kind FROM factory.tasks WHERE task_id=%s", (grant.task_id,),
+            )
+            if cursor.fetchone()[0] != "repair_broker":
+                return None
+            cursor.execute(
+                "SELECT factory.semantic_repair_execution_parent(%s,%s,%s,%s,%s)",
+                (grant.task_id, grant.run_id, grant.owner, grant.fence, grant.packet_digest),
+            )
+            value = cursor.fetchone()[0]
+        if (not isinstance(value, dict) or set(value) != {"task_id", "run_id", "fence", "result_digest"}
+                or type(value["fence"]) is not int or value["fence"] < 1
+                or not isinstance(value["result_digest"], str) or not HEX64.fullmatch(value["result_digest"])):
+            raise StoreError("repair execution parent unavailable")
+        return value
+
     def execution_parent_results(self, grant: LeaseGrant) -> tuple[dict[str, object], ...]:
         """The exact task and run of the accepted results that the leased node depends on.
 
