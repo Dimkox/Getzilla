@@ -60,8 +60,12 @@ class GitHubDeliveryTests(unittest.TestCase):
         self.delivery = GitHubDelivery(self.journal, self.transport)
 
     def test_unknown_pr_create_observes_existing_pr(self):
+        self.transport.observe = Mock(wraps=self.transport.observe)
         first = self.delivery.advance(self.subject, authority=self.authority)
         self.assertEqual((first.state, first.proposal_number), ("proposal_observed", 42))
+        self.assertEqual(self.transport.observe.call_count, 3)
+        self.assertEqual(self.journal.observed[self.subject.operation_key],
+                         self.transport.proposal(self.subject, self.subject.operation_key))
         restarted = GitHubDelivery(self.journal, self.transport)
         second = restarted.advance(self.subject, authority=self.authority)
         self.assertEqual(first, second)
@@ -70,10 +74,15 @@ class GitHubDeliveryTests(unittest.TestCase):
 
     def test_unknown_missing_readback_does_not_create_twice(self):
         self.transport.create_draft = Mock(side_effect=TimeoutError("unknown"))
+        self.transport.observe = Mock(wraps=self.transport.observe)
         first = self.delivery.advance(self.subject, authority=self.authority)
         self.assertEqual(first.state, "unknown")
+        self.assertEqual(self.transport.observe.call_count, 3)
+        self.assertIn(self.subject.operation_key, self.journal.prepared)
+        self.assertFalse(self.journal.observed)
         restarted = GitHubDelivery(self.journal, self.transport)
         self.assertEqual(restarted.advance(self.subject, authority=self.authority).state, "unknown")
+        self.assertEqual(self.transport.observe.call_count, 4)
         self.transport.create_draft.assert_called_once()
 
     def test_changed_base_revalidates_candidate(self):

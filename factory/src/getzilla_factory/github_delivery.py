@@ -272,14 +272,19 @@ class GitHubDelivery:
             return current
         if authority(subject, key) is not True:
             raise DeliveryError("delivery_authority_refused")
+        def reconcile_create_effect():
+            after, proposal = observe()
+            if proposal is not None:
+                self.journal.complete(key, request, proposal)
+            return after if after is not None else result("unknown")
+
         try:
             self.transport.create_draft(subject, key)
         except Exception:
-            pass
-        after, proposal = observe()
-        if proposal is not None:
-            self.journal.complete(key, request, proposal)
-        return after if after is not None else result("unknown")
+            # A failed response does not prove that the external write failed.
+            # Read back the exact effect without attempting creation again.
+            return reconcile_create_effect()
+        return reconcile_create_effect()
 
 
 class GitHubBranchDelivery:
@@ -339,11 +344,15 @@ class GitHubBranchDelivery:
             return current
         if authority(subject, key) is not True:
             raise DeliveryError("delivery_authority_refused")
+        def reconcile_push_effect():
+            after, ref = observe()
+            if ref is not None:
+                self.journal.complete(key, request, ref)
+            return after if after is not None else result("unknown")
+
         try:
             self.transport.push_exact(subject, key)
         except Exception:
-            pass
-        after, ref = observe()
-        if ref is not None:
-            self.journal.complete(key, request, ref)
-        return after if after is not None else result("unknown")
+            # The response may be lost after the write; observe without retrying.
+            return reconcile_push_effect()
+        return reconcile_push_effect()
