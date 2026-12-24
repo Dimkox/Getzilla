@@ -38,6 +38,16 @@ class NativeWriterScopeTests(unittest.TestCase):
         self.assertEqual(scope.digest, hashlib.sha256(scope.prompt.encode()).hexdigest())
         self.assertEqual(scope.green, ('python3', '-m', 'unittest', 'tests.test_retention'))
 
+    def test_native_scope_refuses_unsupported_red_module_before_writer(self):
+        for selector in ("src.answer_checks", "src.answer_checks.AnswerTests.test_value"):
+            with self.subTest(selector=selector):
+                c = context()
+                node = c["graph"]["tasks"][0]
+                node["files"] = ["src/retention.py", "src/answer_checks.py"]
+                node["red"] = node["green"] = ["python3", "-m", "unittest", selector]
+                with self.assertRaisesRegex(native_scope.ExecutionContractError, "native_writer_scope_mismatch"):
+                    bind(c)
+
     def test_reject_outside_or_stale_task_scope(self):
         for change in ('files', 'head', 'binding', 'criterion'):
             with self.subTest(change=change):

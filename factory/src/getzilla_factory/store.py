@@ -3195,6 +3195,40 @@ class PostgresFactoryStore:
                 raise WorkflowRejected("owner")
             return state['context']
 
+    def workflow_semantic_requirements(self, packet):
+        """Read the exact source-bound native node requirements after writer finalization."""
+        from .acceptance import AcceptanceError, requirement_ref
+        from .execution_contracts import ExecutionContractError
+        from .semantic_contracts import RequirementRefV1
+        from .workflow import NativeWorkflowBoundary, WorkflowRejected
+
+        boundary = self.workflow_boundary
+        if type(boundary) is not NativeWorkflowBoundary:
+            raise ExecutionContractError("semantic_native_binding_mismatch")
+        try:
+            with boundary.locked(), self._transaction() as cursor:
+                state, nodes = boundary._snapshot(cursor)
+                context = state["context"]
+                keys = [key for key, task_id in state["bindings"].items() if task_id == packet.task_id]
+                if (len(keys) != 1 or boundary.repository_id != packet.repository_id
+                        or state["owner"] != packet.owner):
+                    raise ValueError()
+                key = keys[0]
+                if (context["intent_digests"][key] != packet.legacy_intent_digest
+                        or context["base_sha"][key] != packet.authority.exact_base_sha
+                        or context["head_sha"] != packet.authority.exact_head_sha):
+                    raise ValueError()
+                covers = set(nodes[key]["covers"])
+                requirements = context["requirements"]
+                if (covers - set(requirements)
+                        or {value for value in covers if value.startswith("AC-")} != set(packet.acceptance_ids)):
+                    raise ValueError()
+                # Match the writer's source scope: node-specific ACs and global invariants/forbidden outcomes.
+                required = covers | {value for value in requirements if value.startswith(("INV-", "FORBID-"))}
+                return frozenset(RequirementRefV1.from_dict(requirement_ref(value)).key for value in required)
+        except (WorkflowRejected, AcceptanceError, KeyError, TypeError, ValueError, AttributeError) as exc:
+            raise ExecutionContractError("semantic_native_binding_mismatch") from exc
+
     def execution_material(self, grant: LeaseGrant, *, workflow_candidate=None) -> dict[str, object]:
         from contextlib import nullcontext
         authority_lock = (self.workflow_boundary.locked() if workflow_candidate is not None

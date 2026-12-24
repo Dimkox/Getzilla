@@ -36,10 +36,14 @@ class TrustedExecutionProfile:
     allowed_roles: tuple[str, ...]
 
     def __post_init__(self) -> None:
+        roles = self.allowed_roles
         if (
-            not self.allowed_roles
-            or self.allowed_roles != tuple(sorted(set(self.allowed_roles)))
-            or any(role not in {"reader", "writer"} for role in self.allowed_roles)
+            not roles
+            or any(
+                not isinstance(role, str) or role not in {"reader", "writer"}
+                for role in roles
+            )
+            or roles != tuple(sorted(set(roles)))
         ):
             raise ExecutionContractError("invalid_trusted_profile")
 

@@ -19,6 +19,7 @@ OWNER = "owner-account"
 CONFIG = {
     "GZ_AUTOMERGE_REVIEWER_ACCOUNT_ID": REVIEWER,
     "GZ_AUTOMERGE_OWNER_ACCOUNT_ID": OWNER,
+    "GZ_AUTOMERGE_ALLOW_SHARED_ACCOUNT": "0",
 }
 
 
@@ -61,7 +62,9 @@ def threads(head=SHA, *, resolved=(), next_cursor=None):
 class API:
     def __init__(self):
         self.reviews = [review()]
-        self.confirmations = []
+        self.confirmations = [comment(
+            f"Подтверждаю слияние PR #{number} на `{SHA}`.", OWNER, "2026-12-10T12:01:00.000+0000")
+            for number in (1, 2)]
         self.runs = [run("linux", 1), run("windows", 2)]
         self.paths = [{"filename": "scripts/example.py"}]
         self.base = "main"
@@ -72,6 +75,7 @@ class API:
         self.merge_reply = {"merged": True}
         self.requests = []
         self.thread_pages = {None: threads()}
+        self.native_reviews = []
 
     def jira(self, path):
         comments = self.reviews if "GZDEV-265" in path else self.confirmations
@@ -87,6 +91,8 @@ class API:
             if number in self.merge_errors:
                 raise RuntimeError("GitHub API failed: HTTP 405")
             return self.merge_reply
+        if "/issues/" in path and "/comments?" in path:
+            return self.native_reviews if path.endswith("page=1") else []
         if "/check-runs?" in path:
             return {"check_runs": self.runs}
         if "/files?" in path:
@@ -153,6 +159,157 @@ class AutoMergeTest(unittest.TestCase):
         self.assertIn(reason, self.main("--pr", "1"))
         self.assertEqual([], self.api.merges)
 
+    def test_claude_label_cannot_bypass_distinct_later_owner_confirmation(self):
+        self.api.confirmations = []
+        for decision in ("одобрено", "одобрено с условиями"):
+            with self.subTest(decision=decision):
+                self.api.reviews = [review(decision=decision)]
+                self.assert_refused("условие требует подтверждения владельца")
+        self.api.reviews = [review()]
+        self.api.confirmations = [comment(
+            f"Подтверждаю слияние PR #1 на `{SHA}`.", REVIEWER, "2026-12-10T12:01:00.000+0000")]
+        with patch.dict(os.environ, {"GZ_AUTOMERGE_OWNER_ACCOUNT_ID": REVIEWER}):
+            self.assert_refused("условие требует подтверждения владельца")
+        self.api.confirmations = [comment(
+            f"Подтверждаю слияние PR #1 на `{SHA}`.", OWNER, "2026-12-10T12:01:00.000+0000")]
+        self.assertIn("сухой прогон слияние разрешено", self.main("--dry-run", "--pr", "1"))
+
+    def test_codex_approval_requires_exact_later_owner_confirmation(self):
+        self.api.confirmations = []
+        self.api.reviews = [comment(f"Ревью Codex, #1 на `{SHA}` — одобрено")]
+        self.assert_refused("условие требует подтверждения владельца")
+        later = "2026-12-10T12:01:00.000+0000"
+        self.api.confirmations = [
+            comment(f"Подтверждаю слияние PR #1 на `{SHA}`.", "other-account", later),
+            comment(f"Подтверждаю слияние PR #1 на `{OTHER}`.", OWNER, later),
+        ]
+        self.assert_refused("условие требует подтверждения владельца")
+        self.api.confirmations.insert(0, comment(
+            f"Подтверждаю слияние PR #1 на `{SHA}`.", OWNER, later))
+        self.assertIn("сухой прогон слияние разрешено", self.main("--dry-run", "--pr", "1"))
+        self.assertEqual([], self.api.merges)
+
+    def test_same_reviewer_owner_cannot_confirm_own_review(self):
+        later = "2026-12-10T12:01:00.000+0000"
+        self.api.reviews = [comment(f"Ревью Codex, #1 на `{SHA}` — одобрено")]
+        self.api.confirmations = [
+            comment(f"Подтверждаю слияние PR #1 на `{SHA}`.", REVIEWER, later),
+        ]
+        with patch.dict(os.environ, {"GZ_AUTOMERGE_OWNER_ACCOUNT_ID": REVIEWER}):
+            self.assert_refused("условие требует подтверждения владельца")
+
+    def test_explicit_shared_account_still_requires_exact_later_owner_confirmation(self):
+        self.api.native_reviews = [self.native_review()]
+        later = "2026-12-10T12:01:00+00:00"
+        shared = {"GZ_AUTOMERGE_OWNER_ACCOUNT_ID": REVIEWER,
+                  "GZ_AUTOMERGE_ALLOW_SHARED_ACCOUNT": "1"}
+        for reviewer in ("Codex", "Grok", "Claude"):
+            with self.subTest(reviewer=reviewer), patch.dict(os.environ, shared):
+                self.api.reviews = [comment(f"Ревью {reviewer}, #1 на `{SHA}` — одобрено")]
+                self.api.confirmations = []
+                self.assert_refused("условие требует подтверждения владельца")
+                self.api.confirmations = [
+                    comment(f"Подтверждаю слияние PR #1 на `{OTHER}`.", REVIEWER, later),
+                    comment(f"Подтверждаю слияние PR #2 на `{SHA}`.", REVIEWER, later),
+                    comment(f"Подтверждаю слияние PR #1 на `{SHA}`.", "other-account", later),
+                    comment(f"Подтверждаю слияние PR #1 на `{SHA}`.", REVIEWER),
+                    comment(f"Ревью {reviewer}, #1 на `{SHA}` — одобрено", REVIEWER, later),
+                ]
+                self.assert_refused("условие требует подтверждения владельца")
+                self.api.confirmations.append(comment(
+                    f"Подтверждаю слияние PR #1 на `{SHA}`.", REVIEWER, later))
+                self.assertIn("сухой прогон слияние разрешено", self.main("--dry-run", "--pr", "1"))
+                self.assertEqual([], self.api.merges)
+                self.api.runs = [run("linux", 1, conclusion="failure"), run("windows", 2)]
+                self.assert_refused("linux=failure")
+                self.api.runs = [run("linux", 1), run("windows", 2)]
+
+    def native_review(self, *changes):
+        review_state = {"commit_sha": SHA, "has_any_findings": False,
+                        "has_unresolved_findings": False, "status": "completed"}
+        state = {"code_review": dict(review_state), "security_review": dict(review_state)}
+        for kind, field, value in changes:
+            state[kind][field] = value
+        return {"user": {"id": 199175422, "login": "chatgpt-codex-connector[bot]", "type": "Bot"},
+                "performed_via_github_app": {"id": 1144995, "slug": "chatgpt-codex-connector"},
+                "updated_at": "2026-12-10T12:00:30Z",
+                "body": "<!-- codex-pull-request-review-summary -->\n<!-- codex-review-state:v1 "
+                        + json.dumps(state) + " -->"}
+
+    def test_shared_account_opt_in_requires_independently_authenticated_exact_review(self):
+        later = "2026-12-10T12:01:00+00:00"
+        shared = {"GZ_AUTOMERGE_OWNER_ACCOUNT_ID": REVIEWER,
+                  "GZ_AUTOMERGE_ALLOW_SHARED_ACCOUNT": "1"}
+        for reviewer in ("Codex", "Grok", "Claude"):
+            with self.subTest(reviewer=reviewer), patch.dict(os.environ, shared):
+                self.api.reviews = [comment(f"Ревью {reviewer}, #1 на `{SHA}` — одобрено")]
+                self.api.confirmations = [comment(
+                    f"Подтверждаю слияние PR #1 на `{SHA}`.", REVIEWER, later)]
+                spoof = self.native_review()
+                spoof["user"]["id"] = 1
+                wrong_app = self.native_review()
+                wrong_app["performed_via_github_app"]["id"] = 1
+                malformed = self.native_review()
+                malformed["body"] += "\n<!-- codex-review-state:v1 {} -->"
+                for rows in ([], [spoof], [wrong_app], [malformed],
+                             [self.native_review(), self.native_review()],
+                             [self.native_review(("code_review", "commit_sha", OTHER))],
+                             [self.native_review(("code_review", "status", "pending"))],
+                             [self.native_review(("code_review", "has_unresolved_findings", True))],
+                             [self.native_review(("code_review", "has_any_findings", None))]):
+                    self.api.native_reviews = rows
+                    self.assert_refused("условие требует подтверждения владельца")
+                # An exact independent code review is evidence of independence,
+                # not a claim that the optional App security scan ran.
+                self.api.native_reviews = [self.native_review(
+                    ("code_review", "has_any_findings", True),
+                    ("security_review", "commit_sha", None),
+                    ("security_review", "status", None),
+                    ("security_review", "has_any_findings", None),
+                    ("security_review", "has_unresolved_findings", None))]
+                self.assertIn("сухой прогон слияние разрешено", self.main("--dry-run", "--pr", "1"))
+                self.api.native_reviews = [self.native_review(
+                    ("security_review", "has_unresolved_findings", True))]
+                self.assert_refused("условие требует подтверждения владельца")
+                self.api.native_reviews = [self.native_review()]
+                self.api.confirmations = [comment(
+                    f"Подтверждаю слияние PR #1 на `{SHA}`.", REVIEWER, "2026-12-10T12:00:10+00:00")]
+                self.assert_refused("условие требует подтверждения владельца")
+
+    def test_same_jira_account_rejected_even_with_clean_native_reviews(self):
+        self.api.confirmations = [comment(
+            f"Подтверждаю слияние PR #1 на `{SHA}`.", REVIEWER, "2026-12-10T12:01:00+00:00")]
+        self.api.native_reviews = [self.native_review()]
+        with patch.dict(os.environ, {"GZ_AUTOMERGE_OWNER_ACCOUNT_ID": REVIEWER}):
+            for reviewer in ("Codex", "Grok", "Claude"):
+                with self.subTest(reviewer=reviewer):
+                    self.api.reviews = [comment(f"Ревью {reviewer}, #1 на `{SHA}` — одобрено")]
+                    self.assert_refused("условие требует подтверждения владельца")
+
+    def test_grok_approval_requires_exact_later_owner_confirmation(self):
+        self.api.confirmations = []
+        later = "2026-12-10T12:01:00.000+0000"
+        self.api.reviews = [comment(f"Ревью Grok, #1 на `{SHA}` — одобрено")]
+        self.assert_refused("условие требует подтверждения владельца")
+        self.api.confirmations = [
+            comment(f"Подтверждаю слияние PR #1 на `{SHA}`.", OWNER, later),
+        ]
+        self.assertIn("сухой прогон слияние разрешено", self.main("--dry-run", "--pr", "1"))
+        self.assertEqual([], self.api.merges)
+
+    def test_codex_latest_denial_or_malformed_review_blocks_old_approval(self):
+        for title, reason in (
+            (f"Ревью Codex, #1 на `{SHA}` — не одобрено", "ревью не одобрено"),
+            ("Ревью Codex, #1 на неверный SHA", "последний вердикт не распознан"),
+        ):
+            with self.subTest(title=title):
+                self.api.reviews = [comment(title), review()]
+                self.assert_refused(reason)
+
+    def test_codex_untrusted_author_does_not_authorize(self):
+        self.api.reviews = [comment(f"Ревью Codex, #1 на `{SHA}` — одобрено", "other-account")]
+        self.assert_refused("вердикт Claude не найден")
+
     def test_latest_decision_wins_including_unknown_decision(self):
         for decision in ("не одобрено: требует решения владельца", "вердикт отложен"):
             with self.subTest(decision=decision):
@@ -162,6 +319,7 @@ class AutoMergeTest(unittest.TestCase):
         self.assert_refused("последний вердикт не распознан")
 
     def test_restrictive_conditional_does_not_fall_back_to_old_approval(self):
+        self.api.confirmations = []
         self.api.reviews = [review(decision="одобрено с условиями", tail="\nУсловия: не сливать"), review()]
         self.assert_refused("условие требует подтверждения владельца")
 
@@ -209,6 +367,7 @@ class AutoMergeTest(unittest.TestCase):
         self.assertEqual([(1, {"merge_method": "merge", "sha": SHA})], self.api.merges)
 
     def test_jira_adf_preserves_review_header_and_restrictive_paragraph(self):
+        self.api.confirmations = []
         heading = f"Ревью Claude, #1 на {SHA} — одобрено с условиями"
         self.api.reviews = [comment({
             "type": "doc",
@@ -289,6 +448,19 @@ class AutoMergeTest(unittest.TestCase):
                 self.api.paths = [{"filename": "ordinary.py", "previous_filename": name}]
                 self.assert_refused("защищённая область")
 
+    def test_sensitive_paths_require_explicit_condition_for_all_reviewers(self):
+        self.api.paths = [{"filename": "ordinary.py", "previous_filename": "trust-ci/README.md"}]
+        for reviewer in ("Claude", "Codex", "Grok"):
+            with self.subTest(reviewer=reviewer):
+                conditional = review(decision="одобрено с условиями")["body"].replace("Claude", reviewer)
+                self.api.reviews = [comment(conditional)]
+                self.assert_refused("защищённая область")
+                explicit = review(decision="одобрено с условиями", tail="\nпосле подтверждения владельца")
+                explicit["body"] = explicit["body"].replace("Claude", reviewer)
+                self.api.reviews = [explicit]
+                self.assertIn("сухой прогон слияние разрешено", self.main("--dry-run", "--pr", "1"))
+                self.assertEqual([], self.api.merges)
+
     def test_owner_confirmation_allows_protected_conditional_approval(self):
         self.api.reviews = [review(decision="одобрено с условиями", tail="\nпосле подтверждения владельца")]
         self.api.confirmations = [comment(
@@ -367,7 +539,7 @@ class AutoMergeTest(unittest.TestCase):
 
     def test_existing_jira_result_is_not_written_again(self):
         result = f"# 1: слит SHA {SHA}"
-        self.api.confirmations = [comment(result, OWNER)]
+        self.api.confirmations.append(comment(result, OWNER))
         self.assertIn("слит", self.main("--execute", "--pr", "1"))
         self.notification.assert_not_called()
 
@@ -720,6 +892,22 @@ class AutoMergeTest(unittest.TestCase):
                 self.assertEqual(text, self.state.read_text())
         self.assertEqual([], self.api.merges)
         self.notification.assert_not_called()
+
+    def test_batch_budget_scales_and_is_bounded(self):
+        for count, expected in ((0, 90), (1, 90), (10, 360), (22, 540), (100, 540)):
+            with self.subTest(count=count):
+                self.assertEqual(expected, automerge.batch_budget_seconds(count))
+
+    def test_batch_budget_defers_only_between_prs_and_resumes(self):
+        self.api.reviews.append(review(number=2))
+        with patch("time.monotonic", side_effect=[0, 121, 121]):
+            output = self.main("--execute")
+        self.assertEqual([1], [number for number, _ in self.api.merges])
+        self.assertIn("отложено 1 PR", output)
+        state = json.loads(self.state.read_text())
+        self.assertEqual({"1": f"# 1: слит SHA {SHA}"}, state)
+        self.main("--execute")
+        self.assertEqual([1, 2], [number for number, _ in self.api.merges])
 
     def test_merge_and_notification_failures_do_not_stop_the_next_pr(self):
         self.api.reviews.append(review(number=2))

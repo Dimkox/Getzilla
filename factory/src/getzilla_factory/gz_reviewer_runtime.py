@@ -342,8 +342,14 @@ class GitReview:
             for name in ("head-home", "base-home"):
                 (directory / name).mkdir()
             yield (
-                WriterSpec(repository, directory / "head", directory / "head-home"),
-                WriterSpec(repository, directory / "base", directory / "base-home"),
+                WriterSpec(
+                    repository, directory / "head", directory / "head-home",
+                    checking=True, read_only_check=True,
+                ),
+                WriterSpec(
+                    repository, directory / "base", directory / "base-home",
+                    checking=True, read_only_check=True,
+                ),
             )
 
 

@@ -31,7 +31,16 @@ def project_root_phase_timing(created_at, as_of, timeline) -> dict:
     recoveries = []
     recovery_started = None
     micros = timedelta(microseconds=1)
-    for recorded_at, next_phase, health in timeline:
+    if not isinstance(timeline, Sequence) or isinstance(timeline, (str, bytes)):
+        return timing
+    for row in timeline:
+        if (
+            not isinstance(row, Sequence)
+            or isinstance(row, (str, bytes))
+            or len(row) != 3
+        ):
+            return timing
+        recorded_at, next_phase, health = row
         instant = _utc(recorded_at)
         if (instant is None or not previous <= instant <= cutoff
                 or next_phase not in durations
