@@ -1995,3 +1995,5 @@
 2026-12-24T21:48:30Z hold 1 827ecb49 T11 source proof requires tree custody fix
 2026-12-24T22:00:45Z ready 0 PR#1217 a88cc7ac exact App clean; P1/P2 resolved
 2026-12-24T22:00:45Z hold 1 #1201 labeled18:38 no PR/refusal; direct claw unavailable
+2026-12-24T22:03:00Z ready 0 PR#1222 15245ca5 independent architecture+App clean
+2026-12-24T22:03:00Z hold 1 PR#1219 dormant proof not bound to persisted operation
