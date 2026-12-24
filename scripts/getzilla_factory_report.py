@@ -65,6 +65,35 @@ ORDER BY t.accepted_at DESC, t.task_id DESC
 """
 
 
+# This is a whole-database observation, not an authorization or a lock.  A
+# qualification producer must establish its own quiescence and custody.
+DEPLOYMENT_IDLE_QUERY = """
+SELECT current_database()='factory_lab'
+    AND current_setting('transaction_read_only')='on'
+    AND current_setting('transaction_isolation')='repeatable read'
+    AND NOT row_security_active('factory.tasks'::regclass)
+    AND NOT row_security_active('factory.runs'::regclass),
+    (SELECT count(*) FROM factory.tasks WHERE state NOT IN
+       ('ready_for_human','needs_human','dead','cancelled','superseded')),
+    (SELECT count(*) FROM factory.runs WHERE released_at IS NULL OR state='leased'),
+    (SELECT count(*) FROM factory.tasks WHERE state='needs_human')
+"""
+
+
+def read_deployment_idle():
+    """Count all runnable/in-flight tasks and unreleased runs in a single read-only cut."""
+    with lab_transaction(consistent_read=True, connect_timeout=3, statement_timeout="5s") as cursor:
+        cursor.execute(DEPLOYMENT_IDLE_QUERY)
+        rows = cursor.fetchall()
+    if len(rows) != 1 or len(rows[0]) != 4 or rows[0][0] is not True:
+        raise ValueError("deployment_idle_unavailable")
+    active, runs, paused = rows[0][1:]
+    if any(type(value) is not int or value < 0 for value in (active, runs, paused)):
+        raise ValueError("deployment_idle_unavailable")
+    return {"schema_version": 1, "active_tasks": active, "unreleased_runs": runs,
+            "paused_tasks": paused}
+
+
 def project(rows):
     report = []
     for issue, generation, state, time, attempt, diagnostic, summary in rows[:LIMIT]:
@@ -120,9 +149,14 @@ def write_report(destination, rows):
             pending.unlink(missing_ok=True)
 
 
-def main():
+def main(argv=()):
     try:
-        write_report(REPORT, read_report())
+        if list(argv) == ["--deployment-idle"]:
+            print(json.dumps(read_deployment_idle(), sort_keys=True, separators=(",", ":")))
+        elif not argv:
+            write_report(REPORT, read_report())
+        else:
+            raise ValueError("unknown report mode")
     except Exception:
         # Keep the last complete report. Driver and filesystem errors can contain private data.
         print("factory report unavailable", file=sys.stderr)
@@ -131,4 +165,4 @@ def main():
 
 
 if __name__ == "__main__":
-    raise SystemExit(main())
+    raise SystemExit(main(sys.argv[1:]))
