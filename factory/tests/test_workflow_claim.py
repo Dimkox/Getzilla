@@ -379,6 +379,15 @@ class AtomicClaimTests(NativeBoundaryTests):
     """Use the production claim implementation; replace only SQL transport."""
     # These inherited controls also run with this subclass's atomic fixture.
     # Declare them here so the closed inventory includes their existing IDs.
+
+    def test_native_boundary_requires_explicit_host_port(self):
+        super().test_native_boundary_requires_explicit_host_port()
+
+    def test_host_port_registration_cannot_be_replaced(self):
+        super().test_host_port_registration_cannot_be_replaced()
+
+    def test_native_boundary_refuses_port_of_other_root(self):
+        super().test_native_boundary_refuses_port_of_other_root()
     def test_native_boundary_admits_exact_legacy_graph(self):
         super().test_native_boundary_admits_exact_legacy_graph()
 
