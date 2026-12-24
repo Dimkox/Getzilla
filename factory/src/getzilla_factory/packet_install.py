@@ -137,15 +137,18 @@ def _native_scope(graph, granted, checks):
     try:
         nodes = json.loads(graph)["tasks"]
         files = sorted({name for node in nodes for name in node["files"]})
-        greens = {tuple(node["green"]) for node in nodes}
+        commands = {tuple(node[key]) for node in nodes for key in ('red', 'green')}
+        if (not all(execution_contracts.native_unittest_command(cmd) for cmd in commands)
+                or not all(execution_contracts.native_red_command(node['red'], node['files']) for node in nodes)):
+            raise ValueError('unsupported native verification command')
         packet_client.validate_names(files)
     except (ValueError, KeyError, TypeError, AttributeError) as exc:
         raise ValueError("native_profile_graph_invalid") from exc
     if any(not any(name == path or name.startswith(path + "/") for path in granted) for name in files):
         raise ValueError("native_profile_files_outside_grant")
-    if any(list(green) not in checks for green in greens):
+    if any(list(command) not in checks for command in commands):
         raise ValueError("native_profile_check_outside_grant")
-    return files, [list(green) for green in sorted(greens)]
+    return files, [list(command) for command in sorted(commands)]
 
 
 def _native(data, files, checks, prompt_file):

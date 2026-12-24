@@ -30,7 +30,7 @@ import httpx
 from .adapters import AdapterConformance, AdapterRegistry, TrustedExecutionProfile
 from .contracts import canonical_digest
 from .execution_contracts import (ExecutionContractError, ExecutionSelectionV1, NATIVE_WRITER_TEMPLATE_DIGEST,
-                                  TaskPacketV1, native_model_window_is_exact, native_writer_scope)
+                                  TaskPacketV1, native_model_window_is_exact, native_writer_scope, native_unittest_command)
 from .local_writer import LocalWriter, WriterStop, local_result_envelope
 from .model_writer import ModelProxyLock, ModelWriterError, ModelWriterProfile, local_model_writer
 from . import packet_client, packet_scope
@@ -718,11 +718,14 @@ class LocalWriterDispatch:
                 scope = native_writer_scope(context, packet.task_id, keys[0], packet.authority.exact_base_sha,
                     packet.authority.exact_head_sha, packet.acceptance_ids, self.profile.selection.capability_policy.allowed_paths)
                 if (scope.files != packet.capability_policy.allowed_paths
-                        or scope.digest != packet.authority.prompt_template_digest or scope.green not in self.profile.checks):
+                        or scope.digest != packet.authority.prompt_template_digest
+                        or any(cmd not in self.profile.checks or not native_unittest_command(cmd)
+                               for cmd in (scope.red, scope.green))):
                     raise WorkflowRejected('native-writer-scope-mismatch')
                 native_prompt = scope.prompt
-                # Native installation grants the graph check set; each bound node runs its exact GREEN.
-                writer_profile = replace(self.profile, checks=(scope.green,))
+                # Verify RED against the exact input and both RED/GREEN against the candidate.
+                checks = (scope.red, scope.green) if scope.red == scope.green else (scope.red, scope.red, scope.green)
+                writer_profile = replace(self.profile, checks=checks)
             except (ExecutionContractError, WorkflowRejected, StoreError, KeyError, TypeError, AttributeError) as exc:
                 self._release_run_failed(lease, FailureClass.VALIDATION, 'native-writer-scope-mismatch')
                 raise LauncherError('native-writer-scope-mismatch') from exc

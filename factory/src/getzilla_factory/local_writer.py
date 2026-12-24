@@ -22,7 +22,7 @@ from typing import TYPE_CHECKING
 
 from ._payload_engine import PayloadError, redact
 from .contracts import canonical_digest
-from .execution_contracts import TaskPacketV1
+from .execution_contracts import TaskPacketV1, native_red_command, native_unittest_command
 from .packet_client import CLIENT as PACKET_CLIENT, REFUSAL_CODES
 from .workspace import WorkspaceSnapshotV1
 
@@ -183,13 +183,15 @@ class WriterStop:
 class LocalWriter:
     def __init__(self, repository: Path, runtime: Path, command: tuple[str, ...],
                  checks: tuple[tuple[str, ...], ...], *, tcp_connect_ports: tuple[int, ...] | None = None,
-                 confine: WriterConfine | None = None, identity_extra: dict | None = None):
+                 confine: WriterConfine | None = None, identity_extra: dict | None = None,
+                 native_regression: bool = False):
         if not command or not checks or any(not check for check in checks):
             raise ValueError('writer and verification commands are required')
         self.repository = Path(repository).resolve(strict=True)
         self.runtime = Path(runtime).absolute()
         self.command = tuple(command)
         self.checks = tuple(tuple(check) for check in checks)
+        self.native_regression = native_regression
         if tcp_connect_ports is not None:
             from .local_network import validate_tcp_ports
             validate_tcp_ports(tcp_connect_ports)
@@ -317,7 +319,7 @@ class LocalWriter:
 
     def _check(self, index, command, workspace, run, packet, deadline, stop):
         phase = "check-" + str(index)
-        if packet.provider.adapter_id != PACKET_CLIENT:
+        if packet.provider.adapter_id != PACKET_CLIENT and not self.native_regression:
             result = self._process(command, workspace, run, phase, packet, deadline, stop)
             return result, result["status"] == "completed" and result["returncode"] == 0
 
@@ -329,7 +331,8 @@ class LocalWriter:
         red = index == 0
         if red and implementation:
             self._git(workspace, "--literal-pathspecs", "add", "--", *implementation)
-            self._git(workspace, "--literal-pathspecs", "restore", "--source=" + packet.authority.exact_base_sha,
+            input_sha = packet.authority.exact_head_sha if self.native_regression else packet.authority.exact_base_sha
+            self._git(workspace, "--literal-pathspecs", "restore", "--source=" + input_sha,
                       "--worktree", "--", *implementation)
         try:
             result = self._process(command, workspace, run, phase, packet, deadline, stop,
@@ -422,11 +425,18 @@ class LocalWriter:
                 not isinstance(item, dict) or set(item) != {'task_id', 'run_id', 'fence', 'result_digest'}
                 for item in parent_results):
             raise ValueError('parent results must name the task, the run, the fence and the result digest')
+        if self.native_regression and (not all(native_unittest_command(cmd) for cmd in self.checks)
+                or len(self.checks) not in (2, 3) or self.checks[0] != self.checks[1]
+                or not native_red_command(self.checks[0], packet.capability_policy.allowed_paths)
+                or (len(self.checks) == 3 and self.checks[0] == self.checks[2])):
+            raise ValueError('native verification plan is incomplete or unsupported')
         expected = packet.authority.exact_head_sha
         if self._git(self.repository, 'rev-parse', expected + '^{commit}').decode().strip() != expected:
             raise ValueError('packet source commit unavailable')
         identity = hashlib.sha256((packet.task_id + '\0' + packet.run_id).encode()).hexdigest()
         command_identity = [self.command, self.checks]
+        if self.native_regression:
+            command_identity.append({'native_regression': True})
         if self.tcp_connect_ports is not None:
             command_identity.append({'tcp_connect_ports': self.tcp_connect_ports})
         if self.confine is not None:

@@ -38,6 +38,16 @@ class NativeWriterScopeTests(unittest.TestCase):
         self.assertEqual(scope.digest, hashlib.sha256(scope.prompt.encode()).hexdigest())
         self.assertEqual(scope.green, ('python3', '-m', 'unittest', 'tests.test_retention'))
 
+    def test_native_scope_refuses_unsupported_red_module_before_writer(self):
+        for selector in ("src.answer_checks", "src.answer_checks.AnswerTests.test_value"):
+            with self.subTest(selector=selector):
+                c = context()
+                node = c["graph"]["tasks"][0]
+                node["files"] = ["src/retention.py", "src/answer_checks.py"]
+                node["red"] = node["green"] = ["python3", "-m", "unittest", selector]
+                with self.assertRaisesRegex(native_scope.ExecutionContractError, "native_writer_scope_mismatch"):
+                    bind(c)
+
     def test_reject_outside_or_stale_task_scope(self):
         for change in ('files', 'head', 'binding', 'criterion'):
             with self.subTest(change=change):
@@ -140,8 +150,8 @@ class NativeDispatchBindingTests(DispatchFixture, unittest.TestCase):
         node = c['graph']['tasks'][0]
         node['files'] = ['factory/src/main.py']
         node['covers'] = list(PACKET.acceptance_ids)
-        node['red'] = node['green'] = list(self.profile.checks[0])
-        profile = replace(self.profile, selection=replace(self.profile.selection,
+        node['red'] = node['green'] = ['python3', '-m', 'unittest', 'tests.test_retention']
+        profile = replace(self.profile, checks=(tuple(node['green']),), selection=replace(self.profile.selection,
             prompt_template_digest=NATIVE_WRITER_TEMPLATE_DIGEST))
         scope = native_writer_scope(c, PACKET.task_id, KEY, PACKET.authority.exact_base_sha,
             PACKET.authority.exact_head_sha, PACKET.acceptance_ids, profile.selection.capability_policy.allowed_paths)
@@ -192,8 +202,27 @@ class NativeDispatchBindingTests(DispatchFixture, unittest.TestCase):
         dispatch = self.dispatch(profile=profile, writer_port=port)
         dispatch(execution, packet, self.renew)
         self.assertIsNone(dispatch.last_error)
-        self.assertEqual(selected, [scope.green])
+        self.assertEqual(selected, [scope.red, scope.green])
         self.assertEqual(profile.checks, (other, scope.green))
+
+    def test_native_dispatch_refuses_a_red_not_in_the_profile(self):
+        from getzilla_factory.execution_contracts import native_writer_scope
+        profile, _ = self.native_context_and_profile()
+        c = self.service.workflow_context.return_value
+        c['graph']['tasks'][0]['red'] = ['python3', '-m', 'unittest', 'tests.test_other']
+        scope = native_writer_scope(c, PACKET.task_id, KEY, PACKET.authority.exact_base_sha,
+            PACKET.authority.exact_head_sha, PACKET.acceptance_ids, profile.selection.capability_policy.allowed_paths)
+        data = PACKET.to_dict(include_digest=False)
+        data['capability_policy']['allowed_paths'] = list(scope.files)
+        data['authority']['prompt_template_digest'] = scope.digest
+        packet = TaskPacketV1.from_dict(data)
+        execution = replace(EXECUTION, packet_digest=packet.packet_digest)
+        port = Mock(return_value=FakeWriter(profile.repository_root, profile.runtime_root, (), ()))
+        dispatch = self.dispatch(profile=profile, writer_port=port)
+        dispatch(execution, packet, self.renew)
+        port.assert_not_called()
+        self.assertIn('native-writer-scope-mismatch', dispatch.last_error or '')
+        self.service.advance_execution.assert_not_called()
 
     def test_native_dispatch_refuses_a_green_not_in_the_profile(self):
         profile, scope = self.native_context_and_profile()
