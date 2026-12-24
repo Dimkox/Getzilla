@@ -4,6 +4,9 @@ No config is generated, no runtime calls this loader, no CI or reviewer
 observations are made here. A parsed policy selects evidence, never authority.
 """
 
+import sys
+sys.dont_write_bytecode = True
+
 from dataclasses import dataclass
 import json
 import os

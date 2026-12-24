@@ -4,10 +4,13 @@ from copy import deepcopy
 import json
 import os
 from pathlib import Path
+import sys
 from tempfile import TemporaryDirectory
 import unittest
 from unittest.mock import patch
 
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "factory" / "src"))
 from scripts import getzilla_factory_release_ci_policy as policy
 
 
