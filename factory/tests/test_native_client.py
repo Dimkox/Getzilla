@@ -1,0 +1,255 @@
+"""The native writer client: full contents of the listed files only, from the one bound :free model."""
+import json
+import os
+from pathlib import Path
+import subprocess
+import tempfile
+import threading
+import time
+import unittest
+from unittest.mock import patch
+
+from factory.tests.test_model_proxy import FakeUpstream
+from getzilla_factory import native_client, packet_client
+from getzilla_factory.model_proxy import ModelProxy
+from getzilla_factory.model_writer import _ProxySocketConfine
+from getzilla_factory.writer_confine import BubblewrapConfine, WriterSpec
+
+MODEL = "vendor/example:free"
+KEY = "key-of-the-local-upstream"
+BEFORE, AFTER = "value = 1\n", "value = 2\n# a longer second line\n"
+
+
+class NativeClientCase(unittest.TestCase):
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory(prefix="gz-nc-")
+        self.addCleanup(temporary.cleanup)
+        self.root = Path(temporary.name).resolve()
+        self.repo, self.tree, self.home = (self.root / name for name in ("repo", "tree", "home"))
+        for path in (self.repo / ".git", self.tree / "src", self.home, self.root / "proxy"):
+            path.mkdir(parents=True, mode=0o700)
+        (self.tree / ".git").touch()
+        self.names = ["src/answer.py", "src/other.py"]
+        self.answer, self.other = (self.tree / name for name in self.names)
+        self.answer.write_text(BEFORE, encoding="utf-8")
+        self.other.write_text("other = 1\n", encoding="utf-8")
+        self.private = self.tree / "private.py"
+        self.private.write_text("private text", encoding="utf-8")
+        self.task = {"prompt": "Increase the value", "parent_results": [{"value": "parent text"}], "packet": {
+            "role": "writer", "capability_policy": {"allowed_paths": list(self.names)},
+            "provider": {"model_id": MODEL, "adapter_id": native_client.CLIENT},
+            "limits": {"max_output_bytes": 4096}}}
+
+    def reply(self, files=None, **changes):
+        content = json.dumps({"files": {self.names[0]: AFTER, self.names[1]: "other = 1\n"} if files is None else files})
+        value = {"model": MODEL, "usage": {"cost": 0},
+                 "choices": [{"finish_reason": "stop", "message": {"content": content}}]}
+        value.update(changes)
+        return value
+
+    def content(self, text):
+        return self.reply(choices=[{"finish_reason": "stop", "message": {"content": text}}])
+
+    def apply(self, reply=None, names=None):
+        data = reply if isinstance(reply, bytes) else json.dumps(self.reply() if reply is None else reply).encode()
+        with patch.object(native_client, "request", return_value=data) as call:
+            native_client.apply(self.task, Path("/unused"), self.names if names is None else names, root=self.tree)
+        return call
+
+    def refuse(self, code, reply=None, names=None, *, called=True):
+        with patch.object(native_client, "write_files") as write, \
+                self.assertRaisesRegex(native_client.Refusal, f"^{code}$"):
+            data = json.dumps(self.reply() if reply is None else reply).encode()
+            with patch.object(native_client, "request", return_value=data) as request:
+                try:
+                    native_client.apply(self.task, Path("/unused"), self.names if names is None else names,
+                                        root=self.tree)
+                finally:
+                    self.assertEqual(request.called, called)
+        write.assert_not_called()
+
+
+class NativeClientTests(NativeClientCase):
+    def test_a_complete_answer_replaces_only_the_changed_file(self):
+        self.answer.chmod(0o755)
+        inode, untouched = self.answer.stat().st_ino, self.other.stat().st_mtime_ns
+        call = self.apply()
+        self.assertEqual(self.answer.read_text(encoding="utf-8"), AFTER)
+        self.assertEqual((self.answer.stat().st_ino, self.answer.stat().st_mode & 0o777), (inode, 0o755))
+        self.assertEqual(self.other.stat().st_mtime_ns, untouched)
+        _, model, prompt, sources = call.call_args.args
+        self.assertEqual((model, prompt), (MODEL, "Increase the value"))
+        self.assertEqual(sources, {self.names[0]: BEFORE.encode(), self.names[1]: b"other = 1\n"})
+        call.assert_called_once()
+
+    def test_a_shorter_file_and_a_fenced_answer_leave_no_old_bytes(self):
+        content = json.dumps({"files": {self.names[0]: "v=2", self.names[1]: "other = 1\n"}})
+        self.apply(self.content("```json\n" + content + "\n```"))
+        self.assertEqual(self.answer.read_bytes(), b"v=2")
+
+    def test_only_the_bound_free_model_is_asked(self):
+        for model in ("vendor/example", "vendor/example:paid", "example:free", "Vendor/example:free",
+                      "vendor/example:free\n", "a/" + "b" * 128 + ":free", None):
+            self.task["packet"]["provider"]["model_id"] = model
+            with self.subTest(model=model):
+                self.refuse("model_not_free", called=False)
+
+    def test_the_answer_of_another_or_a_paid_model_is_refused(self):
+        for model in ("vendor/other:free", "vendor/example", None):
+            with self.subTest(model=model):
+                self.refuse("model_id_mismatch", self.reply(model=model))
+        self.refuse("response_not_free", self.reply(usage={"cost": 0.0001}))
+
+    def test_a_packet_for_another_client_role_or_scope_is_refused(self):
+        def role(packet):
+            packet["role"] = "reader"
+
+        def adapter(packet):
+            packet["provider"]["adapter_id"] = packet_client.CLIENT
+
+        def scope(packet):
+            packet["capability_policy"]["allowed_paths"] = ["src"]
+
+        def limits(packet):
+            del packet["limits"]
+
+        original = json.dumps(self.task)
+        for change in (role, adapter, scope, limits):
+            self.task = json.loads(original)
+            change(self.task["packet"])
+            with self.subTest(change=change.__name__):
+                self.refuse("scope_mismatch", called=False)
+
+    def test_secret_open_and_escaping_paths_are_refused_like_in_the_packet_client(self):
+        for name in ("../home/x", "/etc/passwd", ".git/config", ".env", "a/.env.local", "a/.ENV", "prod.env",
+                     "key.pem", "a/secrets/b.py", "id_rsa", "./a.py", "a//b.py", "", "."):
+            with self.subTest(name=name):
+                self.task["packet"]["capability_policy"]["allowed_paths"] = [name]
+                self.refuse("path_forbidden", names=[name], called=False)
+                if name != ".":
+                    with self.assertRaises(ValueError):
+                        packet_client.validate_names([name])
+        for names in ([], ["b", "a"], ["a", "a"]):
+            with self.subTest(names=names):
+                self.refuse("scope_mismatch", names=names, called=False)
+
+    def test_links_directories_and_missing_files_are_refused_before_the_request(self):
+        (self.tree / "link.py").symlink_to(self.private)
+        (self.tree / "alias").symlink_to(self.tree / "src")
+        (self.tree / "hard.py").hardlink_to(self.private)
+        os.mkfifo(self.tree / "pipe.py")
+        for name in ("link.py", "alias/answer.py", "hard.py", "pipe.py", "src", "absent.py"):
+            self.task["packet"]["capability_policy"]["allowed_paths"] = [name]
+            with self.subTest(name=name):
+                self.refuse("file_unavailable", names=[name], called=False)
+        self.assertFalse((self.tree / "absent.py").exists())
+        self.assertEqual(self.private.read_text(encoding="utf-8"), "private text")
+
+    def test_an_answer_outside_or_short_of_the_listed_files_is_refused(self):
+        whole = {self.names[0]: AFTER, self.names[1]: "other = 1\n"}
+        for files in ({self.names[0]: AFTER}, {**whole, "private.py": "x"}, {**whole, "../home/x": "x"}, {}):
+            with self.subTest(files=files):
+                self.refuse("answer_scope_mismatch", self.reply(files))
+
+    def test_a_partial_or_ambiguous_answer_is_refused(self):
+        whole = {self.names[0]: AFTER, self.names[1]: "other = 1\n"}
+        complete = json.dumps({"files": whole})
+        cut = self.reply()
+        cut["choices"][0]["finish_reason"] = "length"
+        self.refuse("answer_incomplete", cut)
+        for reply in (self.content("Here is the file: " + complete), self.content(complete[:-3]),
+                      self.content('{"files": {}, "files": ' + json.dumps(whole) + "}"),
+                      self.content(json.dumps({"files": whole, "command": "id"})), self.content(None),
+                      self.reply({**whole, self.names[0]: ""}), self.reply({**whole, self.names[0]: 1}),
+                      self.reply({**whole, self.names[0]: "a\0b"}), self.reply({**whole, self.names[0]: "\ud800"})):
+            with self.subTest(reply=reply):
+                self.refuse("answer_invalid", reply)
+        self.refuse("answer_unchanged", self.reply({**whole, self.names[0]: BEFORE}))
+        self.refuse("response_unavailable", self.reply(choices=[]))
+        self.refuse("output_too_large", self.reply({**whole, self.names[0]: "x" * 4097}))
+
+    def test_a_failed_write_restores_every_original_file(self):
+        original = os.pwrite
+        failed = []
+
+        def pwrite(descriptor, data, offset):
+            if bytes(data[:5]) == b"other" and not failed:
+                failed.append(original(descriptor, data[:3], offset))
+                raise OSError("disk full")
+            return original(descriptor, data, offset)
+
+        with patch.object(os, "pwrite", pwrite), self.assertRaisesRegex(native_client.Refusal, "^write_failed$"):
+            self.apply(self.reply({self.names[0]: AFTER, self.names[1]: "other = 2\n"}))
+        self.assertEqual(failed, [3])
+        self.assertEqual(self.answer.read_text(encoding="utf-8"), BEFORE)
+        self.assertEqual(self.other.read_text(encoding="utf-8"), "other = 1\n")
+
+
+class NativeClientProxyTests(NativeClientCase):
+    """The file runs as its own process against the real proxy. Only the answer of the upstream is fixed."""
+
+    def setUp(self):
+        super().setUp()
+        self.upstream = FakeUpstream()
+        self.upstream.start()
+        self.addCleanup(self.upstream.stop)
+        key = self.root / "model.key"
+        key.write_text(KEY, encoding="utf-8")
+        key.chmod(0o600)
+        self.socket = self.root / "proxy" / "model.sock"
+        stop = threading.Event()
+        proxy = ModelProxy(socket_path=self.socket, key_file=key, upstream_url=f"http://{self.upstream.authority}",
+                           allowed=("POST /chat/completions",), client_host=native_client.HOST)
+        thread = threading.Thread(target=proxy.serve, args=(stop,), daemon=True)
+        thread.start()
+        self.addCleanup(thread.join, 5)
+        self.addCleanup(stop.set)
+        deadline = time.monotonic() + 5
+        while not self.socket.exists():
+            self.assertLess(time.monotonic(), deadline)
+            time.sleep(0.02)
+
+    def boundary(self):
+        """The sandbox prefix of the native writer, or none on a host that cannot start bubblewrap."""
+        if not BubblewrapConfine._binary.is_file():
+            return ()
+        spec = WriterSpec(self.repo, self.tree, self.home, packet_files=tuple(self.names))
+        prefix = _ProxySocketConfine(BubblewrapConfine(), self.socket, packet_only=True).command(spec)
+        probe = subprocess.run([*prefix, "/usr/bin/true"], capture_output=True, timeout=10)
+        return prefix if probe.returncode == 0 else ()
+
+    def run_client(self, reply, prefix=()):
+        self.upstream.payload = json.dumps(reply).encode()
+        source = Path(native_client.__file__).read_text(encoding="utf-8")
+        return subprocess.run([*prefix, "/usr/bin/python3", "-IBS", "-c", source, str(self.socket), *self.names],
+                              cwd=self.tree, input=json.dumps(self.task).encode(), capture_output=True, timeout=30)
+
+    def test_the_client_writes_through_the_real_proxy_inside_the_boundary(self):
+        done = self.run_client(self.reply(), self.boundary())
+        self.assertEqual((done.returncode, done.stdout, done.stderr), (0, b"", b""))
+        self.assertEqual(self.answer.read_text(encoding="utf-8"), AFTER)
+        self.assertEqual(self.private.read_text(encoding="utf-8"), "private text")
+        (call,) = self.upstream.calls
+        self.assertEqual(call["path"], "/chat/completions")
+        sent = json.loads(call["body"])
+        self.assertEqual((sent["model"], sent["stream"]), (MODEL, False))
+        self.assertEqual(json.loads(sent["messages"][1]["content"]), {
+            "task": "Increase the value", "files": {self.names[0]: BEFORE, self.names[1]: "other = 1\n"}})
+        for hidden in (KEY, "private text", "parent text"):
+            self.assertNotIn(hidden, call["body"].decode())
+
+    def test_a_refusal_prints_only_its_code_and_changes_nothing(self):
+        done = self.run_client(self.content("TEXT OF THE MODEL"), self.boundary())
+        self.assertEqual((done.returncode, done.stdout, done.stderr), (1, b"", b"answer_invalid\n"))
+        self.assertEqual(self.answer.read_text(encoding="utf-8"), BEFORE)
+        self.assertEqual(len(self.upstream.calls), 1)
+
+    def test_a_path_that_is_not_the_proxy_socket_is_refused(self):
+        for proxy in (self.private, self.root / "absent.sock", Path("proxy/model.sock")):
+            with self.subTest(proxy=proxy), self.assertRaisesRegex(native_client.Refusal, "^proxy_unavailable$"):
+                native_client.apply(self.task, proxy, self.names, root=self.tree)
+        self.assertEqual(self.upstream.calls, [])
+
+
+if __name__ == "__main__":
+    unittest.main()
