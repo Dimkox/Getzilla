@@ -83,6 +83,13 @@ def configure(resolve_actor: Callable[[], Actor], source: IntakeContextSource):
         callable(getattr(source, method, None)) for method in ("verified_base", "build_context")
     ):
         raise ValueError("installed actor resolver and trusted intake context source are required")
+    # The installed poller and its private admission pin currently identify GitHub
+    # issues by repository + number, with a main-only packet authority. A verified
+    # non-main source can build read-only context but must not replay or replace
+    # that existing identity until branch-aware admission is independently wired.
+    base_ref = getattr(source, "base_ref", "main")
+    if isinstance(base_ref, str) and base_ref != "main":
+        raise ValueError("branch-aware admission is not configured")
     actor = _authorized_operator(resolve_actor)
 
     def prepare(projection: GitHubIssueProjection) -> dict:
