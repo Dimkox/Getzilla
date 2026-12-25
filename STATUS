@@ -2140,3 +2140,7 @@
 2026-12-25T09:12:00Z stage 0 0694fef3 publisher clone 1.264s GREEN35 FIT Jira258/13467
 2026-12-25T09:14:46Z stage 0 PR#1236 publisher fast seed exact FIT Jira265/13468
 2026-12-25T09:14:46Z review 0 PR#1236 29be65ff8b13ae9e402cc2c04a9fa8b220ae60be
+2026-12-25T09:18:00Z ci 1 26a3acc9 T21 only in push CI; shard log Jira258/13469
+2026-12-25T09:23:00Z stage 0 PR#1233 live reader11.539s GREEN10 FIT Jira270/13470
+2026-12-25T09:24:00Z review 0 PR#1233 c8f4e26d64d22b85dbdd074a9e6b2ddc1c1bbdca
+2026-12-25T09:24:00Z ci 0 26a3acc9 rerun known T21 specific job160014276354
