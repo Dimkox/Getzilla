@@ -2204,3 +2204,6 @@
 2026-12-25T15:51:11Z merge 0 PR#1237 beef1f5f normal automerge Jira258/13590
 2026-12-25T15:54:00Z stage 0 beef1f5f P0 bundle/wheels/rollback verified Jira258/13592
 2026-12-25T16:05:00Z deploy 0 beef1f5f HTTP200 restarts0 all timers active Jira258/13594
+2026-12-25T16:13:00Z intake 1 #1238 root5914e22b queued; socket parent missing; no calls Jira258/13600
+2026-12-25T16:18:00Z preflight 0 #1238 actual UDS/native server HTTP200 Jira258/13602
+2026-12-25T16:22:00Z stage 0 #1238 retry4 ready; wait prior root dead Jira258/13603
