@@ -217,6 +217,50 @@ class PublicationTests(unittest.TestCase):
         self.remote.create_ref.assert_not_called()
         self.remote.open_pr.assert_not_called()
 
+    def test_previous_mission_only_skipped_after_exact_terminal_merge(self):
+        branch = publish.api.LINUX_ONLY_BRANCH
+        folder = self.export_linux()
+        manifest = json.loads((folder / "manifest.json").read_text())
+        self.state.mkdir(mode=0o700)
+        journal = self.state / (RUN + ".json")
+        entry = dict(stage="reviewed", number=31, manifest=manifest, base_ref=branch)
+        export.save(journal, entry)
+        title = f"Factory #963 task {TASK} run {RUN} base {self.base} model {MODEL}"
+        body = title + f"\n\nReview the changes for #963 at {manifest['head']}."
+        merge_sha = "d" * 40
+        pr = dict(number=31, state="closed", merged=True, merged_at="2026-12-25T18:00:00Z",
+                  merge_commit_sha=merge_sha, base=dict(ref=branch, repo=dict(full_name=publish.REPOSITORY)),
+                  head=dict(repo=dict(full_name=publish.REPOSITORY), ref="factory/linux-only/963-b1111111",
+                            sha=manifest["head"]), title=title, body=body)
+        commit = dict(sha=merge_sha, parents=[dict(sha=self.base), dict(sha=manifest["head"])])
+        operator = publish.Operator(base_ref=branch)
+        self.remote.completed_pr.side_effect = operator.completed_pr
+        for invalid in (dict(stage="requesting"), dict(number=True), dict(extra="unexpected")):
+            with self.subTest(invalid=invalid):
+                export.save(journal, dict(entry, **invalid))
+                with self.assertRaisesRegex(ValueError, "wrong mission issue"):
+                    publish.publish(self.outbox, self.state, self.remote, base_ref=branch, issue_number=964)
+        self.remote.completed_pr.assert_not_called()
+        export.save(journal, entry)
+        for changes in (dict(state="open", merged=False), dict(merged=False), dict(head=dict(pr["head"], sha="e"*40))):
+            with self.subTest(changes=changes):
+                with patch.object(publish.api, "gh_api", return_value=dict(pr, **changes)):
+                    with self.assertRaisesRegex(ValueError, "previous mission"):
+                        publish.publish(self.outbox, self.state, self.remote, base_ref=branch, issue_number=964)
+        with patch.object(publish.api, "gh_api", side_effect=[pr, dict(commit, parents=[dict(sha=self.base)])]):
+            with self.assertRaisesRegex(ValueError, "previous mission"):
+                publish.publish(self.outbox, self.state, self.remote, base_ref=branch, issue_number=964)
+        with patch.object(publish.api, "gh_api", side_effect=[pr, commit]) as api:
+            publish.publish(self.outbox, self.state, self.remote, base_ref=branch, issue_number=964)
+        self.assertEqual(api.call_args_list[0].args[0], publish.GITHUB + "pulls/31")
+        self.assertEqual(api.call_args_list[1].args[0], publish.GITHUB + "git/commits/" + merge_sha)
+        self.assertEqual(json.loads(journal.read_text()), entry)
+        self.remote.issue.assert_not_called()
+        self.remote.stage_objects.assert_not_called()
+        self.remote.create_ref.assert_not_called()
+        self.remote.open_pr.assert_not_called()
+        self.remote.request.assert_not_called()
+
     def test_branch_batch_does_not_consume_main_batch(self):
         branch = publish.api.LINUX_ONLY_BRANCH
         ready = self.root / "ready.json"

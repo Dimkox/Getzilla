@@ -36,12 +36,12 @@ def checked_base_ref(base_ref):
     return base_ref
 
 
-def read_file(directory, name, maximum):
+def read_file(directory, name, maximum, *, uid=None, mode=0o644):
     fd = os.open(name, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW, dir_fd=directory)
     with os.fdopen(fd, "rb") as stream:
         info = os.fstat(fd)
-        require(stat.S_ISREG(info.st_mode) and info.st_nlink == 1 and info.st_uid == WORKER_UID
-                and stat.S_IMODE(info.st_mode) == 0o644 and 0 < info.st_size <= maximum, "unsafe export")
+        require(stat.S_ISREG(info.st_mode) and info.st_nlink == 1 and info.st_uid == (WORKER_UID if uid is None else uid)
+                and stat.S_IMODE(info.st_mode) == mode and 0 < info.st_size <= maximum, "unsafe export")
         data = stream.read(maximum + 1)
         require(len(data) == info.st_size, "export changed")
         return data
@@ -252,6 +252,24 @@ class Operator:
                 and pr["head"]["sha"] == manifest["head"] and pr["title"] == title and pr["body"] == body,
                 "pull request changed")
 
+    def completed_pr(self, number, manifest):
+        """Only exact terminal merge readback can retire an older mission."""
+        branch = candidate_branch(manifest, self.base_ref)
+        title, body = marker(manifest)
+        pr = api.gh_api(GITHUB + f"pulls/{number}")
+        require(type(pr) is dict and pr.get("number") == number and pr.get("state") == "closed"
+                and pr.get("merged") is True and isinstance(pr.get("merged_at"), str) and pr["merged_at"]
+                and pr["base"]["ref"] == self.base_ref and pr["base"]["repo"]["full_name"] == REPOSITORY
+                and pr["head"]["repo"]["full_name"] == REPOSITORY and pr["head"]["ref"] == branch
+                and pr["head"]["sha"] == manifest["head"] and pr["title"] == title and pr["body"] == body,
+                "previous mission not terminal")
+        merge = pr.get("merge_commit_sha")
+        require(isinstance(merge, str) and re.fullmatch(r"[a-f0-9]{40}", merge),
+                "previous mission merge missing")
+        commit = api.gh_api(GITHUB + "git/commits/" + merge)
+        require(commit["sha"] == merge and [parent["sha"] for parent in commit["parents"]]
+                == [manifest["base"], manifest["head"]], "previous mission merge changed")
+
     def requested(self, text):
         require(api.JIRA_BASE == JIRA, "unexpected Jira origin")
         return any(api.flat(item["body"]).strip() == text for item in api.comments(REVIEW))
@@ -274,6 +292,12 @@ def candidate_branch(manifest, base_ref):
     return f"{prefix}{manifest['issue']}-" + manifest["run_id"][:8]
 
 
+def marker(manifest):
+    issue, run, head = manifest["issue"], manifest["run_id"], manifest["head"]
+    title = f"Factory #{issue} task {manifest['task_id']} run {run} base {manifest['base']} model {manifest['model']}"
+    return title, title + f"\n\nReview the changes for #{issue} at {head}."
+
+
 def deliver(repo, manifest, journal, entry, remote, *, base_ref="main"):
     """Persist each intent first. After a lost reply only observe that effect."""
     if base_ref != "main":
@@ -293,11 +317,9 @@ def deliver(repo, manifest, journal, entry, remote, *, base_ref="main"):
         if base_ref != "main":
             require(remote.branch(base_ref) == manifest["base"], "target base changed")
 
-    run, head = manifest["run_id"], manifest["head"]
-    issue = manifest["issue"]
+    head = manifest["head"]
     branch = candidate_branch(manifest, base_ref)
-    title = f"Factory #{issue} task {manifest['task_id']} run {run} base {manifest['base']} model {manifest['model']}"
-    body = title + f"\n\nReview the changes for #{issue} at {head}."
+    title, body = marker(manifest)
     if entry["stage"] in ("new", "staging"):
         require(remote.branch(branch) is None and remote.pr(branch) is None, "branch or pull already exists")
         if base_ref != "main":
@@ -357,18 +379,32 @@ def publish(outbox, state, remote, *, base_ref="main", issue_number=None):
                 meta = json.loads(read_file(directory, "manifest.json", export.MAX_MANIFEST),
                                   object_pairs_hook=api.unique_object)
                 require(meta["run_id"] == folder.name, "wrong run directory")
-                require(not mission or meta["issue"] == issue_number, "wrong mission issue")
                 journal = state / (folder.name + ".json")
                 started = journal.exists() if base_ref == "main" else os.path.lexists(journal)
-                entry = json.loads(journal.read_bytes()) if started else dict(stage="new", manifest=meta)
-                if not started and base_ref != "main":
-                    entry["base_ref"] = base_ref
+                if started:
+                    if base_ref == "main":
+                        entry = json.loads(journal.read_bytes())
+                    else:
+                        entry = json.loads(read_file(lock, journal.name, 2 * export.MAX_MANIFEST,
+                                                     uid=os.geteuid(), mode=0o600),
+                                           object_pairs_hook=api.unique_object)
+                else:
+                    entry = dict(stage="new", manifest=meta)
+                    if base_ref != "main":
+                        entry["base_ref"] = base_ref
                 require(entry.get("base_ref", "main") == base_ref, "journal base mismatch")
                 require(json.dumps(entry["manifest"], sort_keys=True) == json.dumps(meta, sort_keys=True),
                         "manifest changed")
                 if entry["stage"] == "reviewed" and base_ref == "main":
                     continue
                 export.identity(meta, **export.profile_args(base_ref))
+                if mission and meta["issue"] != issue_number:
+                    require(started and entry["stage"] == "reviewed"
+                            and set(entry) == {"stage", "manifest", "number", "base_ref"}
+                            and type(entry["number"]) is int and entry["number"] > 0
+                            and "files" in meta, "wrong mission issue")
+                    remote.completed_pr(entry["number"], meta)
+                    continue
                 if entry["stage"] == "reviewed":
                     continue
                 data = read_file(directory, "change.bundle", 4 * export.MAX_OUTPUT)
