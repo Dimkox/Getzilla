@@ -137,6 +137,36 @@ class PublicationTests(unittest.TestCase):
                         publish.Operator().clone(target)
                 self.assertFalse(any(call.args[1] == "fetch" for call in commands.call_args_list))
 
+    def test_linux_branch_operator_targets_only_explicit_branch(self):
+        branch = "l5/linux-only-20261225"
+        operator = publish.Operator(base_ref=branch)
+        target = self.root / "linux-seed"
+        with patch.object(publish, "_publisher_seed", return_value=None), patch.object(publish, "git") as command:
+            operator.clone(target)
+        command.assert_called_once_with(target.parent, "clone", "--no-checkout", "--no-tags",
+                                        "--single-branch", "--branch", branch,
+                                        "--no-recurse-submodules", publish.GIT_URL, str(target))
+        with patch.object(publish.api, "gh_api", side_effect=[[], {"number": 31}]) as api:
+            self.assertIsNone(operator.pr("factory/linux-only/963-abc"))
+            self.assertEqual(operator.open_pr("factory/linux-only/963-abc", "title", "body"), 31)
+        self.assertIn("base=l5%2Flinux-only-20261225", api.call_args_list[0].args[0])
+        self.assertEqual(api.call_args_list[1].args[2]["base"], branch)
+        with self.assertRaises(ValueError):
+            publish.Operator(base_ref="other")
+
+    def test_linux_branch_requires_exact_current_base_not_main_ancestor(self):
+        folder = self.export()
+        manifest = json.loads((folder / "manifest.json").read_bytes())
+        target = self.root / "verification-repo"
+        self.clone(target)
+        branch = "l5/linux-only-20261225"
+        ref = "refs/remotes/origin/" + branch
+        export.git(target, "update-ref", ref, self.base)
+        publish.verify(target, folder / "change.bundle", manifest, self.issue, base_ref=branch)
+        export.git(target, "update-ref", ref, manifest["head"])
+        with self.assertRaisesRegex(ValueError, "target base changed"):
+            publish.verify(target, folder / "change.bundle", manifest, self.issue, base_ref=branch)
+
     def test_operator_without_local_release_preserves_full_remote_clone(self):
         target = self.root / "no-seed"
         with patch.object(publish, "_publisher_seed", return_value=None), patch.object(publish, "git") as command:
