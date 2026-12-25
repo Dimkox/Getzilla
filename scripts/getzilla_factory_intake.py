@@ -55,6 +55,17 @@ def read_linux(url):
     return read_public("/repos/Dimkox/Getzilla/git/ref/heads/l5/linux-only-20261225")
 
 
+def selected_ledger(base_ref, *, scheduled):
+    from getzilla_factory.github_intake_context import LINUX_ONLY_BRANCH
+    canonical = packet_scope.ledger_for(base_ref)
+    path = Path(os.environ.get("FACTORY_INTAKE_LEDGER", str(canonical))) if scheduled else Path(
+        os.environ["FACTORY_INTAKE_LEDGER"])
+    if (((base_ref != "main" or "FACTORY_PACKET_BASE_REF" in os.environ) and path != canonical)
+            or (base_ref == "main" and path == packet_scope.ledger_for(LINUX_ONLY_BRANCH))):
+        raise ValueError("wrong branch ledger")
+    return path
+
+
 def utcnow():
     return datetime.now(timezone.utc)
 
@@ -270,11 +281,7 @@ def scheduled(*, check=False):
             raise ValueError("unexpected Factory setting")
         base_ref = packet_scope.configured_base_ref()
         stage = "ledger_unavailable"
-        ledger = Path(os.environ.get("FACTORY_INTAKE_LEDGER", str(packet_scope.ledger_for(base_ref))))
-        from getzilla_factory.github_intake_context import LINUX_ONLY_BRANCH
-        if ((base_ref != "main" and ledger != packet_scope.ledger_for(base_ref))
-                or (base_ref == "main" and ledger == packet_scope.ledger_for(LINUX_ONLY_BRANCH))):
-            raise ValueError("wrong branch ledger")
+        ledger = selected_ledger(base_ref, scheduled=True)
         with scan_lock(ledger) as db:
             stage = "checkout_unavailable"
             with locked_clone(state_for(base_ref)) as checkout:
@@ -348,8 +355,7 @@ def main(*, clock=utcnow, scheduled=False, policy=None, source=None, actors=None
             raise ValueError("branch intake requires scheduled custody")
         if scheduled:
             worker = schedule_guard(policy)
-        ledger = Path(os.environ.get("FACTORY_INTAKE_LEDGER", str(packet_scope.ledger_for(base_ref)))) if scheduled else Path(
-            os.environ["FACTORY_INTAKE_LEDGER"])
+        ledger = selected_ledger(base_ref, scheduled=scheduled)
         with GitHubIssuePoller(REPOSITORY, admission_state=ledger,
                                transport=PublicGitHubTransport(), packet_only=scheduled, base_ref=base_ref) as poller:
             source = source or RepositoryIntakeContextSource(
