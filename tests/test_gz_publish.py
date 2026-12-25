@@ -909,10 +909,13 @@ class PublicationTests(unittest.TestCase):
 
     def test_readonly_inventory_exposes_orphan_journal_without_replaying_publication(self):
         from getzilla_factory.publish_inventory import inspect_inventory, recheck_inventory
-        self.outbox.mkdir()
+        self.outbox.mkdir(mode=0o755)
         self.publish()  # existing fixture creates empty operator directory; no remote calls
         def observe():
             return inspect_inventory(self.outbox,self.state,worker_uid=os.geteuid())
+        self.outbox.chmod(0o775)
+        self.assertIsNone(observe())
+        self.outbox.chmod(0o755)
         empty=observe()
         self.assertIsNotNone(empty)
         self.assertFalse(empty.complete)
