@@ -12,6 +12,7 @@ import shutil
 import stat
 import sys
 import tempfile
+import urllib.parse
 import urllib.request
 
 sys.dont_write_bytecode = True
@@ -30,6 +31,11 @@ REVIEW = "GZDEV-265"
 GIT_URL = "https://github.com/" + REPOSITORY + ".git"
 
 
+def checked_base_ref(base_ref):
+    require(base_ref in ("main", api.LINUX_ONLY_BRANCH), "unsupported publication base")
+    return base_ref
+
+
 def read_file(directory, name, maximum):
     fd = os.open(name, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW, dir_fd=directory)
     with os.fdopen(fd, "rb") as stream:
@@ -41,16 +47,35 @@ def read_file(directory, name, maximum):
         return data
 
 
-def verify(repo, bundle, manifest, issue):
+class TargetBaseChanged(ValueError):
+    """Verified bundle whose exact Linux target tip has advanced."""
+
+    def __init__(self, tip):
+        super().__init__("target base changed")
+        self.tip = tip
+
+
+def verify(repo, bundle, manifest, issue, *, base_ref="main"):
+    target = "refs/remotes/origin/" + checked_base_ref(base_ref)
     ref = export.identity(manifest)
     base, head = manifest["base"], manifest["head"]
-    git(repo, "merge-base", "--is-ancestor", base, "refs/remotes/origin/main")
+    tip = None
+    if base_ref == "main":
+        git(repo, "merge-base", "--is-ancestor", base, target)
+    else:
+        tip = git(repo, "rev-parse", "--verify", target + "^{commit}").decode().strip()
+        require(re.fullmatch(r"[a-f0-9]{40}", tip), "invalid target base")
+        if tip != base:
+            # Distinguish an ordinary advance from an unrelated/invalid source.
+            git(repo, "merge-base", "--is-ancestor", base, tip)
     git(repo, "bundle", "verify", str(bundle))
     require(git(repo, "bundle", "list-heads", str(bundle)).decode().split() == [head, ref],
             "unexpected bundle ref")
     git(repo, "fetch", "--no-tags", "--no-auto-maintenance", "--no-write-fetch-head",
         "--no-recurse-submodules", str(bundle), ref)
     require(export.validate(repo, manifest, issue) == manifest["files"], "manifest mismatch")
+    if tip is not None and tip != base:
+        raise TargetBaseChanged(tip)
 
 
 def _commit(repo, manifest):
@@ -130,6 +155,9 @@ def _copy_seed_objects(source, destination):
 class Operator:
     """Never update a ref. The GitHub create-ref API also rejects a concurrent creator."""
 
+    def __init__(self, base_ref="main"):
+        self.base_ref = checked_base_ref(base_ref)
+
     def issue(self, number):
         """Check the owner, live issue and label independently of the worker outbox."""
         from getzilla_factory.github_intake import _project, owner_label, _github_time
@@ -157,7 +185,7 @@ class Operator:
     def clone(self, path):
         seed = _publisher_seed()
         if seed is None:
-            git(path.parent, "clone", "--no-checkout", "--no-tags", "--single-branch", "--branch", "main",
+            git(path.parent, "clone", "--no-checkout", "--no-tags", "--single-branch", "--branch", self.base_ref,
                 "--no-recurse-submodules", GIT_URL, str(path))
             return
         objects, release_sha = seed
@@ -165,13 +193,21 @@ class Operator:
         _copy_seed_objects(objects, path / ".git" / "objects")
         require(git(path, "cat-file", "-t", release_sha).strip() == b"commit", "invalid publisher seed commit")
         git(path, "update-ref", "refs/heads/publisher-seed", release_sha)
-        # The local release is only an object cache; always fetch actual canonical main.
+        # The local release only seeds objects; always fetch the configured canonical base.
         git(path, "fetch", "--no-tags", "--no-recurse-submodules", "--no-auto-maintenance", "--no-write-fetch-head",
-            GIT_URL, "refs/heads/main:refs/remotes/origin/main")
+            GIT_URL, f"refs/heads/{self.base_ref}:refs/remotes/origin/{self.base_ref}")
 
     def branch(self, name):
         refs = api.gh_api(GITHUB + "git/matching-refs/heads/" + name)
-        return next((r["object"]["sha"] for r in refs if r["ref"] == "refs/heads/" + name), None)
+        target = "refs/heads/" + name
+        if self.base_ref != "main":
+            require(type(refs) is list and all(type(r) is dict and isinstance(r.get("ref"), str)
+                    and r["ref"].startswith(target) and type(r.get("object")) is dict
+                    and isinstance(r["object"].get("sha"), str)
+                    and re.fullmatch(r"[a-f0-9]{40}", r["object"]["sha"]) for r in refs),
+                    "invalid branch observation")
+            require(sum(r["ref"] == target for r in refs) <= 1, "ambiguous branch observation")
+        return next((r["object"]["sha"] for r in refs if r["ref"] == target), None)
 
     def stage_objects(self, repo, manifest):
         """Only upload immutable Git objects, identified and checked by their SHA."""
@@ -195,17 +231,23 @@ class Operator:
         created = api.gh_api(GITHUB + "git/refs", "POST", dict(ref=ref, sha=head))
         require(created["ref"] == ref and created["object"]["sha"] == head, "unexpected branch")
 
-    def pr(self, branch):
-        matches = api.gh_api(GITHUB + "pulls?state=all&base=main&head=Dimkox:" + branch)
+    def pr(self, branch, *, any_base=False):
+        base = urllib.parse.quote(self.base_ref, safe="")
+        query = "" if any_base else "&base=" + base
+        matches = api.gh_api(GITHUB + "pulls?state=all" + query + "&head=Dimkox:" + branch)
+        if any_base or self.base_ref != "main":
+            require(type(matches) is list and all(type(pr) is dict and type(pr.get("number")) is int
+                    and pr["number"] > 0 for pr in matches), "invalid pull request observation")
         require(len(matches) <= 1, "ambiguous pull request")
         return matches[0]["number"] if matches else None
 
     def open_pr(self, branch, title, body):
-        return api.gh_api(GITHUB + "pulls", "POST", dict(base="main", head=branch, title=title, body=body))["number"]
+        return api.gh_api(GITHUB + "pulls", "POST", dict(base=self.base_ref, head=branch, title=title, body=body))["number"]
 
     def check_pr(self, number, branch, manifest, title, body):
         pr = api.gh_api(GITHUB + f"pulls/{number}")
-        require(pr["number"] == number and pr["state"] == "open" and pr["base"]["ref"] == "main"
+        require(pr["number"] == number and pr["state"] == "open" and pr["base"]["ref"] == self.base_ref
+                and (self.base_ref == "main" or pr["base"].get("sha") == manifest["base"])
                 and pr["head"]["repo"]["full_name"] == REPOSITORY and pr["head"]["ref"] == branch
                 and pr["head"]["sha"] == manifest["head"] and pr["title"] == title and pr["body"] == body,
                 "pull request changed")
@@ -227,7 +269,12 @@ class Operator:
             return
 
 
-def deliver(repo, manifest, journal, entry, remote):
+def candidate_branch(manifest, base_ref):
+    prefix = "factory/" if base_ref == "main" else "factory/linux-only/"
+    return f"{prefix}{manifest['issue']}-" + manifest["run_id"][:8]
+
+
+def deliver(repo, manifest, journal, entry, remote, *, base_ref="main"):
     """Persist each intent first. After a lost reply only observe that effect."""
     def record(stage, number=None):
         entry.update(stage=stage, number=number)
@@ -239,14 +286,18 @@ def deliver(repo, manifest, journal, entry, remote):
         current = remote.issue(manifest["issue"])
         require(all(manifest[key] == value for key, value in export.binding(current, manifest["base"]).items()),
                 "issue-changed")
+        if base_ref != "main":
+            require(remote.branch(base_ref) == manifest["base"], "target base changed")
 
     run, head = manifest["run_id"], manifest["head"]
     issue = manifest["issue"]
-    branch = f"factory/{issue}-" + run[:8]
+    branch = candidate_branch(manifest, base_ref)
     title = f"Factory #{issue} task {manifest['task_id']} run {run} base {manifest['base']} model {manifest['model']}"
     body = title + f"\n\nReview the changes for #{issue} at {head}."
     if entry["stage"] in ("new", "staging"):
         require(remote.branch(branch) is None and remote.pr(branch) is None, "branch or pull already exists")
+        if base_ref != "main":
+            unchanged()
         record("staging")
         remote.stage_objects(repo, manifest)
         require(remote.branch(branch) is None, "branch already exists")
@@ -280,8 +331,11 @@ def deliver(repo, manifest, journal, entry, remote):
     record("reviewed", number)
 
 
-def publish(outbox, state, remote):
+def publish(outbox, state, remote, *, base_ref="main"):
     import fcntl
+    checked_base_ref(base_ref)
+    if type(remote) is Operator:
+        require(remote.base_ref == base_ref, "publication base mismatch")
     state.mkdir(parents=True, mode=0o700, exist_ok=True)
     require(state.resolve() == state and state.stat().st_uid == os.geteuid()
             and stat.S_IMODE(state.stat().st_mode) == 0o700, "private journal required")
@@ -299,7 +353,11 @@ def publish(outbox, state, remote):
                                   object_pairs_hook=api.unique_object)
                 require(meta["run_id"] == folder.name, "wrong run directory")
                 journal = state / (folder.name + ".json")
-                entry = json.loads(journal.read_bytes()) if journal.exists() else dict(stage="new", manifest=meta)
+                started = journal.exists() if base_ref == "main" else os.path.lexists(journal)
+                entry = json.loads(journal.read_bytes()) if started else dict(stage="new", manifest=meta)
+                if not started and base_ref != "main":
+                    entry["base_ref"] = base_ref
+                require(entry.get("base_ref", "main") == base_ref, "journal base mismatch")
                 require(json.dumps(entry["manifest"], sort_keys=True) == json.dumps(meta, sort_keys=True),
                         "manifest changed")
                 if entry["stage"] == "reviewed":
@@ -314,6 +372,8 @@ def publish(outbox, state, remote):
                 issue = remote.issue(meta["issue"])
                 require(all(meta[k] == v for k, v in export.binding(issue, meta["base"]).items()), "issue changed")
             except (ValueError, RuntimeError):
+                if base_ref != "main" and started:
+                    raise
                 refused = True
                 continue
             with tempfile.TemporaryDirectory(dir=state) as temp:
@@ -322,8 +382,20 @@ def publish(outbox, state, remote):
                 bundle.write_bytes(data)
                 bundle.chmod(0o400)
                 remote.clone(repo)
-                verify(repo, bundle, meta, issue)
-                deliver(repo, meta, journal, entry, remote)
+                try:
+                    verify(repo, bundle, meta, issue, base_ref=base_ref)
+                except TargetBaseChanged as exc:
+                    if base_ref == "main" or started or entry["stage"] != "new":
+                        raise
+                    # Never move past an uncertain write. A stale, validated bundle
+                    # without a journal is isolated only after fresh remote proof.
+                    require(remote.branch(base_ref) == exc.tip, "target base changed again")
+                    branch = candidate_branch(meta, base_ref)
+                    require(remote.branch(branch) is None and remote.pr(branch, any_base=True) is None,
+                            "branch or pull already exists")
+                    refused = True
+                    continue
+                deliver(repo, meta, journal, entry, remote, base_ref=base_ref)
         require(not refused, "one or more issues refused")
     finally:
         os.close(lock)
