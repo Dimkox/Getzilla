@@ -1113,6 +1113,8 @@ def worker_from_environment() -> WorkerProcess:
                                      or not os.environ.get("FACTORY_WORKFLOW_ROOT_TASK")):
         # The native writer runs one published product root behind the boundary, or it does not start.
         raise LauncherError("native_worker_configuration")
+    if _native_profile(profile) and os.environ.get("FACTORY_WORKFLOW_REPOSITORY") != settings.worker_repository:
+        raise LauncherError("native_worker_repository_mismatch")
     actors, worker, token_file, token = _worker_actor(settings)
     if _native_profile(profile):
         # The native lab worker runs the staged client of this release that its own loaded profile names, or it
