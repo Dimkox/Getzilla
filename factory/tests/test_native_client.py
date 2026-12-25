@@ -70,6 +70,32 @@ class NativeClientCase(unittest.TestCase):
 
 
 class NativeClientTests(NativeClientCase):
+    def test_socket_budget_tracks_serialized_bytes_at_each_bound(self):
+        import stat
+        from unittest.mock import Mock
+
+        proxy = Mock(spec=Path)
+        proxy.is_absolute.return_value = True
+        proxy.lstat.return_value.st_mode = stat.S_IFSOCK
+        sources = {"src/answer.py": "non-ASCII: \u0436".encode("utf-8")}
+        with patch.object(native_client.socket, "socket") as sock:
+            client = sock.return_value.__enter__.return_value
+            client.makefile.return_value.__enter__.return_value.read.return_value = (
+                b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{}"
+            )
+
+            def wire_size(task):
+                self.assertEqual(native_client.request(proxy, MODEL, task, sources), b"{}")
+                return len(client.sendall.call_args.args[0].split(b"\r\n\r\n", 1)[1])
+
+            overhead = wire_size("")
+            self.assertEqual(client.settimeout.call_args.args[0], 330)
+            for size, seconds in ((32768, 330), (32769, 360), (65536, 360), (65537, 390),
+                                  (262144, 540), (262145, 570), (524288, 570)):
+                with self.subTest(size=size):
+                    self.assertEqual(wire_size("x" * (size - overhead)), size)
+                    self.assertEqual(client.settimeout.call_args.args[0], seconds)
+
     def test_a_complete_answer_replaces_only_the_changed_file(self):
         self.answer.chmod(0o755)
         inode, untouched = self.answer.stat().st_ino, self.other.stat().st_mtime_ns

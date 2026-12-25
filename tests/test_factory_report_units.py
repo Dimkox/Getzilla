@@ -45,6 +45,21 @@ class FactoryTaskReportTests(unittest.TestCase):
         self.assertNotIn("/home/", json.dumps(data))
         self.assertNotIn("private contents", json.dumps(data))
 
+    def test_json_subreason_is_closed_and_legacy_code_remains_supported(self):
+        rows = [
+            (1196, 2, "needs_human", NOW, "validation",
+             "local writer result writer_failed: answer_not_json_reasoning_only (model=vendor/example:free)", None),
+            (1194, 1, "needs_human", NOW, "validation",
+             "local writer result writer_failed: answer_not_json (model=vendor/example:free)", None),
+            (1193, 1, "needs_human", NOW, None,
+             "local writer result writer_failed: answer_not_json_arbitrary_text (model=vendor/example:free)", None),
+        ]
+        data = report.project(rows)
+        self.assertEqual([x["failure_detail"] for x in data],
+                         ["answer_not_json_reasoning_only", "answer_not_json", "unclassified_failure"])
+        self.assertEqual(data[0]["model"], "vendor/example:free")
+        self.assertIsNone(data[2]["model"])
+
     def test_projection_is_bounded_even_if_given_more_than_twenty_rows(self):
         rows = [(n, 1, "queued", NOW, None, None, None) for n in range(25, 0, -1)]
         self.assertEqual([x["issue"] for x in report.project(rows)], list(range(25, 5, -1)))

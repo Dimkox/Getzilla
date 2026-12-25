@@ -12,10 +12,10 @@ import unittest
 from unittest.mock import Mock
 
 from factory.tests.test_github_delivery import subject
+from factory.tests.test_github_delivery_branch import LocalGitFixtureRunner
 from getzilla_factory.github_delivery import DeliveryError
 from getzilla_factory.github_delivery_transport import GhBranchTransport
 from getzilla_factory.github_delivery_merge import GhMergeObserver, MergeExpectation
-from pilot.live_github import SubprocessCommandRunner
 
 
 @unittest.skipUnless(sys.platform == "linux", "pinned native Git runs on Linux")
@@ -64,7 +64,7 @@ class MergedEffectTests(unittest.TestCase):
         self.inventory = [self.pr]
         self.tip = merged
         outer = self
-        real = SubprocessCommandRunner()
+        real = LocalGitFixtureRunner()
 
         class Runner:
             def run(self, **kw):

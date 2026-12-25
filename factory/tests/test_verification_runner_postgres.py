@@ -7,6 +7,12 @@ refused before anything is written, so the semantic tables stay empty.
 """
 
 import os
+import subprocess
+import json
+from copy import deepcopy
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from unittest.mock import patch
 import unittest
 import uuid
 from dataclasses import replace
@@ -26,7 +32,9 @@ from getzilla_factory.semantic_contracts import (
     SemanticVerdictV1,
     ValidatorIdentityV1,
 )
-from getzilla_factory.service import FactoryService
+from getzilla_factory.service import AuthorizationError, FactoryService
+from getzilla_factory.execution_contracts import ExecutionContractError
+from getzilla_factory.workflow import NativeWorkflowBoundary
 from getzilla_factory.store import (
     PostgresFactoryStore,
     PostgresSemanticAdjudicatorStore,
@@ -38,7 +46,8 @@ from getzilla_factory.verification_runner import (
     VerificationRunner,
     VerificationStaleError,
 )
-from getzilla_factory.workspace import WorkspaceSnapshotV1
+from getzilla_factory.workspace import (WorkspaceSnapshotV1, TrustedGitBroker, TrustedWorkspaceBroker,
+                                        WorkspaceHandle, WorkspacePolicy)
 
 DATABASE_URL = os.environ.get("FACTORY_TEST_DATABASE_URL")
 
@@ -206,7 +215,7 @@ class VerificationRunnerPostgresTests(unittest.TestCase):
         self.store = PostgresFactoryStore(self.runtime_url)
         self.service = FactoryService(self.store)
 
-    def finalized_writer_result(self, source):
+    def finalized_writer_result(self, source, repo=None, base=None, native_fixture=None):
         """Intake one task and run the writer to a finalized, verified-ready result."""
         import psycopg
 
@@ -221,7 +230,7 @@ class VerificationRunnerPostgresTests(unittest.TestCase):
                     uuid.uuid4(),
                     now,
                     "adaptive-trust-ci/verified@06ecf1c875bc",
-                    "3" * 40,
+                    base or "3" * 40,
                     "external-trust-ci-api",
                     canonical_digest({"fixture": source}),
                     "owner/repository",
@@ -233,7 +242,31 @@ class VerificationRunnerPostgresTests(unittest.TestCase):
         payload["repository_id"] = "owner/repository"
         payload["source_id"] = source
         payload["m0_authority"]["observed_at"] = now.isoformat()
-        task = self.service.intake(payload, actor=OPERATOR, now=now).task
+        workflow_candidate = None
+        if native_fixture is None:
+            task = self.service.intake(payload, actor=OPERATOR, now=now).task
+        else:
+            from getzilla.workflow_factory_port import NativeWorkflowPort
+            descriptors = {node['source_id']: node for node in native_fixture.boundary.describe()['nodes']}
+            tasks = {}
+            for row in native_fixture.rows:
+                body = deepcopy(row[3])
+                body.pop('intent_digest')
+                body.pop('idempotency_key')
+                body['request_id'] = f'request-{uuid.uuid4()}'
+                body['source_digest'] = descriptors[body['source_id']]['source_digest']
+                body['exact_base_sha'] = base
+                for field in ('architecture', 'governance'):
+                    body[field].update(exact_base_sha=base, exact_head_sha=base)
+                body['m0_authority'] = valid_intake()['m0_authority']
+                body['m0_authority'].update(observed_at=now.isoformat(), exact_head_sha=base)
+                tasks[body['source_id']] = self.service.intake(body, actor=OPERATOR, now=now).task
+            task = tasks[NativeWorkflowBoundary.source_id('change', 'a')]
+            boundary = NativeWorkflowBoundary(native_fixture.root, 'owner/repository',
+                verify_authority=self.store._verify_m0_authority, native_port=NativeWorkflowPort(native_fixture.root))
+            self.store.workflow_boundary = boundary
+            with boundary.locked(), self.store._transaction() as cursor:
+                workflow_candidate = boundary.candidate(cursor, 'a')
         packet = valid_packet()
         packet["provider"]["capabilities"] = ["structured_output", "usage"]
         selection = {
@@ -257,6 +290,7 @@ class VerificationRunnerPostgresTests(unittest.TestCase):
             actor=WORKER,
             now=datetime.now(timezone.utc),
             idempotency_key="1" * 64,
+            workflow_candidate=workflow_candidate,
         )
         self.service.commit_execution_proposal(
             execution.lease,
@@ -304,8 +338,15 @@ class VerificationRunnerPostgresTests(unittest.TestCase):
                 actor=WORKER,
                 idempotency_key=str(index) * 64,
             )
+        snapshot_broker = TrustedSnapshotBroker()
+        if repo:
+            workspace = TrustedWorkspaceBroker()
+            workspace.register(WorkspaceHandle(execution.lease.task_id, execution.lease.run_id,
+                                              execution.workspace_handle),
+                               WorkspacePolicy(("answer.py",), ("read", "write"), (), ()), repo)
+            snapshot_broker = TrustedGitBroker(workspace)
         result = FactoryService(
-            self.store, snapshot_broker=TrustedSnapshotBroker()
+            self.store, snapshot_broker=snapshot_broker
         ).finalize_execution(
             execution.lease,
             packet_digest=execution.packet_digest,
@@ -413,6 +454,65 @@ class VerificationRunnerPostgresTests(unittest.TestCase):
             inputs=inputs,
             coordinator_actor=coordinator_actor,
         )
+
+    def test_native_source_readback_real_graph_pg_and_git_no_publication(self):
+        # Real canonical native artifacts, durable intake/claim, actual Git
+        # snapshot and real role-separated coordinator read. Test-only authority.
+        from factory.tests.test_workflow_claim import NativeBoundaryTests
+        native = NativeBoundaryTests()
+        native.setUp()
+        self.addCleanup(native.doCleanups)
+        native.route['session_id'] = WORKER.actor_id
+        (native.root / '.getzilla/runtime/active-route.json').write_text(json.dumps(native.route))
+        temp = TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        repo = Path(temp.name).resolve()
+
+        def git(*args):
+            return subprocess.check_output(('git', '-C', str(repo), *args), text=True).strip()
+
+        git('init', '-q')
+        git('config', 'user.name', 'fixture')
+        git('config', 'user.email', 'fixture@example.invalid')
+        for number in (0, 41):
+            (repo / 'answer.py').write_text(f'def answer():\n    return {number}\n')
+            git('add', 'answer.py')
+            git('commit', '-qm', 'fixture')
+            if number == 0:
+                base = git('rev-parse', 'HEAD')
+        with patch('getzilla.util.git_head', return_value=base):
+            task, result = self.finalized_writer_result('t07-canonical-source', repo, base, native)
+            self.assertEqual(result.exact_head_sha, git('rev-parse', 'HEAD'))
+            fixture = self.verification_fixture(task, result)
+            material, records = fixture.service.native_verification_source(task.task_id,
+                result.workspace_result_digest, actor=fixture.coordinator_actor)
+            self.assertEqual(material['result'], result)
+            self.assertEqual(records, {
+                'acceptance_criterion:AC-001': {'id': 'AC-001', 'statement': 'safe import'},
+                'invariant:INV-001': {'id': 'INV-001', 'statement': 'native authority'},
+                'forbidden_outcome:FORBID-001': {'id': 'FORBID-001', 'statement': 'no elevation'},
+            })
+            self.assertEqual(self.store.workflow_semantic_requirements(material['packet']), frozenset(records))
+            records['invariant:INV-001']['statement'] = 'caller substitution'
+            _, reread = fixture.service.native_verification_source(task.task_id,
+                result.workspace_result_digest, actor=fixture.coordinator_actor)
+            self.assertEqual(reread['invariant:INV-001']['statement'], 'native authority')
+            self.assertNotEqual(canonical_digest(records['invariant:INV-001']),
+                                canonical_digest(reread['invariant:INV-001']))
+            denied = replace(fixture.coordinator_actor, scopes=frozenset({'semantic:read'}))
+            with self.assertRaises(AuthorizationError):
+                fixture.service.native_verification_source(task.task_id, result.workspace_result_digest, actor=denied)
+            # Original source changed in isolated temp native fixture only.
+            spec = native.root / '.getzilla/runtime/changes/change/change-spec.yaml'
+            amended = json.loads(spec.read_text())
+            amended['invariants'][0]['statement'] = 'different source obligation'
+            spec.write_text(json.dumps(amended))
+            with self.assertRaisesRegex(ExecutionContractError, 'semantic_native_binding_mismatch'):
+                fixture.service.native_verification_source(task.task_id, result.workspace_result_digest,
+                    actor=fixture.coordinator_actor)
+        import psycopg
+        with psycopg.connect(DATABASE_URL) as connection:
+            self.assertEqual(connection.execute('SELECT count(*) FROM factory.semantic_subjects').fetchone()[0], 0)
 
     def test_verified_candidate_publishes_verdict_readable_from_store(self):
         task, result = self.finalized_writer_result("t07-runner-e2e")

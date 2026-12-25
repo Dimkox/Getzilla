@@ -576,9 +576,64 @@ class PostgresFactoryTests(unittest.TestCase):
             snapshot = store.workflow_ready(owner=WORKER.actor_id)
             self.assertEqual(snapshot['ready'], ['a'])
             self.assertEqual(snapshot['blocked']['b'], ['dependency:a'])
-            report = store.product_report(root_id, root.repository_id, 'claw', mission_children=())
+            default_report = store.product_report(root_id, root.repository_id, 'claw')
+            report = store.product_report(root_id, root.repository_id, 'claw', mission_children=(), provider_usage=True)
             self.assertTrue(report['mission_attempts']['complete'])
             self.assertEqual(report['mission_attempts']['observed_tasks'], 3)
+            self.assertEqual(report['provider_usage'], {
+                'attempt_history_complete': True, 'total_attempts': 0, 'known_attempts': 0,
+                'attempts_with_observations': 0, 'known_subtotal_usd_micros': None,
+            })
+            # The report's authorization alone does not establish that the roster
+            # is the exact persisted graph publication. Corrupt only this local
+            # disposable database's response, leaving real admissions untouched.
+            from getzilla_factory.workflow import root_workflow_publication_key
+
+            key = root_workflow_publication_key(root_id)
+            original = success.json()
+            for forged in (
+                dict(original, nodes={'a': roster['b'], 'b': roster['a']}),
+                dict(original, nodes={'a': roster['a']}),
+                dict(original, graph_digest='0' * 64),
+            ):
+                with self.subTest(forged=forged):
+                    with psycopg.connect(DATABASE_URL) as connection:
+                        connection.execute("UPDATE factory.command_results SET result=%s::jsonb WHERE idempotency_key=%s",
+                                           (json.dumps(forged), key))
+                    try:
+                        with self.assertRaisesRegex(StoreUnavailable, 'product workflow roster unavailable'):
+                            store.product_report(root_id, root.repository_id, 'claw',
+                                                 mission_children=(), provider_usage=True)
+                    finally:
+                        with psycopg.connect(DATABASE_URL) as connection:
+                            connection.execute("UPDATE factory.command_results SET result=%s::jsonb WHERE idempotency_key=%s",
+                                               (json.dumps(original), key))
+                    self.assertEqual(store.product_report(root_id, root.repository_id, 'claw'), default_report)
+            # Even an intact publication and correlated intake receipt need the
+            # original persisted child admission event and generation.
+            with psycopg.connect(DATABASE_URL) as connection:
+                connection.execute("UPDATE factory.task_events SET action='fixture_missing_intake' "
+                                   "WHERE task_id=%s AND action='intake_queued'", (roster['a'],))
+            try:
+                with self.assertRaisesRegex(StoreUnavailable, 'product workflow roster unavailable'):
+                    store.product_report(root_id, root.repository_id, 'claw', mission_children=())
+            finally:
+                with psycopg.connect(DATABASE_URL) as connection:
+                    connection.execute("UPDATE factory.task_events SET action='intake_queued' "
+                                       "WHERE task_id=%s AND action='fixture_missing_intake'", (roster['a'],))
+            with psycopg.connect(DATABASE_URL) as connection:
+                previous_generation = connection.execute(
+                    "SELECT generation FROM factory.tasks WHERE task_id=%s", (roster['a'],)).fetchone()[0]
+                connection.execute("UPDATE factory.tasks SET generation=generation+1 WHERE task_id=%s", (roster['a'],))
+            try:
+                with self.assertRaisesRegex(StoreUnavailable, 'product workflow roster unavailable'):
+                    store.product_report(root_id, root.repository_id, 'claw', mission_children=())
+            finally:
+                with psycopg.connect(DATABASE_URL) as connection:
+                    connection.execute("UPDATE factory.tasks SET generation=%s WHERE task_id=%s",
+                                       (previous_generation, roster['a']))
+            self.assertTrue(store.product_report(root_id, root.repository_id, 'claw',
+                                                 mission_children=())['mission_attempts']['complete'])
             # After the publication the graph does not depend on the deadline of the root.
             with psycopg.connect(DATABASE_URL) as connection:
                 connection.execute("UPDATE factory.tasks SET deadline_at=clock_timestamp()-interval '1 hour' WHERE task_id=%s",
@@ -1690,6 +1745,11 @@ class PostgresFactoryTests(unittest.TestCase):
             ))
         self.assertEqual(sum(isinstance(item, ResultAdmission) for item in competing_results), 1)
         self.assertEqual(sum(isinstance(item, StoreError) for item in competing_results), 1)
+
+    def test_retained_native_decision_and_accepted_root_are_required_for_source_only_binding(self):
+        from factory.tests.test_claw_target_binding import _NativeTargetBindingFixture
+
+        _NativeTargetBindingFixture.exercise(self)
 
     def test_result_dispatch_is_fenced_restart_safe_and_never_blindly_reposts_unknown(self):
         import psycopg
@@ -8294,6 +8354,132 @@ class PostgresFactoryTests(unittest.TestCase):
             )
             self.assertEqual(cursor.fetchone()[0], "bound")
 
+
+    def test_repair_child_reconciliation_recovers_intake_before_binding(self):
+        fixture = self.semantic_repair_fixture(
+            namespace="broker-reconcile-root", source_id="broker-reconcile-root",
+            result_head_sha="4" * 40,
+        )
+        coordinator_store = PostgresSemanticCoordinatorStore(self.semantic_coordinator_url)
+        request = self.semantic_repair_request(fixture)
+        repair = coordinator_store.request_repair(
+            fixture["task"].task_id, request, idempotency_key=canonical_digest({"broker": "reconcile"}),
+        )
+        self.assertEqual(repair.decision, "repair")
+        proposal = repair.child_proposal
+        repository = fixture["task"].repository_id
+        self.assertIsNone(self.store.repair_child_binding(proposal, repository_id=repository))
+        child = self.semantic_repair_fixture(
+            namespace="broker-reconcile-child", source_id=proposal.digest,
+            child_source_digest=proposal.digest, parent_repair=repair,
+            result_head_sha="5" * 40, intake_only=True,
+        )
+        expected = RepairChildTaskBindingV1.from_dict({
+            "schema_version": 1, "child_proposal_digest": proposal.digest,
+            "child_task_id": child["task"].task_id, "child_intent_digest": child["intent_digest"],
+        })
+        # A crash after intake but before binding must not enqueue another child.
+        self.assertEqual(self.store.repair_child_binding(proposal, repository_id=repository), expected)
+        from getzilla_factory.repair_child_broker import FactoryRepairChildBroker
+
+        def no_duplicate_prepare(*_):
+            raise AssertionError("an already admitted child must be reconciled, not prepared again")
+
+        service = FactoryService(self.store, semantic_store=coordinator_store)
+        service.repair_child_broker = FactoryRepairChildBroker(
+            service, actor=REPAIR_CHILD_BROKER, prepare=no_duplicate_prepare,
+        )
+        coordinator_actor = Actor("repair-coordinator", "operator", frozenset({"semantic:repair"}),
+                                  frozenset({repository}))
+        for _ in range(2):
+            self.assertEqual(service.request_semantic_repair(
+                fixture["task"].task_id, request, actor=coordinator_actor,
+                idempotency_key=canonical_digest({"broker": "reconcile"}),
+            ), repair)
+        self.assertEqual(self.store.repair_child_binding(proposal, repository_id=repository), expected)
+        with self.assertRaises(StoreError):
+            self.store.repair_child_binding(proposal, repository_id="other/repository")
+        import psycopg
+        with psycopg.connect(DATABASE_URL) as connection:
+            count = connection.execute(
+                "SELECT count(*) FROM factory.tasks WHERE repository_id=%s AND source_id=%s",
+                (repository, proposal.digest),
+            ).fetchone()[0]
+        self.assertEqual(count, 1)
+
+    def test_repair_broker_intakes_exact_authorized_child_once(self):
+        from getzilla_factory.execution_contracts import ExecutionContractError
+        from getzilla_factory.repair_child_broker import FactoryRepairChildBroker
+
+        fixture = self.semantic_repair_fixture(
+            namespace="broker-new-root", source_id="broker-new-root", result_head_sha="4" * 40,
+        )
+        coordinator_store = PostgresSemanticCoordinatorStore(self.semantic_coordinator_url)
+        request = self.semantic_repair_request(fixture)
+        key = canonical_digest({"broker": "new-child"})
+        repair = coordinator_store.request_repair(fixture["task"].task_id, request, idempotency_key=key)
+        proposal = repair.child_proposal
+        repository = fixture["task"].repository_id
+        service = FactoryService(self.store, semantic_store=coordinator_store)
+        calls = []
+        bad = True
+
+        def prepare(proof, packet, now):
+            calls.append(proof.digest)
+            body = self.store.prepare_repair_child_intake(proof, packet, now)
+            if bad:
+                body["acceptance_ids"] = body["acceptance_ids"][:-1]
+            return body
+
+        service.repair_child_broker = FactoryRepairChildBroker(
+            service, actor=REPAIR_CHILD_BROKER, prepare=prepare,
+        )
+        actor = Actor("repair-coordinator", "operator", frozenset({"semantic:repair"}),
+                      frozenset({repository}))
+        with self.assertRaisesRegex(StoreError, "repair child authority unavailable"):
+            service.request_semantic_repair(fixture["task"].task_id, request, actor=actor, idempotency_key=key)
+        self.assertIsNone(self.store.repair_child_binding(proposal, repository_id=repository))
+        # A stale or foreign-issuer observation must not prepare a child.
+        stale = self.payload(repository=repository, authority_at=datetime.now(timezone.utc) - timedelta(seconds=301))
+        stale["m0_authority"]["exact_head_sha"] = proposal.parent_exact_head_sha
+        self.record_authority(stale)
+        import psycopg
+        with psycopg.connect(DATABASE_URL) as connection:
+            connection.execute(
+                """INSERT INTO factory.m0_authority_observations
+                   (observation_id,observed_at,check_name,exact_head_sha,issuer,evidence_digest,repository_id,policy_digest)
+                   VALUES (%s,%s,%s,%s,%s,%s,%s,%s)""",
+                (uuid.uuid4(), datetime.now(timezone.utc), stale["m0_authority"]["check_name"],
+                 proposal.parent_exact_head_sha, "foreign-fixture-issuer", uuid.uuid4().hex * 2,
+                 repository, stale["policy_digest"]),
+            )
+        with self.assertRaisesRegex(StoreError, "repair child authority unavailable"):
+            service.request_semantic_repair(fixture["task"].task_id, request, actor=actor, idempotency_key=key)
+        self.assertIsNone(self.store.repair_child_binding(proposal, repository_id=repository))
+        # Only the existing trusted observation producer may qualify the parent result.
+        # This disposable PG fixture records its own explicit observation.
+        qualified = self.payload(repository=repository, authority_at=datetime.now(timezone.utc))
+        qualified["m0_authority"]["exact_head_sha"] = proposal.parent_exact_head_sha
+        self.record_authority(qualified)
+        with self.assertRaisesRegex(ExecutionContractError, "repair_child_intake_mismatch"):
+            service.request_semantic_repair(fixture["task"].task_id, request, actor=actor, idempotency_key=key)
+        self.assertIsNone(self.store.repair_child_binding(proposal, repository_id=repository))
+        bad = False
+        for _ in range(2):
+            self.assertEqual(service.request_semantic_repair(
+                fixture["task"].task_id, request, actor=actor, idempotency_key=key,
+            ), repair)
+        self.assertEqual(calls, [proposal.digest] * 4)
+        binding = self.store.repair_child_binding(proposal, repository_id=repository)
+        self.assertIsNotNone(binding)
+        self.assertEqual(coordinator_store.bind_repair_child(binding), binding)
+        import psycopg
+        with psycopg.connect(DATABASE_URL) as connection:
+            count = connection.execute(
+                "SELECT count(*) FROM factory.tasks WHERE repository_id=%s AND source_id=%s",
+                (repository, proposal.digest),
+            ).fetchone()[0]
+        self.assertEqual(count, 1)
 
     def test_repair_source_identity_and_claim_owner_are_atomic(self):
         import psycopg

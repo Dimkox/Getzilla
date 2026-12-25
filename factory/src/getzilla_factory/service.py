@@ -352,6 +352,17 @@ class FactoryService:
             task_id, workspace_result_digest
         )
 
+    def native_verification_source(self, task_id, workspace_result_digest, *, actor: Actor):
+        """Read only the original obligations applicable to this finalized native result."""
+        material = self.semantic_candidate(task_id, workspace_result_digest, actor=actor)
+        packet, result = material.get("packet"), material.get("result")
+        if (not isinstance(packet, TaskPacketV1) or packet.task_id != task_id
+                or not isinstance(result, WorkspaceResultV1) or result.task_id != task_id
+                or result.workspace_result_digest != workspace_result_digest):
+            raise ExecutionContractError("semantic_native_binding_mismatch")
+        requirements = self.store.workflow_semantic_requirements(packet, include_source=True)
+        return material, requirements
+
     def get_semantic_subject(
         self, task_id: str, subject_digest: str, *, actor: Actor
     ):
