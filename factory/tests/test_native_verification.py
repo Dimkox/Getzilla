@@ -70,6 +70,17 @@ class NativeHoldoutTests(unittest.TestCase):
         wrong = NativeBehaviorProbe("wrong_exception", "answer", "answer", arguments, "null",
                                     arguments, utc_datetime_args=True, expected_value_error_sha256="b" * 64)
         self.assertFalse(execute_native_probe(self.repo, self.scratch, self.result, base, wrong).passed)
+        base = self.commit("def answer(record):\n    return 42\n")
+        head = self.commit("def answer(record):\n    record['date']={'$utc':record['date'].isoformat()}\n    return 42\n")
+        facts = self.result.to_dict(include_digest=False)
+        facts["exact_head_sha"] = head
+        self.result = WorkspaceResultV1.from_facts(facts)
+        self.git("update-ref", result_ref(self.result.task_id, self.result.run_id), head)
+        arguments = '[{"date":{"$utc":"2026-12-25T00:00:00+00:00"}}]'
+        probe = NativeBehaviorProbe("typed_mutation", "answer", "answer", arguments, "42",
+                                    arguments, utc_datetime_args=True)
+        self.assertFalse(execute_native_probe(self.repo, self.scratch, self.result, base, probe).passed)
+
 
 
     def test_broken_behavior_cannot_pass_even_with_green_baseline(self):

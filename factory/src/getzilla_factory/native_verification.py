@@ -148,6 +148,8 @@ def observe():
         if type(value) is date_type:
             return {"$utc": value.isoformat()}
         if isinstance(value, dict):
+            if "$utc" in value:
+                raise ValueError("reserved UTC tag introduced by candidate")
             return {k: encode_dates(v) for k,v in value.items()}
         if isinstance(value, list):
             return [encode_dates(v) for v in value]
