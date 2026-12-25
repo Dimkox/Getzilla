@@ -22,6 +22,14 @@ from .github_transport import GitHubRateLimited
 
 REPOSITORY = 'Dimkox/Getzilla'
 HEADS_URL = 'https://api.github.com/repos/Dimkox/Getzilla/git/ref/heads/main'
+LINUX_ONLY_BRANCH = 'l5/linux-only-20261225'
+LINUX_HEADS_URL = 'https://api.github.com/repos/Dimkox/Getzilla/git/ref/heads/' + LINUX_ONLY_BRANCH
+
+
+def checked_base_ref(base_ref):
+    if base_ref not in ('main', LINUX_ONLY_BRANCH):
+        raise ValueError('unsupported trusted intake base')
+    return base_ref
 # The context plans a task on the base. It is not a handoff of a candidate change.
 # The marker is bound into spec_digest, so the digest of a base-planned context can
 # never equal the digest of a context that was built for another purpose.
@@ -137,7 +145,8 @@ def _checkout(root: Path, base: str, owner_uid: int, read_git) -> None:
         raise _refused('trusted checkout replaces the verified base')
 
 
-def main_sha(raw):
+def branch_sha(raw, *, base_ref):
+    checked_base_ref(base_ref)
     if not isinstance(raw, bytes) or not 0 < len(raw) <= MAX_ANSWER_BYTES:
         raise _refused('trusted GitHub base is unavailable')
     try:
@@ -145,16 +154,20 @@ def main_sha(raw):
     except (UnicodeDecodeError, ValueError) as exc:
         raise _refused('trusted GitHub base is unavailable') from exc
     head = answer.get('object') if isinstance(answer, dict) else None
-    if (not isinstance(head, dict) or answer.get('ref') != 'refs/heads/main' or head.get('type') != 'commit'
+    if (not isinstance(head, dict) or answer.get('ref') != 'refs/heads/' + base_ref or head.get('type') != 'commit'
             or not isinstance(head.get('sha'), str) or not HEX40.fullmatch(head['sha'])):
         raise _refused('trusted GitHub base is unavailable')
     return head['sha']
 
 
+def main_sha(raw):
+    return branch_sha(raw, base_ref='main')
+
+
 class RepositoryIntakeContextSource:
     """Read verified repository state and handoffs bound to the exact base (IntakeContextSource)."""
 
-    def __init__(self, root: Path, *, owner_uid, fetch, trusted, read_git, clock=None):
+    def __init__(self, root: Path, *, owner_uid, fetch, trusted, read_git, clock=None, base_ref="main"):
         """`owner_uid` owns every entry of the clone and is not the worker.
 
         `trusted()` returns (architecture_evidence, build_governance_handoff, load_governance).
@@ -165,6 +178,7 @@ class RepositoryIntakeContextSource:
             # The owner of the clone can change it; the worker that reads it never owns it.
             raise ValueError('the intake worker must not own the clone')
         self._owner_uid = owner_uid
+        self.base_ref = checked_base_ref(base_ref)
         if not callable(fetch) or not callable(trusted) or not callable(read_git):
             raise ValueError('an injected fetch, isolated Git reader and trusted handoff builders are required')
         self.root = Path(root)
@@ -177,12 +191,12 @@ class RepositoryIntakeContextSource:
         if not isinstance(repository, str) or repository.lower() != REPOSITORY.lower():
             raise _refused('verified base is read only for Dimkox/Getzilla')
         try:
-            raw = self.fetch(HEADS_URL)
+            raw = self.fetch(HEADS_URL if self.base_ref == "main" else LINUX_HEADS_URL)
         except GitHubRateLimited:
             raise
         except Exception as exc:  # any transport failure is a refusal, never a fallback
             raise _refused('trusted GitHub base is unavailable') from exc
-        return main_sha(raw)
+        return branch_sha(raw, base_ref=self.base_ref)
 
     def build_context(self, projection: GitHubIssueProjection, exact_base_sha: str) -> IntakeContext | None:
         if (type(projection) is not GitHubIssueProjection or not isinstance(exact_base_sha, str)

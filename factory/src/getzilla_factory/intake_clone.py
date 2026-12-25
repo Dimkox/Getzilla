@@ -9,7 +9,7 @@ import sys
 import tempfile
 
 from .contracts import HEX40
-from .github_intake_context import main_sha
+from .github_intake_context import main_sha, checked_base_ref
 from .github_transport import read_public
 
 STATE = Path("/var/lib/getzilla-intake-sync")
@@ -95,10 +95,13 @@ _FETCH = ("fetch", "--no-auto-maintenance", "--no-tags", "--no-recurse-submodule
           "--no-write-fetch-head", URL, "refs/heads/main:refs/remotes/origin/main")
 
 
-def _update(root, base):
+def _update(root, base, *, base_ref="main"):
+    checked_base_ref(base_ref)
     _validate(root)
-    _git(root, *_FETCH)
-    if _git(root, "rev-parse", "--verify", "refs/remotes/origin/main^{commit}") != base:
+    remote_ref = "refs/remotes/origin/" + base_ref
+    fetch = _FETCH[:-1] + ("refs/heads/" + base_ref + ":" + remote_ref,)
+    _git(root, *fetch)
+    if _git(root, "rev-parse", "--verify", remote_ref + "^{commit}") != base:
         raise ValueError("public main changed")
     _git(root, "checkout", "--detach", "--no-recurse-submodules", base)
     _validate(root)
@@ -107,12 +110,13 @@ def _update(root, base):
         raise ValueError("unclean intake checkout")
 
 
-def prepare(state, base):
+def prepare(state, base, *, base_ref="main"):
+    checked_base_ref(base_ref)
     if not HEX40.fullmatch(base):
         raise ValueError("invalid main")
     root = state / "clone"
     if os.path.lexists(root):
-        _update(root, base)
+        _update(root, base, base_ref=base_ref)
         return
     with tempfile.TemporaryDirectory(dir=state) as folder:
         stage = Path(folder) / "clone"
@@ -120,7 +124,7 @@ def prepare(state, base):
         _git(stage, "init", "--template=", "-q")
         (stage / ".git/config").write_bytes(_CONFIG)
         (stage / ".git/info").mkdir(exist_ok=True)
-        _update(stage, base)
+        _update(stage, base, base_ref=base_ref)
         stage.rename(root)
 
 

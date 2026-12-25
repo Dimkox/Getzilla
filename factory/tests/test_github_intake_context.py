@@ -121,6 +121,62 @@ class RepositoryIntakeContextSourceTests(unittest.TestCase):
         self.assertEqual(RepositoryIntakeContextSource(self.root, owner_uid=self.owner, fetch=fetch, trusted=trusted).verified_base('Dimkox/Getzilla'), self.base)
         self.assertEqual(seen, [HEADS_URL])
 
+    def test_linux_branch_context_rejects_main_even_at_same_sha(self):
+        branch = "l5/linux-only-20261225"
+        raw = json.dumps({"ref": "refs/heads/" + branch,
+                          "object": {"sha": self.base, "type": "commit"}}).encode()
+        fetch = Mock(return_value=raw)
+        source = RepositoryIntakeContextSource(self.root, owner_uid=self.owner, fetch=fetch,
+                                               trusted=trusted, base_ref=branch)
+        self.assertEqual(source.verified_base("Dimkox/Getzilla"), self.base)
+        fetch.assert_called_once_with(HEADS_URL.removesuffix("main") + branch)
+        fetch.return_value = answer(self.base)
+        with self.assertRaises(IssueRejected):
+            source.verified_base("Dimkox/Getzilla")
+        with self.assertRaises(ValueError):
+            RepositoryIntakeContextSource(self.root, owner_uid=self.owner, fetch=fetch,
+                                          trusted=trusted, base_ref="untrusted")
+
+    @unittest.skipUnless(sys.platform == "linux", "systemd intake")
+    def test_linux_branch_clone_reads_only_exact_branch(self):
+        from getzilla_factory import intake_clone as clone
+        from pathlib import Path
+        from tempfile import TemporaryDirectory
+        branch = "l5/linux-only-20261225"
+        git(self.root, "branch", branch, self.base)
+        self.addCleanup(os.umask, os.umask(0o022))
+        with TemporaryDirectory() as folder, patch.object(os, "geteuid", return_value=self.owner):
+            state = Path(folder)
+            calls = []
+            def offline(root, *args):
+                calls.append(args)
+                if "fetch" in args:
+                    self.assertIn("refs/heads/" + branch + ":refs/remotes/origin/" + branch, args)
+                    args = tuple(str(self.root) if arg == clone.URL else arg for arg in args)
+                return git(root, *args)
+            with patch.object(clone, "_git", offline):
+                clone.prepare(state, self.base, base_ref=branch)
+                self.assertEqual((state / "clone" / ".git/HEAD").read_text().strip(), self.base)
+                with self.assertRaises(ValueError):
+                    clone.prepare(state, "0" * 40, base_ref=branch)
+                with self.assertRaises(ValueError):
+                    clone.prepare(state, self.base, base_ref="untrusted")
+
+    def test_linux_branch_reader_accepts_only_fixed_public_ref(self):
+        from getzilla_factory import github_reader as reader
+        path = "/repos/Dimkox/Getzilla/git/ref/heads/l5/linux-only-20261225"
+        with patch.object(reader, "HTTPSConnection") as connection:
+            client = connection.return_value
+            client.getresponse.return_value.status = 404
+            metadata, data = reader.read_response(path)
+            self.assertEqual((metadata["status"], data), (404, b""))
+            client.request.assert_called_once()
+            self.assertEqual(client.request.call_args.args[:2], ("GET", path))
+            for bad in (path + "/other", path.replace("Dimkox", "Other"), path + "?x=1"):
+                with self.assertRaises(ValueError):
+                    reader.read_response(bad)
+            self.assertEqual(connection.call_count, 1)
+
     @unittest.skipUnless(sys.platform == "linux", "systemd intake")
     def test_even_readonly_clone_must_not_belong_to_worker(self):
         with patch.object(os, "geteuid", return_value=self.owner), patch.object(os, "statvfs") as vfs:
