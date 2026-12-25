@@ -333,8 +333,13 @@ class WorkerUnitInstallTests(unittest.TestCase):
         mission = "321"
         # Simulate the real unit-state queries, without touching host systemd.
         quiet = ('#!/bin/sh\ncase " $* " in\n'
-                 ' *" show "*) if [ -f active-unit ]; then echo ActiveState=active; '
-                 'else echo ActiveState=inactive; fi; echo LoadState=loaded; echo UnitFileState=disabled; exit 0;;\n'
+                 ' *" show "*) active=inactive; enabled=disabled; '
+                 'if [ -f active-unit ]; then active=active; fi; '
+                 'case " $* " in *" gz-automerge.service "*) '
+                 'if [ -f active-automerge ]; then active=active; fi;; '
+                 '*" gz-automerge.timer "*) '
+                 'if [ -f enabled-automerge ]; then enabled=enabled; fi;; esac; '
+                 'echo ActiveState=$active; echo LoadState=loaded; echo UnitFileState=$enabled; exit 0;;\n'
                  ' *" daemon-reload "*) test ! -f fail-reload;;\n'
                  ' *) exit 2;;\nesac\n')
         systemctl.write_text(quiet)
@@ -345,6 +350,11 @@ class WorkerUnitInstallTests(unittest.TestCase):
         (self.root / "active-unit").touch()
         self.assertNotEqual(stage("packet-worker", branch, mission).returncode, 0)
         (self.root / "active-unit").unlink()
+        for flag in ("active-automerge", "enabled-automerge"):
+            (self.root / flag).touch()
+            self.assertNotEqual(stage("packet-worker", branch, mission).returncode, 0)
+            self.assertEqual(profile.read_bytes(), current)
+            (self.root / flag).unlink()
         old = self.units / "getzilla-factory-intake.service"
         old.touch()
         self.assertNotEqual(stage("packet-worker", branch, mission).returncode, 0)

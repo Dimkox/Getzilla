@@ -413,7 +413,7 @@ FACTORY_SEMANTIC_ADJUDICATOR_PASSWORD=$(cat "$etc/adjudicator.password")"
         getzilla-factory-publish-select.service getzilla-factory-publish-export.service getzilla-factory-publish-export.timer; do
         quiet_unit "$name" || return 1
       done
-      for name in gz-publish.service gz-publish.timer; do
+      for name in gz-publish.service gz-publish.timer gz-automerge.service gz-automerge.timer; do
         quiet_unit "$name" --user --machine=pall@.host || return 1
       done
       for suffix in -sync.service .service .timer; do
