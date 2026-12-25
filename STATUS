@@ -2172,3 +2172,4 @@
 2026-12-25T12:43:00Z claim 1 #1238 wrong worker repository; 0 runs; packet restored Jira258/13519
 2026-12-25T12:49:00Z review 0 PR#1241 f528134bf9cf54e8da333a4d15d850ac21a620bb
 2026-12-25T13:12:20Z claim 0 #1238 retry live rootc77c11f3 child4c291b12 leased Jira258/13528
+2026-12-25T13:17:38Z execute 1 #1238 retry response_unavailable usage unqualified; patch0 Jira258/13529
