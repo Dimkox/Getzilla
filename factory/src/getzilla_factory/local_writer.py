@@ -53,7 +53,7 @@ MAX_CHECK_TAIL_BYTES = 8192
 # refuses a longer one: the task then ends without the reason of the checks.
 MAX_FAILURE_DETAIL_BYTES = 2000
 _PACKET_REFUSALS = {hashlib.sha256((code + '\n').encode()).hexdigest(): code
-                    for code in REFUSAL_CODES if re.fullmatch('[a-z_]{1,64}', code)}
+                    for code in REFUSAL_CODES if re.fullmatch(r'(?:[a-z_]{1,64}|response_http_[2-5][0-9]{2})', code)}
 _POSTGRES_URI = re.compile(r"(?i)\bpostgres(?:ql)?://[^\s'\"<>]+")
 _PATH_CANDIDATE = re.compile(r"/[^\s'\"<>]{1,1024}")
 _SENSITIVE_PATH = re.compile(
