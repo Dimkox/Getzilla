@@ -2056,3 +2056,7 @@
 2026-12-25T03:02:19Z merge 0 PR#1199 125d2b24 normal automerge; deploy pending
 2026-12-25T03:03:00Z stage 0 125d2b24 claw source/bundle verified; Jira258/13320
 2026-12-25T03:05:00Z review 0 PR#1206 5314fd20e730349a4ac66b305b44cc8cc378f596
+2026-12-25T03:35:00Z stage 0 125d2b24 P0/P1 exact offline release; rollback snapshot
+2026-12-25T03:38:00Z stage 0 125d2b24 P2/P3 and rotator exact staged; no restart
+2026-12-25T03:46:00Z deploy 1 125d2b24 schema34!=35; rolled back0c984d6d HTTP200
+2026-12-25T03:47:00Z ask 1 125d2b24 migration035 scope; Jira400/13339
