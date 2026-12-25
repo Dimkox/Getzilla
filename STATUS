@@ -2133,3 +2133,8 @@
 2026-12-25T08:52:00Z export 0 #1235 immutable free Nemotron head EE524E09 Jira258/13457
 2026-12-25T08:55:00Z publish 1 #1235 TimeoutExpired; no exact remote PR/branch Jira258/13458
 2026-12-25T08:56:00Z verify 0 #1235 actual RED1/17 GREEN17/17 FIT pass Jira258/13458
+2026-12-25T09:02:00Z publish 1 #1235 second timeout confirmed clone/no journal Jira258/13461
+2026-12-25T09:06:00Z approve 0 PR#1234 exact App+CI Jira265/13462 258/13464
+2026-12-25T09:08:34Z merge 0 PR#1234 26a3acc9 normal automerge Jira258/13466
+2026-12-25T09:12:00Z stage 0 26a3acc9 bundle and rollback verified; push CI Jira258/13466
+2026-12-25T09:12:00Z stage 0 0694fef3 publisher clone 1.264s GREEN35 FIT Jira258/13467
