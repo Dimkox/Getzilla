@@ -2130,3 +2130,6 @@
 2026-12-25T08:49:00Z ci 1 PR#1234 T22 only; specific rerun accepted Jira258/13454
 2026-12-25T08:50:09Z worker 0 #1235 COMPLETED 68.86s DB159/0 Jira258/13455-56
 2026-12-25T08:51:00Z intake 0 #1235 submitted2 idempotent one new row Jira258/13455
+2026-12-25T08:52:00Z export 0 #1235 immutable free Nemotron head EE524E09 Jira258/13457
+2026-12-25T08:55:00Z publish 1 #1235 TimeoutExpired; no exact remote PR/branch Jira258/13458
+2026-12-25T08:56:00Z verify 0 #1235 actual RED1/17 GREEN17/17 FIT pass Jira258/13458
