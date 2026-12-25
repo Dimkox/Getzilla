@@ -2251,3 +2251,6 @@
 2026-12-25T20:30:00Z stage 0 #1238 schema9 one-shot after P4; holdout/reviewer ready Jira258/13689
 2026-12-25T20:38:00Z deploy 0 a703ccbf exact push CI green P4 HTTP200 Jira258/13691
 2026-12-25T20:39:42Z claim 0 #1238 schema9 root b32d535e DAG4/4 child leased Jira258/13692
+2026-12-25T20:45:54Z run 1 #1238 schema9 validation 22/23 duration invariant cost0
+2026-12-25T20:55:10Z cancel 0 #1238 prior root cancelled; child preserved
+2026-12-25T20:56:00Z stage 0 #1238 schema10 GLM free input SHA+salt Jira258/13693
