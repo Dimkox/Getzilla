@@ -2250,3 +2250,4 @@
 2026-12-25T20:25:00Z stage 0 a703ccbf P0 bundle+wheels+rollback Jira258/13688
 2026-12-25T20:30:00Z stage 0 #1238 schema9 one-shot after P4; holdout/reviewer ready Jira258/13689
 2026-12-25T20:38:00Z deploy 0 a703ccbf exact push CI green P4 HTTP200 Jira258/13691
+2026-12-25T20:39:42Z claim 0 #1238 schema9 root b32d535e DAG4/4 child leased Jira258/13692
