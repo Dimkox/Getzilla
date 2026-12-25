@@ -1,9 +1,8 @@
 """Read an independently pinned native holdout document, without a verdict.
 
-The current native source port exposes only requirement keys, not canonical
-records. Identity readback is useful but deliberately cannot qualify source
-records or execute a candidate. The original source adapter must independently
-supply those records before a later verification stage may use the document.
+Identity readback remains deliberately unqualified. Source readback also
+compares independently pinned original requirement records via the native
+authority boundary, without executing a candidate or publishing a verdict.
 """
 from dataclasses import dataclass, field
 from hashlib import sha256
@@ -52,6 +51,13 @@ class NativeHoldoutIdentityReadback:
     @property
     def source_records_qualified(self) -> bool:
         return False
+
+
+@dataclass(frozen=True)
+class NativeHoldoutSourceReadback(NativeHoldoutIdentityReadback):
+    @property
+    def source_records_qualified(self) -> bool:
+        return True
 
 
 def _parse_document(raw, digest):
@@ -123,6 +129,15 @@ def match_original_source_records(document, records):
 
 def read_native_holdout_identity(service, result, path, digest, *, actor, enabled=False):
     """Observe accepted identity and current requirement keys; never assert source qualification."""
+    return _read_native_holdout(service, result, path, digest, actor=actor, enabled=enabled, source=False)
+
+
+def read_native_holdout_source(service, result, path, digest, *, actor, enabled=False):
+    """Read original canonical records through the authorized native source adapter."""
+    return _read_native_holdout(service, result, path, digest, actor=actor, enabled=enabled, source=True)
+
+
+def _read_native_holdout(service, result, path, digest, *, actor, enabled, source):
     document = read_pinned_native_holdout(path, digest, enabled=enabled)
     if (type(service) is not FactoryService or type(service.store) is not PostgresFactoryStore
             or type(service.semantic_store) is not PostgresSemanticCoordinatorStore
@@ -133,7 +148,11 @@ def read_native_holdout_identity(service, result, path, digest, *, actor, enable
             or result.terminal_stage != 'completed'
             or WorkspaceResultV1.from_facts(result.to_dict(include_digest=False)) != result):
         raise ContractError('native_holdout_identity_mismatch')
-    material = service.semantic_candidate(result.task_id, result.workspace_result_digest, actor=actor)
+    if source:
+        material, records = service.native_verification_source(
+            result.task_id, result.workspace_result_digest, actor=actor)
+    else:
+        material = service.semantic_candidate(result.task_id, result.workspace_result_digest, actor=actor)
     packet, snapshot = material['packet'], material['snapshot']
     if (type(packet) is not TaskPacketV1 or type(snapshot) is not WorkspaceSnapshotV1
             or material['result'] != result or packet.task_id != document.task_id
@@ -144,8 +163,12 @@ def read_native_holdout_identity(service, result, path, digest, *, actor, enable
             or snapshot.result_head_sha != result.exact_head_sha
             or packet.authority.prompt_template_digest == document.document_digest):
         raise ContractError('native_holdout_identity_mismatch')
+    if source:
+        match_original_source_records(document, records)
+        return NativeHoldoutSourceReadback(document, result.workspace_result_digest,
+                                           result.exact_head_sha, len(records))
     keys = service.store.workflow_semantic_requirements(packet)
     if keys != frozenset(binding.requirement.key for binding in document.bindings):
         raise ContractError('native_holdout_source_mismatch')
-    # The current source adapter exposes keys, not the actual source record bytes.
+    # Legacy key-only readback must never imply canonical source qualification.
     return NativeHoldoutIdentityReadback(document, result.workspace_result_digest, result.exact_head_sha, len(keys))
