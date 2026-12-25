@@ -39,9 +39,13 @@ _ORIGIN = re.compile(r'(?:https://github\.com/|git@github\.com:)Dimkox/Getzilla(
 MAX_CHECKOUT_ENTRIES = 250000
 
 
-def planning_digest(projection, base):
+def planning_digest(projection, base, *, base_ref='main'):
+    checked_base_ref(base_ref)
     facts = dict(planning=PLANNING_MARKER, exact_base_sha=base, source_digest=projection.source_digest,
                  plan=asdict(projection.plan))
+    # The historical main digest is unchanged; other refs are separate planning domains.
+    if base_ref != 'main':
+        facts['base_ref'] = base_ref
     if projection.owner_label is not None:
         facts.update(packet_version=2, owner_label=projection.owner_label)
     return canonical_digest(facts)
@@ -231,12 +235,17 @@ class RepositoryIntakeContextSource:
         """Rebuild the local evidence. Only build_context qualifies a new admission."""
         architecture, governance = self._local_handoffs(exact_base_sha)
         try:
-            spec_digest = planning_digest(projection, exact_base_sha)
+            spec_digest = planning_digest(projection, exact_base_sha, base_ref=self.base_ref)
+            source_digest = projection.source_digest
+            namespace = ''
+            if self.base_ref != 'main':
+                source_digest = canonical_digest({'base_ref': self.base_ref, 'source_digest': source_digest})
+                namespace = 'ref-'
         except Exception as exc:
             raise _refused('trusted intake handoffs are unavailable') from exc
         return IntakeContext(
-            route_id='github-' + projection.source_digest[:12],
-            change_id=f'issue-{projection.number}-{projection.source_digest[:8]}',
+            route_id='github-' + namespace + source_digest[:12],
+            change_id=f'issue-{projection.number}-{namespace}{source_digest[:8]}',
             spec_digest=spec_digest,
             architecture=architecture, governance=governance,
             policy_digest=governance.governance_digest, limits=TaskLimitsV1())

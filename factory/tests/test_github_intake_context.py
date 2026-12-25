@@ -137,6 +137,42 @@ class RepositoryIntakeContextSourceTests(unittest.TestCase):
             RepositoryIntakeContextSource(self.root, owner_uid=self.owner, fetch=fetch,
                                           trusted=trusted, base_ref="untrusted")
 
+    def test_linux_branch_context_identity_is_distinct_from_main_at_same_sha(self):
+        branch = module.LINUX_ONLY_BRANCH
+        raw = json.dumps({"ref": "refs/heads/" + branch,
+                          "object": {"sha": self.base, "type": "commit"}}).encode()
+        source = RepositoryIntakeContextSource(self.root, owner_uid=self.owner, fetch=Mock(return_value=raw),
+                                               trusted=trusted, base_ref=branch)
+        for projection in (self.projection, replace(self.projection, owner_label=(1, "2026-12-10T00:00:00Z"))):
+            with self.subTest(owner_label=projection.owner_label):
+                main = self.source.build_context(projection, self.base)
+                linux = source.build_context(projection, self.base)
+                self.assertEqual(source.build_context(projection, self.base), linux)
+                self.assertEqual(main.architecture, linux.architecture)
+                self.assertEqual(main.governance, linux.governance)
+                self.assertEqual(main.policy_digest, linux.policy_digest)
+                self.assertEqual(main.limits, linux.limits)
+                self.assertEqual(main.route_id, "github-" + projection.source_digest[:12])
+                self.assertEqual(main.change_id, f"issue-{projection.number}-{projection.source_digest[:8]}")
+                legacy = dict(planning=PLANNING_MARKER, exact_base_sha=self.base,
+                              source_digest=projection.source_digest, plan=asdict(projection.plan))
+                if projection.owner_label is not None:
+                    legacy.update(packet_version=2, owner_label=projection.owner_label)
+                self.assertEqual(main.spec_digest, module.canonical_digest(legacy))
+                self.assertNotEqual(main.route_id, linux.route_id)
+                self.assertNotEqual(main.change_id, linux.change_id)
+                self.assertNotEqual(main.spec_digest, linux.spec_digest)
+
+    def test_linux_source_cannot_enter_legacy_main_admission(self):
+        branch = module.LINUX_ONLY_BRANCH
+        fetch = Mock()
+        source = RepositoryIntakeContextSource(self.root, owner_uid=self.owner, fetch=fetch, trusted=trusted,
+                                               base_ref=branch)
+        actor = Actor("claw-operator", "operator", frozenset({"task:submit"}), frozenset({"Dimkox/Getzilla"}))
+        with self.assertRaisesRegex(ValueError, "branch-aware admission"):
+            configure(lambda: actor, source)
+        fetch.assert_not_called()
+
     @unittest.skipUnless(sys.platform == "linux", "systemd intake")
     def test_linux_branch_clone_reads_only_exact_branch(self):
         from getzilla_factory import intake_clone as clone
