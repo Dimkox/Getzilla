@@ -162,6 +162,24 @@ class RepositoryIntakeContextSourceTests(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     clone.prepare(state, self.base, base_ref="untrusted")
 
+    @unittest.skipUnless(sys.platform == "linux", "systemd intake")
+    def test_linux_branch_fetch_sandbox_allows_only_fixed_refspec(self):
+        from getzilla_factory import intake_clone as clone
+        branch = "l5/linux-only-20261225"
+        args = clone._FETCH[:-1] + ("refs/heads/" + branch + ":refs/remotes/origin/" + branch,)
+        with patch.object(subprocess, "run") as run:
+            run.return_value.stdout = b""
+            with self.assertRaises(ValueError):
+                clone._git(self.root, *(args[:-1] + ("refs/heads/untrusted:refs/remotes/origin/untrusted",)))
+            run.assert_not_called()
+            clone._git(self.root, *args)
+            command, = run.call_args.args
+            self.assertIn("--clearenv", command)
+            self.assertIn("--disable-userns", command)
+            self.assertIn("credential.helper=", command)
+            self.assertIn("http.followRedirects=false", command)
+            self.assertEqual(run.call_args.kwargs["env"], {})
+
     def test_linux_branch_reader_accepts_only_fixed_public_ref(self):
         from getzilla_factory import github_reader as reader
         path = "/repos/Dimkox/Getzilla/git/ref/heads/l5/linux-only-20261225"

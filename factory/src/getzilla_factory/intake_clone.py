@@ -9,7 +9,7 @@ import sys
 import tempfile
 
 from .contracts import HEX40
-from .github_intake_context import main_sha, checked_base_ref
+from .github_intake_context import main_sha, checked_base_ref, LINUX_ONLY_BRANCH
 from .github_transport import read_public
 
 STATE = Path("/var/lib/getzilla-intake-sync")
@@ -47,7 +47,7 @@ def _git(root, *args):
     # Only the explicit fetch has a network namespace shared with the host.
     network = []
     if args[0] == "fetch":
-        if args != _FETCH:
+        if args not in (_FETCH, _LINUX_FETCH):
             raise ValueError("unexpected GitHub fetch")
         network = ["--share-net", "--ro-bind", "/etc/resolv.conf", "/etc/resolv.conf",
                    "--ro-bind", "/etc/ssl/certs/ca-certificates.crt", "/etc/ssl/certs/ca-certificates.crt"]
@@ -93,13 +93,14 @@ def _validate(root):
 
 _FETCH = ("fetch", "--no-auto-maintenance", "--no-tags", "--no-recurse-submodules",
           "--no-write-fetch-head", URL, "refs/heads/main:refs/remotes/origin/main")
+_LINUX_FETCH = _FETCH[:-1] + (f"refs/heads/{LINUX_ONLY_BRANCH}:refs/remotes/origin/{LINUX_ONLY_BRANCH}",)
 
 
 def _update(root, base, *, base_ref="main"):
     checked_base_ref(base_ref)
     _validate(root)
     remote_ref = "refs/remotes/origin/" + base_ref
-    fetch = _FETCH[:-1] + ("refs/heads/" + base_ref + ":" + remote_ref,)
+    fetch = _FETCH if base_ref == "main" else _LINUX_FETCH
     _git(root, *fetch)
     if _git(root, "rev-parse", "--verify", remote_ref + "^{commit}") != base:
         raise ValueError("public main changed")
