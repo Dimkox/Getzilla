@@ -432,8 +432,15 @@ def bind(material, candidate, grant, context, *, base_ref="main"):
     return issue
 
 
-def verify_packet(packet, text=None, *, number=None, base_ref="main"):
-    """Only the live private admission matching the packet may supply its prompt and checks."""
+def verify_packet(packet, text=None, *, number=None, base_ref=None):
+    """Use the installed profile by default; only the matching private admission supplies grants."""
+    if base_ref is None:
+        base_ref = configured_base_ref()
+        selected = configured_issue(base_ref)
+        if selected is not None:
+            if number not in (None, selected):
+                raise WorkflowRejected("packet-scope-mismatch")
+            number = selected
     matches = [(issue, context) for issue, context in read_admissions(number=number, base_ref=base_ref)
                if context["change_id"] == packet.authority.change_id]
     if len(matches) != 1:

@@ -790,9 +790,7 @@ class LocalWriterDispatch:
                 writer = self.writer_port(writer_profile, self.confine)
                 prompt = native_prompt if native_prompt is not None else self.profile.prompt
                 if packet.provider.adapter_id == packet_client.CLIENT:
-                    base_ref = packet_scope.configured_base_ref()
-                    prompt = packet_scope.prompt(packet_scope.verify_packet(
-                        packet, base_ref=base_ref, number=packet_scope.configured_issue(base_ref)))
+                    prompt = packet_scope.prompt(packet_scope.verify_packet(packet))
                 parent_starts: tuple[str, ...] = ()
                 if parents and native_prompt is not None:
                     try:

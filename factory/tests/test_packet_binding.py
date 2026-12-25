@@ -266,6 +266,13 @@ class PacketBindingTests(unittest.TestCase):
                                                    base_ref=LINUX_ONLY_BRANCH), linux_issue)
         with self.assertRaises(WorkflowRejected):
             packet_scope.verify_packet(packet, fixture_issue.PROMPT.decode())
+        with patch.dict(os.environ, self.env, clear=True):
+            # The model writer uses the trusted default, not a second profile resolver.
+            self.assertEqual(packet_scope.verify_packet(packet, fixture_issue.PROMPT.decode()), linux_issue)
+            with self.assertRaises(WorkflowRejected):
+                packet_scope.verify_packet(packet, fixture_issue.PROMPT.decode(), number=963)
+            with patch.dict(os.environ, FACTORY_LINUX_ONLY_ISSUE="963"), self.assertRaises(WorkflowRejected):
+                packet_scope.verify_packet(packet, fixture_issue.PROMPT.decode())
         self.assertEqual(self.sql.rows[0][1], "queued")
 
     def test_server_uses_same_packet_for_installed_profile(self):
