@@ -206,7 +206,14 @@ publication grant, and it does not change M0, CI, review or approval rules.
    Never reinitialize a lost ledger; restore its verified backup. Then use
    `gf_deploy.sh intake SHA` to install disabled intake units. Install the
    matching reviewed publisher selector/export/operator unit templates and
-   read back their exact selector dependency. Do not enable their timers yet.
+   read back their exact selector dependency. While the existing user
+   `gz-automerge.service` and `gz-automerge.timer` remain stopped and disabled,
+   install the reviewed `factory/runtime/gz-automerge-linux-only.conf.in` as
+   the operator's `gz-automerge.service.d/90-linux-mvp.conf`. Preserve the other
+   drop-ins; reload the user manager and read back the exact fixed release
+   venv, repository and `--drive` ExecStart. The existing timer now selects the
+   single published PR, invokes normal automerge and observes local delivery.
+   Do not add a timer or enable either profile's timers yet.
 4. Verify source and target identity. The selected clone is
    `/var/lib/getzilla-intake-sync-linux-only-20261225/clone`. Selector ready
    and export paths are `/var/lib/getzilla-factory-publish-select-linux-only/ready.json`
@@ -227,7 +234,10 @@ publication grant, and it does not change M0, CI, review or approval rules.
    and atomically retains `FACTORY_PACKET_BASE_REF=main` in the root-owned
    selector for the prior main/DAG publisher. Do not delete the selector or
    any ledger/outbox/journal. Restore the approved previous release, units and
-   exact clone; if the prior worker was the ordinary main packet worker,
+   exact clone; restore the prior automerge ExecStart by removing only the
+   Linux-specific drop-in after verifying its saved identity, then reload the
+   user manager and check the previous command before resuming the same timer.
+   If the prior worker was the ordinary main packet worker,
    select `gf_deploy.sh packet-worker OLD_SHA main`. For a previous DAG worker,
    leave the explicit main-only selector. Main/DAG-only installations of the
    new publisher units must provision that main-only selector with

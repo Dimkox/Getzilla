@@ -8,6 +8,15 @@ from scripts import getzilla_local_delivery_observer as observer
 
 
 class LocalObserverTests(unittest.TestCase):
+    def test_existing_automerge_dropin_pins_deployed_drive(self):
+        template = Path(__file__).resolve().parents[1] / "factory/runtime/gz-automerge-linux-only.conf.in"
+        self.assertEqual(template.read_text().splitlines(), [
+            "[Service]", "WorkingDirectory=/opt/getzilla-factory/current/repository", "ExecStart=",
+            "ExecStart=/opt/getzilla-factory/current/venv/bin/python -IB "
+            "/opt/getzilla-factory/current/repository/scripts/getzilla_local_delivery_observer.py --drive",
+            "UMask=0077",
+        ])
+
     def setUp(self):
         self.directory = tempfile.TemporaryDirectory()
         self.addCleanup(self.directory.cleanup)
