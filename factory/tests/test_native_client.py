@@ -204,6 +204,18 @@ class NativeClientTests(NativeClientCase):
             {"path": self.names[0], "start_line": 4, "end_line": 4, "new": "finish"},
         ]})))
         self.assertEqual(self.answer.read_bytes(), "ж=1\r\nvalue=1\r\nvalue=2\r\nfinish".encode())
+        # A positional edit replaces a whole line; omission of its terminator
+        # must not join an untouched or separately edited following line.
+        for terminator in (b"\n", b"\r\n"):
+            with self.subTest(terminator=terminator):
+                self.answer.write_bytes(terminator.join((b"old=1", b"old=2", b"keep=3", b"end")))
+                self.apply(self.content(json.dumps({"edits": [
+                    {"path": self.names[0], "start_line": 1, "end_line": 1, "new": "new=1"},
+                    {"path": self.names[0], "start_line": 2, "end_line": 2, "new": "new=2"},
+                    {"path": self.names[0], "start_line": 3, "end_line": 3, "new": ""},
+                    {"path": self.names[0], "start_line": 4, "end_line": 4, "new": "finish"},
+                ]})))
+                self.assertEqual(self.answer.read_bytes(), terminator.join((b"new=1", b"new=2", b"finish")))
 
 
     def test_explicit_occurrence_disambiguates_repeated_exact_original_text(self):

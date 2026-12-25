@@ -251,6 +251,13 @@ def _exact_edits(edits, sources, budget):
                 raise Refusal("edit_target_invalid")
             start, end = bounds[first - 1], bounds[last]
             before = original[start:end]
+            # Whole-line replacements must preserve the boundary with the
+            # following original line, even when the answer omits a terminator.
+            if end < len(original) and after and not after.endswith((b"\n", b"\r")):
+                if before.endswith(b"\r\n"):
+                    after += b"\r\n"
+                elif before.endswith((b"\n", b"\r")):
+                    after += before[-1:]
             if before == after or b"\0" in before:
                 raise Refusal("edit_target_invalid")
         else:
