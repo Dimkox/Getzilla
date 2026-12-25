@@ -2068,3 +2068,5 @@
 2026-12-25T04:10:09Z deploy 0 125d2b24 HTTP200 exact worker; rotator #8 540 active
 2026-12-25T04:22:57Z intake 0 125d2b24 submitted1 rejected0 skipped17 timer active; Jira258/13357
 2026-12-25T04:30:00Z factory 0 #1201 ready_for_human head63d3a663 free; exported Jira258/13358
+2026-12-25T04:35:00Z verify 0 #1201 RED1 GREEN16 exact63d3a663; Jira258/13359
+2026-12-25T04:38:00Z approve 0 PR#1206 5314fd20 exact App+CI Jira265/13360 258/13361
