@@ -2089,3 +2089,8 @@
 2026-12-25T05:25:40Z deploy 0 77ed1b6e5703baff141e1028ea7a3275ba00de6a HTTP200 schema35 T09 #1206 #1224
 2026-12-25T05:30:00Z review_result 0 PR#1228 56787d7f exact App clean draft; durable proof HOLD Jira269/13385
 2026-12-25T05:38:18Z intake 0 #1227 submitted1 rejected0 skipped17 exact leased; timer active
+2026-12-25T05:40:10Z factory 0 #1227 ready_for_human Nemotron free head874287ae
+2026-12-25T05:47:28Z publish 0 PR#1229 #1227 exact874287ae normal Factory
+2026-12-25T06:03:00Z verify 0 PR#1229 RED2 GREEN19 exact bundle; Jira258/13392
+2026-12-25T06:05:00Z approve 0 PR#1229 874287ae exact App+CI Jira265/13394 258/13396
+2026-12-25T06:05:00Z approve 0 PR#1226 5bc31fb1 exact App+CI Jira265/13395 258/13397
