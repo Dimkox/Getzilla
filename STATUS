@@ -2238,3 +2238,7 @@
 2026-12-25T18:49:00Z merge 0 PR#1252 63b4adba20515b0a273bea54367ca55ca6e7931c
 2026-12-25T18:54:00Z review 0 PR#1255 25b70686d59d814146c9fc11007e71aa003408ee
 2026-12-25T18:57:00Z holdout 0 #1238 baseline RED8 valid5; independent matrix pinned
+2026-12-25T19:37:17Z deploy 0 36971f93 Factory HTTP200; rotator db424afc Jira258/13668
+2026-12-25T19:49:39Z run 1 #1238 schema8 needs_human validation; timers restored
+2026-12-25T19:52:00Z plan 0 GZDEV-258 infra simplification Jira258/13670
+2026-12-25T19:52:00Z network 1 GZDEV-258 cloud to claw Tailnet no route Jira258/13671
