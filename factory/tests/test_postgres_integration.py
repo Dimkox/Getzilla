@@ -355,6 +355,35 @@ class PostgresFactoryTests(unittest.TestCase):
         self.assertEqual({action for action, _ in rows},
             {"github.delivery.prepare/v1", "github.delivery.observed/v1"})
 
+    def test_github_delivery_branch_and_proposal_have_distinct_immutable_effects(self):
+        from getzilla_factory.github_delivery import (BranchObservation, DeliveryError, DeliverySubject, PostgresDeliveryJournal, ProposalObservation)
+        from getzilla_factory.models import Actor
+        import uuid
+
+        value = DeliverySubject("Dimkox/Getzilla", str(uuid.uuid4()), str(uuid.uuid4()), 2,
+            "1" * 64, "2" * 64, "3" * 64, "a" * 40, "b" * 40, "main")
+        actor = Actor("delivery-test", "operator", frozenset({"semantic:read"}),
+            frozenset({value.repository_id}))
+        journal = PostgresDeliveryJournal(self.runtime_store(), actor)
+        branch_key, branch_request = value.branch_operation_key, value.branch_request()
+        self.assertNotEqual(branch_key, value.operation_key)
+        self.assertTrue(journal.prepare(branch_key, branch_request))
+        ref = BranchObservation(value.repository_id, value.base_ref, value.base_sha, value.head_ref, value.head_sha)
+        journal.complete(branch_key, branch_request, ref)
+        journal.complete(branch_key, branch_request, ref)
+        self.assertFalse(journal.prepare(branch_key, branch_request))
+        with self.assertRaises(DeliveryError):
+            journal.complete(branch_key, branch_request, replace(ref, head_sha="c" * 40))
+        self.assertTrue(journal.prepare(value.operation_key, value.request()))
+        pr = ProposalObservation(42, value.repository_id, value.base_ref, value.base_sha,
+            value.head_ref, value.head_sha, value.operation_key, "OPEN", True)
+        journal.complete(value.operation_key, value.request(), pr)
+        with self.runtime_store()._transaction() as cursor:
+            cursor.execute("SELECT correlation_id, result->>'state' FROM factory.command_results WHERE correlation_id IN (%s,%s)", (branch_key, value.operation_key))
+            rows = set(cursor.fetchall())
+        self.assertEqual(rows, {(branch_key, "prepared"), (branch_key, "branch_observed"),
+            (value.operation_key, "prepared"), (value.operation_key, "proposal_observed")})
+
     def test_t03_pdf_bootstrap_checks_bytes_and_consumes_only_committed_root(self):
         from hashlib import sha256
         from io import BytesIO
@@ -1716,6 +1745,11 @@ class PostgresFactoryTests(unittest.TestCase):
             ))
         self.assertEqual(sum(isinstance(item, ResultAdmission) for item in competing_results), 1)
         self.assertEqual(sum(isinstance(item, StoreError) for item in competing_results), 1)
+
+    def test_retained_native_decision_and_accepted_root_are_required_for_source_only_binding(self):
+        from factory.tests.test_claw_target_binding import _NativeTargetBindingFixture
+
+        _NativeTargetBindingFixture.exercise(self)
 
     def test_result_dispatch_is_fenced_restart_safe_and_never_blindly_reposts_unknown(self):
         import psycopg

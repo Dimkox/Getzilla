@@ -42,8 +42,7 @@ class GhDraftTransport:
             raise DeliveryError("github_repository_binding")
         return value
 
-    def _run(self, method, endpoint, *, fields=(), payload=None, optional=False):
-        self._verify_pin()
+    def _environment(self):
         environment = dict(self.auth_environment())
         if (set(environment) - _AUTH_ENV or "HOME" not in environment
                 or any(not isinstance(value, str) or not Path(value).is_absolute() or "\x00" in value
@@ -51,6 +50,11 @@ class GhDraftTransport:
             raise DeliveryError("github_auth_binding")
         environment.update(PATH="/usr/bin:/bin", LC_ALL="C.UTF-8", GH_PROMPT_DISABLED="1",
             GH_NO_UPDATE_NOTIFIER="1", GH_PAGER="cat", GIT_TERMINAL_PROMPT="0")
+        return environment
+
+    def _run(self, method, endpoint, *, fields=(), payload=None, optional=False):
+        self._verify_pin()
+        environment = self._environment()
         argv = (str(self.gh_path), "api", "--hostname", "github.com", "--method", method, endpoint,
             *(item for field in fields for item in ("-f", field)))
         stdin = b""
@@ -153,3 +157,69 @@ class GhDraftTransport:
             "head": value.head_ref, "base": value.base_ref, "draft": True,
             "maintainer_can_modify": False,
         })
+
+
+class GhBranchTransport(GhDraftTransport):
+    """Push only the trusted host's anchored result ref, with normal Git checks."""
+    def __init__(self, *, repository_root, git_path, git_sha256, **kwargs):
+        super().__init__(**kwargs)
+        self.repository_root = Path(repository_root)
+        self.git_path, self.git_sha256 = Path(git_path), git_sha256
+        if (not self.repository_root.is_absolute() or not self.repository_root.is_dir()
+                or self.repository_root.resolve(strict=True) != self.repository_root
+                or not re.fullmatch(r"/[A-Za-z0-9._/+@-]+", str(self.gh_path))):
+            raise DeliveryError("github_git_repository_binding")
+        self._verify_git()
+
+    def _verify_git(self):
+        try:
+            meta = self.git_path.lstat()
+            if (not self.git_path.is_absolute() or not stat.S_ISREG(meta.st_mode)
+                    or not meta.st_mode & 0o111 or not isinstance(self.git_sha256, str)
+                    or not HEX64.fullmatch(self.git_sha256)
+                    or sha256(self.git_path.read_bytes()).hexdigest() != self.git_sha256):
+                raise DeliveryError("github_git_executable_binding")
+        except OSError as exc:
+            raise DeliveryError("github_git_executable_binding") from exc
+
+    def _git(self, *args, expected=0):
+        self._verify_git()
+        self._verify_pin()
+        environment = self._environment()
+        environment["GIT_NO_REPLACE_OBJECTS"] = "1"
+        result = self.runner.run(argv=(str(self.git_path), "-C", str(self.repository_root), *args),
+            cwd=self.repository_root, environment=environment, stdin=b"",
+            timeout_seconds=30, max_output_bytes=1_048_576)
+        if (type(result.returncode) is not int or not isinstance(result.stdout, bytes)
+                or not isinstance(result.stderr, bytes)
+                or len(result.stdout) + len(result.stderr) > 1_048_576
+                or result.returncode != expected):
+            raise DeliveryError("github_git_command_failed")
+        return result.stdout.strip()
+
+    def push_exact(self, subject, operation_key):
+        from .launcher import result_ref
+
+        value = self._subject(subject)
+        if operation_key != value.branch_operation_key:
+            raise DeliveryError("delivery_operation_binding")
+        current = self.observe(value)
+        if current.base_sha != value.base_sha or current.head_sha is not None or current.proposals:
+            raise DeliveryError("delivery_precondition")
+        if self._git("rev-parse", "--verify", result_ref(value.task_id, value.run_id)) != value.head_sha.encode():
+            raise DeliveryError("delivery_native_result_ref_mismatch")
+        if self._git("cat-file", "-t", value.head_sha) != b"commit":
+            raise DeliveryError("delivery_native_result_ref_mismatch")
+        self._git("merge-base", "--is-ancestor", value.base_sha, value.head_sha)
+        # Disallow an effective URL rewrite before sending an exact public URL.
+        # Neither Git hooks nor branch protection are disabled.
+        self._git("config", "--get-regexp", r"^url\..*\.(insteadof|pushinsteadof)$", expected=1)
+        target = f"https://github.com/{value.repository_id}.git"
+        # Git accepts URL-shaped remote aliases. An alias can redirect even a
+        # literal HTTPS argument without a url.insteadOf/pushInsteadOf rule.
+        if target.encode("ascii") in self._git("remote").splitlines():
+            raise DeliveryError("github_git_remote_alias")
+        self._git("-c", "credential.helper=", "-c",
+            f"credential.https://github.com.helper=!{self.gh_path} auth git-credential",
+            "push", "--porcelain", "--no-force", "--no-follow-tags", "--recurse-submodules=no", "--", target,
+            f"{value.head_sha}:refs/heads/{value.head_ref}")

@@ -560,6 +560,91 @@ class PublicationTests(unittest.TestCase):
             self.publish()
         self.remote.open_pr.assert_not_called()
 
+    def test_readonly_inventory_exposes_orphan_journal_without_replaying_publication(self):
+        from getzilla_factory.publish_inventory import inspect_inventory, recheck_inventory
+        self.outbox.mkdir()
+        self.publish()  # existing fixture creates empty operator directory; no remote calls
+        def observe():
+            return inspect_inventory(self.outbox,self.state,worker_uid=os.geteuid())
+        empty=observe()
+        self.assertIsNotNone(empty)
+        self.assertFalse(empty.complete)
+        self.assertEqual(empty.entries,())
+        folder=self.export()
+        exported=observe()
+        self.assertEqual(exported.entries[0].conditions,("export_without_journal",))
+        self.assertIsNone(recheck_inventory(self.outbox,self.state,empty,worker_uid=os.geteuid()))
+        self.remote.create_ref.side_effect=TimeoutError
+        with self.assertRaises(TimeoutError):
+            self.publish()
+        journal=self.state/(RUN+".json")
+        before=journal.read_bytes()
+        counts=self.remote.method_calls.copy()
+        uncertain=observe()
+        self.assertEqual((uncertain.entries[0].run_id,uncertain.entries[0].issue,uncertain.entries[0].journal_stage),
+                         (RUN,self.metadata["issue"],"creating_ref"))
+        self.assertIn("ambiguous_publication",uncertain.entries[0].conditions)
+        moved=self.root/"fixture-export-held"
+        folder.rename(moved)
+        orphan=observe()
+        self.assertIn("journal_without_export",orphan.entries[0].conditions)
+        self.assertIn("ambiguous_publication",orphan.entries[0].conditions)
+        self.assertFalse(orphan.complete)
+        self.assertEqual(journal.read_bytes(),before)
+        self.assertEqual(self.remote.method_calls,counts)
+        self.assertIsNone(recheck_inventory(self.outbox,self.state,uncertain,worker_uid=os.geteuid()))
+        moved.rename(folder)
+        self.remote.branch.return_value=self.metadata["head"]
+        self.remote.open_pr.side_effect=TimeoutError
+        with self.assertRaises(TimeoutError):
+            self.publish()
+        self.remote.pr.return_value=31
+        self.remote.request.side_effect=TimeoutError
+        with self.assertRaises(TimeoutError):
+            self.publish()
+        self.remote.requested.return_value=True
+        self.publish()
+        reviewed=observe()
+        self.assertIn("reviewed_unverified_remote",reviewed.entries[0].conditions)
+        self.assertFalse(reviewed.complete)
+        wrong=json.loads((folder/"manifest.json").read_bytes())
+        wrong["head"]=self.metadata["base"]
+        (folder/"manifest.json").write_bytes(json.dumps(wrong,sort_keys=True).encode())
+        mismatch=observe()
+        self.assertIn("manifest_mismatch",mismatch.entries[0].conditions)
+        self.assertIn("bundle_head_mismatch",mismatch.entries[0].conditions)
+
+    def test_inventory_missing_scope_limit_and_midscan_change_never_assert_idle(self):
+        from getzilla_factory import publish_inventory as inventory
+        def observe():
+            return inventory.inspect_inventory(self.outbox,self.state,worker_uid=os.geteuid())
+        missing=observe()
+        self.assertIsNotNone(missing)
+        self.assertFalse(missing.outbox_visible)
+        self.assertFalse(missing.journal_visible)
+        self.assertFalse(missing.complete)
+        self.assertFalse(missing.idle)
+        self.assertFalse(self.outbox.exists())
+        self.assertFalse(self.state.exists())
+        folder=self.export()
+        self.assertIsNotNone(observe())
+        with patch.object(inventory,"_MAX_ENTRIES",0):
+            self.assertIsNone(observe())
+        scan=inventory._scan
+        held=self.root/"inventory-race-fixture"
+        first=True
+        def race(*args):
+            nonlocal first
+            result=scan(*args)
+            if first:
+                first=False
+                folder.rename(held)
+            return result
+        with patch.object(inventory,"_scan",side_effect=race):
+            self.assertIsNone(observe())
+        held.rename(folder)
+        self.assertIsNotNone(observe())
+
     def test_uncertain_writes_are_only_reconciled(self):
         self.export()
         self.remote.create_ref.side_effect = TimeoutError
