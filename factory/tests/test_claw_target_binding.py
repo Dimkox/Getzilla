@@ -2,11 +2,9 @@
 from datetime import datetime, timezone
 from hashlib import sha256
 import json
-import os
-import unittest
 from uuid import uuid4
 
-from factory.tests.test_claw_target_source import FILES, SOURCE, commit, git, qualified_fixture_git
+from factory.tests.test_claw_target_source import commit, copy_fixture_sources, qualified_fixture_git
 from factory.tests.test_contracts import valid_intake
 from factory.tests import test_postgres_integration as pg
 from getzilla_factory.contracts import TaskIntakeV1
@@ -15,14 +13,10 @@ from getzilla_factory.product_intake import normalize_product_intent, publish_pr
 from getzilla_factory.workflow import NativeWorkflowBoundary
 
 
-@unittest.skipUnless(os.environ.get("FACTORY_TEST_DATABASE_URL"), "requires disposable Factory PostgreSQL")
-class NativeTargetBindingTests(unittest.TestCase):
-    @classmethod
-    def setUpClass(cls):
-        pg.PostgresFactoryTests.setUpClass()
-        cls.addClassCleanup(pg.PostgresFactoryTests.tearDownClass)
+class _NativeTargetBindingFixture:
+    """Use the already qualified disposable PostgresFactoryTests fixture."""
 
-    def test_retained_native_decision_and_accepted_root_are_required_for_source_only_binding(self):
+    def exercise(self):
         from getzilla import state, workflow_artifacts as artifacts
         from getzilla.intake_publication import cut_digest, decide_intake, prepare_intake, read_intake_cut
         from getzilla.workflow_factory_port import NativeWorkflowPort
@@ -30,14 +24,10 @@ class NativeTargetBindingTests(unittest.TestCase):
         from tests.test_intake_publication import PublicationTests
 
         self.enterContext(qualified_fixture_git())
-        fixture = pg.PostgresFactoryTests()
-        fixture.setUp()
+        fixture = self
         store = fixture.runtime_store()
         with project_copy(git=True) as root:
-            for name in FILES:
-                path = root / name
-                path.parent.mkdir(parents=True, exist_ok=True)
-                path.write_bytes(git(SOURCE, "show", f"HEAD:{name}"))
+            copy_fixture_sources(root)
             sha, tree = commit(root)
             package, record = PublicationTests.fixture(self, root)
             source = record["snapshot"]["sources"][0]

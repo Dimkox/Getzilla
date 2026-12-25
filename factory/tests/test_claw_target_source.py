@@ -42,15 +42,20 @@ def commit(root):
         root, "rev-parse", "HEAD^{tree}").decode("ascii").strip()
 
 
+def copy_fixture_sources(root):
+    """Use retained tested source bytes, including in an installed payload without .git."""
+    for path in FILES:
+        file = root / path
+        file.parent.mkdir(parents=True, exist_ok=True)
+        file.write_bytes((SOURCE / path).read_bytes())
+
+
 @contextmanager
 def source_fixture():
     with tempfile.TemporaryDirectory() as directory:
         root = Path(directory).resolve()
         git(root, "init", "--initial-branch=main")
-        for path in FILES:
-            file = root / path
-            file.parent.mkdir(parents=True, exist_ok=True)
-            file.write_bytes(git(SOURCE, "show", f"HEAD:{path}"))
+        copy_fixture_sources(root)
         sha, tree = commit(root)
         profile = (str(root), "Dimkox/Getzilla", ROOT_TASK, "claw", CHILD_TASK)
         yield root, profile, sha, tree
