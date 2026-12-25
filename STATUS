@@ -2060,3 +2060,5 @@
 2026-12-25T03:38:00Z stage 0 125d2b24 P2/P3 and rotator exact staged; no restart
 2026-12-25T03:46:00Z deploy 1 125d2b24 schema34!=35; rolled back0c984d6d HTTP200
 2026-12-25T03:47:00Z ask 1 125d2b24 migration035 scope; Jira400/13339
+2026-12-25T03:54:57Z owner 0 125d2b24 exact migration035 reserve+verification approved
+2026-12-25T03:58:00Z stage 0 125d2b24 PG17 signed scratch backup tools; Jira258/13343
