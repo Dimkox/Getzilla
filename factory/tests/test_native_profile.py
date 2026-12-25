@@ -182,6 +182,7 @@ class NativeWorkerTests(NativeProfileCase):
             "FACTORY_DATABASE_URL": "postgresql://factory_runtime@localhost/factory_lab",
             "FACTORY_ACTORS_FILE": str(self.root / "actors.json"), "FACTORY_WORKER_ID": "writer-01",
             "FACTORY_WORKER_REPOSITORY": "owner/repository", "FACTORY_WORKER_RECOVERY_ACTOR": "reconcile-01",
+            "FACTORY_WORKFLOW_REPOSITORY": "owner/repository",
             "FACTORY_WORKER_PROFILE_FILE": str(self.destination), "FACTORY_WORKER_WORKFLOW_ROOT": str(self.root),
             "FACTORY_WORKFLOW_ROOT_TASK": "00000000-0000-0000-0000-000000000001"}
         bubblewrap = object.__new__(launcher.BubblewrapConfine)
