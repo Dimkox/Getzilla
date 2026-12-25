@@ -2207,3 +2207,4 @@
 2026-12-25T16:13:00Z intake 1 #1238 root5914e22b queued; socket parent missing; no calls Jira258/13600
 2026-12-25T16:18:00Z preflight 0 #1238 actual UDS/native server HTTP200 Jira258/13602
 2026-12-25T16:22:00Z stage 0 #1238 retry4 ready; wait prior root dead Jira258/13603
+2026-12-25T16:31:00Z cancel 1 #1238 no actor task:cancel; recovery scheduled Jira258/13604
