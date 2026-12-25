@@ -201,7 +201,7 @@ FACTORY_WORKER_MAX_STEPS=32"
     service_file "$etc/worker.env" "FACTORY_WORKER_TOKEN_FILE=$etc/tokens/worker.token
 FACTORY_WORKER_WORKFLOW_ROOT=$workflow_root"
     unset POSTGRES_PASSWORD runtime_password attestor_password coordinator_password validator_password adjudicator_password
-    for token in operator worker recovery coordinator validator adjudicator; do
+    for token in operator worker recovery coordinator validator adjudicator cancel-operator; do
       if [ ! -s "$etc/tokens/$token.token" ]; then service_file "$etc/tokens/$token.token" "$(hex32)"; fi
     done
     python3 - "$etc" <<'PYEOF'
@@ -212,10 +212,11 @@ def actor(actor_id, kind, scopes, repositories):
     return {"actor_id": actor_id, "kind": kind, "scopes": scopes, "repositories": repositories,
             "token_file": str(etc / "tokens" / {"claw-operator": "operator", "claw-worker": "worker", "claw-recovery": "recovery",
                                                 "claw-coordinator": "coordinator", "claw-validator": "validator",
-                                                "claw-adjudicator": "adjudicator"}[actor_id]) + ".token"}
+                                                "claw-adjudicator": "adjudicator", "claw-cancel-operator": "cancel-operator"}[actor_id]) + ".token"}
 execution = ["task:claim", "task:execute", "task:heartbeat", "task:release"]
 document = {"actors": [
     actor("claw-operator", "operator", ["task:submit"], ["Dimkox/Getzilla"]),
+    actor("claw-cancel-operator", "operator", ["task:cancel"], ["Dimkox/Getzilla"]),
     actor("claw-worker", "worker", execution + ["task:budget"], ["Dimkox/Getzilla", "owner/repository"]),
     actor("claw-coordinator", "operator", ["task:read", "semantic:read", "semantic:publish", "semantic:assign"], ["Dimkox/Getzilla", "owner/repository"]),
     actor("claw-validator", "validator", ["task:read", "semantic:read", "semantic:validate"], ["Dimkox/Getzilla", "owner/repository"]),
