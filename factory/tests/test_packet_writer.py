@@ -133,22 +133,50 @@ class PacketClientTests(unittest.TestCase):
             client.makefile.return_value.__enter__.return_value.read.return_value = response
             packet_client.request("task", {"answer.py": ""})
             baseline = len(client.sendall.call_args.args[0].split(b"\r\n\r\n", 1)[1])
-            for size, expected in ((32768, 330), (32769, 360), (65536, 360),
-                                   (65537, 390), (400000, 570)):
+            for size, expected in ((16384, 330), (16385, 450), (32768, 450), (32769, 570),
+                                   (43 * 1024, 570), (65536, 570), (400000, 570)):
                 with self.subTest(size=size):
                     packet_client.request("task", {"answer.py": "a" * (size - baseline)})
                     body = client.sendall.call_args.args[0].split(b"\r\n\r\n", 1)[1]
                     self.assertEqual(len(body), size)
                     self.assertEqual(client.settimeout.call_args.args, (expected,))
 
+    def test_packet_client_http_statuses_cross_only_closed_writer_boundary(self):
+        import hashlib
+        import socket
+        from getzilla_factory import local_writer
+        with patch.object(socket, "socket") as sock:
+            client = sock.return_value.__enter__.return_value
+            stream = client.makefile.return_value.__enter__.return_value
+            for status in (201, 206, 301, 307, 400, 401, 403, 410, 411, 412, 413, 414, 415,
+                           429, 500, 502, 503, 504, 599):
+                with self.subTest(status=status):
+                    stream.read.return_value = (
+                        f"HTTP/1.1 {status} private status\r\nContent-Length: 18\r\n\r\nprivate diagnostic".encode()
+                    )
+                    code = f"response_http_{status}"
+                    with self.assertRaisesRegex(packet_client.Refusal, f"^{code}$"):
+                        packet_client.request("task", {"answer.py": ""})
+                    self.assertIn(code, packet_client.REFUSAL_CODES)
+                    digest = hashlib.sha256((code + "\n").encode()).hexdigest()
+                    self.assertEqual(local_writer._PACKET_REFUSALS.get(digest), code)
+            stream.read.return_value = b"HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\n{}"
+            with self.assertRaisesRegex(packet_client.Refusal, "^response_invalid$"):
+                packet_client.request("task", {"answer.py": ""})
+            stream.read.side_effect = TimeoutError("private")
+            with self.assertRaisesRegex(packet_client.Refusal, "^response_timeout$"):
+                packet_client.request("task", {"answer.py": ""})
+
     def test_retry_reserves_exact_larger_request_budget_and_finalization(self):
         sources = {"answer.py": "a" * 70000}
-        self.retry_task(seconds=449)
+        self.retry_task(seconds=599)
         with patch.object(packet_client, "request", side_effect=[self.bad_json_reply(), self.reply]) as call:
             with self.assertRaisesRegex(packet_client.Refusal, "^answer_not_json$"):
                 packet_client._request_edits(self.task, sources)
         call.assert_called_once()
-        self.retry_task(seconds=451)
+        self.retry_task(seconds=631)
+        self.task["packet"]["limits"]["wall_seconds"] = 700
+        self.task["packet"]["plan"]["stages"][1]["wall_seconds"] = 610
         with patch.object(packet_client, "request", side_effect=[self.bad_json_reply(), self.reply]) as call:
             self.assertEqual(len(packet_client._request_edits(self.task, sources)), 1)
         self.assertEqual(call.call_count, 2)
