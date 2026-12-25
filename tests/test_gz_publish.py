@@ -192,7 +192,7 @@ class PublicationTests(unittest.TestCase):
     def test_linux_mission_selector_rejects_unscoped_or_wrong_issue(self):
         branch = publish.api.LINUX_ONLY_BRANCH
         cursor = Mock()
-        with self.assertRaisesRegex(ValueError, "mission issue"):
+        with self.assertRaisesRegex(ValueError, "issue scope"):
             export.selected(cursor, base_ref=branch)
         cursor.execute.assert_not_called()
         with patch.object(export.packet_scope, "read_admissions", return_value=(self.admission,)) as read:

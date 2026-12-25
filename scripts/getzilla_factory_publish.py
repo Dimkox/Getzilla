@@ -45,12 +45,8 @@ def profile_args(base_ref):
 
 
 def mission_args(base_ref, issue_number):
-    profile = profile_args(base_ref)
-    if not profile:
-        require(issue_number is None, "unexpected mission issue")
-        return {}
-    require(type(issue_number) is int and 1 <= issue_number <= 2**63 - 1, "invalid mission issue")
-    return {"issue": issue_number}
+    packet_scope.checked_issue(base_ref, issue_number)
+    return {} if issue_number is None else {"issue": issue_number}
 
 
 def paths_for(base_ref):

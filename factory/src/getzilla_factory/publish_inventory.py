@@ -17,9 +17,9 @@ import time
 from uuid import UUID
 
 from getzilla_factory.contracts import TaskLimitsV1, canonical_digest, canonical_json
-from getzilla_factory.github_intake_context import LINUX_ONLY_BRANCH
 from getzilla_factory.launcher import result_ref
 from getzilla_factory.packet_client import valid_response_model
+from getzilla_factory.packet_scope import checked_issue, configured_base_ref, configured_issue
 
 _OUTBOX=Path("/var/lib/getzilla-factory-publish/outbox")
 _LINUX_OUTBOX=Path("/var/lib/getzilla-factory-publish-linux-only/outbox")
@@ -29,6 +29,15 @@ _MAX_BYTES=64*1024*1024
 _MAX_NS=10_000_000_000
 _MAX_MANIFEST=4096
 _MAX_OUTPUT=TaskLimitsV1().max_output_bytes
+_STAGES={
+    "staging":(False,"pending_publication"),
+    "creating_ref":(False,"ambiguous_publication"),
+    "ref_created":(False,"pending_publication"),
+    "opening_pr":(False,"ambiguous_publication"),
+    "pr_open":(True,"pending_publication"),
+    "requesting":(True,"ambiguous_publication"),
+    "reviewed":(True,"reviewed_unverified_remote"),
+}
 _FIELDS={"task_id","run_id","base","head","model","max_output_bytes","diff_sha256",
          "issue","event_id","labeled_at","source_digest","spec_digest","files"}
 
@@ -104,18 +113,19 @@ def _unique(pairs):
     return result
 
 
-def _profile(base_ref):
-    if base_ref not in ("main",LINUX_ONLY_BRANCH):
-        raise ValueError("unsupported publication base")
-    return {} if base_ref=="main" else {"base_ref":base_ref}
+def _mission(base_ref,issue_number):
+    checked_issue(base_ref,issue_number)
+    return {} if base_ref=="main" else {"base_ref":base_ref,"issue":issue_number}
 
 
-def _meta(value,base_ref="main",issue_number=None):
-    scope=_profile(base_ref)
-    if (type(value) is not dict or set(value)!=_FIELDS|set(scope)
-            or any(value[key]!=expected for key,expected in scope.items())
-            or (scope and value["issue"]!=issue_number)):
-        raise ValueError("unknown manifest shape")
+def _closed(value,fields,fixed):
+    if (type(value) is not dict or set(value)!=fields|set(fixed)
+            or any(value[key]!=expected for key,expected in fixed.items())):
+        raise ValueError("unknown inventory shape")
+
+
+def _meta(value,mission):
+    _closed(value,_FIELDS,mission)
     for key in ("task_id","run_id"):
         if type(value[key]) is not str or str(UUID(value[key]))!=value[key]:
             raise ValueError("invalid manifest identity")
@@ -132,7 +142,9 @@ def _meta(value,base_ref="main",issue_number=None):
     return value
 
 
-def _entries(path):
+def _entries(path,exists=True):
+    if not exists:
+        return ()
     with os.scandir(path) as iterator:
         files=[]
         for entry in iterator:
@@ -154,29 +166,26 @@ def _bundle_matches(folder,bundle,meta,remaining):
 
 
 def _scan(outbox,journal,worker_uid,base_ref="main",issue_number=None):
-    scope=_profile(base_ref)
-    if (scope and (type(issue_number) is not int or not 1<=issue_number<=2**63-1)
-            or not scope and issue_number is not None):
-        raise ValueError("invalid inventory mission")
+    mission=_mission(base_ref,issue_number)
     started=time.monotonic_ns()
     operator_uid=os.geteuid()
     outbox_id=_directory(outbox,worker_uid)
     journal_id=_directory(journal,operator_uid,private=True)
     fingerprints=[outbox_id,journal_id]
-    if scope:
-        fingerprints.append(dict(scope,issue=issue_number))
+    if mission:
+        fingerprints.append(mission)
     exports={}
     journals={}
     bad_bundle=set()
     used=0
-    for folder in _entries(outbox) if outbox_id is not None else ():
+    for folder in _entries(outbox,outbox_id is not None):
         if time.monotonic_ns()-started>_MAX_NS or str(UUID(folder.name))!=folder.name:
             raise ValueError("unknown export identity")
         folder_id=_directory(folder,worker_uid)
         if folder_id is None or {path.name for path in _entries(folder)}!={"manifest.json","change.bundle"}:
             raise ValueError("unknown export contents")
         raw,digest,info=_read(folder/"manifest.json",worker_uid,_MAX_MANIFEST,0o644)
-        meta=_meta(json.loads(raw,object_pairs_hook=_unique),base_ref,issue_number)
+        meta=_meta(json.loads(raw,object_pairs_hook=_unique),mission)
         if meta["run_id"]!=folder.name:
             raise ValueError("export identity mismatch")
         used+=len(raw)
@@ -187,22 +196,21 @@ def _scan(outbox,journal,worker_uid,base_ref="main",issue_number=None):
             bad_bundle.add(folder.name)
         exports[folder.name]=meta
         fingerprints.append(("export",folder.name,folder_id,digest,info,bundle_hash,bundle_info))
-    for path in _entries(journal) if journal_id is not None else ():
+    for path in _entries(journal,journal_id is not None):
         if time.monotonic_ns()-started>_MAX_NS or path.suffix!=".json" or str(UUID(path.stem))!=path.stem:
             raise ValueError("unknown journal file")
         raw,digest,info=_read(path,operator_uid,2*_MAX_MANIFEST,0o600)
         used+=len(raw)
         item=json.loads(raw,object_pairs_hook=_unique)
-        if (type(item) is not dict or set(item)!={"stage","manifest","number"}|set(scope)
-                or any(item[key]!=expected for key,expected in scope.items())):
-            raise ValueError("unknown journal shape")
-        meta=_meta(item["manifest"],base_ref,issue_number)
+        _closed(item,{"stage","manifest","number"},dict(base_ref=base_ref) if mission else {})
+        meta=_meta(item["manifest"],mission)
         stage=item["stage"]
         if meta["run_id"]!=path.stem:
             raise ValueError("journal identity mismatch")
-        if stage in {"staging","creating_ref","ref_created","opening_pr"} and item["number"] is None:
-            pass
-        elif not (stage in {"pr_open","requesting","reviewed"} and type(item["number"]) is int and item["number"]>0):
+        needs_number,_=_STAGES[stage]
+        number=item["number"]
+        valid_number=(type(number) is int and number>0) if needs_number else number is None
+        if not valid_number:
             raise ValueError("unknown journal stage")
         journals[path.stem]=(meta,stage)
         fingerprints.append(("journal",path.stem,digest,info))
@@ -218,18 +226,14 @@ def _scan(outbox,journal,worker_uid,base_ref="main",issue_number=None):
             conditions.append("journal_without_export" if outbox_id is not None else "export_scope_unobserved")
         if journal_meta is None:
             conditions.append("export_without_journal" if journal_id is not None else "journal_scope_unobserved")
-        elif stage in {"creating_ref","opening_pr","requesting"}:
-            conditions.append("ambiguous_publication")
-        elif stage=="reviewed":
-            conditions.append("reviewed_unverified_remote")
         else:
-            conditions.append("pending_publication")
+            conditions.append(_STAGES[stage][1])
         if meta is not None and journal_meta is not None and canonical_json(meta)!=canonical_json(journal_meta):
             conditions.append("manifest_mismatch")
         if run in bad_bundle:
             conditions.append("bundle_head_mismatch")
-        source=meta or journal_meta
-        issue=source["issue"] if not (meta and journal_meta and meta["issue"]!=journal_meta["issue"]) else None
+        issues={item["issue"] for item in (meta,journal_meta) if item is not None}
+        issue=next(iter(issues)) if len(issues)==1 else None
         entries.append(Entry(run,issue,stage,tuple(sorted(conditions))))
     return Inventory(tuple(entries),outbox_id is not None,journal_id is not None,canonical_digest(fingerprints))
 
@@ -252,16 +256,14 @@ def recheck_inventory(outbox: Path,journal: Path,prior: Inventory,*,worker_uid: 
 
 def main():
     # Read only under the existing operator's permissions, not an elevated role.
-    from getzilla_factory.packet_scope import configured_base_ref, configured_issue
     base_ref=configured_base_ref()
     issue_number=configured_issue(base_ref)
-    outbox=_LINUX_OUTBOX if _profile(base_ref) else _OUTBOX
-    name="gz-publish-linux-only" if _profile(base_ref) else "gz-publish"
+    mission=_mission(base_ref,issue_number)
+    outbox,name=(_LINUX_OUTBOX,"gz-publish-linux-only") if mission else (_OUTBOX,"gz-publish")
     result=None if os.geteuid() in (0,_WORKER_UID) else inspect_inventory(
         outbox,Path.home()/".local/state"/name,base_ref=base_ref,issue_number=issue_number)
     data={"complete":False,"idle":False,"selector_scope":"unobserved","remote_scope":"unobserved"}
-    if base_ref!="main":
-        data.update(base_ref=base_ref,issue=issue_number)
+    data.update(mission)
     if result is None:
         data["status"]="inventory_unavailable"
     else:
