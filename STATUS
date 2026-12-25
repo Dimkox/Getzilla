@@ -2107,3 +2107,5 @@
 2026-12-25T07:46:48Z intake 0 #1230 submitted1 rejected0 skipped17 exact leased; timer active
 2026-12-25T07:48:31Z factory 1 #1230 checks_failed RED unexpectedly passes; Jira258/13419
 2026-12-25T07:55:00Z approve 0 PR#1222 bce68406 exact App+CI Jira265/13420 258/13421
+2026-12-25T07:57:00Z approve 0 PR#1222 exact single-line confirmation Jira258/13425
+2026-12-25T07:59:00Z stage 0 #1231 corrected slice-aware RED7502 GREEN19; Jira258/13426
