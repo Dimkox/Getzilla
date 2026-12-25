@@ -57,7 +57,7 @@ class TargetBaseChanged(ValueError):
 
 def verify(repo, bundle, manifest, issue, *, base_ref="main"):
     target = "refs/remotes/origin/" + checked_base_ref(base_ref)
-    ref = export.identity(manifest)
+    ref = export.identity(manifest, **export.profile_args(base_ref))
     base, head = manifest["base"], manifest["head"]
     tip = None
     if base_ref == "main":
@@ -73,7 +73,7 @@ def verify(repo, bundle, manifest, issue, *, base_ref="main"):
             "unexpected bundle ref")
     git(repo, "fetch", "--no-tags", "--no-auto-maintenance", "--no-write-fetch-head",
         "--no-recurse-submodules", str(bundle), ref)
-    require(export.validate(repo, manifest, issue) == manifest["files"], "manifest mismatch")
+    require(export.validate(repo, manifest, issue, **export.profile_args(base_ref)) == manifest["files"], "manifest mismatch")
     if tip is not None and tip != base:
         raise TargetBaseChanged(tip)
 
@@ -276,6 +276,10 @@ def candidate_branch(manifest, base_ref):
 
 def deliver(repo, manifest, journal, entry, remote, *, base_ref="main"):
     """Persist each intent first. After a lost reply only observe that effect."""
+    if base_ref != "main":
+        export.identity(manifest, base_ref=base_ref)
+        require(entry.get("base_ref") == base_ref, "journal base mismatch")
+
     def record(stage, number=None):
         entry.update(stage=stage, number=number)
         export.save(journal, entry)
@@ -284,7 +288,7 @@ def deliver(repo, manifest, journal, entry, remote, *, base_ref="main"):
         # The request and its owner label are read again before each write: an issue edited,
         # or a label removed and set again, after the work started is not published.
         current = remote.issue(manifest["issue"])
-        require(all(manifest[key] == value for key, value in export.binding(current, manifest["base"]).items()),
+        require(all(manifest[key] == value for key, value in export.binding(current, manifest["base"], **export.profile_args(base_ref)).items()),
                 "issue-changed")
         if base_ref != "main":
             require(remote.branch(base_ref) == manifest["base"], "target base changed")
@@ -360,9 +364,11 @@ def publish(outbox, state, remote, *, base_ref="main"):
                 require(entry.get("base_ref", "main") == base_ref, "journal base mismatch")
                 require(json.dumps(entry["manifest"], sort_keys=True) == json.dumps(meta, sort_keys=True),
                         "manifest changed")
+                if entry["stage"] == "reviewed" and base_ref == "main":
+                    continue
+                export.identity(meta, **export.profile_args(base_ref))
                 if entry["stage"] == "reviewed":
                     continue
-                export.identity(meta)
                 data = read_file(directory, "change.bundle", 4 * export.MAX_OUTPUT)
             finally:
                 os.close(directory)
@@ -370,10 +376,14 @@ def publish(outbox, state, remote, *, base_ref="main"):
             # isolate read-side refusals. Uncertain writes still stop here.
             try:
                 issue = remote.issue(meta["issue"])
-                require(all(meta[k] == v for k, v in export.binding(issue, meta["base"]).items()), "issue changed")
+                require(all(meta[k] == v for k, v in export.binding(issue, meta["base"], **export.profile_args(base_ref)).items()), "issue changed")
             except (ValueError, RuntimeError):
-                if base_ref != "main" and started:
-                    raise
+                if base_ref != "main":
+                    if started:
+                        raise
+                    branch = candidate_branch(meta, base_ref)
+                    require(remote.branch(branch) is None and remote.pr(branch, any_base=True) is None,
+                            "branch or pull already exists")
                 refused = True
                 continue
             with tempfile.TemporaryDirectory(dir=state) as temp:
@@ -403,7 +413,9 @@ def publish(outbox, state, remote, *, base_ref="main"):
 
 if __name__ == "__main__":
     try:
-        publish(export.OUTBOX, Path.home() / ".local/state/gz-publish", Operator())
+        base = export.packet_scope.configured_base_ref()
+        _, outbox = export.paths_for(base)
+        publish(outbox, export.journal_for(base), Operator(base), base_ref=base)
     except Exception as exc:
         print("Factory publication failed", type(exc).__name__, file=sys.stderr)
         raise SystemExit(1) from None

@@ -95,6 +95,16 @@ class PublicationTests(unittest.TestCase):
         export.export_result(self.repo, self.outbox, self.metadata)
         return self.outbox / RUN
 
+    def export_linux(self):
+        branch = publish.api.LINUX_ONLY_BRANCH
+        meta = dict(self.metadata)
+        meta.update(export.binding(self.issue, self.base, base_ref=branch))
+        admission = self.issue, dict(exact_base_sha=self.base, spec_digest=meta["spec_digest"])
+        with patch.object(export.packet_scope, "read_admissions", return_value=(admission,)) as read:
+            export.export_result(self.repo, self.outbox, meta, base_ref=branch)
+            read.assert_called_once_with(number=self.issue.number, base_ref=branch)
+        return self.outbox / RUN
+
     def publish(self):
         publish.publish(self.outbox, self.state, self.remote)
 
@@ -137,6 +147,71 @@ class PublicationTests(unittest.TestCase):
                         publish.Operator().clone(target)
                 self.assertFalse(any(call.args[1] == "fetch" for call in commands.call_args_list))
 
+    def test_branch_manifest_rejects_main_even_at_same_sha(self):
+        branch = publish.api.LINUX_ONLY_BRANCH
+        with self.assertRaisesRegex(ValueError, "metadata"):
+            export.identity(self.metadata, base_ref=branch)
+        meta = dict(self.metadata, base_ref=branch)
+        with self.assertRaisesRegex(ValueError, "metadata"):
+            export.identity(meta)
+        self.assertEqual(export.identity(meta, base_ref=branch), export.result_ref(TASK, RUN))
+
+    def test_branch_selection_reads_only_branch_admissions(self):
+        branch = publish.api.LINUX_ONLY_BRANCH
+        cursor = Mock()
+        cursor.fetchall.return_value = []
+        context = dict(self.admission[1], spec_digest="f" * 64)
+        expected = dict(context, source_id="dimkox/getzilla/refs/heads/" + branch + "/issues/963")
+        with patch.object(export.packet_scope, "read_admissions", return_value=((self.issue, context),)) as read:
+            with patch.object(export.packet_scope, "expected", return_value=expected):
+                self.assertEqual(export.selected(cursor, base_ref=branch),
+                                 {"ready": [], "refused": False, "base_ref": branch})
+        read.assert_called_once_with(on_invalid=unittest.mock.ANY, base_ref=branch)
+        self.assertEqual(cursor.execute.call_args.args[1][0], expected["source_id"])
+
+    def test_branch_inventory_never_accepts_main_manifest(self):
+        from getzilla_factory.publish_inventory import inspect_inventory
+        branch = publish.api.LINUX_ONLY_BRANCH
+        self.export()
+        self.assertIsNone(inspect_inventory(self.outbox, self.state, worker_uid=os.geteuid(), base_ref=branch))
+
+    def test_branch_publisher_refuses_main_spec_with_branch_label_without_effect(self):
+        branch = publish.api.LINUX_ONLY_BRANCH
+        folder = self.export_linux()
+        manifest = json.loads((folder / "manifest.json").read_text())
+        manifest["spec_digest"] = self.metadata["spec_digest"]
+        (folder / "manifest.json").write_text(json.dumps(manifest, sort_keys=True))
+        with self.assertRaisesRegex(ValueError, "issues refused"):
+            publish.publish(self.outbox, self.state, self.remote, base_ref=branch)
+        self.remote.stage_objects.assert_not_called()
+        self.remote.create_ref.assert_not_called()
+        self.remote.open_pr.assert_not_called()
+        self.remote.pr.assert_called_once_with("factory/linux-only/963-b1111111", any_base=True)
+        self.assertFalse((self.state / (RUN + ".json")).exists())
+
+    def test_branch_batch_does_not_consume_main_batch(self):
+        branch = publish.api.LINUX_ONLY_BRANCH
+        ready = self.root / "ready.json"
+        ready.write_text(json.dumps({"ready": [self.metadata], "refused": False}))
+        with patch.object(export, "LINUX_READY", ready), patch.object(export, "LINUX_OUTBOX", self.outbox):
+            with self.assertRaisesRegex(ValueError, "invalid batch"):
+                export.main(["export"], base_ref=branch)
+        self.assertFalse(self.outbox.exists())
+
+    def test_branch_inventory_accepts_only_matching_branch_journal(self):
+        from getzilla_factory.publish_inventory import inspect_inventory
+        branch = publish.api.LINUX_ONLY_BRANCH
+        manifest = json.loads((self.export_linux() / "manifest.json").read_text())
+        self.state.mkdir(mode=0o700)
+        journal = self.state / (RUN + ".json")
+        export.save(journal, dict(stage="creating_ref", number=None, manifest=manifest, base_ref=branch))
+        observed = inspect_inventory(self.outbox, self.state, worker_uid=os.geteuid(), base_ref=branch)
+        self.assertIn("ambiguous_publication", observed.entries[0].conditions)
+        self.assertFalse(observed.complete)
+        self.assertIsNone(inspect_inventory(self.outbox, self.state, worker_uid=os.geteuid()))
+        export.save(journal, dict(stage="creating_ref", number=None, manifest=manifest))
+        self.assertIsNone(inspect_inventory(self.outbox, self.state, worker_uid=os.geteuid(), base_ref=branch))
+
     def test_linux_branch_operator_targets_only_explicit_branch(self):
         branch = "l5/linux-only-20261225"
         operator = publish.Operator(base_ref=branch)
@@ -155,7 +230,7 @@ class PublicationTests(unittest.TestCase):
             publish.Operator(base_ref="other")
 
     def test_linux_branch_requires_exact_current_base_not_main_ancestor(self):
-        folder = self.export()
+        folder = self.export_linux()
         manifest = json.loads((folder / "manifest.json").read_bytes())
         target = self.root / "verification-repo"
         self.clone(target)
@@ -169,7 +244,7 @@ class PublicationTests(unittest.TestCase):
 
     def linux_only_batch(self):
         """Two real bundles on successive Linux-only bases; no live writes."""
-        old = self.export()
+        old = self.export_linux()
         self.git("switch", "-q", "--detach", self.base)
         (self.repo / "other.txt").write_bytes(b"new base\n")
         fresh_base = self.commit()
@@ -183,10 +258,10 @@ class PublicationTests(unittest.TestCase):
                           "--full-index", "--binary", fresh_base, fresh_head)
         meta = dict(self.metadata, run_id=fresh_run, base=fresh_base, head=fresh_head,
                     diff_sha256=hashlib.sha256(diff).hexdigest())
-        meta.update(export.binding(self.issue, fresh_base))
+        meta.update(export.binding(self.issue, fresh_base, base_ref=branch))
         admission = self.issue, dict(exact_base_sha=fresh_base, spec_digest=meta["spec_digest"])
         with patch.object(export.packet_scope, "read_admissions", return_value=(admission,)):
-            export.export_result(self.repo, self.outbox, meta)
+            export.export_result(self.repo, self.outbox, meta, base_ref=branch)
 
         def clone(path):
             self.git("clone", "--no-local", "--single-branch", "--no-checkout", "--branch", branch,
@@ -246,7 +321,7 @@ class PublicationTests(unittest.TestCase):
         self.remote.pr.assert_called_with(stale_branch, any_base=True)
 
     def test_linux_pr_base_drift_after_opening_blocks_review_and_replay(self):
-        folder = self.export()
+        folder = self.export_linux()
         manifest = json.loads((folder / "manifest.json").read_text())
         branch = publish.api.LINUX_ONLY_BRANCH
         operator = publish.Operator(base_ref=branch)
@@ -278,7 +353,7 @@ class PublicationTests(unittest.TestCase):
         self.assertEqual(self.remote.open_pr.call_args.args[0], candidate)
 
     def test_linux_base_drift_before_staging_stays_unstarted(self):
-        manifest = json.loads((self.export() / "manifest.json").read_text())
+        manifest = json.loads((self.export_linux() / "manifest.json").read_text())
         branch = publish.api.LINUX_ONLY_BRANCH
         self.state.mkdir(mode=0o700)
         journal = self.state / (RUN + ".json")
@@ -561,6 +636,32 @@ class PublicationTests(unittest.TestCase):
                 db.execute("DELETE FROM runs")
                 db.execute("INSERT INTO runs VALUES (?, ?, ?, ?, ?)", (TASK, RUN, role, state, released))
                 self.assertEqual(bool(db.execute(query, params).fetchall()), eligible)
+
+    def test_branch_completed_selector_and_packet_are_exactly_scoped(self):
+        branch = publish.api.LINUX_ONLY_BRANCH
+        context = export.packet_scope.expected(self.base, self.issue, base_ref=branch)
+        self.assertNotEqual(context["spec_digest"], self.metadata["spec_digest"])
+        cursor = Mock()
+        cursor.fetchall.return_value = []
+        with self.assertRaisesRegex(ValueError, "admission mismatch"):
+            export._completed(cursor, *self.admission, base_ref=branch)
+        cursor.execute.assert_not_called()
+        row = (TASK, RUN, self.base, 100000, "digest", {})
+        cursor.fetchall.return_value = [row]
+        result = Mock(task_id=TASK, run_id=RUN, m4_status="ready_for_human", terminal_stage="completed",
+                      exact_head_sha=self.metadata["head"], terminal_proposal_digest="e" * 64)
+        snapshot = Mock(input_head_sha=self.base, diff_digest=self.metadata["diff_sha256"])
+        packet = Mock(authority=Mock(exact_base_sha=self.base), limits=Mock(max_output_bytes=100000),
+                      legacy_intent_digest="digest", task_id=TASK, run_id=RUN)
+        cursor.fetchone.return_value = (f"local writer checks passed (model={MODEL})",)
+        with patch.object(export.PostgresFactoryStore, "_workspace_bundle", return_value=(result, snapshot, packet, None)), \
+                patch.object(export.packet_scope, "verify_packet", return_value=self.issue) as verify:
+            meta = export._completed(cursor, self.issue, context, base_ref=branch)
+        self.assertEqual(meta["base_ref"], branch)
+        self.assertEqual(meta["spec_digest"], context["spec_digest"])
+        self.assertEqual(cursor.execute.call_args_list[0].args[1], (context["source_id"], self.issue.source_digest,
+                                                                  self.base, context["spec_digest"]))
+        verify.assert_called_once_with(packet, number=self.issue.number, base_ref=branch)
 
     def test_select_requires_completed_packet_and_actual_free_model(self):
         cursor = Mock()

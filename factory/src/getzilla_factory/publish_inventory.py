@@ -17,10 +17,12 @@ import time
 from uuid import UUID
 
 from getzilla_factory.contracts import TaskLimitsV1, canonical_digest, canonical_json
+from getzilla_factory.github_intake_context import LINUX_ONLY_BRANCH
 from getzilla_factory.launcher import result_ref
 from getzilla_factory.packet_client import valid_response_model
 
 _OUTBOX=Path("/var/lib/getzilla-factory-publish/outbox")
+_LINUX_OUTBOX=Path("/var/lib/getzilla-factory-publish-linux-only/outbox")
 _WORKER_UID=994  # matches existing publisher custody; never change ownership
 _MAX_ENTRIES=128
 _MAX_BYTES=64*1024*1024
@@ -102,8 +104,16 @@ def _unique(pairs):
     return result
 
 
-def _meta(value):
-    if type(value) is not dict or set(value)!=_FIELDS:
+def _profile(base_ref):
+    if base_ref not in ("main",LINUX_ONLY_BRANCH):
+        raise ValueError("unsupported publication base")
+    return {} if base_ref=="main" else {"base_ref":base_ref}
+
+
+def _meta(value,base_ref="main"):
+    scope=_profile(base_ref)
+    if (type(value) is not dict or set(value)!=_FIELDS|set(scope)
+            or any(value[key]!=expected for key,expected in scope.items())):
         raise ValueError("unknown manifest shape")
     for key in ("task_id","run_id"):
         if type(value[key]) is not str or str(UUID(value[key]))!=value[key]:
@@ -142,12 +152,15 @@ def _bundle_matches(folder,bundle,meta,remaining):
     return raw.decode("ascii").split()==[meta["head"],result_ref(meta["task_id"],meta["run_id"])]
 
 
-def _scan(outbox,journal,worker_uid):
+def _scan(outbox,journal,worker_uid,base_ref="main"):
+    scope=_profile(base_ref)
     started=time.monotonic_ns()
     operator_uid=os.geteuid()
     outbox_id=_directory(outbox,worker_uid)
     journal_id=_directory(journal,operator_uid,private=True)
     fingerprints=[outbox_id,journal_id]
+    if scope:
+        fingerprints.append(scope)
     exports={}
     journals={}
     bad_bundle=set()
@@ -159,7 +172,7 @@ def _scan(outbox,journal,worker_uid):
         if folder_id is None or {path.name for path in _entries(folder)}!={"manifest.json","change.bundle"}:
             raise ValueError("unknown export contents")
         raw,digest,info=_read(folder/"manifest.json",worker_uid,_MAX_MANIFEST,0o644)
-        meta=_meta(json.loads(raw,object_pairs_hook=_unique))
+        meta=_meta(json.loads(raw,object_pairs_hook=_unique),base_ref)
         if meta["run_id"]!=folder.name:
             raise ValueError("export identity mismatch")
         used+=len(raw)
@@ -176,9 +189,10 @@ def _scan(outbox,journal,worker_uid):
         raw,digest,info=_read(path,operator_uid,2*_MAX_MANIFEST,0o600)
         used+=len(raw)
         item=json.loads(raw,object_pairs_hook=_unique)
-        if type(item) is not dict or set(item)!={"stage","manifest","number"}:
+        if (type(item) is not dict or set(item)!={"stage","manifest","number"}|set(scope)
+                or any(item[key]!=expected for key,expected in scope.items())):
             raise ValueError("unknown journal shape")
-        meta=_meta(item["manifest"])
+        meta=_meta(item["manifest"],base_ref)
         stage=item["stage"]
         if meta["run_id"]!=path.stem:
             raise ValueError("journal identity mismatch")
@@ -216,27 +230,33 @@ def _scan(outbox,journal,worker_uid):
     return Inventory(tuple(entries),outbox_id is not None,journal_id is not None,canonical_digest(fingerprints))
 
 
-def inspect_inventory(outbox: Path,journal: Path,*,worker_uid: int=_WORKER_UID):
+def inspect_inventory(outbox: Path,journal: Path,*,worker_uid: int=_WORKER_UID,base_ref: str="main"):
     """Two bounded full local scans. Missing/invalid scope is never idle."""
     try:
         if type(worker_uid) is not int or worker_uid<0:
             return None
-        first=_scan(outbox,journal,worker_uid)
-        return first if _scan(outbox,journal,worker_uid)==first else None
+        first=_scan(outbox,journal,worker_uid,base_ref)
+        return first if _scan(outbox,journal,worker_uid,base_ref)==first else None
     except (OSError,ValueError,TypeError,KeyError,AttributeError,RecursionError,subprocess.SubprocessError):
         return None
 
 
-def recheck_inventory(outbox: Path,journal: Path,prior: Inventory,*,worker_uid: int=_WORKER_UID):
-    current=inspect_inventory(outbox,journal,worker_uid=worker_uid)
+def recheck_inventory(outbox: Path,journal: Path,prior: Inventory,*,worker_uid: int=_WORKER_UID,base_ref: str="main"):
+    current=inspect_inventory(outbox,journal,worker_uid=worker_uid,base_ref=base_ref)
     return current if isinstance(prior,Inventory) and current==prior else None
 
 
 def main():
     # Read only under the existing operator's permissions, not an elevated role.
+    from getzilla_factory.packet_scope import configured_base_ref
+    base_ref=configured_base_ref()
+    outbox=_LINUX_OUTBOX if _profile(base_ref) else _OUTBOX
+    name="gz-publish-linux-only" if _profile(base_ref) else "gz-publish"
     result=None if os.geteuid() in (0,_WORKER_UID) else inspect_inventory(
-        _OUTBOX,Path.home()/".local/state/gz-publish")
+        outbox,Path.home()/".local/state"/name,base_ref=base_ref)
     data={"complete":False,"idle":False,"selector_scope":"unobserved","remote_scope":"unobserved"}
+    if base_ref!="main":
+        data["base_ref"]=base_ref
     if result is None:
         data["status"]="inventory_unavailable"
     else:
