@@ -74,10 +74,9 @@ def _parse_document(raw, digest):
         for item in value['bindings']:
             if (type(item) is not dict or set(item) != {'requirement', 'source_digest', 'probe'}
                     or not HEX64.fullmatch(item['source_digest']) or type(item['probe']) is not dict
-                    or set(item['probe']) not in (
-                        {'name', 'module', 'function', 'arguments_json', 'expected_json'},
-                        {'name', 'module', 'function', 'arguments_json', 'expected_json', 'expected_arguments_json'},
-                    )):
+                    or not {'name', 'module', 'function', 'arguments_json', 'expected_json'}
+                    <= set(item['probe']) <= {'name', 'module', 'function', 'arguments_json', 'expected_json',
+                        'expected_arguments_json', 'utc_datetime_args', 'expected_value_error_sha256'}):
                 raise ValueError(INVALID)
             bindings.append(HoldoutBinding(RequirementRefV1.from_dict(item['requirement']), item['source_digest'],
                                            NativeBehaviorProbe(**item['probe'])))

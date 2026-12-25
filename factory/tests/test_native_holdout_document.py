@@ -68,6 +68,14 @@ class NativeHoldoutDocumentTests(unittest.TestCase):
         document = holdout._parse_document(raw, sha256(raw).hexdigest())
         self.assertEqual(document.intent_digest, data['intent_digest'])
         self.assertNotIn('expected_json', repr(document))
+        typed = holdout_data()
+        typed["bindings"][0]["probe"].update(arguments_json='[{"$utc":"2026-12-25T00:00:00+00:00"}]',
+            expected_json="null", utc_datetime_args=True, expected_value_error_sha256="e"*64)
+        raw_typed = json.dumps(typed).encode()
+        parsed = holdout._parse_document(raw_typed, sha256(raw_typed).hexdigest())
+        self.assertTrue(parsed.bindings[0].probe.utc_datetime_args)
+        self.assertEqual(parsed.bindings[0].probe.expected_value_error_sha256, "e"*64)
+
         holdout.match_original_source_records(document, {'acceptance_criterion:AC-001': {
             'id': 'AC-001', 'statement': 'independent fixture expectation'}})
         with self.assertRaisesRegex(ContractError, 'native_holdout_source_mismatch'):

@@ -51,6 +51,26 @@ class NativeHoldoutTests(unittest.TestCase):
         self.assertEqual(len(outcome.evidence_digest), 64)
         self.assertFalse(list(self.scratch.iterdir()))
         self.assertEqual(self.git("rev-parse", "HEAD"), self.head)
+        from hashlib import sha256
+        base = self.commit("def answer(value):\n    return 0\n")
+        head = self.commit("from datetime import datetime\n"
+                           "def answer(value):\n    assert type(value) is datetime\n"
+                           "    raise ValueError('invalid phase')\n")
+        facts = self.result.to_dict(include_digest=False)
+        facts["exact_head_sha"] = head
+        self.result = WorkspaceResultV1.from_facts(facts)
+        self.git("update-ref", result_ref(self.result.task_id, self.result.run_id), head)
+        arguments = '[{"$utc":"2026-12-25T00:00:00+00:00"}]'
+        digest = sha256(b"invalid phase").hexdigest()
+        probe = NativeBehaviorProbe("typed_exception", "answer", "answer", arguments, "null",
+                                    arguments, utc_datetime_args=True, expected_value_error_sha256=digest)
+        outcome = execute_native_probe(self.repo, self.scratch, self.result, base, probe)
+        self.assertTrue(outcome.passed)
+        self.assertEqual((outcome.base_status, outcome.candidate_status), (10, 0))
+        wrong = NativeBehaviorProbe("wrong_exception", "answer", "answer", arguments, "null",
+                                    arguments, utc_datetime_args=True, expected_value_error_sha256="b" * 64)
+        self.assertFalse(execute_native_probe(self.repo, self.scratch, self.result, base, wrong).passed)
+
 
     def test_broken_behavior_cannot_pass_even_with_green_baseline(self):
         probe = NativeBehaviorProbe("independent_expected_43", "answer", "answer", "[]", "43")
@@ -117,6 +137,20 @@ def answer(record):
             with self.subTest(arguments=arguments, expected=expected):
                 with self.assertRaises(ValueError):
                     NativeBehaviorProbe("invalid", "answer", "answer", arguments, expected)
+        for kwargs in (
+                {"utc_datetime_args": 1},
+                {"utc_datetime_args": True, "arguments_json": '[{"$utc":"2026-12-25T00:00:00"}]'},
+                {"utc_datetime_args": True, "arguments_json": '[{"$utc":"2026-12-25T01:00:00+01:00"}]'},
+                {"utc_datetime_args": True, "arguments_json": '[{"$utc":"2026-12-25T00:00:00+00:00","x":1}]'},
+                {"expected_value_error_sha256": "bad", "expected_json": "null"},
+                {"expected_value_error_sha256": "e"*64, "expected_json": "42"}):
+            with self.subTest(kwargs=kwargs), self.assertRaises(ValueError):
+                NativeBehaviorProbe(**({"name":"invalid","module":"answer","function":"answer",
+                                       "arguments_json":"[]","expected_json":"null"} | kwargs))
+        from getzilla_factory.contracts import canonical_digest
+        legacy = NativeBehaviorProbe("legacy","answer","answer","[]","42")
+        self.assertEqual(legacy.digest, canonical_digest({"name":"legacy", "module":"answer",
+            "function":"answer","arguments_json":"[]","expected_json":"42","expected_arguments_json":None}))
 
     def test_moved_result_ref_fails_before_verification(self):
         self.git("update-ref", result_ref(self.result.task_id, self.result.run_id), self.base)
