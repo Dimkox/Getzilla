@@ -4,7 +4,14 @@ This is not a fallback from the anonymous profile, a grant, a reservation,
 or a publication writer. The host supplies the existing pinned transport.
 """
 from dataclasses import dataclass
+import os
+from pathlib import Path
 import re
+import selectors
+import signal
+import subprocess
+from time import monotonic
+from types import SimpleNamespace
 
 from .contracts import HEX40, HEX64
 from .github_delivery import DeliveryError
@@ -49,11 +56,88 @@ class ReleaseReadback:
                    intent.artifact_name, intent.artifact_sha256, intent.artifact_size)
 
 
+class _ReadOnlyReleaseRunner:
+    """Concrete Linux host runner: exact GET endpoints, bounded pipes, no shell."""
+
+    def __init__(self, path):
+        self.path = str(Path(path))
+
+    def run(self, *, argv, cwd, environment, stdin, timeout_seconds, max_output_bytes):
+        prefix = (self.path, "api", "--hostname", "github.com", "--method", "GET")
+        endpoint = re.compile(
+            r"repos/Dimkox/Getzilla/(?:git/ref/tags/v[0-9]+\.[0-9]+\.[0-9]+"
+            r"|git/(?:tags|commits)/[a-f0-9]{40}|releases/tags/v[0-9]+\.[0-9]+\.[0-9]+"
+            r"|releases/assets/[1-9][0-9]{0,18})")
+        if (os.name != "posix" or type(argv) is not tuple or len(argv) != 7
+                or argv[:6] != prefix or type(argv[6]) is not str or len(argv[6]) > 160
+                or not endpoint.fullmatch(argv[6]) or cwd != Path("/") or stdin != b""
+                or type(timeout_seconds) not in (int, float) or not 0 < timeout_seconds <= 30
+                or type(max_output_bytes) is not int or not 0 < max_output_bytes <= 1_048_576):
+            raise DeliveryError("release_readback_runner_binding")
+        process = None
+        complete = False
+        deadline = monotonic() + timeout_seconds
+        buffers = [bytearray(), bytearray()]
+        total = 0
+        try:
+            process = subprocess.Popen(argv, cwd=cwd, env=environment, stdin=subprocess.DEVNULL,
+                stdout=subprocess.PIPE, stderr=subprocess.PIPE, start_new_session=True)
+            with selectors.DefaultSelector() as selector:
+                for index, pipe in enumerate((process.stdout, process.stderr)):
+                    selector.register(pipe, selectors.EVENT_READ, index)
+                while selector.get_map():
+                    remaining = deadline - monotonic()
+                    if remaining <= 0:
+                        raise DeliveryError("release_readback_deadline")
+                    events = selector.select(remaining)
+                    if not events:
+                        raise DeliveryError("release_readback_deadline")
+                    for key, _ in events:
+                        data = os.read(key.fd, min(65536, max_output_bytes - total + 1))
+                        if not data:
+                            selector.unregister(key.fileobj)
+                            continue
+                        total += len(data)
+                        if total > max_output_bytes:
+                            raise DeliveryError("release_readback_output_limit")
+                        buffers[key.data].extend(data)
+            remaining = deadline - monotonic()
+            if remaining <= 0:
+                raise DeliveryError("release_readback_deadline")
+            code = process.wait(timeout=remaining)
+            complete = True
+            return SimpleNamespace(returncode=code, stdout=bytes(buffers[0]), stderr=bytes(buffers[1]))
+        except (OSError, ValueError, subprocess.TimeoutExpired) as exc:
+            raise DeliveryError("release_readback_runner_unavailable") from exc
+        finally:
+            if process is not None:
+                if not complete:
+                    try:
+                        os.killpg(process.pid, signal.SIGKILL)
+                    except ProcessLookupError:
+                        if process.poll() is None:
+                            raise DeliveryError("release_readback_runner_unavailable")
+                process.stdout.close()
+                process.stderr.close()
+                try:
+                    process.wait(timeout=1)
+                except subprocess.TimeoutExpired as exc:
+                    raise DeliveryError("release_readback_runner_unavailable") from exc
+
+
 class GhReleaseObserver:
     def __init__(self, transport):
         _require(isinstance(transport, GhDraftTransport) and transport.repository_id == _REPO
                  and transport.base_ref == "main")
         self.transport = transport
+
+    @classmethod
+    def for_operator(cls, *, gh_path, gh_sha256, auth_environment):
+        """Compose only under the host's existing explicitly selected auth context."""
+        transport = GhDraftTransport(repository_id=_REPO, base_ref="main",
+            gh_path=gh_path, gh_sha256=gh_sha256, auth_environment=auth_environment,
+            runner=_ReadOnlyReleaseRunner(gh_path))
+        return cls(transport)
 
     def _get(self, suffix):
         try:
