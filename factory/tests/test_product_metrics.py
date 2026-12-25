@@ -126,6 +126,73 @@ class ProductAttemptDetailsTests(TestCase):
             "later_attempt_not_completed", "later_attempt_not_completed", "no_later_attempt_observed",
         ])
 
+    def test_retry_outcomes_read_at_most_twice_per_attempt(self):
+        from collections.abc import Sequence
+        from datetime import datetime, timezone
+
+        from getzilla_factory.models import (
+            FactoryAttemptV1,
+            FactoryRunAttemptV1,
+            FactoryRunV1,
+            FailureClass,
+            RunRole,
+        )
+        from getzilla_factory.product_reporting import project_root_attempt_details
+
+        now = datetime(2026, 12, 1, tzinfo=timezone.utc)
+        rows = []
+        for number in range(1, 123):
+            run_id = f"internal-run-{number}"
+            run = FactoryRunV1(
+                run_id,
+                "internal-root",
+                "internal-owner",
+                RunRole.WRITER,
+                "internal-digest",
+                number,
+                RunStatus.FAILED if number <= 120 else (
+                    RunStatus.LEASED if number == 121 else RunStatus.COMPLETED
+                ),
+                now,
+                now,
+                now,
+                None,
+            )
+            failed = number <= 120
+            attempt = FactoryAttemptV1(
+                f"internal-attempt-{number}",
+                run.task_id,
+                run_id,
+                number,
+                FailureClass.WORKER_LOST if failed else None,
+                "internal-code" if failed else None,
+                "internal-failure-digest" if failed else None,
+                now,
+                None,
+            )
+            rows.append(FactoryRunAttemptV1(run, attempt))
+
+        reads = 0
+
+        class CountingSequence(Sequence):
+            def __len__(self):
+                return len(rows)
+
+            def __getitem__(self, index):
+                nonlocal reads
+                value = rows[index]
+                if isinstance(index, slice):
+                    reads += len(value)
+                else:
+                    reads += 1
+                return value
+
+        result = project_root_attempt_details(CountingSequence())
+        self.assertEqual(len(result), 122)
+        self.assertEqual(result[0]["retry_outcome"], "later_attempt_completed")
+        self.assertIsNone(result[121]["retry_outcome"])
+        self.assertLessEqual(reads, 244)
+
 
 class ProductPhaseTimingTests(TestCase):
     def timing(self, *steps, cutoff=20):
