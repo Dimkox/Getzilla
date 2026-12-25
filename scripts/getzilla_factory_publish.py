@@ -44,6 +44,15 @@ def profile_args(base_ref):
     return {} if base_ref == "main" else {"base_ref": base_ref}
 
 
+def mission_args(base_ref, issue_number):
+    profile = profile_args(base_ref)
+    if not profile:
+        require(issue_number is None, "unexpected mission issue")
+        return {}
+    require(type(issue_number) is int and 1 <= issue_number <= 2**63 - 1, "invalid mission issue")
+    return {"issue": issue_number}
+
+
 def paths_for(base_ref):
     return (LINUX_READY, LINUX_OUTBOX) if profile_args(base_ref) else (READY, OUTBOX)
 
@@ -60,16 +69,21 @@ def binding(issue, base, *, base_ref="main"):
                 **profile_args(base_ref))
 
 
-def selected(cursor, *, base_ref="main"):
+def selected(cursor, *, base_ref="main", issue_number=None):
     # Apply the latest-generation and ambiguity rules independently for each issue.
-    batch = {"ready": [], "refused": False, **profile_args(base_ref)}
+    scope = profile_args(base_ref)
+    mission = mission_args(base_ref, issue_number)
+    batch = {"ready": [], "refused": False, **scope, **mission}
 
     def reject():
         batch["refused"] = True
 
-    for issue, context in packet_scope.read_admissions(on_invalid=reject, **profile_args(base_ref)):
+    filter_args = {"number": issue_number} if mission else {}
+    for issue, context in packet_scope.read_admissions(on_invalid=reject, **scope, **filter_args):
         try:
-            meta = _completed(cursor, issue, context, **profile_args(base_ref))
+            require(not mission or issue.number == issue_number, "wrong mission issue")
+            meta = _completed(cursor, issue, context, **scope)
+            require(meta is None or not mission or meta["issue"] == issue_number, "wrong mission issue")
         except (ValueError, KeyError, TypeError, RecursionError, StoreError):
             # Invalid result data belongs to one issue. Database exceptions
             # still abort the entire read-only transaction.
@@ -194,9 +208,11 @@ def validate(repo, meta, issue, *, base_ref="main"):
     return sorted(files)
 
 
-def export_result(repo, outbox, meta, *, base_ref="main"):
+def export_result(repo, outbox, meta, *, base_ref="main", issue_number=None):
     scope = profile_args(base_ref)
+    mission = mission_args(base_ref, issue_number)
     ref = identity(meta, **scope)
+    require(not mission or meta["issue"] == issue_number, "wrong mission issue")
     require(git(repo, "rev-parse", "--verify", ref).decode().strip() == meta["head"], "missing anchor")
     matches = [issue for issue, context in packet_scope.read_admissions(number=meta["issue"], **scope)
                if issue.number == meta["issue"] and context["exact_base_sha"] == meta["base"]
@@ -230,28 +246,31 @@ def export_result(repo, outbox, meta, *, base_ref="main"):
         stage.rename(target)
 
 
-def main(args, *, base_ref=None):
+def main(args, *, base_ref=None, issue_number=None):
     if base_ref is None:
         base_ref = packet_scope.configured_base_ref()
+        issue_number = packet_scope.configured_issue(base_ref)
     scope = profile_args(base_ref)
+    mission = mission_args(base_ref, issue_number)
+    mission_kwargs = {"issue_number": issue_number} if mission else {}
     ready, outbox = paths_for(base_ref)
     if args == ["select"]:
         from scripts.getzilla_factory_intake import lab_transaction
         # A failed or interrupted read must leave no previous batch eligible.
-        save(ready, {"ready": [], "refused": True, **scope})
+        save(ready, {"ready": [], "refused": True, **scope, **mission})
         with lab_transaction(consistent_read=True, connect_timeout=5, statement_timeout="10s") as cursor:
-            batch = selected(cursor, **scope)
+            batch = selected(cursor, **scope, **mission_kwargs)
         # systemd requires a successful selector before it can start export.
         # Carry individual refusals through to the final service exit code.
         save(ready, batch)
     elif args == ["export"]:
         batch = json.loads(ready.read_bytes())
-        require(isinstance(batch, dict) and set(batch) == {"ready", "refused"} | set(scope)
-                and all(batch[k] == v for k, v in scope.items())
+        require(isinstance(batch, dict) and set(batch) == {"ready", "refused"} | set(scope) | set(mission)
+                and all(batch[k] == v for k, v in (scope | mission).items())
                 and isinstance(batch["ready"], list) and type(batch["refused"]) is bool, "invalid batch")
         for meta in batch["ready"]:
             try:
-                export_result(REPO, outbox, meta, **scope)
+                export_result(REPO, outbox, meta, **scope, **mission_kwargs)
             except (ValueError, KeyError, TypeError, AttributeError, OSError, subprocess.SubprocessError):
                 batch["refused"] = True
         if batch["refused"]:

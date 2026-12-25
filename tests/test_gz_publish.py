@@ -101,7 +101,7 @@ class PublicationTests(unittest.TestCase):
         meta.update(export.binding(self.issue, self.base, base_ref=branch))
         admission = self.issue, dict(exact_base_sha=self.base, spec_digest=meta["spec_digest"])
         with patch.object(export.packet_scope, "read_admissions", return_value=(admission,)) as read:
-            export.export_result(self.repo, self.outbox, meta, base_ref=branch)
+            export.export_result(self.repo, self.outbox, meta, base_ref=branch, issue_number=963)
             read.assert_called_once_with(number=self.issue.number, base_ref=branch)
         return self.outbox / RUN
 
@@ -164,16 +164,16 @@ class PublicationTests(unittest.TestCase):
         expected = dict(context, source_id="dimkox/getzilla/refs/heads/" + branch + "/issues/963")
         with patch.object(export.packet_scope, "read_admissions", return_value=((self.issue, context),)) as read:
             with patch.object(export.packet_scope, "expected", return_value=expected):
-                self.assertEqual(export.selected(cursor, base_ref=branch),
-                                 {"ready": [], "refused": False, "base_ref": branch})
-        read.assert_called_once_with(on_invalid=unittest.mock.ANY, base_ref=branch)
+                self.assertEqual(export.selected(cursor, base_ref=branch, issue_number=963),
+                                 {"ready": [], "refused": False, "base_ref": branch, "issue": 963})
+        read.assert_called_once_with(number=963, on_invalid=unittest.mock.ANY, base_ref=branch)
         self.assertEqual(cursor.execute.call_args.args[1][0], expected["source_id"])
 
     def test_branch_inventory_never_accepts_main_manifest(self):
         from getzilla_factory.publish_inventory import inspect_inventory
         branch = publish.api.LINUX_ONLY_BRANCH
         self.export()
-        self.assertIsNone(inspect_inventory(self.outbox, self.state, worker_uid=os.geteuid(), base_ref=branch))
+        self.assertIsNone(inspect_inventory(self.outbox, self.state, worker_uid=os.geteuid(), base_ref=branch, issue_number=963))
 
     def test_branch_publisher_refuses_main_spec_with_branch_label_without_effect(self):
         branch = publish.api.LINUX_ONLY_BRANCH
@@ -182,12 +182,40 @@ class PublicationTests(unittest.TestCase):
         manifest["spec_digest"] = self.metadata["spec_digest"]
         (folder / "manifest.json").write_text(json.dumps(manifest, sort_keys=True))
         with self.assertRaisesRegex(ValueError, "issues refused"):
-            publish.publish(self.outbox, self.state, self.remote, base_ref=branch)
+            publish.publish(self.outbox, self.state, self.remote, base_ref=branch, issue_number=963)
         self.remote.stage_objects.assert_not_called()
         self.remote.create_ref.assert_not_called()
         self.remote.open_pr.assert_not_called()
         self.remote.pr.assert_called_once_with("factory/linux-only/963-b1111111", any_base=True)
         self.assertFalse((self.state / (RUN + ".json")).exists())
+
+    def test_linux_mission_selector_rejects_unscoped_or_wrong_issue(self):
+        branch = publish.api.LINUX_ONLY_BRANCH
+        cursor = Mock()
+        with self.assertRaisesRegex(ValueError, "mission issue"):
+            export.selected(cursor, base_ref=branch)
+        cursor.execute.assert_not_called()
+        with patch.object(export.packet_scope, "read_admissions", return_value=(self.admission,)) as read:
+            batch = export.selected(cursor, base_ref=branch, issue_number=964)
+        read.assert_called_once_with(number=964, on_invalid=unittest.mock.ANY, base_ref=branch)
+        self.assertEqual(batch["ready"], [])
+        self.assertTrue(batch["refused"])
+        cursor.execute.assert_not_called()
+
+    def test_linux_mission_cross_issue_export_and_publish_do_not_act(self):
+        branch = publish.api.LINUX_ONLY_BRANCH
+        meta = dict(self.metadata)
+        meta.update(export.binding(self.issue, self.base, base_ref=branch))
+        with self.assertRaisesRegex(ValueError, "mission issue"):
+            export.export_result(self.repo, self.outbox, meta, base_ref=branch, issue_number=964)
+        self.assertFalse(self.outbox.exists())
+        self.export_linux()
+        with self.assertRaisesRegex(ValueError, "mission issue"):
+            publish.publish(self.outbox, self.state, self.remote, base_ref=branch, issue_number=964)
+        self.remote.issue.assert_not_called()
+        self.remote.stage_objects.assert_not_called()
+        self.remote.create_ref.assert_not_called()
+        self.remote.open_pr.assert_not_called()
 
     def test_branch_batch_does_not_consume_main_batch(self):
         branch = publish.api.LINUX_ONLY_BRANCH
@@ -195,7 +223,7 @@ class PublicationTests(unittest.TestCase):
         ready.write_text(json.dumps({"ready": [self.metadata], "refused": False}))
         with patch.object(export, "LINUX_READY", ready), patch.object(export, "LINUX_OUTBOX", self.outbox):
             with self.assertRaisesRegex(ValueError, "invalid batch"):
-                export.main(["export"], base_ref=branch)
+                export.main(["export"], base_ref=branch, issue_number=963)
         self.assertFalse(self.outbox.exists())
 
     def test_branch_inventory_accepts_only_matching_branch_journal(self):
@@ -205,12 +233,14 @@ class PublicationTests(unittest.TestCase):
         self.state.mkdir(mode=0o700)
         journal = self.state / (RUN + ".json")
         export.save(journal, dict(stage="creating_ref", number=None, manifest=manifest, base_ref=branch))
-        observed = inspect_inventory(self.outbox, self.state, worker_uid=os.geteuid(), base_ref=branch)
+        observed = inspect_inventory(self.outbox, self.state, worker_uid=os.geteuid(), base_ref=branch, issue_number=963)
+        self.assertIsNone(inspect_inventory(self.outbox, self.state, worker_uid=os.geteuid(),
+                                            base_ref=branch, issue_number=964))
         self.assertIn("ambiguous_publication", observed.entries[0].conditions)
         self.assertFalse(observed.complete)
         self.assertIsNone(inspect_inventory(self.outbox, self.state, worker_uid=os.geteuid()))
         export.save(journal, dict(stage="creating_ref", number=None, manifest=manifest))
-        self.assertIsNone(inspect_inventory(self.outbox, self.state, worker_uid=os.geteuid(), base_ref=branch))
+        self.assertIsNone(inspect_inventory(self.outbox, self.state, worker_uid=os.geteuid(), base_ref=branch, issue_number=963))
 
     def test_linux_branch_operator_targets_only_explicit_branch(self):
         branch = "l5/linux-only-20261225"
@@ -261,7 +291,7 @@ class PublicationTests(unittest.TestCase):
         meta.update(export.binding(self.issue, fresh_base, base_ref=branch))
         admission = self.issue, dict(exact_base_sha=fresh_base, spec_digest=meta["spec_digest"])
         with patch.object(export.packet_scope, "read_admissions", return_value=(admission,)):
-            export.export_result(self.repo, self.outbox, meta, base_ref=branch)
+            export.export_result(self.repo, self.outbox, meta, base_ref=branch, issue_number=963)
 
         def clone(path):
             self.git("clone", "--no-local", "--single-branch", "--no-checkout", "--branch", branch,
@@ -277,7 +307,7 @@ class PublicationTests(unittest.TestCase):
         old, fresh, _ = self.linux_only_batch()
         self.assertTrue(old.exists())
         with self.assertRaisesRegex(ValueError, "issues refused"):
-            publish.publish(self.outbox, self.state, self.remote, base_ref=publish.api.LINUX_ONLY_BRANCH)
+            publish.publish(self.outbox, self.state, self.remote, base_ref=publish.api.LINUX_ONLY_BRANCH, issue_number=963)
         self.remote.stage_objects.assert_called_once()
         self.remote.create_ref.assert_called_once_with("factory/linux-only/963-c1111111", fresh["head"])
         self.remote.open_pr.assert_called_once()
@@ -296,7 +326,7 @@ class PublicationTests(unittest.TestCase):
                                           manifest=manifest, base_ref=publish.api.LINUX_ONLY_BRANCH))
                 before = journal.read_bytes()
                 with self.assertRaisesRegex(ValueError, "target base changed"):
-                    publish.publish(self.outbox, self.state, self.remote, base_ref=publish.api.LINUX_ONLY_BRANCH)
+                    publish.publish(self.outbox, self.state, self.remote, base_ref=publish.api.LINUX_ONLY_BRANCH, issue_number=963)
                 self.assertEqual(journal.read_bytes(), before)
                 self.assertFalse((self.state / (fresh["run_id"] + ".json")).exists())
         self.remote.stage_objects.assert_not_called()
@@ -315,7 +345,7 @@ class PublicationTests(unittest.TestCase):
                     refs.pop(stale_branch, None)
                 self.remote.pr.return_value = 31 if pr_exists else None
                 with self.assertRaisesRegex(ValueError, "branch or pull already exists"):
-                    publish.publish(self.outbox, self.state, self.remote, base_ref=publish.api.LINUX_ONLY_BRANCH)
+                    publish.publish(self.outbox, self.state, self.remote, base_ref=publish.api.LINUX_ONLY_BRANCH, issue_number=963)
                 self.assertFalse((self.state / (fresh["run_id"] + ".json")).exists())
         self.remote.stage_objects.assert_not_called()
         self.remote.pr.assert_called_with(stale_branch, any_base=True)

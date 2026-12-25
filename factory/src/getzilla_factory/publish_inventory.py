@@ -110,10 +110,11 @@ def _profile(base_ref):
     return {} if base_ref=="main" else {"base_ref":base_ref}
 
 
-def _meta(value,base_ref="main"):
+def _meta(value,base_ref="main",issue_number=None):
     scope=_profile(base_ref)
     if (type(value) is not dict or set(value)!=_FIELDS|set(scope)
-            or any(value[key]!=expected for key,expected in scope.items())):
+            or any(value[key]!=expected for key,expected in scope.items())
+            or (scope and value["issue"]!=issue_number)):
         raise ValueError("unknown manifest shape")
     for key in ("task_id","run_id"):
         if type(value[key]) is not str or str(UUID(value[key]))!=value[key]:
@@ -152,15 +153,18 @@ def _bundle_matches(folder,bundle,meta,remaining):
     return raw.decode("ascii").split()==[meta["head"],result_ref(meta["task_id"],meta["run_id"])]
 
 
-def _scan(outbox,journal,worker_uid,base_ref="main"):
+def _scan(outbox,journal,worker_uid,base_ref="main",issue_number=None):
     scope=_profile(base_ref)
+    if (scope and (type(issue_number) is not int or not 1<=issue_number<=2**63-1)
+            or not scope and issue_number is not None):
+        raise ValueError("invalid inventory mission")
     started=time.monotonic_ns()
     operator_uid=os.geteuid()
     outbox_id=_directory(outbox,worker_uid)
     journal_id=_directory(journal,operator_uid,private=True)
     fingerprints=[outbox_id,journal_id]
     if scope:
-        fingerprints.append(scope)
+        fingerprints.append(dict(scope,issue=issue_number))
     exports={}
     journals={}
     bad_bundle=set()
@@ -172,7 +176,7 @@ def _scan(outbox,journal,worker_uid,base_ref="main"):
         if folder_id is None or {path.name for path in _entries(folder)}!={"manifest.json","change.bundle"}:
             raise ValueError("unknown export contents")
         raw,digest,info=_read(folder/"manifest.json",worker_uid,_MAX_MANIFEST,0o644)
-        meta=_meta(json.loads(raw,object_pairs_hook=_unique),base_ref)
+        meta=_meta(json.loads(raw,object_pairs_hook=_unique),base_ref,issue_number)
         if meta["run_id"]!=folder.name:
             raise ValueError("export identity mismatch")
         used+=len(raw)
@@ -192,7 +196,7 @@ def _scan(outbox,journal,worker_uid,base_ref="main"):
         if (type(item) is not dict or set(item)!={"stage","manifest","number"}|set(scope)
                 or any(item[key]!=expected for key,expected in scope.items())):
             raise ValueError("unknown journal shape")
-        meta=_meta(item["manifest"],base_ref)
+        meta=_meta(item["manifest"],base_ref,issue_number)
         stage=item["stage"]
         if meta["run_id"]!=path.stem:
             raise ValueError("journal identity mismatch")
@@ -230,33 +234,34 @@ def _scan(outbox,journal,worker_uid,base_ref="main"):
     return Inventory(tuple(entries),outbox_id is not None,journal_id is not None,canonical_digest(fingerprints))
 
 
-def inspect_inventory(outbox: Path,journal: Path,*,worker_uid: int=_WORKER_UID,base_ref: str="main"):
+def inspect_inventory(outbox: Path,journal: Path,*,worker_uid: int=_WORKER_UID,base_ref: str="main",issue_number: int|None=None):
     """Two bounded full local scans. Missing/invalid scope is never idle."""
     try:
         if type(worker_uid) is not int or worker_uid<0:
             return None
-        first=_scan(outbox,journal,worker_uid,base_ref)
-        return first if _scan(outbox,journal,worker_uid,base_ref)==first else None
+        first=_scan(outbox,journal,worker_uid,base_ref,issue_number)
+        return first if _scan(outbox,journal,worker_uid,base_ref,issue_number)==first else None
     except (OSError,ValueError,TypeError,KeyError,AttributeError,RecursionError,subprocess.SubprocessError):
         return None
 
 
-def recheck_inventory(outbox: Path,journal: Path,prior: Inventory,*,worker_uid: int=_WORKER_UID,base_ref: str="main"):
-    current=inspect_inventory(outbox,journal,worker_uid=worker_uid,base_ref=base_ref)
+def recheck_inventory(outbox: Path,journal: Path,prior: Inventory,*,worker_uid: int=_WORKER_UID,base_ref: str="main",issue_number: int|None=None):
+    current=inspect_inventory(outbox,journal,worker_uid=worker_uid,base_ref=base_ref,issue_number=issue_number)
     return current if isinstance(prior,Inventory) and current==prior else None
 
 
 def main():
     # Read only under the existing operator's permissions, not an elevated role.
-    from getzilla_factory.packet_scope import configured_base_ref
+    from getzilla_factory.packet_scope import configured_base_ref, configured_issue
     base_ref=configured_base_ref()
+    issue_number=configured_issue(base_ref)
     outbox=_LINUX_OUTBOX if _profile(base_ref) else _OUTBOX
     name="gz-publish-linux-only" if _profile(base_ref) else "gz-publish"
     result=None if os.geteuid() in (0,_WORKER_UID) else inspect_inventory(
-        outbox,Path.home()/".local/state"/name,base_ref=base_ref)
+        outbox,Path.home()/".local/state"/name,base_ref=base_ref,issue_number=issue_number)
     data={"complete":False,"idle":False,"selector_scope":"unobserved","remote_scope":"unobserved"}
     if base_ref!="main":
-        data["base_ref"]=base_ref
+        data.update(base_ref=base_ref,issue=issue_number)
     if result is None:
         data["status"]="inventory_unavailable"
     else:

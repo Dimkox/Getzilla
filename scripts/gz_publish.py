@@ -335,9 +335,10 @@ def deliver(repo, manifest, journal, entry, remote, *, base_ref="main"):
     record("reviewed", number)
 
 
-def publish(outbox, state, remote, *, base_ref="main"):
+def publish(outbox, state, remote, *, base_ref="main", issue_number=None):
     import fcntl
     checked_base_ref(base_ref)
+    mission = export.mission_args(base_ref, issue_number)
     if type(remote) is Operator:
         require(remote.base_ref == base_ref, "publication base mismatch")
     state.mkdir(parents=True, mode=0o700, exist_ok=True)
@@ -356,6 +357,7 @@ def publish(outbox, state, remote, *, base_ref="main"):
                 meta = json.loads(read_file(directory, "manifest.json", export.MAX_MANIFEST),
                                   object_pairs_hook=api.unique_object)
                 require(meta["run_id"] == folder.name, "wrong run directory")
+                require(not mission or meta["issue"] == issue_number, "wrong mission issue")
                 journal = state / (folder.name + ".json")
                 started = journal.exists() if base_ref == "main" else os.path.lexists(journal)
                 entry = json.loads(journal.read_bytes()) if started else dict(stage="new", manifest=meta)
@@ -415,7 +417,8 @@ if __name__ == "__main__":
     try:
         base = export.packet_scope.configured_base_ref()
         _, outbox = export.paths_for(base)
-        publish(outbox, export.journal_for(base), Operator(base), base_ref=base)
+        publish(outbox, export.journal_for(base), Operator(base), base_ref=base,
+                issue_number=export.packet_scope.configured_issue(base))
     except Exception as exc:
         print("Factory publication failed", type(exc).__name__, file=sys.stderr)
         raise SystemExit(1) from None
