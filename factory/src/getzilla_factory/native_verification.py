@@ -1,0 +1,200 @@
+"""Run trusted independent holdout probes on a pinned native Factory result.
+
+The caller supplies the operator's immutable probe, never source from the
+writer or the request. The candidate and its exact input are fetched by
+object identity into disposable, read-only checkouts.
+"""
+from dataclasses import dataclass
+from hashlib import sha256
+import json
+import re
+from pathlib import Path
+from tempfile import TemporaryDirectory
+
+from .contracts import HEX40, canonical_digest
+from .execution_contracts import WorkspaceResultV1
+from .gz_reviewer_runtime import _bounded_call, _git_call
+from .launcher import result_ref
+from .workspace import WorkspaceError
+from .writer_confine import BubblewrapConfine, WriterSpec
+
+
+def _strict_json(value):
+    def pairs(items):
+        result = {}
+        for key, item in items:
+            if key in result:
+                raise ValueError("duplicate key")
+            result[key] = item
+        return result
+
+    def refuse_constant(_):
+        raise ValueError("nonfinite JSON value")
+
+    return json.loads(value, object_pairs_hook=pairs, parse_constant=refuse_constant)
+
+
+def _canonical_json(value):
+    return json.dumps(value, ensure_ascii=True, sort_keys=True, separators=(",", ":"), allow_nan=False)
+
+
+@dataclass(frozen=True)
+class NativeBehaviorProbe:
+    """Trusted black-box Python call; the expected observation stays outside the candidate."""
+
+    name: str
+    module: str
+    function: str
+    arguments_json: str
+    expected_json: str
+    expected_arguments_json: str | None = None
+
+    def __post_init__(self):
+        if (not all(isinstance(value, str) for value in (self.name, self.module, self.function,
+                                                        self.arguments_json, self.expected_json))
+                or not re.fullmatch(r"[A-Za-z0-9_-]{1,80}", self.name)
+                or not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*(?:[.][A-Za-z_][A-Za-z0-9_]*)*", self.module)
+                or not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", self.function)
+                or len(self.module) > 160 or len(self.function) > 80
+                or len(self.arguments_json.encode()) > 4096 or len(self.expected_json.encode()) > 4096):
+            raise ValueError("invalid native behavior probe")
+        if not isinstance(_strict_json(self.arguments_json), list):
+            raise ValueError("probe arguments must be a JSON array")
+        _canonical_json(_strict_json(self.expected_json))
+        if self.expected_arguments_json is not None:
+            if (not isinstance(self.expected_arguments_json, str)
+                    or len(self.expected_arguments_json.encode()) > 4096
+                    or not isinstance(_strict_json(self.expected_arguments_json), list)):
+                raise ValueError("invalid expected post-call arguments")
+
+
+# The candidate subprocess is an observation source, not a verdict authority.
+# It receives only the call inputs and reports JSON; the controller compares
+# the actual observation with the independent expected value outside bwrap.
+_OBSERVE = """
+import importlib, json, os, sys
+
+def observe():
+    # Capture the serializer and its relevant implementation before importing
+    # the candidate. A replaced serializer is a failed observation, never PASS.
+    dumps = json.dumps
+    loads = json.loads
+    encoder = json.JSONEncoder
+    encode = encoder.encode
+    iterencode = encoder.iterencode
+    c_encoder = json.encoder.c_make_encoder
+    py_encoder = json.encoder._make_iterencode
+    write = sys.stdout.write
+    arguments = loads(sys.argv[3])
+    sys.path.insert(0, os.getcwd())
+    function = getattr(importlib.import_module(sys.argv[1]), sys.argv[2])
+    value = function(*arguments)
+    if (json.dumps is not dumps or json.loads is not loads or json.JSONEncoder is not encoder
+            or encoder.encode is not encode or encoder.iterencode is not iterencode
+            or json.encoder.c_make_encoder is not c_encoder or json.encoder._make_iterencode is not py_encoder):
+        raise RuntimeError('native observation serializer changed')
+    write(dumps({'value': value, 'arguments': arguments}, ensure_ascii=True, allow_nan=False,
+                separators=(',', ':')) + '\\n')
+
+observe()
+"""
+
+
+@dataclass(frozen=True)
+class NativeProbeObservation:
+    workspace_result_digest: str
+    exact_head_sha: str
+    input_head_sha: str
+    probe_digest: str
+    base_status: int
+    candidate_status: int
+    base_output_digest: str
+    candidate_output_digest: str
+
+    @property
+    def passed(self) -> bool:
+        return self.candidate_status == 0 and self.base_status in {0, 10}
+
+    @property
+    def evidence_digest(self) -> str:
+        return canonical_digest(self.__dict__)
+
+
+def _checked(directory: Path, *args: str) -> bytes:
+    status, data = _git_call(directory, tuple(args))
+    if status:
+        raise WorkspaceError("native_verification_git_failed")
+    return data
+
+
+def _probe(confine, spec, probe):
+    command = (*confine.command(spec), "/usr/bin/python3", "-I", "-S", "-B", "-c", _OBSERVE,
+               probe.module, probe.function, probe.arguments_json)
+    status, output = _bounded_call(spec.workspace, command, {"PATH": "/usr/bin:/bin", "LANG": "C.UTF-8"})
+    if status == 0:
+        try:
+            if len(output) > 65536:
+                raise ValueError("observation too large")
+            observed = _strict_json(output.decode("utf-8"))
+            if not isinstance(observed, dict) or set(observed) != {"value", "arguments"} or not isinstance(
+                    observed["arguments"], list):
+                raise ValueError("invalid observation envelope")
+            actual = _canonical_json(observed["value"])
+            expected = _canonical_json(_strict_json(probe.expected_json))
+            arguments_match = (probe.expected_arguments_json is None
+                               or _canonical_json(observed["arguments"])
+                               == _canonical_json(_strict_json(probe.expected_arguments_json)))
+            status = 0 if actual == expected and arguments_match else 10
+        except (ValueError, UnicodeError, RecursionError):
+            status = 1
+    else:
+        status = 1
+    return status, sha256(output).hexdigest()
+
+
+def execute_native_probe(repository: Path, scratch: Path, result: WorkspaceResultV1,
+                         input_head_sha: str, probe: NativeBehaviorProbe) -> NativeProbeObservation:
+    """Check actual behavior at the fenced result ref; never mutate source or candidate."""
+    if (not isinstance(result, WorkspaceResultV1)
+            or not isinstance(input_head_sha, str) or not HEX40.fullmatch(input_head_sha)
+            or not isinstance(probe, NativeBehaviorProbe)
+            or WorkspaceResultV1.from_facts(result.to_dict(include_digest=False)) != result
+            or result.terminal_stage != "completed"):
+        raise WorkspaceError("native_verification_result_invalid")
+    source = repository.resolve(strict=True)
+    root = scratch.resolve(strict=True)
+    if not source.is_dir() or not root.is_dir() or root.is_relative_to(source) or source.is_relative_to(root):
+        raise WorkspaceError("native_verification_boundary_invalid")
+    ref = result_ref(result.task_id, result.run_id)
+    expected = result.exact_head_sha
+    if _checked(source, "rev-parse", "--verify", ref + "^{commit}").decode("ascii").strip() != expected:
+        raise WorkspaceError("native_verification_result_stale")
+    with TemporaryDirectory(prefix="native-verification-", dir=root) as temporary:
+        directory = Path(temporary).resolve()
+        repo = directory / "repository"
+        repo.mkdir()
+        _checked(repo, "init", "--template=")
+        _checked(repo, "-c", "protocol.file.allow=always", "fetch", "--no-tags",
+                 "--no-recurse-submodules", "--no-write-fetch-head", "--", str(source),
+                 ref + ":refs/native/result")
+        observed = _checked(repo, "rev-parse", "--verify", "refs/native/result^{commit}").decode("ascii").strip()
+        if observed != expected:
+            raise WorkspaceError("native_verification_result_stale")
+        _checked(repo, "merge-base", "--is-ancestor", input_head_sha, expected)
+        confine = BubblewrapConfine()
+        observations = []
+        for name, commit in (("base", input_head_sha), ("candidate", expected)):
+            workspace, home = directory / name, directory / (name + "-home")
+            home.mkdir()
+            _checked(repo, "worktree", "add", "--detach", str(workspace), commit)
+            observed = _checked(workspace, "rev-parse", "--verify", "HEAD^{commit}").decode("ascii").strip()
+            if observed != commit:
+                raise WorkspaceError("native_verification_result_stale")
+            spec = WriterSpec(repo, workspace, home, checking=True, read_only_check=True)
+            observations.append(_probe(confine, spec, probe))
+        if _checked(source, "rev-parse", "--verify", ref + "^{commit}").decode("ascii").strip() != expected:
+            raise WorkspaceError("native_verification_result_stale")
+        (base_status, base_digest), (head_status, head_digest) = observations
+        return NativeProbeObservation(result.workspace_result_digest, expected, input_head_sha,
+                                      canonical_digest(probe.__dict__),
+                                      base_status, head_status, base_digest, head_digest)

@@ -27,7 +27,7 @@ from .brokers import (
     proposal_idempotency_key,
 )
 from .execution_contracts import RunManifestV1, TaskPacketV1, WorkspaceResultV1, workspace_evidence_digest
-from .migrations import discover_migrations
+from .migrations import AppliedMigration, MigrationError, discover_migrations, plan_migrations
 from .models import (
     Actor,
     ExecutionGrant,
@@ -69,6 +69,7 @@ from .semantic_contracts import (
     ValidatorIdentityV1,
 )
 from .semantic_repair import (
+    RepairChildProposalV1,
     RepairChildTaskBindingV1,
     RepairLifecycleResult,
     SemanticRepairRequestV1,
@@ -1401,16 +1402,26 @@ class PostgresFactoryStore:
             raise StoreUnavailable("database unavailable") from exc
 
     def readiness(self) -> dict[str, object]:
-        with self._transaction() as cursor:
+        available = discover_migrations()
+        with self._transaction(consistent_read=True) as cursor:
+            cursor.execute("SELECT session_user,current_user")
+            session_user, role = cursor.fetchone()
+            # Bound the migration ledger read and reuse the exact migrator's
+            # immutable contiguous name/checksum contract, not just its maximum.
             cursor.execute(
-                "SELECT session_user,current_user,COALESCE(max(version),0) "
-                "FROM factory.schema_migrations GROUP BY session_user,current_user"
+                "SELECT version,name,sha256 FROM factory.schema_migrations ORDER BY version DESC LIMIT %s",
+                (len(available) + 1,),
             )
-            session_user, role, version = cursor.fetchone()
+            applied = tuple(AppliedMigration(*row) for row in reversed(cursor.fetchall()))
+            version = applied[-1].version if applied else 0
+            try:
+                schema_complete = not plan_migrations(available, applied)
+            except MigrationError:
+                schema_complete = False
             capacity_consistent = self._capacity_consistent(cursor)
             accounting_consistent = self._accounting_consistent(cursor)
             return {
-                "status": "ready" if version == len(discover_migrations()) and capacity_consistent and accounting_consistent else "not_ready",
+                "status": "ready" if schema_complete and capacity_consistent and accounting_consistent else "not_ready",
                 "session_user": session_user,
                 "database_role": role,
                 "schema_version": version,
@@ -2230,6 +2241,122 @@ class PostgresFactoryStore:
         if intake.source_type == 'api' and is_root_workflow_source(intake.source_id):
             raise WorkflowRejected('root-workflow-publication-required')
         return self._intake_transaction(intake, actor, correlation_id=correlation_id)
+
+    def prepare_repair_child_intake(
+        self, proposal: RepairChildProposalV1, packet: TaskPacketV1, now: datetime,
+    ) -> dict:
+        """Read frozen parent handoff lineage and a fresh exact-head M0 observation.
+
+        The repair binding contract preserves parent architecture/governance evidence
+        except for the head pin. It is not a new verification claim; T07 re-verifies
+        the produced child. This method cannot mint an observation or alter lineage.
+        """
+        from datetime import timedelta
+
+        if (not isinstance(proposal, RepairChildProposalV1)
+                or not isinstance(packet, TaskPacketV1)
+                or packet.task_id != proposal.parent_task_id
+                or packet.run_id != proposal.parent_run_id
+                or packet.fence != proposal.parent_fence
+                or packet.packet_digest != proposal.parent_task_packet_digest
+                or now.utcoffset() is None):
+            raise StoreError("repair child parent mismatch")
+        authority = packet.authority
+        with self._transaction() as cursor:
+            cursor.execute(
+                """SELECT i.body, o.issuer, o.check_name
+                   FROM factory.tasks t JOIN factory.accepted_intents i ON i.intent_id=t.intent_id
+                   JOIN factory.m0_authority_observations o
+                     ON o.observed_at=(i.body#>>'{m0_authority,observed_at}')::timestamptz
+                     AND o.check_name=i.body#>>'{m0_authority,check_name}'
+                     AND o.exact_head_sha=(i.body#>>'{m0_authority,exact_head_sha}')::char(40)
+                     AND o.repository_id=i.repository_id AND o.policy_digest=i.policy_digest
+                   WHERE t.task_id=%s AND t.repository_id=%s AND i.repository_id=t.repository_id
+                     AND i.intent_digest=%s AND o.revoked_at IS NULL""",
+                (proposal.parent_task_id, packet.repository_id, packet.legacy_intent_digest),
+            )
+            parent = cursor.fetchone()
+            if parent is None:
+                raise StoreError("repair child parent unavailable")
+            body, issuer, check_name = parent
+            cursor.execute(
+                """SELECT observed_at,check_name,trim(exact_head_sha)
+                   FROM factory.m0_authority_observations
+                   WHERE repository_id=%s AND policy_digest=%s AND exact_head_sha=%s
+                     AND issuer=%s AND check_name=%s
+                     AND observed_at BETWEEN %s AND %s AND revoked_at IS NULL
+                     AND factory.m0_observation_valid(observed_at,check_name,exact_head_sha,
+                                                     repository_id,policy_digest) IS TRUE
+                   ORDER BY observed_at DESC LIMIT 1""",
+                (packet.repository_id, authority.policy_digest, proposal.parent_exact_head_sha,
+                 issuer, check_name, now - timedelta(seconds=300), now),
+            )
+            observation = cursor.fetchone()
+        if observation is None:
+            raise StoreError("repair child authority unavailable")
+        if (body["route_id"] != authority.route_id or body["change_id"] != authority.change_id
+                or body["spec_digest"] != authority.spec_digest
+                or body["policy_digest"] != authority.policy_digest
+                or tuple(body["acceptance_ids"]) != packet.acceptance_ids
+                or body["exact_base_sha"] != proposal.exact_base_sha
+                or body["architecture"]["architecture_digest"] != authority.architecture_digest
+                or body["governance"]["governance_digest"] != authority.governance_digest):
+            raise StoreError("repair child parent mismatch")
+        caps = {
+            "max_cost_usd_micros": proposal.max_cost_usd_micros,
+            "max_token_units": proposal.max_token_units,
+            "max_output_bytes": proposal.max_output_bytes,
+            "max_events": proposal.max_events,
+            "infrastructure_retries": proposal.infrastructure_retries_remaining,
+            "semantic_repairs": proposal.budget_remaining_units,
+            "wall_seconds": int((proposal.deadline_at - now).total_seconds()) - 120,
+        }
+        if caps["wall_seconds"] <= 0:
+            raise StoreError("repair child deadline unavailable")
+        body.pop("intent_digest")
+        body.pop("idempotency_key")
+        body["architecture"]["exact_head_sha"] = proposal.parent_exact_head_sha
+        body["governance"]["exact_head_sha"] = proposal.parent_exact_head_sha
+        body.update(request_id=proposal.digest, source_type="api", source_id=proposal.digest,
+                    source_digest=proposal.digest,
+                    m0_authority={"observed_at": observation[0].isoformat(),
+                                  "check_name": observation[1], "exact_head_sha": observation[2]},
+                    limits={key: min(value, getattr(packet.limits, key), caps[key])
+                            for key, value in body["limits"].items()})
+        return body
+
+    def repair_child_binding(self, proposal: RepairChildProposalV1, *, repository_id: str):
+        """Observe an existing repair-child intake; never reserve or create another task."""
+        if not isinstance(proposal, RepairChildProposalV1) or proposal != RepairChildProposalV1.from_dict(
+                proposal.to_dict()):
+            raise StoreError("repair child proposal is invalid")
+        with self._transaction() as cursor:
+            cursor.execute("SELECT repository_id FROM factory.tasks WHERE task_id=%s", (proposal.parent_task_id,))
+            parent = cursor.fetchone()
+            if parent is None or parent[0] != repository_id:
+                raise StoreError("repair child repository mismatch")
+            cursor.execute(
+                """SELECT t.task_id::text,trim(i.intent_digest),trim(i.source_digest),
+                         t.intake_actor_kind,t.intake_actor_id,i.body->'governance'->>'exact_head_sha'
+                   FROM factory.tasks t JOIN factory.accepted_intents i ON i.intent_id=t.intent_id
+                   WHERE t.repository_id=%s AND i.repository_id=t.repository_id
+                     AND i.source_type='api' AND i.source_id=%s
+                   ORDER BY t.task_id LIMIT 2""",
+                (repository_id, proposal.digest),
+            )
+            rows = cursor.fetchall()
+        if not rows:
+            return None
+        if len(rows) != 1:
+            raise StoreError("repair child intake ambiguous")
+        task_id, intent_digest, source_digest, kind, actor_id, head = rows[0]
+        if (source_digest != proposal.digest or kind != "repair_broker"
+                or actor_id != "semantic-repair-child-broker" or head != proposal.parent_exact_head_sha):
+            raise StoreError("repair child intake proof mismatch")
+        return RepairChildTaskBindingV1.from_dict({
+            "schema_version": 1, "child_proposal_digest": proposal.digest,
+            "child_task_id": task_id, "child_intent_digest": intent_digest,
+        })
 
     def _intake_transaction(self, intake, actor, *, correlation_id, shared_cursor=None) -> IntakeResult:
         with self._transaction() if shared_cursor is None else nullcontext(shared_cursor) as cursor:
@@ -4427,6 +4554,78 @@ class PostgresFactoryStore:
         observed, subtotal = cursor.fetchone()
         return observed, int(subtotal) if subtotal is not None else None
 
+    def _load_native_report_roster(self, cursor, root, repository, change_id, as_of, configured):
+        from .workflow import NativeWorkflowBoundary, root_workflow_publication_key
+
+        key = root_workflow_publication_key(root)
+        cursor.execute('''SELECT actor_id,request_digest,correlation_id,result
+            FROM factory.command_results
+            WHERE idempotency_key=%s AND action='workflow.publish/v1' AND created_at<=%s''',
+            (key, as_of))
+        try:
+            actor, request_digest, correlation, receipt = cursor.fetchone()
+            graph, authority, nodes = receipt['graph_digest'], receipt['authority_digest'], receipt['nodes']
+            request = dict(root_task_id=root, graph_digest=graph, authority_digest=authority)
+            if (set(receipt) != set(request) | {'nodes'} or receipt['root_task_id'] != root
+                    or not isinstance(change_id, str) or not change_id
+                    or not HEX64.fullmatch(graph) or not HEX64.fullmatch(authority)
+                    or request_digest != canonical_digest(request) or correlation != key
+                    or type(nodes) is not dict or not 1 <= len(nodes) <= 500):
+                raise ValueError('inconsistent roster')
+            roster = tuple(nodes.values())
+            if (root in roster or len(set(roster)) != len(roster)
+                    or any(str(uuid.UUID(task_id)) != task_id for task_id in roster)
+                    or (configured and set(configured) != set(roster))):
+                raise ValueError('inconsistent roster')
+            expected = []
+            for node, task_id in nodes.items():
+                if not isinstance(node, str) or not 1 <= len(node) <= 128:
+                    raise ValueError('inconsistent roster')
+                identity = canonical_digest(dict(root=root, authority=authority, graph=graph, node=node))
+                request_id = str(uuid.uuid5(uuid.NAMESPACE_URL, identity))
+                expected.append((task_id, self._intake_command_key(request_id),
+                                 NativeWorkflowBoundary.source_id(change_id, node, root),
+                                 NativeWorkflowBoundary.intent_source_digest(graph, authority, node),
+                                 request_id))
+        except (AttributeError, KeyError, TypeError, ValueError) as exc:
+            raise StoreUnavailable('product workflow roster unavailable') from exc
+
+        # Publication and child intake commands are committed in the same transaction.
+        # The complete immutable correlation detects both omitted and substituted nodes.
+        cursor.execute('''SELECT idempotency_key,actor_id,result->>'task_id' FROM factory.command_results
+            WHERE action='intake' AND correlation_id=%s AND created_at<=%s LIMIT 501''', (key, as_of))
+        witnessed = cursor.fetchall()
+        if (len(witnessed) != len(expected)
+                or set(witnessed) != {(command, actor, task) for task, command, *_ in expected}):
+            raise StoreUnavailable('product workflow roster unavailable')
+
+        # Bind every receipt entry to its actual graph-derived source, accepted intent
+        # and intake event. A subsequent generation cannot inherit this receipt.
+        cursor.execute('''
+            SELECT count(*)
+            FROM unnest(%s::uuid[],%s::text[],%s::text[],%s::text[],%s::text[])
+                 AS expected(task_id,command_key,source_id,source_digest,request_id)
+            JOIN factory.tasks t ON t.task_id=expected.task_id AND t.repository_id=%s
+                AND t.source_type='api' AND t.source_id=expected.source_id
+            JOIN factory.accepted_intents i ON i.intent_id=t.intent_id
+                AND i.repository_id=t.repository_id AND i.source_type=t.source_type
+                AND i.source_id=t.source_id AND i.source_digest=expected.source_digest
+                AND i.body->>'request_id'=expected.request_id
+            JOIN factory.command_results c ON c.idempotency_key=expected.command_key
+                AND c.result->>'repository_id'=t.repository_id
+                AND c.result->>'intent_digest'=i.intent_digest
+                AND c.result->>'generation'=t.generation::text
+            JOIN factory.task_events e ON e.task_id=t.task_id AND e.idempotency_key=i.idempotency_key
+                AND e.action='intake_queued' AND e.actor_id=c.actor_id AND e.created_at<=%s
+                AND e.metadata->>'generation'=t.generation::text
+            WHERE t.generation=(SELECT max(newer.generation) FROM factory.tasks newer
+                WHERE newer.repository_id=t.repository_id AND newer.source_type=t.source_type
+                    AND newer.source_id=t.source_id)
+        ''', (*map(list, zip(*expected)), repository, as_of))
+        if cursor.fetchone()[0] != len(roster):
+            raise StoreUnavailable('product workflow roster unavailable')
+        return roster
+
     def product_report(
         self, root: str, repository: str, target: str, *, attempt_details: bool = False,
         phase_timing: bool = False, mission_children: tuple[str, ...] | None = None,
@@ -4442,7 +4641,7 @@ class PostgresFactoryStore:
             cursor.execute("""
                 SELECT t.intent_id,t.cost_limit_micros,
                        CASE WHEN %s AND isfinite(t.created_at) THEN t.created_at END,
-                       statement_timestamp()
+                       statement_timestamp(),i.body->>'change_id'
                 FROM factory.tasks t
                 JOIN factory.accepted_intents i
                   ON i.intent_id=t.intent_id AND i.repository_id=t.repository_id
@@ -4451,7 +4650,7 @@ class PostgresFactoryStore:
             identity = cursor.fetchone()
             if identity is None:
                 raise KeyError(root)
-            intent, budget, created_at, as_of = identity
+            intent, budget, created_at, as_of, change_id = identity
             timeline = [] if phase_timing else None
             try:
                 lifecycle = read_product_lifecycle(
@@ -4475,23 +4674,9 @@ class PostgresFactoryStore:
             if mission_children is not None:
                 boundary = self.workflow_boundary
                 if getattr(boundary, 'product_root', None) == root:
-                    from .workflow import root_workflow_publication_key
-
-                    cursor.execute('''SELECT result FROM factory.command_results
-                        WHERE idempotency_key=%s AND action='workflow.publish/v1' ''',
-                        (root_workflow_publication_key(root),))
-                    publication = cursor.fetchone()
-                    try:
-                        receipt = publication[0]
-                        roster = tuple(receipt['nodes'].values())
-                        if (receipt['root_task_id'] != root or root in roster or not 1 <= len(roster) <= 500
-                                or len(set(roster)) != len(roster)
-                                or any(str(uuid.UUID(task_id)) != task_id for task_id in roster)
-                                or (mission_children and set(mission_children) != set(roster))):
-                            raise ValueError('inconsistent roster')
-                    except (AttributeError, KeyError, TypeError, ValueError) as exc:
-                        raise StoreUnavailable('product workflow roster unavailable') from exc
-                    mission_children = roster
+                    mission_children = self._load_native_report_roster(
+                        cursor, root, repository, change_id, as_of, mission_children,
+                    )
                 histories = [attempts]
                 if mission_children:
                     histories.extend(self._load_mission_child_attempts(cursor, repository, mission_children))

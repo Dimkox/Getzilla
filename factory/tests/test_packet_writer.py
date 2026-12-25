@@ -65,6 +65,17 @@ class PacketClientTests(unittest.TestCase):
         self.assertNotIn("INCORRECT RESPONSE", str(call.call_args_list))
         self.assertEqual((self.tree / "answer.py").read_text(), "value = 2\n")
 
+    def test_explicit_refusal_field_is_reported_without_format_retry(self):
+        self.retry_task()
+        refused = dict(self.reply, choices=[dict(finish_reason="stop",
+                       message=dict(content=None, refusal="private refusal"))])
+        with patch.object(packet_client, "request", side_effect=[refused, self.reply]) as call:
+            with self.assertRaises(packet_client.Refusal) as failure:
+                packet_client.apply(self.task, self.paths, root=self.tree)
+        self.assertEqual(failure.exception.wire_code, "answer_not_json_refusal_field")
+        call.assert_called_once()
+        self.assertEqual((self.tree / "answer.py").read_text(), "value = 1\n")
+
     def test_two_non_json_answers_refuse_without_edit(self):
         self.retry_task()
         bad = self.bad_json_reply()
@@ -77,8 +88,9 @@ class PacketClientTests(unittest.TestCase):
     def test_retry_transport_failure_preserves_first_refusal(self):
         self.retry_task()
         with patch.object(packet_client, "request", side_effect=[self.bad_json_reply(), OSError("private")]) as call:
-            with self.assertRaisesRegex(packet_client.Refusal, "^answer_not_json$"):
+            with self.assertRaisesRegex(packet_client.Refusal, "^answer_not_json$") as caught:
                 packet_client.apply(self.task, self.paths, root=self.tree)
+            self.assertEqual(caught.exception.wire_code, "answer_not_json_retry_transport")
         self.assertEqual(call.call_count, 2)
         self.assertEqual((self.tree / "answer.py").read_text(), "value = 1\n")
 
@@ -87,8 +99,9 @@ class PacketClientTests(unittest.TestCase):
         for second in ({"error": {"message": "private transport output"}}, None):
             with self.subTest(second=second), patch.object(
                     packet_client, "request", side_effect=[self.bad_json_reply(), second]) as call:
-                with self.assertRaisesRegex(packet_client.Refusal, "^answer_not_json$"):
+                with self.assertRaisesRegex(packet_client.Refusal, "^answer_not_json$") as caught:
                     packet_client.apply(self.task, self.paths, root=self.tree)
+                self.assertEqual(caught.exception.wire_code, "answer_not_json_retry_envelope")
             self.assertEqual(call.call_count, 2)
             self.assertEqual((self.tree / "answer.py").read_text(), "value = 1\n")
 
@@ -109,6 +122,36 @@ class PacketClientTests(unittest.TestCase):
         self.assertEqual(sent[0]["messages"][1], sent[1]["messages"][1])
         self.assertEqual(sent[1]["messages"][0]["content"], sent[0]["messages"][0]["content"]
                          + " The response must be a JSON object only, without explanation.")
+
+    def test_socket_budget_scales_with_serialized_request_size(self):
+        import socket
+
+        raw = json.dumps(self.reply).encode()
+        response = b"HTTP/1.1 200 OK\r\nContent-Length: " + str(len(raw)).encode() + b"\r\n\r\n" + raw
+        with patch.object(socket, "socket") as sock:
+            client = sock.return_value.__enter__.return_value
+            client.makefile.return_value.__enter__.return_value.read.return_value = response
+            packet_client.request("task", {"answer.py": ""})
+            baseline = len(client.sendall.call_args.args[0].split(b"\r\n\r\n", 1)[1])
+            for size, expected in ((32768, 330), (32769, 360), (65536, 360),
+                                   (65537, 390), (400000, 570)):
+                with self.subTest(size=size):
+                    packet_client.request("task", {"answer.py": "a" * (size - baseline)})
+                    body = client.sendall.call_args.args[0].split(b"\r\n\r\n", 1)[1]
+                    self.assertEqual(len(body), size)
+                    self.assertEqual(client.settimeout.call_args.args, (expected,))
+
+    def test_retry_reserves_exact_larger_request_budget_and_finalization(self):
+        sources = {"answer.py": "a" * 70000}
+        self.retry_task(seconds=449)
+        with patch.object(packet_client, "request", side_effect=[self.bad_json_reply(), self.reply]) as call:
+            with self.assertRaisesRegex(packet_client.Refusal, "^answer_not_json$"):
+                packet_client._request_edits(self.task, sources)
+        call.assert_called_once()
+        self.retry_task(seconds=451)
+        with patch.object(packet_client, "request", side_effect=[self.bad_json_reply(), self.reply]) as call:
+            self.assertEqual(len(packet_client._request_edits(self.task, sources)), 1)
+        self.assertEqual(call.call_count, 2)
 
     def test_retry_rejects_different_actual_free_model(self):
         self.retry_task()
@@ -200,6 +243,33 @@ class PacketClientTests(unittest.TestCase):
                     self.run_client()
         self.assertEqual((self.tree / "answer.py").read_bytes(), b"value = 1\n")
 
+    def test_closed_json_diagnostics_keep_generic_refusal_and_exact_wire_codes(self):
+        import hashlib
+        from getzilla_factory import local_writer
+
+        for reason, message in (
+            ("content_missing", None),
+            ("content_missing", {"content": 42}),
+            ("content_empty", {"content": " \t\r\n"}),
+            ("refusal_field", {"content": None, "refusal": "private text"}),
+            ("reasoning_only", {"reasoning": "private text"}),
+            ("bad_fence", {"content": '```js\n{}\n```'}),
+            ("syntax", {"content": "private text"}),
+            ("duplicate_key", {"content": '{"edits":[],"edits":[]}'}),
+            ("invalid_constant", {"content": '{"edits":[NaN]}'}),
+            ("recursion", {"content": "[" * 10000 + "]" * 10000}),
+        ):
+            with self.subTest(reason=reason):
+                response = dict(self.reply, choices=[dict(finish_reason="stop", message=message)])
+                with self.assertRaisesRegex(packet_client.Refusal, "^answer_not_json$") as caught:
+                    packet_client._edits(response)
+                code = "answer_not_json_" + reason
+                self.assertEqual(caught.exception.wire_code, code)
+                digest = hashlib.sha256((code + "\n").encode()).hexdigest()
+                self.assertEqual(local_writer._PACKET_REFUSALS[digest], code)
+        legacy_digest = hashlib.sha256(b"answer_not_json\n").hexdigest()
+        self.assertEqual(local_writer._PACKET_REFUSALS[legacy_digest], "answer_not_json")
+
     def test_cli_writes_only_the_fixed_refusal_code(self):
         import io
         import sys
@@ -215,7 +285,7 @@ class PacketClientTests(unittest.TestCase):
             ("model_response_unavailable", OSError("private output")),
             ("model_id_mismatch", dict(self.reply, model="private output")),
             ("finish_reason_not_stop", dict(self.reply, choices=[dict(finish_reason="private output")])),
-            ("answer_not_json", reply("private output")),
+            ("answer_not_json_syntax", reply("private output")),
             ("invalid_edits", reply('{"edits":["private output"]}')),
             ("edit_target_invalid", edit(path="private")),
             ("non_unique_edit", edit(old="private output")),

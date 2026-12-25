@@ -486,6 +486,58 @@ class RepositoryIntakeContextSourceTests(unittest.TestCase):
         self.assertEqual((later.route_id, later.change_id, later.spec_digest),
                          (first.route_id, first.change_id, first.spec_digest))
 
+    def test_native_handoffs_reuse_exact_main_proofs_without_issue_projection(self):
+        fetch = Mock(return_value=answer(self.base))
+        build = Mock(return_value=trusted())
+        source = RepositoryIntakeContextSource(self.root, owner_uid=self.owner, fetch=fetch, trusted=build)
+        architecture, governance = source.build_native_handoffs(self.base)
+        self.assertEqual(fetch.call_args_list, [unittest.mock.call(HEADS_URL)] * 2)
+        build.assert_called_once()
+        expected = self.source.build_context(self.projection, self.base)
+        self.assertEqual((architecture, governance), (expected.architecture, expected.governance))
+
+    def test_native_handoffs_refuse_unverified_or_advanced_main(self):
+        for responses in ([answer('a' * 40)], [answer(self.base), answer('a' * 40)]):
+            with self.subTest(responses=len(responses)):
+                build = Mock(return_value=trusted())
+                source = RepositoryIntakeContextSource(
+                    self.root, owner_uid=self.owner, fetch=Mock(side_effect=responses), trusted=build)
+                with self.assertRaises(IssueRejected):
+                    source.build_native_handoffs(self.base)
+                self.assertEqual(build.call_count, len(responses) - 1)
+        fetch = Mock()
+        build = Mock()
+        source = RepositoryIntakeContextSource(self.root, owner_uid=self.owner, fetch=fetch, trusted=build)
+        with self.assertRaises(IssueRejected):
+            source.build_native_handoffs('invalid')
+        fetch.assert_not_called()
+        build.assert_not_called()
+
+    def test_native_handoffs_refuse_changed_or_writable_checkout(self):
+        def changed(snapshot, **options):
+            (self.root / 'README.md').write_text('modified')
+            return handoff(snapshot, **options)
+
+        source = RepositoryIntakeContextSource(
+            self.root, owner_uid=self.owner, fetch=lambda url: answer(self.base),
+            trusted=lambda: (evidence, changed, Mock()))
+        with self.assertRaisesRegex(IssueRejected, 'trusted checkout is not clean'):
+            source.build_native_handoffs(self.base)
+        git(self.root, 'checkout', '--', 'README.md')
+        (self.root / 'README.md').chmod(0o666)
+        with self.assertRaisesRegex(IssueRejected, 'must not be writable'):
+            self.source.build_native_handoffs(self.base)
+
+    def test_native_handoffs_refuse_mismatched_governance(self):
+        def other(snapshot, **options):
+            return replace(handoff(snapshot, **options), architecture_digest='9' * 64)
+
+        source = RepositoryIntakeContextSource(
+            self.root, owner_uid=self.owner, fetch=lambda url: answer(self.base),
+            trusted=lambda: (evidence, other, Mock()))
+        with self.assertRaisesRegex(IssueRejected, 'governance handoff does not match'):
+            source.build_native_handoffs(self.base)
+
     def test_a_projection_of_another_repository_is_refused_before_the_clone_is_read(self):
         outside = '^issue projection or exact base is outside the trusted intake$'
         for repository in ('owner/other', 'Dimkox/Getzilla.git', '', None, ['dimkox/getzilla']):
