@@ -1,0 +1,155 @@
+"""Pinned, bounded GitHub CLI adapter for T09's exact draft effect.
+
+The host supplies the already-authorized CLI runner and private auth config.
+Only an exact repository/default branch is allowed, and no merge or force
+operation exists here. The caller owns durable preparation and reconciliation.
+"""
+from hashlib import sha256
+import json
+from pathlib import Path
+import re
+import stat
+
+from .contracts import HEX40, HEX64
+from .github_delivery import DeliveryError, DeliverySubject, ProposalObservation, PublicationSnapshot
+
+
+_MARKER = re.compile(r"<!-- getzilla-delivery:([0-9a-f]{64}) -->")
+_AUTH_ENV = {"HOME", "GH_CONFIG_DIR", "XDG_CONFIG_HOME"}
+
+
+class GhDraftTransport:
+    def __init__(self, *, repository_id, base_ref, gh_path, gh_sha256, auth_environment, runner):
+        self.repository_id, self.base_ref = repository_id, base_ref
+        self.gh_path, self.gh_sha256 = Path(gh_path), gh_sha256
+        self.auth_environment, self.runner = auth_environment, runner
+        self._verify_pin()
+
+    def _verify_pin(self):
+        try:
+            meta = self.gh_path.lstat()
+            if (not self.gh_path.is_absolute() or not stat.S_ISREG(meta.st_mode)
+                    or not meta.st_mode & 0o111 or not isinstance(self.gh_sha256, str)
+                    or not HEX64.fullmatch(self.gh_sha256)
+                    or sha256(self.gh_path.read_bytes()).hexdigest() != self.gh_sha256):
+                raise DeliveryError("github_executable_binding")
+        except OSError as exc:
+            raise DeliveryError("github_executable_binding") from exc
+
+    def _subject(self, value):
+        if (not isinstance(value, DeliverySubject) or value.repository_id != self.repository_id
+                or value.base_ref != self.base_ref):
+            raise DeliveryError("github_repository_binding")
+        return value
+
+    def _run(self, method, endpoint, *, fields=(), payload=None, optional=False):
+        self._verify_pin()
+        environment = dict(self.auth_environment())
+        if (set(environment) - _AUTH_ENV or "HOME" not in environment
+                or any(not isinstance(value, str) or not Path(value).is_absolute() or "\x00" in value
+                       for value in environment.values())):
+            raise DeliveryError("github_auth_binding")
+        environment.update(PATH="/usr/bin:/bin", LC_ALL="C.UTF-8", GH_PROMPT_DISABLED="1",
+            GH_NO_UPDATE_NOTIFIER="1", GH_PAGER="cat", GIT_TERMINAL_PROMPT="0")
+        argv = (str(self.gh_path), "api", "--hostname", "github.com", "--method", method, endpoint,
+            *(item for field in fields for item in ("-f", field)))
+        stdin = b""
+        if payload is not None:
+            argv += ("--input", "-")
+            stdin = json.dumps(payload, sort_keys=True, separators=(",", ":")).encode()
+        response = self.runner.run(argv=argv, cwd=Path("/"), environment=environment, stdin=stdin,
+            timeout_seconds=30, max_output_bytes=1_048_576)
+        if (type(response.returncode) is not int or not isinstance(response.stdout, bytes)
+                or not isinstance(response.stderr, bytes)
+                or len(response.stdout) + len(response.stderr) > 1_048_576):
+            raise DeliveryError("github_response_invalid")
+        if response.returncode != 0:
+            # Missing optional branch alone is a valid observation, never turn
+            # authentication, rate limiting or arbitrary CLI errors into absence.
+            if optional and re.fullmatch(br"gh: Not Found \(HTTP 404\)\r?\n", response.stderr):
+                if response.stdout == b"":
+                    return None
+                try:
+                    missing = json.loads(response.stdout)
+                except (TypeError, ValueError):
+                    missing = None
+                if isinstance(missing, dict) and missing.get("message") == "Not Found" and str(missing.get("status")) == "404":
+                    return None
+            raise DeliveryError("github_command_failed")
+        try:
+            return json.loads(response.stdout)
+        except (TypeError, ValueError) as exc:
+            raise DeliveryError("github_response_invalid") from exc
+
+    def _ref(self, value, ref, *, optional=False):
+        data = self._run("GET", f"repos/{value.repository_id}/git/ref/heads/{ref}", optional=optional)
+        if data is None and optional:
+            return None
+        if not isinstance(data, dict) or data.get("ref") != "refs/heads/" + ref:
+            raise DeliveryError("github_ref_observation_invalid")
+        obj = data.get("object")
+        if (not isinstance(obj, dict) or obj.get("type") != "commit"
+                or not isinstance(obj.get("sha"), str) or not HEX40.fullmatch(obj["sha"])):
+            raise DeliveryError("github_ref_observation_invalid")
+        return obj["sha"]
+
+    def observe(self, subject):
+        value = self._subject(subject)
+        repo = self._run("GET", f"repos/{value.repository_id}")
+        if (not isinstance(repo, dict) or repo.get("full_name") != value.repository_id
+                or repo.get("default_branch") != value.base_ref):
+            raise DeliveryError("github_repository_binding")
+        observed_base_sha = self._ref(value, value.base_ref)
+        observed_head_sha = self._ref(value, value.head_ref, optional=True)
+        owner = value.repository_id.split("/")[0]
+        prs = self._run("GET", f"repos/{value.repository_id}/pulls",
+            fields=("state=all", f"head={owner}:{value.head_ref}", "per_page=100"))
+        if not isinstance(prs, list) or len(prs) >= 100:
+            raise DeliveryError("github_proposal_inventory_unbounded")
+        def proposal_facts(pr):
+            number, state, draft = pr["number"], pr["state"], pr["draft"]
+            body = pr.get("body")
+            if (type(number) is not int or number <= 0 or state not in ("open", "closed")
+                    or type(draft) is not bool or not (body is None or isinstance(body, str))):
+                raise ValueError("invalid proposal")
+            head, base = pr["head"], pr["base"]
+            return (number, state, draft, body, head["repo"]["full_name"], head["ref"], head["sha"],
+                    base["repo"]["full_name"], base["ref"], base["sha"])
+
+        observations = []
+        for pr in prs:
+            try:
+                listed = proposal_facts(pr)
+                number, state, draft, body, head_repo, head_ref, head_sha, base_repo, base_ref, base_sha = listed
+                # GitHub's pull-list shape omits maintainer_can_modify. Only the
+                # exact individual PR supplies that field; reject a moving view.
+                detail = self._run("GET", f"repos/{value.repository_id}/pulls/{number}")
+                permission = detail["maintainer_can_modify"]
+                if (proposal_facts(detail) != listed or type(permission) is not bool
+                        or "maintainer_can_modify" in pr and pr["maintainer_can_modify"] is not permission):
+                    raise ValueError("proposal detail mismatch")
+                marks = _MARKER.findall(body) if isinstance(body, str) else []
+                observations.append(ProposalObservation(number, head_repo, base_ref, base_sha, head_ref, head_sha,
+                    marks[0] if len(marks) == 1 else "", state.upper(),
+                    draft and permission is False and base_repo == value.repository_id))
+            except (TypeError, ValueError, KeyError, AttributeError) as exc:
+                raise DeliveryError("github_proposal_observation_invalid") from exc
+        return PublicationSnapshot(value.repository_id, value.base_ref, observed_base_sha, value.head_ref,
+            observed_head_sha, tuple(observations))
+
+    def create_draft(self, subject, operation_key):
+        value = self._subject(subject)
+        if operation_key != value.operation_key:
+            raise DeliveryError("delivery_operation_binding")
+        current = self.observe(value)
+        if (current.base_sha != value.base_sha or current.head_sha != value.head_sha
+                or current.proposals):
+            raise DeliveryError("delivery_precondition")
+        # No model/user-provided body, shell argument or external repository.
+        self._run("POST", f"repos/{value.repository_id}/pulls", payload={
+            "title": f"Factory native candidate {value.workspace_result_digest[:12]}",
+            "body": (f"<!-- getzilla-delivery:{operation_key} -->\n"
+                     f"Verified candidate: {value.head_sha}\nBase: {value.base_sha}"),
+            "head": value.head_ref, "base": value.base_ref, "draft": True,
+            "maintainer_can_modify": False,
+        })
