@@ -10,7 +10,7 @@ import tempfile
 
 from .contracts import HEX40
 from .github_intake_context import branch_sha, checked_base_ref, LINUX_ONLY_BRANCH
-from .packet_scope import configured_base_ref
+from .packet_scope import configured_base_ref, configured_issue
 from .github_transport import read_public
 
 STATE = Path("/var/lib/getzilla-intake-sync")
@@ -138,6 +138,7 @@ def main():
     stage = "state_rejected"
     try:
         base_ref = configured_base_ref()
+        configured_issue(base_ref)
         state = state_for(base_ref)
         directories = os.environ.get("STATE_DIRECTORY")
         dual = str(STATE) + ":" + str(state_for(LINUX_ONLY_BRANCH))

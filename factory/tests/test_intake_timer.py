@@ -565,6 +565,17 @@ class IntakeTimerTests(unittest.TestCase):
                     runner.selected_ledger(LINUX_ONLY_BRANCH, scheduled=True)
             with patch.dict(os.environ, FACTORY_INTAKE_LEDGER=str(linux)), self.assertRaises(ValueError):
                 runner.selected_ledger("main", scheduled=True)
+            self.assertIsNone(packet_scope.configured_issue("main"))
+            with self.assertRaises(ValueError):
+                packet_scope.configured_issue(LINUX_ONLY_BRANCH)
+            for raw in ("", "0", "0857", "-1", "1.0", "857 ", "9223372036854775808", "٨٥٧"):
+                with self.subTest(raw=raw), patch.dict(os.environ, FACTORY_LINUX_ONLY_ISSUE=raw):
+                    with self.assertRaises(ValueError):
+                        packet_scope.configured_issue(LINUX_ONLY_BRANCH)
+            with patch.dict(os.environ, FACTORY_LINUX_ONLY_ISSUE="857"):
+                self.assertEqual(packet_scope.configured_issue(LINUX_ONLY_BRANCH), 857)
+                with self.assertRaises(ValueError):
+                    packet_scope.configured_issue("main")
 
     def test_linux_sync_requires_exact_selected_state_and_ref(self):
         from getzilla_factory import intake_clone
@@ -580,7 +591,7 @@ class IntakeTimerTests(unittest.TestCase):
             linux = intake_clone.state_for(LINUX_ONLY_BRANCH)
             linux.mkdir()
             dual = str(main) + ":" + str(linux)
-            with (patch.dict(os.environ, FACTORY_PACKET_BASE_REF=LINUX_ONLY_BRANCH,
+            with (patch.dict(os.environ, FACTORY_PACKET_BASE_REF=LINUX_ONLY_BRANCH, FACTORY_LINUX_ONLY_ISSUE="857",
                              STATE_DIRECTORY=dual, clear=True),
                   patch.object(sys, "prefix", str(release / "venv")),
                   patch.object(intake_clone, "sync_uid", return_value=os.geteuid()),
@@ -789,13 +800,13 @@ class IntakeTimerTests(unittest.TestCase):
             expected = "STATUS=Factory packet v2 " + "a" * 40 + " " + "b" * 32
             self.assertEqual(receiver.recv(512), expected.encode())
             from getzilla_factory.github_intake_context import LINUX_ONLY_BRANCH
-            with patch.dict(os.environ, FACTORY_PACKET_BASE_REF=LINUX_ONLY_BRANCH):
+            with patch.dict(os.environ, FACTORY_PACKET_BASE_REF=LINUX_ONLY_BRANCH, FACTORY_LINUX_ONLY_ISSUE="857"):
                 with self.assertRaises(worker.WorkerCompositionError):
                     worker.run_worker_foreground(process)
                 process.worker.service.store.workflow_boundary = packet_scope.PacketBoundary(
-                    lambda _: None, base_ref=LINUX_ONLY_BRANCH)
+                    lambda _: None, base_ref=LINUX_ONLY_BRANCH, issue_number=857)
                 worker.run_worker_foreground(process)
-                self.assertEqual(receiver.recv(512), (expected + " " + LINUX_ONLY_BRANCH).encode())
+                self.assertEqual(receiver.recv(512), (expected + " " + LINUX_ONLY_BRANCH + " issue=857").encode())
 
 
     def test_guard_rechecks_worker_and_registered_exception(self):

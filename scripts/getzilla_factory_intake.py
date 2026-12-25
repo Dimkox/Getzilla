@@ -103,9 +103,11 @@ def schedule_guard(policy):
     start = int(facts["ExecMainStartTimestampMonotonic"])
     base = os.environ["FACTORY_PACKET_BASE"]
     invocation = facts["InvocationID"]
+    base_ref = packet_scope.configured_base_ref()
+    issue_number = packet_scope.configured_issue(base_ref)
     if (facts["ActiveState"] != "active" or facts["SubState"] != "running" or int(facts["MainPID"]) <= 0
             or facts["NeedDaemonReload"] != "no" or not re.fullmatch("[a-f0-9]{32}", invocation)
-            or facts["StatusText"] != packet_scope.worker_status(base, invocation, base_ref=packet_scope.configured_base_ref())
+            or facts["StatusText"] != packet_scope.worker_status(base, invocation, base_ref=base_ref, issue_number=issue_number)
             or selector not in facts["DropInPaths"].split() or start <= 0
             or time.monotonic() - start / 1_000_000 <= 600):
         raise ValueError("stable packet worker required")
@@ -231,12 +233,12 @@ def locked_clone(state):
         os.close(fd)
 
 
-def check_ledger(db, source, base, policy):
+def check_ledger(db, source, base, policy, *, issue_number=None):
     from dataclasses import asdict
     from getzilla_factory import packet_scope
     from getzilla_factory.contracts import canonical_digest
 
-    for issue, context in packet_scope.admissions(db, base_ref=source.base_ref):
+    for issue, context in packet_scope.admissions(db, base_ref=source.base_ref, number=issue_number):
         if context["exact_base_sha"] != base:
             continue
         local = source._local_context(issue, base)
@@ -276,10 +278,12 @@ def scheduled(*, check=False):
     stage = "settings_rejected"
     try:
         allowed = {"FACTORY_INTAKE_OWNER_UID", "FACTORY_INTAKE_LEDGER", "FACTORY_PACKET_BASE",
-                   "FACTORY_ACTORS_FILE", "FACTORY_SOCKET_PATH", "FACTORY_DATABASE_URL", "FACTORY_PACKET_BASE_REF"}
+                   "FACTORY_ACTORS_FILE", "FACTORY_SOCKET_PATH", "FACTORY_DATABASE_URL", "FACTORY_PACKET_BASE_REF",
+                   "FACTORY_LINUX_ONLY_ISSUE"}
         if any(key.startswith("FACTORY_") and key not in allowed for key in os.environ):
             raise ValueError("unexpected Factory setting")
         base_ref = packet_scope.configured_base_ref()
+        issue_number = packet_scope.configured_issue(base_ref)
         stage = "ledger_unavailable"
         ledger = selected_ledger(base_ref, scheduled=True)
         with scan_lock(ledger) as db:
@@ -312,7 +316,7 @@ def scheduled(*, check=False):
                 if source.verified_base(REPOSITORY) != base:
                     raise ValueError("main changed")
                 stage = "ledger_context_mismatch"
-                check_ledger(db, source, base, policy)
+                check_ledger(db, source, base, policy, issue_number=issue_number)
                 stage = "scan_unavailable"
                 if check:
                     from getzilla_factory.github_intake_context import _checkout
@@ -351,13 +355,14 @@ def main(*, clock=utcnow, scheduled=False, policy=None, source=None, actors=None
 
     try:
         base_ref = packet_scope.configured_base_ref()
+        issue_number = packet_scope.configured_issue(base_ref)
         if base_ref != "main" and not scheduled:
             raise ValueError("branch intake requires scheduled custody")
         if scheduled:
             worker = schedule_guard(policy)
         ledger = selected_ledger(base_ref, scheduled=scheduled)
         with GitHubIssuePoller(REPOSITORY, admission_state=ledger,
-                               transport=PublicGitHubTransport(), packet_only=scheduled, base_ref=base_ref) as poller:
+                               transport=PublicGitHubTransport(), packet_only=scheduled, base_ref=base_ref, issue_number=issue_number) as poller:
             source = source or RepositoryIntakeContextSource(
                 Path(os.environ["FACTORY_INTAKE_CHECKOUT"]), owner_uid=int(os.environ["FACTORY_INTAKE_OWNER_UID"]),
                 fetch=read_main if base_ref == "main" else read_linux, read_git=read_git, trusted=trusted,

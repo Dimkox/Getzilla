@@ -280,13 +280,14 @@ class GitHubIssuePoller:
 
     def __init__(
         self, repository: str, token: str | None = None, *,
-        admission_state: Path, transport, packet_only=False, base_ref="main",
+        admission_state: Path, transport, packet_only=False, base_ref="main", issue_number=None,
     ):
         if not _REPOSITORY.fullmatch(repository) or repository.rsplit("/", 1)[1] in {".", ".."}:
             raise ValueError("invalid GitHub repository")
         from .github_intake_context import checked_base_ref, LINUX_ONLY_BRANCH
-        from .packet_scope import ledger_for
+        from .packet_scope import checked_issue, ledger_for
         self.base_ref = checked_base_ref(base_ref)
+        self.issue_number = checked_issue(base_ref, issue_number)
         if ((base_ref != "main" and (not packet_only or repository.lower() != "dimkox/getzilla"
                                      or admission_state != ledger_for(base_ref)))
                 or (base_ref == "main" and admission_state == ledger_for(LINUX_ONLY_BRANCH))):
@@ -366,6 +367,8 @@ class GitHubIssuePoller:
             return False
 
     def _pin(self, projection, owner_label, updated_at, build_intake, prepare_context=None):
+        if self.issue_number is not None and projection.number != self.issue_number:
+            raise IssueRejected("issue outside selected scope")
         key = (projection.repository, projection.number)
         with closing(_open_admission_state(self._state)) as db, db:
             db.execute("BEGIN IMMEDIATE")
@@ -442,8 +445,12 @@ class GitHubIssuePoller:
         projections: dict[int, GitHubIssueProjection] = {}
         skipped = 0
         self.progress = GitHubPollResult(0, 0)
-        for item in self._pages(state="open", labels="factory", sort="created", direction="asc"):
+        items = (self._get_json(f"/{self.issue_number}"),) if self.issue_number is not None else self._pages(
+            state="open", labels="factory", sort="created", direction="asc")
+        for item in items:
             projection = _project(self._repository, item)
+            if (projection is not None and self.issue_number is not None and projection.number != self.issue_number):
+                projection = None
             if self.packet_only and projection is not None:
                 from .packet_scope import checks
                 try:

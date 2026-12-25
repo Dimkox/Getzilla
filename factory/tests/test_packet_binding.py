@@ -198,10 +198,23 @@ class PacketBindingTests(unittest.TestCase):
         initialize_admission_state(linux_ledger)
         self.runner.environment.update(FACTORY_PACKET_BASE_REF=LINUX_ONLY_BRANCH,
                                        FACTORY_INTAKE_LEDGER=str(linux_ledger))
+        self.runner.requests.clear()
+        before = linux_ledger.read_bytes()
+        self.runner.invoke(2, scheduled=True)
+        self.assertEqual(self.runner.requests, [])
+        self.assertEqual(linux_ledger.read_bytes(), before)
+        self.assertEqual(len(self.sql.rows), 1)
+        self.runner.environment["FACTORY_LINUX_ONLY_ISSUE"] = "857"
+        from factory.tests.test_github_intake_runner import feed
+        self.runner.issues.append(feed.issue(number=963, title="Historical backlog", body=fixture_issue.OTHER_BODY))
+        self.runner.requests.clear()
         self.runner.reply = lambda: json.dumps({"ref": "refs/heads/" + LINUX_ONLY_BRANCH,
                                                "object": {"type": "commit", "sha": BASE}}).encode()
         # The real poller, authenticated Factory service and SQL loader receive the distinct source.
         self.runner.invoke(0, scheduled=True)
+        self.assertEqual(len(self.sql.rows), 2)
+        self.assertNotIn("/repos/dimkox/getzilla/issues", self.runner.requests)
+        self.assertFalse(any("/963" in path for path in self.runner.requests))
         linux_task, _, _, linux_body = self.sql.rows[1]
         linux_issue, linux_context = packet_scope.read_admissions(base_ref=LINUX_ONLY_BRANCH)[0]
         self.assertEqual(main_issue, linux_issue)
@@ -221,9 +234,13 @@ class PacketBindingTests(unittest.TestCase):
                                         base_ref=LINUX_ONLY_BRANCH)
         main_boundary = packet_scope.lab_boundary(BASE, self.store._verify_m0_authority, self.runner.config)
         linux_boundary = packet_scope.lab_boundary(BASE, self.store._verify_m0_authority, self.runner.config,
-                                                  base_ref=LINUX_ONLY_BRANCH)
+                                                  base_ref=LINUX_ONLY_BRANCH, issue_number=857)
         self.assertEqual(main_boundary.candidate(self.sql, main_issue.plan.node_key).factory_task_id, main_task)
         self.assertEqual(linux_boundary.candidate(self.sql, linux_issue.plan.node_key).factory_task_id, linux_task)
+        other_boundary = packet_scope.lab_boundary(BASE, self.store._verify_m0_authority, self.runner.config,
+                                                  base_ref=LINUX_ONLY_BRANCH, issue_number=963)
+        with self.assertRaisesRegex(WorkflowRejected, "^packet-unavailable$"):
+            other_boundary._load_current(self.sql)
         # A main-only process cannot load Linux input even if it shares the commit.
         self.assertNotEqual(main_boundary._load_current(self.sql)["authority_digest"],
                             linux_boundary._load_current(self.sql)["authority_digest"])
@@ -234,7 +251,7 @@ class PacketBindingTests(unittest.TestCase):
         self.runner.environment["FACTORY_INTAKE_LEDGER"] = str(linux_ledger)
         self.runner.invoke(0, scheduled=True)
         self.assertEqual(len(self.sql.rows), 2)
-        self.env["FACTORY_PACKET_BASE_REF"] = LINUX_ONLY_BRANCH
+        self.env.update(FACTORY_PACKET_BASE_REF=LINUX_ONLY_BRANCH, FACTORY_LINUX_ONLY_ISSUE="857")
         worker = self.launched_worker()
         result = worker.step(NOW)
         self.assertEqual(result.transition, "prepared", result)
