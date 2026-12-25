@@ -2062,3 +2062,7 @@
 2026-12-25T03:47:00Z ask 1 125d2b24 migration035 scope; Jira400/13339
 2026-12-25T03:54:57Z owner 0 125d2b24 exact migration035 reserve+verification approved
 2026-12-25T03:58:00Z stage 0 125d2b24 PG17 signed scratch backup tools; Jira258/13343
+2026-12-25T04:04:00Z backup 0 125d2b24 schema34 full restore PASS; Jira258/13346/13347
+2026-12-25T04:05:00Z stage 0 125d2b24 isolated migration035 PASS; no operational row delta
+2026-12-25T04:10:00Z migrate 0 125d2b24 exact035 committed; ledger35, 47 tables unchanged
+2026-12-25T04:10:09Z deploy 0 125d2b24 HTTP200 exact worker; rotator #8 540 active
