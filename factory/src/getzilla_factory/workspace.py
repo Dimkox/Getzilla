@@ -762,7 +762,7 @@ class TrustedGitBroker:
         # the working-tree bytes are clean. Its stat cache and flags can be set
         # by an untrusted filter. First compare its staged content to HEAD.
         staged = self._git(
-            workspace_root, ("diff", "--cached", "--no-ext-diff", "--no-textconv", "--name-only", "-z", head),
+            workspace_root, ("diff", "--cached", "--ita-visible-in-index", "--no-ext-diff", "--no-textconv", "--name-only", "-z", head),
             deadline, budget=MAX_PATH_BYTES, environment=environment,
         )
         if staged is None:

@@ -61,7 +61,8 @@ class Worktree(unittest.TestCase):
         git(self.repository, "config", "user.email", "factory@example.invalid")
         git(self.repository, "checkout", "-q", "-b", "work")
         (self.repository / "input.txt").write_text("input\n", encoding="utf-8")
-        git(self.repository, "add", "input.txt")
+        (self.repository / ".gitignore").write_text("out/pending.json\n", encoding="utf-8")
+        git(self.repository, "add", "input.txt", ".gitignore")
         git(self.repository, "commit", "-q", "-m", "input")
         self.input_head = git(self.repository, "rev-parse", "HEAD").decode().strip()
         self.root = base / "worktree"
@@ -248,6 +249,13 @@ class TrustedGitBrokerTests(Worktree):
                               "snapshot_diff_unavailable")
 
     def test_uncommitted_result_is_not_a_snapshot(self):
+        pending = self.root / "out" / "pending.json"
+        pending.write_text("{}\n", encoding="utf-8")
+        self.assertIsInstance(self.broker.snapshot(self.snapshot_request(), timeout_seconds=5), WorkspaceSnapshotV1)
+        git(self.root, "add", "--intent-to-add", "--force", "out/pending.json")
+        self.assertReason(self.broker.snapshot(self.snapshot_request(), timeout_seconds=5), "snapshot_dirty_workspace")
+        git(self.root, "reset", "HEAD", "--", "out/pending.json")
+        pending.unlink()
         (self.root / "out" / "report.json").write_text("{}\n", encoding="utf-8")
         self.assertReason(self.broker.snapshot(self.snapshot_request(), timeout_seconds=5), "snapshot_dirty_workspace")
         # A staged difference must also be refused if the worktree is back at HEAD.

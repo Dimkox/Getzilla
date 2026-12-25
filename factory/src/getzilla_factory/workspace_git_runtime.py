@@ -16,7 +16,7 @@ _DISCOVERY = {
     ("rev-parse", "--verify", "HEAD^{commit}"),
     ("rev-parse", "--git-path", "index", "--git-path", "objects"),
 }
-_CACHED = ("diff", "--cached", "--no-ext-diff", "--no-textconv", "--name-only", "-z")
+_CACHED = ("diff", "--cached", "--ita-visible-in-index", "--no-ext-diff", "--no-textconv", "--name-only", "-z")
 _DIFF = ("diff", "--no-ext-diff", "--no-textconv", "--full-index", "--binary")
 
 
