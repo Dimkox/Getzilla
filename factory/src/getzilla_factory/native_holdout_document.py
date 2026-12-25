@@ -1,0 +1,152 @@
+"""Read an independently pinned native holdout document, without a verdict.
+
+The current native source port exposes only requirement keys, not canonical
+records. Identity readback is useful but deliberately cannot qualify source
+records or execute a candidate. The original source adapter must independently
+supply those records before a later verification stage may use the document.
+"""
+from dataclasses import dataclass, field
+from hashlib import sha256
+from pathlib import Path
+import stat
+
+from .contracts import ContractError, HEX40, HEX64, canonical_digest
+from .execution_contracts import TaskPacketV1, WorkspaceResultV1
+from .models import Actor
+from .native_install import _read, _verify_directory
+from .native_verification import NativeBehaviorProbe, _strict_json
+from .semantic_contracts import RequirementRefV1
+from .service import FactoryService
+from .store import PostgresFactoryStore, PostgresSemanticCoordinatorStore
+from .workspace import WorkspaceSnapshotV1
+
+INVALID = 'native_holdout_document_invalid'
+
+
+@dataclass(frozen=True)
+class HoldoutBinding:
+    requirement: RequirementRefV1
+    source_digest: str
+    probe: NativeBehaviorProbe = field(repr=False)
+
+
+@dataclass(frozen=True)
+class NativeHoldoutDocument:
+    document_digest: str
+    repository_id: str
+    task_id: str
+    intent_digest: str
+    input_head_sha: str
+    risk_level: str
+    diff_limit: int
+    bindings: tuple[HoldoutBinding, ...] = field(repr=False)
+
+
+@dataclass(frozen=True)
+class NativeHoldoutIdentityReadback:
+    document: NativeHoldoutDocument = field(repr=False)
+    workspace_result_digest: str
+    exact_head_sha: str
+    requirement_count: int
+
+    @property
+    def source_records_qualified(self) -> bool:
+        return False
+
+
+def _parse_document(raw, digest):
+    try:
+        if (type(raw) is not bytes or not 1 <= len(raw) <= 65536 or type(digest) is not str
+                or not HEX64.fullmatch(digest) or sha256(raw).hexdigest() != digest):
+            raise ValueError(INVALID)
+        value = _strict_json(raw)
+        if (type(value) is not dict or set(value) != {'schema_version', 'repository_id', 'task_id', 'intent_digest',
+                'input_head_sha', 'risk_level', 'diff_limit', 'bindings'}
+                or type(value['schema_version']) is not int or value['schema_version'] != 1
+                or any(type(value[key]) is not str or not value[key] or len(value[key]) > 200
+                       for key in ('repository_id', 'task_id'))
+                or not HEX64.fullmatch(value['intent_digest']) or not HEX40.fullmatch(value['input_head_sha'])
+                or value['risk_level'] not in ('low', 'medium', 'high', 'critical')
+                or type(value['diff_limit']) is not int or not 1 <= value['diff_limit'] <= 1_000_000
+                or type(value['bindings']) is not list or not 1 <= len(value['bindings']) <= 16):
+            raise ValueError(INVALID)
+        bindings = []
+        for item in value['bindings']:
+            if (type(item) is not dict or set(item) != {'requirement', 'source_digest', 'probe'}
+                    or not HEX64.fullmatch(item['source_digest']) or type(item['probe']) is not dict
+                    or set(item['probe']) not in (
+                        {'name', 'module', 'function', 'arguments_json', 'expected_json'},
+                        {'name', 'module', 'function', 'arguments_json', 'expected_json', 'expected_arguments_json'},
+                    )):
+                raise ValueError(INVALID)
+            bindings.append(HoldoutBinding(RequirementRefV1.from_dict(item['requirement']), item['source_digest'],
+                                           NativeBehaviorProbe(**item['probe'])))
+        keys = [binding.requirement.key for binding in bindings]
+        if keys != sorted(set(keys)):
+            raise ValueError(INVALID)
+        return NativeHoldoutDocument(digest, value['repository_id'], value['task_id'], value['intent_digest'],
+            value['input_head_sha'], value['risk_level'], value['diff_limit'], tuple(bindings))
+    except (ValueError, KeyError, TypeError, RecursionError, UnicodeError) as exc:
+        raise ContractError(INVALID) from exc
+
+
+def read_pinned_native_holdout(path, digest, *, enabled=False):
+    """Read only an explicit, independently pinned root-custodied document."""
+    if enabled is not True:
+        raise ContractError('native_holdout_read_disabled')
+    try:
+        if not isinstance(path, Path) or not path.is_absolute() or path.resolve(strict=True) != path:
+            raise ValueError(INVALID)
+        _verify_directory(path.parent)
+        raw, info = _read(path, INVALID)
+        if info.st_uid != 0 or stat.S_IMODE(info.st_mode) not in (0o444, 0o644):
+            raise ValueError(INVALID)
+        return _parse_document(raw, digest)
+    except (ValueError, OSError) as exc:
+        raise ContractError(INVALID) from exc
+
+
+def match_original_source_records(document, records):
+    """Compare supplied records only; caller still needs an authoritative source read."""
+    if (type(document) is not NativeHoldoutDocument or type(records) is not dict
+            or set(records) != {binding.requirement.key for binding in document.bindings}):
+        raise ContractError('native_holdout_source_mismatch')
+    try:
+        for binding in document.bindings:
+            record = records[binding.requirement.key]
+            if (type(record) is not dict or record.get('id') != binding.requirement.requirement_id
+                    or type(record.get('statement')) is not str or not record['statement'].strip()
+                    or canonical_digest(record) != binding.source_digest):
+                raise ValueError('native_holdout_source_mismatch')
+    except (ValueError, TypeError, RecursionError, UnicodeError) as exc:
+        raise ContractError('native_holdout_source_mismatch') from exc
+
+
+def read_native_holdout_identity(service, result, path, digest, *, actor, enabled=False):
+    """Observe accepted identity and current requirement keys; never assert source qualification."""
+    document = read_pinned_native_holdout(path, digest, enabled=enabled)
+    if (type(service) is not FactoryService or type(service.store) is not PostgresFactoryStore
+            or type(service.semantic_store) is not PostgresSemanticCoordinatorStore
+            or type(actor) is not Actor or actor.kind != 'operator'
+            or actor.repositories != frozenset({document.repository_id}) or 'semantic:publish' not in actor.scopes):
+        raise ContractError('native_holdout_identity_unqualified')
+    if (type(result) is not WorkspaceResultV1 or result.task_id != document.task_id
+            or result.terminal_stage != 'completed'
+            or WorkspaceResultV1.from_facts(result.to_dict(include_digest=False)) != result):
+        raise ContractError('native_holdout_identity_mismatch')
+    material = service.semantic_candidate(result.task_id, result.workspace_result_digest, actor=actor)
+    packet, snapshot = material['packet'], material['snapshot']
+    if (type(packet) is not TaskPacketV1 or type(snapshot) is not WorkspaceSnapshotV1
+            or material['result'] != result or packet.task_id != document.task_id
+            or packet.repository_id != document.repository_id
+            or packet.legacy_intent_digest != document.intent_digest
+            or snapshot.input_head_sha != document.input_head_sha
+            or packet.authority.exact_head_sha != document.input_head_sha
+            or snapshot.result_head_sha != result.exact_head_sha
+            or packet.authority.prompt_template_digest == document.document_digest):
+        raise ContractError('native_holdout_identity_mismatch')
+    keys = service.store.workflow_semantic_requirements(packet)
+    if keys != frozenset(binding.requirement.key for binding in document.bindings):
+        raise ContractError('native_holdout_source_mismatch')
+    # The current source adapter exposes keys, not the actual source record bytes.
+    return NativeHoldoutIdentityReadback(document, result.workspace_result_digest, result.exact_head_sha, len(keys))
