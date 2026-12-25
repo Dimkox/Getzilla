@@ -2161,3 +2161,4 @@
 2026-12-25T11:17:46Z stage 0 PR#1240 actual route RED/GREEN6 FIT pass Jira258/13502
 2026-12-25T11:17:46Z review 0 PR#1240 9e1a92fa36518614db9773bad6d6924f9374b443
 2026-12-25T11:26:37Z preflight 0 #1238 genuine local native intake→DAG PASS 1 node Jira258/13503
+2026-12-25T11:29:05Z ci 1 PR#1240 native_git_inputs neighbor churn; base/head pass Jira258/13504
