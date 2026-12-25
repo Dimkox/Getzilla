@@ -2163,3 +2163,4 @@
 2026-12-25T11:26:37Z preflight 0 #1238 genuine local native intake→DAG PASS 1 node Jira258/13503
 2026-12-25T11:29:05Z ci 1 PR#1240 native_git_inputs neighbor churn; base/head pass Jira258/13504
 2026-12-25T12:00:00Z retry 0 PR#1240 core shard2 only; head20/20 Jira258/13505
+2026-12-25T12:04:00Z preflight 0 #1238 exact handoff/policy PASS Jira258/13506
