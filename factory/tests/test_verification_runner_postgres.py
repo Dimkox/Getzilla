@@ -628,6 +628,119 @@ class VerificationRunnerPostgresTests(unittest.TestCase):
         with psycopg.connect(DATABASE_URL) as connection:
             self.assertEqual(connection.execute("SELECT count(*) FROM factory.semantic_subjects").fetchone()[0], 0)
 
+    def test_merge_authority_reads_role_separated_exact_persisted_candidate(self):
+        from factory.tests.test_workflow_claim import NativeBoundaryTests
+        from getzilla_factory.github_delivery import DeliveryError, DeliverySubject
+        from getzilla_factory.github_delivery_merge import MergeExpectation, VerifiedMergeAuthority
+
+        native = NativeBoundaryTests()
+        native.setUp()
+        self.addCleanup(native.doCleanups)
+        native.route['session_id'] = WORKER.actor_id
+        (native.root / '.getzilla/runtime/active-route.json').write_text(json.dumps(native.route))
+        temp = TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        repo = Path(temp.name).resolve()
+
+        def git(*args):
+            return subprocess.check_output(('git', '-C', str(repo), *args), text=True).strip()
+
+        git('init', '-q')
+        git('config', 'user.name', 'fixture')
+        git('config', 'user.email', 'fixture@example.invalid')
+        for number in (0, 41):
+            (repo / 'answer.py').write_text(f'def answer():\n    return {number}\n')
+            git('add', 'answer.py')
+            git('commit', '-qm', 'fixture')
+            if number == 0:
+                base = git('rev-parse', 'HEAD')
+        head = git('rev-parse', 'HEAD')
+        with patch('getzilla.util.git_head', return_value=base):
+            task, result = self.finalized_writer_result('t10-merge-binding', repo, base, native)
+            self.assertEqual(result.exact_head_sha, head)
+            fixture = self.verification_fixture(task, result)
+            _, records = fixture.service.native_verification_source(task.task_id,
+                result.workspace_result_digest, actor=fixture.coordinator_actor)
+            fixture.inputs['requirements'] = [dict(kind=key.split(':')[0], requirement_id=key.split(':')[1])
+                                              for key in sorted(records)]
+            fixture.runner.check_provider = lambda subject: tuple(
+                VerificationCheckV1(item, 'proven', evidence_refs=('check:independent-fixture',))
+                for item in subject.requirements)
+            verdict = fixture.runner.verify(result, fixture.inputs, actor=fixture.coordinator_actor)
+        self.assertEqual(verdict.decision, 'pass')
+        actor = replace(fixture.coordinator_actor, scopes=frozenset({'task:read', 'semantic:read'}))
+        subject = DeliverySubject.from_verified(fixture.service, result, verdict.subject_digest,
+                                                base_ref='main', actor=actor)
+        git('checkout', '-q', '--detach', base)
+        git('merge', '--no-ff', '-m', 'fixture integration', head)
+        expectation = MergeExpectation(subject, 42, git('rev-parse', 'HEAD'), git('rev-parse', 'HEAD^{tree}'))
+        self.assertEqual(expectation.merge_tree, git('rev-parse', head+'^{tree}'))
+        calls = []
+        def grant(value, operation_key):
+            calls.append((value, operation_key))
+            return True
+        authority = VerifiedMergeAuthority(fixture.service, actor, grant)
+        self.assertIs(authority(expectation), True)
+        self.assertEqual(calls, [(expectation, expectation.operation_key)])
+        # A supplied different candidate is not the independent stored subject.
+        changed = replace(expectation, subject=replace(subject, head_sha='f'*40))
+        with self.assertRaises(DeliveryError):
+            authority(changed)
+        self.assertEqual(calls, [(expectation, expectation.operation_key)])
+        self.assertIs(VerifiedMergeAuthority(fixture.service, actor, lambda *_: False)(expectation), False)
+        with self.assertRaises(DeliveryError):
+            VerifiedMergeAuthority(fixture.service, replace(actor, scopes=frozenset({'semantic:read'})), grant)
+
+        # Compose the real role-separated authority with the read-only merge
+        # observer over actual Git. Only GitHub's REST replies and the grant
+        # decision are controlled test fixtures, not a live merge approval.
+        from hashlib import sha256
+        import shutil
+        from factory.tests.test_github_delivery_branch import LocalGitFixtureRunner
+        from getzilla_factory.github_delivery_merge import GhMergeObserver
+        from getzilla_factory.github_delivery_transport import GhBranchTransport
+
+        git_path = Path(shutil.which('git')).resolve()
+        gh = repo / 'fixture-gh'
+        gh.write_bytes(b'fixture')
+        gh.chmod(0o700)
+        pr = dict(number=42, merged=True, state='closed', draft=False, maintainer_can_modify=False,
+            body='<!-- getzilla-delivery:'+subject.operation_key+' -->', merge_commit_sha=expectation.merge_sha,
+            base={'sha': base, 'ref': 'main', 'repo': {'full_name': subject.repository_id}},
+            head={'sha': head, 'ref': subject.head_ref, 'repo': {'full_name': subject.repository_id}})
+        commit = dict(sha=expectation.merge_sha, parents=[{'sha': base}, {'sha': head}],
+                      tree={'sha': expectation.merge_tree})
+        real = LocalGitFixtureRunner()
+        class Runner:
+            def run(self, **kw):
+                argv=kw['argv']
+                if argv[0] == str(git_path):
+                    return real.run(**kw)
+                if 'GET' not in argv:
+                    raise AssertionError('read-only observation required')
+                endpoint=argv[argv.index('GET')+1]
+                if endpoint.endswith('/pulls/42'):
+                    value=pr
+                elif endpoint.endswith('/git/commits/'+expectation.merge_sha):
+                    value=commit
+                elif endpoint.endswith('/pulls'):
+                    value=[pr]
+                elif endpoint.endswith('/git/ref/heads/main'):
+                    value={'ref':'refs/heads/main','object':{'type':'commit','sha':expectation.merge_sha}}
+                elif endpoint.endswith('/git/ref/heads/'+subject.head_ref):
+                    return SimpleNamespace(returncode=1,stdout=b'',stderr=b'gh: Not Found (HTTP 404)\n')
+                else:
+                    value={'full_name':subject.repository_id,'default_branch':'main'}
+                return SimpleNamespace(returncode=0,stdout=json.dumps(value).encode(),stderr=b'')
+        transport=GhBranchTransport(repository_id=subject.repository_id,base_ref='main',
+            gh_path=gh,gh_sha256=sha256(gh.read_bytes()).hexdigest(),repository_root=repo,
+            git_path=git_path,git_sha256=sha256(git_path.read_bytes()).hexdigest(),runner=Runner(),
+            auth_environment=lambda: {'HOME':str(repo)})
+        observation=GhMergeObserver(transport).observe_merged(expectation,authority=authority)
+        self.assertEqual(observation.expectation,expectation)
+        self.assertEqual(observation.observed_base_tip,expectation.merge_sha)
+        self.assertEqual(calls,[(expectation,expectation.operation_key)]*3)
+
     def test_verified_candidate_publishes_verdict_readable_from_store(self):
         task, result = self.finalized_writer_result("t07-runner-e2e")
         fixture = self.verification_fixture(task, result)
