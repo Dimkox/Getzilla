@@ -167,6 +167,145 @@ class PublicationTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "target base changed"):
             publish.verify(target, folder / "change.bundle", manifest, self.issue, base_ref=branch)
 
+    def linux_only_batch(self):
+        """Two real bundles on successive Linux-only bases; no live writes."""
+        old = self.export()
+        self.git("switch", "-q", "--detach", self.base)
+        (self.repo / "other.txt").write_bytes(b"new base\n")
+        fresh_base = self.commit()
+        branch = publish.api.LINUX_ONLY_BRANCH
+        self.git("update-ref", "refs/heads/" + branch, fresh_base)
+        self.path.write_bytes(b"fresh change\n")
+        fresh_head = self.commit()
+        fresh_run = "c1111111-0000-4000-8000-000000000003"
+        self.git("update-ref", export.result_ref(TASK, fresh_run), fresh_head)
+        diff = export.git(self.repo, "diff", "--no-ext-diff", "--no-textconv",
+                          "--full-index", "--binary", fresh_base, fresh_head)
+        meta = dict(self.metadata, run_id=fresh_run, base=fresh_base, head=fresh_head,
+                    diff_sha256=hashlib.sha256(diff).hexdigest())
+        meta.update(export.binding(self.issue, fresh_base))
+        admission = self.issue, dict(exact_base_sha=fresh_base, spec_digest=meta["spec_digest"])
+        with patch.object(export.packet_scope, "read_admissions", return_value=(admission,)):
+            export.export_result(self.repo, self.outbox, meta)
+
+        def clone(path):
+            self.git("clone", "--no-local", "--single-branch", "--no-checkout", "--branch", branch,
+                     str(self.repo), str(path))
+
+        refs = {branch: fresh_base}
+        self.remote.clone.side_effect = clone
+        self.remote.branch.side_effect = refs.get
+        self.remote.create_ref.side_effect = lambda name, sha: refs.update({name: sha})
+        return old, meta, refs
+
+    def test_linux_unstarted_exact_stale_bundle_does_not_block_fresh(self):
+        old, fresh, _ = self.linux_only_batch()
+        self.assertTrue(old.exists())
+        with self.assertRaisesRegex(ValueError, "issues refused"):
+            publish.publish(self.outbox, self.state, self.remote, base_ref=publish.api.LINUX_ONLY_BRANCH)
+        self.remote.stage_objects.assert_called_once()
+        self.remote.create_ref.assert_called_once_with("factory/linux-only/963-c1111111", fresh["head"])
+        self.remote.open_pr.assert_called_once()
+        self.remote.request.assert_called_once()
+        self.assertFalse((self.state / (RUN + ".json")).exists())
+        self.assertEqual(json.loads((self.state / (fresh["run_id"] + ".json")).read_text())["stage"], "reviewed")
+
+    def test_linux_stale_uncertain_journal_is_never_skipped(self):
+        old, fresh, _ = self.linux_only_batch()
+        self.state.mkdir(mode=0o700)
+        journal = self.state / (RUN + ".json")
+        manifest = json.loads((old / "manifest.json").read_text())
+        for stage in ("staging", "creating_ref", "ref_created", "opening_pr", "pr_open", "requesting"):
+            with self.subTest(stage=stage):
+                export.save(journal, dict(stage=stage, number=31 if stage in ("pr_open", "requesting") else None,
+                                          manifest=manifest, base_ref=publish.api.LINUX_ONLY_BRANCH))
+                before = journal.read_bytes()
+                with self.assertRaisesRegex(ValueError, "target base changed"):
+                    publish.publish(self.outbox, self.state, self.remote, base_ref=publish.api.LINUX_ONLY_BRANCH)
+                self.assertEqual(journal.read_bytes(), before)
+                self.assertFalse((self.state / (fresh["run_id"] + ".json")).exists())
+        self.remote.stage_objects.assert_not_called()
+        self.remote.create_ref.assert_not_called()
+        self.remote.open_pr.assert_not_called()
+        self.remote.request.assert_not_called()
+
+    def test_linux_stale_unstarted_with_existing_remote_effect_is_not_skipped(self):
+        _, fresh, refs = self.linux_only_batch()
+        stale_branch = "factory/linux-only/963-b1111111"
+        for branch_exists, pr_exists in ((True, False), (False, True)):
+            with self.subTest(branch_exists=branch_exists, pr_exists=pr_exists):
+                if branch_exists:
+                    refs[stale_branch] = self.metadata["head"]
+                else:
+                    refs.pop(stale_branch, None)
+                self.remote.pr.return_value = 31 if pr_exists else None
+                with self.assertRaisesRegex(ValueError, "branch or pull already exists"):
+                    publish.publish(self.outbox, self.state, self.remote, base_ref=publish.api.LINUX_ONLY_BRANCH)
+                self.assertFalse((self.state / (fresh["run_id"] + ".json")).exists())
+        self.remote.stage_objects.assert_not_called()
+        self.remote.pr.assert_called_with(stale_branch, any_base=True)
+
+    def test_linux_pr_base_drift_after_opening_blocks_review_and_replay(self):
+        folder = self.export()
+        manifest = json.loads((folder / "manifest.json").read_text())
+        branch = publish.api.LINUX_ONLY_BRANCH
+        operator = publish.Operator(base_ref=branch)
+        candidate = "factory/linux-only/963-b1111111"
+        self.state.mkdir(mode=0o700)
+        journal = self.state / (RUN + ".json")
+        entry = dict(stage="ref_created", manifest=manifest, base_ref=branch)
+        self.remote.branch.side_effect = lambda name: self.base if name == branch else manifest["head"]
+
+        def response(number, head, meta, title, body):
+            return dict(number=number, state="open", base=dict(ref=branch, sha="0" * 40),
+                        head=dict(repo=dict(full_name=publish.REPOSITORY), ref=head, sha=meta["head"]),
+                        title=title, body=body)
+
+        # The base matches before open_pr, moves afterwards: the actual readback
+        # of the newly opened PR must block any review request.
+        def drifted_check(number, head, meta, title, body):
+            with patch.object(publish.api, "gh_api", return_value=response(number, head, meta, title, body)):
+                operator.check_pr(number, head, meta, title, body)
+
+        self.remote.check_pr.side_effect = drifted_check
+        for _ in range(2):
+            with self.assertRaisesRegex(ValueError, "pull request changed"):
+                publish.deliver(self.repo, manifest, journal, entry, self.remote, base_ref=branch)
+            self.assertEqual(json.loads(journal.read_text())["stage"], "pr_open")
+        self.remote.open_pr.assert_called_once()
+        self.remote.request.assert_not_called()
+        self.remote.requested.assert_not_called()
+        self.assertEqual(self.remote.open_pr.call_args.args[0], candidate)
+
+    def test_linux_base_drift_before_staging_stays_unstarted(self):
+        manifest = json.loads((self.export() / "manifest.json").read_text())
+        branch = publish.api.LINUX_ONLY_BRANCH
+        self.state.mkdir(mode=0o700)
+        journal = self.state / (RUN + ".json")
+        entry = dict(stage="new", manifest=manifest, base_ref=branch)
+        self.remote.branch.side_effect = lambda name: "0" * 40 if name == branch else None
+        with self.assertRaisesRegex(ValueError, "target base changed"):
+            publish.deliver(self.repo, manifest, journal, entry, self.remote, base_ref=branch)
+        self.assertFalse(journal.exists())
+        self.remote.stage_objects.assert_not_called()
+        self.remote.create_ref.assert_not_called()
+        self.remote.open_pr.assert_not_called()
+
+    def test_linux_remote_absence_requires_valid_observation(self):
+        branch = publish.api.LINUX_ONLY_BRANCH
+        operator = publish.Operator(base_ref=branch)
+        candidate = "factory/linux-only/963-b1111111"
+        for query in (lambda: operator.branch(candidate),
+                      lambda: operator.pr(candidate, any_base=True)):
+            with self.subTest(query=query), patch.object(publish.api, "gh_api", return_value={}):
+                with self.assertRaises(ValueError):
+                    query()
+            with patch.object(publish.api, "gh_api", return_value=[]):
+                self.assertIsNone(query())
+        with patch.object(publish.api, "gh_api", return_value=[dict(number=31)]) as api:
+            self.assertEqual(operator.pr(candidate, any_base=True), 31)
+            self.assertNotIn("&base=", api.call_args.args[0])
+
     def test_operator_without_local_release_preserves_full_remote_clone(self):
         target = self.root / "no-seed"
         with patch.object(publish, "_publisher_seed", return_value=None), patch.object(publish, "git") as command:

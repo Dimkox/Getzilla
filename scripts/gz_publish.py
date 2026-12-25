@@ -47,20 +47,35 @@ def read_file(directory, name, maximum):
         return data
 
 
+class TargetBaseChanged(ValueError):
+    """Verified bundle whose exact Linux target tip has advanced."""
+
+    def __init__(self, tip):
+        super().__init__("target base changed")
+        self.tip = tip
+
+
 def verify(repo, bundle, manifest, issue, *, base_ref="main"):
     target = "refs/remotes/origin/" + checked_base_ref(base_ref)
     ref = export.identity(manifest)
     base, head = manifest["base"], manifest["head"]
+    tip = None
     if base_ref == "main":
         git(repo, "merge-base", "--is-ancestor", base, target)
     else:
-        require(git(repo, "rev-parse", target).decode().strip() == base, "target base changed")
+        tip = git(repo, "rev-parse", "--verify", target + "^{commit}").decode().strip()
+        require(re.fullmatch(r"[a-f0-9]{40}", tip), "invalid target base")
+        if tip != base:
+            # Distinguish an ordinary advance from an unrelated/invalid source.
+            git(repo, "merge-base", "--is-ancestor", base, tip)
     git(repo, "bundle", "verify", str(bundle))
     require(git(repo, "bundle", "list-heads", str(bundle)).decode().split() == [head, ref],
             "unexpected bundle ref")
     git(repo, "fetch", "--no-tags", "--no-auto-maintenance", "--no-write-fetch-head",
         "--no-recurse-submodules", str(bundle), ref)
     require(export.validate(repo, manifest, issue) == manifest["files"], "manifest mismatch")
+    if tip is not None and tip != base:
+        raise TargetBaseChanged(tip)
 
 
 def _commit(repo, manifest):
@@ -184,7 +199,15 @@ class Operator:
 
     def branch(self, name):
         refs = api.gh_api(GITHUB + "git/matching-refs/heads/" + name)
-        return next((r["object"]["sha"] for r in refs if r["ref"] == "refs/heads/" + name), None)
+        target = "refs/heads/" + name
+        if self.base_ref != "main":
+            require(type(refs) is list and all(type(r) is dict and isinstance(r.get("ref"), str)
+                    and r["ref"].startswith(target) and type(r.get("object")) is dict
+                    and isinstance(r["object"].get("sha"), str)
+                    and re.fullmatch(r"[a-f0-9]{40}", r["object"]["sha"]) for r in refs),
+                    "invalid branch observation")
+            require(sum(r["ref"] == target for r in refs) <= 1, "ambiguous branch observation")
+        return next((r["object"]["sha"] for r in refs if r["ref"] == target), None)
 
     def stage_objects(self, repo, manifest):
         """Only upload immutable Git objects, identified and checked by their SHA."""
@@ -208,9 +231,13 @@ class Operator:
         created = api.gh_api(GITHUB + "git/refs", "POST", dict(ref=ref, sha=head))
         require(created["ref"] == ref and created["object"]["sha"] == head, "unexpected branch")
 
-    def pr(self, branch):
+    def pr(self, branch, *, any_base=False):
         base = urllib.parse.quote(self.base_ref, safe="")
-        matches = api.gh_api(GITHUB + "pulls?state=all&base=" + base + "&head=Dimkox:" + branch)
+        query = "" if any_base else "&base=" + base
+        matches = api.gh_api(GITHUB + "pulls?state=all" + query + "&head=Dimkox:" + branch)
+        if any_base or self.base_ref != "main":
+            require(type(matches) is list and all(type(pr) is dict and type(pr.get("number")) is int
+                    and pr["number"] > 0 for pr in matches), "invalid pull request observation")
         require(len(matches) <= 1, "ambiguous pull request")
         return matches[0]["number"] if matches else None
 
@@ -220,6 +247,7 @@ class Operator:
     def check_pr(self, number, branch, manifest, title, body):
         pr = api.gh_api(GITHUB + f"pulls/{number}")
         require(pr["number"] == number and pr["state"] == "open" and pr["base"]["ref"] == self.base_ref
+                and (self.base_ref == "main" or pr["base"].get("sha") == manifest["base"])
                 and pr["head"]["repo"]["full_name"] == REPOSITORY and pr["head"]["ref"] == branch
                 and pr["head"]["sha"] == manifest["head"] and pr["title"] == title and pr["body"] == body,
                 "pull request changed")
@@ -241,6 +269,11 @@ class Operator:
             return
 
 
+def candidate_branch(manifest, base_ref):
+    prefix = "factory/" if base_ref == "main" else "factory/linux-only/"
+    return f"{prefix}{manifest['issue']}-" + manifest["run_id"][:8]
+
+
 def deliver(repo, manifest, journal, entry, remote, *, base_ref="main"):
     """Persist each intent first. After a lost reply only observe that effect."""
     def record(stage, number=None):
@@ -258,12 +291,13 @@ def deliver(repo, manifest, journal, entry, remote, *, base_ref="main"):
 
     run, head = manifest["run_id"], manifest["head"]
     issue = manifest["issue"]
-    prefix = "factory/" if base_ref == "main" else "factory/linux-only/"
-    branch = f"{prefix}{issue}-" + run[:8]
+    branch = candidate_branch(manifest, base_ref)
     title = f"Factory #{issue} task {manifest['task_id']} run {run} base {manifest['base']} model {manifest['model']}"
     body = title + f"\n\nReview the changes for #{issue} at {head}."
     if entry["stage"] in ("new", "staging"):
         require(remote.branch(branch) is None and remote.pr(branch) is None, "branch or pull already exists")
+        if base_ref != "main":
+            unchanged()
         record("staging")
         remote.stage_objects(repo, manifest)
         require(remote.branch(branch) is None, "branch already exists")
@@ -319,8 +353,9 @@ def publish(outbox, state, remote, *, base_ref="main"):
                                   object_pairs_hook=api.unique_object)
                 require(meta["run_id"] == folder.name, "wrong run directory")
                 journal = state / (folder.name + ".json")
-                entry = json.loads(journal.read_bytes()) if journal.exists() else dict(stage="new", manifest=meta)
-                if not journal.exists() and base_ref != "main":
+                started = journal.exists() if base_ref == "main" else os.path.lexists(journal)
+                entry = json.loads(journal.read_bytes()) if started else dict(stage="new", manifest=meta)
+                if not started and base_ref != "main":
                     entry["base_ref"] = base_ref
                 require(entry.get("base_ref", "main") == base_ref, "journal base mismatch")
                 require(json.dumps(entry["manifest"], sort_keys=True) == json.dumps(meta, sort_keys=True),
@@ -337,6 +372,8 @@ def publish(outbox, state, remote, *, base_ref="main"):
                 issue = remote.issue(meta["issue"])
                 require(all(meta[k] == v for k, v in export.binding(issue, meta["base"]).items()), "issue changed")
             except (ValueError, RuntimeError):
+                if base_ref != "main" and started:
+                    raise
                 refused = True
                 continue
             with tempfile.TemporaryDirectory(dir=state) as temp:
@@ -345,7 +382,19 @@ def publish(outbox, state, remote, *, base_ref="main"):
                 bundle.write_bytes(data)
                 bundle.chmod(0o400)
                 remote.clone(repo)
-                verify(repo, bundle, meta, issue, base_ref=base_ref)
+                try:
+                    verify(repo, bundle, meta, issue, base_ref=base_ref)
+                except TargetBaseChanged as exc:
+                    if base_ref == "main" or started or entry["stage"] != "new":
+                        raise
+                    # Never move past an uncertain write. A stale, validated bundle
+                    # without a journal is isolated only after fresh remote proof.
+                    require(remote.branch(base_ref) == exc.tip, "target base changed again")
+                    branch = candidate_branch(meta, base_ref)
+                    require(remote.branch(branch) is None and remote.pr(branch, any_base=True) is None,
+                            "branch or pull already exists")
+                    refused = True
+                    continue
                 deliver(repo, meta, journal, entry, remote, base_ref=base_ref)
         require(not refused, "one or more issues refused")
     finally:
