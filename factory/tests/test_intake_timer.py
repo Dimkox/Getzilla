@@ -97,6 +97,42 @@ class IntakeTimerTests(unittest.TestCase):
             self.install()
         self.assertFalse(self.ledger.exists())
 
+    def test_linux_ledger_never_replaces_main_or_recreates_missing_state(self):
+        from factory.runtime import intake_units
+        self.install()
+        original = self.ledger.read_bytes()
+        main_inode = self.ledger.stat().st_ino
+        selector = self.units / "getzilla-packet.conf"
+        self.assertEqual(intake_units.selected_ref(self.units), "main")
+        main = ("FACTORY_WORKER_PROFILE_FILE=/etc/getzilla-factory/worker-profile-packet-v2.json\n"
+                "FACTORY_WORKER_REPOSITORY=Dimkox/Getzilla\nFACTORY_PACKET_BASE=" + "a" * 40 + "\n")
+        selector.write_text(main + "FACTORY_PACKET_BASE_REF=main\n")
+        selector.chmod(0o644)
+        self.assertEqual(intake_units.selected_ref(self.units), "main")
+        selector.write_text(main + "FACTORY_PACKET_BASE_REF=l5/linux-only-20261225\n")
+        self.assertEqual(intake_units.selected_ref(self.units), intake_units.LINUX_BASE_REF)
+        selector.write_text(main + "FACTORY_PACKET_BASE_REF=other/branch\n")
+        with self.assertRaises(ValueError):
+            intake_units.selected_ref(self.units)
+        with self.assertRaises((ValueError, FileNotFoundError)):
+            intake_units.prepare_linux_ledger(self.state, provision=False)
+        linux = self.state / "admission-linux-only-20261225.sqlite"
+        self.assertFalse(linux.exists())
+        intake_units.prepare_linux_ledger(self.state, provision=True)
+        linux_inode = linux.stat().st_ino
+        intake_units.prepare_linux_ledger(self.state, provision=True)
+        intake_units.prepare_linux_ledger(self.state, provision=False)
+        self.assertEqual(linux.stat().st_ino, linux_inode)
+        self.assertEqual(linux.stat().st_mode & 0o777, 0o600)
+        self.assertEqual(self.ledger.stat().st_ino, main_inode)
+        self.assertEqual(self.ledger.read_bytes(), original)
+        linux.unlink()
+        for provision in (False, True):
+            with self.assertRaises((ValueError, FileNotFoundError)):
+                intake_units.prepare_linux_ledger(self.state, provision=provision)
+            self.assertFalse(linux.exists())
+        self.assertEqual(self.ledger.read_bytes(), original)
+
     def test_failed_reload_removes_only_new_units(self):
         self.install()
         timer = self.units / "getzilla-factory-intake.timer"
@@ -138,7 +174,20 @@ class IntakeTimerTests(unittest.TestCase):
         self.assertIn("StateDirectory=getzilla-intake-sync", fetch.read_text())
         self.assertIn("StateDirectoryMode=0755", fetch.read_text())
         self.assertIn("RefuseManualStart=yes", fetch.read_text())
-        self.assertNotIn("EnvironmentFile=", fetch.read_text())
+        self.assertIn("EnvironmentFile=/etc/systemd/system/getzilla-packet.conf", fetch.read_text())
+        self.assertNotIn("factory.env", fetch.read_text())
+        self.assertIn("StateDirectory=getzilla-intake-sync getzilla-intake-sync-linux-only-20261225", fetch.read_text())
+        self.assertIn("ReadOnlyPaths=/var/lib/getzilla-intake-sync /var/lib/getzilla-intake-sync-linux-only-20261225", service.read_text())
+        self.assertNotIn("Environment=FACTORY_INTAKE_LEDGER=", service.read_text())
+        runtime = Path(__file__).resolve().parents[1] / "runtime"
+        for name, state in (("getzilla-factory-publish-select", "getzilla-factory-publish-select-linux-only"),
+                            ("getzilla-factory-publish-export", "getzilla-factory-publish-linux-only"),
+                            ("gz-publish", None)):
+            unit = (runtime / (name + ".service.in")).read_text()
+            self.assertIn("EnvironmentFile=/etc/systemd/system/getzilla-packet.conf", unit)
+            if state:
+                self.assertIn(state, unit)
+        self.assertNotIn("factory.env", (runtime / "getzilla-factory-publish-export.service.in").read_text())
         self.assertIn("-IB -m getzilla_factory.intake_clone", fetch.read_text())
         self.assertIn("Requires=" + fetch.name, service.read_text())
         self.assertIn("After=" + fetch.name, service.read_text())
@@ -403,6 +452,7 @@ class IntakeTimerTests(unittest.TestCase):
         release = self.root / ("a" * 40)
         with (patch.object(os, "geteuid", return_value=0),
               patch.object(intake_units.pwd, "getpwnam", return_value=Mock(pw_uid=994)),
+              patch.object(intake_units, "selected_ref", return_value="main") as selected,
               patch.object(intake_units.subprocess, "Popen") as start,
               patch.object(intake_units.subprocess, "run") as query):
             def launch(argv, *, stdin, **kwargs):
@@ -415,6 +465,12 @@ class IntakeTimerTests(unittest.TestCase):
                 return start.return_value
 
             start.side_effect = launch
+            selected.return_value = intake_units.LINUX_BASE_REF
+            with self.assertRaises(ValueError):
+                intake_units.retry_packet(release)
+            start.assert_not_called()
+            query.assert_not_called()
+            selected.return_value = "main"
             start.return_value.__enter__.return_value.wait.return_value = 0
             message = b"unlocked"
             with self.assertRaises(ValueError):

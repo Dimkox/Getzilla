@@ -10,9 +10,11 @@
 #   env                /etc/getzilla-factory: passwords, environment files, actor tokens
 #   bootstrap DB       migrations and the logins of database DB (factory_lab or factory_t03)
 #   intake SHA | intake-off SHA   install disabled intake units or remove them after stopping
+#   intake-linux-ledger SHA        provision the separate Linux-only intake ledger once, before installing intake
 #   retry-packet SHA   back up the intake ledger and release the failed #857 pin
 #   units SHA          system units of the server and the worker from the templates of release SHA
-#   packet-worker SHA | packet-worker-off SHA   select the ordinary packet writer or restore prior unit settings
+#   packet-worker SHA [main|l5/linux-only-20261225] | packet-worker-off SHA [main|l5/linux-only-20261225]
+#                      select the ordinary packet writer or restore prior unit settings
 #   start|stop|status|restart
 #                      the server and the worker: a restart covers both, so the worker never stays
 #                      on the previous code; after start and restart each unit must be active and
@@ -267,6 +269,8 @@ FACTORY_SEMANTIC_ADJUDICATOR_PASSWORD=$(cat "$etc/adjudicator.password")"
 
   packet-worker|packet-worker-off)
     sha=${2:?exact commit}
+    packet_ref=${3-main}
+    [[ $# -le 3 && ( $packet_ref == main || $packet_ref == l5/linux-only-20261225 ) ]]
     [[ "$sha" =~ ^[0-9a-f]{40}$ ]]
     target=$release_root/releases/$sha
     [[ $(readlink "$release_root/current") == "$target" && $(cat "$target/RELEASE_SHA") == "$sha" ]]
@@ -306,6 +310,7 @@ FACTORY_SEMANTIC_ADJUDICATOR_PASSWORD=$(cat "$etc/adjudicator.password")"
     trap 'finish_packet "$1"' EXIT
     printf '%s\n' 'FACTORY_WORKER_PROFILE_FILE=/etc/getzilla-factory/worker-profile-packet-v2.json' \
       'FACTORY_WORKER_REPOSITORY=Dimkox/Getzilla' "FACTORY_PACKET_BASE=$sha" > "$tmp/profile"
+    printf '%s\n' "FACTORY_PACKET_BASE_REF=$packet_ref" >> "$tmp/profile"
     printf '%s\n' '[Service]' "EnvironmentFile=$system/getzilla-packet.conf" > "$tmp/server"
     # Reset just the ordinary worker list. Keep the existing DAG file untouched for rollback.
     printf '%s\n' '[Service]' 'EnvironmentFile=' 'EnvironmentFile=/etc/getzilla-factory/factory.env' \
@@ -319,17 +324,29 @@ FACTORY_SEMANTIC_ADJUDICATOR_PASSWORD=$(cat "$etc/adjudicator.password")"
       if [[ -e $file || -L $file ]]; then
         [[ -f $file && ! -L $file && -O $file && $(stat -c %a "$file") == 644 ]]
         if ! cmp -s "$file" "$tmp/${parts[i]}"; then
-          # Only the original one-line selector and exact older release selectors can migrate.
+          # Only the original one-line selector and exact earlier packet selectors can migrate.
           [[ $i == 0 && $(stat -c %s "$file") -le 256 ]] || { echo "conflicting packet unit" >&2; exit 1; }
           prior_version=v2
           if grep -q '^FACTORY_WORKER_PROFILE_FILE=/etc/getzilla-factory/worker-profile-packet-v1\.json$' "$file"; then
             prior_version=v1
           fi
-          sed -n "1s/packet-v2/packet-$prior_version/p" "$tmp/profile" > "$tmp/prior"
+          printf '%s\n' "FACTORY_WORKER_PROFILE_FILE=/etc/getzilla-factory/worker-profile-packet-$prior_version.json" > "$tmp/prior"
           if ! cmp -s "$file" "$tmp/prior"; then
             old=$(sed -n '3s/^FACTORY_PACKET_BASE=//p' "$file")
             [[ "$old" =~ ^[0-9a-f]{40}$ ]] || { echo "conflicting packet unit" >&2; exit 1; }
-            sed "1s/packet-v2/packet-$prior_version/;3s/$sha/$old/" "$tmp/profile" > "$tmp/prior"
+            printf '%s\n' 'FACTORY_WORKER_REPOSITORY=Dimkox/Getzilla' "FACTORY_PACKET_BASE=$old" >> "$tmp/prior"
+            old_ref=$(sed -n '4p' "$file")
+            if [[ -n $old_ref ]]; then
+              [[ $prior_version == v2 && ( $old_ref == FACTORY_PACKET_BASE_REF=main \
+                || ( $old_ref == FACTORY_PACKET_BASE_REF=l5/linux-only-20261225 && $# == 3 ) ) ]] \
+                || { echo "conflicting packet unit" >&2; exit 1; }
+              printf '%s\n' "$old_ref" >> "$tmp/prior"
+            else
+              old_ref=FACTORY_PACKET_BASE_REF=main
+            fi
+            if [[ $1 == packet-worker-off && $old_ref != "FACTORY_PACKET_BASE_REF=$packet_ref" ]]; then
+              echo "explicit active packet ref required" >&2; exit 1
+            fi
             cmp -s "$file" "$tmp/prior" || { echo "conflicting packet unit" >&2; exit 1; }
           fi
           replace_profile=yes
@@ -369,7 +386,7 @@ FACTORY_SEMANTIC_ADJUDICATOR_PASSWORD=$(cat "$etc/adjudicator.password")"
     systemctl daemon-reload
     ;;
 
-  intake|intake-off|retry-packet)
+  intake|intake-off|intake-linux-ledger|retry-packet)
     sha=${2:?exact commit}
     [[ "$sha" =~ ^[0-9a-f]{40}$ ]]
     target=$release_root/releases/$sha
@@ -380,6 +397,8 @@ FACTORY_SEMANTIC_ADJUDICATOR_PASSWORD=$(cat "$etc/adjudicator.password")"
     action=remove
     if [[ $1 == retry-packet ]]; then
       action=retry-packet
+    elif [[ $1 == intake-linux-ledger ]]; then
+      action=provision-linux-ledger
     elif [[ $1 == intake ]]; then
       action=install
       if ! getent passwd getzilla-intake-sync >/dev/null; then

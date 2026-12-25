@@ -282,8 +282,8 @@ class WorkerUnitInstallTests(unittest.TestCase):
         prototype.write_text("[Service]\nEnvironmentFile=/etc/getzilla-factory/worker-spike-dag.env\n")
         before = prototype.read_bytes()
         self.check_installed()
-        def stage(stage):
-            return subprocess.run(["bash", str(self.script), stage, self.sha], cwd=self.root,
+        def stage(stage, *args):
+            return subprocess.run(["bash", str(self.script), stage, self.sha, *args], cwd=self.root,
                                   env={"PATH": f"{self.root}:/usr/bin:/bin"}, capture_output=True, timeout=15)
 
         systemctl = self.root / "systemctl"
@@ -312,9 +312,10 @@ class WorkerUnitInstallTests(unittest.TestCase):
         self.assertEqual(before, prototype.read_bytes())
         profile = selectors[-1]
         current = profile.read_bytes()
-        legacy = current.replace(b"packet-v2", b"packet-v1")
+        legacy = current.replace(b"packet-v2", b"packet-v1").replace(b"FACTORY_PACKET_BASE_REF=main\n", b"")
         for previous in (legacy.splitlines(keepends=True)[0], legacy.replace(self.sha.encode(), b"b" * 40),
-                         current.replace(self.sha.encode(), b"b" * 40)):
+                         current.replace(self.sha.encode(), b"b" * 40),
+                         current.replace(b"FACTORY_PACKET_BASE_REF=main\n", b"")):
             profile.write_bytes(previous)
             systemctl.write_text("#!/bin/sh\nexit 1\n")
             self.assertNotEqual(stage("packet-worker").returncode, 0)
@@ -328,6 +329,20 @@ class WorkerUnitInstallTests(unittest.TestCase):
         self.assertEqual(profile.read_bytes(), current + b"UNKNOWN=1\n")
         profile.write_bytes(current)
         self.assertEqual(stage("packet-worker").returncode, 0)
+        branch = "l5/linux-only-20261225"
+        self.assertNotEqual(stage("packet-worker", "other/branch").returncode, 0)
+        self.assertEqual(profile.read_bytes(), current)
+        self.assertEqual(stage("packet-worker", branch).returncode, 0)
+        linux = profile.read_bytes()
+        self.assertEqual(linux, current.replace(b"FACTORY_PACKET_BASE_REF=main\n", b"FACTORY_PACKET_BASE_REF=l5/linux-only-20261225\n"))
+        self.assertNotEqual(stage("packet-worker").returncode, 0)
+        self.assertEqual(profile.read_bytes(), linux)
+        systemctl.write_text("#!/bin/sh\nexit 1\n")
+        self.assertNotEqual(stage("packet-worker", "main").returncode, 0)
+        self.assertEqual(profile.read_bytes(), linux)
+        systemctl.write_bytes(original)
+        self.assertEqual(stage("packet-worker", "main").returncode, 0)
+        self.assertEqual(profile.read_bytes(), current)
         tool.rename(self.root / "missing-tools")
         self.assertEqual(stage("packet-worker-off").returncode, 0)
         self.assertFalse(selector.exists())
