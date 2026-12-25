@@ -177,6 +177,8 @@ class NativeClientTests(NativeClientCase):
         self.assertIn("edits", body["messages"][0]["content"])
         self.assertIn("unchanged", body["messages"][0]["content"])
         self.assertIn("occurrence", body["messages"][0]["content"])
+        self.assertIn("start_line", body["messages"][0]["content"])
+        self.assertEqual(json.loads(body["messages"][1]["content"])["files"], {"src/answer.py": "1|v=1"})
         self.assertNotIn("complete new text", body["messages"][0]["content"])
 
     def test_exact_edits_change_only_listed_changed_paths(self):
@@ -195,6 +197,13 @@ class NativeClientTests(NativeClientCase):
             {"path": self.names[0], "old": "a = 1", "new": "a = 4"}
         ]})))
         self.assertEqual(self.answer.read_text(), "a = 4\nb = 3\n")
+        self.answer.write_bytes("ж=1\r\nvalue=1\r\nvalue=1\r\nend".encode())
+        self.apply(self.content(json.dumps({"edits": [
+            {"path": self.names[0], "start_line": 3, "end_line": 3, "new": "value=2\r\n"},
+            {"path": self.names[0], "start_line": 4, "end_line": 4, "new": "finish"},
+        ]})))
+        self.assertEqual(self.answer.read_bytes(), "ж=1\r\nvalue=1\r\nvalue=2\r\nfinish".encode())
+
 
     def test_explicit_occurrence_disambiguates_repeated_exact_original_text(self):
         self.answer.write_text("ж=1\nvalue=1\nvalue=1\nvalue=1\n", encoding="utf-8")
@@ -248,6 +257,16 @@ class NativeClientTests(NativeClientCase):
                 self.assertEqual(self.answer.read_text(), BEFORE)
         self.answer.write_text("value=1\nvalue=1\n")
         self.refuse("non_unique_edit", self.content(json.dumps({"edits": [edit("value", "x")]})))
+        def lines(start, end, new="changed\n", path=None):
+            return {"path": path or self.names[0], "start_line": start, "end_line": end, "new": new}
+        for start, end in ((False, 1), (1, True), (0, 1), (2, 1), (1, 3), ("1", 1), (1, 1.0)):
+            self.refuse("edit_target_invalid", self.content(json.dumps({"edits": [lines(start, end)]})))
+        self.refuse("answer_scope_mismatch", self.content(json.dumps({"edits": [lines(1, 1, path="private.py")]})))
+        self.refuse("edit_target_invalid", self.content(json.dumps({"edits": [lines(1, 1, "value=1\n")]})))
+        self.refuse("overlapping_edits", self.content(json.dumps({"edits": [lines(1, 2), edit("value=1\nvalue=1", "x")]})))
+        self.refuse("answer_invalid", self.content(json.dumps({"edits": [dict(lines(1, 1), old="value")]})))
+        self.assertEqual(self.answer.read_text(), "value=1\nvalue=1\n")
+
 
     def test_a_complete_answer_replaces_only_the_changed_file(self):
         self.answer.chmod(0o755)
@@ -437,7 +456,7 @@ class NativeClientProxyTests(NativeClientCase):
         sent = json.loads(call["body"])
         self.assertEqual((sent["model"], sent["stream"]), (MODEL, False))
         self.assertEqual(json.loads(sent["messages"][1]["content"]), {
-            "task": "Increase the value", "files": {self.names[0]: BEFORE, self.names[1]: "other = 1\n"}})
+            "task": "Increase the value", "files": {self.names[0]: "1|" + BEFORE, self.names[1]: "1|other = 1\n"}})
         for hidden in (KEY, "private text", "parent text"):
             self.assertNotIn(hidden, call["body"].decode())
 
@@ -451,6 +470,15 @@ class NativeClientProxyTests(NativeClientCase):
         self.assertEqual(self.other.read_text(), "other = 1\n")
         self.assertEqual(self.private.read_text(), "private text")
         self.assertEqual(len(self.upstream.calls), 1)
+        self.answer.write_text("value=1\nvalue=1\n", encoding="utf-8")
+        done = self.run_client(self.content(json.dumps({"edits": [
+            {"path": self.names[0], "start_line": 2, "end_line": 2, "new": "value=3\n"},
+        ]})), self.boundary())
+        self.assertEqual((done.returncode, done.stdout, done.stderr), (0, b"", b""))
+        self.assertEqual(self.answer.read_text(), "value=1\nvalue=3\n")
+        self.assertEqual(self.other.read_text(), "other = 1\n")
+        self.assertEqual(self.private.read_text(), "private text")
+        self.assertEqual(len(self.upstream.calls), 2)
 
     def test_a_refusal_prints_only_its_code_and_changes_nothing(self):
         done = self.run_client(self.content("TEXT OF THE MODEL"))
