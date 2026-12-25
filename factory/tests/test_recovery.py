@@ -481,6 +481,29 @@ class RecoveryTests(unittest.TestCase):
         self.assertEqual(store.claim_fences[value.run_id], 2)
         self.assertEqual(store.cleaned, {value.run_id})
 
+    def test_cleanup_success_persistence_failure_counts_terminalize_and_retries(self):
+        value = candidate(77)
+        store = RecordingRecoveryStore((value,))
+        store.fail_cleanup_success_once.add(value.run_id)
+        workspace = self.registered(value)
+        recovery = ExecutionRecovery(store, workspace, RECOVERY_ACTOR)
+
+        first = recovery.reconcile(limit=2)
+        self.assertEqual(
+            (first.orphaned, first.cleanup_failed, first.terminalize_failed),
+            (1, 1, 1),
+        )
+        self.assertNotIn(value.run_id, store.cleaned)
+
+        store.expire_claim(value.run_id)
+        second = recovery.reconcile(limit=2, cursor=value.cursor)
+        self.assertEqual(
+            (second.orphaned, second.cleanup_failed, second.terminalize_failed),
+            (0, 0, 0),
+        )
+        self.assertEqual(store.claim_fences[value.run_id], 2)
+        self.assertEqual(store.cleaned, {value.run_id})
+
     def test_release_outcome_is_closed_and_provider_neutral(self):
         value = candidate(7)
         for invalid in ("released", "fake_released", object()):
