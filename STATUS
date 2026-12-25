@@ -2067,3 +2067,4 @@
 2026-12-25T04:10:00Z migrate 0 125d2b24 exact035 committed; ledger35, 47 tables unchanged
 2026-12-25T04:10:09Z deploy 0 125d2b24 HTTP200 exact worker; rotator #8 540 active
 2026-12-25T04:22:57Z intake 0 125d2b24 submitted1 rejected0 skipped17 timer active; Jira258/13357
+2026-12-25T04:30:00Z factory 0 #1201 ready_for_human head63d3a663 free; exported Jira258/13358
