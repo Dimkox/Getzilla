@@ -634,6 +634,24 @@ class RecoveryTests(unittest.TestCase):
         self.assertNotIn(("claim", later.run_id), store.calls)
         self.assertIn(retry.run_id, store.cleaned)
 
+    def test_reversed_fresh_page_is_claimed_in_ascending_cursor_order(self):
+        newer, older = candidate(32), candidate(31)
+
+        class ReversedPageStore(RecordingRecoveryStore):
+            def execution_recovery_candidates(self, *, limit, cursor):
+                self.calls.append(("scan", limit, cursor))
+                return ExecutionRecoveryPage((newer, older), newer.cursor, False)
+
+        store = ReversedPageStore((newer, older))
+        store.not_due.add(newer.run_id)
+        store.fail_terminal_once.add(older.run_id)
+        workspace = self.registered(newer, older)
+        result = ExecutionRecovery(store, workspace, RECOVERY_ACTOR).reconcile(limit=2)
+
+        self.assertEqual(result.terminalize_failed, 1)
+        self.assertIsNone(result.cursor)
+        self.assertNotIn(("claim", newer.run_id), store.calls)
+
     def test_monotonic_budget_returns_processed_prefix_and_resumes(self):
         values = tuple(candidate(number) for number in range(40, 70))
 
