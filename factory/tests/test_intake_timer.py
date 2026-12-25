@@ -548,6 +548,38 @@ class IntakeTimerTests(unittest.TestCase):
             refresh.side_effect = OSError("offline")
             self.assertEqual(self.sync_refused(), dict(refused, stage="clone_unavailable"))
 
+    def test_linux_sync_requires_exact_selected_state_and_ref(self):
+        from getzilla_factory import intake_clone
+        from getzilla_factory.github_intake_context import LINUX_ONLY_BRANCH
+
+        base = "b" * 40
+        release = self.root / base
+        release.mkdir()
+        (release / "RELEASE_SHA").write_text(base)
+        main = self.root / "getzilla-intake-sync"
+        main.mkdir()
+        with patch.object(intake_clone, "STATE", main):
+            linux = intake_clone.state_for(LINUX_ONLY_BRANCH)
+            linux.mkdir()
+            dual = str(main) + ":" + str(linux)
+            with (patch.dict(os.environ, FACTORY_PACKET_BASE_REF=LINUX_ONLY_BRANCH,
+                             STATE_DIRECTORY=dual, clear=True),
+                  patch.object(sys, "prefix", str(release / "venv")),
+                  patch.object(intake_clone, "sync_uid", return_value=os.geteuid()),
+                  patch.object(intake_clone, "check_state") as check,
+                  patch.object(intake_clone, "read_public", return_value=json.dumps(
+                      {"ref": "refs/heads/" + LINUX_ONLY_BRANCH,
+                       "object": {"type": "commit", "sha": base}}).encode()) as read,
+                  patch.object(intake_clone, "prepare") as refresh):
+                with patch.dict(os.environ, STATE_DIRECTORY=str(main)):
+                    self.assertEqual(self.sync_refused()["stage"], "state_rejected")
+                with patch.dict(os.environ, STATE_DIRECTORY=dual + ":/unexpected"):
+                    self.assertEqual(self.sync_refused()["stage"], "state_rejected")
+                self.assertEqual(intake_clone.main(), 0)
+                check.assert_called_once_with(linux)
+                read.assert_called_once_with("/repos/Dimkox/Getzilla/git/ref/heads/" + LINUX_ONLY_BRANCH)
+                refresh.assert_called_once_with(linux, base, base_ref=LINUX_ONLY_BRANCH)
+
     def test_only_read_only_checkout_for_current_release_can_run(self):
         self.install()
         base = "b" * 40
@@ -738,6 +770,15 @@ class IntakeTimerTests(unittest.TestCase):
             worker.run_worker_foreground(process)
             expected = "STATUS=Factory packet v2 " + "a" * 40 + " " + "b" * 32
             self.assertEqual(receiver.recv(512), expected.encode())
+            from getzilla_factory.github_intake_context import LINUX_ONLY_BRANCH
+            with patch.dict(os.environ, FACTORY_PACKET_BASE_REF=LINUX_ONLY_BRANCH):
+                with self.assertRaises(worker.WorkerCompositionError):
+                    worker.run_worker_foreground(process)
+                process.worker.service.store.workflow_boundary = packet_scope.PacketBoundary(
+                    lambda _: None, base_ref=LINUX_ONLY_BRANCH)
+                worker.run_worker_foreground(process)
+                self.assertEqual(receiver.recv(512), (expected + " " + LINUX_ONLY_BRANCH).encode())
+
 
     def test_guard_rechecks_worker_and_registered_exception(self):
         self.enterContext(patch.dict(os.environ, FACTORY_PACKET_BASE="a" * 40))
