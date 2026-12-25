@@ -109,7 +109,7 @@ def arm(root, number, head, automerge_state, api):
     return {'state': 'armed', **record}
 
 
-def auto_arm(root, publisher, issue, base, automerge_state, api, manifest_identity):
+def auto_arm(root, publisher, issue, base, automerge_state, api, manifest_identity, candidate_branch):
     """Enroll only the root-selected issue/base from its canonical operator journal."""
     _private_dir(root)
     _oid(base)
@@ -144,7 +144,7 @@ def auto_arm(root, publisher, issue, base, automerge_state, api, manifest_identi
     pull = _pull(api, number, head)
     title = f"Factory #{issue} task {meta['task_id']} run {run} base {base} model {meta['model']}"
     body = title + f"\n\nReview the changes for #{issue} at {head}."
-    if (pull['head']['ref'] != f'factory/{issue}-' + run[:8] or pull['base']['sha'] != base
+    if (pull['head']['ref'] != candidate_branch(meta, BRANCH) or pull['base']['sha'] != base
             or pull.get('title') != title or pull.get('body') != body):
         raise ObserverError('publisher_pull_mismatch')
     selected = {'number': number, 'head': head, 'base': base, 'issue': issue, 'run_id': run}
@@ -195,6 +195,22 @@ def _binding(api, selected):
     return merge, tree
 
 
+def _validate_receipt(receipt, merge, tree):
+    fields = {'state', 'scope', 'source_commit', 'source_tree', 'artifact_sha256', 'artifact_size',
+              'target_files', 'lab_path', 'target_component_status', 'public_release', 'production_target',
+              'factory_qualification'}
+    if (type(receipt) is not dict or set(receipt) != fields
+            or receipt['state'] != 'local_delivery_observed' or receipt['scope'] != 'disposable_linux_lab'
+            or (receipt['source_commit'], receipt['source_tree']) != (merge, tree)
+            or not isinstance(receipt['artifact_sha256'], str) or not DIGEST.fullmatch(receipt['artifact_sha256'])
+            or type(receipt['artifact_size']) is not int or receipt['artifact_size'] <= 0
+            or type(receipt['target_files']) is not int or receipt['target_files'] <= 0
+            or not isinstance(receipt['lab_path'], str) or not Path(receipt['lab_path']).is_absolute()
+            or receipt['target_component_status'] != 'selected'
+            or any(receipt[key] != 'not_run' for key in ('public_release', 'production_target', 'factory_qualification'))):
+        raise ObserverError('local_delivery_receipt_mismatch')
+
+
 def observe(root, automerge_state, api, delivery):
     _private_dir(root)
     selected = _read(root / 'selected.json', missing=True)
@@ -206,9 +222,14 @@ def observe(root, automerge_state, api, delivery):
     _oid(selected['head'])
     _oid(selected['base'])
     saved = _read(root / 'result.json', missing=True)
+    started = _read(root / 'started.json', missing=True)
     if saved is not None:
+        if (type(started) is not dict or set(started) != set(selected) | {'merge', 'tree'}
+                or any(started[key] != value for key, value in selected.items())):
+            raise ObserverError('local_delivery_started_binding_mismatch')
+        _validate_receipt(saved, _oid(started['merge']), _oid(started['tree']))
         return {'state': 'already_observed', 'receipt': saved}
-    if _read(root / 'started.json', missing=True) is not None:
+    if started is not None:
         raise ObserverError('uncertain_local_delivery_no_redispatch')
     number, head = selected['number'], selected['head']
     if not gz_automerge.valid_state(automerge_state):
@@ -218,17 +239,46 @@ def observe(root, automerge_state, api, delivery):
     merge, tree = _binding(api, selected)
     _save_once(root, 'started.json', {'merge': merge, 'tree': tree, **selected})
     receipt = delivery(root, selected, merge, tree)
-    if (receipt.get('state') != 'local_delivery_observed' or receipt.get('scope') != 'disposable_linux_lab'
-            or (receipt.get('source_commit'), receipt.get('source_tree')) != (merge, tree)
-            or not DIGEST.fullmatch(receipt.get('artifact_sha256', ''))
-            or type(receipt.get('artifact_size')) is not int or receipt['artifact_size'] <= 0
-            or type(receipt.get('target_files')) is not int or receipt['target_files'] <= 0
-            or receipt.get('target_component_status') != 'selected'
-            or any(receipt.get(key) != 'not_run' for key in ('public_release', 'production_target', 'factory_qualification'))
-            or _binding(api, selected) != (merge, tree)):
+    _validate_receipt(receipt, merge, tree)
+    if _binding(api, selected) != (merge, tree):
         raise ObserverError('local_delivery_receipt_mismatch')
     _save_once(root, 'result.json', receipt)
     return receipt
+
+
+def drive(root, read_state, api, merge_one, delivery):
+    """Use the unchanged normal merge gates, pinned to this selected head only."""
+    state = read_state()
+    result = observe(root, state, api, delivery)
+    if result['state'] != 'awaiting_automerge':
+        return result
+    selected = _read(root / 'selected.json')
+    number, head = selected['number'], selected['head']
+    pull = _pull(api, number, head)
+    if pull['base']['sha'] != selected['base']:
+        raise ObserverError('selected_base_changed')
+    if pull.get('state') == 'open':
+        if _tip(api) != selected['base']:
+            raise ObserverError('selected_base_changed')
+    elif state.get(f'__merge_attempt__:{number}') != {'sha': head}:
+        return result
+    elif pull.get('merged') is True:
+        _binding(api, selected)
+    # The existing merger performs the exact Jira, CI, owner and thread checks.
+    # A missing or unsuitable verdict is a normal wait, never a grant here.
+    merge_one(number, head, selected['base'], selected.get('issue'))
+    return observe(root, read_state(), api, delivery)
+
+
+def _merge_one(number, head, base, issue):
+    if _profile() != (issue, base):
+        raise ObserverError('selected_mission_changed')
+    env = dict(os.environ)
+    env[gz_automerge.BASE_REF_ENV] = BRANCH
+    subprocess.run([sys.executable, '-IB', str(Path(__file__).with_name('gz_automerge.py')), '--execute',
+                    '--pr', str(number), '--expected-head', head, '--expected-base-sha', base], env=env, check=True, timeout=180)
+    if _profile() != (issue, base):
+        raise ObserverError('selected_mission_changed')
 
 
 def _sandbox(work, labs, argv, *, network=False, readonly=False):
@@ -251,6 +301,8 @@ def _sandbox(work, labs, argv, *, network=False, readonly=False):
 
 
 def _deliver(root, selected, merge, tree):
+    if _profile() != (selected['issue'], selected['base']):
+        raise ObserverError('selected_mission_changed')
     work, labs = root / 'checkout', root / 'labs'
     work.mkdir(mode=0o700)
     labs.mkdir(mode=0o700)
@@ -289,38 +341,47 @@ def _deliver(root, selected, merge, tree):
     finally:
         os.close(parent)
     receipt['lab_path'] = str(local)
+    if _profile() != (selected['issue'], selected['base']):
+        raise ObserverError('selected_mission_changed')
     return receipt
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
-    parser.add_argument('--run', action='store_true', required=True)
-    parser.parse_args()
+    mode = parser.add_mutually_exclusive_group(required=True)
+    mode.add_argument('--run', action='store_true')
+    mode.add_argument('--drive', action='store_true')
+    args = parser.parse_args()
     issue, base = _profile()
     state_path = gz_automerge.STATE_FILE
     _private_dir(state_path.parent)
-    root = state_path.parent / 'linux-local-delivery'
+    missions = state_path.parent / 'linux-local-delivery'
+    missions.mkdir(mode=0o700, exist_ok=True)
+    _private_dir(missions)
+    root = missions / f'{issue}-{base}'
     root.mkdir(mode=0o700, exist_ok=True)
     _private_dir(root)
     fd = os.open(root / 'observer.lock', os.O_WRONLY | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600)
     try:
         fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        state = _read(state_path, missing=True)
-        if state is None:
-            state = {}
+        def read_state():
+            value = _read(state_path, missing=True)
+            return {} if value is None else value
+        state = read_state()
         api = gz_automerge.gh_api
         selected = _read(root / 'selected.json', missing=True)
         if selected is None:
-            from scripts import getzilla_factory_publish as publisher
+            from scripts import getzilla_factory_publish as publisher, gz_publish
             receipt = auto_arm(root, publisher.journal_for(BRANCH), issue, base, state, api,
-                               lambda meta: publisher.identity(meta, base_ref=BRANCH))
+                               lambda meta: publisher.identity(meta, base_ref=BRANCH), gz_publish.candidate_branch)
             if receipt['state'] != 'armed':
                 print(json.dumps(receipt, sort_keys=True))
                 return
             selected = _read(root / 'selected.json')
         if (selected.get('issue'), selected.get('base')) != (issue, base):
             raise ObserverError('selected_mission_changed')
-        print(json.dumps(observe(root, state, api, _deliver), sort_keys=True))
+        result = drive(root, read_state, api, _merge_one, _deliver) if args.drive else observe(root, state, api, _deliver)
+        print(json.dumps(result, sort_keys=True))
     finally:
         os.close(fd)
 

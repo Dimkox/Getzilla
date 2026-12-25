@@ -56,6 +56,22 @@ class LocalObserverTests(unittest.TestCase):
         self.assertEqual(self.observe()['state'], 'already_observed')
         self.run_delivery.assert_called_once()
 
+    def test_replay_rejects_foreign_receipt_and_missing_started(self):
+        self.arm()
+        self.merged()
+        self.observe()
+        result = self.root / 'result.json'
+        saved = json.loads(result.read_text())
+        changed = dict(saved, source_commit='f' * 40)
+        result.write_text(json.dumps(changed))
+        with self.assertRaises(observer.ObserverError):
+            self.observe()
+        result.write_text(json.dumps(saved))
+        (self.root / 'started.json').unlink()
+        with self.assertRaises(observer.ObserverError):
+            self.observe()
+        self.run_delivery.assert_called_once()
+
     def test_auto_arm_only_exact_selected_publisher_receipt(self):
         publisher = self.root / 'publisher'
         publisher.mkdir(mode=0o700)
@@ -64,16 +80,32 @@ class LocalObserverTests(unittest.TestCase):
         title = f'Factory #1262 task {task} run {run} base {self.base} model example:free'
         self.pull['title'] = title
         self.pull['body'] = title + f'\n\nReview the changes for #1262 at {self.head}.'
-        self.pull['head']['ref'] = f'factory/1262-{run[:8]}'
+        self.pull['head']['ref'] = f'factory/linux-only/1262-{run[:8]}'
         manifest = {'issue': 1262, 'run_id': run, 'task_id': task, 'base': self.base,
                     'head': self.head, 'model': 'example:free', 'base_ref': observer.BRANCH}
         observer._save_once(publisher, run + '.json', {'stage': 'reviewed', 'number': self.pr,
                             'base_ref': observer.BRANCH, 'manifest': manifest})
-        self.assertEqual(observer.auto_arm(self.root, publisher, 1263, self.base, self.state, self.api, lambda _: None)['state'],
+        self.assertEqual(observer.auto_arm(self.root, publisher, 1263, self.base, self.state, self.api, lambda _: None, lambda meta, _: f'factory/linux-only/{meta["issue"]}-{meta["run_id"][:8]}')['state'],
                          'awaiting_publication')
         self.merged()
-        self.assertEqual(observer.auto_arm(self.root, publisher, 1262, self.base, self.state, self.api, lambda _: None)['state'], 'armed')
+        self.assertEqual(observer.auto_arm(self.root, publisher, 1262, self.base, self.state, self.api, lambda _: None, lambda meta, _: f'factory/linux-only/{meta["issue"]}-{meta["run_id"][:8]}')['state'], 'armed')
         self.assertEqual(self.observe()['state'], 'local_delivery_observed')
+        self.run_delivery.assert_called_once()
+
+    def test_drive_waits_then_uses_exact_existing_automerge_result(self):
+        self.arm()
+        merger = Mock()
+        state = lambda: self.state
+        self.assertEqual(observer.drive(self.root, state, self.api, merger, self.run_delivery)['state'],
+                         'awaiting_automerge')
+        merger.assert_called_once_with(self.pr, self.head, self.base, None)
+        self.run_delivery.assert_not_called()
+        merger.side_effect = lambda *_: self.merged()
+        self.assertEqual(observer.drive(self.root, state, self.api, merger, self.run_delivery)['state'],
+                         'local_delivery_observed')
+        self.assertEqual(observer.drive(self.root, state, self.api, merger, self.run_delivery)['state'],
+                         'already_observed')
+        self.assertEqual(merger.call_count, 2)
         self.run_delivery.assert_called_once()
 
     def test_historical_and_stale_or_unknown_merge_never_deliver(self):
