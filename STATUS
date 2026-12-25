@@ -2105,3 +2105,5 @@
 2026-12-25T07:00:00Z verify 0 PR#1222 bce68406 Linux Windows green; deploy first Jira266/13406
 2026-12-25T07:34:10Z deploy 0 8c82f8410fc53e690c496102909de22250908ead HTTP200 schema35 #1226 #1229 Jira258/13414
 2026-12-25T07:46:48Z intake 0 #1230 submitted1 rejected0 skipped17 exact leased; timer active
+2026-12-25T07:48:31Z factory 1 #1230 checks_failed RED unexpectedly passes; Jira258/13419
+2026-12-25T07:55:00Z approve 0 PR#1222 bce68406 exact App+CI Jira265/13420 258/13421
