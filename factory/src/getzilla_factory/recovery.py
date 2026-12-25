@@ -346,6 +346,7 @@ class ExecutionRecovery:
                 )
             except Exception:
                 cleanup_failed += 1
+                terminalize_failed += 1
         if not fresh_blocked and page_consumed and not page.exhausted:
             if page.scanned_through is None or safe_cursor != page.scanned_through:
                 raise ValueError("invalid_recovery_page_watermark")
