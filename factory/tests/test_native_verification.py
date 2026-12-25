@@ -83,6 +83,21 @@ class NativeHoldoutTests(unittest.TestCase):
 
 
 
+    def test_typed_observation_rejects_candidate_tuple_alias(self):
+        base = self.commit("def answer(record):\n    return 42\n")
+        head = self.commit("def answer(record):\n"
+                           "    record['dates']=({'$utc':record['dates'][0].isoformat()},)\n"
+                           "    return 42\n")
+        facts = self.result.to_dict(include_digest=False)
+        facts["exact_head_sha"] = head
+        self.result = WorkspaceResultV1.from_facts(facts)
+        self.git("update-ref", result_ref(self.result.task_id, self.result.run_id), head)
+        arguments = '[{"dates":[{"$utc":"2026-12-25T00:00:00+00:00"}]}]'
+        probe = NativeBehaviorProbe("typed_tuple_alias", "answer", "answer", arguments, "42",
+                                    arguments, utc_datetime_args=True)
+        result = execute_native_probe(self.repo, self.scratch, self.result, base, probe)
+        self.assertFalse(result.passed)
+
     def test_broken_behavior_cannot_pass_even_with_green_baseline(self):
         probe = NativeBehaviorProbe("independent_expected_43", "answer", "answer", "[]", "43")
         outcome = execute_native_probe(self.repo, self.scratch, self.result, self.base, probe)

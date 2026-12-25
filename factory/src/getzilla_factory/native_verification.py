@@ -147,13 +147,15 @@ def observe():
     def encode_dates(value):
         if type(value) is date_type:
             return {"$utc": value.isoformat()}
-        if isinstance(value, dict):
-            if "$utc" in value:
-                raise ValueError("reserved UTC tag introduced by candidate")
+        if type(value) is dict:
+            if "$utc" in value or any(type(k) is not str for k in value):
+                raise ValueError("invalid candidate UTC observation mapping")
             return {k: encode_dates(v) for k,v in value.items()}
-        if isinstance(value, list):
+        if type(value) is list:
             return [encode_dates(v) for v in value]
-        return value
+        if value is None or type(value) in (str, bool, int, float):
+            return value
+        raise ValueError("unsupported candidate UTC observation type")
     if utc_codec:
         arguments = decode(arguments)
     sys.path.insert(0, os.getcwd())
