@@ -11,7 +11,8 @@ from pathlib import Path
 from threading import Event
 
 from getzilla_factory.github_intake import GitHubIssuePoller, GitHubPollResult, GitHubIssueRejection
-from getzilla_factory.github_intake_context import HEADS_URL, REPOSITORY, RepositoryIntakeContextSource
+from getzilla_factory.github_intake_context import HEADS_URL, LINUX_HEADS_URL, REPOSITORY, RepositoryIntakeContextSource
+from getzilla_factory import packet_scope
 from getzilla_factory.github_intake_preparer import run_installed
 from getzilla_factory.github_transport import GitHubRateLimited, PublicGitHubTransport, read_public
 
@@ -46,6 +47,12 @@ def read_main(url):
     if url != HEADS_URL:
         raise ValueError("unexpected GitHub reference")
     return read_public("/repos/Dimkox/Getzilla/git/ref/heads/main")
+
+
+def read_linux(url):
+    if url != LINUX_HEADS_URL:
+        raise ValueError("unexpected GitHub reference")
+    return read_public("/repos/Dimkox/Getzilla/git/ref/heads/l5/linux-only-20261225")
 
 
 def utcnow():
@@ -87,7 +94,7 @@ def schedule_guard(policy):
     invocation = facts["InvocationID"]
     if (facts["ActiveState"] != "active" or facts["SubState"] != "running" or int(facts["MainPID"]) <= 0
             or facts["NeedDaemonReload"] != "no" or not re.fullmatch("[a-f0-9]{32}", invocation)
-            or facts["StatusText"] != f"Factory packet v2 {base} {invocation}"
+            or facts["StatusText"] != packet_scope.worker_status(base, invocation, base_ref=packet_scope.configured_base_ref())
             or selector not in facts["DropInPaths"].split() or start <= 0
             or time.monotonic() - start / 1_000_000 <= 600):
         raise ValueError("stable packet worker required")
@@ -174,7 +181,8 @@ def operator_retry(action):
     import pwd
     import socket
     import struct
-    if os.geteuid() != 994 or pwd.getpwuid(994).pw_name != "getzilla-factory":
+    if (packet_scope.configured_base_ref() != "main" or os.geteuid() != 994
+            or pwd.getpwuid(994).pw_name != "getzilla-factory"):
         raise ValueError("unexpected retry account")
     if action == "--failed-packet-base":
         print(failed_packet_base())
@@ -217,7 +225,7 @@ def check_ledger(db, source, base, policy):
     from getzilla_factory import packet_scope
     from getzilla_factory.contracts import canonical_digest
 
-    for issue, context in packet_scope.admissions(db):
+    for issue, context in packet_scope.admissions(db, base_ref=source.base_ref):
         if context["exact_base_sha"] != base:
             continue
         local = source._local_context(issue, base)
@@ -252,18 +260,24 @@ def schedule_refused(stage):
 
 def scheduled(*, check=False):
     from getzilla_factory.contracts import HEX40
-    from getzilla_factory.intake_clone import STATE, sync_uid
+    from getzilla_factory.intake_clone import state_for, sync_uid
     from getzilla.governance import governance_digests, load_governance
     stage = "settings_rejected"
     try:
         allowed = {"FACTORY_INTAKE_OWNER_UID", "FACTORY_INTAKE_LEDGER", "FACTORY_PACKET_BASE",
-                   "FACTORY_ACTORS_FILE", "FACTORY_SOCKET_PATH", "FACTORY_DATABASE_URL"}
+                   "FACTORY_ACTORS_FILE", "FACTORY_SOCKET_PATH", "FACTORY_DATABASE_URL", "FACTORY_PACKET_BASE_REF"}
         if any(key.startswith("FACTORY_") and key not in allowed for key in os.environ):
             raise ValueError("unexpected Factory setting")
+        base_ref = packet_scope.configured_base_ref()
         stage = "ledger_unavailable"
-        with scan_lock(Path(os.environ["FACTORY_INTAKE_LEDGER"])) as db:
+        ledger = Path(os.environ.get("FACTORY_INTAKE_LEDGER", str(packet_scope.ledger_for(base_ref))))
+        from getzilla_factory.github_intake_context import LINUX_ONLY_BRANCH
+        if ((base_ref != "main" and ledger != packet_scope.ledger_for(base_ref))
+                or (base_ref == "main" and ledger == packet_scope.ledger_for(LINUX_ONLY_BRANCH))):
+            raise ValueError("wrong branch ledger")
+        with scan_lock(ledger) as db:
             stage = "checkout_unavailable"
-            with locked_clone(STATE) as checkout:
+            with locked_clone(state_for(base_ref)) as checkout:
                 stage = "base_invalid"
                 base = os.environ["FACTORY_PACKET_BASE"]
                 if not HEX40.fullmatch(base):
@@ -282,8 +296,9 @@ def scheduled(*, check=False):
                 stage = "actors_unavailable"
                 actors = scheduled_actors()
                 stage = "context_unavailable"
-                source = RepositoryIntakeContextSource(checkout, owner_uid=owner, fetch=read_main,
-                                                       read_git=read_git, trusted=trusted, clock=utcnow)
+                source = RepositoryIntakeContextSource(checkout, owner_uid=owner,
+                                                       fetch=read_main if base_ref == "main" else read_linux,
+                                                       read_git=read_git, trusted=trusted, clock=utcnow, base_ref=base_ref)
                 stage = "governance_unavailable"
                 policy = governance_digests(load_governance(release / "repository"))["governance_digest"]
                 stage = "main_changed"
@@ -328,16 +343,21 @@ def main(*, clock=utcnow, scheduled=False, policy=None, source=None, actors=None
         stop.set()
 
     try:
+        base_ref = packet_scope.configured_base_ref()
+        if base_ref != "main" and not scheduled:
+            raise ValueError("branch intake requires scheduled custody")
         if scheduled:
             worker = schedule_guard(policy)
-        with GitHubIssuePoller(REPOSITORY, admission_state=Path(os.environ["FACTORY_INTAKE_LEDGER"]),
-                               transport=PublicGitHubTransport(), packet_only=scheduled) as poller:
+        ledger = Path(os.environ.get("FACTORY_INTAKE_LEDGER", str(packet_scope.ledger_for(base_ref)))) if scheduled else Path(
+            os.environ["FACTORY_INTAKE_LEDGER"])
+        with GitHubIssuePoller(REPOSITORY, admission_state=ledger,
+                               transport=PublicGitHubTransport(), packet_only=scheduled, base_ref=base_ref) as poller:
             source = source or RepositoryIntakeContextSource(
                 Path(os.environ["FACTORY_INTAKE_CHECKOUT"]), owner_uid=int(os.environ["FACTORY_INTAKE_OWNER_UID"]),
-                fetch=read_main, read_git=read_git, trusted=trusted, clock=clock,
+                fetch=read_main if base_ref == "main" else read_linux, read_git=read_git, trusted=trusted,
+                clock=clock, base_ref=base_ref,
             )
             if scheduled:
-                from getzilla_factory import packet_scope
                 from getzilla_factory.github_intake import IssueRejected
                 from getzilla_factory.github_intake_context import _checkout
 
@@ -346,7 +366,7 @@ def main(*, clock=utcnow, scheduled=False, policy=None, source=None, actors=None
                 def validate(intake, issue):
                     base = os.environ["FACTORY_PACKET_BASE"]
                     fields = dict(intake.to_dict(), exact_head_sha=intake.governance.exact_head_sha)
-                    if (any(fields.get(key) != value for key, value in packet_scope.expected(base, issue).items())
+                    if (any(fields.get(key) != value for key, value in packet_scope.expected(base, issue, base_ref=base_ref).items())
                             or intake.policy_digest != policy or intake.governance.exact_base_sha != base
                             or source.verified_base(REPOSITORY) != base):
                         raise IssueRejected("stale packet")

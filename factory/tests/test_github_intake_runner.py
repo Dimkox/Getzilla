@@ -71,7 +71,7 @@ class FactoryIntakeRunnerTests(unittest.TestCase):
             response.status = 200
             response.length = 0
             response.getheader.return_value = "identity"
-            if path.endswith("/main"):
+            if path in (github_reader._MAIN, github_reader._LINUX):
                 response.read.return_value = self.reply()
                 response.status = self.status
                 response.getheader.return_value = self.encoding

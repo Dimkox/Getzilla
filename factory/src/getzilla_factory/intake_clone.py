@@ -9,7 +9,8 @@ import sys
 import tempfile
 
 from .contracts import HEX40
-from .github_intake_context import main_sha, checked_base_ref, LINUX_ONLY_BRANCH
+from .github_intake_context import branch_sha, checked_base_ref, LINUX_ONLY_BRANCH
+from .packet_scope import configured_base_ref
 from .github_transport import read_public
 
 STATE = Path("/var/lib/getzilla-intake-sync")
@@ -19,6 +20,10 @@ _CONFIG = ('[core]\n\trepositoryformatversion = 0\n\tfilemode = true\n\tbare = f
 # The stage that refused the checkout. stderr gets one code of this closed list and never data.
 CHECKOUT_STAGES = frozenset({"state_rejected", "state_invalid", "busy", "release_mismatch", "main_changed",
                              "clone_unavailable"})
+
+
+def state_for(base_ref):
+    return STATE if checked_base_ref(base_ref) == "main" else STATE.with_name("getzilla-intake-sync-linux-only-20261225")
 
 
 def sync_uid():
@@ -132,11 +137,15 @@ def prepare(state, base, *, base_ref="main"):
 def main():
     stage = "state_rejected"
     try:
-        if os.geteuid() != sync_uid() or os.environ.get("STATE_DIRECTORY") != str(STATE):
+        base_ref = configured_base_ref()
+        state = state_for(base_ref)
+        directories = os.environ.get("STATE_DIRECTORY")
+        dual = str(STATE) + ":" + str(state_for(LINUX_ONLY_BRANCH))
+        if os.geteuid() != sync_uid() or directories not in (str(state), dual):
             raise ValueError("unexpected state directory")
         stage = "state_invalid"
-        check_state(STATE)
-        fd = os.open(STATE, os.O_DIRECTORY | os.O_NOFOLLOW)
+        check_state(state)
+        fd = os.open(state, os.O_DIRECTORY | os.O_NOFOLLOW)
         try:
             stage = "busy"
             fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -146,10 +155,14 @@ def main():
             if release.name != sha:
                 raise ValueError("release differs from its stamp")
             stage = "main_changed"
-            if main_sha(read_public("/repos/Dimkox/Getzilla/git/ref/heads/main")) != sha:
+            if branch_sha(read_public("/repos/Dimkox/Getzilla/git/ref/heads/" + base_ref),
+                          base_ref=base_ref) != sha:
                 raise ValueError("release differs from public main")
             stage = "clone_unavailable"
-            prepare(STATE, sha)
+            if base_ref == "main":
+                prepare(state, sha)
+            else:
+                prepare(state, sha, base_ref=base_ref)
         finally:
             os.close(fd)
     except Exception:

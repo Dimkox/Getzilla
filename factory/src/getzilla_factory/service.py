@@ -707,7 +707,8 @@ class FactoryService:
             selected_data = selected.to_dict()
             if packet_writer:
                 context = self.workflow_context(grant, actor=actor)
-                issue = packet_scope.bind(material, workflow_candidate, grant, context)
+                issue = packet_scope.bind(material, workflow_candidate, grant, context,
+                                          base_ref=self.store.workflow_boundary.base_ref)
                 selected_data["capability_policy"]["allowed_paths"] = sorted(issue.plan.files)
                 selected_data["prompt_template_digest"] = hashlib.sha256(packet_scope.prompt(issue).encode()).hexdigest()
             elif native_writer:

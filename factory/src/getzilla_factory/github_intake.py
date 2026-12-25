@@ -280,10 +280,17 @@ class GitHubIssuePoller:
 
     def __init__(
         self, repository: str, token: str | None = None, *,
-        admission_state: Path, transport, packet_only=False,
+        admission_state: Path, transport, packet_only=False, base_ref="main",
     ):
         if not _REPOSITORY.fullmatch(repository) or repository.rsplit("/", 1)[1] in {".", ".."}:
             raise ValueError("invalid GitHub repository")
+        from .github_intake_context import checked_base_ref, LINUX_ONLY_BRANCH
+        from .packet_scope import ledger_for
+        self.base_ref = checked_base_ref(base_ref)
+        if ((base_ref != "main" and (not packet_only or repository.lower() != "dimkox/getzilla"
+                                     or admission_state != ledger_for(base_ref)))
+                or (base_ref == "main" and admission_state == ledger_for(LINUX_ONLY_BRANCH))):
+            raise ValueError("unexpected branch admission ledger")
         self._repository = repository.lower()
         self.packet_only = packet_only
         self.packet_base = None
@@ -353,7 +360,7 @@ class GitHubIssuePoller:
             if (not isinstance(saved, dict) or type(saved.get("packet_version")) is not int
                     or saved["packet_version"] != 2):
                 return False
-            return historical_pin(saved, projection, self.packet_base)
+            return historical_pin(saved, projection, self.packet_base, base_ref=self.base_ref)
         except (OSError, sqlite3.Error, ValueError, TypeError, KeyError, RecursionError):
             # Missing/legacy/corrupt pins retain the original checked path.
             return False
@@ -376,7 +383,7 @@ class GitHubIssuePoller:
                     if self.packet_only:
                         from .packet_scope import historical_pin
                         try:
-                            if historical_pin(saved, projection, self.packet_base):
+                            if historical_pin(saved, projection, self.packet_base, base_ref=self.base_ref):
                                 return None
                         except (ValueError, KeyError, TypeError) as exc:
                             raise IssueRejected("invalid historical packet") from exc
@@ -503,10 +510,11 @@ class GitHubIssuePoller:
                     raise IssueRejected("factory label changed during scan")
 
                 def build_intake(context):
+                    from .packet_scope import source_id
                     payload = dict(complete_context(context) if complete_context else prepare(projection))
                     payload.update(
                         source_type="github_issue_projection",
-                        source_id=f"{projection.repository}/issues/{projection.number}",
+                        source_id=source_id(projection, base_ref=self.base_ref),
                         source_digest=projection.source_digest,
                         acceptance_ids=sorted(set(projection.plan.acceptance)),
                     )
@@ -516,7 +524,7 @@ class GitHubIssuePoller:
                     if self.packet_only:
                         from .packet_scope import check_admission_size
                         try:
-                            check_admission_size(projection, intake)
+                            check_admission_size(projection, intake, base_ref=self.base_ref)
                         except ValueError as exc:
                             raise IssueRejected("unsupported packet scope") from exc
                     return intake

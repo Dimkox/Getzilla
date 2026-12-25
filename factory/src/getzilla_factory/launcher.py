@@ -790,7 +790,7 @@ class LocalWriterDispatch:
                 writer = self.writer_port(writer_profile, self.confine)
                 prompt = native_prompt if native_prompt is not None else self.profile.prompt
                 if packet.provider.adapter_id == packet_client.CLIENT:
-                    prompt = packet_scope.prompt(packet_scope.verify_packet(packet))
+                    prompt = packet_scope.prompt(packet_scope.verify_packet(packet, base_ref=packet_scope.configured_base_ref()))
                 parent_starts: tuple[str, ...] = ()
                 if parents and native_prompt is not None:
                     try:
@@ -1058,14 +1058,14 @@ def _packet_boundary(settings, profile):
     from .store import PostgresFactoryStore
 
     if profile.selection.provider.adapter_id != packet_client.CLIENT:
-        if os.environ.get("FACTORY_PACKET_BASE"):
+        if os.environ.get("FACTORY_PACKET_BASE") or packet_scope.configured_base_ref() != "main":
             raise ValueError("packet_profile_required")
         return None
     if (settings.worker_id != "claw-worker" or settings.worker_repository != "Dimkox/Getzilla"
             or os.environ.get("FACTORY_WORKFLOW_ROOT_TASK")):
         raise ValueError("packet_worker_configuration")
     return packet_scope.lab_boundary(os.environ.get("FACTORY_PACKET_BASE"), PostgresFactoryStore._verify_m0_authority,
-                                     settings.actors_file)
+                                     settings.actors_file, base_ref=packet_scope.configured_base_ref())
 
 
 def _worker_store(settings, profile, workflow_root):

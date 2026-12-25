@@ -215,7 +215,9 @@ def run_worker_foreground(process: WorkerProcess) -> int:
         base = os.environ.get("FACTORY_PACKET_BASE", "")
         invocation = os.environ.get("INVOCATION_ID", "")
         release = _RELEASES / base
+        base_ref = packet_scope.configured_base_ref()
         if (type(process.worker.service.store.workflow_boundary) is not packet_scope.PacketBoundary
+                or process.worker.service.store.workflow_boundary.base_ref != base_ref
                 or not re.fullmatch("[a-f0-9]{40}", base) or not re.fullmatch("[a-f0-9]{32}", invocation)
                 or release.resolve() != release or not _WORKER_PATH.is_relative_to(release / "venv")
                 or (release / "RELEASE_SHA").read_text(encoding="ascii").strip() != base):
@@ -223,7 +225,7 @@ def run_worker_foreground(process: WorkerProcess) -> int:
         with socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM) as notify:
             notify.settimeout(2)
             endpoint = "\0" + address[1:] if address.startswith("@") else address
-            notify.sendto(f"STATUS=Factory packet v2 {base} {invocation}".encode(), endpoint)
+            notify.sendto(("STATUS=" + packet_scope.worker_status(base, invocation, base_ref=base_ref)).encode(), endpoint)
     stop_event = Event()
 
     def request_stop(_signum, _frame):

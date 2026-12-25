@@ -69,7 +69,7 @@ def read_public(path: str) -> bytes:
         raw = subprocess.run(argv, env={}, cwd="/", close_fds=True, stdin=subprocess.DEVNULL,
                              stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, check=True, timeout=15).stdout
         metadata, body = decode_wire(raw)
-        limit = 65536 if path == github_reader._MAIN else _MAX_PAGE_BYTES
+        limit = 65536 if path in (github_reader._MAIN, github_reader._LINUX) else _MAX_PAGE_BYTES
         if len(body) > limit:
             raise ValueError("invalid GitHub reader response size")
     except (OSError, subprocess.SubprocessError, ValueError, RecursionError):
