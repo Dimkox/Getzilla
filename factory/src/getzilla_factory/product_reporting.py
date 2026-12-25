@@ -18,6 +18,14 @@ def _utc(value):
         return None
 
 
+def _valid_lifecycle_pair(phase, health) -> bool:
+    """Only pairs emitted by the product lifecycle are an observed state."""
+    return (phase, health) in (
+        ("received", "unavailable"), ("observing", "unavailable"),
+        ("observing", "healthy"), ("observing", "degraded"), ("ready", "healthy"),
+    )
+
+
 def project_root_phase_timing(created_at, as_of, timeline) -> dict:
     """Summarize elapsed journal phases for one root, without a mission clock."""
     timing = dict(scope="root_lifecycle", phase_duration_micros=None,
@@ -43,8 +51,7 @@ def project_root_phase_timing(created_at, as_of, timeline) -> dict:
         recorded_at, next_phase, health = row
         instant = _utc(recorded_at)
         if (instant is None or not previous <= instant <= cutoff
-                or next_phase not in durations
-                or health not in ("unavailable", "healthy", "degraded")):
+                or not _valid_lifecycle_pair(next_phase, health)):
             return timing
         durations[phase] += (instant - previous) // micros
         if health == "degraded" and recovery_started is None:
@@ -169,9 +176,7 @@ def project_product_report(
 
     phase = lifecycle["phase"]
     health = lifecycle["operational_health"]
-    if phase not in ("received", "observing", "ready") or health not in (
-        "unavailable", "healthy", "degraded",
-    ):
+    if not _valid_lifecycle_pair(phase, health):
         raise ValueError("invalid product lifecycle projection")
     accepted_before = lifecycle["last_accepted_release"] is not None
     currently_working = accepted_before and phase == "ready" and health == "healthy"
