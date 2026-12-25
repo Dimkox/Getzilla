@@ -582,6 +582,19 @@ class VerificationRunnerPostgresTests(unittest.TestCase):
             self.assertEqual(observed.requirement_count, 4)
             self.assertFalse(observed.source_records_qualified)
             holdout.match_original_source_records(observed.document, source)
+            self.assertTrue(hasattr(holdout, "read_native_holdout_source"))
+            qualified = holdout.read_native_holdout_source(fixture.service, result, None, None,
+                actor=fixture.coordinator_actor, enabled=True)
+            self.assertTrue(qualified.source_records_qualified)
+            self.assertEqual(qualified.exact_head_sha, observed.exact_head_sha)
+            self.assertEqual(qualified.requirement_count, 4)
+            self.assertEqual(qualified.document.document_digest, observed.document.document_digest)
+            changed_source = dict(original, bindings=[dict(original["bindings"][0], source_digest="f" * 64)]
+                                  + original["bindings"][1:])
+            with patch.object(holdout, "read_pinned_native_holdout", return_value=read_document(changed_source)):
+                with self.assertRaisesRegex(ContractError, "native_holdout_source_mismatch"):
+                    holdout.read_native_holdout_source(fixture.service, result, None, None,
+                        actor=fixture.coordinator_actor, enabled=True)
             # Same real persisted result; changed intent or omitted original key fails.
             for changed, expected in ((dict(original, intent_digest="f" * 64), "native_holdout_identity_mismatch"),
                     (dict(original, bindings=original["bindings"][:-1]), "native_holdout_source_mismatch")):
