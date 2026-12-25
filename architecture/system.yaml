@@ -3874,6 +3874,7 @@
         "factory/src/getzilla_factory/github_intake.py",
         "scripts/getzilla_factory_intake.py",
         "scripts/getzilla_factory_publish.py",
+        "factory/src/getzilla_factory/publish_inventory.py",
         "factory/src/getzilla_factory/m0_actions.py",
         "factory/src/getzilla_factory/github_intake_preparer.py",
         "factory/src/getzilla_factory/github_intake_context.py"
