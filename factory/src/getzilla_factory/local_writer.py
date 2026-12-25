@@ -23,6 +23,7 @@ from typing import TYPE_CHECKING
 from ._payload_engine import PayloadError, redact
 from .contracts import canonical_digest
 from .execution_contracts import TaskPacketV1, native_red_command, native_unittest_command
+from .native_client import REFUSAL_CODES as NATIVE_REFUSAL_CODES
 from .packet_client import CLIENT as PACKET_CLIENT, REFUSAL_CODES
 from .workspace import WorkspaceSnapshotV1
 
@@ -54,6 +55,9 @@ MAX_CHECK_TAIL_BYTES = 8192
 MAX_FAILURE_DETAIL_BYTES = 2000
 _PACKET_REFUSALS = {hashlib.sha256((code + '\n').encode()).hexdigest(): code
                     for code in REFUSAL_CODES if re.fullmatch(r'(?:[a-z_]{1,64}|response_http_[2-5][0-9]{2})', code)}
+_NATIVE_REFUSALS = {hashlib.sha256((code + '\n').encode()).hexdigest(): code
+                    for code in NATIVE_REFUSAL_CODES
+                    if re.fullmatch(r'(?:[a-z_]{1,64}|response_http_[2-5][0-9]{2})', code)}
 _POSTGRES_URI = re.compile(r"(?i)\bpostgres(?:ql)?://[^\s'\"<>]+")
 _PATH_CANDIDATE = re.compile(r"/[^\s'\"<>]{1,1024}")
 _SENSITIVE_PATH = re.compile(
@@ -407,7 +411,8 @@ class LocalWriter:
         if writer.get('status') == 'timeout':
             return 'packet_process_timeout'
         if writer.get('status') == 'completed' and writer.get('returncode') == 1:
-            return _PACKET_REFUSALS.get(writer.get('log_sha256'), 'packet_process_failed')
+            refusals = _NATIVE_REFUSALS if self.native_regression else _PACKET_REFUSALS
+            return refusals.get(writer.get('log_sha256'), 'packet_process_failed')
         return 'packet_process_failed'
 
     def run(self, packet: TaskPacketV1, prompt: str, stop: WriterStop | None = None,
