@@ -5,16 +5,15 @@ import hashlib
 import os
 from pathlib import Path, PurePosixPath
 import re
-import selectors
 import shutil
 import stat
-import subprocess
 import tempfile
 import time
 from typing import Callable, Literal, Mapping, Protocol
 
 from .contracts import canonical_digest
 from .protocol import MAX_DURABLE_PATH_BYTES, contains_structural_secret
+from .workspace_git_runtime import run_workspace_git
 
 
 _CREDENTIAL_NAME = re.compile(r"(?i)(?:key|token|secret|password|credential|trust_ci|openai|github|grok)")
@@ -660,38 +659,8 @@ class TrustedGitBroker:
         budget: int = MAX_DIFF_BYTES,
         environment: dict[str, str] | None = None,
     ) -> bytes | None:
-        if deadline <= time.monotonic():
-            return None
-        try:
-            with subprocess.Popen(
-                ["git", "--no-optional-locks", "-C", str(root), *arguments],
-                stdout=subprocess.PIPE,
-                stderr=subprocess.DEVNULL,
-                env=_GIT_ENVIRONMENT if environment is None else environment,
-            ) as process:
-                try:
-                    output = bytearray()
-                    with selectors.DefaultSelector() as selector:
-                        selector.register(process.stdout, selectors.EVENT_READ)
-                        while True:
-                            remaining = deadline - time.monotonic()
-                            if remaining <= 0 or not selector.select(remaining):
-                                return None
-                            chunk = os.read(process.stdout.fileno(), min(65536, budget + 1 - len(output)))
-                            if not chunk:
-                                break
-                            output.extend(chunk)
-                            if len(output) > budget:
-                                return None
-                    remaining = deadline - time.monotonic()
-                    if remaining <= 0 or process.wait(timeout=remaining) != 0:
-                        return None
-                    return bytes(output)
-                finally:
-                    if process.poll() is None:
-                        process.kill()
-        except (OSError, subprocess.TimeoutExpired):
-            return None
+        return run_workspace_git(root, arguments, deadline, budget,
+                                 _GIT_ENVIRONMENT if environment is None else environment)
 
     @staticmethod
     def _copy_regular(origin: Path, target: Path, deadline: float, budget: int) -> int | None:
@@ -789,8 +758,26 @@ class TrustedGitBroker:
         environment: dict[str, str],
         deadline: float,
     ) -> WorkspaceSnapshotV1 | WorkspaceSnapshotUnavailable:
+        # The worker index is evidence of staged differences, not evidence that
+        # the working-tree bytes are clean. Its stat cache and flags can be set
+        # by an untrusted filter. First compare its staged content to HEAD.
+        staged = self._git(
+            workspace_root, ("diff", "--cached", "--ita-visible-in-index", "--no-ext-diff", "--no-textconv", "--name-only", "-z", head),
+            deadline, budget=MAX_PATH_BYTES, environment=environment,
+        )
+        if staged is None:
+            return WorkspaceSnapshotUnavailable(reason="snapshot_git_unavailable")
+        if staged:
+            return WorkspaceSnapshotUnavailable(reason="snapshot_dirty_workspace")
+        # Rebuild a second index from the exact committed tree, under the
+        # broker-owned private directory. No worktree write or filter executes
+        # during read-tree; worker stat and assume-unchanged flags cannot carry over.
+        clean_environment = dict(environment, GIT_INDEX_FILE=str(Path(environment["GIT_DIR"]) / "head-index"))
+        if self._git(workspace_root, ("read-tree", head), deadline, environment=clean_environment) is None:
+            return WorkspaceSnapshotUnavailable(reason="snapshot_git_unavailable")
         status = self._git(
-            workspace_root, ("status", "--porcelain=v1", "--untracked=normal"), deadline, environment=environment
+            workspace_root, ("status", "--porcelain=v1", "--untracked=normal"),
+            deadline, environment=clean_environment,
         )
         if status is None:
             return WorkspaceSnapshotUnavailable(reason="snapshot_git_unavailable")
