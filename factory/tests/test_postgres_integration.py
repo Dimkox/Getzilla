@@ -1746,6 +1746,11 @@ class PostgresFactoryTests(unittest.TestCase):
         self.assertEqual(sum(isinstance(item, ResultAdmission) for item in competing_results), 1)
         self.assertEqual(sum(isinstance(item, StoreError) for item in competing_results), 1)
 
+    def test_retained_native_decision_and_accepted_root_are_required_for_source_only_binding(self):
+        from factory.tests.test_claw_target_binding import _NativeTargetBindingFixture
+
+        _NativeTargetBindingFixture.exercise(self)
+
     def test_result_dispatch_is_fenced_restart_safe_and_never_blindly_reposts_unknown(self):
         import psycopg
         from getzilla_factory.result_broker import ResultBroker
