@@ -2210,3 +2210,4 @@
 2026-12-25T16:31:00Z cancel 1 #1238 no actor task:cancel; recovery scheduled Jira258/13604
 2026-12-25T16:40:00Z stage 0 PR#1246 cancel role RED1 GREEN68 FIT PASS Jira258/13606
 2026-12-25T16:40:00Z review 0 PR#1246 6a8ccf6da4e8631a5fcb69d30fe6ef78e03cb47d
+2026-12-25T16:43:00Z intake 0 #1238 old root dead; retry4 controller running Jira258/13608
