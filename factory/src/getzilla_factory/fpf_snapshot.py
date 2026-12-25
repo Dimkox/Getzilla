@@ -258,20 +258,37 @@ class ContextBudget:
         payloads: Iterable[bytes],
         mandatory: bool,
     ) -> BudgetUsage:
-        framed = self._payloads(payloads)
-        payload_bytes = sum(len(item) for item in framed)
-        payload_digest = self.payload_digest(framed)
         code = "mandatory_context_budget" if mandatory else "optional_context_budget"
-        if self.reads >= self.max_reads or payload_bytes > self.max_payload_bytes:
+        if self.reads >= self.max_reads:
             _block(code)
+        hasher = hashlib.sha256()
+        payload_bytes = 0
+        parts = []
+        for item in payloads:
+            if not isinstance(item, bytes):
+                raise ContractError("invalid_payload")
+            hasher.update(len(item).to_bytes(8, "big"))
+            hasher.update(item)
+            parts.append(item)
+            payload_bytes += len(item)
+            if payload_bytes > self.max_payload_bytes:
+                _block(code)
+            total = (
+                payload_bytes
+                + self.response_reserve_tokens
+                + self.technical_reserve_tokens
+            )
+            if total > self.model_window_tokens:
+                _block(code)
+        if not parts:
+            raise ContractError("invalid_payload")
+        payload_digest = hasher.hexdigest()
         payload_tokens = payload_bytes
+        total = payload_tokens + self.response_reserve_tokens + self.technical_reserve_tokens
         tokenizer_id = "conservative-bytes-upper-bound"
         method = "utf8-byte-upper-bound"
         method_version = "1"
         status = "estimated"
-        total = payload_tokens + self.response_reserve_tokens + self.technical_reserve_tokens
-        if total > self.model_window_tokens:
-            _block(code)
         self.reads += 1
         return BudgetUsage(
             status, payload_tokens, total, payload_bytes, payload_digest,
