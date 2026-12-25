@@ -47,6 +47,18 @@ _SECRET_SUFFIXES = {".pem", ".key", ".p12", ".pfx", ".env"}
 _FREE_MODEL = re.compile(r"[a-z0-9][a-z0-9._-]*/[a-z0-9][a-z0-9._-]*:free")
 
 
+# The standalone client emits only these fixed codes. The writer uses the same
+# allowlist to decode a hash of stderr, never the model response or raw log.
+REFUSAL_CODES = frozenset(f"response_http_{code}" for code in range(201, 600)) | frozenset({
+    "scope_mismatch", "path_forbidden", "model_not_free", "file_unavailable",
+    "input_too_large", "proxy_unavailable", "response_timeout", "response_transport_failed",
+    "response_invalid", "answer_invalid", "answer_scope_mismatch", "edit_target_invalid",
+    "non_unique_edit", "overlapping_edits", "output_too_large", "answer_unchanged",
+    "model_id_mismatch", "response_not_free", "response_unavailable", "answer_incomplete",
+    "write_failed", "client_failed",
+})
+
+
 class Refusal(ValueError):
     """A fixed reason. The client prints this code and never the text of the model."""
 
@@ -329,7 +341,7 @@ def main():
         code = str(exc)
     except Exception:
         code = "client_failed"
-    print(code, file=sys.stderr)
+    print(code if code in REFUSAL_CODES else "client_failed", file=sys.stderr)
     return 1
 
 

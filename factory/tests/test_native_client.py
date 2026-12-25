@@ -70,6 +70,46 @@ class NativeClientCase(unittest.TestCase):
 
 
 class NativeClientTests(NativeClientCase):
+    def test_native_closed_refusals_are_recovered_from_hash_only(self):
+        import hashlib
+        from types import SimpleNamespace
+        from getzilla_factory.local_writer import LocalWriter
+
+        native_only = {
+            "answer_incomplete", "answer_invalid", "answer_scope_mismatch",
+            "answer_unchanged", "client_failed", "file_unavailable", "input_too_large",
+            "model_not_free", "overlapping_edits", "path_forbidden", "response_not_free",
+            "response_unavailable", "write_failed",
+        }
+        writer = object.__new__(LocalWriter)
+        writer.confine = SimpleNamespace(packet_only=True)
+        writer.native_regression = True
+        shared = {"scope_mismatch", "proxy_unavailable", "response_timeout", "response_transport_failed",
+                  "response_invalid", "edit_target_invalid", "non_unique_edit", "output_too_large",
+                  "model_id_mismatch"}
+        codes = native_only | shared | {f"response_http_{n}" for n in range(201, 600)}
+        self.assertEqual(native_client.REFUSAL_CODES, codes)
+        for code in codes:
+            with self.subTest(code=code):
+                record = {"status": "completed", "returncode": 1,
+                          "log_sha256": hashlib.sha256((code + "\n").encode()).hexdigest()}
+                self.assertEqual(writer._result_detail("writer_failed", record, None), code)
+        record["log_sha256"] = hashlib.sha256(b"unknown private output\n").hexdigest()
+        self.assertEqual(writer._result_detail("writer_failed", record, "untrusted"), "packet_process_failed")
+        writer.native_regression = False
+        record["log_sha256"] = hashlib.sha256(b"answer_invalid\n").hexdigest()
+        self.assertEqual(writer._result_detail("writer_failed", record, None), "packet_process_failed")
+
+    def test_native_cli_refuses_to_print_unrecognized_diagnostic(self):
+        import io
+        import sys
+        with patch.object(sys, "stdin", io.StringIO(json.dumps(self.task))), \
+                patch.object(sys, "argv", ["native", "/unused", *self.names]), \
+                patch.object(native_client, "apply", side_effect=native_client.Refusal("private text")), \
+                patch.object(sys, "stderr", io.StringIO()) as stderr:
+            self.assertEqual(native_client.main(), 1)
+        self.assertEqual(stderr.getvalue(), "client_failed\n")
+
     def test_socket_budget_tracks_serialized_bytes_at_each_bound(self):
         import stat
         from unittest.mock import Mock
