@@ -839,8 +839,11 @@ class LocalWriterDispatch:
                 self._quarantine_unknown_usage(handle, pulse.lease or lease, str(exc))
                 raise LauncherError(str(exc)) from exc
             if native_prompt is not None and not native_model_window_is_exact(records, model.model_id):
-                self._quarantine_unknown_usage(handle, pulse.lease or lease, 'native-writer-usage-unqualified')
-                raise LauncherError('native-writer-usage-unqualified')
+                diagnostic = 'native-writer-usage-unqualified'
+                if result.status == 'writer_failed' and result.failure_detail in packet_client.RESPONSE_DIAGNOSTIC_CODES:
+                    diagnostic += ':' + result.failure_detail
+                self._quarantine_unknown_usage(handle, pulse.lease or lease, diagnostic)
+                raise LauncherError(diagnostic)
             model_usage = [0, 0, 0, 0, 0]
             for record in records:
                 fact = record.get("usage") or {}
@@ -1113,6 +1116,8 @@ def worker_from_environment() -> WorkerProcess:
                                      or not os.environ.get("FACTORY_WORKFLOW_ROOT_TASK")):
         # The native writer runs one published product root behind the boundary, or it does not start.
         raise LauncherError("native_worker_configuration")
+    if _native_profile(profile) and os.environ.get("FACTORY_WORKFLOW_REPOSITORY") != settings.worker_repository:
+        raise LauncherError("native_worker_repository_mismatch")
     actors, worker, token_file, token = _worker_actor(settings)
     if _native_profile(profile):
         # The native lab worker runs the staged client of this release that its own loaded profile names, or it

@@ -10,7 +10,7 @@ every test imports them inside the test body and fails for that exact reason fir
 """
 from __future__ import annotations
 
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 import sys
 from unittest import TestCase
@@ -135,6 +135,37 @@ class ProductReportingCriteriaTests(TestCase):
         self.assertTrue(summary["currently_working"])
         self.assertEqual(summary["attempts"], {"complete": True, "total": 2, "completed": 1})
         self.assertNotIn("internal-", repr(summary))
+
+        from getzilla_factory.product_reporting import project_product_report, project_root_phase_timing
+
+        invalid = (("received", "healthy"), ("received", "degraded"),
+                   ("ready", "unavailable"), ("ready", "degraded"))
+        valid = (("received", "unavailable"), ("observing", "unavailable"),
+                 ("observing", "healthy"), ("observing", "degraded"), ("ready", "healthy"))
+        cutoff = ORIGIN + timedelta(seconds=30)
+        unknown = dict(scope="root_lifecycle", phase_duration_micros=None,
+                       completed_recovery_micros=None, recovery_open=None)
+        for phase, health in invalid:
+            with self.subTest(phase=phase, health=health, projection="timing"):
+                self.assertEqual(project_root_phase_timing(
+                    ORIGIN, cutoff, [(ORIGIN + timedelta(seconds=10), phase, health)]), unknown)
+            with self.subTest(phase=phase, health=health, projection="report"):
+                with self.assertRaisesRegex(ValueError, "invalid product lifecycle projection"):
+                    project_product_report(lifecycle(phase, health), [])
+        for phase, health in valid:
+            with self.subTest(phase=phase, health=health):
+                value = project_product_report(lifecycle(phase, health), [])
+                self.assertEqual((value["phase"], value["health"]), (phase, health))
+                self.assertIsNotNone(project_root_phase_timing(
+                    ORIGIN, cutoff, [(ORIGIN + timedelta(seconds=10), phase, health)]
+                )["phase_duration_micros"])
+        # Preserve the exact valid elapsed durations and the completed recovery.
+        self.assertEqual(project_root_phase_timing(ORIGIN, cutoff, [
+            (ORIGIN + timedelta(seconds=10), "observing", "degraded"),
+            (ORIGIN + timedelta(seconds=20), "ready", "healthy"),
+        ]), dict(scope="root_lifecycle", phase_duration_micros=dict(
+            received=10_000_000, observing=10_000_000, ready=10_000_000),
+            completed_recovery_micros=[10_000_000], recovery_open=False))
 
     def test_product_report_schema_is_closed(self):
         from getzilla_factory.product_reporting import build_product_report, validate_product_report_v1

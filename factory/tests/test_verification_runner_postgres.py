@@ -582,6 +582,41 @@ class VerificationRunnerPostgresTests(unittest.TestCase):
             self.assertEqual(observed.requirement_count, 4)
             self.assertFalse(observed.source_records_qualified)
             holdout.match_original_source_records(observed.document, source)
+            self.assertTrue(hasattr(holdout, "read_native_holdout_source"))
+            qualified = holdout.read_native_holdout_source(fixture.service, result, None, None,
+                actor=fixture.coordinator_actor, enabled=True)
+            self.assertTrue(qualified.source_records_qualified)
+            self.assertEqual(qualified.exact_head_sha, observed.exact_head_sha)
+            self.assertEqual(qualified.requirement_count, 4)
+            self.assertEqual(qualified.document.document_digest, observed.document.document_digest)
+            self.assertTrue(hasattr(holdout, "observe_native_holdout"))
+            from getzilla_factory.launcher import anchor_result
+            anchor_result(repo, result.task_id, result.run_id, result.exact_head_sha)
+            with TemporaryDirectory() as isolated:
+                evidence = holdout.observe_native_holdout(fixture.service, result, None, None,
+                    Path(isolated), actor=fixture.coordinator_actor, enabled=True)
+                self.assertEqual(evidence.document_digest, qualified.document.document_digest)
+                self.assertEqual(evidence.workspace_result_digest, result.workspace_result_digest)
+                self.assertEqual(evidence.exact_head_sha, result.exact_head_sha)
+                self.assertEqual(len(evidence.observations), 4)
+                self.assertFalse(evidence.all_observed_probes_passed)
+                self.assertTrue(all(item.candidate_status == 10 for _, item in evidence.observations))
+                self.assertEqual(len(evidence.evidence_digest), 64)
+                self.assertFalse(list(Path(isolated).iterdir()))
+                matching = dict(original, bindings=[dict(binding, probe=dict(binding["probe"], expected_json="41"))
+                                                     for binding in original["bindings"]])
+                with patch.object(holdout, "read_pinned_native_holdout", return_value=read_document(matching)):
+                    accepted_observations = holdout.observe_native_holdout(fixture.service, result, None, None,
+                        Path(isolated), actor=fixture.coordinator_actor, enabled=True)
+                self.assertTrue(accepted_observations.all_observed_probes_passed)
+                self.assertNotEqual(accepted_observations.evidence_digest, evidence.evidence_digest)
+                self.assertFalse(list(Path(isolated).iterdir()))
+            changed_source = dict(original, bindings=[dict(original["bindings"][0], source_digest="f" * 64)]
+                                  + original["bindings"][1:])
+            with patch.object(holdout, "read_pinned_native_holdout", return_value=read_document(changed_source)):
+                with self.assertRaisesRegex(ContractError, "native_holdout_source_mismatch"):
+                    holdout.read_native_holdout_source(fixture.service, result, None, None,
+                        actor=fixture.coordinator_actor, enabled=True)
             # Same real persisted result; changed intent or omitted original key fails.
             for changed, expected in ((dict(original, intent_digest="f" * 64), "native_holdout_identity_mismatch"),
                     (dict(original, bindings=original["bindings"][:-1]), "native_holdout_source_mismatch")):

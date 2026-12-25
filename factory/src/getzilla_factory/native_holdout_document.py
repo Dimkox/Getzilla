@@ -1,9 +1,8 @@
 """Read an independently pinned native holdout document, without a verdict.
 
-The current native source port exposes only requirement keys, not canonical
-records. Identity readback is useful but deliberately cannot qualify source
-records or execute a candidate. The original source adapter must independently
-supply those records before a later verification stage may use the document.
+Identity readback remains deliberately unqualified. Source readback also
+compares independently pinned original requirement records via the native
+authority boundary, without executing a candidate or publishing a verdict.
 """
 from dataclasses import dataclass, field
 from hashlib import sha256
@@ -14,11 +13,12 @@ from .contracts import ContractError, HEX40, HEX64, canonical_digest
 from .execution_contracts import TaskPacketV1, WorkspaceResultV1
 from .models import Actor
 from .native_install import _read, _verify_directory
-from .native_verification import NativeBehaviorProbe, _strict_json
+from .native_verification import NativeBehaviorProbe, NativeProbeObservation, execute_native_probe, _strict_json
 from .semantic_contracts import RequirementRefV1
 from .service import FactoryService
 from .store import PostgresFactoryStore, PostgresSemanticCoordinatorStore
 from .workspace import WorkspaceSnapshotV1
+from .workflow import NativeWorkflowBoundary
 
 INVALID = 'native_holdout_document_invalid'
 
@@ -54,6 +54,38 @@ class NativeHoldoutIdentityReadback:
         return False
 
 
+@dataclass(frozen=True)
+class NativeHoldoutSourceReadback(NativeHoldoutIdentityReadback):
+    @property
+    def source_records_qualified(self) -> bool:
+        return True
+
+
+@dataclass(frozen=True)
+class NativeHoldoutObservation:
+    document_digest: str
+    workspace_result_digest: str
+    exact_head_sha: str
+    input_head_sha: str
+    observations: tuple[tuple[RequirementRefV1, NativeProbeObservation], ...]
+
+    @property
+    def all_observed_probes_passed(self) -> bool:
+        return bool(self.observations) and all(item.passed for _, item in self.observations)
+
+    @property
+    def evidence_digest(self) -> str:
+        return canonical_digest({
+            "schema_version": 1,
+            "document_digest": self.document_digest,
+            "workspace_result_digest": self.workspace_result_digest,
+            "exact_head_sha": self.exact_head_sha,
+            "input_head_sha": self.input_head_sha,
+            "observations": [{"requirement": requirement.to_dict(), "evidence_digest": item.evidence_digest}
+                             for requirement, item in self.observations],
+        })
+
+
 def _parse_document(raw, digest):
     try:
         if (type(raw) is not bytes or not 1 <= len(raw) <= 65536 or type(digest) is not str
@@ -74,10 +106,9 @@ def _parse_document(raw, digest):
         for item in value['bindings']:
             if (type(item) is not dict or set(item) != {'requirement', 'source_digest', 'probe'}
                     or not HEX64.fullmatch(item['source_digest']) or type(item['probe']) is not dict
-                    or set(item['probe']) not in (
-                        {'name', 'module', 'function', 'arguments_json', 'expected_json'},
-                        {'name', 'module', 'function', 'arguments_json', 'expected_json', 'expected_arguments_json'},
-                    )):
+                    or not {'name', 'module', 'function', 'arguments_json', 'expected_json'}
+                    <= set(item['probe']) <= {'name', 'module', 'function', 'arguments_json', 'expected_json',
+                        'expected_arguments_json', 'utc_datetime_args', 'expected_value_error_sha256'}):
                 raise ValueError(INVALID)
             bindings.append(HoldoutBinding(RequirementRefV1.from_dict(item['requirement']), item['source_digest'],
                                            NativeBehaviorProbe(**item['probe'])))
@@ -124,6 +155,15 @@ def match_original_source_records(document, records):
 
 def read_native_holdout_identity(service, result, path, digest, *, actor, enabled=False):
     """Observe accepted identity and current requirement keys; never assert source qualification."""
+    return _read_native_holdout(service, result, path, digest, actor=actor, enabled=enabled, source=False)
+
+
+def read_native_holdout_source(service, result, path, digest, *, actor, enabled=False):
+    """Read original canonical records through the authorized native source adapter."""
+    return _read_native_holdout(service, result, path, digest, actor=actor, enabled=enabled, source=True)
+
+
+def _read_native_holdout(service, result, path, digest, *, actor, enabled, source):
     document = read_pinned_native_holdout(path, digest, enabled=enabled)
     if (type(service) is not FactoryService or type(service.store) is not PostgresFactoryStore
             or type(service.semantic_store) is not PostgresSemanticCoordinatorStore
@@ -134,7 +174,11 @@ def read_native_holdout_identity(service, result, path, digest, *, actor, enable
             or result.terminal_stage != 'completed'
             or WorkspaceResultV1.from_facts(result.to_dict(include_digest=False)) != result):
         raise ContractError('native_holdout_identity_mismatch')
-    material = service.semantic_candidate(result.task_id, result.workspace_result_digest, actor=actor)
+    if source:
+        material, records = service.native_verification_source(
+            result.task_id, result.workspace_result_digest, actor=actor)
+    else:
+        material = service.semantic_candidate(result.task_id, result.workspace_result_digest, actor=actor)
     packet, snapshot = material['packet'], material['snapshot']
     if (type(packet) is not TaskPacketV1 or type(snapshot) is not WorkspaceSnapshotV1
             or material['result'] != result or packet.task_id != document.task_id
@@ -145,8 +189,35 @@ def read_native_holdout_identity(service, result, path, digest, *, actor, enable
             or snapshot.result_head_sha != result.exact_head_sha
             or packet.authority.prompt_template_digest == document.document_digest):
         raise ContractError('native_holdout_identity_mismatch')
+    if source:
+        match_original_source_records(document, records)
+        return NativeHoldoutSourceReadback(document, result.workspace_result_digest,
+                                           result.exact_head_sha, len(records))
     keys = service.store.workflow_semantic_requirements(packet)
     if keys != frozenset(binding.requirement.key for binding in document.bindings):
         raise ContractError('native_holdout_source_mismatch')
-    # The current source adapter exposes keys, not the actual source record bytes.
+    # Legacy key-only readback must never imply canonical source qualification.
     return NativeHoldoutIdentityReadback(document, result.workspace_result_digest, result.exact_head_sha, len(keys))
+
+
+def observe_native_holdout(service, result, path, digest, scratch, *, actor, enabled=False):
+    """Execute source-bound probes on fenced Git evidence; no semantic publication or verdict."""
+    qualified = read_native_holdout_source(service, result, path, digest, actor=actor, enabled=enabled)
+    document = qualified.document
+    boundary = service.store.workflow_boundary
+    if (type(boundary) is not NativeWorkflowBoundary or boundary.repository_id != document.repository_id
+            or not isinstance(scratch, Path)):
+        raise ContractError('native_holdout_execution_unqualified')
+    observations = []
+    for binding in document.bindings:
+        item = execute_native_probe(boundary.root, scratch, result, document.input_head_sha, binding.probe)
+        if (type(item) is not NativeProbeObservation or item.workspace_result_digest != result.workspace_result_digest
+                or item.exact_head_sha != result.exact_head_sha or item.input_head_sha != document.input_head_sha
+                or item.probe_digest != binding.probe.digest):
+            raise ContractError('native_holdout_execution_mismatch')
+        observations.append((binding.requirement, item))
+    reread = read_native_holdout_source(service, result, path, digest, actor=actor, enabled=enabled)
+    if reread != qualified or service.store.workflow_boundary is not boundary:
+        raise ContractError('native_holdout_execution_stale')
+    return NativeHoldoutObservation(document.document_digest, result.workspace_result_digest,
+                                    result.exact_head_sha, document.input_head_sha, tuple(observations))
