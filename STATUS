@@ -2128,3 +2128,5 @@
 2026-12-25T08:45:25Z stage 0 #1235 T13 reversed cursor RED1/17 GREEN17/17 Jira258/13452
 2026-12-25T08:47:40Z intake 0 #1235 label last; exact P5 preflight Jira258/13453
 2026-12-25T08:49:00Z ci 1 PR#1234 T22 only; specific rerun accepted Jira258/13454
+2026-12-25T08:50:09Z worker 0 #1235 COMPLETED 68.86s DB159/0 Jira258/13455-56
+2026-12-25T08:51:00Z intake 0 #1235 submitted2 idempotent one new row Jira258/13455
