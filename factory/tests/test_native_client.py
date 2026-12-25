@@ -70,6 +70,46 @@ class NativeClientCase(unittest.TestCase):
 
 
 class NativeClientTests(NativeClientCase):
+    def test_native_closed_refusals_are_recovered_from_hash_only(self):
+        import hashlib
+        from types import SimpleNamespace
+        from getzilla_factory.local_writer import LocalWriter
+
+        native_only = {
+            "answer_incomplete", "answer_invalid", "answer_scope_mismatch",
+            "answer_unchanged", "client_failed", "file_unavailable", "input_too_large",
+            "model_not_free", "overlapping_edits", "path_forbidden", "response_not_free",
+            "response_unavailable", "write_failed",
+        }
+        writer = object.__new__(LocalWriter)
+        writer.confine = SimpleNamespace(packet_only=True)
+        writer.native_regression = True
+        shared = {"scope_mismatch", "proxy_unavailable", "response_timeout", "response_transport_failed",
+                  "response_invalid", "edit_target_invalid", "non_unique_edit", "output_too_large",
+                  "model_id_mismatch"}
+        codes = native_only | shared | {f"response_http_{n}" for n in range(201, 600)}
+        self.assertEqual(native_client.REFUSAL_CODES, codes)
+        for code in codes:
+            with self.subTest(code=code):
+                record = {"status": "completed", "returncode": 1,
+                          "log_sha256": hashlib.sha256((code + "\n").encode()).hexdigest()}
+                self.assertEqual(writer._result_detail("writer_failed", record, None), code)
+        record["log_sha256"] = hashlib.sha256(b"unknown private output\n").hexdigest()
+        self.assertEqual(writer._result_detail("writer_failed", record, "untrusted"), "packet_process_failed")
+        writer.native_regression = False
+        record["log_sha256"] = hashlib.sha256(b"answer_invalid\n").hexdigest()
+        self.assertEqual(writer._result_detail("writer_failed", record, None), "packet_process_failed")
+
+    def test_native_cli_refuses_to_print_unrecognized_diagnostic(self):
+        import io
+        import sys
+        with patch.object(sys, "stdin", io.StringIO(json.dumps(self.task))), \
+                patch.object(sys, "argv", ["native", "/unused", *self.names]), \
+                patch.object(native_client, "apply", side_effect=native_client.Refusal("private text")), \
+                patch.object(sys, "stderr", io.StringIO()) as stderr:
+            self.assertEqual(native_client.main(), 1)
+        self.assertEqual(stderr.getvalue(), "client_failed\n")
+
     def test_socket_budget_tracks_serialized_bytes_at_each_bound(self):
         import stat
         from unittest.mock import Mock
@@ -90,11 +130,124 @@ class NativeClientTests(NativeClientCase):
 
             overhead = wire_size("")
             self.assertEqual(client.settimeout.call_args.args[0], 330)
-            for size, seconds in ((32768, 330), (32769, 360), (65536, 360), (65537, 390),
-                                  (262144, 540), (262145, 570), (524288, 570)):
+            for size, seconds in ((16384, 330), (16385, 450), (32768, 450), (32769, 570),
+                                  (43 * 1024, 570), (65536, 570), (524288, 570)):
                 with self.subTest(size=size):
                     self.assertEqual(wire_size("x" * (size - overhead)), size)
                     self.assertEqual(client.settimeout.call_args.args[0], seconds)
+
+    def test_native_client_reports_all_closed_http_statuses_without_response_body(self):
+        import stat
+        from unittest.mock import Mock
+        proxy = Mock(spec=Path)
+        proxy.is_absolute.return_value = True
+        proxy.lstat.return_value.st_mode = stat.S_IFSOCK
+        statuses = (201, 202, 206, 300, 301, 302, 307, 308, 400, 401, 403, 404, 408,
+                    410, 411, 412, 413, 414, 415, 429, 500, 502, 503, 504, 599)
+        with patch.object(native_client.socket, "socket") as sock:
+            client = sock.return_value.__enter__.return_value
+            stream = client.makefile.return_value.__enter__.return_value
+            for status in statuses:
+                with self.subTest(status=status):
+                    stream.read.return_value = (
+                        f"HTTP/1.1 {status} private status\r\nContent-Length: 18\r\n\r\nprivate diagnostic".encode()
+                    )
+                    with self.assertRaisesRegex(native_client.Refusal, f"^response_http_{status}$"):
+                        native_client.request(proxy, MODEL, "task", {"src/answer.py": b"v=1"})
+            stream.read.return_value = b"HTTP/1.1 200 OK\r\nContent-Length: 9\r\n\r\n{}"
+            with self.assertRaisesRegex(native_client.Refusal, "^response_invalid$"):
+                native_client.request(proxy, MODEL, "task", {"src/answer.py": b"v=1"})
+            stream.read.side_effect = TimeoutError("private")
+            with self.assertRaisesRegex(native_client.Refusal, "^response_timeout$"):
+                native_client.request(proxy, MODEL, "task", {"src/answer.py": b"v=1"})
+
+    def test_native_prompt_requests_only_exact_edits(self):
+        import stat
+        from unittest.mock import Mock
+        proxy = Mock(spec=Path)
+        proxy.is_absolute.return_value = True
+        proxy.lstat.return_value.st_mode = stat.S_IFSOCK
+        with patch.object(native_client.socket, "socket") as sock:
+            client = sock.return_value.__enter__.return_value
+            client.makefile.return_value.__enter__.return_value.read.return_value = (
+                b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{}"
+            )
+            native_client.request(proxy, MODEL, "task", {"src/answer.py": b"v=1"})
+            body = json.loads(client.sendall.call_args.args[0].split(b"\r\n\r\n", 1)[1])
+        self.assertIn("edits", body["messages"][0]["content"])
+        self.assertIn("unchanged", body["messages"][0]["content"])
+        self.assertIn("occurrence", body["messages"][0]["content"])
+        self.assertNotIn("complete new text", body["messages"][0]["content"])
+
+    def test_exact_edits_change_only_listed_changed_paths(self):
+        unchanged = self.other.stat().st_mtime_ns
+        self.apply(self.content(json.dumps({"edits": [
+            {"path": self.names[0], "old": "value = 1", "new": "value = 2"}
+        ]})))
+        self.assertEqual(self.answer.read_text(), "value = 2\n")
+        self.assertEqual(self.other.read_text(), "other = 1\n")
+        self.assertEqual(self.other.stat().st_mtime_ns, unchanged)
+
+    def test_multiple_nonoverlapping_edits_are_bound_to_original(self):
+        self.answer.write_text("a = 1\nb = 2\n")
+        self.apply(self.content(json.dumps({"edits": [
+            {"path": self.names[0], "old": "b = 2", "new": "b = 3"},
+            {"path": self.names[0], "old": "a = 1", "new": "a = 4"}
+        ]})))
+        self.assertEqual(self.answer.read_text(), "a = 4\nb = 3\n")
+
+    def test_explicit_occurrence_disambiguates_repeated_exact_original_text(self):
+        self.answer.write_text("ж=1\nvalue=1\nvalue=1\nvalue=1\n", encoding="utf-8")
+        self.apply(self.content(json.dumps({"edits": [
+            {"path": self.names[0], "old": "value=1", "new": "value=2", "occurrence": 2},
+            {"path": self.names[0], "old": "value=1", "new": "value=3", "occurrence": 3},
+        ]})))
+        self.assertEqual(self.answer.read_text(), "ж=1\nvalue=1\nvalue=2\nvalue=3\n")
+        self.assertEqual(self.other.read_text(), "other = 1\n")
+
+    def test_occurrence_validates_type_range_scope_and_overlap_before_any_write(self):
+        self.answer.write_text("aaa\naaa\n")
+        def edit(occurrence, **kw):
+            return {"path": self.names[0], "old": "aa", "new": "bb",
+                    "occurrence": occurrence, **kw}
+        for val in (False, True, 0, -1, 1.0, "1", None, 10**10):
+            with self.subTest(occurrence=val):
+                self.refuse("edit_target_invalid", self.content(json.dumps({"edits": [edit(val)]})))
+        self.refuse("non_unique_edit", self.content(json.dumps({"edits": [edit(5)]})))
+        self.refuse("overlapping_edits", self.content(json.dumps({"edits": [edit(1), edit(2)]})))
+        self.refuse("answer_invalid", self.content(json.dumps({"edits": [edit(1, extra="x")]})))
+        denied = dict(edit(1), path="private.py")
+        self.refuse("answer_scope_mismatch", self.content(json.dumps({"edits": [denied]})))
+        self.assertEqual(self.answer.read_text(), "aaa\naaa\n")
+
+    def test_occurrence_search_is_bounded_even_with_many_matches(self):
+        self.answer.write_text("a" * 5000, encoding="utf-8")
+        self.task["packet"]["limits"]["max_output_bytes"] = 8192
+        self.refuse("edit_target_invalid", self.content(json.dumps({"edits": [
+            {"path": self.names[0], "old": "a", "new": "b", "occurrence": 4097},
+        ]})))
+        self.assertEqual(self.answer.read_text(), "a" * 5000)
+
+    def test_edit_validation_refuses_before_writing(self):
+        def edit(old, new, path=None):
+            return {"path": path or self.names[0], "old": old, "new": new}
+        for code, edits in (
+                ("answer_invalid", []),
+                ("answer_invalid", [{"path": self.names[0], "old": "value"}]),
+                ("answer_scope_mismatch", [edit("private", "x", "private.py")]),
+                ("edit_target_invalid", [edit("", "x")]),
+                ("edit_target_invalid", [edit("value", "value")]),
+                ("edit_target_invalid", [edit("value", "x\0")]),
+                ("non_unique_edit", [edit("absent", "x")]),
+                ("overlapping_edits", [edit("value = 1", "v=2"), edit("= 1", "= 2")]),
+                ("overlapping_edits", [edit("value", "x"), edit("value", "y")]),
+                ("answer_invalid", [edit(BEFORE, "")]),
+                ("output_too_large", [edit("value", "x" * 4097)])):
+            with self.subTest(code=code, edits=edits):
+                self.refuse(code, self.content(json.dumps({"edits": edits})))
+                self.assertEqual(self.answer.read_text(), BEFORE)
+        self.answer.write_text("value=1\nvalue=1\n")
+        self.refuse("non_unique_edit", self.content(json.dumps({"edits": [edit("value", "x")]})))
 
     def test_a_complete_answer_replaces_only_the_changed_file(self):
         self.answer.chmod(0o755)
@@ -287,6 +440,17 @@ class NativeClientProxyTests(NativeClientCase):
             "task": "Increase the value", "files": {self.names[0]: BEFORE, self.names[1]: "other = 1\n"}})
         for hidden in (KEY, "private text", "parent text"):
             self.assertNotIn(hidden, call["body"].decode())
+
+    def test_explicit_occurrence_works_through_the_real_proxy_inside_boundary(self):
+        self.answer.write_text("value=1\nvalue=1\n", encoding="utf-8")
+        done = self.run_client(self.content(json.dumps({"edits": [
+            {"path": self.names[0], "old": "value=1", "new": "value=2", "occurrence": 2},
+        ]})), self.boundary())
+        self.assertEqual((done.returncode, done.stdout, done.stderr), (0, b"", b""))
+        self.assertEqual(self.answer.read_text(), "value=1\nvalue=2\n")
+        self.assertEqual(self.other.read_text(), "other = 1\n")
+        self.assertEqual(self.private.read_text(), "private text")
+        self.assertEqual(len(self.upstream.calls), 1)
 
     def test_a_refusal_prints_only_its_code_and_changes_nothing(self):
         done = self.run_client(self.content("TEXT OF THE MODEL"))

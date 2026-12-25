@@ -239,6 +239,7 @@ class ExecutionRecovery:
         attempted = 0
         orphaned = cancelled = cleanup_failed = terminalize_failed = 0
         fresh = [candidate for candidate in page.candidates if candidate.source == "fresh"]
+        fresh.sort(key=lambda candidate: candidate.cursor)
         retries = [
             candidate
             for candidate in page.candidates

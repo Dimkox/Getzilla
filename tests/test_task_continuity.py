@@ -433,6 +433,26 @@ class ContinuityTests(unittest.TestCase):
             self.assertEqual(load_runtime_authority(root, 'route'), current)
             self.assertEqual(load_runtime_authority(root, 'change')['change_id'], package['change_id'])
 
+    @unittest.skipUnless(sys.platform == 'linux', 'Native Linux process observation required')
+    def test_workflow_authority_preserves_real_native_workspace_lease(self):
+        from getzilla import native_owner, workspace_lease
+        from getzilla.continuity import submit
+        from getzilla.workflow_artifacts import load_runtime_authority
+        with project_copy(git=True) as root:
+            state.bind_session('native-workflow')
+            self.addCleanup(state.bind_session, None)
+            with patch.dict(os.environ, native_owner.prepare_environment(root, 'test-controller')):
+                workspace_lease.acquire(root)
+                try:
+                    submit(root, 'Fix local parser timeout.', 'native-workflow', new_task=True)
+                    package = start_change(root)
+                    current = state.get_active_route(root)
+                    self.assertIn('workspace_lease_required', current)
+                    self.assertEqual(load_runtime_authority(root, 'route'), current)
+                    self.assertEqual(load_runtime_authority(root, 'change')['change_id'], package['change_id'])
+                finally:
+                    workspace_lease.release(root)
+
     def test_handoff_request_identity_collision_is_not_repaired_as_replay(self):
         from getzilla.continuity import submit
         with project_copy(git=True) as root:

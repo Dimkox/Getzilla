@@ -8,6 +8,7 @@ import json
 import os
 from pathlib import Path
 import re
+import shutil
 import stat
 import sys
 import tempfile
@@ -71,6 +72,61 @@ def _commit(repo, manifest):
                 author=person(match[1], match[2]), committer=person(match[3], match[4]))
 
 
+_SEED_OWNER = 0
+_SEED_MAX_BYTES = 512 * 1024 * 1024
+_SEED_MAX_ENTRIES = 16384
+
+
+def _seed_entry(path, directory):
+    info = path.lstat()
+    require(info.st_uid == _SEED_OWNER and not info.st_mode & 0o022
+            and (stat.S_ISDIR(info.st_mode) if directory else stat.S_ISREG(info.st_mode)),
+            "unsafe publisher seed")
+    return info
+
+
+def _publisher_seed():
+    """Only seed from the exact root-custodied installed release, never worker state."""
+    root = Path("/opt/getzilla-factory")
+    current = root / "current"
+    try:
+        link = current.lstat()
+    except FileNotFoundError:
+        return None
+    require(stat.S_ISLNK(link.st_mode) and link.st_uid == _SEED_OWNER, "unsafe publisher seed")
+    release = current.resolve(strict=True)
+    require(release.parent == root / "releases" and re.fullmatch(r"[a-f0-9]{40}", release.name),
+            "unsafe publisher seed")
+    source = release / "repository" / ".git" / "objects"
+    for directory in (source, *source.parents):
+        _seed_entry(directory, True)
+    return source, release.name
+
+
+def _copy_seed_objects(source, destination):
+    """Copy only bounded regular Git objects; no config, hooks, refs or alternates."""
+    count = total = 0
+
+    def failed(error):
+        raise error
+
+    for current, dirs, files in os.walk(source, followlinks=False, onerror=failed):
+        current = Path(current)
+        _seed_entry(current, True)
+        target = destination / current.relative_to(source)
+        target.mkdir(exist_ok=True)
+        for name in dirs + files:
+            require(name not in {"alternates", "http-alternates"} and not name.endswith(".promisor"),
+                    "unsafe publisher seed")
+            info = _seed_entry(current / name, name in dirs)
+            count += 1
+            if name in files:
+                total += info.st_size
+            require(count <= _SEED_MAX_ENTRIES and total <= _SEED_MAX_BYTES, "publisher seed exceeds bounds")
+            if name in files:
+                shutil.copyfile(current / name, target / name)
+
+
 class Operator:
     """Never update a ref. The GitHub create-ref API also rejects a concurrent creator."""
 
@@ -99,8 +155,19 @@ class Operator:
         return replace(issue, owner_label=(label.id, label.created_at))
 
     def clone(self, path):
-        git(path.parent, "clone", "--no-checkout", "--no-tags", "--single-branch", "--branch", "main",
-            "--no-recurse-submodules", GIT_URL, str(path))
+        seed = _publisher_seed()
+        if seed is None:
+            git(path.parent, "clone", "--no-checkout", "--no-tags", "--single-branch", "--branch", "main",
+                "--no-recurse-submodules", GIT_URL, str(path))
+            return
+        objects, release_sha = seed
+        git(path.parent, "init", "--quiet", str(path))
+        _copy_seed_objects(objects, path / ".git" / "objects")
+        require(git(path, "cat-file", "-t", release_sha).strip() == b"commit", "invalid publisher seed commit")
+        git(path, "update-ref", "refs/heads/publisher-seed", release_sha)
+        # The local release is only an object cache; always fetch actual canonical main.
+        git(path, "fetch", "--no-tags", "--no-recurse-submodules", "--no-auto-maintenance", "--no-write-fetch-head",
+            GIT_URL, "refs/heads/main:refs/remotes/origin/main")
 
     def branch(self, name):
         refs = api.gh_api(GITHUB + "git/matching-refs/heads/" + name)

@@ -98,6 +98,53 @@ class PublicationTests(unittest.TestCase):
     def publish(self):
         publish.publish(self.outbox, self.state, self.remote)
 
+    def test_operator_seeds_from_verified_release_then_fetches_canonical_main(self):
+        target = self.root / "seeded"
+        calls = []
+        def observed_git(repo, *args):
+            calls.append(args)
+            self.assertNotEqual(args[0], "clone", "full remote clone entered despite local seed")
+            if args[0] == "fetch":
+                self.assertIn(publish.GIT_URL, args)
+                self.assertIn("refs/heads/main:refs/remotes/origin/main", args)
+                args = tuple(str(self.repo) if value == publish.GIT_URL else value for value in args)
+            return export.git(repo, *args)
+        source = self.repo / ".git" / "objects"
+        for path in (source, *source.rglob("*")):
+            path.chmod(path.stat().st_mode & ~0o022)
+        with patch.object(publish, "_publisher_seed", return_value=(source, self.base), create=True), \
+                patch.object(publish, "_SEED_OWNER", os.getuid(), create=True), \
+                patch.object(publish, "git", side_effect=observed_git):
+            publish.Operator().clone(target)
+        self.assertEqual(export.git(target, "rev-parse", "refs/remotes/origin/main").decode().strip(), self.base)
+        self.assertFalse((target / ".git" / "objects" / "info" / "alternates").exists())
+        self.assertEqual(sum(call[0] == "fetch" for call in calls), 1)
+
+    def test_operator_seed_rejects_alternate_and_symlink_without_fetch(self):
+        for name in ("alternates", "unsafe-link"):
+            with self.subTest(name=name):
+                source = self.root / ("objects-" + name)
+                source.mkdir(mode=0o755)
+                source.chmod(0o755)
+                (source / "info").mkdir(mode=0o755)
+                (source / "info").chmod(0o755)
+                (source / "info" / name).symlink_to(self.repo / ".git" / "objects")
+                target = self.root / ("seeded-" + name)
+                with patch.object(publish, "_publisher_seed", return_value=(source, self.base)), \
+                        patch.object(publish, "_SEED_OWNER", os.getuid()), \
+                        patch.object(publish, "git", wraps=export.git) as commands:
+                    with self.assertRaisesRegex(ValueError, "unsafe publisher seed"):
+                        publish.Operator().clone(target)
+                self.assertFalse(any(call.args[1] == "fetch" for call in commands.call_args_list))
+
+    def test_operator_without_local_release_preserves_full_remote_clone(self):
+        target = self.root / "no-seed"
+        with patch.object(publish, "_publisher_seed", return_value=None), patch.object(publish, "git") as command:
+            publish.Operator().clone(target)
+        command.assert_called_once_with(target.parent, "clone", "--no-checkout", "--no-tags",
+                                        "--single-branch", "--branch", "main",
+                                        "--no-recurse-submodules", publish.GIT_URL, str(target))
+
     def test_round_trip_is_idempotent_and_preserves_exact_source(self):
         folder = self.export()
         bundle = folder / "change.bundle"
