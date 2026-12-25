@@ -176,7 +176,8 @@ class NativeClientTests(NativeClientCase):
             body = json.loads(client.sendall.call_args.args[0].split(b"\r\n\r\n", 1)[1])
         self.assertIn("edits", body["messages"][0]["content"])
         self.assertIn("unchanged", body["messages"][0]["content"])
-        self.assertIn("occurrence", body["messages"][0]["content"])
+        self.assertNotIn("occurrence", body["messages"][0]["content"])
+        self.assertEqual(body["response_format"]["type"], "json_schema")
         self.assertIn("start_line", body["messages"][0]["content"])
         self.assertEqual(json.loads(body["messages"][1]["content"])["files"], {"src/answer.py": "1|v=1"})
         self.assertNotIn("complete new text", body["messages"][0]["content"])
@@ -455,6 +456,14 @@ class NativeClientProxyTests(NativeClientCase):
         self.assertEqual(call["path"], "/chat/completions")
         sent = json.loads(call["body"])
         self.assertEqual((sent["model"], sent["stream"]), (MODEL, False))
+        self.assertIn("response_format", sent)
+        self.assertEqual(sent["response_format"]["type"], "json_schema")
+        schema = sent["response_format"]["json_schema"]
+        self.assertIs(schema["strict"], True)
+        edit = schema["schema"]["properties"]["edits"]["items"]
+        self.assertEqual(set(edit["required"]), {"path", "start_line", "end_line", "new"})
+        self.assertIs(edit["additionalProperties"], False)
+        self.assertNotIn("Alternatively", sent["messages"][0]["content"])
         self.assertEqual(json.loads(sent["messages"][1]["content"]), {
             "task": "Increase the value", "files": {self.names[0]: "1|" + BEFORE, self.names[1]: "1|other = 1\n"}})
         for hidden in (KEY, "private text", "parent text"):
