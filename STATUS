@@ -2160,3 +2160,4 @@
 2026-12-25T11:17:46Z stage 0 #1238 native profile verified; canonical route refused Jira258/13501
 2026-12-25T11:17:46Z stage 0 PR#1240 actual route RED/GREEN6 FIT pass Jira258/13502
 2026-12-25T11:17:46Z review 0 PR#1240 9e1a92fa36518614db9773bad6d6924f9374b443
+2026-12-25T11:26:37Z preflight 0 #1238 genuine local native intake→DAG PASS 1 node Jira258/13503
