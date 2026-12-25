@@ -2082,3 +2082,7 @@
 2026-12-25T04:53:00Z review_result 1 PR#1225 exact bdb5fcba 2 P1 independent merge/result binding; Jira269/13369
 2026-12-25T04:54:00Z approve 0 PR#1224 63d3a663 exact App+CI Jira265/13370 258/13371
 2026-12-25T04:59:38Z merge 0 PR#1224 77ed1b6e free Factory normal automerge; Jira258/13374
+2026-12-25T05:02:00Z stage 0 77ed1b6e exact bundle verified; main CI pending Jira258/13375
+2026-12-25T05:06:35Z stage 0 #1227 RAG RED3 GREEN19 planner/scope; unlabeled Jira258/13376
+2026-12-25T05:13:00Z stage 0 PR#1228 T10 exact stored candidate PG/Git12 FIT; Jira269/13377
+2026-12-25T05:13:00Z review 0 PR#1228 56787d7f761c71f2a4a066b757956faa8729ee26
