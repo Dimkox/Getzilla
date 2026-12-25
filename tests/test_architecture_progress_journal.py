@@ -263,10 +263,15 @@ with journal.session(root,'owned-architecture') as run:
   budget.check_depth(9,site='active')
  except fitness.ArchitectureError:
   pass
+ # Use larger valid events to exercise the real rotation boundary with
+ # fewer per-event metadata writes, even on a busy CI runner.
+ rotation_location = ('tests/owned_rotation_'+'x'*190+'.py', 1)
  for number in range(4096):
-  run.writer.emit('action','unknown',step='owned-later-progress')
+  assert run.writer.emit('action','unknown',step='owned-later-progress-'+'x'*40,
+                         location=rotation_location)
   if run.writer.generation>journal.SEGMENTS:
    break
+ assert run.writer.generation>journal.SEGMENTS
  with journal.span('arch-demand-head-owned',stage='action',location=('tests/owned.py',1)):
   ready = root/'ready.tmp'
   ready.write_text(run.relative_index)
@@ -287,6 +292,7 @@ with journal.session(root,'owned-architecture') as run:
             self.assertEqual((health['queue_refusal']['category'],health['queue_refusal']['limit'],health['queue_refusal']['observed']), ('depth',8,9))
             self.assertEqual(health['queue_refusal']['active'], ['owned.adapter'])
             self.assertGreater(health['rotated'], 0)
+            self.assertGreater(health['generation'], journal.SEGMENTS)
             self.assertLessEqual(len(list(index.parent.glob('controller-*.jsonl'))), 4)
             self.assertLessEqual(len((index.parent/'controller.json').read_bytes()), 2048)
             self.assertEqual(health['active_span']['step'], 'arch-demand-head-owned')
