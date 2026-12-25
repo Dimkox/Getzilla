@@ -56,7 +56,8 @@ class WorkflowSourceTests(unittest.TestCase):
             root = Path(tmp)
             path = root / '.getzilla/runtime/active-route.json'
             path.parent.mkdir(parents=True)
-            for addition in [*({'matched_keywords': value} for value in invalid), {'unexpected': {}}]:
+            for addition in [*({'matched_keywords': value} for value in invalid), {'unexpected': {}},
+                             {'workspace_lease_required': {'version': 1, 'generation': 'a' * 32}}]:
                 with self.subTest(addition=addition):
                     path.write_text(json.dumps({**route, **addition}), encoding='utf-8')
                     with self.assertRaises(self.artifacts.WorkflowArtifactError):
