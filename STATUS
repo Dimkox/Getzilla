@@ -2079,3 +2079,4 @@
 2026-12-25T04:53:00Z stage 0 PR#1226 exact journal test RED stress GREEN16; Jira266/13367
 2026-12-25T04:53:00Z review 0 PR#1226 5bc31fb1edd5af5ebfe15854910969730b45a3e0
 2026-12-25T04:53:00Z stage 1 baaa43c5 T10 integrated PG31 pass; FIT aggregate hold Jira269/13368
+2026-12-25T04:53:00Z review_result 1 PR#1225 exact bdb5fcba 2 P1 independent merge/result binding; Jira269/13369
