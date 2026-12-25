@@ -297,6 +297,12 @@ class ProductMissionReportPostgresTests(unittest.TestCase):
         run = self.claim()
         self.assertEqual(run.task_id, child.task_id)
         self.observe_usage(run, "invalid-completion-usage", 13)
+        root_client = self.mission_client(root=child.task_id)
+        root_path = f"/v1/tasks/{child.task_id}/product-report"
+        valid = root_client.get(root_path)
+        self.assertEqual(valid.status_code, 200)
+        self.assertTrue(valid.json()["attempts"]["root_history_complete"])
+        self.assertEqual(valid.json()["attempts"]["states"], ["leased"])
         with psycopg.connect(DATABASE_URL) as conn, conn.cursor() as cur:
             cur.execute("UPDATE factory.runs SET state='completed' WHERE run_id=%s", (run.run_id,))
         path = f"/v1/tasks/{self.task.task_id}/product-report"
@@ -307,10 +313,12 @@ class ProductMissionReportPostgresTests(unittest.TestCase):
             "attempt_history_complete": False, "total_attempts": None, "known_attempts": 1,
             "attempts_with_observations": 0, "known_subtotal_usd_micros": None,
         })
-        root_client = self.mission_client(root=child.task_id)
-        root_path = f"/v1/tasks/{child.task_id}/product-report"
         default = root_client.get(root_path).json()
         self.assertEqual(default["attempts"]["states"], ["completed"])
+        self.assertFalse(default["attempts"]["root_history_complete"])
+        self.assertFalse(default["attempts"]["complete"])
+        self.assertIsNone(default["attempts"]["total"])
+        self.assertIsNone(default["attempts"]["completed"])
         report = root_client.get(root_path, params={"mission_attempts": True}).json()
         self.assert_incomplete(report.pop("mission_attempts"), expected=1, observed=0)
         self.assertEqual(report, default)

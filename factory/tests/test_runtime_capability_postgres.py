@@ -98,6 +98,48 @@ class RuntimeCapabilityPostgresTests(unittest.TestCase):
             },
         )
 
+    def test_ready_refuses_drift_or_gap_in_applied_migration_history(self):
+        """Disposable PG only: the max version is not a migration custody proof."""
+        import psycopg
+        from fastapi.testclient import TestClient
+        from getzilla_factory.api import Authenticator, create_app
+        from getzilla_factory.migrations import MigrationError, discover_migrations
+        from getzilla_factory.models import Actor
+        from getzilla_factory.service import FactoryService
+
+        expected = len(discover_migrations())
+        store = PostgresFactoryStore(self.runtime_url)
+        self.assertEqual(store.readiness()["status"], "ready")
+        authenticator = Authenticator({"synthetic-fixture-token": Actor(
+            "fixture-reader", "client", frozenset({"task:read"}), frozenset({"owner/repository"}))})
+        with psycopg.connect(DATABASE_URL) as connection:
+            original = connection.execute(
+                "SELECT version,name,sha256,applied_at FROM factory.schema_migrations WHERE version=1"
+            ).fetchone()
+        for change in (
+                "UPDATE factory.schema_migrations SET sha256=repeat('0',64) WHERE version=1",
+                "UPDATE factory.schema_migrations SET name='001_drift_fixture.sql' WHERE version=1",
+                "DELETE FROM factory.schema_migrations WHERE version=1"):
+            with self.subTest(change=change):
+                try:
+                    with psycopg.connect(DATABASE_URL) as connection:
+                        connection.execute(change)
+                    with self.assertRaises(MigrationError):
+                        PostgresMigrator(DATABASE_URL).apply()
+                    readiness = store.readiness()
+                    self.assertEqual(readiness["schema_version"], expected)
+                    self.assertEqual(readiness["status"], "not_ready")
+                    with TestClient(create_app(FactoryService(store), authenticator)) as client:
+                        self.assertEqual(client.get("/health/ready").status_code, 503)
+                finally:
+                    with psycopg.connect(DATABASE_URL) as connection:
+                        connection.execute("""INSERT INTO factory.schema_migrations(version,name,sha256,applied_at)
+                            VALUES (%s,%s,%s,%s) ON CONFLICT(version) DO UPDATE SET
+                            name=excluded.name,sha256=excluded.sha256,applied_at=excluded.applied_at""", original)
+        self.assertEqual(store.readiness()["status"], "ready")
+        with TestClient(create_app(FactoryService(store), authenticator)) as client:
+            self.assertEqual(client.get("/health/ready").status_code, 200)
+
     def test_runtime_store_rejects_swapped_dual_and_direct_authority(self):
         import psycopg
         from psycopg import sql

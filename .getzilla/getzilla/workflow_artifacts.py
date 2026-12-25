@@ -1309,6 +1309,109 @@ def converge(
     return report
 
 
+def continuation_scope(root, previous, current, *, digest):
+    """Classify rechecks between trusted native host snapshots, not accept results.
+
+    The caller owns the native workflow lock and supplies its existing authority
+    digest function. It must retain the predecessor's
+    actual snapshot. This read-only scope calculation neither observes a merge
+    effect nor transfers a semantic PASS. Even a preservation candidate
+    requires independent proof before it can become current evidence.
+    """
+    from getzilla.spec import canonical_spec_digest
+    from getzilla.util import _git_name_status, git_head, git_output
+
+    for snapshot in (previous, current):
+        graph = validate_task_graph(snapshot['graph'])
+        authority = snapshot['authority']
+        report = validate_convergence_report(snapshot['report'])
+        if (not re.fullmatch(r'[0-9a-f]{40}', snapshot['head'])
+                or authority['head_sha'] != snapshot['head']
+                or authority['route'] != snapshot['route']
+                or authority['spec_digest'] != canonical_spec_digest(snapshot['native'])
+                or snapshot['authority_digest'] != digest(authority)
+                or graph['change_id'] != snapshot['change']
+                or graph['source_manifest_digest'] != snapshot['bundle'].manifest_digest
+                or graph['graph_digest'] != digest_without(graph, 'graph_digest')
+                or report['status'] != 'pass'
+                or report['graph_digest'] != graph['graph_digest']
+                or report['source_manifest_digest'] != graph['source_manifest_digest']
+                or report['report_digest'] != digest_without(report, 'report_digest')):
+            raise WorkflowArtifactError('continuation-snapshot-mismatch')
+    if (previous['change'] != current['change'] or previous['route'] != current['route']
+            or previous['authority'].get('product_root_task_id') != current['authority'].get('product_root_task_id')
+            or previous['native'].get('objective') != current['native'].get('objective')):
+        raise WorkflowArtifactError('continuation-authority-changed')
+
+    # Re-observe the current native inputs under the caller's transition lock:
+    # mutable source bytes cannot be hidden behind a formerly valid snapshot.
+    actual_route = load_runtime_authority(root, 'route')
+    actual_change = load_runtime_authority(root, 'change')['change_id']
+    actual_bundle = load_source_manifest(root, workflow_paths(root, actual_change)['manifest'])
+    if (actual_route != current['route'] or actual_change != current['change']
+            or _load_native_spec(root, actual_change) != current['native']
+            or actual_bundle.to_dict() != current['bundle'].to_dict()
+            or compile_task_graph(root, actual_change, actual_bundle, actual_route,
+                                  stored_graph=current['graph']) != current['graph']):
+        raise WorkflowArtifactError('continuation-snapshot-mismatch')
+
+    # Existing product-intent normalization preserves hard obligations too.
+    # Check the native specification itself before selecting any old evidence.
+    for group in ('acceptance_criteria', 'invariants', 'forbidden_outcomes'):
+        old = {entry['id']: entry for entry in previous['native'].get(group, [])}
+        new = {entry['id']: entry for entry in current['native'].get(group, [])}
+        if any(new.get(key) != value for key, value in old.items()):
+            raise WorkflowArtifactError('continuation-original-obligation-changed')
+
+    old_head, new_head = previous['head'], current['head']
+    if (git_head(root) != new_head
+            or git_output(root, 'rev-parse', '--verify', old_head + '^{commit}') != old_head
+            or git_output(root, 'rev-parse', '--verify', new_head + '^{commit}') != new_head
+            or git_output(root, 'merge-base', old_head, new_head) != old_head):
+        raise WorkflowArtifactError('continuation-history-unavailable')
+    records = _git_name_status(root, 'diff', '--name-status', '-z', '-M',
+                               old_head, new_head, '--')
+    if records is None or git_head(root) != new_head:
+        raise WorkflowArtifactError('continuation-history-unavailable')
+    changed = set()
+    for row in records:
+        status = row['status']
+        if status in {'A', 'D', 'M', 'T'}:
+            changed.add(row['path'])
+        elif status[:1] in {'R', 'C'} and status[1:].isdigit():
+            changed.update((row['original_path'], row['path']))
+        else:
+            raise WorkflowArtifactError('continuation-history-unavailable')
+
+    old_nodes = {node['key']: node for node in previous['graph']['tasks']}
+    new_nodes = {node['key']: node for node in current['graph']['tasks']}
+    paths = {key: {path.casefold() for node in (old_nodes.get(key), new_nodes.get(key))
+                   if node is not None for path in node['files']} for key in old_nodes.keys() | new_nodes.keys()}
+    affected_paths = {path.casefold() for path in changed}
+    known_paths = set().union(*paths.values())
+    # Declared write scopes are not a complete read-dependency inventory.
+    # Unknown changed paths or source/spec drift cannot prove isolation.
+    if (affected_paths - known_paths
+            or previous['bundle'].manifest_digest != current['bundle'].manifest_digest
+            or previous['authority']['spec_digest'] != current['authority']['spec_digest']):
+        affected = set(new_nodes)
+    else:
+        affected = {key for key, node in new_nodes.items()
+                    if old_nodes.get(key) != node or paths[key] & affected_paths}
+    keys_by_id = {node['task_id']: key for key, node in new_nodes.items()}
+    while True:
+        dependent = {key for key, node in new_nodes.items()
+                     if any(keys_by_id[dep] in affected for dep in node['depends_on'])}
+        if dependent <= affected:
+            break
+        affected.update(dependent)
+    return dict(scope_version=1, previous_head_sha=old_head, current_head_sha=new_head,
+                previous_graph_digest=previous['graph']['graph_digest'],
+                current_graph_digest=current['graph']['graph_digest'],
+                changed_paths=sorted(changed), required_rechecks=sorted(affected),
+                preservation_candidates=sorted(new_nodes.keys() - affected),
+                retired_nodes=sorted(old_nodes.keys() - new_nodes.keys()))
+
 def workflow_paths(root: Path, change_id: str) -> dict[str, Path]:
     if not re.fullmatch(r"[A-Za-z0-9._:-]{3,128}", change_id):
         raise WorkflowArtifactError("invalid active change id", code="change")

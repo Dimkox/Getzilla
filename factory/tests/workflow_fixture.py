@@ -11,6 +11,10 @@ def write_manifest(root: Path, sources: list[dict[str, str]]) -> Path:
 
 
 def workflow_root(artifacts, tmp: str, docs: list[tuple[str, str, str, str]]) -> tuple[Path, object]:
+    from getzilla.workflow_factory_port import NativeWorkflowPort
+    from getzilla_factory.workflow import configure_native_workflow_port
+
+    configure_native_workflow_port(NativeWorkflowPort)
     root = Path(tmp)
     entries = []
     for source_type, role, path, content in docs:

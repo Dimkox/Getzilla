@@ -161,7 +161,7 @@ def main(argv=None, *, control_root: Path | None = None, authority=None) -> int:
             elif arguments.phase == "reconcile":
                 result = coordinator.reconcile(arguments.request_digest)
             else:
-                result = store.get(arguments.request_digest)
+                result = coordinator.status(arguments.request_digest)
         print(canonical_json(result).decode("utf-8"))
         return 0
     except Exception as exc:
