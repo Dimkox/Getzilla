@@ -2226,3 +2226,8 @@
 2026-12-25T17:54:00Z deploy 0 0c303becc HTTP200 cancel scope 422/403/403 Jira258/13635
 2026-12-25T17:55:08Z claim 0 #1238 retry5 root7039f39b DAG4/4 leased Nemotron free Jira258/13635
 2026-12-25T17:56:00Z review 0 PR#1252 0585c73fa7b9e288501c4295e8614c36d3518f04
+2026-12-25T18:11:06Z native 429 #1238 GLM free upstream limit; root cancelled
+2026-12-25T18:20:13Z native 429 #1238 Intellect free upstream; root cancelled
+2026-12-25T18:23:00Z verify 0 PR#1252 tuple alias RED reproduced; GREEN17
+2026-12-25T18:25:00Z review 0 PR#1250 ae391aa155e0b946c10f61494f3ee7e67c66b164
+2026-12-25T18:25:00Z merge-ready 0 PR#1250 owner delegation Jira13642
