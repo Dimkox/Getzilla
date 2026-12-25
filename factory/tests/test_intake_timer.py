@@ -109,11 +109,28 @@ class IntakeTimerTests(unittest.TestCase):
         selector.write_text(main + "FACTORY_PACKET_BASE_REF=main\n")
         selector.chmod(0o644)
         self.assertEqual(intake_units.selected_ref(self.units), "main")
-        selector.write_text(main + "FACTORY_PACKET_BASE_REF=l5/linux-only-20261225\n")
-        self.assertEqual(intake_units.selected_ref(self.units), intake_units.LINUX_BASE_REF)
-        selector.write_text(main + "FACTORY_PACKET_BASE_REF=other/branch\n")
+        selector.write_text("FACTORY_PACKET_BASE_REF=main\n")
+        self.assertEqual(intake_units.selected_ref(self.units), "main")
+        dropin = self.units / "getzilla-factory-worker.service.d/99-packet-worker.conf"
+        dropin.parent.mkdir()
+        dropin.touch()
         with self.assertRaises(ValueError):
             intake_units.selected_ref(self.units)
+        selector.unlink()
+        with self.assertRaises(ValueError):
+            intake_units.selected_ref(self.units)
+        dropin.unlink()
+        dropin.parent.rmdir()
+        branch = main + "FACTORY_PACKET_BASE_REF=l5/linux-only-20261225\n"
+        selector.write_text(branch + "FACTORY_LINUX_ONLY_ISSUE=321\n")
+        self.assertEqual(intake_units.selected_ref(self.units), intake_units.LINUX_BASE_REF)
+        for value in (branch, branch + "FACTORY_LINUX_ONLY_ISSUE=0\n", branch + "FACTORY_LINUX_ONLY_ISSUE=01\n",
+                      branch + "FACTORY_LINUX_ONLY_ISSUE=9223372036854775808\n",
+                      main + "FACTORY_PACKET_BASE_REF=other/branch\n",
+                      "FACTORY_PACKET_BASE_REF=main\nFACTORY_LINUX_ONLY_ISSUE=321\n"):
+            selector.write_text(value)
+            with self.assertRaises(ValueError):
+                intake_units.selected_ref(self.units)
         with self.assertRaises((ValueError, FileNotFoundError)):
             intake_units.prepare_linux_ledger(self.state, provision=False)
         linux = self.state / "admission-linux-only-20261225.sqlite"

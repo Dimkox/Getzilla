@@ -23,27 +23,37 @@ LINUX_BASE_REF = "l5/linux-only-20261225"
 def selected_ref(units):
     """The root-owned, nonsecret packet selector is the only host branch authority."""
     _directory(units)
+    dropins = tuple(units / (name + ".d/99-packet-worker.conf") for name in
+                    ("getzilla-factory.service", "getzilla-factory-worker.service"))
     try:
         fd = os.open(units / "getzilla-packet.conf", os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
     except FileNotFoundError:
+        if any(os.path.lexists(path) for path in dropins):
+            raise ValueError("packet selector missing") from None
         return "main"
     with os.fdopen(fd, "rb") as stream:
         info = os.fstat(stream.fileno())
         if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.geteuid()
                 or stat.S_IMODE(info.st_mode) != 0o644 or info.st_nlink != 1):
             raise ValueError("untrusted packet selector")
-        data = stream.read(257)
+        data = stream.read(321)
         if os.fstat(stream.fileno()).st_ctime_ns != info.st_ctime_ns:
             raise ValueError("packet selector changed")
     prefix = rb"FACTORY_WORKER_PROFILE_FILE=/etc/getzilla-factory/worker-profile-packet-v[12]\.json\n"
+    if data == b"FACTORY_PACKET_BASE_REF=main\n":
+        if any(os.path.lexists(path) for path in dropins):
+            raise ValueError("packet selector inconsistent")
+        return "main"
     if (re.fullmatch(prefix + rb"(?:FACTORY_WORKER_REPOSITORY=Dimkox/Getzilla\nFACTORY_PACKET_BASE=[0-9a-f]{40}\n)?", data)
             or re.fullmatch(rb"FACTORY_WORKER_PROFILE_FILE=/etc/getzilla-factory/worker-profile-packet-v2\.json\n"
                             rb"FACTORY_WORKER_REPOSITORY=Dimkox/Getzilla\nFACTORY_PACKET_BASE=[0-9a-f]{40}\n"
                             rb"FACTORY_PACKET_BASE_REF=main\n", data)):
         return "main"
-    if re.fullmatch(rb"FACTORY_WORKER_PROFILE_FILE=/etc/getzilla-factory/worker-profile-packet-v2\.json\n"
-                    rb"FACTORY_WORKER_REPOSITORY=Dimkox/Getzilla\nFACTORY_PACKET_BASE=[0-9a-f]{40}\n"
-                    rb"FACTORY_PACKET_BASE_REF=l5/linux-only-20261225\n", data):
+    linux = re.fullmatch(rb"FACTORY_WORKER_PROFILE_FILE=/etc/getzilla-factory/worker-profile-packet-v2\.json\n"
+                         rb"FACTORY_WORKER_REPOSITORY=Dimkox/Getzilla\nFACTORY_PACKET_BASE=[0-9a-f]{40}\n"
+                         rb"FACTORY_PACKET_BASE_REF=l5/linux-only-20261225\n"
+                         rb"FACTORY_LINUX_ONLY_ISSUE=([1-9][0-9]{0,18})\n", data)
+    if linux is not None and int(linux[1]) <= 2**63 - 1:
         return LINUX_BASE_REF
     raise ValueError("unknown packet selector")
 

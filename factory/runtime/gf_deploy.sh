@@ -13,8 +13,9 @@
 #   intake-linux-ledger SHA        provision the separate Linux-only intake ledger once, before installing intake
 #   retry-packet SHA   back up the intake ledger and release the failed #857 pin
 #   units SHA          system units of the server and the worker from the templates of release SHA
-#   packet-worker SHA [main|l5/linux-only-20261225] | packet-worker-off SHA [main|l5/linux-only-20261225]
-#                      select the ordinary packet writer or restore prior unit settings
+#   packet-worker SHA [main | l5/linux-only-20261225 ISSUE]
+#   packet-worker-off SHA [main | l5/linux-only-20261225 ISSUE]
+#                      select the packet writer or restore prior settings and the main publisher selector
 #   start|stop|status|restart
 #                      the server and the worker: a restart covers both, so the worker never stays
 #                      on the previous code; after start and restart each unit must be active and
@@ -270,7 +271,16 @@ FACTORY_SEMANTIC_ADJUDICATOR_PASSWORD=$(cat "$etc/adjudicator.password")"
   packet-worker|packet-worker-off)
     sha=${2:?exact commit}
     packet_ref=${3-main}
-    [[ $# -le 3 && ( $packet_ref == main || $packet_ref == l5/linux-only-20261225 ) ]]
+    issue=${4-}
+    valid_issue() {
+      local LC_ALL=C
+      [[ $1 =~ ^[1-9][0-9]{0,18}$ && ( ${#1} -lt 19 || $1 < 9223372036854775808 ) ]]
+    }
+    if [[ $packet_ref == l5/linux-only-20261225 ]]; then
+      [[ $# == 4 ]] && valid_issue "$issue" || exit 2
+    else
+      [[ $packet_ref == main && $# -le 3 ]]
+    fi
     [[ "$sha" =~ ^[0-9a-f]{40}$ ]]
     target=$release_root/releases/$sha
     [[ $(readlink "$release_root/current") == "$target" && $(cat "$target/RELEASE_SHA") == "$sha" ]]
@@ -304,62 +314,138 @@ FACTORY_SEMANTIC_ADJUDICATOR_PASSWORD=$(cat "$etc/adjudicator.password")"
         done
         systemctl daemon-reload || echo "reload after packet rollback failed" >&2
       fi
-      rm -f -- "$tmp"/{profile,worker,server,previous-0,previous-1,previous-2,prior}
+      rm -f -- "$tmp"/{profile,off,worker,server,previous-0,previous-1,previous-2,prior}
       rmdir "$tmp"
     }
     trap 'finish_packet "$1"' EXIT
     printf '%s\n' 'FACTORY_WORKER_PROFILE_FILE=/etc/getzilla-factory/worker-profile-packet-v2.json' \
       'FACTORY_WORKER_REPOSITORY=Dimkox/Getzilla' "FACTORY_PACKET_BASE=$sha" > "$tmp/profile"
     printf '%s\n' "FACTORY_PACKET_BASE_REF=$packet_ref" >> "$tmp/profile"
+    if [[ $packet_ref != main ]]; then
+      printf '%s\n' "FACTORY_LINUX_ONLY_ISSUE=$issue" >> "$tmp/profile"
+    fi
+    # Retain an explicit main-only selector after packet-worker-off. Publisher
+    # services must never silently resume main after a lost Linux selector.
+    printf '%s\n' 'FACTORY_PACKET_BASE_REF=main' > "$tmp/off"
     printf '%s\n' '[Service]' "EnvironmentFile=$system/getzilla-packet.conf" > "$tmp/server"
     # Reset just the ordinary worker list. Keep the existing DAG file untouched for rollback.
     printf '%s\n' '[Service]' 'EnvironmentFile=' 'EnvironmentFile=/etc/getzilla-factory/factory.env' \
       'EnvironmentFile=/etc/getzilla-factory/worker.env' "EnvironmentFile=$system/getzilla-packet.conf" > "$tmp/worker"
-    chmod 0644 "$tmp"/{profile,worker,server}
+    chmod 0644 "$tmp"/{profile,off,worker,server}
     files=("$system/getzilla-packet.conf" "$server/99-packet-worker.conf" "$worker/99-packet-worker.conf")
     parts=(profile server worker)
-    replace_profile=no
+    prior_ref=main
+    prior_issue=
+    prior_mode=off
     for i in 0 1 2; do
       file=${files[i]}
       if [[ -e $file || -L $file ]]; then
-        [[ -f $file && ! -L $file && -O $file && $(stat -c %a "$file") == 644 ]]
-        if ! cmp -s "$file" "$tmp/${parts[i]}"; then
-          # Only the original one-line selector and exact earlier packet selectors can migrate.
-          [[ $i == 0 && $(stat -c %s "$file") -le 256 ]] || { echo "conflicting packet unit" >&2; exit 1; }
-          prior_version=v2
-          if grep -q '^FACTORY_WORKER_PROFILE_FILE=/etc/getzilla-factory/worker-profile-packet-v1\.json$' "$file"; then
-            prior_version=v1
-          fi
-          printf '%s\n' "FACTORY_WORKER_PROFILE_FILE=/etc/getzilla-factory/worker-profile-packet-$prior_version.json" > "$tmp/prior"
-          if ! cmp -s "$file" "$tmp/prior"; then
-            old=$(sed -n '3s/^FACTORY_PACKET_BASE=//p' "$file")
-            [[ "$old" =~ ^[0-9a-f]{40}$ ]] || { echo "conflicting packet unit" >&2; exit 1; }
-            printf '%s\n' 'FACTORY_WORKER_REPOSITORY=Dimkox/Getzilla' "FACTORY_PACKET_BASE=$old" >> "$tmp/prior"
-            old_ref=$(sed -n '4p' "$file")
-            if [[ -n $old_ref ]]; then
-              [[ $prior_version == v2 && ( $old_ref == FACTORY_PACKET_BASE_REF=main \
-                || ( $old_ref == FACTORY_PACKET_BASE_REF=l5/linux-only-20261225 && $# == 3 ) ) ]] \
-                || { echo "conflicting packet unit" >&2; exit 1; }
-              printf '%s\n' "$old_ref" >> "$tmp/prior"
-            else
-              old_ref=FACTORY_PACKET_BASE_REF=main
+        [[ -f $file && ! -L $file && -O $file && $(stat -c %a "$file") == 644 && $(stat -c %h "$file") == 1 ]]
+        if [[ $i != 0 ]]; then
+          cmp -s "$file" "$tmp/${parts[i]}" || { echo "conflicting packet unit" >&2; exit 1; }
+          continue
+        fi
+        if cmp -s "$file" "$tmp/off"; then continue; fi
+        prior_mode=packet
+        # Only the original one-line selector and exact earlier packet selectors can migrate.
+        [[ $(stat -c %s "$file") -le 320 ]] || { echo "conflicting packet unit" >&2; exit 1; }
+        prior_version=v2
+        if grep -q '^FACTORY_WORKER_PROFILE_FILE=/etc/getzilla-factory/worker-profile-packet-v1\.json$' "$file"; then
+          prior_version=v1
+        fi
+        printf '%s\n' "FACTORY_WORKER_PROFILE_FILE=/etc/getzilla-factory/worker-profile-packet-$prior_version.json" > "$tmp/prior"
+        if ! cmp -s "$file" "$tmp/prior"; then
+          old=$(sed -n '3s/^FACTORY_PACKET_BASE=//p' "$file")
+          [[ "$old" =~ ^[0-9a-f]{40}$ ]] || { echo "conflicting packet unit" >&2; exit 1; }
+          printf '%s\n' 'FACTORY_WORKER_REPOSITORY=Dimkox/Getzilla' "FACTORY_PACKET_BASE=$old" >> "$tmp/prior"
+          old_ref=$(sed -n '4p' "$file")
+          if [[ -n $old_ref ]]; then
+            [[ $prior_version == v2 ]] || { echo "conflicting packet unit" >&2; exit 1; }
+            case "$old_ref" in
+              FACTORY_PACKET_BASE_REF=main) ;;
+              FACTORY_PACKET_BASE_REF=l5/linux-only-20261225)
+                prior_ref=l5/linux-only-20261225
+                prior_issue=$(sed -n '5s/^FACTORY_LINUX_ONLY_ISSUE=//p' "$file")
+                valid_issue "$prior_issue" || { echo "invalid prior packet issue" >&2; exit 1; }
+                ;;
+              *) echo "conflicting packet unit" >&2; exit 1;;
+            esac
+            printf '%s\n' "$old_ref" >> "$tmp/prior"
+            if [[ $prior_ref != main ]]; then
+              printf '%s\n' "FACTORY_LINUX_ONLY_ISSUE=$prior_issue" >> "$tmp/prior"
             fi
-            if [[ $1 == packet-worker-off && $old_ref != "FACTORY_PACKET_BASE_REF=$packet_ref" ]]; then
-              echo "explicit active packet ref required" >&2; exit 1
-            fi
-            cmp -s "$file" "$tmp/prior" || { echo "conflicting packet unit" >&2; exit 1; }
           fi
-          replace_profile=yes
+          cmp -s "$file" "$tmp/prior" || { echo "conflicting packet unit" >&2; exit 1; }
         fi
       fi
     done
+    if [[ $prior_mode == off && ( -e ${files[1]} || -e ${files[2]} ) ]]; then
+      echo "packet selector missing or inconsistent" >&2; exit 1
+    fi
+    if [[ $prior_ref != main ]]; then
+      [[ $# -ge 3 && -f ${files[1]} && -f ${files[2]} ]] || { echo "explicit active packet ref required" >&2; exit 1; }
+    fi
+    next_ref=$packet_ref
+    next_issue=$issue
     if [[ $1 == packet-worker-off ]]; then
-      for i in 2 1 0; do
+      [[ $packet_ref == "$prior_ref" && $issue == "$prior_issue" ]] || { echo "explicit active packet mission required" >&2; exit 1; }
+      next_ref=main
+      next_issue=
+    fi
+    require_quiet_cutover() {
+      local name facts loaded active file_state suffix link
+      # This verifies current manager state only. The operator must independently
+      # reconcile all tasks and remote publication effects and hold the window.
+      # See factory/README.md (Linux-only profile cutover and rollback).
+      quiet_unit() {
+        local unit=$1; shift
+        facts=$(systemctl "$@" show "$unit" -p ActiveState -p LoadState -p UnitFileState) || return 1
+        active=$(sed -n 's/^ActiveState=//p' <<< "$facts")
+        loaded=$(sed -n 's/^LoadState=//p' <<< "$facts")
+        file_state=$(sed -n 's/^UnitFileState=//p' <<< "$facts")
+        [[ $active == inactive && ( $loaded == loaded || $loaded == not-found ) ]] || return 1
+        if [[ $unit == *.timer && $loaded != not-found ]]; then
+          [[ $file_state == disabled ]] || return 1
+        fi
+      }
+      for name in getzilla-factory.service getzilla-factory-worker.service \
+        getzilla-factory-intake-sync.service getzilla-factory-intake.service getzilla-factory-intake.timer \
+        getzilla-factory-publish-select.service getzilla-factory-publish-export.service getzilla-factory-publish-export.timer; do
+        quiet_unit "$name" || return 1
+      done
+      for name in gz-publish.service gz-publish.timer; do
+        quiet_unit "$name" --user --machine=pall@.host || return 1
+      done
+      for suffix in -sync.service .service .timer; do
+        name=getzilla-factory-intake$suffix
+        [[ ! -e $system/$name && ! -L $system/$name && ! -e $system/$name.d && ! -L $system/$name.d ]] || return 1
+        for link in "$system"/*.wants/"$name" "$system"/*.requires/"$name"; do
+          [[ ! -e $link && ! -L $link ]] || return 1
+        done
+      done
+    }
+    cutover=no
+    if [[ $prior_ref != "$next_ref" || $prior_issue != "$next_issue" ]]; then
+      cutover=yes
+      require_quiet_cutover || { echo "packet cutover not quiescent" >&2; exit 1; }
+    fi
+    replace_packet_file() {
+      local i=$1 part=$2
+      if [[ -e ${files[i]} ]]; then
+        if cmp -s "${files[i]}" "$tmp/$part"; then return; fi
+        cp -p "${files[i]}" "$tmp/previous-$i"
+      fi
+      mv -T "$tmp/$part" "${files[i]}"
+      modified+=("$i")
+    }
+    if [[ $1 == packet-worker-off ]]; then
+      for i in 2 1; do
         if [[ -e ${files[i]} ]]; then
           mv -T "${files[i]}" "$tmp/previous-$i"
           modified+=("$i")
         fi
       done
+      replace_packet_file 0 off
     else
       client=$target/repository/factory/src/getzilla_factory/packet_client.py
       [[ -f $client && ! -L $client && -O $client ]]
@@ -371,16 +457,11 @@ FACTORY_SEMANTIC_ADJUDICATOR_PASSWORD=$(cat "$etc/adjudicator.password")"
       [[ -f $tool && ! -L $tool && -O $tool && $(stat -c %a "$tool") == 644 ]]
       cmp -s "$tool" "$client"
       runuser -u "$service_user" -- "$target/venv/bin/python" -IB -m getzilla_factory.packet_install
-      if [[ $replace_profile == yes ]]; then
-        cp -p "${files[0]}" "$tmp/previous-0"
-        mv -T "$tmp/profile" "${files[0]}"
-        modified+=(0)
+      if [[ $cutover == yes ]]; then
+        require_quiet_cutover || { echo "packet cutover not quiescent" >&2; exit 1; }
       fi
       for i in 0 1 2; do
-        if [[ ! -e ${files[i]} ]]; then
-          mv -T "$tmp/${parts[i]}" "${files[i]}"
-          modified+=("$i")
-        fi
+        replace_packet_file "$i" "${parts[i]}"
       done
     fi
     systemctl daemon-reload

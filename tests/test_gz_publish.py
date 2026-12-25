@@ -1025,10 +1025,14 @@ class UnitTests(unittest.TestCase):
             return (runtime / (name + ".in")).read_text(encoding="utf-8")
         unit = read("getzilla-factory-publish-export.service")
         for setting in ("User=getzilla-factory", "ProtectSystem=strict", "ProtectHome=true",
-                        "PrivateNetwork=true", "StateDirectoryMode=0755", "StateDirectory=getzilla-factory-publish"):
+                        "PrivateNetwork=true", "StateDirectoryMode=0755",
+                        "StateDirectory=getzilla-factory-publish getzilla-factory-publish-linux-only"):
             self.assertIn(setting + "\n", unit)
-        self.assertNotIn("EnvironmentFile=", unit)
+        self.assertEqual([line for line in unit.splitlines() if line.startswith("EnvironmentFile=")],
+                         ["EnvironmentFile=/etc/systemd/system/getzilla-packet.conf"])
+        self.assertNotIn("factory.env", unit)
         self.assertNotIn("jira", unit.lower())
+        self.assertIn("RestrictAddressFamilies=AF_UNIX\n", unit)
         self.assertIn("IPAddressAllow=localhost", read("getzilla-factory-publish-select.service"))
         self.assertIn("gz_publish.py", read("gz-publish.service"))
         for timer in ("getzilla-factory-publish-export.timer", "gz-publish.timer"):
