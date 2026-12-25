@@ -2138,3 +2138,5 @@
 2026-12-25T09:08:34Z merge 0 PR#1234 26a3acc9 normal automerge Jira258/13466
 2026-12-25T09:12:00Z stage 0 26a3acc9 bundle and rollback verified; push CI Jira258/13466
 2026-12-25T09:12:00Z stage 0 0694fef3 publisher clone 1.264s GREEN35 FIT Jira258/13467
+2026-12-25T09:14:46Z stage 0 PR#1236 publisher fast seed exact FIT Jira265/13468
+2026-12-25T09:14:46Z review 0 PR#1236 29be65ff8b13ae9e402cc2c04a9fa8b220ae60be
