@@ -82,9 +82,26 @@ def configured_base_ref():
     return checked_base_ref(os.environ.get("FACTORY_PACKET_BASE_REF", "main"))
 
 
-def worker_status(base, invocation, *, base_ref="main"):
+def checked_issue(base_ref, number):
     from .github_intake_context import checked_base_ref
-    suffix = "" if checked_base_ref(base_ref) == "main" else " " + base_ref
+    if checked_base_ref(base_ref) == "main":
+        if number is not None:
+            raise ValueError("unexpected main issue scope")
+    elif type(number) is not int or not 1 <= number <= 2**63 - 1:
+        raise ValueError("Linux issue scope required")
+    return number
+
+
+def configured_issue(base_ref):
+    raw = os.environ.get("FACTORY_LINUX_ONLY_ISSUE")
+    if raw is not None and not re.fullmatch(r"[1-9][0-9]{0,18}", raw):
+        raise ValueError("invalid issue scope")
+    return checked_issue(base_ref, int(raw) if raw is not None else None)
+
+
+def worker_status(base, invocation, *, base_ref="main", issue_number=None):
+    checked_issue(base_ref, issue_number)
+    suffix = "" if base_ref == "main" else f" {base_ref} issue={issue_number}"
     return f"Factory packet v2 {base} {invocation}{suffix}"
 
 
@@ -260,9 +277,9 @@ class PacketBoundary(WorkflowBoundary):
 
     repository_id = "Dimkox/Getzilla"
 
-    def __init__(self, load_current, *, base_ref="main"):
-        from .github_intake_context import checked_base_ref
-        self.base_ref = checked_base_ref(base_ref)
+    def __init__(self, load_current, *, base_ref="main", issue_number=None):
+        self.issue_number = checked_issue(base_ref, issue_number)
+        self.base_ref = base_ref
         super().__init__(load_current)
 
     def describe(self):
@@ -278,7 +295,8 @@ class PacketBoundary(WorkflowBoundary):
             raise WorkflowRejected("packet-scope-mismatch")
         key, = nodes
         issue, revision, intent = _verified(state["context"], state["bindings"][key], base_ref=self.base_ref)
-        if (nodes != {issue.plan.node_key: _node(issue)} or state["authority_digest"] != intent
+        if ((self.issue_number is not None and issue.number != self.issue_number)
+                or nodes != {issue.plan.node_key: _node(issue)} or state["authority_digest"] != intent
                 or state["graph_digest"] != revision["spec_digest"]):
             raise WorkflowRejected("packet-scope-mismatch")
         return state, nodes
@@ -350,11 +368,10 @@ def _accepted(cursor, revision, context):
     return str(task), intake, state
 
 
-def lab_boundary(base, verify_authority, actors_file, *, base_ref="main"):
+def lab_boundary(base, verify_authority, actors_file, *, base_ref="main", issue_number=None):
     """Select the oldest live pin for this release, including a leased continuation."""
     from .service import _CLAW_LAB_EXCEPTION_EXPIRY
-    from .github_intake_context import checked_base_ref
-    checked_base_ref(base_ref)
+    checked_issue(base_ref, issue_number)
     if not isinstance(base, str) or not HEX40.fullmatch(base):
         raise WorkflowRejected("packet-base-unavailable")
 
@@ -363,7 +380,7 @@ def lab_boundary(base, verify_authority, actors_file, *, base_ref="main"):
         from .settings import SettingsError
 
         selected = None
-        for issue, context in read_admissions(base_ref=base_ref):
+        for issue, context in read_admissions(base_ref=base_ref, number=issue_number):
             if context["exact_base_sha"] != base:
                 continue
             revision = expected(base, issue, base_ref=base_ref)
@@ -401,7 +418,7 @@ def lab_boundary(base, verify_authority, actors_file, *, base_ref="main"):
                     authority_digest=intake.intent_digest, graph_digest=intake.spec_digest, nodes=[node],
                     bindings={issue.plan.node_key: task}, accepted={}, context=context)
 
-    return PacketBoundary(load, base_ref=base_ref)
+    return PacketBoundary(load, base_ref=base_ref, issue_number=issue_number)
 
 
 def bind(material, candidate, grant, context, *, base_ref="main"):

@@ -357,7 +357,9 @@ class LocalModelWriter:
             checks = writer.checks
             if self.model.identity.client_id == CLIENT:
                 from . import packet_scope
-                checks = packet_scope.checks(packet_scope.verify_packet(packet, prompt, base_ref=packet_scope.configured_base_ref()).plan)
+                base_ref = packet_scope.configured_base_ref()
+                checks = packet_scope.checks(packet_scope.verify_packet(
+                    packet, prompt, base_ref=base_ref, number=packet_scope.configured_issue(base_ref)).plan)
                 red, green = checks
                 if red != green:
                     # The complete GREEN suite may omit the named regression.
