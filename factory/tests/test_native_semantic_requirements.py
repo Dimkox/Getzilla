@@ -73,6 +73,35 @@ class NativeSemanticRequirementsTests(unittest.TestCase):
         return service.publish_semantic_subject(self.packet.task_id, inputs["workspace_result_digest"],
             inputs, actor=self.actor, idempotency_key="a" * 64)
 
+    def test_native_readback_returns_only_bound_canonical_records_without_publication(self):
+        for ref, record in self.state["context"]["requirements"].items():
+            record["statement"] = "original " + ref
+        service = FactoryService(ProbeStore(self.packet, self.state), semantic_store=self.coordinator)
+        material, source = service.native_verification_source(self.packet.task_id,
+            self.inputs["workspace_result_digest"], actor=self.actor)
+        self.assertEqual(material["packet"], self.packet)
+        self.assertNotIn("acceptance_criterion:AC-999", source)
+        self.assertEqual(source["invariant:INV-001"], {"id": "INV-001", "statement": "original INV-001"})
+        self.assertEqual(source["forbidden_outcome:FORBID-001"], {"id": "FORBID-001", "statement": "original FORBID-001"})
+        source["invariant:INV-001"]["statement"] = "caller edit"
+        _, reread = service.native_verification_source(self.packet.task_id,
+            self.inputs["workspace_result_digest"], actor=self.actor)
+        self.assertEqual(reread["invariant:INV-001"]["statement"], "original INV-001")
+        with self.assertRaisesRegex(ExecutionContractError, "semantic_native_binding_mismatch"):
+            service.native_verification_source(self.packet.task_id, "f" * 64, actor=self.actor)
+        self.assertEqual(self.coordinator.published, [])
+
+    def test_native_source_readback_refuses_incomplete_or_stale_record(self):
+        service = FactoryService(ProbeStore(self.packet, self.state), semantic_store=self.coordinator)
+        with self.assertRaisesRegex(ExecutionContractError, "semantic_native_binding_mismatch"):
+            service.native_verification_source(self.packet.task_id, self.inputs["workspace_result_digest"], actor=self.actor)
+        for ref, record in self.state["context"]["requirements"].items():
+            record["statement"] = "original " + ref
+        self.state["context"]["requirements"]["INV-001"]["id"] = "FORBID-001"
+        with self.assertRaisesRegex(ExecutionContractError, "semantic_native_binding_mismatch"):
+            service.native_verification_source(self.packet.task_id, self.inputs["workspace_result_digest"], actor=self.actor)
+        self.assertEqual(self.coordinator.published, [])
+
     def test_native_missing_global_invariant_or_forbid_is_refused_before_publish(self):
         for kind in ("invariant", "forbidden_outcome"):
             with self.subTest(kind=kind):

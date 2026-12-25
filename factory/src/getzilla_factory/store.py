@@ -3322,8 +3322,9 @@ class PostgresFactoryStore:
                 raise WorkflowRejected("owner")
             return state['context']
 
-    def workflow_semantic_requirements(self, packet):
-        """Read the exact source-bound native node requirements after writer finalization."""
+    def workflow_semantic_requirements(self, packet, *, include_source=False):
+        """Read exact source-bound native node keys, or detached canonical records, after finalization."""
+        from copy import deepcopy
         from .acceptance import AcceptanceError, requirement_ref
         from .execution_contracts import ExecutionContractError
         from .semantic_contracts import RequirementRefV1
@@ -3352,7 +3353,18 @@ class PostgresFactoryStore:
                     raise ValueError()
                 # Match the writer's source scope: node-specific ACs and global invariants/forbidden outcomes.
                 required = covers | {value for value in requirements if value.startswith(("INV-", "FORBID-"))}
-                return frozenset(RequirementRefV1.from_dict(requirement_ref(value)).key for value in required)
+                bound = {RequirementRefV1.from_dict(requirement_ref(value)).key: value for value in required}
+                if include_source is not True:
+                    return frozenset(bound)
+                records = {}
+                for requirement_key, value in sorted(bound.items()):
+                    record = requirements[value]
+                    if (type(record) is not dict or record.get("id") != value
+                            or type(record.get("statement")) is not str or not record["statement"].strip()):
+                        raise ValueError()
+                    canonical_digest(record)
+                    records[requirement_key] = deepcopy(record)
+                return records
         except (WorkflowRejected, AcceptanceError, KeyError, TypeError, ValueError, AttributeError) as exc:
             raise ExecutionContractError("semantic_native_binding_mismatch") from exc
 
