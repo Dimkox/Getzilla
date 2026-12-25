@@ -549,9 +549,17 @@ class FactoryIntakeRunnerTests(unittest.TestCase):
 
     def test_provisioned_operator_has_no_other_capabilities(self):
         toolkit = Path(__file__).resolve().parents[1] / "runtime/gf_deploy.sh"
-        definition = next(line.strip() for line in toolkit.read_text().splitlines()
-                          if line.strip().startswith('actor("claw-operator"'))
-        self.assertEqual(definition, 'actor("claw-operator", "operator", ["task:submit"], ["Dimkox/Getzilla"]),')
+        source = toolkit.read_text(encoding="utf-8")
+        definitions = [line.strip() for line in source.splitlines()
+                       if line.strip().startswith('actor("claw-')]
+        self.assertIn('actor("claw-operator", "operator", ["task:submit"], ["Dimkox/Getzilla"]),', definitions)
+        # A separate credential may cancel only Getzilla tasks; never give intake,
+        # worker or the wildcard recovery actor this destructive capability.
+        self.assertEqual([line for line in definitions if '"task:cancel"' in line], [
+            'actor("claw-cancel-operator", "operator", ["task:cancel"], ["Dimkox/Getzilla"]),',
+        ])
+        self.assertIn('"claw-cancel-operator": "cancel-operator"', source)
+        self.assertRegex(source, r"for token in [^\n]*\bcancel-operator\b[^\n]*; do")
 
     def test_missing_ledger_and_database_refusal_fail_before_poll(self):
         self.store.require_claw_lab_database.side_effect = feed.AuthorityError("test-only-operator-token")
