@@ -123,6 +123,7 @@ class IntakeTimerTests(unittest.TestCase):
         dropin.parent.rmdir()
         branch = main + "FACTORY_PACKET_BASE_REF=l5/linux-only-20261225\n"
         selector.write_text(branch + "FACTORY_LINUX_ONLY_ISSUE=321\n")
+        selector.chmod(0o644)
         self.assertEqual(intake_units.selected_ref(self.units), intake_units.LINUX_BASE_REF)
         for value in (branch, branch + "FACTORY_LINUX_ONLY_ISSUE=0\n", branch + "FACTORY_LINUX_ONLY_ISSUE=01\n",
                       branch + "FACTORY_LINUX_ONLY_ISSUE=9223372036854775808\n",
