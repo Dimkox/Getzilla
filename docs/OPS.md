@@ -106,3 +106,7 @@ the rotator's deployment separate from the Factory release.
 
 Decision trail: GZDEV-258 comments 11546, 11547, 11552, 11673, 12024 and 12032;
 GZDEV-400 comment 12033; GZDEV-265 comments 12034 and 12035.
+
+### Linux-only qualification branch
+
+The owner-designated isolated qualification branch `l5/linux-only-20261225` runs the existing Ubuntu/Linux checks without provisioning Windows or macOS runners. Set `GZ_AUTOMERGE_BASE_REF=l5/linux-only-20261225` only for that branch; exact Linux, independent review, owner confirmation and resolved threads remain mandatory. Main keeps its existing policy until an independently reviewed migration. The existing main M0 signing criteria are unchanged; Linux-only evidence does not claim Windows qualification or M0 certification.

@@ -34,6 +34,8 @@ CONFIRMATION_RE = re.compile(
 REVIEWER_ACCOUNT_ENV = "GZ_AUTOMERGE_REVIEWER_ACCOUNT_ID"
 OWNER_ACCOUNT_ENV = "GZ_AUTOMERGE_OWNER_ACCOUNT_ID"
 SHARED_ACCOUNT_ENV = "GZ_AUTOMERGE_ALLOW_SHARED_ACCOUNT"
+BASE_REF_ENV = "GZ_AUTOMERGE_BASE_REF"
+LINUX_ONLY_BRANCH = "l5/linux-only-20261225"
 PROTECTED_DIRECTORIES = (
     ".github/",
     ".getzilla/",
@@ -441,8 +443,9 @@ def evaluate(number: int, verdict: dict, dry_run: bool) -> str:
         return f"# {number}: отказ draft"
     if pull.get("head", {}).get("sha") != sha:
         return f"# {number}: отказ head SHA не совпадает с ревью"
-    if pull.get("base", {}).get("ref") != "main":
-        return f"# {number}: отказ base не main"
+    base_ref = os.environ.get(BASE_REF_ENV, "main")
+    if base_ref not in {"main", LINUX_ONLY_BRANCH} or pull.get("base", {}).get("ref") != base_ref:
+        return f"# {number}: отказ base не {base_ref}"
     body = " ".join(verdict["body"].lower().split())
     explicit_owner_condition = any(
         word in body for word in ("не сливать", "после подтверждения владельца")
@@ -454,7 +457,7 @@ def evaluate(number: int, verdict: dict, dry_run: bool) -> str:
     if not owner_confirmed(number, sha, verdict["created"]):
         return f"# {number}: отказ условие требует подтверждения владельца"
     result = checks(sha)
-    if result.get("linux") != "success" or result.get("windows") != "success":
+    if result.get("linux") != "success" or (base_ref == "main" and result.get("windows") != "success"):
         return f"# {number}: отказ linux={result.get('linux', 'missing')} windows={result.get('windows', 'missing')}"
     if not review_threads_resolved(number, sha):
         return f"# {number}: отказ проверка веток обсуждения не пройдена"

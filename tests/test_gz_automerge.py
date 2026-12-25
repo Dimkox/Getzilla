@@ -347,6 +347,25 @@ class AutoMergeTest(unittest.TestCase):
         with patch.dict(os.environ, {"GZ_AUTOMERGE_REVIEWER_ACCOUNT_ID": ""}):
             self.assert_refused("вердикт Claude не найден")
 
+    def test_linux_only_branch_does_not_require_windows(self):
+        self.api.base = "l5/linux-only-20261225"
+        for optional in ([], [run("windows", 2, "completed", "failure")],
+                         [run("windows", 2, "in_progress", None)]):
+            with self.subTest(optional=optional), patch.dict(os.environ, {
+                    "GZ_AUTOMERGE_BASE_REF": self.api.base}):
+                self.api.runs = [run("linux", 1), *optional]
+                self.assertIn("сухой прогон слияние разрешено", self.main("--dry-run", "--pr", "1"))
+                self.api.runs = optional
+                self.assert_refused("linux=missing")
+        self.assertEqual([], self.api.merges)
+
+    def test_main_still_requires_windows_and_unknown_base_ref_is_refused(self):
+        self.api.runs = [run("linux", 1)]
+        with patch.dict(os.environ, {"GZ_AUTOMERGE_BASE_REF": "main"}):
+            self.assert_refused("windows=missing")
+        with patch.dict(os.environ, {"GZ_AUTOMERGE_BASE_REF": "untrusted"}):
+            self.assert_refused("base")
+
     def test_latest_check_blocks_if_pending_or_failed(self):
         for status, conclusion in (("in_progress", None), ("completed", "failure")):
             with self.subTest(status=status):

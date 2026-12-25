@@ -15,6 +15,7 @@ on:
   push:
     branches:
       - main
+      - l5/linux-only-20261225
     tags:
       - "v*"
 
@@ -823,6 +824,7 @@ jobs:
         run: python scripts/getzilla_ci_admission.py --artifacts "${{ runner.temp }}/required-evidence"
 
   windows:
+    if: github.ref != 'refs/heads/l5/linux-only-20261225' && github.base_ref != 'l5/linux-only-20261225'
     runs-on: windows-latest
     timeout-minutes: 75
     defaults:

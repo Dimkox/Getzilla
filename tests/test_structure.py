@@ -1115,6 +1115,25 @@ class StructureTests(unittest.TestCase):
         for forbidden in ('pull_request_target', ': write', 'secrets.', 'actions/checkout', 'candidate repository commands\n        run:'):
             self.assertNotIn(forbidden, producer)
 
+    def test_linux_only_ci_branch_preserves_main_and_platform_boundaries(self) -> None:
+        import yaml
+
+        branch = "l5/linux-only-20261225"
+        workflows = ROOT / ".github/workflows"
+        gate = yaml.safe_load((workflows / "getzilla.yml").read_text())
+        trigger = gate.get("on", gate.get(True))
+        self.assertEqual(trigger["push"]["branches"], ["main", branch])
+        self.assertEqual(gate["jobs"]["windows"]["if"],
+                         "github.ref != 'refs/heads/l5/linux-only-20261225' && "
+                         "github.base_ref != 'l5/linux-only-20261225'")
+        self.assertEqual(gate["jobs"]["linux"]["needs"],
+                         ["linux-core", "linux-core-tests", "live-acceptance",
+                          "security-expanded", "platform-install-results"])
+        mac = yaml.safe_load((workflows / "getzilla-macos.yml").read_text())
+        mac_trigger = mac.get("on", mac.get(True))
+        self.assertEqual(mac_trigger["pull_request"]["branches-ignore"], [branch])
+        self.assertEqual(mac_trigger["push"]["branches"], ["main"])
+
     def test_pr_workflow_gates_quickly_and_the_windows_full_suite_runs_nightly(self) -> None:
         # The informational module-by-module Windows suite took ~36 of the ~37 minutes every PR
         # waited for the required `windows` check, while gating nothing (#51). It runs on a
