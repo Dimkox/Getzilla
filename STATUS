@@ -2124,3 +2124,7 @@
 2026-12-25T08:38:00Z verify 0 T11 historical release seven exact GETs Jira270/13447
 2026-12-25T08:41:00Z publish 0 PR#1234 RED1 GREEN19 App clean; CI pending Jira258/13450
 2026-12-25T08:41:00Z review 0 PR#1234 e4c7cdc441e9896c88a14dafbb5ac7e73d6bfb35
+2026-12-25T08:43:00Z verify 0 PR#1234 exact FIT green-green no alternates Jira258/13451
+2026-12-25T08:45:25Z stage 0 #1235 T13 reversed cursor RED1/17 GREEN17/17 Jira258/13452
+2026-12-25T08:47:40Z intake 0 #1235 label last; exact P5 preflight Jira258/13453
+2026-12-25T08:49:00Z ci 1 PR#1234 T22 only; specific rerun accepted Jira258/13454
