@@ -2182,3 +2182,4 @@
 2026-12-25T14:08:00Z deploy 0 d594372e rotator 5f6d2a1a; P4 HTTP200, restarts0, timers restored
 2026-12-25T14:10:00Z intake 0 #1238 root8a2f664d DAG4/4 child07a20162 Jira258/13558
 2026-12-25T14:10:30Z claim 0 #1238 native child07a20162 leased; real free run
+2026-12-25T14:12:00Z observe 1 #1238 ProBook transport lost; outcome unknown
