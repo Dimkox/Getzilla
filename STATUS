@@ -2194,3 +2194,6 @@
 2026-12-25T15:20:00Z deploy 0 ae9b6853 HTTP200 restarts0 all timers active Jira258/13572
 2026-12-25T15:27:00Z verdict 0 PR#1244 edc54d7e959b4bbc167c5684ea92dd7b0c481078 Codex CI Jira265/13573
 2026-12-25T15:29:34Z merge 0 PR#1244 7fbe3b98 normal automerge Jira258/13577
+2026-12-25T15:31:00Z stage 0 7fbe3b98 P0 verified bundle/rollback/script Jira258/13578
+2026-12-25T15:35:00Z stage 0 PR#1237 exact refreshed T21/T22 GREEN5 FIT Jira258/13579
+2026-12-25T15:35:00Z review 0 PR#1237 c4e004c773e1e148267f539b595a62fe863e7f15
