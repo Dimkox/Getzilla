@@ -548,6 +548,24 @@ class IntakeTimerTests(unittest.TestCase):
             refresh.side_effect = OSError("offline")
             self.assertEqual(self.sync_refused(), dict(refused, stage="clone_unavailable"))
 
+    def test_explicit_profile_cannot_use_another_admission_ledger(self):
+        from getzilla_factory import packet_scope
+        from getzilla_factory.github_intake_context import LINUX_ONLY_BRANCH
+
+        with patch.object(packet_scope, "LEDGER", self.ledger), patch.dict(os.environ, {}, clear=True):
+            linux = packet_scope.ledger_for(LINUX_ONLY_BRANCH)
+            self.assertEqual(runner.selected_ledger("main", scheduled=True), self.ledger)
+            with patch.dict(os.environ, FACTORY_INTAKE_LEDGER=str(self.legacy)):
+                self.assertEqual(runner.selected_ledger("main", scheduled=True), self.legacy)
+                with patch.dict(os.environ, FACTORY_PACKET_BASE_REF="main"), self.assertRaises(ValueError):
+                    runner.selected_ledger("main", scheduled=True)
+            with patch.dict(os.environ, FACTORY_PACKET_BASE_REF=LINUX_ONLY_BRANCH):
+                self.assertEqual(runner.selected_ledger(LINUX_ONLY_BRANCH, scheduled=True), linux)
+                with patch.dict(os.environ, FACTORY_INTAKE_LEDGER=str(self.ledger)), self.assertRaises(ValueError):
+                    runner.selected_ledger(LINUX_ONLY_BRANCH, scheduled=True)
+            with patch.dict(os.environ, FACTORY_INTAKE_LEDGER=str(linux)), self.assertRaises(ValueError):
+                runner.selected_ledger("main", scheduled=True)
+
     def test_linux_sync_requires_exact_selected_state_and_ref(self):
         from getzilla_factory import intake_clone
         from getzilla_factory.github_intake_context import LINUX_ONLY_BRANCH
