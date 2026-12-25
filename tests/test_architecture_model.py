@@ -286,7 +286,10 @@ class ArchitectureModelTests(unittest.TestCase):
                 "factory/src/getzilla_factory/result_broker.py",
                 "factory/src/getzilla_factory/result_contracts.py",
             },
-            "NODE-FACTORY-WORKSPACE-BROKER": {"factory/src/getzilla_factory/workspace.py"},
+            "NODE-FACTORY-WORKSPACE-BROKER": {
+                "factory/src/getzilla_factory/workspace.py",
+                "factory/src/getzilla_factory/workspace_git_runtime.py",
+            },
         }
         for node_id, paths in expected_paths.items():
             node = nodes[node_id]
