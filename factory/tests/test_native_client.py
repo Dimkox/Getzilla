@@ -136,6 +136,7 @@ class NativeClientTests(NativeClientCase):
             body = json.loads(client.sendall.call_args.args[0].split(b"\r\n\r\n", 1)[1])
         self.assertIn("edits", body["messages"][0]["content"])
         self.assertIn("unchanged", body["messages"][0]["content"])
+        self.assertIn("occurrence", body["messages"][0]["content"])
         self.assertNotIn("complete new text", body["messages"][0]["content"])
 
     def test_exact_edits_change_only_listed_changed_paths(self):
@@ -154,6 +155,38 @@ class NativeClientTests(NativeClientCase):
             {"path": self.names[0], "old": "a = 1", "new": "a = 4"}
         ]})))
         self.assertEqual(self.answer.read_text(), "a = 4\nb = 3\n")
+
+    def test_explicit_occurrence_disambiguates_repeated_exact_original_text(self):
+        self.answer.write_text("ж=1\nvalue=1\nvalue=1\nvalue=1\n", encoding="utf-8")
+        self.apply(self.content(json.dumps({"edits": [
+            {"path": self.names[0], "old": "value=1", "new": "value=2", "occurrence": 2},
+            {"path": self.names[0], "old": "value=1", "new": "value=3", "occurrence": 3},
+        ]})))
+        self.assertEqual(self.answer.read_text(), "ж=1\nvalue=1\nvalue=2\nvalue=3\n")
+        self.assertEqual(self.other.read_text(), "other = 1\n")
+
+    def test_occurrence_validates_type_range_scope_and_overlap_before_any_write(self):
+        self.answer.write_text("aaa\naaa\n")
+        def edit(occurrence, **kw):
+            return {"path": self.names[0], "old": "aa", "new": "bb",
+                    "occurrence": occurrence, **kw}
+        for val in (False, True, 0, -1, 1.0, "1", None, 10**10):
+            with self.subTest(occurrence=val):
+                self.refuse("edit_target_invalid", self.content(json.dumps({"edits": [edit(val)]})))
+        self.refuse("non_unique_edit", self.content(json.dumps({"edits": [edit(5)]})))
+        self.refuse("overlapping_edits", self.content(json.dumps({"edits": [edit(1), edit(2)]})))
+        self.refuse("answer_invalid", self.content(json.dumps({"edits": [edit(1, extra="x")]})))
+        denied = dict(edit(1), path="private.py")
+        self.refuse("answer_scope_mismatch", self.content(json.dumps({"edits": [denied]})))
+        self.assertEqual(self.answer.read_text(), "aaa\naaa\n")
+
+    def test_occurrence_search_is_bounded_even_with_many_matches(self):
+        self.answer.write_text("a" * 5000, encoding="utf-8")
+        self.task["packet"]["limits"]["max_output_bytes"] = 8192
+        self.refuse("edit_target_invalid", self.content(json.dumps({"edits": [
+            {"path": self.names[0], "old": "a", "new": "b", "occurrence": 4097},
+        ]})))
+        self.assertEqual(self.answer.read_text(), "a" * 5000)
 
     def test_edit_validation_refuses_before_writing(self):
         def edit(old, new, path=None):
@@ -367,6 +400,17 @@ class NativeClientProxyTests(NativeClientCase):
             "task": "Increase the value", "files": {self.names[0]: BEFORE, self.names[1]: "other = 1\n"}})
         for hidden in (KEY, "private text", "parent text"):
             self.assertNotIn(hidden, call["body"].decode())
+
+    def test_explicit_occurrence_works_through_the_real_proxy_inside_boundary(self):
+        self.answer.write_text("value=1\nvalue=1\n", encoding="utf-8")
+        done = self.run_client(self.content(json.dumps({"edits": [
+            {"path": self.names[0], "old": "value=1", "new": "value=2", "occurrence": 2},
+        ]})), self.boundary())
+        self.assertEqual((done.returncode, done.stdout, done.stderr), (0, b"", b""))
+        self.assertEqual(self.answer.read_text(), "value=1\nvalue=2\n")
+        self.assertEqual(self.other.read_text(), "other = 1\n")
+        self.assertEqual(self.private.read_text(), "private text")
+        self.assertEqual(len(self.upstream.calls), 1)
 
     def test_a_refusal_prints_only_its_code_and_changes_nothing(self):
         done = self.run_client(self.content("TEXT OF THE MODEL"))
