@@ -282,8 +282,8 @@ class WorkerUnitInstallTests(unittest.TestCase):
         prototype.write_text("[Service]\nEnvironmentFile=/etc/getzilla-factory/worker-spike-dag.env\n")
         before = prototype.read_bytes()
         self.check_installed()
-        def stage(stage):
-            return subprocess.run(["bash", str(self.script), stage, self.sha], cwd=self.root,
+        def stage(stage, *args):
+            return subprocess.run(["bash", str(self.script), stage, self.sha, *args], cwd=self.root,
                                   env={"PATH": f"{self.root}:/usr/bin:/bin"}, capture_output=True, timeout=15)
 
         systemctl = self.root / "systemctl"
@@ -312,9 +312,10 @@ class WorkerUnitInstallTests(unittest.TestCase):
         self.assertEqual(before, prototype.read_bytes())
         profile = selectors[-1]
         current = profile.read_bytes()
-        legacy = current.replace(b"packet-v2", b"packet-v1")
+        legacy = current.replace(b"packet-v2", b"packet-v1").replace(b"FACTORY_PACKET_BASE_REF=main\n", b"")
         for previous in (legacy.splitlines(keepends=True)[0], legacy.replace(self.sha.encode(), b"b" * 40),
-                         current.replace(self.sha.encode(), b"b" * 40)):
+                         current.replace(self.sha.encode(), b"b" * 40),
+                         current.replace(b"FACTORY_PACKET_BASE_REF=main\n", b"")):
             profile.write_bytes(previous)
             systemctl.write_text("#!/bin/sh\nexit 1\n")
             self.assertNotEqual(stage("packet-worker").returncode, 0)
@@ -328,8 +329,65 @@ class WorkerUnitInstallTests(unittest.TestCase):
         self.assertEqual(profile.read_bytes(), current + b"UNKNOWN=1\n")
         profile.write_bytes(current)
         self.assertEqual(stage("packet-worker").returncode, 0)
+        branch = "l5/linux-only-20261225"
+        mission = "321"
+        # Simulate the real unit-state queries, without touching host systemd.
+        quiet = ('#!/bin/sh\ncase " $* " in\n'
+                 ' *" show "*) active=inactive; enabled=disabled; '
+                 'if [ -f active-unit ]; then active=active; fi; '
+                 'case " $* " in *" gz-automerge.service "*) '
+                 'if [ -f active-automerge ]; then active=active; fi;; '
+                 '*" gz-automerge.timer "*) '
+                 'if [ -f enabled-automerge ]; then enabled=enabled; fi;; esac; '
+                 'echo ActiveState=$active; echo LoadState=loaded; echo UnitFileState=$enabled; exit 0;;\n'
+                 ' *" daemon-reload "*) test ! -f fail-reload;;\n'
+                 ' *) exit 2;;\nesac\n')
+        systemctl.write_text(quiet)
+        self.assertNotEqual(stage("packet-worker", "other/branch").returncode, 0)
+        for args in ((branch,), (branch, "0"), (branch, "01"), (branch, "9223372036854775808"), ("main", mission)):
+            self.assertNotEqual(stage("packet-worker", *args).returncode, 0)
+        self.assertEqual(profile.read_bytes(), current)
+        (self.root / "active-unit").touch()
+        self.assertNotEqual(stage("packet-worker", branch, mission).returncode, 0)
+        (self.root / "active-unit").unlink()
+        for flag in ("active-automerge", "enabled-automerge"):
+            (self.root / flag).touch()
+            self.assertNotEqual(stage("packet-worker", branch, mission).returncode, 0)
+            self.assertEqual(profile.read_bytes(), current)
+            (self.root / flag).unlink()
+        old = self.units / "getzilla-factory-intake.service"
+        old.touch()
+        self.assertNotEqual(stage("packet-worker", branch, mission).returncode, 0)
+        old.unlink()
+        self.assertEqual(profile.read_bytes(), current)
+        self.assertEqual(stage("packet-worker", branch, mission).returncode, 0)
+        linux = profile.read_bytes()
+        self.assertEqual(linux, current.replace(b"FACTORY_PACKET_BASE_REF=main\n",
+            b"FACTORY_PACKET_BASE_REF=l5/linux-only-20261225\nFACTORY_LINUX_ONLY_ISSUE=321\n"))
+        profile.unlink()
+        self.assertNotEqual(stage("packet-worker-off").returncode, 0)
+        self.assertFalse(profile.exists())
+        profile.write_bytes(linux)
+        profile.chmod(0o644)
+        self.assertNotEqual(stage("packet-worker").returncode, 0)
+        self.assertNotEqual(stage("packet-worker-off", branch, "322").returncode, 0)
+        self.assertEqual(profile.read_bytes(), linux)
+        (self.root / "active-unit").touch()
+        self.assertNotEqual(stage("packet-worker", branch, "322").returncode, 0)
+        (self.root / "active-unit").unlink()
+        (self.root / "fail-reload").touch()
+        self.assertNotEqual(stage("packet-worker", "main").returncode, 0)
+        self.assertEqual(profile.read_bytes(), linux)
+        (self.root / "fail-reload").unlink()
+        self.assertEqual(stage("packet-worker-off", branch, mission).returncode, 0)
+        self.assertFalse(selector.exists())
+        self.assertFalse(selectors[1].exists())
+        self.assertEqual(profile.read_bytes(), b"FACTORY_PACKET_BASE_REF=main\n")
+        self.assertEqual(stage("packet-worker", "main").returncode, 0)
+        self.assertEqual(profile.read_bytes(), current)
         tool.rename(self.root / "missing-tools")
         self.assertEqual(stage("packet-worker-off").returncode, 0)
         self.assertFalse(selector.exists())
-        self.assertFalse(any(path.exists() for path in selectors))
+        self.assertFalse(selectors[1].exists())
+        self.assertEqual(profile.read_bytes(), b"FACTORY_PACKET_BASE_REF=main\n")
         self.assertEqual(before, prototype.read_bytes())

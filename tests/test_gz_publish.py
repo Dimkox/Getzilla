@@ -95,6 +95,16 @@ class PublicationTests(unittest.TestCase):
         export.export_result(self.repo, self.outbox, self.metadata)
         return self.outbox / RUN
 
+    def export_linux(self):
+        branch = publish.api.LINUX_ONLY_BRANCH
+        meta = dict(self.metadata)
+        meta.update(export.binding(self.issue, self.base, base_ref=branch))
+        admission = self.issue, dict(exact_base_sha=self.base, spec_digest=meta["spec_digest"])
+        with patch.object(export.packet_scope, "read_admissions", return_value=(admission,)) as read:
+            export.export_result(self.repo, self.outbox, meta, base_ref=branch, issue_number=963)
+            read.assert_called_once_with(number=self.issue.number, base_ref=branch)
+        return self.outbox / RUN
+
     def publish(self):
         publish.publish(self.outbox, self.state, self.remote)
 
@@ -136,6 +146,314 @@ class PublicationTests(unittest.TestCase):
                     with self.assertRaisesRegex(ValueError, "unsafe publisher seed"):
                         publish.Operator().clone(target)
                 self.assertFalse(any(call.args[1] == "fetch" for call in commands.call_args_list))
+
+    def test_branch_manifest_rejects_main_even_at_same_sha(self):
+        branch = publish.api.LINUX_ONLY_BRANCH
+        with self.assertRaisesRegex(ValueError, "metadata"):
+            export.identity(self.metadata, base_ref=branch)
+        meta = dict(self.metadata, base_ref=branch)
+        with self.assertRaisesRegex(ValueError, "metadata"):
+            export.identity(meta)
+        self.assertEqual(export.identity(meta, base_ref=branch), export.result_ref(TASK, RUN))
+
+    def test_branch_selection_reads_only_branch_admissions(self):
+        branch = publish.api.LINUX_ONLY_BRANCH
+        cursor = Mock()
+        cursor.fetchall.return_value = []
+        context = dict(self.admission[1], spec_digest="f" * 64)
+        expected = dict(context, source_id="dimkox/getzilla/refs/heads/" + branch + "/issues/963")
+        with patch.object(export.packet_scope, "read_admissions", return_value=((self.issue, context),)) as read:
+            with patch.object(export.packet_scope, "expected", return_value=expected):
+                self.assertEqual(export.selected(cursor, base_ref=branch, issue_number=963),
+                                 {"ready": [], "refused": False, "base_ref": branch, "issue": 963})
+        read.assert_called_once_with(number=963, on_invalid=unittest.mock.ANY, base_ref=branch)
+        self.assertEqual(cursor.execute.call_args.args[1][0], expected["source_id"])
+
+    def test_branch_inventory_never_accepts_main_manifest(self):
+        from getzilla_factory.publish_inventory import inspect_inventory
+        branch = publish.api.LINUX_ONLY_BRANCH
+        self.export()
+        self.assertIsNone(inspect_inventory(self.outbox, self.state, worker_uid=os.geteuid(), base_ref=branch, issue_number=963))
+
+    def test_branch_publisher_refuses_main_spec_with_branch_label_without_effect(self):
+        branch = publish.api.LINUX_ONLY_BRANCH
+        folder = self.export_linux()
+        manifest = json.loads((folder / "manifest.json").read_text())
+        manifest["spec_digest"] = self.metadata["spec_digest"]
+        (folder / "manifest.json").write_text(json.dumps(manifest, sort_keys=True))
+        with self.assertRaisesRegex(ValueError, "issues refused"):
+            publish.publish(self.outbox, self.state, self.remote, base_ref=branch, issue_number=963)
+        self.remote.stage_objects.assert_not_called()
+        self.remote.create_ref.assert_not_called()
+        self.remote.open_pr.assert_not_called()
+        self.remote.pr.assert_called_once_with("factory/linux-only/963-b1111111", any_base=True)
+        self.assertFalse((self.state / (RUN + ".json")).exists())
+
+    def test_linux_mission_selector_rejects_unscoped_or_wrong_issue(self):
+        branch = publish.api.LINUX_ONLY_BRANCH
+        cursor = Mock()
+        with self.assertRaisesRegex(ValueError, "issue scope"):
+            export.selected(cursor, base_ref=branch)
+        cursor.execute.assert_not_called()
+        with patch.object(export.packet_scope, "read_admissions", return_value=(self.admission,)) as read:
+            batch = export.selected(cursor, base_ref=branch, issue_number=964)
+        read.assert_called_once_with(number=964, on_invalid=unittest.mock.ANY, base_ref=branch)
+        self.assertEqual(batch["ready"], [])
+        self.assertTrue(batch["refused"])
+        cursor.execute.assert_not_called()
+
+    def test_linux_mission_cross_issue_export_and_publish_do_not_act(self):
+        branch = publish.api.LINUX_ONLY_BRANCH
+        meta = dict(self.metadata)
+        meta.update(export.binding(self.issue, self.base, base_ref=branch))
+        with self.assertRaisesRegex(ValueError, "mission issue"):
+            export.export_result(self.repo, self.outbox, meta, base_ref=branch, issue_number=964)
+        self.assertFalse(self.outbox.exists())
+        self.export_linux()
+        with self.assertRaisesRegex(ValueError, "mission issue"):
+            publish.publish(self.outbox, self.state, self.remote, base_ref=branch, issue_number=964)
+        self.remote.issue.assert_not_called()
+        self.remote.stage_objects.assert_not_called()
+        self.remote.create_ref.assert_not_called()
+        self.remote.open_pr.assert_not_called()
+
+    def test_previous_mission_only_skipped_after_exact_terminal_merge(self):
+        branch = publish.api.LINUX_ONLY_BRANCH
+        folder = self.export_linux()
+        manifest = json.loads((folder / "manifest.json").read_text())
+        self.state.mkdir(mode=0o700)
+        journal = self.state / (RUN + ".json")
+        entry = dict(stage="reviewed", number=31, manifest=manifest, base_ref=branch)
+        export.save(journal, entry)
+        title = f"Factory #963 task {TASK} run {RUN} base {self.base} model {MODEL}"
+        body = title + f"\n\nReview the changes for #963 at {manifest['head']}."
+        merge_sha = "d" * 40
+        pr = dict(number=31, state="closed", merged=True, merged_at="2026-12-25T18:00:00Z",
+                  merge_commit_sha=merge_sha, base=dict(ref=branch, repo=dict(full_name=publish.REPOSITORY)),
+                  head=dict(repo=dict(full_name=publish.REPOSITORY), ref="factory/linux-only/963-b1111111",
+                            sha=manifest["head"]), title=title, body=body)
+        commit = dict(sha=merge_sha, parents=[dict(sha=self.base), dict(sha=manifest["head"])])
+        operator = publish.Operator(base_ref=branch)
+        self.remote.completed_pr.side_effect = operator.completed_pr
+        for invalid in (dict(stage="requesting"), dict(number=True), dict(extra="unexpected")):
+            with self.subTest(invalid=invalid):
+                export.save(journal, dict(entry, **invalid))
+                with self.assertRaisesRegex(ValueError, "wrong mission issue"):
+                    publish.publish(self.outbox, self.state, self.remote, base_ref=branch, issue_number=964)
+        self.remote.completed_pr.assert_not_called()
+        export.save(journal, entry)
+        for changes in (dict(state="open", merged=False), dict(merged=False), dict(head=dict(pr["head"], sha="e"*40))):
+            with self.subTest(changes=changes):
+                with patch.object(publish.api, "gh_api", return_value=dict(pr, **changes)):
+                    with self.assertRaisesRegex(ValueError, "previous mission"):
+                        publish.publish(self.outbox, self.state, self.remote, base_ref=branch, issue_number=964)
+        with patch.object(publish.api, "gh_api", side_effect=[pr, dict(commit, parents=[dict(sha=self.base)])]):
+            with self.assertRaisesRegex(ValueError, "previous mission"):
+                publish.publish(self.outbox, self.state, self.remote, base_ref=branch, issue_number=964)
+        with patch.object(publish.api, "gh_api", side_effect=[pr, commit]) as api:
+            publish.publish(self.outbox, self.state, self.remote, base_ref=branch, issue_number=964)
+        self.assertEqual(api.call_args_list[0].args[0], publish.GITHUB + "pulls/31")
+        self.assertEqual(api.call_args_list[1].args[0], publish.GITHUB + "git/commits/" + merge_sha)
+        self.assertEqual(json.loads(journal.read_text()), entry)
+        self.remote.issue.assert_not_called()
+        self.remote.stage_objects.assert_not_called()
+        self.remote.create_ref.assert_not_called()
+        self.remote.open_pr.assert_not_called()
+        self.remote.request.assert_not_called()
+
+    def test_branch_batch_does_not_consume_main_batch(self):
+        branch = publish.api.LINUX_ONLY_BRANCH
+        ready = self.root / "ready.json"
+        ready.write_text(json.dumps({"ready": [self.metadata], "refused": False}))
+        with patch.object(export, "LINUX_READY", ready), patch.object(export, "LINUX_OUTBOX", self.outbox):
+            with self.assertRaisesRegex(ValueError, "invalid batch"):
+                export.main(["export"], base_ref=branch, issue_number=963)
+        self.assertFalse(self.outbox.exists())
+
+    def test_branch_inventory_accepts_only_matching_branch_journal(self):
+        from getzilla_factory.publish_inventory import inspect_inventory
+        branch = publish.api.LINUX_ONLY_BRANCH
+        manifest = json.loads((self.export_linux() / "manifest.json").read_text())
+        self.state.mkdir(mode=0o700)
+        journal = self.state / (RUN + ".json")
+        export.save(journal, dict(stage="creating_ref", number=None, manifest=manifest, base_ref=branch))
+        observed = inspect_inventory(self.outbox, self.state, worker_uid=os.geteuid(), base_ref=branch, issue_number=963)
+        self.assertIsNone(inspect_inventory(self.outbox, self.state, worker_uid=os.geteuid(),
+                                            base_ref=branch, issue_number=964))
+        self.assertIn("ambiguous_publication", observed.entries[0].conditions)
+        self.assertFalse(observed.complete)
+        self.assertIsNone(inspect_inventory(self.outbox, self.state, worker_uid=os.geteuid()))
+        export.save(journal, dict(stage="creating_ref", number=None, manifest=manifest))
+        self.assertIsNone(inspect_inventory(self.outbox, self.state, worker_uid=os.geteuid(), base_ref=branch, issue_number=963))
+
+    def test_linux_branch_operator_targets_only_explicit_branch(self):
+        branch = "l5/linux-only-20261225"
+        operator = publish.Operator(base_ref=branch)
+        target = self.root / "linux-seed"
+        with patch.object(publish, "_publisher_seed", return_value=None), patch.object(publish, "git") as command:
+            operator.clone(target)
+        command.assert_called_once_with(target.parent, "clone", "--no-checkout", "--no-tags",
+                                        "--single-branch", "--branch", branch,
+                                        "--no-recurse-submodules", publish.GIT_URL, str(target))
+        with patch.object(publish.api, "gh_api", side_effect=[[], {"number": 31}]) as api:
+            self.assertIsNone(operator.pr("factory/linux-only/963-abc"))
+            self.assertEqual(operator.open_pr("factory/linux-only/963-abc", "title", "body"), 31)
+        self.assertIn("base=l5%2Flinux-only-20261225", api.call_args_list[0].args[0])
+        self.assertEqual(api.call_args_list[1].args[2]["base"], branch)
+        with self.assertRaises(ValueError):
+            publish.Operator(base_ref="other")
+
+    def test_linux_branch_requires_exact_current_base_not_main_ancestor(self):
+        folder = self.export_linux()
+        manifest = json.loads((folder / "manifest.json").read_bytes())
+        target = self.root / "verification-repo"
+        self.clone(target)
+        branch = "l5/linux-only-20261225"
+        ref = "refs/remotes/origin/" + branch
+        export.git(target, "update-ref", ref, self.base)
+        publish.verify(target, folder / "change.bundle", manifest, self.issue, base_ref=branch)
+        export.git(target, "update-ref", ref, manifest["head"])
+        with self.assertRaisesRegex(ValueError, "target base changed"):
+            publish.verify(target, folder / "change.bundle", manifest, self.issue, base_ref=branch)
+
+    def linux_only_batch(self):
+        """Two real bundles on successive Linux-only bases; no live writes."""
+        old = self.export_linux()
+        self.git("switch", "-q", "--detach", self.base)
+        (self.repo / "other.txt").write_bytes(b"new base\n")
+        fresh_base = self.commit()
+        branch = publish.api.LINUX_ONLY_BRANCH
+        self.git("update-ref", "refs/heads/" + branch, fresh_base)
+        self.path.write_bytes(b"fresh change\n")
+        fresh_head = self.commit()
+        fresh_run = "c1111111-0000-4000-8000-000000000003"
+        self.git("update-ref", export.result_ref(TASK, fresh_run), fresh_head)
+        diff = export.git(self.repo, "diff", "--no-ext-diff", "--no-textconv",
+                          "--full-index", "--binary", fresh_base, fresh_head)
+        meta = dict(self.metadata, run_id=fresh_run, base=fresh_base, head=fresh_head,
+                    diff_sha256=hashlib.sha256(diff).hexdigest())
+        meta.update(export.binding(self.issue, fresh_base, base_ref=branch))
+        admission = self.issue, dict(exact_base_sha=fresh_base, spec_digest=meta["spec_digest"])
+        with patch.object(export.packet_scope, "read_admissions", return_value=(admission,)):
+            export.export_result(self.repo, self.outbox, meta, base_ref=branch, issue_number=963)
+
+        def clone(path):
+            self.git("clone", "--no-local", "--single-branch", "--no-checkout", "--branch", branch,
+                     str(self.repo), str(path))
+
+        refs = {branch: fresh_base}
+        self.remote.clone.side_effect = clone
+        self.remote.branch.side_effect = refs.get
+        self.remote.create_ref.side_effect = lambda name, sha: refs.update({name: sha})
+        return old, meta, refs
+
+    def test_linux_unstarted_exact_stale_bundle_does_not_block_fresh(self):
+        old, fresh, _ = self.linux_only_batch()
+        self.assertTrue(old.exists())
+        with self.assertRaisesRegex(ValueError, "issues refused"):
+            publish.publish(self.outbox, self.state, self.remote, base_ref=publish.api.LINUX_ONLY_BRANCH, issue_number=963)
+        self.remote.stage_objects.assert_called_once()
+        self.remote.create_ref.assert_called_once_with("factory/linux-only/963-c1111111", fresh["head"])
+        self.remote.open_pr.assert_called_once()
+        self.remote.request.assert_called_once()
+        self.assertFalse((self.state / (RUN + ".json")).exists())
+        self.assertEqual(json.loads((self.state / (fresh["run_id"] + ".json")).read_text())["stage"], "reviewed")
+
+    def test_linux_stale_uncertain_journal_is_never_skipped(self):
+        old, fresh, _ = self.linux_only_batch()
+        self.state.mkdir(mode=0o700)
+        journal = self.state / (RUN + ".json")
+        manifest = json.loads((old / "manifest.json").read_text())
+        for stage in ("staging", "creating_ref", "ref_created", "opening_pr", "pr_open", "requesting"):
+            with self.subTest(stage=stage):
+                export.save(journal, dict(stage=stage, number=31 if stage in ("pr_open", "requesting") else None,
+                                          manifest=manifest, base_ref=publish.api.LINUX_ONLY_BRANCH))
+                before = journal.read_bytes()
+                with self.assertRaisesRegex(ValueError, "target base changed"):
+                    publish.publish(self.outbox, self.state, self.remote, base_ref=publish.api.LINUX_ONLY_BRANCH, issue_number=963)
+                self.assertEqual(journal.read_bytes(), before)
+                self.assertFalse((self.state / (fresh["run_id"] + ".json")).exists())
+        self.remote.stage_objects.assert_not_called()
+        self.remote.create_ref.assert_not_called()
+        self.remote.open_pr.assert_not_called()
+        self.remote.request.assert_not_called()
+
+    def test_linux_stale_unstarted_with_existing_remote_effect_is_not_skipped(self):
+        _, fresh, refs = self.linux_only_batch()
+        stale_branch = "factory/linux-only/963-b1111111"
+        for branch_exists, pr_exists in ((True, False), (False, True)):
+            with self.subTest(branch_exists=branch_exists, pr_exists=pr_exists):
+                if branch_exists:
+                    refs[stale_branch] = self.metadata["head"]
+                else:
+                    refs.pop(stale_branch, None)
+                self.remote.pr.return_value = 31 if pr_exists else None
+                with self.assertRaisesRegex(ValueError, "branch or pull already exists"):
+                    publish.publish(self.outbox, self.state, self.remote, base_ref=publish.api.LINUX_ONLY_BRANCH, issue_number=963)
+                self.assertFalse((self.state / (fresh["run_id"] + ".json")).exists())
+        self.remote.stage_objects.assert_not_called()
+        self.remote.pr.assert_called_with(stale_branch, any_base=True)
+
+    def test_linux_pr_base_drift_after_opening_blocks_review_and_replay(self):
+        folder = self.export_linux()
+        manifest = json.loads((folder / "manifest.json").read_text())
+        branch = publish.api.LINUX_ONLY_BRANCH
+        operator = publish.Operator(base_ref=branch)
+        candidate = "factory/linux-only/963-b1111111"
+        self.state.mkdir(mode=0o700)
+        journal = self.state / (RUN + ".json")
+        entry = dict(stage="ref_created", manifest=manifest, base_ref=branch)
+        self.remote.branch.side_effect = lambda name: self.base if name == branch else manifest["head"]
+
+        def response(number, head, meta, title, body):
+            return dict(number=number, state="open", base=dict(ref=branch, sha="0" * 40),
+                        head=dict(repo=dict(full_name=publish.REPOSITORY), ref=head, sha=meta["head"]),
+                        title=title, body=body)
+
+        # The base matches before open_pr, moves afterwards: the actual readback
+        # of the newly opened PR must block any review request.
+        def drifted_check(number, head, meta, title, body):
+            with patch.object(publish.api, "gh_api", return_value=response(number, head, meta, title, body)):
+                operator.check_pr(number, head, meta, title, body)
+
+        self.remote.check_pr.side_effect = drifted_check
+        for _ in range(2):
+            with self.assertRaisesRegex(ValueError, "pull request changed"):
+                publish.deliver(self.repo, manifest, journal, entry, self.remote, base_ref=branch)
+            self.assertEqual(json.loads(journal.read_text())["stage"], "pr_open")
+        self.remote.open_pr.assert_called_once()
+        self.remote.request.assert_not_called()
+        self.remote.requested.assert_not_called()
+        self.assertEqual(self.remote.open_pr.call_args.args[0], candidate)
+
+    def test_linux_base_drift_before_staging_stays_unstarted(self):
+        manifest = json.loads((self.export_linux() / "manifest.json").read_text())
+        branch = publish.api.LINUX_ONLY_BRANCH
+        self.state.mkdir(mode=0o700)
+        journal = self.state / (RUN + ".json")
+        entry = dict(stage="new", manifest=manifest, base_ref=branch)
+        self.remote.branch.side_effect = lambda name: "0" * 40 if name == branch else None
+        with self.assertRaisesRegex(ValueError, "target base changed"):
+            publish.deliver(self.repo, manifest, journal, entry, self.remote, base_ref=branch)
+        self.assertFalse(journal.exists())
+        self.remote.stage_objects.assert_not_called()
+        self.remote.create_ref.assert_not_called()
+        self.remote.open_pr.assert_not_called()
+
+    def test_linux_remote_absence_requires_valid_observation(self):
+        branch = publish.api.LINUX_ONLY_BRANCH
+        operator = publish.Operator(base_ref=branch)
+        candidate = "factory/linux-only/963-b1111111"
+        for query in (lambda: operator.branch(candidate),
+                      lambda: operator.pr(candidate, any_base=True)):
+            with self.subTest(query=query), patch.object(publish.api, "gh_api", return_value={}):
+                with self.assertRaises(ValueError):
+                    query()
+            with patch.object(publish.api, "gh_api", return_value=[]):
+                self.assertIsNone(query())
+        with patch.object(publish.api, "gh_api", return_value=[dict(number=31)]) as api:
+            self.assertEqual(operator.pr(candidate, any_base=True), 31)
+            self.assertNotIn("&base=", api.call_args.args[0])
 
     def test_operator_without_local_release_preserves_full_remote_clone(self):
         target = self.root / "no-seed"
@@ -393,6 +711,32 @@ class PublicationTests(unittest.TestCase):
                 db.execute("INSERT INTO runs VALUES (?, ?, ?, ?, ?)", (TASK, RUN, role, state, released))
                 self.assertEqual(bool(db.execute(query, params).fetchall()), eligible)
 
+    def test_branch_completed_selector_and_packet_are_exactly_scoped(self):
+        branch = publish.api.LINUX_ONLY_BRANCH
+        context = export.packet_scope.expected(self.base, self.issue, base_ref=branch)
+        self.assertNotEqual(context["spec_digest"], self.metadata["spec_digest"])
+        cursor = Mock()
+        cursor.fetchall.return_value = []
+        with self.assertRaisesRegex(ValueError, "admission mismatch"):
+            export._completed(cursor, *self.admission, base_ref=branch)
+        cursor.execute.assert_not_called()
+        row = (TASK, RUN, self.base, 100000, "digest", {})
+        cursor.fetchall.return_value = [row]
+        result = Mock(task_id=TASK, run_id=RUN, m4_status="ready_for_human", terminal_stage="completed",
+                      exact_head_sha=self.metadata["head"], terminal_proposal_digest="e" * 64)
+        snapshot = Mock(input_head_sha=self.base, diff_digest=self.metadata["diff_sha256"])
+        packet = Mock(authority=Mock(exact_base_sha=self.base), limits=Mock(max_output_bytes=100000),
+                      legacy_intent_digest="digest", task_id=TASK, run_id=RUN)
+        cursor.fetchone.return_value = (f"local writer checks passed (model={MODEL})",)
+        with patch.object(export.PostgresFactoryStore, "_workspace_bundle", return_value=(result, snapshot, packet, None)), \
+                patch.object(export.packet_scope, "verify_packet", return_value=self.issue) as verify:
+            meta = export._completed(cursor, self.issue, context, base_ref=branch)
+        self.assertEqual(meta["base_ref"], branch)
+        self.assertEqual(meta["spec_digest"], context["spec_digest"])
+        self.assertEqual(cursor.execute.call_args_list[0].args[1], (context["source_id"], self.issue.source_digest,
+                                                                  self.base, context["spec_digest"]))
+        verify.assert_called_once_with(packet, number=self.issue.number, base_ref=branch)
+
     def test_select_requires_completed_packet_and_actual_free_model(self):
         cursor = Mock()
         cursor.fetchall.return_value = []
@@ -609,10 +953,13 @@ class PublicationTests(unittest.TestCase):
 
     def test_readonly_inventory_exposes_orphan_journal_without_replaying_publication(self):
         from getzilla_factory.publish_inventory import inspect_inventory, recheck_inventory
-        self.outbox.mkdir()
+        self.outbox.mkdir(mode=0o755)
         self.publish()  # existing fixture creates empty operator directory; no remote calls
         def observe():
             return inspect_inventory(self.outbox,self.state,worker_uid=os.geteuid())
+        self.outbox.chmod(0o775)
+        self.assertIsNone(observe())
+        self.outbox.chmod(0o755)
         empty=observe()
         self.assertIsNotNone(empty)
         self.assertFalse(empty.complete)
@@ -725,10 +1072,14 @@ class UnitTests(unittest.TestCase):
             return (runtime / (name + ".in")).read_text(encoding="utf-8")
         unit = read("getzilla-factory-publish-export.service")
         for setting in ("User=getzilla-factory", "ProtectSystem=strict", "ProtectHome=true",
-                        "PrivateNetwork=true", "StateDirectoryMode=0755", "StateDirectory=getzilla-factory-publish"):
+                        "PrivateNetwork=true", "StateDirectoryMode=0755",
+                        "StateDirectory=getzilla-factory-publish getzilla-factory-publish-linux-only"):
             self.assertIn(setting + "\n", unit)
-        self.assertNotIn("EnvironmentFile=", unit)
+        self.assertEqual([line for line in unit.splitlines() if line.startswith("EnvironmentFile=")],
+                         ["EnvironmentFile=/etc/systemd/system/getzilla-packet.conf"])
+        self.assertNotIn("factory.env", unit)
         self.assertNotIn("jira", unit.lower())
+        self.assertIn("RestrictAddressFamilies=AF_UNIX\n", unit)
         self.assertIn("IPAddressAllow=localhost", read("getzilla-factory-publish-select.service"))
         self.assertIn("gz_publish.py", read("gz-publish.service"))
         for timer in ("getzilla-factory-publish-export.timer", "gz-publish.timer"):

@@ -1057,15 +1057,17 @@ def _native_profile(profile: WorkerProfile) -> bool:
 def _packet_boundary(settings, profile):
     from .store import PostgresFactoryStore
 
+    base_ref = packet_scope.configured_base_ref()
+    issue_number = packet_scope.configured_issue(base_ref)
     if profile.selection.provider.adapter_id != packet_client.CLIENT:
-        if os.environ.get("FACTORY_PACKET_BASE"):
+        if os.environ.get("FACTORY_PACKET_BASE") or base_ref != "main":
             raise ValueError("packet_profile_required")
         return None
     if (settings.worker_id != "claw-worker" or settings.worker_repository != "Dimkox/Getzilla"
             or os.environ.get("FACTORY_WORKFLOW_ROOT_TASK")):
         raise ValueError("packet_worker_configuration")
     return packet_scope.lab_boundary(os.environ.get("FACTORY_PACKET_BASE"), PostgresFactoryStore._verify_m0_authority,
-                                     settings.actors_file)
+                                     settings.actors_file, base_ref=base_ref, issue_number=issue_number)
 
 
 def _worker_store(settings, profile, workflow_root):

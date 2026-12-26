@@ -77,12 +77,18 @@ def installed_actor_resolver(actors_file: Path, credential_file: Path, *, snapsh
     return lambda: _authorized_operator(authenticate)
 
 
-def configure(resolve_actor: Callable[[], Actor], source: IntakeContextSource):
+def configure(resolve_actor: Callable[[], Actor], source: IntakeContextSource, *, base_ref="main"):
     """Return a restricted actor and callback for the verified GitHub poller."""
     if not callable(resolve_actor) or not all(
         callable(getattr(source, method, None)) for method in ("verified_base", "build_context")
     ):
         raise ValueError("installed actor resolver and trusted intake context source are required")
+    from .github_intake_context import checked_base_ref
+    checked_base_ref(base_ref)
+    source_ref = getattr(source, "base_ref", "main")
+    if (base_ref != "main" and source_ref != base_ref
+            or isinstance(source_ref, str) and source_ref != base_ref):
+        raise ValueError("branch-aware admission is not configured")
     actor = _authorized_operator(resolve_actor)
 
     def prepare(projection: GitHubIssueProjection) -> dict:
@@ -116,7 +122,8 @@ def configure(resolve_actor: Callable[[], Actor], source: IntakeContextSource):
 
 def run(service, poller, *, resolve_actor, source, observe, clock, stop, interval_seconds: int) -> None:
     """Run only when the operator supplies authenticated, trusted dependencies."""
-    actor, prepare = configure(resolve_actor, source)
+    base_ref = getattr(poller, "base_ref", "main")
+    actor, prepare = configure(resolve_actor, source, base_ref=base_ref if isinstance(base_ref, str) else "main")
     service.run_claw_lab_github_intake(
         poller, actor=actor, prepare=prepare, observe=observe, clock=clock,
         stop=stop, interval_seconds=interval_seconds,

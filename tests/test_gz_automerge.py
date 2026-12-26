@@ -68,6 +68,8 @@ class API:
         self.runs = [run("linux", 1), run("windows", 2)]
         self.paths = [{"filename": "scripts/example.py"}]
         self.base = "main"
+        self.base_sha = OTHER
+        self.base_tip = OTHER
         self.head = SHA
         self.merges = []
         self.merge_errors = set()
@@ -99,7 +101,9 @@ class API:
             return self.paths[:100] if path.endswith("page=1") else self.paths[100:]
         if "/pulls?" in path:
             return [{"number": number} for number in self.open_numbers]
-        return {"state": "open", "draft": False, "head": {"sha": self.head}, "base": {"ref": self.base}}
+        if "/git/ref/heads/" in path:
+            return {"ref": "refs/heads/" + self.base, "object": {"type": "commit", "sha": self.base_tip}}
+        return {"state": "open", "draft": False, "head": {"sha": self.head}, "base": {"ref": self.base, "sha": self.base_sha}}
 
 
 class JiraTransportTest(unittest.TestCase):
@@ -531,6 +535,24 @@ class AutoMergeTest(unittest.TestCase):
 
     def test_execute_allows_merge(self):
         self.assertIn("слит", self.main("--execute", "--pr", "1"))
+        self.assertEqual([(1, {"merge_method": "merge", "sha": SHA})], self.api.merges)
+
+    def test_selected_exact_head_refuses_different_current_verdict(self):
+        self.assertIn("expected head", self.main("--execute", "--pr", "1", "--expected-head", OTHER))
+        self.assertEqual([], self.api.merges)
+        self.assertFalse(self.state.exists())
+        self.assertIn("слит", self.main("--execute", "--pr", "1", "--expected-head", SHA))
+        self.assertEqual([(1, {"merge_method": "merge", "sha": SHA})], self.api.merges)
+
+    def test_selected_exact_base_rechecked_before_linux_merge(self):
+        self.api.base = automerge.LINUX_ONLY_BRANCH
+        with patch.dict(os.environ, {automerge.BASE_REF_ENV: self.api.base}):
+            args = ("--execute", "--pr", "1", "--expected-head", SHA, "--expected-base-sha", OTHER)
+            self.api.base_tip = "c" * 40
+            self.assertIn("expected base", self.main(*args))
+            self.assertEqual([], self.api.merges)
+            self.api.base_tip = OTHER
+            self.assertIn("слит", self.main(*args))
         self.assertEqual([(1, {"merge_method": "merge", "sha": SHA})], self.api.merges)
 
     def test_repeated_execute_does_not_merge_again(self):
