@@ -94,7 +94,8 @@ def deliver_local(source_commit, source_tree):
     snapshot = package_stack._release_snapshot_from_tracked_head(ROOT)
     if (source_commit, source_tree) != (snapshot.head_oid, snapshot.tree_oid):
         raise LabError('source_identity_mismatch')
-    lab = Path(tempfile.mkdtemp(prefix='getzilla-local-delivery-', dir='/tmp'))
+    # mkdtemp creates a private directory atomically in the process's selected temp root.
+    lab = Path(tempfile.mkdtemp(prefix='getzilla-local-delivery-'))
     archive, unpacked, target, home = (lab / name for name in ('candidate.zip', 'source', 'app', 'home'))
     digest = package_stack.write_release_archive(ROOT, archive, snapshot)
     size = archive.stat().st_size
@@ -110,7 +111,7 @@ def deliver_local(source_commit, source_tree):
     result = subprocess.run([sys.executable, '-I', '-B', str(unpacked / 'scripts/getzilla_components.py'),
                              'status', '--project', str(target)], cwd=target, check=True,
                             capture_output=True, timeout=30,
-                            env={'HOME': str(home), 'PATH': '/usr/bin:/bin', 'LANG': 'C.UTF-8'})
+                            env={'HOME': str(home), 'PATH': '/usr/bin:/bin', 'LANG': 'C.UTF-8', 'TMPDIR': str(lab)})
     status = json.loads(result.stdout)
     if status.get('agents') != [] or status.get('selection_state') != 'selected':
         raise LabError('target_status_mismatch')

@@ -23,6 +23,7 @@ from scripts import gz_automerge  # noqa: E402
 
 REPOSITORY = 'Dimkox/Getzilla'
 BRANCH = 'l5/linux-only-20261225'
+LAB_MOUNT = '/delivery-lab'
 URL = 'https://github.com/Dimkox/Getzilla.git'
 SHA = re.compile(r'[0-9a-f]{40}')
 DIGEST = re.compile(r'[0-9a-f]{64}')
@@ -288,9 +289,10 @@ def _sandbox(work, labs, argv, *, network=False, readonly=False):
     command = ['/usr/bin/bwrap', '--unshare-all', '--unshare-user', *network_args, '--disable-userns',
                '--die-with-parent', '--new-session', '--cap-drop', 'ALL', '--clearenv',
                '--ro-bind', '/usr', '/usr', '--ro-bind', '/lib', '/lib', '--ro-bind-try', '/lib64', '/lib64',
-               '--dev', '/dev', '--proc', '/proc', '--bind', str(labs), '/tmp',
+               '--dev', '/dev', '--proc', '/proc', '--bind', str(labs), LAB_MOUNT,
                '--ro-bind' if readonly else '--bind', str(work), '/work', '--chdir', '/work',
                '--setenv', 'HOME', '/nonexistent', '--setenv', 'PATH', '/usr/bin:/bin',
+               '--setenv', 'TMPDIR', LAB_MOUNT,
                '--setenv', 'GIT_CONFIG_NOSYSTEM', '1', '--setenv', 'GIT_CONFIG_GLOBAL', '/dev/null',
                '--setenv', 'GIT_TERMINAL_PROMPT', '0', '--setenv', 'GIT_ALLOW_PROTOCOL', 'https', '--', *argv]
     result = subprocess.run(command, env={}, cwd='/', stdin=subprocess.DEVNULL, capture_output=True,
@@ -324,7 +326,7 @@ def _deliver(root, selected, merge, tree):
                                    '--expected-head', merge, '--expected-tree', tree], readonly=True)
     receipt = json.loads(output, object_pairs_hook=gz_automerge.unique_object)
     path = Path(receipt['lab_path'])
-    if path.parent != Path('/tmp') or not re.fullmatch(r'getzilla-local-delivery-[A-Za-z0-9_-]+', path.name):
+    if path.parent != Path(LAB_MOUNT) or not re.fullmatch(r'getzilla-local-delivery-[A-Za-z0-9_-]+', path.name):
         raise ObserverError('target_location_invalid')
     local = labs / path.name
     _private_dir(local)

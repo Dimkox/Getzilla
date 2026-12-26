@@ -1,7 +1,9 @@
 from pathlib import Path
 import hashlib
 import tempfile
+import stat
 import unittest
+from unittest.mock import Mock, patch
 
 from scripts import getzilla_local_delivery as lab
 
@@ -33,3 +35,17 @@ class LocalDeliveryLabTests(unittest.TestCase):
     def test_wrong_git_identity_refuses_before_new_lab(self):
         with self.assertRaisesRegex(lab.LabError, 'source_identity_mismatch'):
             lab.deliver_local('0' * 40, '1' * 40)
+
+    def test_lab_allocation_is_exclusive_under_selected_temp(self):
+        with tempfile.TemporaryDirectory() as directory:
+            commit, tree = 'a' * 40, 'b' * 40
+            snapshot = Mock(head_oid=commit, tree_oid=tree)
+            with (patch.object(lab.tempfile, 'tempdir', directory),
+                  patch.object(lab.package_stack, '_capture_release_head', return_value=(commit, tree)),
+                  patch.object(lab.package_stack, '_release_snapshot_from_tracked_head', return_value=snapshot),
+                  patch.object(lab.package_stack, 'write_release_archive', side_effect=lab.LabError('stop_after_allocation'))):
+                with self.assertRaisesRegex(lab.LabError, 'stop_after_allocation'):
+                    lab.deliver_local(commit, tree)
+            created, = Path(directory).iterdir()
+            self.assertTrue(created.name.startswith('getzilla-local-delivery-'))
+            self.assertEqual(stat.S_IMODE(created.lstat().st_mode), 0o700)
