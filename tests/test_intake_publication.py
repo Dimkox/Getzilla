@@ -15,7 +15,7 @@ from getzilla.intake_publication import (prepare_intake, recover_intake, read_in
                                        cut_digest, require_intake_ready)
 from getzilla.requirements_intake import IntakeError
 from getzilla.spec import dump_canonical_spec
-from factory.tests.product_source_fixture import SourceGraphFixture
+from factory.tests.test_product_source_fixture import SourceGraphFixture
 
 
 class PublicationTests(SourceGraphFixture, unittest.TestCase):
@@ -25,6 +25,10 @@ class PublicationTests(SourceGraphFixture, unittest.TestCase):
     def test_verified_text_product_intake_preserves_source_in_native_trace(self):
         with project_copy(git=True) as root:
             self.exercise_verified_text_product_intake(root)
+
+    def test_product_delivery_cannot_drop_unresolved_supplemental_source(self):
+        with project_copy(git=True) as root:
+            self.exercise_verified_text_product_intake(root, supplemental=True)
 
     def supplemental_fixture(self, root):
         package, intent = self.fixture(root)
@@ -80,6 +84,77 @@ class PublicationTests(SourceGraphFixture, unittest.TestCase):
                 read_intake_cut(root, include_product_sources=True)
             self.assertFalse(projected["authority"])
             self.assertFalse(projected["receipt_eligible"])
+
+    def test_adapter_candidate_compiles_into_exact_bound_v2_graph(self):
+        from getzilla import workflow_artifacts as artifacts
+        with project_copy(git=True) as root:
+            package, record = self.supplemental_fixture(root)
+            self.publish(root, record)
+            observed = read_intake_cut(root, include_product_sources=True)
+            source = observed["product_sources"]["supplemental_source"]
+            candidate = source["projection"]["adapter_candidate"]
+            route = state.require_route_owner(root)
+            tasks_path = root / ".specify" / "specs" / "tasks.md"
+            tasks_path.parent.mkdir(parents=True, exist_ok=True)
+            adapter = {"key": "adapter", "title": "Implement missing diagram adapter",
+                       "depends_on": [], "covers": source["criterion_ids"],
+                       "files": ["src/diagram_adapter.py"], "interfaces": ["read_diagram()"],
+                       "red": ["python3", "-m", "unittest", "tests.test_requirements_intake"],
+                       "green": ["python3", "-m", "unittest", "tests.test_requirements_intake"],
+                       "status": "pending", "adapter_candidate_id": candidate["candidate_id"]}
+            downstream = {key: value for key, value in adapter.items() if key != "adapter_candidate_id"}
+            downstream.update(key="retention", title="Implement retention", depends_on=["adapter"],
+                              files=["src/retention.py"], interfaces=["retain_records()"])
+            manifest = package / "workflow" / "manifest.json"
+            manifest.parent.mkdir(exist_ok=True)
+            manifest.write_text(json.dumps({"schema_version": 1, "sources": [{
+                "source_type": "spec-kit", "role": "tasks", "source_version": "1",
+                "path": tasks_path.relative_to(root).as_posix()}]}))
+
+            def compile_graph(first=adapter, second=downstream):
+                tasks_path.write_text("".join(f"<!-- AGB-TASK {json.dumps(row)} -->\n"
+                                              for row in (first, second)))
+                return artifacts.compile_task_graph(
+                    root, route["change_id"], artifacts.load_source_manifest(root, manifest), route)
+
+            graph = compile_graph()
+            self.assertEqual(graph["schema_version"], 2)
+            bound = next(task for task in graph["tasks"] if task["key"] == "adapter")
+            product = next(task for task in graph["tasks"] if task["key"] == "retention")
+            self.assertEqual(bound["adapter_source"], {
+                "candidate_id": candidate["candidate_id"], "source_commit": source["commit"],
+                "source_sha256": candidate["snapshot_digest"], "cut_digest": observed["cut_digest"],
+                "requirement_ids": source["requirement_ids"]})
+            self.assertEqual(product["depends_on"], [bound["task_id"]])
+            self.assertEqual(compile_graph(), graph)
+            with self.assertRaises(artifacts.WorkflowArtifactError):
+                compile_graph({**adapter, "adapter_candidate_id": "0" * 64})
+            with self.assertRaises(artifacts.WorkflowArtifactError):
+                compile_graph(adapter, {**downstream, "depends_on": []})
+            with self.assertRaises(artifacts.WorkflowArtifactError):
+                compile_graph({**adapter, "status": "complete"})
+            from getzilla.workflow_factory_port import NativeWorkflowPort, NativeWorkflowPortError
+            factory_source = Path(__file__).resolve().parents[1] / "factory" / "src"
+            with patch.object(sys, "path", [str(factory_source), *sys.path]):
+                from getzilla_factory.contracts import canonical_digest
+            invalid = copy.deepcopy(graph)
+            invalid["tasks"][0]["unexpected"] = True
+            with self.assertRaises(artifacts.WorkflowArtifactError):
+                artifacts.validate_task_graph(invalid)
+            compile_graph()
+            (manifest.parent / "task-graph.json").write_bytes(artifacts.canonical_json(graph))
+            with self.assertRaisesRegex(NativeWorkflowPortError, "source-adapter-qualification-not-composed"):
+                NativeWorkflowPort(root).read(None, canonical_digest)
+            marker_free = {key: value for key, value in adapter.items() if key != "adapter_candidate_id"}
+            v1 = compile_graph(marker_free)
+            self.assertEqual(v1["schema_version"], 1)
+            (manifest.parent / "task-graph.json").write_bytes(artifacts.canonical_json(v1))
+            with self.assertRaisesRegex(NativeWorkflowPortError, "source-adapter-qualification-not-composed"):
+                NativeWorkflowPort(root).read(None, canonical_digest)
+            (root / source["path"]).write_bytes(b"Changed scoped diagram")
+            self.commit_source(root, source["path"])
+            with self.assertRaises(artifacts.WorkflowArtifactError):
+                compile_graph()
 
     def test_supplemental_source_publication_cli_returns_advisory_metadata(self):
         from tests.test_workflow_artifacts_cli import _run_cli_process

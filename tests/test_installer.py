@@ -198,7 +198,7 @@ raise SystemExit(0 if result.wasSuccessful() and result.testsRun and not result.
             self.assertEqual({row['stage']: row['executed'] for row in report['stages']},
                              {'source_graph': 1, 'claim': 3, 'lifecycle_recovery': 3, 'telemetry': 3})
             self.assertTrue(all(row['status'] == 'pass' and row['errors'] == 0 for row in report['stages']))
-            source_fixture = target / 'factory/tests/product_source_fixture.py'
+            source_fixture = target / 'factory/tests/test_product_source_fixture.py'
             fixture_bytes = source_fixture.read_bytes()
             source_fixture.unlink()
             try:

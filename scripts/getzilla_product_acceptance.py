@@ -18,7 +18,7 @@ import unittest
 ROOT = Path(__file__).resolve().parents[1]
 FIXTURE_STAGES = {
     "source_graph": (
-        "factory.tests.product_source_fixture.InstalledSourceGraphTests.test_verified_text_product_intake_preserves_source_in_native_trace",
+        "factory.tests.test_product_source_fixture.InstalledSourceGraphTests.test_verified_text_product_intake_preserves_source_in_native_trace",
     ),
     "claim": (
         "factory.tests.test_workflow_claim.AtomicClaimTests.test_compile_to_real_atomic_claim_and_packet",

@@ -109,7 +109,7 @@ class SourceGraphFixture:
                                   locator={'kind':'lines','path':relative,'start':1,'end':1})
         return package, {'snapshot':data, 'requirements':requirements, 'event': {'id':'event-one','kind':'record'}}
 
-    def exercise_verified_text_product_intake(self, root, *, adopted_requirements=None):
+    def exercise_verified_text_product_intake(self, root, *, adopted_requirements=None, supplemental=False):
         from getzilla.intake_publication import trace_requirement
         from getzilla.workflow_artifacts import canonical_json, cas_write, compile_task_graph, load_source_manifest
         factory_source = ROOT / "factory" / "src"
@@ -123,6 +123,17 @@ class SourceGraphFixture:
         retention = record['snapshot']['spec']['acceptance_criteria'][0]
         retention['statement'] = record['requirements'].strip()
         snapshot = record['snapshot']
+        if supplemental:
+            path = "source.diagram"
+            content = b"fixture diagram with no native adapter"
+            (root / path).write_bytes(content)
+            snapshot["version"] = 2
+            snapshot["scope"].append(path)
+            snapshot["supplemental_source"] = {
+                "id": "diagram", "path": path, "commit": self.commit_source(root, path),
+                "sha256": hashlib.sha256(content).hexdigest(),
+                "media_type": "application/x-fixture-diagram", "requirement_ids": ["REQ-001"],
+            }
         for line, kind, fact_id, statement in (
             (2, 'invariants', 'INV-001', 'Preserve the record identity.'),
             (3, 'forbidden_outcomes', 'FORBID-001', 'Never restore a deleted record.'),
@@ -238,6 +249,11 @@ class SourceGraphFixture:
                 read_intake=read_intake_cut, expected_intake_cut=expected_cut,
                 verified_intake_draft=verified_draft,
             )
+
+        if supplemental:
+            with self.assertRaisesRegex(ContractError, "product_source_adapter_required"):
+                compile_delivery(intent, cut_digest(first["cut"]), published["verified_draft"])
+            return
 
         self.assertEqual(
             compile_delivery(intent, cut_digest(first["cut"]), published["verified_draft"])["scenario_tasks"],

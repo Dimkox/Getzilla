@@ -8,7 +8,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / '.getzilla'))
 from getzilla.requirements_intake import IntakeError, project_requirements, validate_intake
 
 
-from factory.tests.product_source_fixture import snapshot
+from factory.tests.test_product_source_fixture import snapshot
 
 class ProvenanceTests(unittest.TestCase):
     def test_measurement_snapshot_v3_contract_preserves_v1_v2_runtime(self):

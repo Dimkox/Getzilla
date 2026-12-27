@@ -9,6 +9,7 @@ from dataclasses import asdict, dataclass
 from .contracts import HEX40, canonical_digest
 from .github_delivery import DeliveryError, DeliverySubject
 from .github_delivery_transport import GhBranchTransport, _MARKER
+from .models import Actor
 
 
 @dataclass(frozen=True)
@@ -52,6 +53,36 @@ class MergedEffectObservation:
 
     def to_dict(self):
         return {**self.expectation.record(), "observed_base_tip": self.observed_base_tip}
+
+
+class VerifiedMergeAuthority:
+    """Independently read the finalized workspace and semantic verdict.
+
+    This is composed by the trusted host with existing role-separated service
+    access and its external merge authority. It does not derive a grant from
+    a continuation command, an observation's JSON or the model's claims.
+    """
+
+    def __init__(self, service, actor: Actor, external_grant):
+        if (not isinstance(actor, Actor) or actor.kind != "operator"
+                or not {"task:read", "semantic:read"} <= actor.scopes
+                or not callable(external_grant)):
+            raise DeliveryError("merge_verified_authority_unavailable")
+        self.service, self.actor, self.external_grant = service, actor, external_grant
+
+    def __call__(self, expectation):
+        if not isinstance(expectation, MergeExpectation):
+            raise DeliveryError("merge_expectation_invalid")
+        subject = expectation.subject
+        material = self.service.get_workspace_result(subject.task_id,
+            subject.workspace_result_digest, actor=self.actor)
+        if not isinstance(material, dict) or "result" not in material:
+            raise DeliveryError("merge_verified_candidate_required")
+        current = DeliverySubject.from_verified(self.service, material["result"],
+            subject.subject_digest, base_ref=subject.base_ref, actor=self.actor)
+        if current != subject:
+            raise DeliveryError("merge_verified_candidate_mismatch")
+        return self.external_grant(expectation, expectation.operation_key) is True
 
 
 class GhMergeObserver:
