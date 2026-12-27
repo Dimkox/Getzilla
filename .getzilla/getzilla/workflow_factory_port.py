@@ -66,6 +66,8 @@ class NativeWorkflowPort:
             bundle = artifacts.load_source_manifest(self.root, paths['manifest'])
             stored = artifacts.validate_task_graph(artifacts._load_stored(self.root, paths['graph']))
             graph = artifacts.compile_task_graph(self.root, change, bundle, route, stored_graph=stored)
+            if graph['schema_version'] == 2:
+                raise NativeWorkflowPortError('source-adapter-qualification-not-composed')
             head = git_head(self.root)
             authority = dict(route=route, spec_digest=canonical_spec_digest(native), head_sha=head)
             if product_root is not None:

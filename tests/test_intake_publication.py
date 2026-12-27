@@ -53,7 +53,11 @@ class PublicationTests(unittest.TestCase):
         with project_copy(git=True) as root:
             self.exercise_verified_text_product_intake(root)
 
-    def exercise_verified_text_product_intake(self, root, *, adopted_requirements=None):
+    def test_product_delivery_cannot_drop_unresolved_supplemental_source(self):
+        with project_copy(git=True) as root:
+            self.exercise_verified_text_product_intake(root, supplemental=True)
+
+    def exercise_verified_text_product_intake(self, root, *, adopted_requirements=None, supplemental=False):
         from getzilla.intake_publication import trace_requirement
         from getzilla.workflow_artifacts import canonical_json, cas_write, compile_task_graph, load_source_manifest
         factory_source = Path(__file__).resolve().parents[1] / "factory" / "src"
@@ -67,6 +71,17 @@ class PublicationTests(unittest.TestCase):
         retention = record['snapshot']['spec']['acceptance_criteria'][0]
         retention['statement'] = record['requirements'].strip()
         snapshot = record['snapshot']
+        if supplemental:
+            path = "source.diagram"
+            content = b"fixture diagram with no native adapter"
+            (root / path).write_bytes(content)
+            snapshot["version"] = 2
+            snapshot["scope"].append(path)
+            snapshot["supplemental_source"] = {
+                "id": "diagram", "path": path, "commit": self.commit_source(root, path),
+                "sha256": hashlib.sha256(content).hexdigest(),
+                "media_type": "application/x-fixture-diagram", "requirement_ids": ["REQ-001"],
+            }
         for line, kind, fact_id, statement in (
             (2, 'invariants', 'INV-001', 'Preserve the record identity.'),
             (3, 'forbidden_outcomes', 'FORBID-001', 'Never restore a deleted record.'),
@@ -183,6 +198,11 @@ class PublicationTests(unittest.TestCase):
                 verified_intake_draft=verified_draft,
             )
 
+        if supplemental:
+            with self.assertRaisesRegex(ContractError, "product_source_adapter_required"):
+                compile_delivery(intent, cut_digest(first["cut"]), published["verified_draft"])
+            return
+
         self.assertEqual(
             compile_delivery(intent, cut_digest(first["cut"]), published["verified_draft"])["scenario_tasks"],
             {"retention": trace["task_ids"]},
@@ -298,6 +318,69 @@ class PublicationTests(unittest.TestCase):
                 read_intake_cut(root, include_product_sources=True)
             self.assertFalse(projected["authority"])
             self.assertFalse(projected["receipt_eligible"])
+
+    def test_adapter_candidate_compiles_into_exact_bound_v2_graph(self):
+        from getzilla import workflow_artifacts as artifacts
+        with project_copy(git=True) as root:
+            package, record = self.supplemental_fixture(root)
+            self.publish(root, record)
+            observed = read_intake_cut(root, include_product_sources=True)
+            source = observed["product_sources"]["supplemental_source"]
+            candidate = source["projection"]["adapter_candidate"]
+            route = state.require_route_owner(root)
+            tasks_path = root / ".specify" / "specs" / "tasks.md"
+            tasks_path.parent.mkdir(parents=True, exist_ok=True)
+            adapter = {"key": "adapter", "title": "Implement missing diagram adapter",
+                       "depends_on": [], "covers": source["criterion_ids"],
+                       "files": ["src/diagram_adapter.py"], "interfaces": ["read_diagram()"],
+                       "red": ["python3", "-m", "unittest", "tests.test_requirements_intake"],
+                       "green": ["python3", "-m", "unittest", "tests.test_requirements_intake"],
+                       "status": "pending", "adapter_candidate_id": candidate["candidate_id"]}
+            downstream = {key: value for key, value in adapter.items() if key != "adapter_candidate_id"}
+            downstream.update(key="retention", title="Implement retention", depends_on=["adapter"],
+                              files=["src/retention.py"], interfaces=["retain_records()"])
+            manifest = package / "workflow" / "manifest.json"
+            manifest.parent.mkdir(exist_ok=True)
+            manifest.write_text(json.dumps({"schema_version": 1, "sources": [{
+                "source_type": "spec-kit", "role": "tasks", "source_version": "1",
+                "path": tasks_path.relative_to(root).as_posix()}]}))
+
+            def compile_graph(first=adapter, second=downstream):
+                tasks_path.write_text("".join(f"<!-- AGB-TASK {json.dumps(row)} -->\n"
+                                              for row in (first, second)))
+                return artifacts.compile_task_graph(
+                    root, route["change_id"], artifacts.load_source_manifest(root, manifest), route)
+
+            graph = compile_graph()
+            self.assertEqual(graph["schema_version"], 2)
+            bound = next(task for task in graph["tasks"] if task["key"] == "adapter")
+            product = next(task for task in graph["tasks"] if task["key"] == "retention")
+            self.assertEqual(bound["adapter_source"], {
+                "candidate_id": candidate["candidate_id"], "source_commit": source["commit"],
+                "source_sha256": candidate["snapshot_digest"], "cut_digest": observed["cut_digest"],
+                "requirement_ids": source["requirement_ids"]})
+            self.assertEqual(product["depends_on"], [bound["task_id"]])
+            self.assertEqual(compile_graph(), graph)
+            with self.assertRaises(artifacts.WorkflowArtifactError):
+                compile_graph({**adapter, "adapter_candidate_id": "0" * 64})
+            with self.assertRaises(artifacts.WorkflowArtifactError):
+                compile_graph(adapter, {**downstream, "depends_on": []})
+            with self.assertRaises(artifacts.WorkflowArtifactError):
+                compile_graph({**adapter, "status": "complete"})
+            from getzilla.workflow_factory_port import NativeWorkflowPort, NativeWorkflowPortError
+            from getzilla_factory.contracts import canonical_digest
+            invalid = copy.deepcopy(graph)
+            invalid["tasks"][0]["unexpected"] = True
+            with self.assertRaises(artifacts.WorkflowArtifactError):
+                artifacts.validate_task_graph(invalid)
+            compile_graph()
+            (manifest.parent / "task-graph.json").write_bytes(artifacts.canonical_json(graph))
+            with self.assertRaisesRegex(NativeWorkflowPortError, "source-adapter-qualification-not-composed"):
+                NativeWorkflowPort(root).read(None, canonical_digest)
+            (root / source["path"]).write_bytes(b"Changed scoped diagram")
+            self.commit_source(root, source["path"])
+            with self.assertRaises(artifacts.WorkflowArtifactError):
+                compile_graph()
 
     def test_supplemental_source_publication_cli_returns_advisory_metadata(self):
         from tests.test_workflow_artifacts_cli import _run_cli_process
