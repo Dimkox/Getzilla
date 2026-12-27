@@ -748,10 +748,23 @@ class VerificationRunnerPostgresTests(unittest.TestCase):
         ci.observe_ci.return_value = CIObservation(subject.repository_id, 42, subject.base_ref, subject.base_sha,
             subject.head_ref, subject.head_sha, subject.operation_key, 'open', False, True,
             (CheckRun(1, 'github-actions', 'linux', subject.head_sha, 'completed', 'success'),))
+        from getzilla_factory.native_review_request import NativeReviewRequester
+        review_transport = Mock()
+        review_transport.observe.return_value = None
+        def review_request(_text):
+            review_transport.observe.return_value = '12345'
+            raise TimeoutError('lost Jira response')
+        review_transport.request.side_effect = review_request
+        requester = NativeReviewRequester(fixture.service.store, actor, review_transport, 'operator-jira')
         controller = NativeDeliveryController(fixture.service, transport, ci, journal, actor=actor,
-            external_grant=lambda *_: True, required_checks=required)
+            external_grant=lambda *_: True, required_checks=required,
+            review_requester=requester, review_external_grant=lambda *_: True)
         self.assertEqual(controller.advance_verified(task.task_id, result.workspace_result_digest,
-            verdict.subject_digest).state, 'gate_required')
+            verdict.subject_digest).state, 'review_request_unknown')
+        for _ in range(2):
+            self.assertEqual(controller.advance_verified(task.task_id, result.workspace_result_digest,
+                verdict.subject_digest).state, 'gate_required')
+        review_transport.request.assert_called_once()
         transport.push_exact.assert_not_called()
         transport.create_draft.assert_not_called()
         transport.mark_ready.assert_not_called()

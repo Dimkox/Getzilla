@@ -287,6 +287,20 @@ class Operator:
             return
 
 
+class NativeReviewTransport:
+    """Use the existing reviewer queue; verify persisted exact author and comment."""
+    def observe(self,text,author):
+        require(api.JIRA_BASE==JIRA,'unexpected Jira origin')
+        matches=[str(row['id']) for row in api.comments(REVIEW)
+                 if (row.get('author') or {}).get('accountId')==author
+                 and api.flat(row['body']).strip()==text]
+        require(len(matches)<=1,'ambiguous existing review request')
+        return matches[0] if matches else None
+
+    def request(self,text):
+        Operator(api.LINUX_ONLY_BRANCH).request(text)
+
+
 def candidate_branch(manifest, base_ref):
     prefix = "factory/" if base_ref == "main" else "factory/linux-only/"
     return f"{prefix}{manifest['issue']}-" + manifest["run_id"][:8]
@@ -461,7 +475,8 @@ def main():
         configure_native_workflow_port(NativeWorkflowPort)
         from getzilla_factory.native_delivery_controller import BoundedGitHubRunner
         from getzilla_factory.native_delivery_host import main as native_main
-        return native_main(authority_port=NativeDeliveryAuthority(BoundedGitHubRunner()))
+        return native_main(authority_port=NativeDeliveryAuthority(BoundedGitHubRunner()),
+                           review_transport=NativeReviewTransport())
     if native != "false":
         print("Factory publication failed invalid native profile", file=sys.stderr)
         return 1

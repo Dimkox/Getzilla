@@ -64,3 +64,16 @@ with patch('getzilla_factory.native_delivery_host.main',side_effect=native):
             env=dict(os.environ,PYTHONPATH=str(root/'factory/src')+os.pathsep+str(root/'.getzilla')),
             capture_output=True,text=True,timeout=10)
         self.assertEqual(result.returncode,0,result.stderr)
+
+    def test_native_review_readback_matches_author_and_exact_text(self):
+        from unittest.mock import patch
+        from scripts import gz_publish
+        body='Готово к ревью Claude: PR #42, SHA: '+'a'*40
+        rows=[{'id':'100','author':{'accountId':'other'},'body':body},
+              {'id':'101','author':{'accountId':'operator'},'body':body+' changed'},
+              {'id':'102','author':{'accountId':'operator'},'body':body}]
+        with patch.object(gz_publish.api,'comments',return_value=rows):
+            self.assertEqual(gz_publish.NativeReviewTransport().observe(body,'operator'),'102')
+            rows.append({'id':'103','author':{'accountId':'operator'},'body':body})
+            with self.assertRaisesRegex(ValueError,'ambiguous'):
+                gz_publish.NativeReviewTransport().observe(body,'operator')

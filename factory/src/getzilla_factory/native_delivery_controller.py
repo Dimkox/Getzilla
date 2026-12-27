@@ -71,9 +71,11 @@ class BoundedGitHubRunner:
 
 class NativeDeliveryController:
     """Resume the existing branch/draft/ready journal, then observe exact CI."""
-    def __init__(self, service, transport, ci_observer, journal, *, actor, external_grant, required_checks):
+    def __init__(self, service, transport, ci_observer, journal, *, actor, external_grant, required_checks, review_requester=None, review_external_grant=None):
         self.service, self.transport, self.ci, self.journal = service, transport, ci_observer, journal
         self.actor, self.external_grant, self.required = actor, external_grant, required_checks
+        self.review_requester=review_requester
+        self.review_external_grant=review_external_grant
 
     def advance_verified(self, task_id, workspace_result_digest, subject_digest):
         material = self.service.get_workspace_result(task_id, workspace_result_digest, actor=self.actor)
@@ -124,6 +126,15 @@ class NativeDeliveryController:
             ready = delivery.promote(subject, draft.proposal_number, authority=ready_authority)
         if ready.state != 'ready_observed':
             return ready
+        if self.review_requester is not None:
+            if self.review_external_grant is None:
+                raise DeliveryError('review_request_authority_required')
+            from .native_review_request import VerifiedNativeReviewAuthority
+            review_authority=VerifiedNativeReviewAuthority(self.service,execution,self.actor,
+                self.review_external_grant,ready.proposal_number)
+            review=self.review_requester.advance(subject,ready.proposal_number,authority=review_authority)
+            if review!='review_requested':
+                return outcome(review,ready.proposal_number)
         try:
             ci = self.ci.observe_ci(subject, ready.proposal_number, self.required)
             if ci.proposal_number != ready.proposal_number:

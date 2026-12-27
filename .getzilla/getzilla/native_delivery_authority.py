@@ -8,7 +8,7 @@ from .state import bind_session, current_session, has_valid_approval
 
 
 _RESOURCES=frozenset({'mcp__github__native_branch_push','mcp__github__native_draft_create',
-                      'mcp__github__native_ready'})
+                      'mcp__github__native_ready','mcp__jira__native_review_request'})
 _OPERATOR_CLI=Path(__file__).resolve().parents[2]/'scripts'/'getzilla_approve.py'
 
 
