@@ -12,7 +12,7 @@ import stat
 
 from .contracts import HEX40, HEX64
 from .github_delivery import (DeliveryError, DeliverySubject, ProposalObservation, PublicationSnapshot,
-                              selected_linux_delivery_base)
+                              _exact_proposal, selected_linux_delivery_base)
 
 
 _MARKER = re.compile(r"<!-- getzilla-delivery:([0-9a-f]{64}) -->")
@@ -160,6 +160,59 @@ class GhDraftTransport:
             "head": value.head_ref, "base": value.base_ref, "draft": True,
             "maintainer_can_modify": False,
         })
+
+
+    def _ready_snapshot(self, subject, number):
+        value = self._subject(subject)
+        value.ready_request(number)
+        snapshot = self.observe(value)
+        if (snapshot.base_sha != value.base_sha or snapshot.head_sha != value.head_sha
+                or len(snapshot.proposals) != 1 or snapshot.proposals[0].number != number):
+            return snapshot, None
+        proposal = snapshot.proposals[0]
+        if not (_exact_proposal(value, proposal) or _exact_proposal(value, proposal, draft=False)):
+            return snapshot, None
+        # A non-draft flag alone is ambiguous: independently refuse editable,
+        # cross-repository or moving provider detail before returning readiness.
+        detail = self._run("GET", f"repos/{value.repository_id}/pulls/{number}")
+        try:
+            node_id = detail["node_id"]
+            base, head = detail["base"], detail["head"]
+            marks = _MARKER.findall(detail["body"]) if isinstance(detail.get("body"), str) else []
+            if (not isinstance(node_id, str) or not re.fullmatch(r"[A-Za-z0-9_+/=-]{1,256}", node_id)
+                    or detail["number"] != number or detail["state"] != "open"
+                    or detail["maintainer_can_modify"] is not False or type(detail["draft"]) is not bool
+                    or base["repo"]["full_name"] != value.repository_id or head["repo"]["full_name"] != value.repository_id
+                    or marks != [value.operation_key]):
+                raise DeliveryError("github_ready_observation_invalid")
+            actual = ProposalObservation(number, head["repo"]["full_name"], base["ref"], base["sha"],
+                head["ref"], head["sha"], marks[0], "OPEN", detail["draft"])
+            if actual != proposal:
+                raise DeliveryError("github_ready_observation_invalid")
+        except (KeyError, TypeError, ValueError, AttributeError) as exc:
+            raise DeliveryError("github_ready_observation_invalid") from exc
+        return snapshot, node_id
+
+    def observe_ready(self, subject, number):
+        snapshot, _ = self._ready_snapshot(subject, number)
+        return snapshot
+
+    def mark_ready(self, subject, number, operation_key):
+        value = self._subject(subject)
+        if operation_key != value.ready_operation_key(number):
+            raise DeliveryError("delivery_operation_binding")
+        snapshot, node_id = self._ready_snapshot(value, number)
+        if (node_id is None or len(snapshot.proposals) != 1 or not _exact_proposal(value, snapshot.proposals[0])
+                or self._ref(value, value.base_ref) != value.base_sha
+                or self._ref(value, value.head_ref) != value.head_sha):
+            raise DeliveryError("delivery_precondition")
+        # GraphQL is the provider's draft promotion operation, not a merge.
+        response = self._run("POST", "graphql", payload={
+            "query": "mutation($id: ID!) { markPullRequestReadyForReview(input: {pullRequestId: $id}) { pullRequest { id isDraft } } }",
+            "variables": {"id": node_id},
+        })
+        if not isinstance(response, dict) or response.get("errors"):
+            raise DeliveryError("github_ready_command_failed")
 
 
 class GhBranchTransport(GhDraftTransport):

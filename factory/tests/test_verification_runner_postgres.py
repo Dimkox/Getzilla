@@ -654,7 +654,8 @@ class VerificationRunnerPostgresTests(unittest.TestCase):
 
     def test_merge_authority_reads_role_separated_exact_persisted_candidate(self):
         from factory.tests.test_workflow_claim import NativeBoundaryTests
-        from getzilla_factory.github_delivery import DeliveryError, DeliverySubject
+        from getzilla_factory.github_delivery import (DeliveryError, DeliverySubject,
+            PostgresDeliveryJournal, ProposalObservation, VerifiedDeliveryAuthority)
         from getzilla_factory.github_delivery_merge import MergeExpectation, VerifiedMergeAuthority
 
         native = NativeBoundaryTests()
@@ -695,6 +696,31 @@ class VerificationRunnerPostgresTests(unittest.TestCase):
         actor = replace(fixture.coordinator_actor, scopes=frozenset({'task:read', 'semantic:read'}))
         subject = DeliverySubject.from_verified(fixture.service, result, verdict.subject_digest,
                                                 base_ref='main', actor=actor)
+        # The same real runtime command journal must refuse ready before the
+        # exact draft is durably observed, then reserve/replay it exactly once.
+        journal = PostgresDeliveryJournal(fixture.service.store, actor)
+        ready_key = subject.ready_operation_key(42)
+        ready_request = subject.ready_request(42)
+        self.assertTrue(VerifiedDeliveryAuthority(fixture.service, result, actor, lambda *_: True,
+            proposal_number=42)(subject, ready_key))
+        with self.assertRaises(DeliveryError):
+            VerifiedDeliveryAuthority(fixture.service, result, actor, lambda *_: True)(subject, ready_key)
+        with self.assertRaises(DeliveryError):
+            VerifiedDeliveryAuthority(fixture.service, result, actor, lambda *_: True,
+                proposal_number=43)(subject, ready_key)
+        with self.assertRaisesRegex(DeliveryError, 'delivery_draft_unverified'):
+            journal.prepare(ready_key, ready_request)
+        draft = ProposalObservation(42, subject.repository_id, subject.base_ref, subject.base_sha,
+            subject.head_ref, subject.head_sha, subject.operation_key, 'OPEN', True)
+        self.assertTrue(journal.prepare(subject.operation_key, subject.request()))
+        journal.complete(subject.operation_key, subject.request(), draft)
+        self.assertTrue(journal.require_proposal(subject, 42))
+        self.assertTrue(journal.prepare(ready_key, ready_request))
+        self.assertFalse(journal.prepare(ready_key, ready_request))
+        journal.complete(ready_key, ready_request, replace(draft, draft=False))
+        journal.complete(ready_key, ready_request, replace(draft, draft=False))
+        with self.assertRaises(DeliveryError):
+            journal.complete(ready_key, ready_request, draft)
         git('checkout', '-q', '--detach', base)
         git('merge', '--no-ff', '-m', 'fixture integration', head)
         expectation = MergeExpectation(subject, 42, git('rev-parse', 'HEAD'), git('rev-parse', 'HEAD^{tree}'))
