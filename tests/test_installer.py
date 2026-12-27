@@ -181,6 +181,36 @@ raise SystemExit(0 if result.wasSuccessful() and result.testsRun and not result.
                     return subprocess.run([sys.executable, '-I', '-c', code, str(target), *targets],
                                           cwd=target, env=environment, text=True, capture_output=True, timeout=90)
 
+            def run_acceptance():
+                with tempfile.TemporaryDirectory(prefix='factory-installed-control-', dir=os.path.realpath('/tmp')) as child_temp:
+                    environment = dict(os.environ, TMPDIR=child_temp, TEMP=child_temp, TMP=child_temp)
+                    return subprocess.run([sys.executable, '-I', str(target / 'scripts/getzilla_product_acceptance.py'),
+                                           '--fixture-only'], cwd=target, env=environment,
+                                          text=True, capture_output=True, timeout=90)
+
+            self.assertFalse((target / 'tests').exists())
+            acceptance = run_acceptance()
+            self.assertEqual(acceptance.returncode, 0, acceptance.stdout + acceptance.stderr)
+            report = json.loads(acceptance.stdout)
+            self.assertEqual(report['fixture_status'], 'pass')
+            self.assertIs(report['qualified'], False)
+            self.assertEqual(report['live']['status'], 'not_run')
+            self.assertEqual({row['stage']: row['executed'] for row in report['stages']},
+                             {'source_graph': 1, 'claim': 3, 'lifecycle_recovery': 3, 'telemetry': 3})
+            self.assertTrue(all(row['status'] == 'pass' and row['errors'] == 0 for row in report['stages']))
+            source_fixture = target / 'factory/tests/product_source_fixture.py'
+            fixture_bytes = source_fixture.read_bytes()
+            source_fixture.unlink()
+            try:
+                incomplete = run_acceptance()
+                self.assertEqual(incomplete.returncode, 1, incomplete.stdout + incomplete.stderr)
+                failed = json.loads(incomplete.stdout)
+                self.assertIs(failed['qualified'], False)
+                self.assertEqual(failed['fixture_status'], 'fail')
+                source_stage, = (row for row in failed['stages'] if row['stage'] == 'source_graph')
+                self.assertEqual((source_stage['status'], source_stage['errors']), ('fail', 1))
+            finally:
+                source_fixture.write_bytes(fixture_bytes)
             result = run()
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
             helper = target / 'factory/tests/json_schema_subset.py'
