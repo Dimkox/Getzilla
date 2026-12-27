@@ -19,6 +19,7 @@ class Runner:
         self.calls = []
         self.posted = None
         self.base_sha = value.base_sha
+        self.default_branch = value.base_ref
         self.head_sha = value.head_sha
         self.proposals = []
         self.details = {}
@@ -40,7 +41,7 @@ class Runner:
         elif "/pulls" in " ".join(argv):
             data = self.proposals
         else:
-            data = {"full_name": self.value.repository_id, "default_branch": self.value.base_ref}
+            data = {"full_name": self.value.repository_id, "default_branch": self.default_branch}
         return SimpleNamespace(returncode=0, stdout=json.dumps(data).encode(), stderr=b"")
 
 
@@ -69,6 +70,34 @@ class GhTransportTests(unittest.TestCase):
         self.assertIs(self.runner.posted["maintainer_can_modify"], False)
         self.assertIn(self.value.operation_key, self.runner.posted["body"])
         self.assertTrue(all(call["timeout_seconds"] == 30 for call in self.runner.calls))
+
+    def test_exact_linux_profile_observes_nondefault_branch_without_widening_scope(self):
+        from getzilla_factory.github_intake_context import LINUX_ONLY_BRANCH
+
+        def configured(value):
+            runner = Runner(value)
+            runner.default_branch = "main"
+            transport = GhDraftTransport(repository_id=value.repository_id, base_ref=value.base_ref,
+                gh_path=self.gh, gh_sha256=sha256(self.gh.read_bytes()).hexdigest(),
+                auth_environment=lambda: {"HOME": str(self.root)}, runner=runner)
+            return transport, runner
+
+        selected = replace(self.value, base_ref=LINUX_ONLY_BRANCH)
+        transport, runner = configured(selected)
+        observed = transport.observe(selected)
+        self.assertEqual((observed.base_ref, observed.base_sha), (LINUX_ONLY_BRANCH, selected.base_sha))
+        transport.create_draft(selected, selected.operation_key)
+        self.assertEqual(runner.posted["base"], LINUX_ONLY_BRANCH)
+        with self.assertRaisesRegex(DeliveryError, "delivery_subject_invalid"):
+            replace(selected, repository_id="other/repo")
+        forbidden = replace(selected, base_ref="untrusted-branch")
+        rejected, rejected_runner = configured(forbidden)
+        with self.assertRaisesRegex(DeliveryError, "github_repository_binding"):
+            rejected.observe(forbidden)
+        self.assertIsNone(rejected_runner.posted)
+        runner.default_branch = "another-default"
+        with self.assertRaisesRegex(DeliveryError, "github_repository_binding"):
+            transport.observe(selected)
 
     def test_changed_base_refuses_post_even_after_previous_observation(self):
         self.transport.observe(self.value)
