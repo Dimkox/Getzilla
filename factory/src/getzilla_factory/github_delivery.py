@@ -22,6 +22,13 @@ _ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:-]{0,127}")
 _REF = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,99}")
 
 
+def selected_linux_delivery_base(repository_id, base_ref):
+    """The only authorized nondefault slash-qualified profile is existing Linux intake."""
+    from .github_intake_context import REPOSITORY, LINUX_ONLY_BRANCH
+
+    return repository_id == REPOSITORY and base_ref == LINUX_ONLY_BRANCH
+
+
 @dataclass(frozen=True)
 class DeliverySubject:
     repository_id: str
@@ -45,7 +52,8 @@ class DeliverySubject:
                 or any(not isinstance(value, str) or not HEX40.fullmatch(value)
                        for value in (self.base_sha, self.head_sha))
                 or self.base_sha == self.head_sha
-                or not isinstance(self.base_ref, str) or not _REF.fullmatch(self.base_ref)
+                or not isinstance(self.base_ref, str) or (not _REF.fullmatch(self.base_ref)
+                    and not selected_linux_delivery_base(self.repository_id, self.base_ref))
                 or ".." in self.base_ref or self.base_ref.endswith((".", ".lock"))):
             raise DeliveryError("delivery_subject_invalid")
 

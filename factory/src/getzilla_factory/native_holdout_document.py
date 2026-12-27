@@ -221,3 +221,33 @@ def observe_native_holdout(service, result, path, digest, scratch, *, actor, ena
         raise ContractError('native_holdout_execution_stale')
     return NativeHoldoutObservation(document.document_digest, result.workspace_result_digest,
                                     result.exact_head_sha, document.input_head_sha, tuple(observations))
+
+
+def verify_pinned_native_holdout(service, result, path, digest, scratch, *, verifier,
+                               validator_actor, adjudicator_actor, actor, enabled=False):
+    """Publish an independent verdict only for a current root-custodied holdout.
+
+    The legacy observation API does not publish. This coordinator path requires
+    actual role-separated semantic authority and strict pure probes. Unknown or
+    unsupported richer probes stay unproven, not accepted.
+    """
+    from .native_verification import NativeProbeBinding, verify_native_result
+
+    qualified = read_native_holdout_source(service, result, path, digest, actor=actor, enabled=enabled)
+    document = qualified.document
+    boundary = service.store.workflow_boundary
+    if (type(boundary) is not NativeWorkflowBoundary or boundary.repository_id != document.repository_id
+            or not isinstance(scratch, Path)):
+        raise ContractError('native_holdout_execution_unqualified')
+    plan = tuple(NativeProbeBinding(binding.requirement, binding.source_digest, binding.probe)
+                 for binding in document.bindings)
+
+    def recheck():
+        observed = read_native_holdout_source(service, result, path, digest, actor=actor, enabled=enabled)
+        if observed != qualified or service.store.workflow_boundary is not boundary:
+            raise ContractError('native_holdout_execution_stale')
+
+    return verify_native_result(service, result, boundary.root, scratch, plan,
+        verifier=verifier, validator_actor=validator_actor, adjudicator_actor=adjudicator_actor,
+        actor=actor, risk_level=document.risk_level, diff_limit=document.diff_limit,
+        _holdout_recheck=recheck, _holdout_digest=document.document_digest)
