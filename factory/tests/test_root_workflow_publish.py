@@ -168,7 +168,7 @@ class FirstMergeTransactionTests(unittest.TestCase):
         from getzilla_factory.workflow import root_workflow_continuation_key, root_workflow_publication_key
 
         fixture = MergedEffectTests("test_exact_merge_observation_and_advanced_base")
-        fixture.setUp()
+        fixture.setUp(native_regression=True)
         self.addCleanup(fixture.doCleanups)
         self.fixture = fixture
         self.now = datetime.now(timezone.utc)

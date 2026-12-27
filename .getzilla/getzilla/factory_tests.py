@@ -64,6 +64,8 @@ _DATABASE_CLASSES = {
     "test_verification_runner_postgres.VerificationRunnerPostgresTests": "FACTORY_TEST_DATABASE_URL must name a disposable database",
 }
 _DATABASE_CASES = {
+    "test_t10_integrated_parent.FirstMergeWriterPreflightTests.test_real_postgres_rebind_rolls_back_replays_and_exposes_only_successor":
+        "requires disposable Factory PostgreSQL",
     "test_root_workflow_publish.FirstMergePostgresTests.test_real_postgres_rebind_rolls_back_replays_and_exposes_only_successor":
         "requires disposable Factory PostgreSQL",
     "test_landing_failover_cli.UnixCallerTests.test_absent_primary_real_unix_secondary_lost_post_recovers_existing_winner":
