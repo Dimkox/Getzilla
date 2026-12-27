@@ -456,6 +456,9 @@ def main():
         # host profile refuses simultaneous legacy packet scope and missing custody.
         sys.path.insert(0, str(Path(__file__).resolve().parents[1] / ".getzilla"))
         from getzilla.native_delivery_authority import NativeDeliveryAuthority
+        from getzilla.workflow_factory_port import NativeWorkflowPort
+        from getzilla_factory.workflow import configure_native_workflow_port
+        configure_native_workflow_port(NativeWorkflowPort)
         from getzilla_factory.native_delivery_controller import BoundedGitHubRunner
         from getzilla_factory.native_delivery_host import main as native_main
         return native_main(authority_port=NativeDeliveryAuthority(BoundedGitHubRunner()))

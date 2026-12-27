@@ -39,3 +39,28 @@ class ExistingPublisherTests(unittest.TestCase):
         with patch('getzilla.native_delivery_authority.has_valid_approval',return_value=True):
             self.assertTrue(port.grant(Path('/trusted-workflow'),'policy','mcp__github__native_ready','a'*64))
         runner.run.assert_not_called()
+
+    def test_native_publisher_registers_workflow_port_in_fresh_process(self):
+        import os
+        import subprocess
+        import sys
+        from pathlib import Path
+        root=Path(__file__).resolve().parents[1]
+        code="""from unittest.mock import patch
+from pathlib import Path
+from scripts import gz_publish
+from getzilla_factory.store import PostgresFactoryStore
+from getzilla_factory.workflow import NativeWorkflowBoundary
+import os
+os.environ['FACTORY_NATIVE_DELIVERY_ENABLED']='true'
+def native(**kwargs):
+    store=PostgresFactoryStore('postgresql://not-connected',workflow_root=Path.cwd(),workflow_repository='Dimkox/Getzilla')
+    assert type(store.workflow_boundary) is NativeWorkflowBoundary
+    return 0
+with patch('getzilla_factory.native_delivery_host.main',side_effect=native):
+    assert gz_publish.main()==0
+"""
+        result=subprocess.run([sys.executable,'-c',code],cwd=root,
+            env=dict(os.environ,PYTHONPATH=str(root/'factory/src')+os.pathsep+str(root/'.getzilla')),
+            capture_output=True,text=True,timeout=10)
+        self.assertEqual(result.returncode,0,result.stderr)

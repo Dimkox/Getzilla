@@ -650,6 +650,17 @@ class VerificationRunnerPostgresTests(unittest.TestCase):
             readback = fixture.service.get_semantic_verdict(task.task_id, verdict.subject_digest,
                 actor=fixture.coordinator_actor)
             self.assertEqual(readback["verdict"], verdict.to_dict())
+            from getzilla_factory.native_delivery_controller import verify_pinned_verdict_readback
+            actual_subject=fixture.service.get_semantic_subject(task.task_id,verdict.subject_digest,
+                actor=fixture.coordinator_actor).subject
+            verify_pinned_verdict_readback(fixture.service,actual_subject,readback,
+                read_document(matching),fixture.runner.verifier)
+            with self.assertRaisesRegex(ContractError,'native_holdout_replay_authority_mismatch'):
+                verify_pinned_verdict_readback(fixture.service,actual_subject,readback,
+                    read_document(original),fixture.runner.verifier)
+            with self.assertRaisesRegex(ContractError,'native_holdout_replay_authority_mismatch'):
+                verify_pinned_verdict_readback(fixture.service,actual_subject,readback,
+                    read_document(matching),replace(fixture.runner.verifier,context_digest='a'*64))
             self.assertFalse(list(Path(isolated).iterdir()))
 
     def test_merge_authority_reads_role_separated_exact_persisted_candidate(self):

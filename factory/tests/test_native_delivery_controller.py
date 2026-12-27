@@ -92,9 +92,34 @@ class ControllerTests(unittest.TestCase):
         f.service.store._transaction=transaction
         f.service.store._command_replay=replay
         f.service.store._record_command=record
-        qualified=SimpleNamespace(document=SimpleNamespace(document_digest='f'*64))
+        from getzilla_factory.semantic_adjudication import adjudicate
+        from getzilla_factory.semantic_contracts import SemanticCoverageV1
+        original=f.service.get_semantic_subject(f.result.task_id,self.verdict.subject_digest,actor=f.coordinator_actor)
+        bindings=tuple(SimpleNamespace(requirement=item,source_digest='b'*64,probe=SimpleNamespace(digest='c'*64))
+                       for item in original.subject.requirements)
+        evidence=['d'*64 for _ in bindings]
+        plan=[{'requirement':item.requirement.key,'source':item.source_digest,'probe':item.probe.digest} for item in bindings]
+        evidence_digest=canonical_digest(evidence)
+        root=replace(original.subject,holdout_evidence_digest=evidence_digest,
+            review_evidence_digest=canonical_digest({'plan':canonical_digest(plan),'evidence':evidence_digest,
+                'holdout_document_digest':'f'*64}))
+        cov=SemanticCoverageV1.from_dict({'schema_version':1,'subject_digest':root.digest,'validator':f.verifier.to_dict(),
+            'entries':[{'requirement':item.requirement.to_dict(),'status':'proven','evidence_refs':['native-holdout:'+digest]}
+                       for item,digest in zip(bindings,evidence,strict=True)],'coverage_millionths':1_000_000})
+        verdict=adjudicate(root,(),(cov,))
+        record=replace(original,subject=root)
+        f.service.get_semantic_subject=Mock(return_value=record)
+        f.service.get_semantic_verdict=Mock(return_value={'verdict':verdict.to_dict(),'verdict_digest':verdict.digest,
+            'evidence_set_digest':'e'*64})
+        assignment={'schema_version':1,'subject_digest':root.digest,'validator':f.verifier.to_dict()}
+        material={'subject':root,'evidence_set_digest':'e'*64,'assignment_bodies':{canonical_digest(assignment):assignment},
+            'findings':(),'coverages':(cov,)}
+        f.service.semantic_adjudicator_store=Mock()
+        f.service.semantic_adjudicator_store.adjudication_material.return_value=material
+        qualified=SimpleNamespace(document=SimpleNamespace(document_digest='f'*64,task_id=f.result.task_id,
+            risk_level=root.risk_level,diff_limit=root.diff_limit,bindings=bindings))
         with patch('getzilla_factory.native_holdout_document.read_native_holdout_source',return_value=qualified) as source, \
-                patch('getzilla_factory.native_holdout_document.verify_pinned_native_holdout',return_value=self.verdict) as verify:
+                patch('getzilla_factory.native_holdout_document.verify_pinned_native_holdout',return_value=verdict) as verify:
             args=dict(verifier=f.verifier,validator_actor=f.validator_actor,
                 adjudicator_actor=f.adjudicator_actor,actor=f.coordinator_actor)
             first=verify_or_reuse_pinned(f.service,f.result,None,'f'*64,None,**args)
@@ -103,6 +128,16 @@ class ControllerTests(unittest.TestCase):
             self.assertEqual(source.call_count,2)
             verify.assert_called_once()
             self.assertEqual(len(rows),1)
+            # Runtime journal can point to an existing PASS but it cannot change
+            # the independent role's pinned verifier assignment/holdout evidence.
+            from getzilla_factory.contracts import ContractError
+            material['assignment_bodies']={}
+            with self.assertRaisesRegex(ContractError,'native_holdout_replay_authority_mismatch'):
+                verify_or_reuse_pinned(f.service,f.result,None,'f'*64,None,**args)
+            material['assignment_bodies']={canonical_digest(assignment):assignment}
+            qualified.document.document_digest='a'*64
+            with self.assertRaisesRegex(ContractError,'native_holdout_replay_authority_mismatch'):
+                verify_or_reuse_pinned(f.service,f.result,None,'f'*64,None,**args)
 
 
 class BoundedRunnerTests(unittest.TestCase):

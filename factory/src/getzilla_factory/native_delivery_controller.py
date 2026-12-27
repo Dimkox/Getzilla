@@ -133,6 +133,43 @@ class NativeDeliveryController:
             return outcome('unknown', ready.proposal_number)
 
 
+def verify_pinned_verdict_readback(service, subject, stored, document, verifier):
+    """Reconstruct pinned evidence from the independent adjudicator role, not runtime receipts."""
+    from .contracts import HEX64, ContractError, canonical_digest
+    from .semantic_contracts import SemanticVerdictV1
+    from .semantic_adjudication import adjudicate
+    material=service.semantic_adjudicator_store.adjudication_material(document.task_id,subject.digest)
+    coverage=material['coverages']
+    assignment={'schema_version':1,'subject_digest':subject.digest,'validator':verifier.to_dict()}
+    assignment_digest=canonical_digest(assignment)
+    if (material['subject']!=subject or material['evidence_set_digest']!=stored['evidence_set_digest']
+            or material['assignment_bodies']!={assignment_digest:assignment}
+            or len(coverage)!=1 or coverage[0].validator!=verifier
+            or subject.risk_level!=document.risk_level or subject.diff_limit!=document.diff_limit):
+        raise ContractError('native_holdout_replay_authority_mismatch')
+    coverage[0].validate_for(subject)
+    entries={entry.requirement.key:entry for entry in coverage[0].entries}
+    plan=[]
+    evidence=[]
+    for binding in document.bindings:
+        entry=entries.get(binding.requirement.key)
+        if (entry is None or len(entry.evidence_refs)!=1
+                or not entry.evidence_refs[0].startswith('native-holdout:')):
+            raise ContractError('native_holdout_replay_authority_mismatch')
+        digest=entry.evidence_refs[0].removeprefix('native-holdout:')
+        if not HEX64.fullmatch(digest):
+            raise ContractError('native_holdout_replay_authority_mismatch')
+        plan.append({'requirement':binding.requirement.key,'source':binding.source_digest,'probe':binding.probe.digest})
+        evidence.append(digest)
+    evidence_digest=canonical_digest(evidence)
+    review_digest=canonical_digest({'plan':canonical_digest(plan),'evidence':evidence_digest,
+                                   'holdout_document_digest':document.document_digest})
+    verdict=SemanticVerdictV1.from_dict(stored['verdict'])
+    if (subject.holdout_evidence_digest!=evidence_digest or subject.review_evidence_digest!=review_digest
+            or adjudicate(subject,material['findings'],coverage)!=verdict):
+        raise ContractError('native_holdout_replay_authority_mismatch')
+
+
 def verify_or_reuse_pinned(service, result, path, digest, scratch, *, verifier, validator_actor,
                            adjudicator_actor, actor):
     """Use the existing immutable command journal; never reuse unbound evidence."""
@@ -161,6 +198,7 @@ def verify_or_reuse_pinned(service, result, path, digest, scratch, *, verifier, 
                 or verdict.digest != receipt['verdict_digest'] or verdict.digest != stored['verdict_digest']
                 or verdict.decision != receipt['decision']):
             raise DeliveryError('native_verification_receipt_invalid')
+        verify_pinned_verdict_readback(service,record.subject,stored,qualified.document,verifier)
         return verdict
 
     with service.store._transaction() as cursor:
