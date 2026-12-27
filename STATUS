@@ -2288,3 +2288,8 @@
 2026-12-27T17:42:00Z stage 0 PR#1272 957f752a T07/T09/T16 exact union FIT PASS
 2026-12-27T17:44:00Z stage 0 PR#1214 3a9d9321 real archive session RED/GREEN7
 2026-12-27T17:47:00Z stage 0 PR#1271 823628ba Bandit fix and exact parent
+2026-12-27T18:06:49Z merge 0 PR#1214 8f72c52b #1225 ancestor closed Jira258/13807
+2026-12-27T18:29:00Z stage 0 PR#1273 5845edab replay/port P1 fixes FIT PASS
+2026-12-27T18:35:00Z stage 0 PR#1274 18f63a24 exact review request journal
+2026-12-27T18:45:46Z claw 0 6719046b read-only live API worker active; dirty checkout preserved
+2026-12-27T18:48:00Z stage 0 PR#1275 f227174e exact App/owner gate delegation FIT PASS
