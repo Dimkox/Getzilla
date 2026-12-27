@@ -159,6 +159,14 @@ class NativeDeliveryController:
                             and self.codex_receipt_grant(value,key) is True)
                 state=self.owner_gate.advance(subject,ready.proposal_number,authorize=owner_grant,
                     authorize_review=reviewer_grant)
+            if state=='awaiting_merge' and self.merge_consumer is not None:
+                if self.merge_external_grant is None:
+                    raise DeliveryError('native_merge_authority_required')
+                def merge_grant(value,key):
+                    current=DeliverySubject.from_verified(self.service,execution,value.subject_digest,
+                        base_ref=value.base_ref,actor=self.actor)
+                    return current==subject and value==subject and self.merge_external_grant(value,key) is True
+                return self.merge_consumer.advance(subject,ready.proposal_number,authorize=merge_grant)
             return outcome(state,ready.proposal_number)
         except (DeliveryError, OSError, AttributeError, TypeError):
             return outcome('unknown', ready.proposal_number)

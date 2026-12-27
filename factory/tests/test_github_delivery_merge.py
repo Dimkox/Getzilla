@@ -9,7 +9,7 @@ import sys
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 import unittest
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 from factory.tests.test_github_delivery import subject
 from factory.tests.test_github_delivery_branch import LocalGitFixtureRunner
@@ -109,6 +109,27 @@ class MergedEffectTests(unittest.TestCase):
         self.assertEqual(proof.operation_key, self.expectation.operation_key)
         self.assertEqual(proof.to_dict()["subject"]["head_sha"], self.value.head_sha)
         self.assertTrue(all("POST" not in argv and "push" not in argv for argv in self.calls))
+
+    def test_advanced_remote_tip_absent_locally_is_fetched_for_ancestry(self):
+        repo=self.observer.transport.repository_root
+        other=repo.parent/'remote-only'
+        subprocess.check_call(('git','clone','-q','--no-hardlinks',str(repo),str(other)))
+        subprocess.check_call(('git','-C',str(other),'config','user.name','fixture'))
+        subprocess.check_call(('git','-C',str(other),'config','user.email','fixture@example.invalid'))
+        subprocess.check_call(('git','-C',str(other),'checkout','-q','--detach',self.expectation.merge_sha))
+        subprocess.check_call(('git','-C',str(other),'commit','--allow-empty','-qm','remote only tip'))
+        self.tip=subprocess.check_output(('git','-C',str(other),'rev-parse','HEAD'),text=True).strip()
+        with self.assertRaises(subprocess.CalledProcessError):
+            self.run('cat-file','-t',self.tip)
+        def fetch(value,sha):
+            self.assertEqual(value,self.value)
+            self.assertEqual(sha,self.tip)
+            self.run('fetch','--no-tags','--no-write-fetch-head',str(other),sha)
+        with patch.object(self.observer.transport,'fetch_merge_object',side_effect=fetch) as fetched:
+            proof=self.observe()
+        fetched.assert_called_once_with(self.value,self.tip)
+        self.assertEqual(proof.observed_base_tip,self.tip)
+        self.assertEqual(self.run('rev-parse','HEAD'),self.expectation.merge_sha)
 
     def test_unmerged_and_ambiguous_proposal_refused(self):
         self.pr["merged"] = False

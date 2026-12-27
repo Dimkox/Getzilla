@@ -58,6 +58,30 @@ class ControllerTests(unittest.TestCase):
         self.assertEqual((self.transport.pushed,self.transport.created,self.transport.promoted),(1,1,1))
         self.assertEqual(self.ci.observe_ci.call_count,2)
 
+    def test_confirmed_owner_invokes_existing_merge_consumer_with_exact_grant(self):
+        owner=Mock()
+        owner.advance.return_value='awaiting_merge'
+        self.controller.owner_gate=owner
+        self.controller.owner_external_grant=Mock(return_value=True)
+        consumer=Mock()
+        self.controller.merge_consumer=consumer
+        self.controller.merge_external_grant=Mock(return_value=True)
+        def advance(value,number,*,authorize):
+            self.assertEqual(value,self.value)
+            self.assertEqual(number,42)
+            self.assertTrue(authorize(value,'merge-key'))
+            return 'actual-merge-result'
+        consumer.advance.side_effect=advance
+        self.assertEqual(self.controller.advance_verified(self.value.task_id,self.value.workspace_result_digest,
+            self.value.subject_digest),'actual-merge-result')
+        consumer.advance.assert_called_once()
+        self.controller.merge_external_grant.assert_called_once_with(self.value,'merge-key')
+        owner.advance.return_value='awaiting_owner_gate'
+        consumer.reset_mock()
+        outcome=self.controller.advance_verified(self.value.task_id,self.value.workspace_result_digest,self.value.subject_digest)
+        self.assertEqual(outcome.state,'awaiting_owner_gate')
+        consumer.advance.assert_not_called()
+
     def test_red_ci_is_repair_and_grant_refusal_has_no_write(self):
         self.grant.return_value=False
         with self.assertRaises(DeliveryError):
