@@ -279,6 +279,34 @@ class ProductPhaseTimingTests(TestCase):
                     project_root_phase_timing(origin, cutoff, timeline), unknown
                 )
 
+    def test_bad_tzinfo_offset_type_returns_unknown_timing(self):
+        from datetime import UTC, datetime, timedelta, tzinfo
+
+        from getzilla_factory.product_reporting import project_root_phase_timing
+
+        class BadOffset(tzinfo):
+            def utcoffset(self, dt):
+                return "not a timedelta"
+
+        origin = datetime(2026, 12, 1, tzinfo=UTC)
+        bad = datetime(2026, 12, 1, tzinfo=BadOffset())
+        cutoff = origin + timedelta(seconds=1)
+        unknown = {
+            "scope": "root_lifecycle",
+            "phase_duration_micros": None,
+            "completed_recovery_micros": None,
+            "recovery_open": None,
+        }
+        for created, as_of, timeline in (
+            (bad, cutoff, []),
+            (origin, bad, []),
+            (origin, cutoff, [(bad, "ready", "healthy")]),
+        ):
+            with self.subTest(case=(created, as_of, timeline)):
+                self.assertEqual(
+                    project_root_phase_timing(created, as_of, timeline), unknown
+                )
+
 
 class InvalidPhaseTimezoneTests(TestCase):
     def test_invalid_offset_is_unknown(self):
