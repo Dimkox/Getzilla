@@ -177,6 +177,7 @@ TASK_KEYS = {
     "green",
     "status",
     "enrichment_required",
+    "adapter_candidate_id",
 }
 SOURCE_STATUS_VALUES = {"pending", "in_progress", "complete"}
 # Conservative-superset BMAD story-status vocabulary around
@@ -567,7 +568,7 @@ def _task_metadata(bundle: SourceBundle) -> list[tuple[WorkflowSource, dict[str,
             if (
                 not isinstance(value, dict)
                 or set(value) - TASK_KEYS
-                or not TASK_KEYS.difference({"enrichment_required"}).issubset(value)
+                or not TASK_KEYS.difference({"enrichment_required", "adapter_candidate_id"}).issubset(value)
             ):
                 raise WorkflowArtifactError("AGB task metadata has unsupported or missing fields", code="task")
             annotated_keys.add(str(value["key"]))
@@ -760,6 +761,24 @@ def compile_task_graph(
     raw_tasks = _task_metadata(bundle)
     if len(raw_tasks) > MAX_TASKS:
         raise WorkflowArtifactError("task graph exceeds the task limit", code="limit")
+    adapter_tasks = [raw for _source, raw in raw_tasks if "adapter_candidate_id" in raw]
+    adapter_observation = None
+    if adapter_tasks:
+        if len(adapter_tasks) != 1 or _legacy_identity:
+            raise WorkflowArtifactError("exactly one current adapter task is required", code="adapter-source")
+        from .intake_publication import read_intake_cut
+        from .requirements_intake import IntakeError
+        from .product_sources import project_adapter_task_binding
+
+        try:
+            adapter_observation = read_intake_cut(root, include_product_sources=True)
+            selected = adapter_tasks[0]
+            binding = project_adapter_task_binding(
+                adapter_observation, selected["adapter_candidate_id"],
+                selected["covers"], adapter_observation["cut_digest"],
+            )["binding"]
+        except (IntakeError, KeyError, TypeError) as error:
+            raise WorkflowArtifactError("adapter source binding is not current", code="adapter-source") from error
     keys: set[str] = set()
     interim: list[dict[str, Any]] = []
     for source, raw in raw_tasks:
@@ -802,6 +821,10 @@ def compile_task_graph(
                            covers=sorted(covers), files=sorted(files), interfaces=sorted(interfaces),
                            red=red, green=green, enrichment_required=sorted(enrichment))
         stable_core.pop("status")
+        if "adapter_candidate_id" in raw:
+            if status_value != "pending" or enrichment:
+                raise WorkflowArtifactError("adapter task must be complete in shape and pending", code="adapter-source")
+            stable_core["adapter_source"] = binding
         if _legacy_identity:
             stable_core = {name: stable_core[name] for name in
                            ("key", "title", "covers", "files", "interfaces", "enrichment_required")}
@@ -821,6 +844,7 @@ def compile_task_graph(
                 "source_status": status_value,
                 "enrichment_required": sorted(enrichment),
                 "source_sha256": source.identity["sha256"],
+                **({"adapter_source": binding} if "adapter_candidate_id" in raw else {}),
             }
         )
     aggregate_references = sum(
@@ -862,6 +886,17 @@ def compile_task_graph(
         ancestors[task_id] = set(dependencies[task_id])
         for dependency in dependencies[task_id]:
             ancestors[task_id].update(ancestors[dependency])
+    if adapter_observation is not None:
+        adapter = next(task for task in interim if "adapter_source" in task)
+        for task in interim:
+            if (task is not adapter and set(task["covers"]) & set(adapter["covers"])
+                    and adapter["task_id"] not in ancestors[task["task_id"]]):
+                raise WorkflowArtifactError("adapter must precede dependent requirements", code="adapter-source")
+        try:
+            if read_intake_cut(root, include_product_sources=True) != adapter_observation:
+                raise WorkflowArtifactError("adapter intake cut changed", code="adapter-source")
+        except IntakeError as error:
+            raise WorkflowArtifactError("adapter intake cut is unavailable", code="adapter-source") from error
     file_owners: dict[str, list[str]] = {}
     for task in interim:
         for path in task["files"]:
@@ -879,7 +914,7 @@ def compile_task_graph(
             f"task criterion coverage mismatch: unknown={sorted(unknown)} missing={sorted(missing)}", code="coverage"
         )
     graph: dict[str, Any] = {
-        "schema_version": 1,
+        "schema_version": 2 if adapter_observation is not None else 1,
         "change_id": change_id,
         "source_manifest_digest": bundle.manifest_digest,
         "write_agent": writer,
@@ -888,7 +923,7 @@ def compile_task_graph(
     }
     graph["graph_digest"] = digest_without(graph, "graph_digest")
     validate_task_graph(graph)
-    if stored_graph is not None and stored_graph != graph:
+    if stored_graph is not None and stored_graph != graph and adapter_observation is None:
         legacy = compile_task_graph(root, change_id, bundle, route, _legacy_identity=True)
         if legacy == stored_graph:
             return legacy
@@ -905,7 +940,8 @@ def validate_task_graph(graph: Any) -> dict[str, Any]:
         "tasks",
         "graph_digest",
     }
-    if not isinstance(graph, dict) or set(graph) != required or graph.get("schema_version") != 1:
+    if (not isinstance(graph, dict) or set(graph) != required
+            or type(graph.get("schema_version")) is not int or graph["schema_version"] not in {1, 2}):
         raise WorkflowArtifactError("task graph has an invalid closed shape", code="graph-schema")
     _bounded_text(graph.get("change_id"), "change_id", minimum=3, maximum=128)
     _bounded_text(graph.get("write_agent"), "write_agent", maximum=MAX_AGENT_LENGTH)
@@ -942,8 +978,13 @@ def validate_task_graph(graph: Any) -> dict[str, Any]:
     task_ids: set[str] = set()
     task_keys: set[str] = set()
     aggregate = 0
+    adapter_count = 0
     for task in tasks:
-        if not isinstance(task, dict) or set(task) != expected_task_keys:
+        fields = expected_task_keys
+        if graph["schema_version"] == 2 and isinstance(task, dict) and "adapter_source" in task:
+            fields = expected_task_keys | {"adapter_source"}
+            adapter_count += 1
+        if not isinstance(task, dict) or set(task) != fields:
             raise WorkflowArtifactError("task record has an invalid closed shape", code="graph-schema")
         task_id = task.get("task_id")
         key = task.get("key")
@@ -984,7 +1025,24 @@ def validate_task_graph(graph: Any) -> dict[str, Any]:
             raise WorkflowArtifactError("task source status is invalid", code="graph-schema")
         if not isinstance(task.get("source_sha256"), str) or not re.fullmatch(r"[0-9a-f]{64}", task["source_sha256"]):
             raise WorkflowArtifactError("task source digest is invalid", code="graph-schema")
+        if "adapter_source" in task:
+            source = task["adapter_source"]
+            expected = {"candidate_id", "source_commit", "source_sha256", "cut_digest", "requirement_ids"}
+            if (not isinstance(source, dict) or set(source) != expected
+                    or any(not isinstance(source[field], str) or re.fullmatch(r"[0-9a-f]{64}", source[field]) is None
+                           for field in ("candidate_id", "source_sha256", "cut_digest"))
+                    or not isinstance(source["source_commit"], str)
+                    or re.fullmatch(r"(?:[0-9a-f]{40}|[0-9a-f]{64})", source["source_commit"]) is None
+                    or not covers or enrichment or task["source_status"] != "pending"):
+                raise WorkflowArtifactError("adapter source shape is invalid", code="graph-schema")
+            ids = _string_list(source["requirement_ids"], "requirement_ids", allow_empty=False,
+                               maximum_items=500, maximum_length=128)
+            if any(re.fullmatch(r"[A-Za-z0-9_.:/-]{1,128}", value) is None for value in ids):
+                raise WorkflowArtifactError("adapter source requirement is invalid", code="graph-schema")
+            aggregate += len(ids)
         aggregate += len(dependencies) + len(covers) + len(files) + len(interfaces)
+    if graph["schema_version"] == 2 and adapter_count != 1:
+        raise WorkflowArtifactError("exactly one adapter source is required", code="graph-schema")
     if aggregate > MAX_TASK_REFERENCES:
         raise WorkflowArtifactError("task graph aggregate reference limit exceeded", code="graph-schema")
     if any(dependency not in task_ids for task in tasks for dependency in task["depends_on"]):

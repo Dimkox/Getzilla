@@ -61,7 +61,8 @@ class Worktree(unittest.TestCase):
         git(self.repository, "config", "user.email", "factory@example.invalid")
         git(self.repository, "checkout", "-q", "-b", "work")
         (self.repository / "input.txt").write_text("input\n", encoding="utf-8")
-        git(self.repository, "add", "input.txt")
+        (self.repository / ".gitignore").write_text("out/pending.json\n", encoding="utf-8")
+        git(self.repository, "add", "input.txt", ".gitignore")
         git(self.repository, "commit", "-q", "-m", "input")
         self.input_head = git(self.repository, "rev-parse", "HEAD").decode().strip()
         self.root = base / "worktree"
@@ -248,7 +249,23 @@ class TrustedGitBrokerTests(Worktree):
                               "snapshot_diff_unavailable")
 
     def test_uncommitted_result_is_not_a_snapshot(self):
+        pending = self.root / "out" / "pending.json"
+        pending.write_text("{}\n", encoding="utf-8")
+        self.assertIsInstance(self.broker.snapshot(self.snapshot_request(), timeout_seconds=5), WorkspaceSnapshotV1)
+        git(self.root, "add", "--intent-to-add", "--force", "out/pending.json")
+        self.assertReason(self.broker.snapshot(self.snapshot_request(), timeout_seconds=5), "snapshot_dirty_workspace")
+        git(self.root, "reset", "HEAD", "--", "out/pending.json")
+        pending.unlink()
         (self.root / "out" / "report.json").write_text("{}\n", encoding="utf-8")
+        self.assertReason(self.broker.snapshot(self.snapshot_request(), timeout_seconds=5), "snapshot_dirty_workspace")
+        # A staged difference must also be refused if the worktree is back at HEAD.
+        git(self.root, "add", "out/report.json")
+        git(self.root, "restore", "--source=HEAD", "--worktree", "out/report.json")
+        self.assertReason(self.broker.snapshot(self.snapshot_request(), timeout_seconds=5), "snapshot_dirty_workspace")
+        git(self.root, "restore", "--source=HEAD", "--staged", "out/report.json")
+        # Worker-controlled index flags must not hide a changed file.
+        git(self.root, "update-index", "--assume-unchanged", "input.txt")
+        (self.root / "input.txt").write_bytes(b"inpuT\n")
         self.assertReason(self.broker.snapshot(self.snapshot_request(), timeout_seconds=5), "snapshot_dirty_workspace")
 
     def test_result_that_does_not_contain_the_input_commit_is_refused(self):
@@ -300,7 +317,8 @@ class TrustedGitBrokerTests(Worktree):
         self.assertFalse(marker.exists(), "the filter of the repository ran in the broker")
         # Same byte count as the committed content: Git must convert the file to compare it.
         (self.root / "input.txt").write_bytes(b"inpuT\n")
-        git(self.root, "status", "--porcelain=v1")
+        git(self.root, "update-index", "--refresh")
+        self.assertEqual(git(self.root, "status", "--porcelain=v1"), b"")
         self.assertTrue(marker.exists(), "the control failed: Git of the repository did not run its filter")
         refused = self.broker.snapshot(self.snapshot_request(), timeout_seconds=5)
         self.assertReason(refused, "snapshot_dirty_workspace")
@@ -341,6 +359,14 @@ class TrustedGitBrokerTests(Worktree):
         git(self.root, "read-tree", "HEAD")
         self.assertIsInstance(self.broker.snapshot(self.snapshot_request(), timeout_seconds=5), WorkspaceSnapshotV1)
     def test_only_read_only_git_operations_are_allowed(self):
+        from getzilla_factory.workspace_git_runtime import run_workspace_git
+
+        with patch("getzilla_factory.workspace_git_runtime.subprocess.Popen") as popen:
+            for args in (("push", "origin"), ("read-tree", self.head), ("status", "--ignored")):
+                with self.subTest(operation=args[0]):
+                    self.assertIsNone(run_workspace_git(self.root, args, time.monotonic() + 1,
+                                                        4096, {}))
+            popen.assert_not_called()
         self.assertTrue(self.broker.perform(HANDLE, "status").allowed)
         for operation in ("push", "fetch", "remote", "pr", "merge", "tag"):
             with self.subTest(operation=operation), self.assertRaisesRegex(WorkspaceError, "external_git_forbidden"):
