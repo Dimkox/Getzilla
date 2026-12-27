@@ -11,7 +11,8 @@ import re
 import stat
 
 from .contracts import HEX40, HEX64
-from .github_delivery import DeliveryError, DeliverySubject, ProposalObservation, PublicationSnapshot
+from .github_delivery import (DeliveryError, DeliverySubject, ProposalObservation, PublicationSnapshot,
+                              selected_linux_delivery_base)
 
 
 _MARKER = re.compile(r"<!-- getzilla-delivery:([0-9a-f]{64}) -->")
@@ -101,7 +102,9 @@ class GhDraftTransport:
         value = self._subject(subject)
         repo = self._run("GET", f"repos/{value.repository_id}")
         if (not isinstance(repo, dict) or repo.get("full_name") != value.repository_id
-                or repo.get("default_branch") != value.base_ref):
+                or (repo.get("default_branch") != value.base_ref
+                    and not (repo.get("default_branch") == "main"
+                             and selected_linux_delivery_base(value.repository_id, value.base_ref)))):
             raise DeliveryError("github_repository_binding")
         observed_base_sha = self._ref(value, value.base_ref)
         observed_head_sha = self._ref(value, value.head_ref, optional=True)

@@ -25,8 +25,8 @@ def _keyed(proposal):
     return replace(proposal, idempotency_key=proposal_idempotency_key(proposal))
 
 
-def bridge_material():
-    packet = TaskPacketV1.from_dict(valid_packet())
+def bridge_material(packet_data=None, result_sha=None):
+    packet = TaskPacketV1.from_dict(valid_packet() if packet_data is None else packet_data)
     manifest = RunManifestV1.from_packet(packet, deadline="2026-09-02T01:00:00Z")
     snapshot = WorkspaceSnapshotV1.from_facts(
         {
@@ -34,7 +34,7 @@ def bridge_material():
             "repository_id": packet.repository_id,
             "workspace_handle": packet.workspace_handle,
             "input_head_sha": packet.authority.exact_head_sha,
-            "result_head_sha": "e" * 40,
+            "result_head_sha": "e" * 40 if result_sha is None else result_sha,
             "diff_digest": "f" * 64,
             "diff_lines": 23,
             "source": "trusted_git_broker",
