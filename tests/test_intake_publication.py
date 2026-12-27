@@ -379,6 +379,12 @@ class PublicationTests(unittest.TestCase):
             (manifest.parent / "task-graph.json").write_bytes(artifacts.canonical_json(graph))
             with self.assertRaisesRegex(NativeWorkflowPortError, "source-adapter-qualification-not-composed"):
                 NativeWorkflowPort(root).read(None, canonical_digest)
+            marker_free = {key: value for key, value in adapter.items() if key != "adapter_candidate_id"}
+            v1 = compile_graph(marker_free)
+            self.assertEqual(v1["schema_version"], 1)
+            (manifest.parent / "task-graph.json").write_bytes(artifacts.canonical_json(v1))
+            with self.assertRaisesRegex(NativeWorkflowPortError, "source-adapter-qualification-not-composed"):
+                NativeWorkflowPort(root).read(None, canonical_digest)
             (root / source["path"]).write_bytes(b"Changed scoped diagram")
             self.commit_source(root, source["path"])
             with self.assertRaises(artifacts.WorkflowArtifactError):
