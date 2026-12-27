@@ -160,6 +160,71 @@ class LocalWriterTests(unittest.TestCase):
                 self.assertIn(b'+    return 42', result.patch.read_bytes())
                 self.assertIn('return 0', (self.repo / 'answer.py').read_text(encoding="utf-8"))
 
+    def test_native_regression_checks_real_input_head_and_candidate(self):
+        from getzilla_factory.local_writer import LocalWriter
+
+        test = self.repo / 'test_answer.py'
+        test.write_text('import unittest\nfrom answer import answer\nclass AnswerTests(unittest.TestCase):\n'
+                        '    def test_answer(self):\n        self.assertEqual(answer(), 42)\n')
+        (self.repo / 'answer.py').write_text('def answer():\n    return 7\n')
+        self.git('add', 'answer.py', 'test_answer.py')
+        self.git('commit', '-qm', 'regression source')
+        head = self.git('rev-parse', 'HEAD').strip()
+        data = self.packet.to_dict(include_digest=False)
+        data['authority']['exact_head_sha'] = head
+        data['provider']['adapter_id'] = 'getzilla-native'
+        packet = TaskPacketV1.from_dict(data)
+        # The earlier base deliberately lacks the committed test; the exact input head owns it.
+        command = ('python3', '-m', 'unittest', 'test_answer')
+        runner = LocalWriter(self.repo, self.root / 'native', (sys.executable, str(self.writer)),
+                             (command, command), native_regression=True)
+        result = runner.run(packet, 'Return 42')
+        report = json.loads(result.report.read_bytes())
+        self.assertEqual(result.status, 'checks_passed')
+        self.assertEqual([(r['returncode'], r.get('expectation')) for r in report['checks']],
+                         [(1, 'assertion_failure'), (0, 'pass')])
+        self.assertIn(b'+    return 42', result.patch.read_bytes())
+        self.assertIn('7 != 42', (result.report.parent / report['checks'][0]['error_log']).read_text())
+
+    def test_native_regression_refuses_unsupported_red_module_before_writer(self):
+        from getzilla_factory.local_writer import LocalWriter
+
+        command = ("python3", "-m", "unittest", "answer.AnswerTests.test_value")
+        runner = LocalWriter(self.repo, self.root / "native", (sys.executable, str(self.writer)),
+                             (command, command), native_regression=True)
+        with self.assertRaisesRegex(ValueError, "native verification plan"):
+            runner.run(self.packet, "Return 42")
+        self.assertFalse(runner.runtime.exists())
+
+    def test_native_regression_refuses_incomplete_check_plan_before_writer(self):
+        from getzilla_factory.local_writer import LocalWriter
+
+        command = ('python3', '-m', 'unittest', 'test_answer')
+        runner = LocalWriter(self.repo, self.root / 'native', (sys.executable, str(self.writer)),
+                             (command,), native_regression=True)
+        with self.assertRaisesRegex(ValueError, 'native verification plan'):
+            runner.run(self.packet, 'Return 42')
+        self.assertFalse(runner.runtime.exists())
+
+    def test_native_regression_refuses_base_already_green(self):
+        from getzilla_factory.local_writer import LocalWriter
+
+        test = self.repo / 'test_answer.py'
+        test.write_text('import unittest\nclass AnswerTests(unittest.TestCase):\n'
+                        '    def test_answer(self):\n        self.assertTrue(True)\n')
+        self.git('add', 'test_answer.py')
+        self.git('commit', '-qm', 'existing green source')
+        data = self.packet.to_dict(include_digest=False)
+        data['authority']['exact_head_sha'] = self.git('rev-parse', 'HEAD').strip()
+        data['provider']['adapter_id'] = 'getzilla-native'
+        packet = TaskPacketV1.from_dict(data)
+        command = ('python3', '-m', 'unittest', 'test_answer')
+        runner = LocalWriter(self.repo, self.root / 'native', (sys.executable, str(self.writer)),
+                             (command, command), native_regression=True)
+        result = runner.run(packet, 'Return 42')
+        self.assertEqual(result.status, 'checks_failed')
+        self.assertEqual([r['returncode'] for r in json.loads(result.report.read_bytes())['checks']], [0])
+
     def test_packet_does_not_count_a_test_module_that_cannot_be_imported_as_red(self):
         from getzilla_factory import packet_scope
         from types import SimpleNamespace
@@ -599,6 +664,60 @@ class LocalWriterTests(unittest.TestCase):
         self.assertEqual(task['parent_results'], list(parents))
         self.assertEqual(task['packet']['task_id'], self.packet.task_id)
 
+    def test_native_parent_start_is_verified_and_bound_to_replay_identity(self):
+        from getzilla_factory.local_writer import LocalWriter
+
+        # The parent commit changes limit.py; the node writes answer.py and its check needs the parent change.
+        (self.repo / 'limit.py').write_text('LIMIT = 0\n')
+        test = self.repo / 'test_answer.py'
+        test.write_text('import unittest\nfrom answer import answer\nfrom limit import LIMIT\n'
+                        'class AnswerTests(unittest.TestCase):\n'
+                        '    def test_answer(self):\n        self.assertEqual(answer() + LIMIT, 49)\n')
+        self.git('add', 'limit.py', 'test_answer.py')
+        self.git('commit', '-qm', 'parent base')
+        head = self.git('rev-parse', 'HEAD').strip()
+        (self.repo / 'limit.py').write_text('LIMIT = 7\n')
+        self.git('commit', '-qam', 'parent result')
+        parent_commit = self.git('rev-parse', 'HEAD').strip()
+        self.git('checkout', '-q', '--detach', head)
+        parent = dict(task_id='00000000-0000-0000-0000-000000000009', run_id='run-parent', fence=1,
+                      result_digest='a' * 64)
+        ref = 'refs/getzilla-factory/results/' + parent['task_id'] + '/' + parent['run_id']
+        self.git('update-ref', ref, parent_commit)
+        data = self.packet.to_dict(include_digest=False)
+        data['authority']['exact_head_sha'] = head
+        data['provider']['adapter_id'] = 'getzilla-native'
+        packet = TaskPacketV1.from_dict(data)
+        command = ('python3', '-m', 'unittest', 'test_answer')
+
+        def runner(name):
+            return LocalWriter(self.repo, self.root / name, (sys.executable, str(self.writer)),
+                               (command, command), native_regression=True)
+
+        # Without the verified start the writer refuses before it starts.
+        with self.assertRaisesRegex(ValueError, 'verified accepted parent commit'):
+            runner('unverified').run(packet, 'Return 42', parent_results=(parent,))
+        # A ref that no longer names the verified commit is refused before the writer starts.
+        self.git('update-ref', ref, head)
+        with self.assertRaisesRegex(ValueError, 'does not name the verified accepted commit'):
+            runner('moved').run(packet, 'Return 42', parent_results=(parent,), parent_starts=(parent_commit,))
+        self.assertEqual(list((self.root / 'moved').rglob('result.json')), [])
+        self.assertEqual([p for p in (self.root / 'moved').rglob('workspace') if p.is_dir()], [])
+        self.git('update-ref', ref, parent_commit)
+        first = runner('native').run(packet, 'Return 42', parent_results=(parent,), parent_starts=(parent_commit,))
+        self.assertEqual(first.status, 'checks_passed')
+        self.assertEqual(self.git('rev-parse', first.result_head_sha + '^').strip(), parent_commit)
+        # The patch of the node holds only its own change, not the inherited change of the parent.
+        self.assertIn(b'answer.py', first.patch.read_bytes())
+        self.assertNotIn(b'limit.py', first.patch.read_bytes())
+        again = runner('native').run(packet, 'Return 42', parent_results=(parent,), parent_starts=(parent_commit,))
+        self.assertEqual(again.result_head_sha, first.result_head_sha)
+        # A replay with another parent proof or another start commit is another input.
+        other = dict(parent, result_digest='b' * 64)
+        with self.assertRaisesRegex(ValueError, 'another task input'):
+            runner('native').run(packet, 'Return 42', parent_results=(other,), parent_starts=(parent_commit,))
+        with self.assertRaisesRegex(ValueError, 'another task input'):
+            runner('native').run(packet, 'Return 42', parent_results=(parent,), parent_starts=(head,))
     def test_changed_verification_command_cannot_reuse_previous_success(self):
         first = self.runner()
         first.run(self.packet, 'Return 42')

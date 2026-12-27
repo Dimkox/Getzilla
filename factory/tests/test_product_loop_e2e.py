@@ -19,6 +19,23 @@ class ProductLoopHarnessTests(unittest.TestCase):
         self.assertEqual(harness.exit_code(report, fixture_only=True), 0)
         self.assertEqual(harness.exit_code(report, fixture_only=False), 2)
 
+    def test_current_delivery_readback_is_partial_not_l5_qualification(self):
+        from tempfile import TemporaryDirectory
+        from pathlib import Path
+        from unittest.mock import patch
+
+        stage = {"stage": "test", "status": "pass"}
+        delivery = {"scope": "disposable_linux_lab", "source_commit": "a" * 40,
+                    "source_tree": "b" * 40, "artifact_sha256": "c" * 64,
+                    "artifact_size": 42, "target_files": 2}
+        with TemporaryDirectory() as temp, patch.object(harness, "read_local_delivery", return_value=delivery):
+            report = harness.fixture_report([stage], expected_stages=("test",),
+                                            delivery_root=Path(temp))
+        self.assertEqual(report["live"]["status"], "partial_observation")
+        self.assertEqual(report["live"]["delivery"], delivery)
+        self.assertIs(report["qualified"], False)
+        self.assertEqual(harness.exit_code(report, fixture_only=False), 2)
+
     def test_missing_skipped_failed_or_partial_stage_is_not_pass(self):
         class Passing(unittest.TestCase):
             def runTest(self):

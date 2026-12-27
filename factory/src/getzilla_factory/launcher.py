@@ -8,7 +8,7 @@ packet, proposal, admission and finalization keeps its own check in the service 
 from __future__ import annotations
 
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from functools import partial
 import hashlib
 import json
@@ -29,7 +29,8 @@ import httpx
 
 from .adapters import AdapterConformance, AdapterRegistry, TrustedExecutionProfile
 from .contracts import canonical_digest
-from .execution_contracts import ExecutionSelectionV1, TaskPacketV1
+from .execution_contracts import (ExecutionContractError, ExecutionSelectionV1, NATIVE_WRITER_TEMPLATE_DIGEST,
+                                  TaskPacketV1, native_model_window_is_exact, native_writer_scope, native_unittest_command)
 from .local_writer import LocalWriter, WriterStop, local_result_envelope
 from .model_writer import ModelProxyLock, ModelWriterError, ModelWriterProfile, local_model_writer
 from . import packet_client, packet_scope
@@ -48,6 +49,7 @@ from .workspace import (
     WorkspaceReleaseOutcome,
 )
 from .worker import WorkerProcess, compose_worker_from_environment
+from .workflow import WorkflowRejected
 from .writer_confine import BubblewrapConfine, WriterConfine
 from .writer_port import WriterPort
 
@@ -70,6 +72,8 @@ RESULT_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}")
 HEX40 = re.compile(r"[0-9a-f]{40}")
 # The local writer calls no model. Its closed price table has zero rates, so its usage fact is exact.
 LOCAL_WRITER_PRICE_DIGEST = price_table_digest(PriceTableV1(1, 0, 0, 0, 0, 0))
+# The sha256 of the native DAG writer template that the native :free profile is qualified for.
+NATIVE_PROFILE_TEMPLATE_DIGEST = "6eb0abfed045a371b34feda5aed0684de2bde34c4a41353aaf42f4e4afde146b"
 
 
 class LauncherError(RuntimeError):
@@ -567,6 +571,13 @@ def default_writer_port(profile: WorkerProfile, confine: WriterConfine | None, *
     The composition refuses a provider with a model that has no boundary: the boundary of the writer
     is the acceptance condition of T06, and the isolation of the worker stays off by default.
     """
+    native = profile.selection.prompt_template_digest == NATIVE_WRITER_TEMPLATE_DIGEST
+    if native and (type(confine) is not BubblewrapConfine or profile.model is None
+                   or profile.selection.provider.provider_id == LOCAL_WRITER_PROVIDER_ID
+                   or profile.model.model_id != profile.selection.provider.model_id
+                   or not packet_client.valid_response_model(profile.model.model_id)
+                   or profile.model.price_table != PriceTableV1(1, 0, 0, 0, 0, 0)):
+        raise LauncherError("native_writer_free_confined_profile_required")
     if profile.selection.provider.provider_id != LOCAL_WRITER_PROVIDER_ID:
         if confine is None:
             raise LauncherError("model_writer_requires_boundary")
@@ -575,7 +586,7 @@ def default_writer_port(profile: WorkerProfile, confine: WriterConfine | None, *
         try:
             return local_model_writer(
                 repository=profile.repository_root, runtime=profile.runtime_root, checks=profile.checks,
-                model=profile.model, confine=confine, proxy_lock=proxy_lock,
+                model=profile.model, confine=confine, proxy_lock=proxy_lock, closed_files_only=native,
             )
         except ModelWriterError as exc:
             raise LauncherError(str(exc)) from exc
@@ -669,6 +680,38 @@ class LocalWriterDispatch:
         self._release_run_failed(grant.lease, FailureClass.PROVIDER_TRANSPORT_UNAVAILABLE, diagnostic[:500])
         raise LauncherError("parent_result_unavailable")
 
+    def _verified_parent_starts(self, parents) -> tuple[str, ...]:
+        """The exact result commit of the one accepted parent, from the stored result of that run.
+
+        The acceptance proof names the parent task, the run, its fence and the digest of its stored
+        workspace result. The stored result of that run names the commit that was finalized. The
+        result ref of the parent run must still name that commit: anchor_result replaces a ref
+        without an old-value condition, so the ref alone is not the accepted commit. Several parents
+        have no single start commit.
+        """
+        if len(parents) != 1:
+            raise LauncherError("parent_result_ambiguous")
+        parent = parents[0]
+        rows = [row for row in self.service.store.task_results(parent["task_id"])
+                if row["run_id"] == parent["run_id"]]
+        if len(rows) != 1:
+            raise LauncherError("parent_result_unverified")
+        (row,) = rows
+        head = row["exact_head_sha"]
+        if (row["fence"] != parent["fence"] or row["workspace_result_digest"] != parent["result_digest"]
+                or row["terminal_stage"] != "completed" or not isinstance(head, str)
+                or not HEX40.fullmatch(head)):
+            raise LauncherError("parent_result_unverified")
+        ref = result_ref(parent["task_id"], parent["run_id"])
+        try:
+            anchored = _git(self.profile.repository_root, "rev-parse", "--verify", "-q",
+                            ref + "^{commit}").decode("ascii", "strict").strip()
+        except (OSError, subprocess.SubprocessError, UnicodeDecodeError) as exc:
+            raise LauncherError("parent_result_unavailable") from exc
+        if anchored != head:
+            raise LauncherError("parent_result_ref_mismatch")
+        return (head,)
+
     def _release_run_failed(self, lease: LeaseGrant, failure: FailureClass, diagnostic: str) -> None:
         """Terminate the claimed run as an infrastructure failure with its exact reason."""
         self.service.release(
@@ -696,6 +739,28 @@ class LocalWriterDispatch:
             self._release_run_failed(grant.lease, FailureClass.DATABASE_UNAVAILABLE, diagnostic)
             raise LauncherError(diagnostic) from exc
         self._require_parent_results(grant, parents)
+        native_prompt = None
+        writer_profile = self.profile
+        if self.profile.selection.prompt_template_digest == NATIVE_WRITER_TEMPLATE_DIGEST:
+            try:
+                context = self.service.workflow_context(lease, actor=self.actor)
+                keys = [key for key, task in context['factory_bindings'].items() if task == packet.task_id]
+                if len(keys) != 1:
+                    raise WorkflowRejected('native-writer-scope-mismatch')
+                scope = native_writer_scope(context, packet.task_id, keys[0], packet.authority.exact_base_sha,
+                    packet.authority.exact_head_sha, packet.acceptance_ids, self.profile.selection.capability_policy.allowed_paths)
+                if (scope.files != packet.capability_policy.allowed_paths
+                        or scope.digest != packet.authority.prompt_template_digest
+                        or any(cmd not in self.profile.checks or not native_unittest_command(cmd)
+                               for cmd in (scope.red, scope.green))):
+                    raise WorkflowRejected('native-writer-scope-mismatch')
+                native_prompt = scope.prompt
+                # Verify RED against the exact input and both RED/GREEN against the candidate.
+                checks = (scope.red, scope.green) if scope.red == scope.green else (scope.red, scope.red, scope.green)
+                writer_profile = replace(self.profile, checks=checks)
+            except (ExecutionContractError, WorkflowRejected, StoreError, KeyError, TypeError, AttributeError) as exc:
+                self._release_run_failed(lease, FailureClass.VALIDATION, 'native-writer-scope-mismatch')
+                raise LauncherError('native-writer-scope-mismatch') from exc
         model = self.profile.model
         if model is not None:
             if self.proxy_lock is None:
@@ -722,11 +787,25 @@ class LocalWriterDispatch:
             watcher.start()
         try:
             with _Pulse(renew, renewal_seconds(lease, self.pulse_seconds), stop=stop) as pulse:
-                writer = self.writer_port(self.profile, self.confine)
-                prompt = self.profile.prompt
+                writer = self.writer_port(writer_profile, self.confine)
+                prompt = native_prompt if native_prompt is not None else self.profile.prompt
                 if packet.provider.adapter_id == packet_client.CLIENT:
                     prompt = packet_scope.prompt(packet_scope.verify_packet(packet))
-                result = writer.run(packet, prompt, stop=stop, parent_results=parents)
+                parent_starts: tuple[str, ...] = ()
+                if parents and native_prompt is not None:
+                    try:
+                        parent_starts = self._verified_parent_starts(parents)
+                        _git(self.profile.repository_root, "merge-base", "--is-ancestor",
+                             packet.authority.exact_head_sha, parent_starts[0])
+                    except (LauncherError, StoreError, OSError, subprocess.SubprocessError) as exc:
+                        diagnostic = exc.args[0] if isinstance(exc, LauncherError) else "parent_result_unverified"
+                        self._release_run_failed(lease, FailureClass.VALIDATION, str(diagnostic)[:500])
+                        raise LauncherError(str(diagnostic)) from exc
+                if parent_starts:
+                    result = writer.run(packet, prompt, stop=stop, parent_results=parents,
+                                        parent_starts=parent_starts)
+                else:
+                    result = writer.run(packet, prompt, stop=stop, parent_results=parents)
         except Exception:
             if stop.triggered:
                 # A stopped writer keeps its worktree: the janitor moves the run to quarantine, and
@@ -759,6 +838,12 @@ class LocalWriterDispatch:
             except (ModelProxyError, ModelWriterError) as exc:
                 self._quarantine_unknown_usage(handle, pulse.lease or lease, str(exc))
                 raise LauncherError(str(exc)) from exc
+            if native_prompt is not None and not native_model_window_is_exact(records, model.model_id):
+                diagnostic = 'native-writer-usage-unqualified'
+                if result.status == 'writer_failed' and result.failure_detail in packet_client.RESPONSE_DIAGNOSTIC_CODES:
+                    diagnostic += ':' + result.failure_detail
+                self._quarantine_unknown_usage(handle, pulse.lease or lease, diagnostic)
+                raise LauncherError(diagnostic)
             model_usage = [0, 0, 0, 0, 0]
             for record in records:
                 fact = record.get("usage") or {}
@@ -965,18 +1050,24 @@ def configured_writer_confine(value: str) -> WriterConfine | None:
         raise LauncherError('worker_isolation_unavailable') from exc
 
 
+def _native_profile(profile: WorkerProfile) -> bool:
+    return profile.selection.prompt_template_digest == NATIVE_PROFILE_TEMPLATE_DIGEST
+
+
 def _packet_boundary(settings, profile):
     from .store import PostgresFactoryStore
 
+    base_ref = packet_scope.configured_base_ref()
+    issue_number = packet_scope.configured_issue(base_ref)
     if profile.selection.provider.adapter_id != packet_client.CLIENT:
-        if os.environ.get("FACTORY_PACKET_BASE"):
+        if os.environ.get("FACTORY_PACKET_BASE") or base_ref != "main":
             raise ValueError("packet_profile_required")
         return None
     if (settings.worker_id != "claw-worker" or settings.worker_repository != "Dimkox/Getzilla"
             or os.environ.get("FACTORY_WORKFLOW_ROOT_TASK")):
         raise ValueError("packet_worker_configuration")
     return packet_scope.lab_boundary(os.environ.get("FACTORY_PACKET_BASE"), PostgresFactoryStore._verify_m0_authority,
-                                     settings.actors_file)
+                                     settings.actors_file, base_ref=base_ref, issue_number=issue_number)
 
 
 def _worker_store(settings, profile, workflow_root):
@@ -984,11 +1075,15 @@ def _worker_store(settings, profile, workflow_root):
 
     boundary = _packet_boundary(settings, profile)
     if boundary is None:
-        return PostgresFactoryStore(
+        store = PostgresFactoryStore(
             settings.database_url, workflow_root=Path(workflow_root),
             workflow_repository=settings.worker_repository,
             workflow_product_root=os.environ.get("FACTORY_WORKFLOW_ROOT_TASK") or None,
         )
+        if _native_profile(profile):
+            # The native profile is for the lab only: no other database can supply its claims.
+            store.require_claw_lab_database()
+        return store
     if os.environ.get("FACTORY_WORKER_ISOLATION") != "bubblewrap":
         raise ValueError("packet_worker_configuration")
     store = PostgresFactoryStore(settings.database_url, workflow_boundary=boundary)
@@ -1019,7 +1114,22 @@ def worker_from_environment() -> WorkerProcess:
     if not workflow_root or not Path(workflow_root).is_absolute():
         raise LauncherError("worker_workflow_root_required")
     profile = load_worker_profile(Path(profile_path))
+    if _native_profile(profile) and (type(confine) is not BubblewrapConfine
+                                     or not os.environ.get("FACTORY_WORKFLOW_ROOT_TASK")):
+        # The native writer runs one published product root behind the boundary, or it does not start.
+        raise LauncherError("native_worker_configuration")
+    if _native_profile(profile) and os.environ.get("FACTORY_WORKFLOW_REPOSITORY") != settings.worker_repository:
+        raise LauncherError("native_worker_repository_mismatch")
     actors, worker, token_file, token = _worker_actor(settings)
+    if _native_profile(profile):
+        # The native lab worker runs the staged client of this release that its own loaded profile names, or it
+        # does not start. The check reads the snapshot above and never the profile file again.
+        from .native_install import verify_loaded_binding
+
+        try:
+            verify_loaded_binding(profile)
+        except ValueError as exc:
+            raise LauncherError(str(exc)) from exc
     runtime_root = private_runtime_root(profile.runtime_root)
     validate_writer_boundary(
         repository_root=profile.repository_root, runtime_root=runtime_root, socket_path=settings.socket_path,

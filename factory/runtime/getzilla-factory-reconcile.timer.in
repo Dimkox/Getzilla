@@ -1,0 +1,10 @@
+[Unit]
+Description=Bounded periodic Factory deadline and lease recovery
+
+[Timer]
+OnBootSec=2min
+OnUnitInactiveSec=5min
+Unit=getzilla-factory-reconcile.service
+
+[Install]
+WantedBy=timers.target

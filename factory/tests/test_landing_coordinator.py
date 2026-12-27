@@ -263,5 +263,24 @@ class LandingCoordinatorTests(unittest.TestCase):
         self.assertEqual(result.attempts[0].started_at, START)
         self.assertEqual(result.attempts[0].completed_at, START + timedelta(milliseconds=400))
 
+class AccumulatedLandingRepairTests(unittest.TestCase):
+    def test_sequential_repairs_preserve_once_applied_code_on_fresh_base(self):
+        class RecordingEvaluator(ScriptedEvaluator):
+            def evaluate(self, attempt, spec, candidate):
+                rendered.append(candidate.index_html)
+                return super().evaluate(attempt, spec, candidate)
+
+        rendered = []
+        evaluator = RecordingEvaluator((("repair", ("copy_density",)),
+                                        ("repair", ("missing_required_section",)),
+                                        ("pass", ())))
+        with sealed_target() as (target, _, _), tempfile.TemporaryDirectory() as scratch:
+            result = coordinator(target, scratch, evaluator, []).run(
+                landing_spec(), profile_digest="7" * 64)
+        self.assertEqual("candidate_ready", result.disposition)
+        self.assertIn(b'data-repairs="copy_density"', rendered[1])
+        self.assertIn(b'data-repairs="copy_density,missing_required_section"', rendered[2])
+        self.assertEqual(len(result.attempts), 3)
+
 if __name__ == "__main__":
     unittest.main()

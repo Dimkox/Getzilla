@@ -10,6 +10,7 @@ from contextlib import closing
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, replace
 from datetime import datetime
+from itertools import zip_longest
 from pathlib import Path
 from threading import Event
 from typing import Any
@@ -279,10 +280,18 @@ class GitHubIssuePoller:
 
     def __init__(
         self, repository: str, token: str | None = None, *,
-        admission_state: Path, transport, packet_only=False,
+        admission_state: Path, transport, packet_only=False, base_ref="main", issue_number=None,
     ):
         if not _REPOSITORY.fullmatch(repository) or repository.rsplit("/", 1)[1] in {".", ".."}:
             raise ValueError("invalid GitHub repository")
+        from .github_intake_context import checked_base_ref, LINUX_ONLY_BRANCH
+        from .packet_scope import checked_issue, ledger_for
+        self.base_ref = checked_base_ref(base_ref)
+        self.issue_number = checked_issue(base_ref, issue_number)
+        if ((base_ref != "main" and (not packet_only or repository.lower() != "dimkox/getzilla"
+                                     or admission_state != ledger_for(base_ref)))
+                or (base_ref == "main" and admission_state == ledger_for(LINUX_ONLY_BRANCH))):
+            raise ValueError("unexpected branch admission ledger")
         self._repository = repository.lower()
         self.packet_only = packet_only
         self.packet_base = None
@@ -329,7 +338,37 @@ class GitHubIssuePoller:
     def _label(self, projection: GitHubIssueProjection) -> _LabelEvent:
         return owner_label(self._pages(f"/{projection.number}/events"))
 
+    def _historical_snapshot(self, projection, owner_label, updated_at):
+        """Only skip an already verified old-base snapshot; never admit a task.
+
+        The current detail and owner event must match the pin. A label recheck
+        is still mandatory on every path that could deliver or update a pin.
+        """
+        if (not self.packet_only or not isinstance(self.packet_base, str)
+                or not re.fullmatch(r"[0-9a-f]{40}", self.packet_base)
+                or updated_at > owner_label.created_at):
+            return False
+        from .packet_scope import historical_pin
+        try:
+            with closing(_open_admission_state(self._state, readonly=True)) as db:
+                prior = db.execute(
+                    "SELECT event_id, labeled_at, digest, context FROM issue_admission WHERE repository=? AND number=?",
+                    (projection.repository, projection.number),
+                ).fetchone()
+            if not prior or prior[:3] != (owner_label.id, owner_label.created_at, projection.source_digest):
+                return False
+            saved = json.loads(prior[3])
+            if (not isinstance(saved, dict) or type(saved.get("packet_version")) is not int
+                    or saved["packet_version"] != 2):
+                return False
+            return historical_pin(saved, projection, self.packet_base, base_ref=self.base_ref)
+        except (OSError, sqlite3.Error, ValueError, TypeError, KeyError, RecursionError):
+            # Missing/legacy/corrupt pins retain the original checked path.
+            return False
+
     def _pin(self, projection, owner_label, updated_at, build_intake, prepare_context=None):
+        if self.issue_number is not None and projection.number != self.issue_number:
+            raise IssueRejected("issue outside selected scope")
         key = (projection.repository, projection.number)
         with closing(_open_admission_state(self._state)) as db, db:
             db.execute("BEGIN IMMEDIATE")
@@ -347,7 +386,7 @@ class GitHubIssuePoller:
                     if self.packet_only:
                         from .packet_scope import historical_pin
                         try:
-                            if historical_pin(saved, projection, self.packet_base):
+                            if historical_pin(saved, projection, self.packet_base, base_ref=self.base_ref):
                                 return None
                         except (ValueError, KeyError, TypeError) as exc:
                             raise IssueRejected("invalid historical packet") from exc
@@ -406,8 +445,12 @@ class GitHubIssuePoller:
         projections: dict[int, GitHubIssueProjection] = {}
         skipped = 0
         self.progress = GitHubPollResult(0, 0)
-        for item in self._pages(state="open", labels="factory", sort="created", direction="asc"):
+        items = (self._get_json(f"/{self.issue_number}"),) if self.issue_number is not None else self._pages(
+            state="open", labels="factory", sort="created", direction="asc")
+        for item in items:
             projection = _project(self._repository, item)
+            if (projection is not None and self.issue_number is not None and projection.number != self.issue_number):
+                projection = None
             if self.packet_only and projection is not None:
                 from .packet_scope import checks
                 try:
@@ -421,6 +464,27 @@ class GitHubIssuePoller:
                 projections[projection.number] = projection
         return projections, skipped
 
+    def _admission_order(self, projections):
+        """Share the bounded HTTP budget between fresh work and replay recovery.
+
+        Membership is only a scheduling hint: every item still needs both label
+        reads, exact issue detail, pin validation and the regular delivery path.
+        """
+        if not self.packet_only or len(projections) < 2:
+            yield from projections.values()
+            return
+        fresh, replay = [], []
+        with closing(_open_admission_state(self._state, readonly=True)) as db:
+            db.execute("BEGIN")
+            for projection in projections.values():
+                pinned = db.execute(
+                    "SELECT 1 FROM issue_admission WHERE repository=? AND number=?",
+                    (projection.repository, projection.number),
+                ).fetchone()
+                (replay if pinned else fresh).append(projection)
+        for pair in zip_longest(fresh, replay):
+            yield from (projection for projection in pair if projection is not None)
+
     def _submit(
         self,
         service: FactoryService,
@@ -433,7 +497,7 @@ class GitHubIssuePoller:
         complete_context: Callable[[Mapping[str, Any]], Mapping[str, Any]] | None = None,
     ) -> GitHubPollResult:
         submitted = 0
-        for projection in projections.values():
+        for projection in self._admission_order(projections):
             stage = "label"
             try:
                 owner_label = self._label(projection)
@@ -442,17 +506,22 @@ class GitHubIssuePoller:
                 if _project(self._repository, current) != projection:
                     raise IssueRejected("issue changed during scan")
                 updated_at = _github_time(current.get("updated_at"))
+                if self.packet_only:
+                    projection = replace(projection, owner_label=(owner_label.id, owner_label.created_at))
+                    if complete_context is not None and self._historical_snapshot(projection, owner_label, updated_at):
+                        skipped += 1
+                        self.progress = GitHubPollResult(submitted, skipped)
+                        continue
                 stage = "label_recheck"
                 if self._label(projection) != owner_label:
                     raise IssueRejected("factory label changed during scan")
-                if self.packet_only:
-                    projection = replace(projection, owner_label=(owner_label.id, owner_label.created_at))
 
                 def build_intake(context):
+                    from .packet_scope import source_id
                     payload = dict(complete_context(context) if complete_context else prepare(projection))
                     payload.update(
                         source_type="github_issue_projection",
-                        source_id=f"{projection.repository}/issues/{projection.number}",
+                        source_id=source_id(projection, base_ref=self.base_ref),
                         source_digest=projection.source_digest,
                         acceptance_ids=sorted(set(projection.plan.acceptance)),
                     )
@@ -462,7 +531,7 @@ class GitHubIssuePoller:
                     if self.packet_only:
                         from .packet_scope import check_admission_size
                         try:
-                            check_admission_size(projection, intake)
+                            check_admission_size(projection, intake, base_ref=self.base_ref)
                         except ValueError as exc:
                             raise IssueRejected("unsupported packet scope") from exc
                     return intake

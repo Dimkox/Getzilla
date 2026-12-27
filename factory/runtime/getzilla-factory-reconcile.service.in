@@ -1,0 +1,18 @@
+[Unit]
+Description=Reconcile expired Factory tasks and leases through the existing API
+After=getzilla-factory.service
+ConditionPathExists=/run/getzilla-factory/control.sock
+
+[Service]
+Type=oneshot
+User=getzilla-factory
+UMask=0077
+ProtectSystem=strict
+ProtectHome=true
+NoNewPrivileges=true
+PrivateTmp=true
+TimeoutStartSec=30s
+IPAddressDeny=any
+RestrictAddressFamilies=AF_UNIX
+ExecCondition=/usr/bin/test -S /run/getzilla-factory/control.sock
+ExecStart=/opt/getzilla-factory/current/venv/bin/python -IB -m getzilla_factory.cli --socket /run/getzilla-factory/control.sock --token-file /etc/getzilla-factory/tokens/recovery.token reconcile --limit 100

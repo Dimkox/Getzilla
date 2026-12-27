@@ -320,25 +320,30 @@ def _previous_native_refs(root, package, route, stored, cut, sources):
     return previous
 
 
+def project_supplemental_source(original_goal, source, obligations, payload):
+    """Project already validated supplemental bytes as advisory metadata only."""
+    end = max(1, len(payload.splitlines())) if source["media_type"] in NativeTextAdapter.media_types else 1
+    candidate = SourceInput(source["id"], source["media_type"], payload, 1, end,
+                            source["sha256"], source["commit"])
+    projection = collect_product_sources(original_goal, [candidate], include_content=False)["sources"][0]
+    projection["mapping_current"] = False
+    criteria = {criterion for requirement in obligations
+                if requirement["id"] in source["requirement_ids"]
+                for criterion in requirement["criterion_ids"]}
+    return {
+        "path": source["path"], "commit": source["commit"], "projection": projection,
+        "requirement_ids": source["requirement_ids"], "criterion_ids": sorted(criteria),
+    }
+
+
 def project_committed_product_sources(root, package, route, stored, cut, data, requirements, supplemental=None):
     """Project source changes from the current state and its authenticated predecessors."""
     previous = _previous_native_refs(root, package, route, stored, cut, data["sources"])
     bundle = project_native_product_sources(route["task"], data["sources"], data["requirements"], requirements,
                                             previous_refs=previous)
     if supplemental is not None:
-        source = data["supplemental_source"]
-        end = max(1, len(supplemental.splitlines())) if source["media_type"] in NativeTextAdapter.media_types else 1
-        candidate = SourceInput(source["id"], source["media_type"], supplemental, 1, end,
-                                source["sha256"], source["commit"])
-        projection = collect_product_sources(route["task"], [candidate], include_content=False)["sources"][0]
-        projection["mapping_current"] = False
-        criteria = {criterion for requirement in data["requirements"]
-                    if requirement["id"] in source["requirement_ids"]
-                    for criterion in requirement["criterion_ids"]}
-        bundle["supplemental_source"] = {
-            "path": source["path"], "commit": source["commit"], "projection": projection,
-            "requirement_ids": source["requirement_ids"], "criterion_ids": sorted(criteria),
-        }
+        bundle["supplemental_source"] = project_supplemental_source(
+            route["task"], data["supplemental_source"], data["requirements"], supplemental)
     return bundle
 
 
@@ -379,3 +384,41 @@ def project_native_requirement_trace(data, assessment, requirements, original_go
                                if row["field"] == field and row["reason"] == "requirement_unmapped"],
         "accepted": False, "authority": False, "receipt_eligible": False,
     }
+
+
+def project_adapter_task_binding(observed, candidate_id, criterion_ids, expected_cut_digest):
+    """Project advisory binding data; caller must independently obtain a current owned cut.
+
+    This function never reads the repository, publishes a graph or grants execution.
+    A stale or caller-supplied snapshot cannot establish authority through this helper.
+    """
+    from .requirements_intake import IntakeError
+
+    def sha64(value):
+        return isinstance(value, str) and re.fullmatch(r"[0-9a-f]{64}", value) is not None
+
+    def unique_strings(values):
+        return (type(values) in (list, tuple) and bool(values)
+                and all(type(value) is str and value for value in values)
+                and len(set(values)) == len(values))
+
+    try:
+        if (not sha64(candidate_id) or not sha64(expected_cut_digest) or not unique_strings(criterion_ids)
+                or observed["status"] != "observed" or observed["cut_digest"] != expected_cut_digest):
+            raise IntakeError("adapter_source_binding")
+        source = observed["product_sources"]["supplemental_source"]
+        projection = source["projection"]
+        candidate = projection["adapter_candidate"]
+        if (candidate["candidate_id"] != candidate_id or projection["authority"] is not False
+                or candidate["authority"] is not False or candidate["receipt_eligible"] is not False
+                or not sha64(candidate["snapshot_digest"]) or not unique_strings(source["requirement_ids"])
+                or not unique_strings(source["criterion_ids"]) or set(criterion_ids) != set(source["criterion_ids"])
+                or not isinstance(source["commit"], str)
+                or re.fullmatch(r"(?:[0-9a-f]{40}|[0-9a-f]{64})", source["commit"]) is None):
+            raise IntakeError("adapter_source_binding")
+        return {"binding": {"candidate_id": candidate_id, "source_commit": source["commit"],
+                            "source_sha256": candidate["snapshot_digest"], "cut_digest": expected_cut_digest,
+                            "requirement_ids": list(source["requirement_ids"])},
+                "authority": False, "receipt_eligible": False}
+    except (KeyError, TypeError, AttributeError) as error:
+        raise IntakeError("adapter_source_binding") from error

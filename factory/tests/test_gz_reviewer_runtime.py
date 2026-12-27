@@ -127,6 +127,23 @@ class GitReviewTests(unittest.TestCase):
             ])
             self.assertFalse(GitReview(Path(path), run=run).inspect(request).complete)
 
+    def test_review_checkouts_bind_both_specs_read_only(self):
+        request = ReviewRequest(123, "a" * 40, "owner")
+        diff = DiffEvidence(request.sha, "b" * 40, ("src/file.py",), True, True)
+        head_sha = b"a" * 40
+        base_sha = b"b" * 40
+        with tempfile.TemporaryDirectory() as path:
+            scratch = Path(path)
+            run = Mock(side_effect=[
+                (0, b""), (0, b""), (0, head_sha + b"\n"), (0, base_sha + b"\n"),
+                (0, b""), (0, b""),
+            ])
+            git = GitReview(scratch, run=run)
+            with git.review_checkouts(request, diff) as (head, base):
+                for spec in (head, base):
+                    self.assertTrue(spec.checking)
+                    self.assertTrue(spec.read_only_check)
+
 
 class ModelJournalTests(unittest.TestCase):
     def test_uses_journal_model_and_bound_identity(self):

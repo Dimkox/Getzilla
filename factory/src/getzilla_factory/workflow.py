@@ -7,6 +7,7 @@ commit. Imported status and model output are never accepted result evidence.
 """
 from dataclasses import dataclass
 from contextlib import contextmanager
+from threading import Lock
 from collections.abc import Callable, Mapping
 from uuid import UUID, NAMESPACE_URL, uuid5
 
@@ -15,6 +16,25 @@ from .contracts import HEX64, TaskIntakeV1, canonical_digest
 
 class WorkflowRejected(ValueError):
     pass
+
+
+_native_port_factory = None
+_native_port_lock = Lock()
+
+
+def configure_native_workflow_port(factory):
+    """Seal the native runtime provider at trusted host startup.
+
+    There is no request/config/module-name loader. The standalone packet
+    worker does not need this provider; a native graph refuses without it.
+    """
+    global _native_port_factory
+    if not callable(factory):
+        raise WorkflowRejected('native-runtime-unavailable')
+    with _native_port_lock:
+        if _native_port_factory is not None and _native_port_factory is not factory:
+            raise WorkflowRejected('native-runtime-already-configured')
+        _native_port_factory = factory
 
 
 def is_root_workflow_source(source_id):
@@ -104,6 +124,53 @@ def build_root_workflow_intakes(root, root_id, plan, authority, *, now):
                        spec_digest=node['spec_digest'], acceptance_ids=node['acceptance_ids'], limits=limits)
         result.append((key, TaskIntakeV1.from_dict(payload, now=now)))
     return result
+
+
+def build_rebound_workflow_intake(previous, root_id, *, node, handoffs, remaining_seconds,
+                                    operation_key, now):
+    """Replace an unspent node only with fresh exact-head intake handoffs.
+
+    The caller must lock and prove that the historical task has never had a run.
+    The existing intake authority is independently checked by the store.
+    """
+    if (not isinstance(previous, TaskIntakeV1) or previous.source_type != 'api'
+            or (node['repository_id'], node['route_id'], node['change_id'], node['source_type'],
+                node['source_id'], node['spec_digest'], tuple(node['acceptance_ids'])) != (
+                previous.repository_id, previous.route_id, previous.change_id, previous.source_type,
+                previous.source_id, previous.spec_digest, previous.acceptance_ids)
+            or node['source_id'] != NativeWorkflowBoundary.source_id(previous.change_id, node['node_key'], root_id)
+            or node['exact_head_sha'] == previous.governance.exact_head_sha
+            or node['source_digest'] == previous.source_digest
+            or not isinstance(handoffs, dict) or set(handoffs) != {'architecture', 'governance', 'm0_authority'}
+            or not isinstance(handoffs['m0_authority'], dict) or set(handoffs['m0_authority']) != OBSERVED_AUTHORITY
+            or type(remaining_seconds) is not int or remaining_seconds <= 0):
+        raise WorkflowRejected('continuation-intake-mismatch')
+    template = previous.to_dict()
+    template.pop('intent_digest')
+    template.pop('idempotency_key')
+    limits = dict(template['limits'], wall_seconds=min(previous.limits.wall_seconds, remaining_seconds))
+    request = canonical_digest({'action': 'workflow.rebind/v1', 'root': root_id,
+                                'operation': operation_key, 'node': node['node_key']})
+    rebound = TaskIntakeV1.from_dict(dict(dict(template, **handoffs), request_id=str(uuid5(NAMESPACE_URL, request)),
+        source_digest=node['source_digest'], exact_base_sha=node['exact_head_sha'], limits=limits), now=now)
+    head = node['exact_head_sha']
+    if (rebound.architecture.exact_base_sha != head or rebound.architecture.exact_head_sha != head
+            or rebound.m0_authority.exact_head_sha != head
+            or rebound.architecture.architecture_digest != previous.architecture.architecture_digest
+            or rebound.governance.governance_digest != previous.governance.governance_digest):
+        raise WorkflowRejected('continuation-intake-mismatch')
+    return rebound
+
+
+def root_workflow_continuation_key(root_id):
+    """First exact integration only; the original publication is never overwritten."""
+    return canonical_digest({'action': 'workflow.continue/v1', 'root_task_id': root_id})
+
+
+def predecessor_workflow_inputs(current, old_head):
+    """Reconstruct only the authority of an otherwise unchanged published graph."""
+    authority = dict(current['authority'], head_sha=old_head)
+    return dict(current, head=old_head, authority=authority, authority_digest=canonical_digest(authority))
 
 
 @dataclass(frozen=True)
@@ -268,9 +335,15 @@ class NativeWorkflowBoundary(WorkflowBoundary):
     supersession rules. No separate workflow task or result ledger is created.
     """
 
-    def __init__(self, root, repository_id, *, verify_authority, product_root=None):
+    def __init__(self, root, repository_id, *, verify_authority, product_root=None, native_port=None):
         from pathlib import Path
         self.root = Path(root).resolve(strict=True)
+        if native_port is None and _native_port_factory is not None:
+            native_port = _native_port_factory(self.root)
+        if (native_port is None or getattr(native_port, 'root', None) != self.root
+                or not all(callable(getattr(native_port, name, None)) for name in ('locked', 'read', 'owner'))):
+            raise WorkflowRejected('native-runtime-unavailable')
+        self.native_port = native_port
         self.repository_id = repository_id
         self.verify_authority = verify_authority
         if product_root is not None and str(UUID(product_root)) != product_root:
@@ -281,23 +354,13 @@ class NativeWorkflowBoundary(WorkflowBoundary):
     @contextmanager
     def locked(self):
         try:
-            from getzilla.state import task_transition
-            from getzilla import workflow_artifacts as artifacts
-        except ImportError as exc:
-            raise WorkflowRejected('native-runtime-unavailable') from exc
-        with task_transition(self.root):
-            try:
-                change = artifacts.load_runtime_authority(self.root, 'change')['change_id']
-                descriptor, directory = artifacts._acquire_cas_lock(self.root, change, 'task-graph.json')
-            except artifacts.WorkflowArtifactError as exc:
-                raise WorkflowRejected('native-' + exc.code) from exc
-            try:
+            with self.native_port.locked():
                 yield
-            finally:
-                artifacts.fsx.unlock_file(descriptor)
-                import os
-                os.close(descriptor)
-                artifacts.fsx.close_dir(directory)
+        except ValueError as exc:
+            code = getattr(exc, 'workflow_code', None)
+            if code is None:
+                raise
+            raise WorkflowRejected(code) from exc
 
     @staticmethod
     def source_id(change_id, node_key, product_root=None):
@@ -310,45 +373,13 @@ class NativeWorkflowBoundary(WorkflowBoundary):
         return value
 
     def _native_inputs(self):
-        import json as json
-        from getzilla import workflow_artifacts as artifacts
-        from getzilla.spec import canonical_spec_digest
-        from getzilla.util import git_head
-
         try:
-            route = artifacts.load_runtime_authority(self.root, 'route')
-            from getzilla.continuity import scope_gaps
-            if scope_gaps(self.root, route):
-                raise WorkflowRejected('scope-sync-required')
-            change = artifacts.load_runtime_authority(self.root, 'change')['change_id']
-            native = artifacts._load_native_spec(self.root, change)
-            paths = artifacts.workflow_paths(self.root, change)
-            bundle = artifacts.load_source_manifest(self.root, paths['manifest'])
-            stored = artifacts.validate_task_graph(artifacts._load_stored(self.root, paths['graph']))
-            graph = artifacts.compile_task_graph(self.root, change, bundle, route, stored_graph=stored)
-            head = git_head(self.root)
-            authority = dict(route=route, spec_digest=canonical_spec_digest(native), head_sha=head)
-            if self.product_root is not None:
-                authority['product_root_task_id'] = self.product_root
-            authority_digest = canonical_digest(authority)
-            report = artifacts.converge(
-                self.root, change, bundle, graph, route,
-                current_fingerprint=authority_digest,
-                # Native/imported status never grants execution completion here.
-                receipt_errors=['Factory semantic acceptance is required per node'],
-            )
-            if stored != graph:
-                raise WorkflowRejected('stale-source')
-        except WorkflowRejected:
-            raise
-        except artifacts.WorkflowArtifactError as exc:
-            raise WorkflowRejected('native-' + exc.code) from exc
-        except (ValueError, OSError, KeyError, TypeError) as exc:
-            raise WorkflowRejected('native-source-unavailable') from exc
-        if not head or not route.get('session_id') or route.get('status') in {'cancelled', 'complete', 'completed', 'released', 'archived'}:
-            raise WorkflowRejected('owner-unavailable')
-        return dict(route=route, change=change, native=native, graph=graph, head=head,
-                    authority=authority, authority_digest=authority_digest, report=report, bundle=bundle)
+            return self.native_port.read(self.product_root, canonical_digest)
+        except ValueError as exc:
+            code = getattr(exc, 'workflow_code', None)
+            if code is None:
+                raise
+            raise WorkflowRejected(code) from exc
 
     @staticmethod
     def intent_source_digest(graph_digest, authority_digest, node_key):
@@ -412,8 +443,7 @@ class NativeWorkflowBoundary(WorkflowBoundary):
         return intake
 
     def validate(self, cursor, candidate, owner, task_id):
-        from getzilla import workflow_artifacts as artifacts
-        if artifacts.load_runtime_authority(self.root, 'route').get('session_id') != owner:
+        if self.native_port.owner() != owner:
             raise WorkflowRejected('owner')
         return super().validate(cursor, candidate, owner, task_id)
 

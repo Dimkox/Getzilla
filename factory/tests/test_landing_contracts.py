@@ -532,5 +532,23 @@ class JsonFloatRangeTests(unittest.TestCase):
             {'n':1e308,'small':-0.025})
 
 
+class LandingTimestampUtcRangeTests(unittest.TestCase):
+    def test_timezone_offset_overflow_uses_domain_error(self):
+        for value in ("0001-01-01T00:00:00+01:00", "9999-12-31T23:59:59-01:00"):
+            with self.subTest(value=value):
+                with self.assertRaisesRegex(LandingContractError, "invalid_time"):
+                    LandingInputV1.from_facts(input_facts(received_at=value))
+
+    def test_equivalent_offsets_have_same_input_digest(self):
+        from datetime import datetime, timedelta, timezone
+        first = LandingInputV1.from_facts(input_facts())
+        raw = input_facts()
+        original = datetime.fromisoformat(raw["received_at"].replace("Z", "+00:00"))
+        raw["received_at"] = original.astimezone(timezone(timedelta(hours=2))).isoformat()
+        second = LandingInputV1.from_facts(raw)
+        self.assertEqual(second.received_at, first.received_at)
+        self.assertEqual(second.input_digest, first.input_digest)
+
+
 if __name__ == "__main__":
     unittest.main()

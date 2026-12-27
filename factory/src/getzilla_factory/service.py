@@ -13,6 +13,8 @@ from .execution_contracts import (
     RunManifestV1,
     TaskPacketV1,
     WorkspaceResultV1,
+    NATIVE_WRITER_TEMPLATE_DIGEST,
+    native_writer_scope,
 )
 from .models import Actor, ExecutionGrant, ExecutionStage, FailureClass, LeaseGrant, RunRole, TaskStatus
 from .protocol import CanonicalEvent, PROTOCOL_VERSION
@@ -316,6 +318,14 @@ class FactoryService:
         packet = material.get("packet")
         if not isinstance(packet, TaskPacketV1) or packet.repository_id != task.repository_id:
             raise ExecutionContractError("semantic_repository_mismatch")
+        from .workflow import NativeWorkflowBoundary
+
+        if type(getattr(self.store, "workflow_boundary", None)) is NativeWorkflowBoundary:
+            if packet.task_id != task_id:
+                raise ExecutionContractError("semantic_native_binding_mismatch")
+            expected = self.store.workflow_semantic_requirements(packet)
+            if frozenset(value.key for value in inputs.requirements) != expected:
+                raise ExecutionContractError("semantic_native_requirement_set_mismatch")
         record = build_semantic_subject(**material, validation_inputs=inputs)
         return self.semantic_store.publish_subject(
             material, record, idempotency_key=idempotency_key
@@ -341,6 +351,17 @@ class FactoryService:
         return self.semantic_store.execution_material(
             task_id, workspace_result_digest
         )
+
+    def native_verification_source(self, task_id, workspace_result_digest, *, actor: Actor):
+        """Read only the original obligations applicable to this finalized native result."""
+        material = self.semantic_candidate(task_id, workspace_result_digest, actor=actor)
+        packet, result = material.get("packet"), material.get("result")
+        if (not isinstance(packet, TaskPacketV1) or packet.task_id != task_id
+                or not isinstance(result, WorkspaceResultV1) or result.task_id != task_id
+                or result.workspace_result_digest != workspace_result_digest):
+            raise ExecutionContractError("semantic_native_binding_mismatch")
+        requirements = self.store.workflow_semantic_requirements(packet, include_source=True)
+        return material, requirements
 
     def get_semantic_subject(
         self, task_id: str, subject_digest: str, *, actor: Actor
@@ -646,6 +667,11 @@ class FactoryService:
         selected = self.execution_registry.resolve(selected, role=role.value)
         from . import packet_client, packet_scope
         packet_writer = selected.provider.adapter_id == packet_client.CLIENT
+        from .workflow import NativeWorkflowBoundary
+        native_writer = selected.prompt_template_digest == NATIVE_WRITER_TEMPLATE_DIGEST
+        if native_writer and (packet_writer or role is not RunRole.WRITER or workflow_candidate is None
+                              or type(getattr(self.store, "workflow_boundary", None)) is not NativeWorkflowBoundary):
+            raise ExecutionContractError("native_writer_workflow_required")
         if packet_writer and type(getattr(self.store, "workflow_boundary", None)) is not packet_scope.PacketBoundary:
             raise packet_scope.WorkflowRejected("packet-workflow-required")
         if packet_writer and (workflow_candidate is None or not packet_scope.NODE_KEY.fullmatch(workflow_candidate.node_key)
@@ -681,9 +707,18 @@ class FactoryService:
             selected_data = selected.to_dict()
             if packet_writer:
                 context = self.workflow_context(grant, actor=actor)
-                issue = packet_scope.bind(material, workflow_candidate, grant, context)
+                issue = packet_scope.bind(material, workflow_candidate, grant, context,
+                                          base_ref=self.store.workflow_boundary.base_ref)
                 selected_data["capability_policy"]["allowed_paths"] = sorted(issue.plan.files)
                 selected_data["prompt_template_digest"] = hashlib.sha256(packet_scope.prompt(issue).encode()).hexdigest()
+            elif native_writer:
+                scope = native_writer_scope(
+                    self.workflow_context(grant, actor=actor), grant.task_id, workflow_candidate.node_key,
+                    material["exact_base_sha"], material["exact_head_sha"], material["acceptance_ids"],
+                    selected.capability_policy.allowed_paths,
+                )
+                selected_data["capability_policy"]["allowed_paths"] = list(scope.files)
+                selected_data["prompt_template_digest"] = scope.digest
             packet = TaskPacketV1.from_dict(
                 {
                     "contract_version": 1,

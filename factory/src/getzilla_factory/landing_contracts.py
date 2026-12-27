@@ -126,7 +126,10 @@ def _time(value: Any, name: str) -> datetime:
         raise LandingContractError("invalid_time", name) from exc
     if parsed.tzinfo is None:
         raise LandingContractError("invalid_time", name)
-    return parsed.astimezone(timezone.utc)
+    try:
+        return parsed.astimezone(timezone.utc)
+    except OverflowError as exc:
+        raise LandingContractError("invalid_time", name) from exc
 
 
 def _sorted_unique(

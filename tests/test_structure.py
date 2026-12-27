@@ -255,6 +255,7 @@ class StructureTests(unittest.TestCase):
             ".getzilla/getzilla/workflow_artifacts.py",
             "schemas/workflow-source-v1.schema.json",
             "schemas/workflow-task-graph-v1.schema.json",
+            "schemas/workflow-task-graph-v2.schema.json",
             "schemas/workflow-convergence-report-v1.schema.json",
             "factory/src/getzilla_factory/semantic_contracts.py",
             "factory/src/getzilla_factory/semantic_adjudication.py",
@@ -1113,6 +1114,25 @@ class StructureTests(unittest.TestCase):
         self.assertIn('--cap-drop ALL --security-opt no-new-privileges --pids-limit 128', producer)
         for forbidden in ('pull_request_target', ': write', 'secrets.', 'actions/checkout', 'candidate repository commands\n        run:'):
             self.assertNotIn(forbidden, producer)
+
+    def test_linux_only_ci_branch_preserves_main_and_platform_boundaries(self) -> None:
+        import yaml
+
+        branch = "l5/linux-only-20261225"
+        workflows = ROOT / ".github/workflows"
+        gate = yaml.safe_load((workflows / "getzilla.yml").read_text())
+        trigger = gate.get("on", gate.get(True))
+        self.assertEqual(trigger["push"]["branches"], ["main", branch])
+        self.assertEqual(gate["jobs"]["windows"]["if"],
+                         "github.ref != 'refs/heads/l5/linux-only-20261225' && "
+                         "github.base_ref != 'l5/linux-only-20261225'")
+        self.assertEqual(gate["jobs"]["linux"]["needs"],
+                         ["linux-core", "linux-core-tests", "live-acceptance",
+                          "security-expanded", "platform-install-results"])
+        mac = yaml.safe_load((workflows / "getzilla-macos.yml").read_text())
+        mac_trigger = mac.get("on", mac.get(True))
+        self.assertEqual(mac_trigger["pull_request"]["branches-ignore"], [branch])
+        self.assertEqual(mac_trigger["push"]["branches"], ["main"])
 
     def test_pr_workflow_gates_quickly_and_the_windows_full_suite_runs_nightly(self) -> None:
         # The informational module-by-module Windows suite took ~36 of the ~37 minutes every PR

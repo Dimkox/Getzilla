@@ -168,6 +168,85 @@ UID 994 after checking that no sidecars or conflicting ledger exist.
 Restore the saved units and release. Reload the system manager and verify the previous services.
 Check existing work before resuming.
 
+## Linux-only profile cutover and rollback
+
+The first Linux-only mission is one owner-approved issue on
+`Dimkox/Getzilla:l5/linux-only-20261225`. The root-owned nonsecret
+`/etc/systemd/system/getzilla-packet.conf` is the only host selector. It binds the
+exact approved release SHA, ref and positive issue number. Do not copy these
+settings into worker, Factory or Jira environment files. A profile is not a
+publication grant, and it does not change M0, CI, review or approval rules.
+
+1. Hold an approved quiescent window. Disable and stop the system intake and
+   publish-export timers, and the repository operator's `gz-publish.timer`.
+   Stop any automerge or other publication schedulers and prevent manual starts.
+   Verify the complete authoritative task inventory, not the sampled report.
+   No task may be active, leased or queued. Reconcile all outstanding branch,
+   PR, review and release operations against independent exact remote evidence;
+   no ambiguous or uncertain publication may remain. The local offline
+   `getzilla_factory.publish_inventory` diagnostic for each relevant profile is
+   supplemental only: its `idle` and `complete` flags are never authorization.
+   Preserve all main and Linux ledger, clone, ready, outbox and journal state.
+2. Stop the worker and server, intake and sync, selector/export, and operator
+   publisher. Verify the units are inactive. With the old release still
+   current, use its `gf_deploy.sh intake-off OLD_SHA` if intake was installed;
+   the old installer must remove its own exact disabled unit templates and
+   overrides before the selector changes. Back up the exact old release link,
+   unit files, selector and private state. Stop and retain the publisher unit
+   templates until their approved replacements are installed. Hold the window
+   across the remaining steps; a missing manager, running unit, enabled timer,
+   old intake unit, unknown task or remote effect blocks the switch.
+3. Prepare the approved Linux release and worker clone by the existing
+   qualified release procedure. While all services remain stopped, use
+   `gf_deploy.sh packet-worker SHA l5/linux-only-20261225 ISSUE`. The command
+   checks the fixed manager states and old intake unit absence before a ref or
+   mission change. It does not prove complete remote quiescence. Read back the
+   exact selector. Use `gf_deploy.sh intake-linux-ledger SHA` once to provision
+   the separate `/var/lib/getzilla-factory-intake/admission-linux-only-20261225.sqlite`.
+   Never reinitialize a lost ledger; restore its verified backup. Then use
+   `gf_deploy.sh intake SHA` to install disabled intake units. Install the
+   matching reviewed publisher selector/export/operator unit templates and
+   read back their exact selector dependency. While the existing user
+   `gz-automerge.service` and `gz-automerge.timer` remain stopped and disabled,
+   install the reviewed `factory/runtime/gz-automerge-linux-only.conf.in` as
+   the operator's `gz-automerge.service.d/90-linux-mvp.conf`. Preserve the other
+   drop-ins; reload the user manager and read back the exact fixed release
+   venv, repository and `--drive` ExecStart. The existing timer now selects the
+   single published PR, invokes normal automerge and observes local delivery.
+   Do not add a timer or enable either profile's timers yet.
+4. Verify source and target identity. The selected clone is
+   `/var/lib/getzilla-intake-sync-linux-only-20261225/clone`. Selector ready
+   and export paths are `/var/lib/getzilla-factory-publish-select-linux-only/ready.json`
+   and `/var/lib/getzilla-factory-publish-linux-only/outbox`, with the operator
+   journal `~/.local/state/gz-publish-linux-only`. All consumers must agree on
+   the same selected ref and issue. A missing selector stops all new publisher
+   units; do not remove or guess it. Start only the approved worker/server,
+   verify the exact `Factory packet v2 SHA INVOCATION l5/linux-only-20261225 issue=ISSUE`
+   worker status, health and required stable-worker wait. Then run one bounded
+   intake and normal verified publication for that issue. Actual independent
+   review and required CI remain mandatory. Enable timers only after verifying
+   the intended operation. A new issue number needs a new quiescent cutover.
+5. Roll back in reverse under the same authoritative quiescence conditions.
+   Disable and stop timers/services, reconcile exact effects and run
+   `gf_deploy.sh intake-off CURRENT_SHA` using the current release **before**
+   changing it. Then use `gf_deploy.sh packet-worker-off CURRENT_SHA l5/linux-only-20261225 ISSUE`
+   with the exact active issue. This removes packet worker/server drop-ins
+   and atomically retains `FACTORY_PACKET_BASE_REF=main` in the root-owned
+   selector for the prior main/DAG publisher. Do not delete the selector or
+   any ledger/outbox/journal. Restore the approved previous release, units and
+   exact clone; restore the prior automerge ExecStart by removing only the
+   Linux-specific drop-in after verifying its saved identity, then reload the
+   user manager and check the previous command before resuming the same timer.
+   If the prior worker was the ordinary main packet worker,
+   select `gf_deploy.sh packet-worker OLD_SHA main`. For a previous DAG worker,
+   leave the explicit main-only selector. Main/DAG-only installations of the
+   new publisher units must provision that main-only selector with
+   `gf_deploy.sh packet-worker-off SHA main` before starting them. Reinstall
+   compatible prior intake units if needed; verify the previous worker, scope,
+   pending operations and health before resuming timers. An uncertain or
+   interrupted cutover blocks all service starts until the exact state is
+   reconciled. Never infer main from a missing Linux selector.
+
 ## Local API and CLI
 
 The supported composition command is `getzilla-factory-server`. It builds the store, service, authenticator and ASGI application, then pre-binds only an operator-owned Unix socket (default `/run/getzilla-factory/control.sock`) at mode `0660`; there is no TCP option. The socket parent must be owned by the process user and not group/world writable. Actor configuration and every referenced token file require an absolute, owner-pinned, no-follow descriptor walk and a mode-`0600` leaf; see `actors.example.json`. The service login must be a `NOINHERIT` member of `factory_runtime`: every store connection executes `SET ROLE factory_runtime`, while migrations use a separate owner connection.
@@ -284,8 +363,51 @@ resolves to the same accepted intent; the packet schema stays at v1. Context ove
 source manifest must include the node's relevant decision documents. Direct file
 edits do not publish a new active graph; use the existing graph CAS write path.
 
+### Publish a product intent
+
+`scripts/getzilla_product_publish.py` connects a normalized product intent to the claim path above. It records the
+native intake, compiles the task graph from the current source manifest, stores the graph through
+the graph CAS, and publishes it under an admitted product root with `/v2/workflow/{task_id}/publish`.
+
+```text
+python3 scripts/getzilla_product_publish.py --token-file TOKEN publish-product ROOT_TASK_ID request.json \
+  --repository OWNER/NAME --target TARGET \
+  --source original.md --observation observation.json
+```
+
+- `request.json` contains `bundle`, `context`, `snapshot`, `expected_cut`, `expected_state`,
+  `event_id` and `m0_authority`.
+- `observation.json` contains a separate inventory of the original document: `document_id`, `version`,
+  `facts`, `requirements` and `hard_bindings`. The command reads the document bytes from `--source`.
+- Run the script of the checkout that holds the native task, in the session that owns the task
+  (`GETZILLA_SESSION_ID`). The worker and the server use the same owner, checkout and `ROOT_TASK_ID`.
+- Each node must cover at least one `AC-` criterion.
+- After an interruption, repeat the command with the same `event_id`. It adds no intake, graph or task.
+- A changed document, intake cut, stored graph or delivery target stops the command before publication.
+- One root admits one graph. A later intake needs a new root task; the worker refuses the old graph.
+
 Controlled tests exercise native compile/converge, the production claim method,
 packet creation, replay, contention, cancellation and handoff. The disposable
 PostgreSQL case additionally exercises actual locks, task generations and retry
 fences when `FACTORY_TEST_DATABASE_URL` is supplied. These fixtures do not qualify
 a live writer or a production execution profile.
+
+### Install the native free writer profile
+
+The native writer runs the nodes of one published graph with a `:free` model. It is for `factory_lab` only.
+The release must contain the native node binding and `publish-product`.
+
+1. Publish the product graph. Stop the packet worker, because one model proxy serves one worker.
+2. Run `python -m getzilla_factory.packet_install native /absolute/task-graph.json` as the service account.
+   It reads `worker-profile.json` and writes `worker-profile-native-v1.json`. It does not select the profile.
+3. For the server and the worker, set `FACTORY_WORKER_PROFILE_FILE` to the new profile and
+   `FACTORY_WORKFLOW_ROOT_TASK` to the product root. For the worker, set `FACTORY_WORKER_ISOLATION=bubblewrap`.
+
+The profile grants only the files and the distinct GREEN commands of the graph. The source profile must already grant all of them.
+The release must include per-node GREEN selection so each node runs its own bound command.
+The installer refuses a paid model, a price that is not zero, a client command without a final `{files}`,
+a graph with any command outside the source grant, and a release with a different writer template.
+The worker refuses to start without bubblewrap, without a product root, or on another database.
+
+`factory/tests/native_writer_chain_case.py` runs the chain from the intent to the completed node on a disposable
+PostgreSQL. The model answer in this case is fixed. The case does not qualify a live model.

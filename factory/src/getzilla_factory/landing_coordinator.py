@@ -170,7 +170,7 @@ class LandingCoordinator:
                     "repair_boundary",
                 )
             seen_repairs.update(reasons)
-            repair_codes = tuple(sorted(reasons))
+            repair_codes = tuple(sorted(seen_repairs))
             prior_attempt = attempt
         raise LandingCoordinatorError("attempt_ceiling")
 

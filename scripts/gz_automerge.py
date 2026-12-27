@@ -11,6 +11,7 @@ import os
 import re
 import sys
 import tempfile
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -21,7 +22,7 @@ GITHUB = "Dimkox/Getzilla"
 JIRA_ISSUE = "GZDEV-265"
 JIRA_COMMENT_ISSUE = "GZDEV-258"
 JIRA_BASE = os.environ.get("JIRA_URL", "https://ii-tonya.atlassian.net").rstrip("/")
-REVIEW_PREFIX = re.compile(r"^Ревью Claude,\s*#(\d+)\s+на\b", re.IGNORECASE)
+REVIEW_PREFIX = re.compile(r"^Ревью (?P<reviewer>Claude|Codex|Grok),\s*#(?P<number>\d+)\s+на\b", re.IGNORECASE)
 SHA_PATTERN = r"(?P<quote>`?)(?P<sha>[0-9a-f]{40})(?P=quote)"
 REVIEW_DETAIL = re.compile(rf"\s+{SHA_PATTERN}\s+—\s+(?P<title>.+)", re.IGNORECASE)
 APPROVAL_RE = re.compile(r"(одобрено с условиями|одобрено)\.?", re.IGNORECASE)
@@ -32,6 +33,9 @@ CONFIRMATION_RE = re.compile(
 )
 REVIEWER_ACCOUNT_ENV = "GZ_AUTOMERGE_REVIEWER_ACCOUNT_ID"
 OWNER_ACCOUNT_ENV = "GZ_AUTOMERGE_OWNER_ACCOUNT_ID"
+SHARED_ACCOUNT_ENV = "GZ_AUTOMERGE_ALLOW_SHARED_ACCOUNT"
+BASE_REF_ENV = "GZ_AUTOMERGE_BASE_REF"
+LINUX_ONLY_BRANCH = "l5/linux-only-20261225"
 PROTECTED_DIRECTORIES = (
     ".github/",
     ".getzilla/",
@@ -63,6 +67,11 @@ PROTECTED_FILES = {
 }
 GH_TOKEN_FILE = Path(os.environ.get("GH_TOKEN_FILE", "/home/pall/.config/gh/hosts.yml"))
 STATE_FILE = Path("/home/pall/projects/getzilla/.getzilla/runtime/scratch/gz-automerge-state.json")
+# Observed normal merge latency is 19–25s/PR. The 600s service hard stop
+# remains a failsafe; leave a minute for the last operation and cleanup.
+BATCH_PR_SECONDS = 30
+BATCH_MIN_SECONDS = 90
+BATCH_MAX_SECONDS = 540
 
 
 class MergeAttemptUncertain(RuntimeError):
@@ -209,7 +218,7 @@ def verdicts() -> dict[int, dict]:
         header = REVIEW_PREFIX.match(line)
         if not header:
             continue
-        number = int(header[1])
+        number = int(header["number"])
         if number < 1 or number in found:
             continue
         detail = REVIEW_DETAIL.fullmatch(line[header.end():])
@@ -218,12 +227,93 @@ def verdicts() -> dict[int, dict]:
             "decision": parse_verdict(detail["title"]) if detail else "",
             "body": body,
             "created": comment.get("created", ""),
+            "requires_owner_confirmation": header["reviewer"].lower() != "claude",
         }
     return found
 
 
+def native_codex_review_time(number: int, sha: str) -> datetime | None:
+    """Independent review from the already installed GitHub Codex App, not user text."""
+    # Pin identity by both the authenticated GitHub App and its immutable bot ID.
+    candidates = []
+    for page in range(1, 20):
+        rows = gh_api(f"repos/{GITHUB}/issues/{number}/comments?per_page=100&page={page}")
+        if not isinstance(rows, list) or len(rows) > 100:
+            return None
+        for row in rows:
+            if not isinstance(row, dict):
+                return None
+            user, app = row.get("user"), row.get("performed_via_github_app")
+            if (not isinstance(user, dict) or not isinstance(app, dict)
+                    or user.get("id") != 199175422 or user.get("type") != "Bot"
+                    or user.get("login") != "chatgpt-codex-connector[bot]"
+                    or app.get("id") != 1144995 or app.get("slug") != "chatgpt-codex-connector"):
+                continue
+            body = row.get("body")
+            if isinstance(body, str) and body.startswith("<!-- codex-pull-request-review-summary -->"):
+                candidates.append(row)
+        if len(rows) < 100:
+            break
+    else:
+        return None
+    if len(candidates) != 1:
+        return None
+    row = candidates[0]
+    body = row["body"]
+    if len(body) > 65536:
+        return None
+    markers = re.findall(r"^<!-- codex-review-state:v1 (.+) -->$", body, re.MULTILINE)
+    if len(markers) != 1:
+        return None
+
+    def unique_pairs(pairs):
+        result = dict(pairs)
+        if len(result) != len(pairs):
+            raise ValueError("duplicate review state")
+        return result
+
+    try:
+        evidence = json.loads(markers[0], object_pairs_hook=unique_pairs)
+        if not isinstance(evidence, dict) or set(evidence) != {"code_review", "security_review"}:
+            return None
+        review = evidence["code_review"]
+        if (not isinstance(review, dict) or review.get("commit_sha") != sha
+                or review.get("status") != "completed"
+                or type(review.get("has_any_findings")) is not bool
+                or review.get("has_unresolved_findings") is not False):
+            return None
+        # The independent code receipt does not attest optional security review.
+        # Never accept a known unresolved security finding for this exact head.
+        security = evidence["security_review"]
+        if not isinstance(security, dict):
+            return None
+        if security.get("commit_sha") == sha and security.get("has_unresolved_findings") is True:
+            return None
+        observed = datetime.fromisoformat(row["updated_at"])
+        return observed if observed.utcoffset() is not None else None
+    except (ValueError, KeyError, TypeError, RecursionError):
+        return None
+
+
 def owner_confirmed(number: int, sha: str, review_created: str) -> bool:
-    if not os.environ.get(OWNER_ACCOUNT_ENV, "").strip():
+    owner = os.environ.get(OWNER_ACCOUNT_ENV, "").strip()
+    reviewer = os.environ.get(REVIEWER_ACCOUNT_ENV, "").strip()
+    if not owner or not reviewer:
+        return False
+    # Owner explicitly permits shared Jira ownership only in opt-in deployments.
+    # This never substitutes for the separate, later exact PR/SHA confirmation.
+    if owner == reviewer and os.environ.get(SHARED_ACCOUNT_ENV) != "1":
+        return False
+    try:
+        earliest = datetime.fromisoformat(review_created)
+        if earliest.utcoffset() is None:
+            return False
+        if owner == reviewer:
+            independent = native_codex_review_time(number, sha)
+            if independent is None:
+                return False
+            earliest = max(earliest, independent)
+    except (ValueError, TypeError):
         return False
     for comment in comments(JIRA_COMMENT_ISSUE):
         if not trusted_author(comment, OWNER_ACCOUNT_ENV):
@@ -233,7 +323,7 @@ def owner_confirmed(number: int, sha: str, review_created: str) -> bool:
         if not match or (int(match["number"]), match["sha"].lower()) != (number, sha):
             continue
         try:
-            if datetime.fromisoformat(comment["created"]) > datetime.fromisoformat(review_created):
+            if datetime.fromisoformat(comment["created"]) > earliest:
                 return True
         except (KeyError, TypeError, ValueError):
             continue
@@ -337,7 +427,7 @@ def merge(number: int, sha: str) -> dict:
         raise MergeAttemptUncertain from exc
 
 
-def evaluate(number: int, verdict: dict, dry_run: bool) -> str:
+def evaluate(number: int, verdict: dict, dry_run: bool, *, expected_base_sha=None) -> str:
     sha = verdict["sha"]
     decision = verdict["decision"]
     if not decision:
@@ -353,21 +443,36 @@ def evaluate(number: int, verdict: dict, dry_run: bool) -> str:
         return f"# {number}: отказ draft"
     if pull.get("head", {}).get("sha") != sha:
         return f"# {number}: отказ head SHA не совпадает с ревью"
-    if pull.get("base", {}).get("ref") != "main":
-        return f"# {number}: отказ base не main"
+    base_ref = os.environ.get(BASE_REF_ENV, "main")
+    if base_ref not in {"main", LINUX_ONLY_BRANCH} or pull.get("base", {}).get("ref") != base_ref:
+        return f"# {number}: отказ base не {base_ref}"
+    if expected_base_sha is not None and pull.get("base", {}).get("sha") != expected_base_sha:
+        return f"# {number}: отказ expected base не совпадает"
     body = " ".join(verdict["body"].lower().split())
-    needs_confirmation = any(word in body for word in ("не сливать", "после подтверждения владельца"))
-    if needs_confirmation and not owner_confirmed(number, sha, verdict["created"]):
+    explicit_owner_condition = any(
+        word in body for word in ("не сливать", "после подтверждения владельца")
+    )
+    # Keep the existing protected conditional-approval rule. A reviewer label
+    # is not an identity: every approval also needs a separate exact owner decision.
+    if decision != "одобрено" and protected(files(number)) and not explicit_owner_condition:
+        return f"# {number}: отказ защищённая область требует прямого одобрения"
+    if not owner_confirmed(number, sha, verdict["created"]):
         return f"# {number}: отказ условие требует подтверждения владельца"
-    if decision != "одобрено" and protected(files(number)) and not needs_confirmation:
-        return f"# {number}: отказ защищённая область требует прямого одобрения"
-    if decision != "одобрено" and protected(files(number)) and not owner_confirmed(number, sha, verdict["created"]):
-        return f"# {number}: отказ защищённая область требует прямого одобрения"
     result = checks(sha)
-    if result.get("linux") != "success" or result.get("windows") != "success":
+    if result.get("linux") != "success" or (base_ref == "main" and result.get("windows") != "success"):
         return f"# {number}: отказ linux={result.get('linux', 'missing')} windows={result.get('windows', 'missing')}"
     if not review_threads_resolved(number, sha):
         return f"# {number}: отказ проверка веток обсуждения не пройдена"
+    if expected_base_sha is not None:
+        # Narrow Linux-only precondition. This is observation, not an atomic base CAS.
+        current = gh_api(f"repos/{GITHUB}/pulls/{number}")
+        tip = gh_api(f"repos/{GITHUB}/git/ref/heads/{base_ref}")
+        if (current.get("state") != "open" or current.get("draft") is not False
+                or current.get("head", {}).get("sha") != sha or current.get("base", {}).get("ref") != base_ref
+                or current.get("base", {}).get("sha") != expected_base_sha
+                or tip.get("ref") != "refs/heads/" + base_ref or tip.get("object", {}).get("type") != "commit"
+                or tip.get("object", {}).get("sha") != expected_base_sha):
+            return f"# {number}: отказ expected base изменился"
     if dry_run:
         return f"# {number}: сухой прогон слияние разрешено SHA {sha}"
     response = merge(number, sha)
@@ -448,6 +553,10 @@ def save_state(state: dict) -> None:
             temporary_path.unlink(missing_ok=True)
 
 
+def batch_budget_seconds(count: int) -> int:
+    return min(BATCH_MAX_SECONDS, max(BATCH_MIN_SECONDS, 60 + BATCH_PR_SECONDS * count))
+
+
 def main() -> int:
     # Full option names only: an abbreviation must not turn the dry run into execution.
     parser = argparse.ArgumentParser(allow_abbrev=False)
@@ -456,7 +565,16 @@ def main() -> int:
     mode.add_argument("--execute", dest="dry_run", action="store_false")
     parser.set_defaults(dry_run=True)
     parser.add_argument("--pr", type=pr_argument)
+    parser.add_argument("--expected-head")
+    parser.add_argument("--expected-base-sha")
     args = parser.parse_args()
+    if args.expected_head is not None and (not args.pr or not re.fullmatch(r"[0-9a-f]{40}", args.expected_head)):
+        parser.error("--expected-head requires one PR and exact SHA")
+    if args.expected_base_sha is not None and (not args.expected_head
+            or not re.fullmatch(r"[0-9a-f]{40}", args.expected_base_sha)
+            or os.environ.get(BASE_REF_ENV) != LINUX_ONLY_BRANCH):
+        parser.error("--expected-base-sha requires pinned Linux-only PR")
+    batch_started_at = time.monotonic() if not args.dry_run and not args.pr else None
     merge_lock_file = None
     if not args.dry_run:
         merge_lock_path = STATE_FILE.with_name(STATE_FILE.name + ".merge.lock")
@@ -498,9 +616,20 @@ def main() -> int:
             open_numbers = set()
             print(f"# -: отказ ошибка списка PR: {type(exc).__name__}", file=sys.stderr, flush=True)
         selected = sorted(open_numbers | recovering)
-    for number in selected:
+    deadline = None if batch_started_at is None else batch_started_at + batch_budget_seconds(len(selected))
+    for index, number in enumerate(selected):
+        # Never cut off an active merge or write an attempt marker for a deferred PR.
+        # The next timer run re-lists open work and reconciles saved entries as usual.
+        if index and deadline is not None and time.monotonic() + BATCH_PR_SECONDS > deadline:
+            print(f"# -: отложено {len(selected) - index} PR: бюджет пакета исчерпан", flush=True)
+            break
         pending_key = f"__jira_pending__:{number}"
         attempt_key = f"__merge_attempt__:{number}"
+        if args.expected_head is not None:
+            pinned = state[attempt_key]["sha"] if attempt_key in state else mapping.get(number, {}).get("sha")
+            if pinned is not None and pinned != args.expected_head:
+                print(f"# {number}: отказ expected head не совпадает", flush=True)
+                continue
         if attempt_key in state:
             attempt = state[attempt_key]
             try:
@@ -582,7 +711,7 @@ def main() -> int:
                 state[attempt_key] = {"sha": mapping[number]["sha"]}
                 save_state(state)
             try:
-                line = evaluate(number, mapping[number], args.dry_run)
+                line = evaluate(number, mapping[number], args.dry_run, expected_base_sha=args.expected_base_sha)
             except Exception as exc:
                 merge_uncertain = isinstance(exc, MergeAttemptUncertain)
                 error_name = "RuntimeError" if merge_uncertain else type(exc).__name__

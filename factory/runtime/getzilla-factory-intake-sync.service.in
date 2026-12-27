@@ -6,8 +6,10 @@ RefuseManualStart=yes
 Type=oneshot
 User=getzilla-intake-sync
 UMask=0022
-StateDirectory=getzilla-intake-sync
+StateDirectory=getzilla-intake-sync getzilla-intake-sync-linux-only-20261225
 StateDirectoryMode=0755
+# The public sync account receives only the root-owned nonsecret packet selector.
+EnvironmentFile=/etc/systemd/system/getzilla-packet.conf
 ExecStart=/opt/getzilla-factory/current/venv/bin/python -IB -m getzilla_factory.intake_clone
 ExecStartPost=+/usr/bin/python3 -ISB /opt/getzilla-factory/current/repository/factory/runtime/intake_credentials.py
 NoNewPrivileges=yes

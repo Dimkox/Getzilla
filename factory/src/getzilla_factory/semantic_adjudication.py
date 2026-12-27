@@ -17,10 +17,12 @@ HUMAN_CATEGORIES = {"security_boundary", "authority_violation", "contradiction"}
 
 
 def _bounded(values: Iterable, name: str) -> tuple:
-    result = tuple(values)
-    if len(result) > MAX_ITEMS:
-        raise ContractError("semantic_items_exceeded", name)
-    return result
+    result: list = []
+    for item in values:
+        result.append(item)
+        if len(result) > MAX_ITEMS:
+            raise ContractError("semantic_items_exceeded", name)
+    return tuple(result)
 
 
 def adjudicate(

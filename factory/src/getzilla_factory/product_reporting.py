@@ -14,8 +14,16 @@ def _utc(value):
         if offset is None:
             return None
         return value.astimezone(UTC)
-    except (ValueError, OverflowError):
+    except (TypeError, ValueError, OverflowError):
         return None
+
+
+def _valid_lifecycle_pair(phase, health) -> bool:
+    """Only pairs emitted by the product lifecycle are an observed state."""
+    return (phase, health) in (
+        ("received", "unavailable"), ("observing", "unavailable"),
+        ("observing", "healthy"), ("observing", "degraded"), ("ready", "healthy"),
+    )
 
 
 def project_root_phase_timing(created_at, as_of, timeline) -> dict:
@@ -31,11 +39,19 @@ def project_root_phase_timing(created_at, as_of, timeline) -> dict:
     recoveries = []
     recovery_started = None
     micros = timedelta(microseconds=1)
-    for recorded_at, next_phase, health in timeline:
+    if not isinstance(timeline, Sequence) or isinstance(timeline, (str, bytes)):
+        return timing
+    for row in timeline:
+        if (
+            not isinstance(row, Sequence)
+            or isinstance(row, (str, bytes))
+            or len(row) != 3
+        ):
+            return timing
+        recorded_at, next_phase, health = row
         instant = _utc(recorded_at)
         if (instant is None or not previous <= instant <= cutoff
-                or next_phase not in durations
-                or health not in ("unavailable", "healthy", "degraded")):
+                or not _valid_lifecycle_pair(next_phase, health)):
             return timing
         durations[phase] += (instant - previous) // micros
         if health == "degraded" and recovery_started is None:
@@ -51,21 +67,35 @@ def project_root_phase_timing(created_at, as_of, timeline) -> dict:
 
 def project_root_attempt_details(attempts: Sequence[FactoryRunAttemptV1]) -> list[dict]:
     """Report observed retries, without attributing product recovery to a run."""
+    count = len(attempts)
+    later_outcome = [None] * count
+    seen_completed = False
+    seen_leased = False
+    seen_any = False
+    for index in range(count - 1, -1, -1):
+        row = attempts[index]
+        if not seen_any:
+            later_outcome[index] = "no_later_attempt_observed"
+        elif seen_completed:
+            later_outcome[index] = "later_attempt_completed"
+        elif seen_leased:
+            later_outcome[index] = "later_attempt_open"
+        else:
+            later_outcome[index] = "later_attempt_not_completed"
+        state = row.run.state
+        seen_any = True
+        if state == RunStatus.COMPLETED:
+            seen_completed = True
+        elif state == RunStatus.LEASED:
+            seen_leased = True
+
     details = []
     for index, row in enumerate(attempts):
         state = row.run.state
         failure_class = row.attempt.failure_class
         retry_outcome = None
         if failure_class is not None or state in (RunStatus.FAILED, RunStatus.EXPIRED):
-            later = [item.run.state for item in attempts[index + 1:]]
-            if not later:
-                retry_outcome = "no_later_attempt_observed"
-            elif RunStatus.COMPLETED in later:
-                retry_outcome = "later_attempt_completed"
-            elif RunStatus.LEASED in later:
-                retry_outcome = "later_attempt_open"
-            else:
-                retry_outcome = "later_attempt_not_completed"
+            retry_outcome = later_outcome[index]
         details.append({
             "number": row.attempt.attempt_no,
             "state": state.value,
@@ -146,9 +176,7 @@ def project_product_report(
 
     phase = lifecycle["phase"]
     health = lifecycle["operational_health"]
-    if phase not in ("received", "observing", "ready") or health not in (
-        "unavailable", "healthy", "degraded",
-    ):
+    if not _valid_lifecycle_pair(phase, health):
         raise ValueError("invalid product lifecycle projection")
     accepted_before = lifecycle["last_accepted_release"] is not None
     currently_working = accepted_before and phase == "ready" and health == "healthy"

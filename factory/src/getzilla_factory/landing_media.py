@@ -69,15 +69,22 @@ def _run_pdf_worker(payload: bytes, worker: Path, worker_digest: str,
     _check_pdf_deadline(absolute_deadline)
     if not isinstance(payload, bytes) or not 1 <= len(payload) <= 20 * 1_048_576:
         raise LandingMediaError("pdf_input_limit")
-    if hashlib.sha256(worker.read_bytes()).hexdigest() != worker_digest:
+    try:
+        worker_bytes = worker.read_bytes()
+    except OSError:
+        raise LandingMediaError("pdf_decoder_unavailable") from None
+    if hashlib.sha256(worker_bytes).hexdigest() != worker_digest:
         raise LandingMediaError("pdf_decoder_drift")
     _check_pdf_deadline(absolute_deadline)
-    process = subprocess.Popen(
-        (str(Path(sys.executable).absolute()), "-B", "-I", str(worker)),
-        cwd="/", env={"PATH": "/usr/bin:/bin", "LANG": "C.UTF-8", "LC_ALL": "C.UTF-8"},
-        stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-        start_new_session=True, close_fds=True,
-    )
+    try:
+        process = subprocess.Popen(
+            (str(Path(sys.executable).absolute()), "-B", "-I", str(worker)),
+            cwd="/", env={"PATH": "/usr/bin:/bin", "LANG": "C.UTF-8", "LC_ALL": "C.UTF-8"},
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            start_new_session=True, close_fds=True,
+        )
+    except OSError:
+        raise LandingMediaError("pdf_decoder_unavailable") from None
     with ExitStack() as cleanup:
         for stream in (process.stdin, process.stdout, process.stderr):
             if stream is not None:

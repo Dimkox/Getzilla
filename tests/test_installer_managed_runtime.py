@@ -56,8 +56,8 @@ class ManagedRuntimeTests(unittest.TestCase):
         self.assertFalse((self.root / 'active.json').exists())
 
     def test_new_major_does_not_delete_previous_or_user_modified_runtime(self):
-        first, payload = self.target()
-        old = managed_runtime.install(first, payload, self.root, executable='python.exe',
+        first, original_payload = self.target()
+        old = managed_runtime.install(first, original_payload, self.root, executable='python.exe',
             run=lambda command, cwd: subprocess.CompletedProcess(command, 0, 'Python 4.0.0', ''))
         old.write_bytes(b'user modification')
         newer, payload = self.target('5.0.0')
@@ -66,5 +66,5 @@ class ManagedRuntimeTests(unittest.TestCase):
         self.assertEqual(old.read_bytes(), b'user modification')
         self.assertNotEqual(old, path)
         with self.assertRaisesRegex(ValueError, 'conflict'):
-            original, data = self.target()
-            managed_runtime.install(original, data, self.root, executable='python.exe', run=lambda *a: self.fail())
+            # A reinstallation must use the exact original bytes, not a ZIP with a new timestamp.
+            managed_runtime.install(first, original_payload, self.root, executable='python.exe', run=lambda *a: self.fail())

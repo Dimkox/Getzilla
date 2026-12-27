@@ -69,7 +69,7 @@ class InstallerIntegrationTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             fake=Path(tmp)/'.venv/bin/python'
             fake.parent.mkdir(parents=True)
-            fake.write_text('#!/bin/bash\ncase "$*" in\n *getzilla_doctor.py*) exit "${DOCTOR_RESULT:-0}";;\n *getzilla_install_analytics.py*) echo event >> "$GETZILLA_HOME/events";;\nesac\nexit 0\n')
+            fake.write_text('#!/bin/bash\ncase "$*" in\n *getzilla_install_managed.py*--verify-git-install*) cat >/dev/null; exit "${MANAGED_RESULT:-0}";;\n *getzilla_doctor.py*) exit "${DOCTOR_RESULT:-0}";;\n *getzilla_install_analytics.py*) echo event >> "$GETZILLA_HOME/events";;\nesac\nexit 0\n')
             fake.chmod(0o700)
             overrides='''
 ensure_git_and_python() { :; }
@@ -97,6 +97,12 @@ main
             self.assertEqual(subprocess.run(['bash','-c',source+overrides],env=env,capture_output=True).returncode,3)
             self.assertFalse((Path(tmp)/'events').exists())
             env['AGENT_RESULT']='0'
+            env['MANAGED_RESULT']='1'
+            run=subprocess.run(['bash','-c',source+overrides],env=env,capture_output=True)
+            self.assertEqual(run.returncode,1,run.stderr)
+            self.assertIn(b'Actual managed software/PATH changed',run.stderr)
+            self.assertFalse((Path(tmp)/'events').exists())
+            env['MANAGED_RESULT']='0'
             run=subprocess.run(['bash','-c',source+overrides],env=env,capture_output=True)
             self.assertEqual(run.returncode,0,run.stderr)
             self.assertEqual((Path(tmp)/'events').read_text(),'event\n')
