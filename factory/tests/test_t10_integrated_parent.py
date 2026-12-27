@@ -1,6 +1,7 @@
 """Actual PostgreSQL claim and Git preflight for an observed integration."""
 import json
 import sys
+import unittest
 from dataclasses import replace
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -99,15 +100,20 @@ class FirstMergeWriterPreflightTests(t10.FirstMergePostgresTests):
         self.assertEqual(len(checked), 1)
 
 
-class IntegratedParentGitPreflightTests(t10.FirstMergeTransactionTests):
+class IntegratedParentGitPreflightTests(unittest.TestCase):
     def test_exact_merge_rebinds_unspent_successor_and_unlocks_same_workflow(self):
-        super().test_exact_merge_rebinds_unspent_successor_and_unlocks_same_workflow()
-        state, _ = self.boundary._snapshot(self.cursor)
+        # Compose the existing exact transaction fixture without inheriting and
+        # rediscovering its six unrelated test cases as undeclared duplicates.
+        scenario = t10.FirstMergeTransactionTests("test_exact_merge_rebinds_unspent_successor_and_unlocks_same_workflow")
+        self.addCleanup(scenario.doCleanups)
+        scenario.setUp()
+        scenario.test_exact_merge_rebinds_unspent_successor_and_unlocks_same_workflow()
+        state, _ = scenario.boundary._snapshot(scenario.cursor)
         context = state['context']
-        parents = self.boundary.parent_results(self.cursor, self.new_b, 'worker')
+        parents = scenario.boundary.parent_results(scenario.cursor, scenario.new_b, 'worker')
         a = parents[0]
-        root = self.boundary.root
-        head = self.fixture.value.head_sha
+        root = scenario.boundary.root
+        head = scenario.fixture.value.head_sha
         anchor_result(root, a['task_id'], a['run_id'], head)
         dispatch = object.__new__(LocalWriterDispatch)
         dispatch.service = SimpleNamespace(store=SimpleNamespace(task_results=lambda _: [
@@ -115,13 +121,13 @@ class IntegratedParentGitPreflightTests(t10.FirstMergeTransactionTests):
                  terminal_stage='completed', exact_head_sha=head)]))
         dispatch.profile = SimpleNamespace(repository_root=root)
         data = valid_packet()
-        data.update(task_id=self.new_b, legacy_intent_digest=context['intent_digests']['b'])
+        data.update(task_id=scenario.new_b, legacy_intent_digest=context['intent_digests']['b'])
         data['authority'].update(exact_head_sha=context['head_sha'], exact_base_sha=context['base_sha']['b'])
         packet = TaskPacketV1.from_dict(data)
         starts, proof = dispatch._native_parent_dispatch(packet, context, parents)
         self.assertEqual(starts, (head,))
-        self.assertEqual(proof.merge_sha, self.fixture.expectation.merge_sha)
-        self.assertEqual(proof.merge_tree, self.fixture.expectation.merge_tree)
+        self.assertEqual(proof.merge_sha, scenario.fixture.expectation.merge_sha)
+        self.assertEqual(proof.merge_tree, scenario.fixture.expectation.merge_tree)
         wrong = replace(packet, authority=replace(packet.authority, exact_base_sha=proof.old_base_sha))
         with self.assertRaises(LauncherError):
             dispatch._native_parent_dispatch(wrong, context, parents)
