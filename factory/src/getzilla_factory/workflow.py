@@ -173,6 +173,16 @@ def predecessor_workflow_inputs(current, old_head):
     return dict(current, head=old_head, authority=authority, authority_digest=canonical_digest(authority))
 
 
+def verify_historical_merge_identity(cursor, subject):
+    """Protected predicate ties the exact candidate and semantic subject to durable evidence."""
+    cursor.execute('SELECT factory.workflow_merge_identity_v1(%s,%s,%s,%s,%s,%s,%s,%s,%s)',
+        (subject.task_id, subject.repository_id, subject.run_id, subject.fence,
+         subject.workspace_result_digest, subject.subject_digest, subject.verdict_digest,
+         subject.base_sha, subject.head_sha))
+    row = cursor.fetchone()
+    return bool(row and row[0] is True)
+
+
 @dataclass(frozen=True)
 class WorkflowCandidate:
     node_key: str
@@ -464,15 +474,15 @@ class NativeWorkflowBoundary(WorkflowBoundary):
 
     def _continuation_publication(self, cursor, initial, current):
         """Read the durable first-merge relation; it cannot mint a current PASS."""
-        from .github_delivery import DeliveryError, DeliverySubject
-        from .github_delivery_merge import MergeExpectation, MergedEffectObservation
-
         cursor.execute("""SELECT result FROM factory.command_results
             WHERE idempotency_key=%s AND action='workflow.continue/v1'""",
             (root_workflow_continuation_key(self.product_root),))
         row = cursor.fetchone()
         if row is None:
             return None, current
+        from .github_delivery import DeliveryError, DeliverySubject
+        from .github_delivery_merge import MergeExpectation, MergedEffectObservation
+
         record = row[0]
         try:
             observation = record['observation']
@@ -500,6 +510,27 @@ class NativeWorkflowBoundary(WorkflowBoundary):
                 raise ValueError()
         except (DeliveryError, ValueError, KeyError, TypeError, AttributeError) as exc:
             raise WorkflowRejected('continuation-publication-mismatch') from exc
+        graph_nodes = {node['key']: node for node in current['graph']['tasks']}
+        if set(graph_nodes) != set(old_nodes) or graph_nodes[a]['depends_on']:
+            raise WorkflowRejected('continuation-first-chain-required')
+        successor = next(key for key in old_nodes if key != a)
+        if graph_nodes[successor]['depends_on'] != [graph_nodes[a]['task_id']]:
+            raise WorkflowRejected('continuation-first-chain-required')
+        verify_merge = getattr(self.native_port, 'verify_merge_identity', None)
+        if (not callable(verify_merge) or verify_merge(expectation.subject.base_sha,
+                expectation.subject.head_sha, expectation.merge_sha, expectation.merge_tree) is not True):
+            raise WorkflowRejected('continuation-merge-unverified')
+        subject = expectation.subject
+        proposal_key = canonical_digest({'contract': 'github.delivery.observed/v1',
+                                         'operation_key': subject.operation_key})
+        cursor.execute("""SELECT result FROM factory.command_results
+            WHERE idempotency_key=%s AND action='github.delivery.observed/v1'""", (proposal_key,))
+        proposal = cursor.fetchone()
+        expected = dict(number=expectation.proposal_number, repository_id=subject.repository_id,
+            base_ref=subject.base_ref, base_sha=subject.base_sha, head_ref=subject.head_ref,
+            head_sha=subject.head_sha, operation_key=subject.operation_key, state='OPEN', draft=True)
+        if not proposal or proposal[0] != dict(state='proposal_observed', observation=expected):
+            raise WorkflowRejected('continuation-proposal-unavailable')
         return record, previous
 
     def _load_native(self, cursor):
@@ -516,6 +547,9 @@ class NativeWorkflowBoundary(WorkflowBoundary):
                 (root_workflow_publication_key(self.product_root),))
             row = cursor.fetchone()
             if row is None:
+                # Preserve the original root refusal ordering when nothing has
+                # been published; the reader cannot authorize an absent root.
+                self.admitted_root(cursor, current, live=False, verify=False)
                 raise WorkflowRejected('root-publication-unavailable')
             publication = row[0]
             continuation, predecessor = self._continuation_publication(cursor, publication, current)
@@ -602,7 +636,10 @@ class NativeWorkflowBoundary(WorkflowBoundary):
                        source_documents=[dict(identity=source.to_dict(), content=source.content) for source in bundle.sources])
         if continuation is not None:
             context['observed_integration'] = dict(merged_node=integrated_key,
-                operation_key=continuation['operation_key'], current_head_sha=head)
+                operation_key=continuation['operation_key'], current_head_sha=head,
+                old_base_sha=continuation['observation']['subject']['base_sha'],
+                parent_head_sha=continuation['observation']['subject']['head_sha'],
+                merge_tree=continuation['observation']['merge_tree'])
         state = dict(graph_digest=graph['graph_digest'], authority_digest=authority_digest,
                      owner=route['session_id'], permission=permission, source_current=True,
                      convergence=report['status'], nodes=nodes, bindings=bindings, accepted=accepted,
@@ -620,7 +657,11 @@ class NativeWorkflowBoundary(WorkflowBoundary):
             if isinstance(value, str):
                 value = json.loads(value)
             if historical:
-                if not isinstance(value, dict) or value.get('proof') != continuation['merged_evidence']:
+                from .github_delivery import DeliverySubject
+
+                subject = DeliverySubject(**continuation['observation']['subject'])
+                if (not isinstance(value, dict) or value.get('proof') != continuation['merged_evidence']
+                        or not verify_historical_merge_identity(cursor, subject)):
                     raise WorkflowRejected('continuation-merged-evidence-unavailable')
                 # Keep the old authority digest: this is a preserved dependency
                 # from an observed identical-tree merge, not a new semantic PASS.

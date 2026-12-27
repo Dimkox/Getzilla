@@ -1,0 +1,5 @@
+[Service]
+WorkingDirectory=/opt/getzilla-factory/current/repository
+ExecStart=
+ExecStart=/opt/getzilla-factory/current/venv/bin/python -IB /opt/getzilla-factory/current/repository/scripts/getzilla_local_delivery_observer.py --drive
+UMask=0077

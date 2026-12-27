@@ -481,6 +481,29 @@ class RecoveryTests(unittest.TestCase):
         self.assertEqual(store.claim_fences[value.run_id], 2)
         self.assertEqual(store.cleaned, {value.run_id})
 
+    def test_cleanup_success_persistence_failure_counts_terminalize_and_retries(self):
+        value = candidate(77)
+        store = RecordingRecoveryStore((value,))
+        store.fail_cleanup_success_once.add(value.run_id)
+        workspace = self.registered(value)
+        recovery = ExecutionRecovery(store, workspace, RECOVERY_ACTOR)
+
+        first = recovery.reconcile(limit=2)
+        self.assertEqual(
+            (first.orphaned, first.cleanup_failed, first.terminalize_failed),
+            (1, 1, 1),
+        )
+        self.assertNotIn(value.run_id, store.cleaned)
+
+        store.expire_claim(value.run_id)
+        second = recovery.reconcile(limit=2, cursor=value.cursor)
+        self.assertEqual(
+            (second.orphaned, second.cleanup_failed, second.terminalize_failed),
+            (0, 0, 0),
+        )
+        self.assertEqual(store.claim_fences[value.run_id], 2)
+        self.assertEqual(store.cleaned, {value.run_id})
+
     def test_release_outcome_is_closed_and_provider_neutral(self):
         value = candidate(7)
         for invalid in ("released", "fake_released", object()):
@@ -610,6 +633,24 @@ class RecoveryTests(unittest.TestCase):
         self.assertIn(("claim", retry.run_id), store.calls)
         self.assertNotIn(("claim", later.run_id), store.calls)
         self.assertIn(retry.run_id, store.cleaned)
+
+    def test_reversed_fresh_page_is_claimed_in_ascending_cursor_order(self):
+        newer, older = candidate(32), candidate(31)
+
+        class ReversedPageStore(RecordingRecoveryStore):
+            def execution_recovery_candidates(self, *, limit, cursor):
+                self.calls.append(("scan", limit, cursor))
+                return ExecutionRecoveryPage((newer, older), newer.cursor, False)
+
+        store = ReversedPageStore((newer, older))
+        store.not_due.add(newer.run_id)
+        store.fail_terminal_once.add(older.run_id)
+        workspace = self.registered(newer, older)
+        result = ExecutionRecovery(store, workspace, RECOVERY_ACTOR).reconcile(limit=2)
+
+        self.assertEqual(result.terminalize_failed, 1)
+        self.assertIsNone(result.cursor)
+        self.assertNotIn(("claim", newer.run_id), store.calls)
 
     def test_monotonic_budget_returns_processed_prefix_and_resumes(self):
         values = tuple(candidate(number) for number in range(40, 70))

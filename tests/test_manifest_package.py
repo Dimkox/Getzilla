@@ -345,23 +345,25 @@ class PackageTests(unittest.TestCase):
         output: Path,
         *,
         environment: dict[str, str] | None = None,
+        arguments: tuple[str, ...] = (),
     ) -> subprocess.CompletedProcess[bytes]:
         program = """
 import importlib.util
 import sys
 from pathlib import Path
 
-package_path, root, output = map(Path, sys.argv[1:])
+package_path, root, output = map(Path, sys.argv[1:4])
+arguments = sys.argv[4:]
 spec = importlib.util.spec_from_file_location('isolated_package_stack', package_path)
 module = importlib.util.module_from_spec(spec)
 assert spec and spec.loader
 spec.loader.exec_module(module)
 module.ROOT = root
-sys.argv = [str(package_path), '--output', str(output)]
+sys.argv = [str(package_path), '--output', str(output), *arguments]
 module.main()
 """
         return subprocess.run(
-            [sys.executable, '-c', program, str(ROOT / 'scripts/package_stack.py'), str(root), str(output)],
+            [sys.executable, '-c', program, str(ROOT / 'scripts/package_stack.py'), str(root), str(output), *arguments],
             cwd=ROOT,
             check=False,
             capture_output=True,
@@ -801,6 +803,49 @@ module.main()
                         'getzilla/VERSION',
                     ],
                 )
+
+    def test_release_cli_builds_only_the_expected_exact_source(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / 'project'
+            head, other_head = self._same_tree_release_commits(root)
+            tree = subprocess.check_output(['git', 'rev-parse', 'HEAD^{tree}'], cwd=root, text=True).strip()
+            output = Path(tmp) / 'publish' / 'project.zip'
+            sidecar = output.with_name(output.name + '.sha256')
+
+            def publish(*arguments):
+                return self._run_release_cli(root, output, arguments=arguments)
+
+            accepted = publish('--expected-head', head, '--expected-tree', tree)
+            self.assertEqual(accepted.returncode, 0, accepted.stderr.decode(errors='replace'))
+            with zipfile.ZipFile(output) as archive:
+                self.assertEqual(archive.read('getzilla/README.md'), b'tracked\n')
+            before = output.read_bytes(), sidecar.read_bytes()
+            self.assertEqual(before[1].decode().split()[0], hashlib.sha256(before[0]).hexdigest())
+            for wrong_head, wrong_tree in ((other_head, tree), (head, '0' * len(tree))):
+                with self.subTest(head=wrong_head, tree=wrong_tree):
+                    refused = publish('--expected-head', wrong_head, '--expected-tree', wrong_tree)
+                    self.assertNotEqual(refused.returncode, 0)
+                    self.assertIn(b'expected release source does not match', refused.stderr)
+                    self.assertEqual((output.read_bytes(), sidecar.read_bytes()), before)
+
+            self.assertEqual(publish().returncode, 0)  # legacy without the expected pair
+            self.assertEqual((output.read_bytes(), sidecar.read_bytes()), before)
+
+    def test_release_cli_rejects_incomplete_or_noncanonical_expected_identity(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / 'project'
+            self._init_release_repository(root)
+            head = subprocess.check_output(['git', 'rev-parse', 'HEAD'], cwd=root, text=True).strip()
+            tree = subprocess.check_output(['git', 'rev-parse', 'HEAD^{tree}'], cwd=root, text=True).strip()
+            output = Path(tmp) / 'publish' / 'project.zip'
+            for arguments in (('--expected-head', head), ('--expected-tree', tree),
+                              ('--expected-head', 'HEAD', '--expected-tree', tree),
+                              ('--expected-head', head, '--expected-tree', tree[:12])):
+                with self.subTest(arguments=arguments):
+                    refused = self._run_release_cli(root, output, arguments=arguments)
+                    self.assertEqual(refused.returncode, 2)
+                    self.assertIn(b'expected-head', refused.stderr)
+                    self.assertFalse(output.parent.exists())
 
     def test_release_cli_derives_deterministic_member_modes_from_git_tree(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

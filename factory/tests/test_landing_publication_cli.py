@@ -105,6 +105,73 @@ class LandingPublicationBoundaryTests(unittest.TestCase):
     def prepare(self, action="stage", request_id="test-stage"):
         return self.coordinator.prepare(request_id=request_id, action=action, artifact_ref=self.reference)
 
+    def test_terminal_replay_cannot_report_success_for_a_different_real_target(self):
+        # The same control store may be reopened with a new operator target
+        # profile. Its old receipt belongs only to the original target.
+        original = self.prepare("stage", "bound-stage")
+        self.coordinator.apply(original["request"]["request_digest"], lambda request: "a" * 64)
+        activation = self.prepare("activate", "bound-activate")
+        digest = activation["request"]["request_digest"]
+        activated = self.coordinator.apply(digest, lambda request: "b" * 64)
+        self.assertEqual("activated", activated["phase"])
+        self.assertEqual(self.bundle.artifact_digest, self.adapter.observe()["release_id"])
+
+        other = self.root / "other-target"
+        other.mkdir(mode=0o700)
+        (other / ".publication.lock").touch(mode=0o600)
+        metadata = other.stat()
+        target = replace(self.target, root=str(other), device=metadata.st_dev, inode=metadata.st_ino)
+        foreign = FilesystemLandingPublisher(target)
+        self.assertNotEqual(self.target.target_digest, target.target_digest)
+        self.assertIsNone(foreign.observe()["release_id"])
+        control = LandingPublicationCoordinator(self.store, foreign,
+                                                lambda reference: self.fail("loaded foreign artifact"))
+        # Replays must neither call authority nor inspect the other target.
+        with patch.object(foreign, "observe", side_effect=AssertionError("foreign observation")):
+            for operation, call in (
+                ("prepare", lambda: control.prepare(request_id="bound-activate", action="activate",
+                                                    artifact_ref=self.reference)),
+                ("apply", lambda: control.apply(digest, lambda request: self.fail("foreign authority"))),
+                ("reconcile", lambda: control.reconcile(digest)),
+            ):
+                with self.subTest(operation=operation), self.assertRaisesRegex(
+                    PublicationError, "publication_target_drift"
+                ):
+                    call()
+        self.assertEqual(activated, self.store.get(digest))
+        self.assertEqual(activated, self.coordinator.prepare(
+            request_id="bound-activate", action="activate", artifact_ref=self.reference))
+        self.assertEqual(activated, self.coordinator.apply(digest, lambda request: self.fail("replay authority")))
+        self.assertEqual(activated, self.coordinator.reconcile(digest))
+        self.assertEqual(self.bundle.artifact_digest, self.adapter.observe()["release_id"])
+        self.assertIsNone(foreign.observe()["release_id"])
+        self.assertEqual({".publication.lock"}, {path.name for path in other.iterdir()})
+
+    def test_cli_status_refuses_receipt_from_another_target(self):
+        saved = self.prepare()
+        digest = saved["request"]["request_digest"]
+        self.coordinator.apply(digest, lambda request: "a" * 64)
+        other = self.root / "foreign-status-target"
+        other.mkdir(mode=0o700)
+        (other / ".publication.lock").touch(mode=0o600)
+        metadata = other.stat()
+        target = replace(self.target, root=str(other), device=metadata.st_dev, inode=metadata.st_ino)
+        config = {"publication_state_root": str(self.store.root)}
+        # Close writer before the real readonly CLI opens the same store.
+        self.store.close()
+        for bound, expected_code in ((target, 2), (self.target, 0)):
+            output = io.StringIO()
+            with patch.object(landing_publication_cli, "_config", return_value=(config, bound)), redirect_stdout(output):
+                self.assertEqual(expected_code, landing_publication_cli.main([
+                    "status", "--config", "isolated-config", "--request-digest", digest,
+                ]))
+            result = json.loads(output.getvalue())
+            if expected_code:
+                self.assertEqual("publication_target_drift", result["reason"])
+            else:
+                self.assertEqual("staged", result["phase"])
+        self.assertEqual({".publication.lock"}, {path.name for path in other.iterdir()})
+
     def test_changed_archive_or_manifest_cannot_reach_authority_or_filesystem(self):
         saved = self.prepare()
         original = self.bundle

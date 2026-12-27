@@ -34,6 +34,8 @@ CONFIRMATION_RE = re.compile(
 REVIEWER_ACCOUNT_ENV = "GZ_AUTOMERGE_REVIEWER_ACCOUNT_ID"
 OWNER_ACCOUNT_ENV = "GZ_AUTOMERGE_OWNER_ACCOUNT_ID"
 SHARED_ACCOUNT_ENV = "GZ_AUTOMERGE_ALLOW_SHARED_ACCOUNT"
+BASE_REF_ENV = "GZ_AUTOMERGE_BASE_REF"
+LINUX_ONLY_BRANCH = "l5/linux-only-20261225"
 PROTECTED_DIRECTORIES = (
     ".github/",
     ".getzilla/",
@@ -425,7 +427,7 @@ def merge(number: int, sha: str) -> dict:
         raise MergeAttemptUncertain from exc
 
 
-def evaluate(number: int, verdict: dict, dry_run: bool) -> str:
+def evaluate(number: int, verdict: dict, dry_run: bool, *, expected_base_sha=None) -> str:
     sha = verdict["sha"]
     decision = verdict["decision"]
     if not decision:
@@ -441,8 +443,11 @@ def evaluate(number: int, verdict: dict, dry_run: bool) -> str:
         return f"# {number}: отказ draft"
     if pull.get("head", {}).get("sha") != sha:
         return f"# {number}: отказ head SHA не совпадает с ревью"
-    if pull.get("base", {}).get("ref") != "main":
-        return f"# {number}: отказ base не main"
+    base_ref = os.environ.get(BASE_REF_ENV, "main")
+    if base_ref not in {"main", LINUX_ONLY_BRANCH} or pull.get("base", {}).get("ref") != base_ref:
+        return f"# {number}: отказ base не {base_ref}"
+    if expected_base_sha is not None and pull.get("base", {}).get("sha") != expected_base_sha:
+        return f"# {number}: отказ expected base не совпадает"
     body = " ".join(verdict["body"].lower().split())
     explicit_owner_condition = any(
         word in body for word in ("не сливать", "после подтверждения владельца")
@@ -454,10 +459,20 @@ def evaluate(number: int, verdict: dict, dry_run: bool) -> str:
     if not owner_confirmed(number, sha, verdict["created"]):
         return f"# {number}: отказ условие требует подтверждения владельца"
     result = checks(sha)
-    if result.get("linux") != "success" or result.get("windows") != "success":
+    if result.get("linux") != "success" or (base_ref == "main" and result.get("windows") != "success"):
         return f"# {number}: отказ linux={result.get('linux', 'missing')} windows={result.get('windows', 'missing')}"
     if not review_threads_resolved(number, sha):
         return f"# {number}: отказ проверка веток обсуждения не пройдена"
+    if expected_base_sha is not None:
+        # Narrow Linux-only precondition. This is observation, not an atomic base CAS.
+        current = gh_api(f"repos/{GITHUB}/pulls/{number}")
+        tip = gh_api(f"repos/{GITHUB}/git/ref/heads/{base_ref}")
+        if (current.get("state") != "open" or current.get("draft") is not False
+                or current.get("head", {}).get("sha") != sha or current.get("base", {}).get("ref") != base_ref
+                or current.get("base", {}).get("sha") != expected_base_sha
+                or tip.get("ref") != "refs/heads/" + base_ref or tip.get("object", {}).get("type") != "commit"
+                or tip.get("object", {}).get("sha") != expected_base_sha):
+            return f"# {number}: отказ expected base изменился"
     if dry_run:
         return f"# {number}: сухой прогон слияние разрешено SHA {sha}"
     response = merge(number, sha)
@@ -550,7 +565,15 @@ def main() -> int:
     mode.add_argument("--execute", dest="dry_run", action="store_false")
     parser.set_defaults(dry_run=True)
     parser.add_argument("--pr", type=pr_argument)
+    parser.add_argument("--expected-head")
+    parser.add_argument("--expected-base-sha")
     args = parser.parse_args()
+    if args.expected_head is not None and (not args.pr or not re.fullmatch(r"[0-9a-f]{40}", args.expected_head)):
+        parser.error("--expected-head requires one PR and exact SHA")
+    if args.expected_base_sha is not None and (not args.expected_head
+            or not re.fullmatch(r"[0-9a-f]{40}", args.expected_base_sha)
+            or os.environ.get(BASE_REF_ENV) != LINUX_ONLY_BRANCH):
+        parser.error("--expected-base-sha requires pinned Linux-only PR")
     batch_started_at = time.monotonic() if not args.dry_run and not args.pr else None
     merge_lock_file = None
     if not args.dry_run:
@@ -602,6 +625,11 @@ def main() -> int:
             break
         pending_key = f"__jira_pending__:{number}"
         attempt_key = f"__merge_attempt__:{number}"
+        if args.expected_head is not None:
+            pinned = state[attempt_key]["sha"] if attempt_key in state else mapping.get(number, {}).get("sha")
+            if pinned is not None and pinned != args.expected_head:
+                print(f"# {number}: отказ expected head не совпадает", flush=True)
+                continue
         if attempt_key in state:
             attempt = state[attempt_key]
             try:
@@ -683,7 +711,7 @@ def main() -> int:
                 state[attempt_key] = {"sha": mapping[number]["sha"]}
                 save_state(state)
             try:
-                line = evaluate(number, mapping[number], args.dry_run)
+                line = evaluate(number, mapping[number], args.dry_run, expected_base_sha=args.expected_base_sha)
             except Exception as exc:
                 merge_uncertain = isinstance(exc, MergeAttemptUncertain)
                 error_name = "RuntimeError" if merge_uncertain else type(exc).__name__

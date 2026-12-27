@@ -8,7 +8,8 @@ from getzilla_factory.workflow import NativeWorkflowBoundary, WorkflowRejected, 
 from factory.tests.test_contracts import valid_intake
 
 
-class RootWorkflowPublicationTests(unittest.TestCase):
+class _RootWorkflowFixture:
+    """Share setup without inheriting another concrete test case."""
     def setUp(self):
         self.now = datetime.now(timezone.utc)
         payload = valid_intake()
@@ -26,6 +27,8 @@ class RootWorkflowPublicationTests(unittest.TestCase):
                         acceptance_ids=[criterion]) for key, criterion in [('a', 'AC-001'), ('b', 'AC-002')]],
         )
 
+
+class RootWorkflowPublicationTests(_RootWorkflowFixture, unittest.TestCase):
     def test_nodes_keep_the_root_handoffs_and_divide_spend(self):
         records = build_root_workflow_intakes(self.root, self.root_id, self.plan, self.proof, now=self.now)
         repeat = build_root_workflow_intakes(self.root, self.root_id, self.plan, self.proof, now=self.now)
@@ -63,7 +66,7 @@ class RootWorkflowPublicationTests(unittest.TestCase):
         self.assertEqual([item.policy_digest for _, item in records], [self.root.policy_digest] * 2)
 
 
-class FirstSuccessorRebindTests(RootWorkflowPublicationTests):
+class FirstSuccessorRebindTests(_RootWorkflowFixture, unittest.TestCase):
     def setUp(self):
         super().setUp()
         self.previous = build_root_workflow_intakes(
@@ -111,6 +114,32 @@ class FirstSuccessorRebindTests(RootWorkflowPublicationTests):
                 self.rebound(**changes)
 
 
+    def test_deadline_cannot_extend_and_foreign_root_cannot_rebind(self):
+        from getzilla_factory.workflow import build_rebound_workflow_intake
+
+        result = self.rebound(remaining_seconds=self.previous.limits.wall_seconds + 500)
+        self.assertEqual(result.limits, self.previous.limits)
+        with self.assertRaises(WorkflowRejected):
+            build_rebound_workflow_intake(self.previous, str(uuid4()), node=self.node,
+                handoffs=self.handoffs, remaining_seconds=100, operation_key="4" * 64, now=self.now)
+
+    def test_predecessor_and_continuation_identities_cannot_overwrite_publication(self):
+        from getzilla_factory.contracts import canonical_digest
+        from getzilla_factory.workflow import (
+            predecessor_workflow_inputs, root_workflow_continuation_key, root_workflow_publication_key,
+        )
+
+        current = dict(head=self.merge, authority={"head_sha": self.merge, "spec_digest": "a" * 64})
+        current["authority_digest"] = canonical_digest(current["authority"])
+        previous = predecessor_workflow_inputs(current, self.previous.exact_base_sha)
+        self.assertEqual(previous["head"], self.previous.exact_base_sha)
+        self.assertEqual(previous["authority"]["spec_digest"], current["authority"]["spec_digest"])
+        self.assertEqual(previous["authority_digest"], canonical_digest(previous["authority"]))
+        self.assertEqual(current["authority"]["head_sha"], self.merge)
+        self.assertNotEqual(root_workflow_continuation_key(self.root_id), root_workflow_publication_key(self.root_id))
+        self.assertNotEqual(root_workflow_continuation_key(self.root_id), root_workflow_continuation_key(str(uuid4())))
+
+
 class FirstMergeTransactionTests(unittest.TestCase):
     """Actual native compiler/Git merge and observer; controlled SQL cursor.
 
@@ -145,8 +174,8 @@ class FirstMergeTransactionTests(unittest.TestCase):
         fixture.run("checkout", "-q", "--detach", fixture.value.base_sha)
         tasks = [dict(key=key, title="Task " + key, depends_on=deps,
                       covers=["AC-001", "INV-001", "FORBID-001"], files=[key + ".py"],
-                      interfaces=["api"], red=["python3", "-m", "unittest"],
-                      green=["python3", "-m", "unittest"], status="pending")
+                      interfaces=["api"], red=["python3", "-m", "unittest", "test_" + key],
+                      green=["python3", "-m", "unittest", "test_" + key], status="pending")
                  for key, deps in (("a", []), ("b", ["a"]))]
         checkout, bundle = workflow_root(artifacts, str(root), [("spec-kit", "tasks", ".specify/specs/tasks.md",
             "".join("<!-- AGB-TASK " + json.dumps(task) + " -->\n" for task in tasks))])
@@ -217,6 +246,11 @@ class FirstMergeTransactionTests(unittest.TestCase):
                     self.result = (outer.proposal,) if outer.proposal else None
                 elif "SELECT t.state,t.current_run_id,i.body" in query:
                     self.result = outer.rows.get(values[0])
+                elif "workflow_merge_identity_v1" in query:
+                    value = fixture.value
+                    self.result = (values == (value.task_id, value.repository_id, value.run_id, value.fence,
+                        value.workspace_result_digest, value.subject_digest, value.verdict_digest,
+                        value.base_sha, value.head_sha),)
                 elif "workflow_prerequisite_evidence_v1" in query:
                     self.result = ({"proof": outer.proof} if values[0] == outer.a and
                                    values[-1] == fixture.value.base_sha else None,)
@@ -286,6 +320,43 @@ class FirstMergeTransactionTests(unittest.TestCase):
         self.assertEqual(self.boundary.parent_results(self.cursor, self.new_b, "worker"),
             (dict(task_id=self.a, run_id=self.run_id, fence=self.proof["fence"],
                   result_digest=self.proof["result_digest"]),))
+
+    def test_continuation_authority_binds_canonical_exact_handoff_digest(self):
+        from getzilla_factory.contracts import canonical_digest
+
+        normalized = dict(self.handoffs, m0_authority=dict(self.handoffs["m0_authority"],
+            observed_at=self.now.isoformat().replace("+00:00", "Z")))
+        allowed = canonical_digest(normalized)
+        self.fixture.authority.side_effect = lambda *args: args == (self.fixture.expectation, allowed)
+        result = self.refresh()
+        self.assertEqual(result["nodes"]["b"], self.new_b)
+        self.assertEqual(len(self.intakes), 1)
+        self.handoffs["architecture"]["architecture_evidence_digest"] = "0" * 64
+        from getzilla_factory.github_delivery import DeliveryError
+
+        with self.assertRaises(DeliveryError):
+            self.refresh()
+        self.assertEqual(len(self.intakes), 1)
+
+    def test_continuation_refuses_advanced_remote_tip_before_transaction(self):
+        from unittest.mock import patch
+
+        fixture = self.fixture
+        merge = fixture.expectation.merge_sha
+        fixture.run("commit", "--allow-empty", "-qm", "concurrent remote integration")
+        later = fixture.run("rev-parse", "HEAD")
+        fixture.run("checkout", "-q", "--detach", merge)
+        observe = fixture.observer.observe_merged
+
+        def moved(*args, **kwargs):
+            result = observe(*args, **kwargs)
+            fixture.tip = later
+            return result
+        with patch.object(fixture.observer, "observe_merged", side_effect=moved):
+            with self.assertRaisesRegex(WorkflowRejected, "continuation-advanced-base"):
+                self.refresh()
+        self.assertEqual(self.intakes, [])
+        self.assertIsNone(self.publication)
 
     def test_spent_successor_is_refused_before_any_new_intake(self):
         self.rows[self.b] = (*self.rows[self.b][:5], True, True)
@@ -420,8 +491,45 @@ class FirstMergePostgresTests(unittest.TestCase):
             value.operation_key, "OPEN", True))
         observer_fixture.run("checkout", "-q", "--detach", observer_fixture.expectation.merge_sha)
         fixture.record_authority(dict(root_payload, m0_authority=sample.handoffs["m0_authority"]))
+        from getzilla_factory.contracts import canonical_digest
+        from getzilla_factory.github_delivery import DeliveryError
+
+        normalized = dict(sample.handoffs, m0_authority=dict(sample.handoffs["m0_authority"],
+            observed_at=sample.now.isoformat().replace("+00:00", "Z")))
+        authorized_digest = canonical_digest(normalized)
+        observer_fixture.authority.side_effect = lambda *values: values == (observer_fixture.expectation, authorized_digest)
         args = dict(expected_intent_digest=sample.root.intent_digest, observer=observer_fixture.observer,
             authority=observer_fixture.authority, handoffs=sample.handoffs, actor=sample.actor, now=sample.now)
+        from getzilla_factory.workflow import verify_historical_merge_identity
+        with store._transaction() as cursor:
+            self.assertTrue(verify_historical_merge_identity(cursor, value))
+            for mismatched in (replace(value, head_sha="e" * 40), replace(value, subject_digest="9" * 64),
+                               replace(value, verdict_digest="8" * 64), replace(value, fence=value.fence + 1)):
+                self.assertFalse(verify_historical_merge_identity(cursor, mismatched))
+        # A host callback alone is not semantic custody. Exercise the exact
+        # same real Git effect and recorded proposal with a mismatched subject.
+        original_expectation = observer_fixture.expectation
+        wrong_subject = replace(value, subject_digest="9" * 64)
+        wrong_expectation = replace(original_expectation, subject=wrong_subject)
+        self.assertTrue(journal.prepare(wrong_subject.operation_key, wrong_subject.request()))
+        journal.complete(wrong_subject.operation_key, wrong_subject.request(), ProposalObservation(
+            42, wrong_subject.repository_id, wrong_subject.base_ref, wrong_subject.base_sha,
+            wrong_subject.head_ref, wrong_subject.head_sha, wrong_subject.operation_key, "OPEN", True))
+        observer_fixture.value, observer_fixture.expectation = wrong_subject, wrong_expectation
+        observer_fixture.pr["body"] = "<!-- getzilla-delivery:" + wrong_subject.operation_key + " -->"
+        try:
+            with self.assertRaisesRegex(WorkflowRejected, "continuation-merged-evidence-unavailable"):
+                store.refresh_workflow_after_integration(root, wrong_expectation, **args)
+        finally:
+            observer_fixture.value, observer_fixture.expectation = value, original_expectation
+            observer_fixture.pr["body"] = "<!-- getzilla-delivery:" + value.operation_key + " -->"
+        changed_handoffs = dict(sample.handoffs, architecture=dict(sample.handoffs["architecture"],
+                                                                  architecture_evidence_digest="0" * 64))
+        with self.assertRaises(DeliveryError):
+            store.refresh_workflow_after_integration(root, observer_fixture.expectation,
+                                                     **dict(args, handoffs=changed_handoffs))
+        with psycopg.connect(DATABASE_URL) as conn:
+            self.assertEqual(conn.execute("SELECT count(*) FROM factory.tasks").fetchone()[0], 3)
 
         def refresh():
             return store.refresh_workflow_after_integration(root, observer_fixture.expectation, **args)
@@ -457,14 +565,40 @@ class FirstMergePostgresTests(unittest.TestCase):
         self.assertEqual(result["predecessor"], published)
         ready = store.workflow_ready(owner="worker")
         self.assertEqual(ready["ready"], ["b"])
+        # Exactly the record committed by refresh() above (not a synthetic
+        # INSERT) must stop satisfying the graph at any later actual Git head.
+        with store._transaction(consistent_read=True) as cursor:
+            cursor.execute("SELECT actor_id,request_digest,correlation_id,result FROM factory.command_results "
+                           "WHERE idempotency_key=%s AND action='workflow.continue/v1'",
+                           (root_workflow_continuation_key(root),))
+            receipt = cursor.fetchone()
+            self.assertEqual(receipt[3], result)
+        integrated_head = observer_fixture.expectation.merge_sha
+        observer_fixture.run("commit", "--allow-empty", "-qm", "unrelated newer head")
+        self.assertNotEqual(observer_fixture.run("rev-parse", "HEAD"), integrated_head)
+        with self.assertRaisesRegex(WorkflowRejected, "continuation-publication-mismatch"):
+            store.workflow_ready(owner="worker")
+        observer_fixture.run("checkout", "-q", "--detach", integrated_head)
+        self.assertEqual(store.workflow_ready(owner="worker"), ready)
+        with store._transaction(consistent_read=True) as cursor:
+            cursor.execute("SELECT actor_id,request_digest,correlation_id,result FROM factory.command_results "
+                           "WHERE idempotency_key=%s AND action='workflow.continue/v1'",
+                           (root_workflow_continuation_key(root),))
+            self.assertEqual(cursor.fetchone(), receipt)
         candidate = store.workflow_ready(owner="worker", node_key="b")
         self.assertEqual(candidate.factory_task_id, new_b)
-        report = store.product_report(root, value.repository_id, 'fixture-target', mission_children=())
+        report = store.product_report(root, value.repository_id, 'fixture-target', mission_children=(a, b))
         self.assertEqual(report['mission_attempts']['expected_tasks'], 4)
         from getzilla_factory.models import Actor, RunRole
         from getzilla_factory.service import FactoryService
-        worker = Actor("worker", "worker", frozenset({"task:claim"}), frozenset({value.repository_id}))
-        lease = FactoryService(store).claim(owner="worker", role=RunRole.WRITER,
+        worker = Actor("worker", "worker", frozenset({"task:claim", "task:release", "task:budget", "task:read"}),
+                       frozenset({value.repository_id}))
+        service = FactoryService(store, product_scope=(value.repository_id, root, "fixture-target", (a, b)),
+                                 product_grant_check=lambda actor, task_id: actor == worker and task_id == root)
+        root_lease = service.claim(owner="worker", role=RunRole.READER, repositories=(value.repository_id,),
+                                   lease_seconds=60, actor=worker, now=sample.now)
+        self.assertEqual(root_lease.task_id, root)
+        lease = service.claim(owner="worker", role=RunRole.WRITER,
             repositories=(value.repository_id,), lease_seconds=60, actor=worker, now=sample.now,
             workflow_candidate=candidate)
         self.assertEqual(lease.task_id, new_b)
@@ -476,3 +610,63 @@ class FirstMergePostgresTests(unittest.TestCase):
             self.assertEqual(budget[1:], old_budget[1:])
             self.assertEqual(conn.execute("SELECT count(*) FROM factory.command_results WHERE idempotency_key=%s",
                                           (root_workflow_continuation_key(root),)).fetchone()[0], 1)
+
+        from getzilla_factory.store import AuthorityError, BudgetError, TransitionError, StoreUnavailable
+        with self.assertRaises(BudgetError):
+            service.reserve_budget(lease, cost_usd_micros=old_budget[1]+1, token_units=0,
+                wall_seconds=1, reason_digest="6" * 64, idempotency_key="7" * 64, actor=worker)
+        observed = service.observe_usage(lease, provider_call_id="native-rebound-usage",
+            price_table_digest="2" * 64, cost_usd_micros=3, token_units=1, output_bytes=0, actor=worker)
+        root_observed = service.observe_usage(root_lease, provider_call_id="root-is-not-child",
+            price_table_digest="2" * 64, cost_usd_micros=0, token_units=0, output_bytes=0, actor=worker)
+
+        def charge(reference, *, revision=0, key="1" * 64):
+            return service.record_product_transition(root_lease, expected_revision=revision, kind="child_usage",
+                evidence_ref=reference, actor=worker, idempotency_key=key)
+
+        foreign = fixture.submit(repository=value.repository_id, source="unrelated-native-mission").task
+        foreign_lease = service.claim(owner="worker", role=RunRole.READER, repositories=(value.repository_id,),
+                                      lease_seconds=60, actor=worker, now=sample.now)
+        self.assertEqual(foreign_lease.task_id, foreign.task_id)
+        foreign_observed = service.observe_usage(foreign_lease, provider_call_id="unrelated-usage",
+            price_table_digest="2" * 64, cost_usd_micros=7, token_units=1, output_bytes=0, actor=worker)
+        for excluded in (root_observed.observation_id, foreign_observed.observation_id, b, str(uuid4())):
+            with self.assertRaises(AuthorityError):
+                charge(excluded, key="2" * 64)
+        projected = charge(observed.observation_id)
+        self.assertEqual(projected["revision"], 1)
+        self.assertEqual(projected["remaining_budget"], sample.root.limits.max_cost_usd_micros - 3)
+        self.assertEqual(charge(observed.observation_id), projected)
+        with self.assertRaises(TransitionError):
+            charge(observed.observation_id, revision=1, key="3" * 64)
+        report = service.product_report(root, actor=worker, mission_attempts=True, provider_usage=True)
+        self.assertEqual(report["mission_attempts"]["expected_tasks"], 4)
+        self.assertEqual(report["provider_usage"]["known_subtotal_usd_micros"], 3)
+        # A's fixture proof has no qualified attempt history or cost observation.
+        self.assertFalse(report["provider_usage"]["attempt_history_complete"])
+        self.assertIsNone(report["provider_usage"]["total_attempts"])
+        self.assertIsNone(report["whole_product_cost_micros"])
+        # The static original roster permits only the exact, durable successor,
+        # never an arbitrary child list or a later unrelated generation.
+        service.product_scope = (value.repository_id, root, "fixture-target", (a, str(uuid4())))
+        with self.assertRaises(StoreUnavailable):
+            service.product_report(root, actor=worker, mission_attempts=True)
+
+        service.product_scope = (value.repository_id, root, "fixture-target", (a, b))
+        pending = service.observe_usage(lease, provider_call_id="unattached-usage",
+            price_table_digest="2" * 64, cost_usd_micros=1, token_units=1, output_bytes=0, actor=worker)
+        with psycopg.connect(DATABASE_URL) as conn:
+            body = conn.execute("""SELECT i.body FROM factory.tasks t JOIN factory.accepted_intents i
+                ON i.intent_id=t.intent_id WHERE t.task_id=%s""", (new_b,)).fetchone()[0]
+        changed = {k: v for k, v in body.items() if k not in {"intent_digest", "idempotency_key"}}
+        changed["m0_authority"] = {k: v for k, v in changed["m0_authority"].items() if v is not None}
+        changed.update(request_id=str(uuid4()), source_digest="0" * 64)
+        # No ordinary intake is allowed to create a later native generation.
+        with self.assertRaisesRegex(WorkflowRejected, "root-workflow-publication-required"):
+            store.intake(TaskIntakeV1.from_dict(changed, now=sample.now), sample.actor, sample.now)
+        from getzilla_factory.models import FailureClass
+        from getzilla_factory.store import FenceError
+
+        service.release(root_lease, outcome=FailureClass.WORKER_LOST, actor=worker, now=sample.now)
+        with self.assertRaises(FenceError):
+            charge(pending.observation_id, revision=1, key="4" * 64)

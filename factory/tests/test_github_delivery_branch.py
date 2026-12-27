@@ -89,12 +89,24 @@ class BranchDeliveryTests(unittest.TestCase):
         self.assertEqual(self.transport.pushed, 0)
 
 
+class LocalGitFixtureRunner:
+    """Run actual disposable-repository Git commands in installed test payloads."""
+
+    def run(self, *, argv, cwd, environment, stdin, timeout_seconds, max_output_bytes):
+        completed = subprocess.run(
+            argv, cwd=cwd, env={**environment, "GIT_ALLOW_PROTOCOL": "file"},
+            input=stdin, capture_output=True, timeout=timeout_seconds, check=False,
+        )
+        if len(completed.stdout) + len(completed.stderr) > max_output_bytes:
+            raise AssertionError("fixture output limit exceeded")
+        return completed
+
+
 @unittest.skipUnless(sys.platform == "linux", "native pinned Git transport is Linux-hosted")
 class BranchGitTransportTests(unittest.TestCase):
     def setUp(self):
         from getzilla_factory.github_delivery_transport import GhBranchTransport
         from getzilla_factory.launcher import anchor_result
-        from pilot.live_github import SubprocessCommandRunner
 
         temp = TemporaryDirectory()
         self.addCleanup(temp.cleanup)
@@ -118,7 +130,7 @@ class BranchGitTransportTests(unittest.TestCase):
         self.value = replace(subject(), base_sha=base, head_sha=head)
         anchor_result(self.repo, self.value.task_id, self.value.run_id, head)
         self.writes = []
-        real = SubprocessCommandRunner()
+        real = LocalGitFixtureRunner()
         outer = self
 
         class Runner:
@@ -172,8 +184,7 @@ class BranchGitTransportTests(unittest.TestCase):
         return destination
 
     def execute_only_local_push(self, destination, *, alias):
-        from pilot.live_github import SubprocessCommandRunner
-        real = SubprocessCommandRunner()
+        real = LocalGitFixtureRunner()
         original = self.transport.runner.run
         target = f"https://github.com/{self.value.repository_id}.git"
 

@@ -1135,11 +1135,22 @@ def main() -> None:
         raise SystemExit(f'package_stack: {POSIX_ONLY}')
     parser = argparse.ArgumentParser()
     parser.add_argument('--output', default=None)
+    parser.add_argument('--expected-head')
+    parser.add_argument('--expected-tree')
     args = parser.parse_args()
+    expected = (args.expected_head, args.expected_tree)
+    if expected != (None, None) and (
+        any(value is None or len(value) not in {40, 64}
+            or any(character not in '0123456789abcdef' for character in value) for value in expected)
+        or len(expected[0]) != len(expected[1])
+    ):
+        parser.error('--expected-head and --expected-tree require paired full lowercase Git object IDs')
     root = Path(ROOT).resolve(strict=True)
     output = Path(args.output) if args.output else root / _default_output(root)
     output = output.resolve()
     snapshot = _release_snapshot_from_tracked_head(root)
+    if expected != (None, None) and expected != (snapshot.head_oid, snapshot.tree_oid):
+        raise PackageError('expected release source does not match tracked HEAD commit and tree')
     digest = write_release_archive(root, output, snapshot)
     print(output)
     print(digest)

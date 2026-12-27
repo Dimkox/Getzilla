@@ -44,6 +44,31 @@ class NativeWorkflowPort:
                 os.close(descriptor)
                 artifacts.fsx.close_dir(directory)
 
+    def verify_merge_identity(self, base, candidate, merge, tree):
+        """Independently read the exact two-parent Git effect, never a caller assertion."""
+        import re
+        from .util import git_output, git_head
+
+        if not all(isinstance(value, str) and re.fullmatch(r"[0-9a-f]{40}", value)
+                   for value in (base, candidate, merge, tree)):
+            return False
+        raw = git_output(self.root, 'cat-file', '-p', merge)
+        if raw is None or git_output(self.root, 'cat-file', '-t', merge) != 'commit':
+            return False
+        headers = raw.split('\n\n', 1)[0].splitlines()
+        return ([line for line in headers if line.startswith('tree ')] == ['tree ' + tree]
+                and [line for line in headers if line.startswith('parent ')] ==
+                ['parent ' + base, 'parent ' + candidate]
+                and git_output(self.root, 'rev-parse', '--verify', candidate + '^{tree}') == tree
+                and git_output(self.root, 'merge-base', '--all', base, candidate) == base
+                and git_head(self.root) == merge)
+
+    def read_product_intake(self):
+        """Read the current owner-bound intake cut; never publish or authorize it."""
+        from .intake_publication import read_intake_cut
+
+        return read_intake_cut(self.root, include_product_sources=True)
+
     def read(self, product_root, digest):
         from . import workflow_artifacts as artifacts
         from .spec import canonical_spec_digest

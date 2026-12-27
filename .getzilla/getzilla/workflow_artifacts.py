@@ -407,7 +407,12 @@ def load_runtime_authority(root: Path, kind: str) -> dict[str, Any]:
         raise WorkflowArtifactError(f"active {kind} must be an object", code=kind)
     if kind == "route":
         required = {"route_id", "write_agent", "review_agents", "required_evidence"}
-        if set(data) - RUNTIME_ROUTE_KEYS or not required.issubset(data):
+        # Only the canonical owned route was validated by continuity above.
+        # Its existing lease binding is authority data, never a legacy pointer field.
+        allowed = RUNTIME_ROUTE_KEYS
+        if selected is not None and has_task_context(selected):
+            allowed = allowed | {"workspace_lease_required"}
+        if set(data) - allowed or not required.issubset(data):
             raise WorkflowArtifactError("active route has an invalid closed shape", code="route")
         if "schema_version" in data and data["schema_version"] != 1:
             raise WorkflowArtifactError("active route schema version is invalid", code="route")

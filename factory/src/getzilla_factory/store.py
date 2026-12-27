@@ -4,7 +4,7 @@ from contextlib import contextmanager, nullcontext
 import asyncio
 from collections.abc import Callable, Mapping
 from dataclasses import asdict, dataclass
-from datetime import datetime
+from datetime import datetime, timezone
 import hashlib
 import json
 import math
@@ -27,7 +27,7 @@ from .brokers import (
     proposal_idempotency_key,
 )
 from .execution_contracts import RunManifestV1, TaskPacketV1, WorkspaceResultV1, workspace_evidence_digest
-from .migrations import discover_migrations
+from .migrations import AppliedMigration, MigrationError, discover_migrations, plan_migrations
 from .models import (
     Actor,
     ExecutionGrant,
@@ -1402,16 +1402,26 @@ class PostgresFactoryStore:
             raise StoreUnavailable("database unavailable") from exc
 
     def readiness(self) -> dict[str, object]:
-        with self._transaction() as cursor:
+        available = discover_migrations()
+        with self._transaction(consistent_read=True) as cursor:
+            cursor.execute("SELECT session_user,current_user")
+            session_user, role = cursor.fetchone()
+            # Bound the migration ledger read and reuse the exact migrator's
+            # immutable contiguous name/checksum contract, not just its maximum.
             cursor.execute(
-                "SELECT session_user,current_user,COALESCE(max(version),0) "
-                "FROM factory.schema_migrations GROUP BY session_user,current_user"
+                "SELECT version,name,sha256 FROM factory.schema_migrations ORDER BY version DESC LIMIT %s",
+                (len(available) + 1,),
             )
-            session_user, role, version = cursor.fetchone()
+            applied = tuple(AppliedMigration(*row) for row in reversed(cursor.fetchall()))
+            version = applied[-1].version if applied else 0
+            try:
+                schema_complete = not plan_migrations(available, applied)
+            except MigrationError:
+                schema_complete = False
             capacity_consistent = self._capacity_consistent(cursor)
             accounting_consistent = self._accounting_consistent(cursor)
             return {
-                "status": "ready" if version == len(discover_migrations()) and capacity_consistent and accounting_consistent else "not_ready",
+                "status": "ready" if schema_complete and capacity_consistent and accounting_consistent else "not_ready",
                 "session_user": session_user,
                 "database_role": role,
                 "schema_version": version,
@@ -3296,11 +3306,14 @@ class PostgresFactoryStore:
         This is a trusted host port, not an HTTP endpoint. The actual merged
         effect is observed before the transaction; only a verified observation
         and independently admitted new-head handoffs can replace the successor.
+        The configured host authority checks (MergeExpectation, handoffs_digest)
+        against independently obtained handoffs; a callback is not that producer.
         """
         from .github_delivery_merge import GhMergeObserver, MergeExpectation
         from .workflow import (
             NativeWorkflowBoundary, WorkflowRejected, build_rebound_workflow_intake,
             predecessor_workflow_inputs, root_workflow_continuation_key, root_workflow_publication_key,
+            verify_historical_merge_identity,
         )
 
         boundary = self.workflow_boundary
@@ -3312,15 +3325,47 @@ class PostgresFactoryStore:
                 or not isinstance(handoffs, dict)
                 or set(handoffs) != {'architecture', 'governance', 'm0_authority'}):
             raise WorkflowRejected('continuation-authority-required')
-        observation = observer.observe_merged(expectation, authority=authority)
+        from copy import deepcopy
+
         subject = expectation.subject
-        if observation.observed_base_tip != expectation.merge_sha:
-            raise WorkflowRejected('continuation-advanced-base')
         key = root_workflow_continuation_key(task_id)
         action = 'workflow.continue/v1'
+        # Bind the same canonical timestamp stored in the accepted successor
+        # intake; raw equivalent UTC spellings cannot be reconstructed later.
+        # Snapshot mutable input before the trusted authorization callback.
+        try:
+            handoffs = deepcopy(handoffs)
+            observed = datetime.fromisoformat(handoffs['m0_authority']['observed_at'])
+            if observed.tzinfo is None:
+                raise ValueError()
+            request_handoffs = dict(handoffs, m0_authority=dict(handoffs['m0_authority'],
+                observed_at=observed.astimezone(timezone.utc).isoformat().replace('+00:00', 'Z')))
+            handoffs_digest = canonical_digest(request_handoffs)
+        except (AttributeError, KeyError, TypeError, ValueError) as exc:
+            raise WorkflowRejected('continuation-authority-required') from exc
+
+        def bound_authority(value):
+            # The existing trusted host authority must authorize this exact
+            # merge AND the canonical fresh handoff evidence, not either alone.
+            return value == expectation and authority(value, handoffs_digest) is True
+
+        observation = observer.observe_merged(expectation, authority=bound_authority)
+        if observation.observed_base_tip != expectation.merge_sha:
+            raise WorkflowRejected('continuation-advanced-base')
         request = dict(root_task_id=task_id, expected_intent_digest=expected_intent_digest,
-                       observation=observation.to_dict(), handoffs=handoffs)
-        with boundary.locked(), self._transaction() as cursor:
+                       observation=observation.to_dict(), handoffs=request_handoffs)
+
+        @contextmanager
+        def observed_native_lock():
+            with boundary.locked():
+                # Repeat the exact remote observation after entering the native
+                # lock, before the SQL transaction. No network read is held in SQL.
+                fresh = observer.observe_merged(expectation, authority=bound_authority)
+                if fresh != observation or fresh.observed_base_tip != expectation.merge_sha:
+                    raise WorkflowRejected('continuation-advanced-base')
+                yield
+
+        with observed_native_lock(), self._transaction() as cursor:
             current = boundary._native_inputs()
             if current['head'] != expectation.merge_sha or current['report']['status'] != 'pass':
                 raise WorkflowRejected('continuation-native-mismatch')
@@ -3328,7 +3373,7 @@ class PostgresFactoryStore:
             root = boundary.admitted_root(cursor, previous, actor=actor, live=False, verify=False)
             if (root.intent_digest != expected_intent_digest or root.exact_base_sha != subject.base_sha or root.governance.exact_head_sha != subject.base_sha):
                 raise WorkflowRejected('continuation-original-intent-mismatch')
-            if authority(expectation) is not True:
+            if bound_authority(expectation) is not True:
                 raise WorkflowRejected('continuation-authority-required')
             replay, prior, digest = self._command_replay(cursor, key, actor, action, request)
             if replay:
@@ -3410,6 +3455,8 @@ class PostgresFactoryStore:
                     proof.get('result_digest'), proof.get('verdict_digest')) != (
                     subject.run_id, subject.fence, subject.workspace_result_digest, subject.verdict_digest):
                 raise WorkflowRejected('continuation-merged-evidence-unavailable')
+            if not verify_historical_merge_identity(cursor, subject):
+                raise WorkflowRejected('continuation-merged-evidence-unavailable')
             body = {k: v for k, v in rows[b][2].items() if k not in {'intent_digest', 'idempotency_key'}}
             body['m0_authority'] = {k: v for k, v in body['m0_authority'].items() if v is not None}
             prior_intake = TaskIntakeV1.from_dict(body, now=rows[b][3])
@@ -3417,9 +3464,14 @@ class PostgresFactoryStore:
                 raise WorkflowRejected('continuation-task-mapping')
             replacement = build_rebound_workflow_intake(prior_intake, task_id, node=nodes[b],
                 handoffs=handoffs, remaining_seconds=rows[b][4], operation_key=observation.operation_key, now=now)
+            material = replacement.to_dict()
+            actual_handoffs = {name: material[name] for name in ('architecture', 'governance', 'm0_authority')}
+            actual_handoffs['m0_authority'] = {k: v for k, v in actual_handoffs['m0_authority'].items() if v is not None}
+            if canonical_digest(actual_handoffs) != handoffs_digest:
+                raise WorkflowRejected('continuation-authority-required')
             if not self._verify_m0_authority(cursor, replacement):
                 raise AuthorityError('M0 authority is not trusted for continuation')
-            if authority(expectation) is not True:
+            if bound_authority(expectation) is not True:
                 raise WorkflowRejected('continuation-authority-required')
             result = self._intake_transaction(replacement, actor, correlation_id=key, shared_cursor=cursor)
             if not result.created or result.task.task_id == bindings[b]:
@@ -3428,7 +3480,7 @@ class PostgresFactoryStore:
                 authority_digest=current['authority_digest'], nodes={a: bindings[a], b: result.task.task_id},
                 predecessor=publication, root_intent_digest=root.intent_digest, merged_node=a,
                 merged_evidence=proof, operation_key=observation.operation_key, observation=observation.to_dict())
-            if authority(expectation) is not True:
+            if bound_authority(expectation) is not True:
                 raise WorkflowRejected('continuation-authority-required')
             self._record_command(cursor, key, actor, action, digest, key, response)
             return response
@@ -3456,8 +3508,9 @@ class PostgresFactoryStore:
                 raise WorkflowRejected("owner")
             return state['context']
 
-    def workflow_semantic_requirements(self, packet):
-        """Read the exact source-bound native node requirements after writer finalization."""
+    def workflow_semantic_requirements(self, packet, *, include_source=False):
+        """Read exact source-bound native node keys, or detached canonical records, after finalization."""
+        from copy import deepcopy
         from .acceptance import AcceptanceError, requirement_ref
         from .execution_contracts import ExecutionContractError
         from .semantic_contracts import RequirementRefV1
@@ -3486,7 +3539,18 @@ class PostgresFactoryStore:
                     raise ValueError()
                 # Match the writer's source scope: node-specific ACs and global invariants/forbidden outcomes.
                 required = covers | {value for value in requirements if value.startswith(("INV-", "FORBID-"))}
-                return frozenset(RequirementRefV1.from_dict(requirement_ref(value)).key for value in required)
+                bound = {RequirementRefV1.from_dict(requirement_ref(value)).key: value for value in required}
+                if include_source is not True:
+                    return frozenset(bound)
+                records = {}
+                for requirement_key, value in sorted(bound.items()):
+                    record = requirements[value]
+                    if (type(record) is not dict or record.get("id") != value
+                            or type(record.get("statement")) is not str or not record["statement"].strip()):
+                        raise ValueError()
+                    canonical_digest(record)
+                    records[requirement_key] = deepcopy(record)
+                return records
         except (WorkflowRejected, AcceptanceError, KeyError, TypeError, ValueError, AttributeError) as exc:
             raise ExecutionContractError("semantic_native_binding_mismatch") from exc
 
@@ -3528,6 +3592,26 @@ class PostgresFactoryStore:
                 }
             except (KeyError, TypeError) as exc:
                 raise StoreError("accepted intent cannot build an execution packet") from exc
+
+    def repair_execution_parent(self, grant: LeaseGrant) -> dict[str, object] | None:
+        """Observe the immutable exact parent behind one current bound repair writer."""
+        with self._transaction() as cursor:
+            self._lock_grant(cursor, grant)
+            cursor.execute(
+                "SELECT intake_actor_kind FROM factory.tasks WHERE task_id=%s", (grant.task_id,),
+            )
+            if cursor.fetchone()[0] != "repair_broker":
+                return None
+            cursor.execute(
+                "SELECT factory.semantic_repair_execution_parent(%s,%s,%s,%s,%s)",
+                (grant.task_id, grant.run_id, grant.owner, grant.fence, grant.packet_digest),
+            )
+            value = cursor.fetchone()[0]
+        if (not isinstance(value, dict) or set(value) != {"task_id", "run_id", "fence", "result_digest"}
+                or type(value["fence"]) is not int or value["fence"] < 1
+                or not isinstance(value["result_digest"], str) or not HEX64.fullmatch(value["result_digest"])):
+            raise StoreError("repair execution parent unavailable")
+        return value
 
     def execution_parent_results(self, grant: LeaseGrant) -> tuple[dict[str, object], ...]:
         """The exact task and run of the accepted results that the leased node depends on.
@@ -4688,6 +4772,155 @@ class PostgresFactoryStore:
         observed, subtotal = cursor.fetchone()
         return observed, int(subtotal) if subtotal is not None else None
 
+    def _load_native_report_roster(self, cursor, root, repository, change_id, as_of, configured, *, active_only=False):
+        from .github_delivery import DeliveryError, DeliverySubject
+        from .github_delivery_merge import MergeExpectation, MergedEffectObservation
+        from .workflow import (NativeWorkflowBoundary, root_workflow_continuation_key,
+                               root_workflow_publication_key, verify_historical_merge_identity)
+
+        key = root_workflow_publication_key(root)
+        continuation_key = root_workflow_continuation_key(root)
+        cursor.execute('''SELECT actor_id,request_digest,correlation_id,result
+            FROM factory.command_results
+            WHERE idempotency_key=%s AND action='workflow.publish/v1' AND created_at<=%s''',
+            (key, as_of))
+        try:
+            actor, request_digest, correlation, receipt = cursor.fetchone()
+            graph, authority, nodes = receipt['graph_digest'], receipt['authority_digest'], receipt['nodes']
+            request = dict(root_task_id=root, graph_digest=graph, authority_digest=authority)
+            if (set(receipt) != set(request) | {'nodes'} or receipt['root_task_id'] != root
+                    or not isinstance(change_id, str) or not change_id
+                    or not HEX64.fullmatch(graph) or not HEX64.fullmatch(authority)
+                    or request_digest != canonical_digest(request) or correlation != key
+                    or type(nodes) is not dict or not 1 <= len(nodes) <= 500):
+                raise ValueError('inconsistent roster')
+            roster = tuple(nodes.values())
+            active = roster
+            retired = None
+            expected = []
+            cursor.execute('''SELECT actor_id,request_digest,correlation_id,result
+                FROM factory.command_results
+                WHERE idempotency_key=%s AND action='workflow.continue/v1' AND created_at<=%s''',
+                (continuation_key, as_of))
+            continuation_row = cursor.fetchone()
+            if continuation_row is not None:
+                continuation_actor, continuation_digest, correlation, record = continuation_row
+                observation, new_nodes, merged = record['observation'], record['nodes'], record['merged_node']
+                expectation = MergeExpectation(DeliverySubject(**observation['subject']),
+                    observation['proposal_number'], observation['merge_sha'], observation['merge_tree'])
+                effect = MergedEffectObservation(expectation, observation['observed_base_tip'])
+                proof = record['merged_evidence']
+                subject = expectation.subject
+                if (continuation_actor != actor or correlation != continuation_key
+                        or record['root_task_id'] != root or record['predecessor'] != receipt
+                        or record['graph_digest'] != graph or not HEX64.fullmatch(record['authority_digest'])
+                        or record['authority_digest'] == authority or set(new_nodes) != set(nodes)
+                        or len(nodes) != 2 or new_nodes[merged] != nodes[merged]
+                        or nodes[merged] != subject.task_id or subject.repository_id != repository
+                        or effect.to_dict() != observation or effect.operation_key != record['operation_key']
+                        or effect.observed_base_tip != expectation.merge_sha
+                        or len(set(new_nodes.values()) & set(roster)) != 1
+                        or (proof['run_id'], proof['fence'], proof['result_digest'], proof['verdict_digest']) != (
+                            subject.run_id, subject.fence, subject.workspace_result_digest, subject.verdict_digest)):
+                    raise ValueError('inconsistent continuation roster')
+                successor = next(node for node in nodes if node != merged)
+                retired, replacement = nodes[successor], new_nodes[successor]
+                active = tuple(new_nodes.values())
+                roster = (*roster, replacement)
+                identity = canonical_digest({'action': 'workflow.rebind/v1', 'root': root,
+                    'operation': effect.operation_key, 'node': successor})
+                request_id = str(uuid.uuid5(uuid.NAMESPACE_URL, identity))
+                expected.append((replacement, self._intake_command_key(request_id),
+                    NativeWorkflowBoundary.source_id(change_id, successor, root),
+                    NativeWorkflowBoundary.intent_source_digest(graph, record['authority_digest'], successor),
+                    request_id, continuation_key, False))
+                # Reconstruct the immutable exact continuation request from the
+                # only correlated replacement intake, plus the original root identity.
+                cursor.execute('''SELECT i.body, old.intent_digest, merged.spec_digest
+                    FROM factory.tasks t JOIN factory.accepted_intents i ON i.intent_id=t.intent_id
+                    JOIN factory.tasks r ON r.task_id=%s AND r.repository_id=t.repository_id
+                    JOIN factory.accepted_intents old ON old.intent_id=r.intent_id AND old.repository_id=r.repository_id
+                    JOIN factory.tasks a ON a.task_id=%s AND a.repository_id=t.repository_id
+                    JOIN factory.accepted_intents merged ON merged.intent_id=a.intent_id AND merged.repository_id=a.repository_id
+                    WHERE t.task_id=%s AND t.repository_id=%s AND i.exact_base_sha=%s''',
+                    (root, subject.task_id, replacement, repository, expectation.merge_sha))
+                body, intent_digest, spec_digest = cursor.fetchone()
+                handoffs = {name: body[name] for name in ('architecture', 'governance', 'm0_authority')}
+                handoffs['m0_authority'] = {k: v for k, v in handoffs['m0_authority'].items() if v is not None}
+                original = dict(root_task_id=root, expected_intent_digest=record['root_intent_digest'],
+                                observation=observation, handoffs=handoffs)
+                if (intent_digest.strip() != record['root_intent_digest']
+                        or continuation_digest != canonical_digest(original)
+                        or not verify_historical_merge_identity(cursor, subject)):
+                    raise ValueError('inconsistent continuation request')
+                # The report is REPEATABLE READ READ ONLY. Its committed
+                # continuation proof is historical, not a fresh semantic PASS.
+                # A new charge can additionally recheck the protected, locking
+                # prerequisite reader inside its existing writable transaction.
+                if active_only:
+                    cursor.execute('SELECT factory.workflow_prerequisite_evidence_v1(%s,%s,%s,%s,%s)',
+                        (subject.task_id, repository, NativeWorkflowBoundary.intent_source_digest(graph, authority, merged),
+                         spec_digest, subject.base_sha))
+                    if cursor.fetchone()[0].get('proof') != proof:
+                        raise ValueError('inconsistent merged evidence')
+            if (root in roster or len(roster) > 500 or len(set(roster)) != len(roster)
+                    or any(str(uuid.UUID(task_id)) != task_id for task_id in roster)
+                    or (configured and set(configured) not in (set(nodes.values()), set(roster)))):
+                raise ValueError('inconsistent roster')
+            for node, task_id in nodes.items():
+                if not isinstance(node, str) or not 1 <= len(node) <= 128:
+                    raise ValueError('inconsistent roster')
+                identity = canonical_digest(dict(root=root, authority=authority, graph=graph, node=node))
+                request_id = str(uuid.uuid5(uuid.NAMESPACE_URL, identity))
+                expected.append((task_id, self._intake_command_key(request_id),
+                                 NativeWorkflowBoundary.source_id(change_id, node, root),
+                                 NativeWorkflowBoundary.intent_source_digest(graph, authority, node),
+                                 request_id, key, task_id == retired))
+        except (DeliveryError, AttributeError, KeyError, TypeError, ValueError) as exc:
+            raise StoreUnavailable('product workflow roster unavailable') from exc
+
+        # Each immutable publication/continuation correlates exactly its own intakes.
+        cursor.execute('''SELECT idempotency_key,actor_id,result->>'task_id',correlation_id FROM factory.command_results
+            WHERE action='intake' AND correlation_id=ANY(%s) AND created_at<=%s LIMIT 501''',
+            ([key, continuation_key], as_of))
+        witnessed = cursor.fetchall()
+        if (len(witnessed) != len(expected)
+                or set(witnessed) != {(command, actor, task, correlation)
+                                     for task, command, _, _, _, correlation, _ in expected}):
+            raise StoreUnavailable('product workflow roster unavailable')
+
+        # Original T15 provenance remains exact. Only the single durable,
+        # never-started superseded successor may be the immediate predecessor.
+        cursor.execute('''
+            SELECT count(*)
+            FROM unnest(%s::uuid[],%s::text[],%s::text[],%s::text[],%s::text[],%s::text[],%s::bool[])
+                 AS expected(task_id,command_key,source_id,source_digest,request_id,correlation,retired)
+            JOIN factory.tasks t ON t.task_id=expected.task_id AND t.repository_id=%s
+                AND t.source_type='api' AND t.source_id=expected.source_id
+            JOIN factory.accepted_intents i ON i.intent_id=t.intent_id
+                AND i.repository_id=t.repository_id AND i.source_type=t.source_type
+                AND i.source_id=t.source_id AND i.source_digest=expected.source_digest
+                AND i.body->>'request_id'=expected.request_id
+            JOIN factory.command_results c ON c.idempotency_key=expected.command_key
+                AND c.correlation_id=expected.correlation AND c.action='intake'
+                AND c.result->>'repository_id'=t.repository_id
+                AND c.result->>'intent_digest'=i.intent_digest
+                AND c.result->>'generation'=t.generation::text
+            JOIN factory.task_events e ON e.task_id=t.task_id AND e.idempotency_key=i.idempotency_key
+                AND e.action='intake_queued' AND e.actor_id=c.actor_id AND e.created_at<=%s
+                AND e.metadata->>'generation'=t.generation::text
+            WHERE t.generation + expected.retired::int=(SELECT max(newer.generation) FROM factory.tasks newer
+                WHERE newer.repository_id=t.repository_id AND newer.source_type=t.source_type
+                    AND newer.source_id=t.source_id)
+              AND (NOT expected.retired OR (t.state='superseded' AND t.current_run_id IS NULL
+                    AND t.cost_reserved_micros=0 AND t.cost_observed_micros=0
+                    AND t.tokens_reserved=0 AND t.tokens_observed=0 AND NOT t.accounting_blocked
+                    AND NOT EXISTS (SELECT 1 FROM factory.runs r WHERE r.task_id=t.task_id)))
+        ''', (*map(list, zip(*expected)), repository, as_of))
+        if cursor.fetchone()[0] != len(roster):
+            raise StoreUnavailable('product workflow roster unavailable')
+        return active if active_only else roster
+
     def product_report(
         self, root: str, repository: str, target: str, *, attempt_details: bool = False,
         phase_timing: bool = False, mission_children: tuple[str, ...] | None = None,
@@ -4703,7 +4936,7 @@ class PostgresFactoryStore:
             cursor.execute("""
                 SELECT t.intent_id,t.cost_limit_micros,
                        CASE WHEN %s AND isfinite(t.created_at) THEN t.created_at END,
-                       statement_timestamp()
+                       statement_timestamp(),i.body->>'change_id'
                 FROM factory.tasks t
                 JOIN factory.accepted_intents i
                   ON i.intent_id=t.intent_id AND i.repository_id=t.repository_id
@@ -4712,7 +4945,7 @@ class PostgresFactoryStore:
             identity = cursor.fetchone()
             if identity is None:
                 raise KeyError(root)
-            intent, budget, created_at, as_of = identity
+            intent, budget, created_at, as_of, change_id = identity
             timeline = [] if phase_timing else None
             try:
                 lifecycle = read_product_lifecycle(
@@ -4728,7 +4961,7 @@ class PostgresFactoryStore:
             except ValueError as exc:
                 raise StoreUnavailable("product report is unavailable") from exc
             report["attempts"]["scope"] = "root_task"
-            report["attempts"]["root_history_complete"] = True
+            report["attempts"]["root_history_complete"] = bool(valid_mission_histories([attempts]))
             if attempt_details:
                 report["attempts"]["details"] = project_root_attempt_details(attempts)
             if timeline is not None:
@@ -4736,39 +4969,9 @@ class PostgresFactoryStore:
             if mission_children is not None:
                 boundary = self.workflow_boundary
                 if getattr(boundary, 'product_root', None) == root:
-                    from .workflow import root_workflow_publication_key, root_workflow_continuation_key
-
-                    cursor.execute('''SELECT result FROM factory.command_results
-                        WHERE idempotency_key=%s AND action='workflow.publish/v1' ''',
-                        (root_workflow_publication_key(root),))
-                    publication = cursor.fetchone()
-                    try:
-                        receipt = publication[0]
-                        roster = tuple(receipt['nodes'].values())
-                        cursor.execute('''SELECT result FROM factory.command_results
-                            WHERE idempotency_key=%s AND action='workflow.continue/v1' ''',
-                            (root_workflow_continuation_key(root),))
-                        continuation_row = cursor.fetchone()
-                        if continuation_row is not None:
-                            continuation = continuation_row[0]
-                            active = continuation['nodes']
-                            a = continuation['merged_node']
-                            if (continuation['predecessor'] != receipt or continuation['root_task_id'] != root
-                                    or set(active) != set(receipt['nodes']) or len(active) != 2
-                                    or active[a] != receipt['nodes'][a]
-                                    or len(set(active.values()) & set(roster)) != 1):
-                                raise ValueError('inconsistent continuation roster')
-                            # Preserve old attempts and observations, including
-                            # the superseded unstarted successor, in the same mission.
-                            roster = tuple(dict.fromkeys((*roster, *active.values())))
-                        if (receipt['root_task_id'] != root or root in roster or not 1 <= len(roster) <= 500
-                                or len(set(roster)) != len(roster)
-                                or any(str(uuid.UUID(task_id)) != task_id for task_id in roster)
-                                or (mission_children and set(mission_children) != set(roster))):
-                            raise ValueError('inconsistent roster')
-                    except (AttributeError, KeyError, TypeError, ValueError) as exc:
-                        raise StoreUnavailable('product workflow roster unavailable') from exc
-                    mission_children = roster
+                    mission_children = self._load_native_report_roster(
+                        cursor, root, repository, change_id, as_of, mission_children,
+                    )
                 histories = [attempts]
                 if mission_children:
                     histories.extend(self._load_mission_child_attempts(cursor, repository, mission_children))
@@ -4817,8 +5020,8 @@ class PostgresFactoryStore:
                 if not allowed:
                     raise AuthorityError("exact lifecycle grant required")
                 if identity is None:
-                    cursor.execute("""SELECT i.intent_id,t.cost_limit_micros FROM factory.tasks t
-                        JOIN factory.accepted_intents i ON i.intent_id=t.intent_id AND i.repository_id=t.repository_id
+                    cursor.execute("""SELECT i.intent_id,t.cost_limit_micros,i.body->>'change_id',statement_timestamp()
+                        FROM factory.tasks t JOIN factory.accepted_intents i ON i.intent_id=t.intent_id AND i.repository_id=t.repository_id
                         WHERE t.task_id=%s AND t.repository_id=%s""", (root, repository))
                     identity = cursor.fetchone()
                     if identity is None:
@@ -4835,10 +5038,20 @@ class PostgresFactoryStore:
                            (root, action, evidence_digest))
             if cursor.fetchone() is not None:
                 raise TransitionError("lifecycle evidence already recorded")
-            intent, budget = identity
+            intent, budget, change_id, as_of = identity
             try:
                 if kind == "child_usage":
-                    evidence = resolve_native_product_usage(product_scope, cursor, evidence_ref)
+                    scope = product_scope
+                    boundary = self.workflow_boundary
+                    if getattr(boundary, 'product_root', None) == root:
+                        from .workflow import NativeWorkflowBoundary
+
+                        if type(boundary) is not NativeWorkflowBoundary or boundary.repository_id != repository:
+                            raise AuthorityError("native lifecycle roster outside configured root")
+                        children = self._load_native_report_roster(
+                            cursor, root, repository, change_id, as_of, product_scope[3], active_only=True)
+                        scope = (repository, root, target, children)
+                    evidence = resolve_native_product_usage(scope, cursor, evidence_ref)
                 else:
                     evidence = resolve_evidence(cursor, root, kind, evidence_ref) if resolve_evidence else None
             except Exception as exc:
