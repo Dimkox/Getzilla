@@ -34,6 +34,7 @@ _INPUT_FILES = (
     "factory/pyproject.toml", "factory/uv.lock", "scripts/getzilla_m8.py",
     "scripts/getzilla_landing_publish.py", "engineering/contracts/openapi/factory-result-admission.v2.json",
     "scripts/getzilla_factory_intake.py",
+    "scripts/getzilla_product_acceptance.py",
     "delivery/src/getzilla_delivery/landing_filesystem.py",
     "delivery/src/getzilla_delivery/landing_publication.py",
     "delivery/src/getzilla_delivery/landing_publication_contracts.py",

@@ -628,6 +628,30 @@ class VerificationRunnerPostgresTests(unittest.TestCase):
         with psycopg.connect(DATABASE_URL) as connection:
             self.assertEqual(connection.execute("SELECT count(*) FROM factory.semantic_subjects").fetchone()[0], 0)
 
+        # The same real PG roles and actual Git/bwrap result now exercise the
+        # new independent publisher. Only native route/holdout custody is a
+        # synthetic fixture; no real target qualification is claimed.
+        with patch.object(boundary, "_load_current", return_value=state), patch.object(boundary, "locked",
+                side_effect=nullcontext), TemporaryDirectory() as isolated:
+            args = dict(verifier=fixture.runner.verifier, validator_actor=fixture.runner.validator_actor,
+                        adjudicator_actor=fixture.runner.adjudicator_actor, actor=fixture.coordinator_actor,
+                        enabled=True)
+            with patch.object(holdout, "read_pinned_native_holdout",
+                    side_effect=[read_document(matching), read_document(original)]):
+                with self.assertRaisesRegex(ContractError, "native_holdout_execution_stale"):
+                    holdout.verify_pinned_native_holdout(fixture.service, result, None, None,
+                        Path(isolated), **args)
+            with psycopg.connect(DATABASE_URL) as connection:
+                self.assertEqual(connection.execute("SELECT count(*) FROM factory.semantic_subjects").fetchone()[0], 0)
+            with patch.object(holdout, "read_pinned_native_holdout", return_value=read_document(matching)):
+                verdict = holdout.verify_pinned_native_holdout(fixture.service, result, None, None,
+                    Path(isolated), **args)
+            self.assertEqual(verdict.decision, "pass")
+            readback = fixture.service.get_semantic_verdict(task.task_id, verdict.subject_digest,
+                actor=fixture.coordinator_actor)
+            self.assertEqual(readback["verdict"], verdict.to_dict())
+            self.assertFalse(list(Path(isolated).iterdir()))
+
     def test_merge_authority_reads_role_separated_exact_persisted_candidate(self):
         from factory.tests.test_workflow_claim import NativeBoundaryTests
         from getzilla_factory.github_delivery import DeliveryError, DeliverySubject
