@@ -218,3 +218,24 @@ class NativeReleaseCycleTests(TestCase):
         self.assertFalse(staged.exists())
         grant.assert_called_once_with(self.intent,'release')
         transport.runner.run.assert_called_once()
+
+    def test_release_preflight_refuses_untrusted_temp_parent(self):
+        from unittest.mock import patch
+        from getzilla_factory.native_release_cycle import GhReleaseWriter
+        from getzilla_factory.github_delivery_transport import GhBranchTransport
+        transport=Mock(spec=GhBranchTransport,repository_id='Dimkox/Getzilla',base_ref='l5/linux-only-20261225')
+        transport.gh_path=Path('/usr/bin/gh')
+        transport._run.side_effect=[
+            {'ref':'refs/heads/l5/linux-only-20261225','object':{'type':'commit','sha':self.intent.source_commit}},
+            {'sha':self.intent.source_commit,'tree':{'sha':self.intent.source_tree}},
+            {'ref':'refs/tags/'+self.intent.tag,'object':{'type':'commit','sha':self.intent.source_commit}},None]
+        unsafe=self.path.parent/'unsafe-temp'
+        unsafe.mkdir(mode=0o700)
+        unsafe.chmod(0o777)
+        grant=Mock(return_value=True)
+        with patch('tempfile.gettempdir',return_value=str(unsafe)):
+            with self.assertRaisesRegex(ReleaseDispatchError,'release_stage_custody_invalid'):
+                with GhReleaseWriter(transport,grant).preflight_release(self.intent,self.path):
+                    pass
+        grant.assert_not_called()
+        self.assertTrue(all(call.args[0]=='GET' for call in transport._run.call_args_list))

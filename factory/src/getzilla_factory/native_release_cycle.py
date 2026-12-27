@@ -187,16 +187,22 @@ class GhReleaseWriter:
                 or self._existing(intent) is not None):
             raise ReleaseDispatchError('release_version_already_exists_or_tag_changed')
         self.transport._verify_pin()
-        from tempfile import TemporaryDirectory
+        from tempfile import TemporaryDirectory,gettempdir
         # Never pass a source path supplied by another component to gh. Copy
-        # verified bytes into a writer-owned unpredictable directory under the
-        # root-sticky /tmp boundary; child cannot replace the private source.
-        temp_root=Path('/tmp')
-        parent=temp_root.lstat()
-        if (not stat.S_ISDIR(parent.st_mode) or not (
-                parent.st_uid==0 and parent.st_mode&stat.S_ISVTX
-                or parent.st_uid in (0,os.geteuid()) and not parent.st_mode&0o022)):
-            raise ReleaseDispatchError('release_stage_custody_invalid')
+        # verified bytes into an unpredictable private staging directory. The
+        # host's temporary root and each ancestor must have trusted custody.
+        temp_root=Path(gettempdir())
+        try:
+            if not temp_root.is_absolute() or temp_root.resolve(strict=True)!=temp_root:
+                raise ValueError()
+            for directory in (temp_root,*temp_root.parents):
+                parent=directory.lstat()
+                if (not stat.S_ISDIR(parent.st_mode) or not (
+                        parent.st_uid==0 and parent.st_mode&stat.S_ISVTX
+                        or parent.st_uid in (0,os.geteuid()) and not parent.st_mode&0o022)):
+                    raise ValueError()
+        except (OSError,ValueError) as exc:
+            raise ReleaseDispatchError('release_stage_custody_invalid') from exc
         with TemporaryDirectory(prefix='getzilla-release-upload-',dir=temp_root) as directory:
             staged=Path(directory)/intent.artifact_name
             try:
