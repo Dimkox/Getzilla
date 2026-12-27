@@ -36,6 +36,18 @@ class ProductLoopHarnessTests(unittest.TestCase):
         self.assertIs(report["qualified"], False)
         self.assertEqual(harness.exit_code(report, fixture_only=False), 2)
 
+    def test_missing_source_readback_tools_refuse_live_qualification(self):
+        from tempfile import TemporaryDirectory
+        from pathlib import Path
+        from unittest.mock import patch
+
+        stage = {"stage": "test", "status": "pass"}
+        with TemporaryDirectory() as temp, patch.object(harness, "read_local_delivery",
+                                                        side_effect=ImportError("source tools unavailable")):
+            report = harness.fixture_report([stage], expected_stages=("test",), delivery_root=Path(temp))
+        self.assertEqual(report["live"]["status"], "refused")
+        self.assertIs(report["qualified"], False)
+
     def test_missing_skipped_failed_or_partial_stage_is_not_pass(self):
         class Passing(unittest.TestCase):
             def runTest(self):

@@ -542,6 +542,14 @@ jobs:
           while IFS= read -r module; do selected+=("$module"); done < "$RUNNER_TEMP/core-shard-files.txt"
           test "${#selected[@]}" -gt 0
           echo "shard ${SHARD_INDEX}/${SHARD_COUNT}: ${#selected[@]} modules"
+          # The installed Factory inventory itself starts a nested verifier.
+          # Reserve two measured CPUs only in its owning shard; keep all modules and gates.
+          for module in "${selected[@]}"; do
+            if [[ "$module" == tests/test_installer.py ]]; then
+              export GETZILLA_TEST_CPU_RESERVE=2
+              break
+            fi
+          done
           python scripts/getzilla_cli.py test --require-parallel "${selected[@]}" --max-worker-restart=0 --durations=20 --dist=worksteal -ra -p scripts.pytest_module_timings --getzilla-module-timings "$RUNNER_TEMP/core-module-timings.json" 2>&1 | tee "$RUNNER_TEMP/core-tests.log"
       - name: Require core tests to leave the exact checkout clean
         if: (success() || failure()) && steps.source_checkout.outcome == 'success'

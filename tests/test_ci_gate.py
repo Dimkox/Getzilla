@@ -633,6 +633,34 @@ class SourceWorkflowSmokeTests(unittest.TestCase):
         self.assertEqual(retain['with']['path'].splitlines(), [
             '${{ runner.temp }}/core-tests.log', '${{ runner.temp }}/core-module-timings.json'])
 
+    @unittest.skipUnless(importlib.util.find_spec('yaml') and shutil.which('bash'), 'requires YAML and bash')
+    def test_installed_factory_shard_reserves_cpu_without_skipping_modules(self) -> None:
+        import yaml
+        steps = yaml.safe_load((ROOT / ci_gate.SOURCE_WORKFLOW_PATH).read_text())['jobs']['linux-core-tests']['steps']
+        script = next(step for step in steps if step.get('name') == 'Core tests')['run']
+        dispatch = 'set -euo pipefail\n' + script[script.index('selected=()'):]
+        for modules, reserve in ((['tests/test_a.py', 'tests/test_installer.py'], '2'),
+                                 (['tests/test_a.py', 'tests/test_installer_other.py'], '0')):
+            with self.subTest(modules=modules), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                (root / 'core-shard-files.txt').write_text('\n'.join(modules) + '\n', encoding='utf-8')
+                shim = root / 'python'
+                shim.write_text(f'#!{sys.executable}\n' +
+                    "import json, os, sys\n"
+                    "print(json.dumps([os.environ['GETZILLA_TEST_CPU_RESERVE'], sys.argv[1:]]))\n",
+                    encoding='utf-8')
+                shim.chmod(0o755)
+                environment = {**os.environ, 'PATH': str(root) + os.pathsep + os.defpath,
+                    'RUNNER_TEMP': str(root), 'SHARD_INDEX': '1', 'SHARD_COUNT': '6',
+                    'GETZILLA_TEST_CPU_RESERVE': '0'}
+                completed = subprocess.run(['bash', '-c', dispatch], cwd=root, env=environment,
+                                           capture_output=True, timeout=5, text=True)
+                self.assertEqual(completed.returncode, 0, completed.stderr)
+                value, command = json.loads((root / 'core-tests.log').read_text(encoding='utf-8').splitlines()[-1])
+                self.assertEqual(value, reserve)
+                self.assertEqual(command[:3], ['scripts/getzilla_cli.py', 'test', '--require-parallel'])
+                self.assertEqual(command[3:3 + len(modules)], modules)
+
     @unittest.skipUnless(importlib.util.find_spec('yaml'), 'PyYAML is not installed')
     def test_macos_installer_runs_once_and_gates_the_aggregate_with_every_shard(self) -> None:
         import yaml

@@ -9,6 +9,7 @@ import io
 import json
 from pathlib import Path
 import sys
+sys.dont_write_bytecode = True
 import subprocess
 import tempfile
 import unittest
@@ -135,7 +136,7 @@ def fixture_report(stages, *, expected_stages=tuple(FIXTURE_STAGES), delivery_ro
     if delivery_root is not None:
         try:
             observed = read_local_delivery(delivery_root)
-        except (OSError, ValueError, RuntimeError, KeyError, TypeError, subprocess.SubprocessError):
+        except (OSError, ValueError, RuntimeError, KeyError, TypeError, ImportError, subprocess.SubprocessError):
             live = {"status": "refused", "reason": "local_delivery_readback_unverified"}
         else:
             live = {"status": "partial_observation", "reason": "only_local_delivery_verified",
