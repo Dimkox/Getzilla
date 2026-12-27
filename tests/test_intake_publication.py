@@ -368,7 +368,9 @@ class PublicationTests(unittest.TestCase):
             with self.assertRaises(artifacts.WorkflowArtifactError):
                 compile_graph({**adapter, "status": "complete"})
             from getzilla.workflow_factory_port import NativeWorkflowPort, NativeWorkflowPortError
-            from getzilla_factory.contracts import canonical_digest
+            factory_source = Path(__file__).resolve().parents[1] / "factory" / "src"
+            with patch.object(sys, "path", [str(factory_source), *sys.path]):
+                from getzilla_factory.contracts import canonical_digest
             invalid = copy.deepcopy(graph)
             invalid["tasks"][0]["unexpected"] = True
             with self.assertRaises(artifacts.WorkflowArtifactError):
