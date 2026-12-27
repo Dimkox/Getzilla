@@ -45,6 +45,34 @@ class FingerprintTests(unittest.TestCase):
         self.assertIn(rel, util.changed_files(self.root))
         self.assertNotEqual(before, util.tree_fingerprint(self.root))
 
+    def test_route_base_uses_explicit_linux_pr_target_not_origin_main(self) -> None:
+        main = self.git('rev-parse', 'HEAD')
+        self.git('update-ref', 'refs/remotes/origin/main', main)
+        self.write('linux.py', 'selected Linux branch')
+        self.commit()
+        selected = self.git('rev-parse', 'HEAD')
+        self.git('update-ref', 'refs/remotes/origin/l5/linux-only', selected)
+        self.git('symbolic-ref', 'refs/remotes/origin/HEAD', 'refs/remotes/origin/l5/linux-only')
+        self.assertEqual(util.git_default_base(self.root), selected)
+
+    def test_route_base_is_unique_ancestor_when_selected_target_diverged(self) -> None:
+        ancestor = self.git('rev-parse', 'HEAD')
+        self.write('target.py', 'target')
+        self.commit()
+        target = self.git('rev-parse', 'HEAD')
+        self.git('update-ref', 'refs/remotes/origin/l5/linux-only', target)
+        self.git('config', 'init.defaultBranch', 'l5/linux-only')
+        self.git('checkout', '--detach', ancestor)
+        self.write('writer.py', 'writer')
+        self.commit()
+        self.git('update-ref', 'refs/remotes/origin/main', self.git('rev-parse', 'HEAD'))
+        self.assertEqual(util.git_default_base(self.root), ancestor)
+
+    def test_route_base_refuses_untrusted_symbolic_target(self) -> None:
+        self.git('update-ref', 'refs/remotes/origin/main', self.git('rev-parse', 'HEAD'))
+        self.git('symbolic-ref', 'refs/remotes/origin/HEAD', 'refs/heads/main')
+        self.assertIsNone(util.git_default_base(self.root))
+
     def test_untracked_scratch_create_edit_remove_does_not_change_binding(self) -> None:
         before = util.tree_fingerprint(self.root)
         names = ['.qwen/tmp/probe.txt', '.qwen/tmp/nested/space and name.txt']

@@ -226,11 +226,20 @@ def git_head(root: Path) -> str | None:
 
 
 def git_default_base(root: Path) -> str | None:
-    for ref in ('origin/main', 'origin/master', 'main', 'master', 'HEAD'):
-        value = git_output(root, 'rev-parse', '--verify', ref)
-        if value:
-            return value
-    return None
+    """Use the same trusted PR target as verification, but bind its exact ancestor."""
+    from .git_ranges import _select_local_pr_target
+
+    target = _select_local_pr_target(root)
+    if isinstance(target, dict):
+        # An ambiguous, malformed or untrusted explicit target is not a fallback.
+        return None
+    if target is None:
+        return git_head(root)
+    value = git_output(root, 'merge-base', '--all', target[1], 'HEAD')
+    bases = value.splitlines() if value else []
+    if len(bases) != 1 or re.fullmatch(r'[0-9a-f]{40}', bases[0]) is None:
+        return None
+    return bases[0]
 
 
 
