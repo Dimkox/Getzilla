@@ -61,6 +61,182 @@ class ProductLifecyclePostgresTests(unittest.TestCase):
                             (key, command_actor, key, key, json.dumps(event)))
         return root, intent
 
+    def test_native_continuation_reader_never_relabels_actual_original_publication(self):
+        """Actual root publication is not a continuation, even on a later exact Git head."""
+        from datetime import datetime, timezone
+        from pathlib import Path
+        import subprocess
+        from tempfile import TemporaryDirectory
+        from unittest.mock import patch
+
+        from factory.tests.test_contracts import valid_intake
+        from factory.tests.test_postgres_integration import OPERATOR, PostgresFactoryTests
+        from factory.tests.workflow_fixture import workflow_root
+        from getzilla import workflow_artifacts as artifacts
+        from getzilla.spec import canonical_spec_digest
+        from getzilla.workflow_factory_port import NativeWorkflowPort
+        from getzilla_factory.contracts import TaskIntakeV1
+        from getzilla_factory.workflow import (
+            NativeWorkflowBoundary, WorkflowRejected, root_workflow_continuation_key,
+            root_workflow_publication_key,
+        )
+
+        with TemporaryDirectory(prefix="native-reader-") as directory, patch(
+                "getzilla.state.current_session", return_value=None):
+            path = Path(directory)
+            def git(*args):
+                return subprocess.check_output(["git", "-C", str(path), *args], text=True,
+                                                stderr=subprocess.STDOUT).strip()
+
+            tasks = [dict(key=key, title="Node " + key, depends_on=deps,
+                covers=["AC-001", "INV-001", "FORBID-001"], files=[key + ".py"],
+                interfaces=["api"], red=["python3", "-m", "unittest", "test_" + key],
+                green=["python3", "-m", "unittest", "test_" + key], status="pending")
+                for key, deps in (("a", []), ("b", ["a"]))]
+            path, bundle = workflow_root(artifacts, directory, [("spec-kit", "tasks", ".specify/specs/tasks.md",
+                "".join("<!-- AGB-TASK " + json.dumps(task) + " -->\n" for task in tasks))])
+            git("init", "-q")
+            git("config", "user.name", "reader fixture")
+            git("config", "user.email", "fixture@example.invalid")
+            git("add", ".specify/specs/tasks.md")
+            git("commit", "-qm", "native source")
+            head = git("rev-parse", "HEAD")
+            route = dict(route_id="route", session_id=self.actor.actor_id, write_agent="writer",
+                         review_agents=["reviewer"], required_evidence=["verification"])
+            runtime = path / ".getzilla/runtime"
+            (runtime / "active-route.json").write_text(json.dumps(route))
+            (runtime / "active-change.json").write_text(json.dumps(dict(
+                change_id="change", path=".getzilla/runtime/changes/change")))
+            graph = artifacts.compile_task_graph(path, "change", bundle, route)
+            artifacts.workflow_paths(path, "change")["graph"].write_bytes(artifacts.canonical_json(graph))
+
+            # Existing fixture M0 observation and ordinary product intake, never
+            # manufacture a continuation or a workflow result row.
+            now = datetime.now(timezone.utc)
+            payload = valid_intake()
+            payload.update(request_id=str(uuid.uuid4()), source_id="native-reader-root",
+                route_id=route["route_id"], change_id="change", exact_base_sha=head,
+                spec_digest=canonical_spec_digest(artifacts._load_native_spec(path, "change")))
+            for name in ("architecture", "governance"):
+                payload[name].update(exact_base_sha=head, exact_head_sha=head)
+            payload["m0_authority"].update(observed_at=now.isoformat(), exact_head_sha=head)
+            PostgresFactoryTests.record_authority(self.fixture, payload)
+            intake = TaskIntakeV1.from_dict(payload, now=now)
+            store = self.fixture_type.runtime_store()
+            root = store.intake(intake, OPERATOR, now).task.task_id
+            boundary = NativeWorkflowBoundary(path, intake.repository_id, product_root=root,
+                verify_authority=store._verify_m0_authority, native_port=NativeWorkflowPort(path))
+            store.workflow_boundary = boundary
+            plan = store.workflow_intake_bindings(owner=self.actor.actor_id)
+            with self.assertRaisesRegex(WorkflowRejected, "root-publication-unavailable"):
+                store.workflow_ready(owner=self.actor.actor_id)
+            initial = store.publish_root_workflow(root, plan["graph_digest"], plan["authority_digest"],
+                payload["m0_authority"], actor=OPERATOR, now=now)
+            publication_key = root_workflow_publication_key(root)
+            continuation_key = root_workflow_continuation_key(root)
+            with boundary.locked(), store._transaction() as cursor:
+                cursor.execute("SELECT actor_id,request_digest,correlation_id,result FROM factory.command_results "
+                               "WHERE idempotency_key=%s AND action='workflow.publish/v1'", (publication_key,))
+                original = cursor.fetchone()
+                self.assertEqual(original[3], initial)
+                current = boundary._native_inputs()
+                self.assertEqual(current["head"], head)
+                self.assertEqual(boundary._continuation_publication(cursor, original[3], current), (None, current))
+                state, _ = boundary._snapshot(cursor)
+                self.assertNotIn("observed_integration", state["context"])
+                self.assertEqual(state["bindings"], initial["nodes"])
+            ready = store.workflow_ready(owner=self.actor.actor_id)
+            self.assertEqual(ready["ready"], ["a"])
+            self.assertEqual(ready["blocked"]["b"], ["dependency:a"])
+
+            # A real Git successor is not proof of a merged native task. The
+            # original immutable publication still exists and must not unlock B.
+            git("commit", "--allow-empty", "-qm", "unrelated newer commit")
+            self.assertNotEqual(git("rev-parse", "HEAD"), head)
+            with self.assertRaisesRegex(WorkflowRejected, "root-native-mismatch"):
+                store.workflow_ready(owner=self.actor.actor_id)
+            # A structurally consistent journal record is not independent
+            # evidence that a single-parent Git commit integrated the candidate.
+            from getzilla_factory.github_delivery import DeliverySubject
+            from getzilla_factory.github_delivery_merge import MergeExpectation, MergedEffectObservation
+            later = git("rev-parse", "HEAD")
+            git("checkout", "-q", "--detach", head)
+            git("commit", "--allow-empty", "-qm", "independent candidate")
+            candidate = git("rev-parse", "HEAD")
+            git("checkout", "-q", "--detach", later)
+            subject = DeliverySubject(intake.repository_id, initial["nodes"]["a"], str(uuid.uuid4()),
+                1, "1" * 64, "2" * 64, "3" * 64, head, candidate, "main")
+            effect = MergedEffectObservation(MergeExpectation(subject, 1, later,
+                git("rev-parse", candidate + "^{tree}")), later)
+            with boundary.locked(), store._transaction() as cursor:
+                current = boundary._native_inputs()
+                record = dict(predecessor=initial, root_task_id=root, graph_digest=initial["graph_digest"],
+                    authority_digest=current["authority_digest"], operation_key=effect.operation_key,
+                    merged_node="a", nodes={"a": initial["nodes"]["a"], "b": str(uuid.uuid4())},
+                    merged_evidence=dict(run_id=subject.run_id, fence=subject.fence,
+                        result_digest=subject.workspace_result_digest, verdict_digest=subject.verdict_digest),
+                    root_intent_digest=intake.intent_digest, observation=effect.to_dict())
+                cursor.execute("SAVEPOINT fixture_fault")
+                cursor.execute("INSERT INTO factory.command_results VALUES (%s,%s,'workflow.continue/v1',%s,%s,%s::jsonb)",
+                    (continuation_key, self.actor.actor_id, "4" * 64, "fixture-fault", json.dumps(record)))
+                with self.assertRaisesRegex(WorkflowRejected, "continuation-merge-unverified"):
+                    boundary._continuation_publication(cursor, initial, current)
+                cursor.execute("ROLLBACK TO SAVEPOINT fixture_fault")
+            git("checkout", "-q", "--detach", head)
+            git("merge", "--no-ff", "-qm", "exact candidate integration", candidate)
+            merge = git("rev-parse", "HEAD")
+            effect = MergedEffectObservation(MergeExpectation(subject, 1, merge,
+                git("rev-parse", candidate + "^{tree}")), merge)
+            self.assertTrue(boundary.native_port.verify_merge_identity(head, candidate, merge,
+                effect.expectation.merge_tree))
+            with boundary.locked(), store._transaction() as cursor:
+                current = boundary._native_inputs()
+                record.update(authority_digest=current["authority_digest"], operation_key=effect.operation_key,
+                              observation=effect.to_dict())
+                cursor.execute("SAVEPOINT fixture_fault")
+                cursor.execute("INSERT INTO factory.command_results VALUES (%s,%s,'workflow.continue/v1',%s,%s,%s::jsonb)",
+                    (continuation_key, self.actor.actor_id, "4" * 64, "fixture-fault", json.dumps(record)))
+                with self.assertRaisesRegex(WorkflowRejected, "continuation-proposal-unavailable"):
+                    boundary._continuation_publication(cursor, initial, current)
+                cursor.execute("ROLLBACK TO SAVEPOINT fixture_fault")
+                from dataclasses import replace
+                from getzilla_factory.contracts import canonical_digest
+
+                def insert_observed_pair(value, record):
+                    proposal_key = canonical_digest({'contract': 'github.delivery.observed/v1',
+                        'operation_key': value.operation_key})
+                    proposal = dict(state='proposal_observed', observation=dict(number=1,
+                        repository_id=value.repository_id, base_ref=value.base_ref, base_sha=value.base_sha,
+                        head_ref=value.head_ref, head_sha=value.head_sha, operation_key=value.operation_key,
+                        state='OPEN', draft=True))
+                    cursor.execute("INSERT INTO factory.command_results VALUES (%s,%s,'github.delivery.observed/v1',%s,%s,%s::jsonb)",
+                        (proposal_key, self.actor.actor_id, "5" * 64, "fixture-proposal", json.dumps(proposal)))
+                    cursor.execute("INSERT INTO factory.command_results VALUES (%s,%s,'workflow.continue/v1',%s,%s,%s::jsonb)",
+                        (continuation_key, self.actor.actor_id, "6" * 64, "fixture-continuation", json.dumps(record)))
+
+                # The exact Git effect and matching proposal are sufficient for
+                # this reader layer only; no semantic result is manufactured.
+                insert_observed_pair(subject, record)
+                self.assertEqual(boundary._continuation_publication(cursor, initial, current)[0], record)
+                cursor.execute("ROLLBACK TO SAVEPOINT fixture_fault")
+                leaf = replace(subject, task_id=initial["nodes"]["b"])
+                leaf_effect = MergedEffectObservation(replace(effect.expectation, subject=leaf), merge)
+                wrong_order = dict(record, merged_node="b", nodes={"b": initial["nodes"]["b"], "a": str(uuid.uuid4())},
+                    observation=leaf_effect.to_dict(), operation_key=leaf_effect.operation_key)
+                insert_observed_pair(leaf, wrong_order)
+                with self.assertRaisesRegex(WorkflowRejected, "continuation-first-chain-required"):
+                    boundary._continuation_publication(cursor, initial, current)
+                cursor.execute("ROLLBACK TO SAVEPOINT fixture_fault")
+            git("checkout", "-q", "--detach", head)
+            self.assertEqual(store.workflow_ready(owner=self.actor.actor_id), ready)
+            with store._transaction(consistent_read=True) as cursor:
+                cursor.execute("SELECT actor_id,request_digest,correlation_id,result FROM factory.command_results "
+                               "WHERE idempotency_key=%s AND action='workflow.publish/v1'", (publication_key,))
+                self.assertEqual(cursor.fetchone(), original)
+                cursor.execute("SELECT count(*) FROM factory.command_results WHERE idempotency_key=%s",
+                               (continuation_key,))
+                self.assertEqual(cursor.fetchone()[0], 0)
+
     def test_history_survives_controller_reconnect(self):
         import psycopg
 

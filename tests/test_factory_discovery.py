@@ -34,6 +34,8 @@ class FactoryDiscoveryTests(unittest.TestCase):
         cases = ['factory.tests.' + group + '.test_database' for group in groups]
         cases.append('factory.tests.test_landing_failover_cli.UnixCallerTests.'
                      'test_absent_primary_real_unix_secondary_lost_post_recovers_existing_winner')
+        cases.append('factory.tests.test_root_workflow_publish.FirstMergePostgresTests.'
+                     'test_real_postgres_rebind_rolls_back_replays_and_exposes_only_successor')
         lifecycle_group = 'factory.tests.test_product_lifecycle_postgres.ProductLifecyclePostgresTests.'
         cases.extend(lifecycle_group + method for method in (
             'test_history_survives_controller_reconnect',
@@ -48,6 +50,9 @@ class FactoryDiscoveryTests(unittest.TestCase):
                     'host_supported': True, 'jsonschema_cli': True}))
         self.assertIsNone(factory_tests.skip_allowance(
             'factory.tests.test_landing_failover_cli.UnixCallerTests.test_other',
+            {'unit_database_bindings': 'scrubbed', 'host_supported': True, 'jsonschema_cli': True}))
+        self.assertIsNone(factory_tests.skip_allowance(
+            'factory.tests.test_root_workflow_publish.FirstMergePostgresTests.test_other',
             {'unit_database_bindings': 'scrubbed', 'host_supported': True, 'jsonschema_cli': True}))
 
     def test_linux_only_factory_cases_require_exact_id_and_observed_platform(self):
