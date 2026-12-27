@@ -721,6 +721,29 @@ class VerificationRunnerPostgresTests(unittest.TestCase):
         journal.complete(ready_key, ready_request, replace(draft, draft=False))
         with self.assertRaises(DeliveryError):
             journal.complete(ready_key, ready_request, draft)
+        # A restarted controller reads the real immutable journal and persisted
+        # semantic verdict; the provider is deliberately a closed fixture.
+        from unittest.mock import Mock
+        from getzilla_factory.github_delivery import PublicationSnapshot
+        from getzilla_factory.github_delivery_ci import CheckRequirement, CheckRun, CIObservation
+        from getzilla_factory.native_delivery_controller import NativeDeliveryController
+        transport = Mock(base_ref=subject.base_ref, repository_id=subject.repository_id)
+        snapshot = PublicationSnapshot(subject.repository_id, subject.base_ref, subject.base_sha,
+            subject.head_ref, subject.head_sha, (replace(draft, draft=False),))
+        transport.observe.return_value = snapshot
+        transport.observe_ready.return_value = snapshot
+        ci = Mock()
+        required = (CheckRequirement('github-actions', 'linux'),)
+        ci.observe_ci.return_value = CIObservation(subject.repository_id, 42, subject.base_ref, subject.base_sha,
+            subject.head_ref, subject.head_sha, subject.operation_key, 'open', False, True,
+            (CheckRun(1, 'github-actions', 'linux', subject.head_sha, 'completed', 'success'),))
+        controller = NativeDeliveryController(fixture.service, transport, ci, journal, actor=actor,
+            external_grant=lambda *_: True, required_checks=required)
+        self.assertEqual(controller.advance_verified(task.task_id, result.workspace_result_digest,
+            verdict.subject_digest).state, 'gate_required')
+        transport.push_exact.assert_not_called()
+        transport.create_draft.assert_not_called()
+        transport.mark_ready.assert_not_called()
         git('checkout', '-q', '--detach', base)
         git('merge', '--no-ff', '-m', 'fixture integration', head)
         expectation = MergeExpectation(subject, 42, git('rev-parse', 'HEAD'), git('rev-parse', 'HEAD^{tree}'))

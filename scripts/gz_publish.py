@@ -449,7 +449,19 @@ def publish(outbox, state, remote, *, base_ref="main", issue_number=None):
         os.close(lock)
 
 
-if __name__ == "__main__":
+def main():
+    native = os.environ.get("FACTORY_NATIVE_DELIVERY_ENABLED", "false")
+    if native == "true":
+        # The existing operator timer consumes one configured native tick. Its
+        # host profile refuses simultaneous legacy packet scope and missing custody.
+        sys.path.insert(0, str(Path(__file__).resolve().parents[1] / ".getzilla"))
+        from getzilla.native_delivery_authority import NativeDeliveryAuthority
+        from getzilla_factory.native_delivery_controller import BoundedGitHubRunner
+        from getzilla_factory.native_delivery_host import main as native_main
+        return native_main(authority_port=NativeDeliveryAuthority(BoundedGitHubRunner()))
+    if native != "false":
+        print("Factory publication failed invalid native profile", file=sys.stderr)
+        return 1
     try:
         base = export.packet_scope.configured_base_ref()
         _, outbox = export.paths_for(base)
@@ -457,4 +469,9 @@ if __name__ == "__main__":
                 issue_number=export.packet_scope.configured_issue(base))
     except Exception as exc:
         print("Factory publication failed", type(exc).__name__, file=sys.stderr)
-        raise SystemExit(1) from None
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
