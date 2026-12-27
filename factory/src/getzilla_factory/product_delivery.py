@@ -387,6 +387,18 @@ def compile_product_delivery(
     if intake.get("product_intent_digest") != intent.digest:
         raise ContractError("product_intent_binding_mismatch")
     graph = compile_graph(root, change_id, bundle, route)
+    supplemental = intake["product_sources"].get("supplemental_source")
+    if supplemental is not None and not supplemental["projection"]["mapping_current"]:
+        candidate = supplemental["projection"].get("adapter_candidate")
+        if candidate is None or graph.get("schema_version") != 2:
+            raise ContractError("product_source_adapter_required")
+        expected = {"candidate_id": candidate["candidate_id"], "source_commit": supplemental["commit"],
+                    "source_sha256": candidate["snapshot_digest"], "cut_digest": intake["cut_digest"],
+                    "requirement_ids": supplemental["requirement_ids"]}
+        bindings = [node for node in graph["tasks"] if "adapter_source" in node]
+        if (len(bindings) != 1 or bindings[0]["adapter_source"] != expected
+                or set(bindings[0]["covers"]) != set(supplemental["criterion_ids"])):
+            raise ContractError("product_source_adapter_required")
     report = converge(
         root, change_id, bundle, graph, route,
         current_fingerprint=current_fingerprint, receipt_errors=receipt_errors,
@@ -458,6 +470,8 @@ def publish_product_workflow(
             verified_intake_draft=intake["verified_draft"],
         )
         graph = delivery["graph"]
+        if graph["schema_version"] == 2:
+            raise ContractError("source_adapter_qualification_not_composed")
         uncovered = sorted(
             task["key"] for task in graph["tasks"] if not any(item.startswith("AC-") for item in task["covers"])
         )
