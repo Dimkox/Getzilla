@@ -74,7 +74,7 @@ class NativeWorkflowPort:
         paths = {source.identity['path'].casefold() for source in current['bundle'].sources}
         # The first Linux application continuation may advance source code,
         # never native engine/config/runtime, architecture, or a tracked package.
-        paths.update({'.getzilla', 'architecture', 'engineering/changes'})
+        paths.update({'.getzilla', 'architecture', 'engineering/changes', 'schemas'})
         try:
             code, names, _error = run_git_read(
                 self.root, ['diff', '--name-only', '--no-renames', '-z', base, merge])
@@ -86,8 +86,40 @@ class NativeWorkflowPort:
             changed = {name.casefold() for name in parts}
         except (OSError, ValueError):
             return False
-        return not any(path == name or path.startswith(name + '/') or name.startswith(path + '/')
-                       for path in paths for name in changed)
+        if any(path == name or path.startswith(name + '/') or name.startswith(path + '/')
+               for path in paths for name in changed):
+            return False
+        # Typed spec contracts and evidence test references must remain regular
+        # files with the same mode, but their ordinary application bytes may change.
+        native = current['native']
+        references = {Path(raw).as_posix() for group in (native.get('contracts') or {}).values()
+                      for raw in group or []}
+        references.update(Path(ref['test'].split('::', 1)[0]).as_posix()
+                          for group in ('acceptance_criteria', 'invariants', 'forbidden_outcomes')
+                          for item in native.get(group, []) for ref in item.get('evidence', []) if 'test' in ref)
+        if not references:
+            return True
+        try:
+            old = self._contract_modes(base, references)
+            return old is not None and old == self._contract_modes(merge, references)
+        except (OSError, ValueError):
+            return False
+
+    def _contract_modes(self, commit, references):
+        from .architecture_diff import run_git_read
+
+        code, raw, _error = run_git_read(self.root, ['--literal-pathspecs', 'ls-tree', '-r', '-z',
+                                                       commit, '--', *sorted(references)])
+        if code or (raw and not raw.endswith(b'\0')):
+            return None
+        result = {}
+        for record in raw[:-1].decode('utf-8', 'strict').split('\0') if raw else []:
+            metadata, name = record.split('\t', 1)
+            mode, kind, _sha = metadata.split(' ')
+            if name in result or name not in references or kind != 'blob' or mode not in {'100644', '100755'}:
+                return None
+            result[name] = mode
+        return result if set(result) == references else None
 
     def read_product_intake(self):
         """Read the current owner-bound intake cut; never publish or authorize it."""

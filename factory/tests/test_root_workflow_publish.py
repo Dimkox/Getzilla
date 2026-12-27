@@ -798,8 +798,10 @@ class NativeContinuationAuthorityInventoryTests(unittest.TestCase):
             git('config', 'user.name', 'test')
             git('config', 'user.email', 'test@example.invalid')
             paths = [' app-plan.md', 'app.py', '.getzilla/config/policy.json',
-                     'architecture/requirements.json', 'engineering/changes/legacy/workflow/task-graph.json',
-                     'engineering/changes/legacy/change-spec.yaml', 'engineering/changes/legacy/tasks.md']
+                     'architecture/requirements.json', 'schemas/change-spec.schema.json',
+                     'engineering/changes/legacy/workflow/task-graph.json',
+                     'engineering/changes/legacy/change-spec.yaml', 'engineering/changes/legacy/tasks.md',
+                     'tests/contract.py', 'contracts/api.txt']
             for name in paths:
                 path = root / name
                 path.parent.mkdir(parents=True, exist_ok=True)
@@ -808,7 +810,9 @@ class NativeContinuationAuthorityInventoryTests(unittest.TestCase):
             git('commit', '-qm', 'base')
             base = git('rev-parse', 'HEAD')
             current = {'head': base, 'bundle': SimpleNamespace(
-                sources=[SimpleNamespace(identity={'path': ' app-plan.md'})])}
+                sources=[SimpleNamespace(identity={'path': ' app-plan.md'})]),
+                'native': {'contracts': {'api': ['contracts/api.txt']},
+                           'acceptance_criteria': [{'evidence': [{'test': 'tests/contract.py::case'}]}]}}
             port = NativeWorkflowPort(root)
             for name in paths:
                 with self.subTest(path=name):
@@ -817,4 +821,18 @@ class NativeContinuationAuthorityInventoryTests(unittest.TestCase):
                     git('add', '--all')
                     git('commit', '-qm', 'change')
                     self.assertEqual(port.verify_continuation_sources(current, git('rev-parse', 'HEAD')),
-                                     name == 'app.py')
+                                     name in {'app.py', 'tests/contract.py', 'contracts/api.txt'})
+            for name in ('tests/contract.py', 'contracts/api.txt'):
+                for replacement in ('delete', 'symlink', 'executable'):
+                    with self.subTest(path=name, replacement=replacement):
+                        git('reset', '--hard', base)
+                        target = root / name
+                        if replacement == 'executable':
+                            target.chmod(0o755)
+                        else:
+                            target.unlink()
+                            if replacement == 'symlink':
+                                target.symlink_to(root / 'app.py')
+                        git('add', '--all')
+                        git('commit', '-qm', 'change contract target')
+                        self.assertFalse(port.verify_continuation_sources(current, git('rev-parse', 'HEAD')))
