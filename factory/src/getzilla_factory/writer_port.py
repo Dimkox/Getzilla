@@ -11,11 +11,12 @@ from typing import TYPE_CHECKING, Protocol
 
 if TYPE_CHECKING:
     from .execution_contracts import TaskPacketV1
-    from .local_writer import LocalWriterResult, WriterStop
+    from .local_writer import IntegratedParentStart, LocalWriterResult, WriterStop
 
 
 class WriterPort(Protocol):
     """Run one granted packet of a writer."""
 
     def run(self, packet: TaskPacketV1, prompt: str, stop: WriterStop | None = None,
-            parent_results: tuple[dict, ...] = (), parent_starts: tuple[str, ...] = ()) -> LocalWriterResult: ...
+            parent_results: tuple[dict, ...] = (), parent_starts: tuple[str, ...] = (),
+            integrated_parent: IntegratedParentStart | None = None) -> LocalWriterResult: ...
