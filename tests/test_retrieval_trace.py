@@ -50,6 +50,15 @@ class RetrievalTraceTests(unittest.TestCase):
             result = deliver_local_context(self.root, query)
         return result, json.loads(output.getvalue())
 
+    def delivered_query(self, query='answer'):
+        # These tests assert stored content, not whether a shared CI runner meets
+        # the production 50 ms best-effort delivery window. Keep actual CAS/fsync
+        # and ACK; deadline/recovery behavior has separate explicit tests.
+        with patch.object(sprint_lifecycle, 'DELIVERY_SECONDS', 1.0):
+            result, packet = self.query(query)
+        self.assertTrue(result['trace_observation_delivered'], result.get('trace_observation_status'))
+        return result, packet
+
     def enroll(self):
         self.route = sprint_lifecycle.enroll_trace(self.root, expected_epoch=0, expected_revision=0)
 
@@ -121,7 +130,7 @@ class RetrievalTraceTests(unittest.TestCase):
 
     def test_empty_query_retains_unsupported_inference_and_unknown_usage(self):
         self.enroll()
-        result, packet = self.query('NoSuchSymbol_AnUnmatchedLiteral')
+        result, packet = self.delivered_query('NoSuchSymbol_AnUnmatchedLiteral')
         report = reconstruct(load_local(self.root)['events'], result['trace_operation_id'], '2099-01-01T00:00:00Z')
         self.assertEqual(report['stages']['lexical'], 'empty')
         self.assertEqual(report['stages']['context_assembly'], 'empty')
@@ -133,7 +142,7 @@ class RetrievalTraceTests(unittest.TestCase):
         self.enroll()
         ticks = count(0, 10)
         with patch.object(observation.time, 'monotonic_ns', side_effect=lambda: next(ticks)):
-            result, _ = self.query()
+            result, _ = self.delivered_query()
         report = reconstruct(load_local(self.root)['events'], result['trace_operation_id'], '2099-01-01T00:00:00Z')
         self.assertEqual({span['elapsed_ns'] for span in report['spans']}, {10})
         self.assertGreater(report['elapsed_ns'], sum(span['elapsed_ns'] for span in report['spans']))
@@ -245,7 +254,7 @@ with (patch.object(sprint_lifecycle, 'time', clock),
 
     def test_actual_report_cli_reads_source_bound_retrieval_operation(self):
         self.enroll()
-        result, packet = self.query()
+        result, packet = self.delivered_query()
         self.assertEqual(packet['trace_operation_id'], result['trace_operation_id'])
         completed = subprocess.run([sys.executable, str(ROOT / 'scripts/getzilla_report.py'),
             '--trace-operation', result['trace_operation_id'], '--as-of', '2099-01-01T00:00:00Z', '--json'],
@@ -259,7 +268,8 @@ with (patch.object(sprint_lifecycle, 'time', clock),
     def test_real_expired_query_budget_is_recorded_as_timeout_without_synthetic_stages(self):
         self.enroll()
         from getzilla.retrieval.budget import Budget
-        with patch.object(native_local, 'Budget', side_effect=lambda: Budget(seconds=0.000001)):
+        with (patch.object(native_local, 'Budget', side_effect=lambda: Budget(seconds=0.000001)),
+              patch.object(sprint_lifecycle, 'DELIVERY_SECONDS', 1.0)):
             with self.assertRaises(ValueError):
                 self.query()
         rows = load_local(self.root)['events']
@@ -305,7 +315,7 @@ with (patch.object(sprint_lifecycle, 'time', clock),
 
     def test_current_policy_revocation_hides_already_stored_source_metadata(self):
         self.enroll()
-        result, _ = self.query()
+        result, _ = self.delivered_query()
         operation = result['trace_operation_id']
         captured = load_local(self.root)
         self.assertTrue(any(row.get('operation_id') == operation for row in captured['events']))
@@ -396,7 +406,7 @@ with (patch.object(sprint_lifecycle, 'time', clock),
 
     def test_unproved_changed_profile_is_rejected_before_current_policy_selection(self):
         self.enroll()
-        result, _ = self.query()
+        result, _ = self.delivered_query()
         journal = self.root / '.getzilla/runtime/metrics.jsonl'
         rows = [json.loads(line) for line in journal.read_bytes().splitlines()]
         for row in rows:
@@ -416,7 +426,7 @@ with (patch.object(sprint_lifecycle, 'time', clock),
             captured._row('policy', 'policy_observed', decision='allow', reason_code='policy_allowed',
                           read_profile=captured.profile, policy_digest='f' * 64)
         with patch.object(observation._Capture, 'finish', contradictory):
-            result, _ = self.query()
+            result, _ = self.delivered_query()
         hidden = load_local(self.root)
         self.assertFalse(any(row.get('operation_id') == result['trace_operation_id'] for row in hidden['events']))
         self.assertIsNone(hidden['input_digest'])

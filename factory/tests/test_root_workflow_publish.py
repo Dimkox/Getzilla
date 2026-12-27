@@ -155,7 +155,13 @@ class FirstMergeTransactionTests(unittest.TestCase):
 
         from factory.tests.test_github_delivery_merge import MergedEffectTests
         from factory.tests.workflow_fixture import workflow_root
-        from getzilla import workflow_artifacts as artifacts
+        from getzilla import state as native_state, workflow_artifacts as artifacts
+
+        # This controlled legacy route fixture has no outer agent session. The
+        # archived verifier runs under its own session; isolate it before any
+        # source read (not only after constructing the boundary).
+        session_token = native_state._SESSION.set(None)
+        self.addCleanup(native_state._SESSION.reset, session_token)
         from getzilla.workflow_factory_port import NativeWorkflowPort
         from getzilla_factory.models import Actor
         from getzilla_factory.store import PostgresFactoryStore
@@ -294,7 +300,6 @@ class FirstMergeTransactionTests(unittest.TestCase):
             patch.object(self.store, "_record_command", side_effect=record),
             patch.object(self.store, "_intake_transaction", side_effect=intake),
             patch.object(self.store, "_verify_m0_authority", return_value=True),
-            patch("getzilla.state.current_session", return_value=None),
         ]
         for item in self.patches:
             item.start()
