@@ -500,6 +500,27 @@ class NativeWorkflowBoundary(WorkflowBoundary):
                 raise ValueError()
         except (DeliveryError, ValueError, KeyError, TypeError, AttributeError) as exc:
             raise WorkflowRejected('continuation-publication-mismatch') from exc
+        graph_nodes = {node['key']: node for node in current['graph']['tasks']}
+        if set(graph_nodes) != set(old_nodes) or graph_nodes[a]['depends_on']:
+            raise WorkflowRejected('continuation-first-chain-required')
+        successor = next(key for key in old_nodes if key != a)
+        if graph_nodes[successor]['depends_on'] != [graph_nodes[a]['task_id']]:
+            raise WorkflowRejected('continuation-first-chain-required')
+        verify_merge = getattr(self.native_port, 'verify_merge_identity', None)
+        if (not callable(verify_merge) or verify_merge(expectation.subject.base_sha,
+                expectation.subject.head_sha, expectation.merge_sha, expectation.merge_tree) is not True):
+            raise WorkflowRejected('continuation-merge-unverified')
+        subject = expectation.subject
+        proposal_key = canonical_digest({'contract': 'github.delivery.observed/v1',
+                                         'operation_key': subject.operation_key})
+        cursor.execute("""SELECT result FROM factory.command_results
+            WHERE idempotency_key=%s AND action='github.delivery.observed/v1'""", (proposal_key,))
+        proposal = cursor.fetchone()
+        expected = dict(number=expectation.proposal_number, repository_id=subject.repository_id,
+            base_ref=subject.base_ref, base_sha=subject.base_sha, head_ref=subject.head_ref,
+            head_sha=subject.head_sha, operation_key=subject.operation_key, state='OPEN', draft=True)
+        if not proposal or proposal[0] != dict(state='proposal_observed', observation=expected):
+            raise WorkflowRejected('continuation-proposal-unavailable')
         return record, previous
 
     def _load_native(self, cursor):

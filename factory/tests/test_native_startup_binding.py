@@ -41,6 +41,7 @@ class NativeStartupBindingTests(NativeInstallCase):
             "FACTORY_DATABASE_URL": "postgresql://factory_runtime@localhost/factory_lab",
             "FACTORY_ACTORS_FILE": str(self.root / "actors.json"), "FACTORY_WORKER_ID": "writer-01",
             "FACTORY_WORKER_REPOSITORY": "owner/repository", "FACTORY_WORKER_RECOVERY_ACTOR": "reconcile-01",
+            "FACTORY_WORKFLOW_REPOSITORY": "owner/repository",
             "FACTORY_WORKER_PROFILE_FILE": str(self.profile), "FACTORY_WORKER_WORKFLOW_ROOT": str(self.root),
             "FACTORY_WORKER_TOKEN_FILE": str(token),
             "FACTORY_WORKFLOW_ROOT_TASK": "00000000-0000-0000-0000-000000000001"}
@@ -78,6 +79,17 @@ class NativeStartupBindingTests(NativeInstallCase):
     def test_the_exact_staged_client_and_profile_pass_the_startup_binding(self):
         self.install()
         self.refused(LATER)
+
+    def test_native_worker_refuses_different_repository_before_actor_lookup(self):
+        self.install()
+        for repository in ("Dimkox/Getzilla", None):
+            with self.subTest(repository=repository):
+                if repository is None:
+                    self.environment.pop("FACTORY_WORKFLOW_REPOSITORY")
+                else:
+                    self.environment["FACTORY_WORKFLOW_REPOSITORY"] = repository
+                self.refused("native_worker_repository_mismatch",
+                             actors=lambda _: self.fail("actor lookup preceded repository validation"))
 
     def test_changed_staged_bytes_stop_the_worker_at_startup(self):
         self.install()

@@ -2,6 +2,7 @@ name: Getzilla macOS
 
 on:
   pull_request:
+    branches-ignore: [l5/linux-only-20261225]
   push:
     branches: [main]
     tags: ["v*"]
