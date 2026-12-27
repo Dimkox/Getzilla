@@ -14,6 +14,7 @@ from .packet_scope import configured_base_ref, configured_issue
 from .github_transport import read_public
 
 STATE = Path("/var/lib/getzilla-intake-sync")
+NATIVE_HANDOFF_STATE = Path("/var/lib/getzilla-native-handoff-sync-linux-only-20261225")
 URL = "https://github.com/Dimkox/Getzilla.git"
 _CONFIG = ('[core]\n\trepositoryformatversion = 0\n\tfilemode = true\n\tbare = false\n'
            '[remote "origin"]\n\turl = ' + URL + '\n').encode()
@@ -134,15 +135,26 @@ def prepare(state, base, *, base_ref="main"):
         stage.rename(root)
 
 
-def main():
+def main(*, native_handoffs=False):
     stage = "state_rejected"
     try:
-        base_ref = configured_base_ref()
-        configured_issue(base_ref)
-        state = state_for(base_ref)
+        if native_handoffs:
+            # This isolated clone is only read by the native continuation operator.
+            # It never enables packet intake or shares its installed-release selector.
+            if any(os.environ.get(key) is not None for key in (
+                    "FACTORY_PACKET_BASE", "FACTORY_PACKET_BASE_REF", "FACTORY_LINUX_ONLY_ISSUE")):
+                raise ValueError("packet scope not allowed for native handoffs")
+            base_ref = LINUX_ONLY_BRANCH
+            state = NATIVE_HANDOFF_STATE
+            allowed_directories = (str(state),)
+        else:
+            base_ref = configured_base_ref()
+            configured_issue(base_ref)
+            state = state_for(base_ref)
+            dual = str(STATE) + ":" + str(state_for(LINUX_ONLY_BRANCH))
+            allowed_directories = (str(state), dual)
         directories = os.environ.get("STATE_DIRECTORY")
-        dual = str(STATE) + ":" + str(state_for(LINUX_ONLY_BRANCH))
-        if os.geteuid() != sync_uid() or directories not in (str(state), dual):
+        if os.geteuid() != sync_uid() or directories not in allowed_directories:
             raise ValueError("unexpected state directory")
         stage = "state_invalid"
         check_state(state)
@@ -150,15 +162,20 @@ def main():
         try:
             stage = "busy"
             fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            stage = "release_mismatch"
-            release = Path(sys.prefix).resolve().parent
-            sha = (release / "RELEASE_SHA").read_text(encoding="ascii").strip()
-            if release.name != sha:
-                raise ValueError("release differs from its stamp")
-            stage = "main_changed"
-            if branch_sha(read_public("/repos/Dimkox/Getzilla/git/ref/heads/" + base_ref),
-                          base_ref=base_ref) != sha:
-                raise ValueError("release differs from public main")
+            if native_handoffs:
+                stage = "main_changed"
+                sha = branch_sha(read_public("/repos/Dimkox/Getzilla/git/ref/heads/" + base_ref),
+                                 base_ref=base_ref)
+            else:
+                stage = "release_mismatch"
+                release = Path(sys.prefix).resolve().parent
+                sha = (release / "RELEASE_SHA").read_text(encoding="ascii").strip()
+                if release.name != sha:
+                    raise ValueError("release differs from its stamp")
+                stage = "main_changed"
+                if branch_sha(read_public("/repos/Dimkox/Getzilla/git/ref/heads/" + base_ref),
+                              base_ref=base_ref) != sha:
+                    raise ValueError("release differs from public main")
             stage = "clone_unavailable"
             if base_ref == "main":
                 prepare(state, sha)
@@ -174,4 +191,6 @@ def main():
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    if sys.argv[1:] not in ([], ["--native-handoffs"]):
+        sys.exit(2)
+    sys.exit(main(native_handoffs=bool(sys.argv[1:])))

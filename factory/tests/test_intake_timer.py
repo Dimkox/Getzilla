@@ -651,6 +651,29 @@ class IntakeTimerTests(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     packet_scope.configured_issue("main")
 
+    def test_native_handoff_sync_advances_exact_protected_tip_without_packet_release(self):
+        from getzilla_factory import intake_clone
+        from getzilla_factory.github_intake_context import LINUX_ONLY_BRANCH
+        state=self.root / "native-handoff-sync"
+        state.mkdir()
+        base="c"*40
+        payload=json.dumps({"ref":"refs/heads/"+LINUX_ONLY_BRANCH,
+                            "object":{"type":"commit","sha":base}}).encode()
+        with (patch.dict(os.environ,STATE_DIRECTORY=str(state),clear=True),
+              patch.object(sys,"prefix",str(self.root / "obsolete-release" / "venv")),
+              patch.object(intake_clone,"NATIVE_HANDOFF_STATE",state,create=True),
+              patch.object(intake_clone,"sync_uid",return_value=os.geteuid()),
+              patch.object(intake_clone,"check_state"),
+              patch.object(intake_clone,"read_public",return_value=payload),
+              patch.object(intake_clone,"configured_issue") as packet,
+              patch.object(intake_clone,"prepare") as refresh):
+            self.assertEqual(intake_clone.main(native_handoffs=True),0)
+            refresh.assert_called_once_with(state,base,base_ref=LINUX_ONLY_BRANCH)
+            packet.assert_not_called()
+            with patch.dict(os.environ,FACTORY_LINUX_ONLY_ISSUE="857"):
+                self.assertEqual(intake_clone.main(native_handoffs=True),2)
+            refresh.assert_called_once()
+
     def test_linux_sync_requires_exact_selected_state_and_ref(self):
         from getzilla_factory import intake_clone
         from getzilla_factory.github_intake_context import LINUX_ONLY_BRANCH

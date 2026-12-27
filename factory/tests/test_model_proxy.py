@@ -333,6 +333,14 @@ class ProxyServeTests(TemporaryRoot):
         self.addCleanup(thread.join, 5)
         return stop
 
+    def test_local_socket_alias_cannot_enable_generic_remote_proxy(self):
+        from getzilla_factory import model_proxy
+        alias = self.root / "alias"
+        alias.symlink_to(self.directory,target_is_directory=True)
+        with mock_patch.object(model_proxy,"LOCAL_MODEL_PROXY",self.socket_path):
+            with self.assertRaises(ModelProxyError):
+                self.proxy(socket_path=alias / "model.sock",upstream="https://example.test/v1")
+
     def test_local_socket_refuses_remote_upstream_and_generic_mode(self):
         from getzilla_factory import model_proxy
         with mock_patch.object(model_proxy, "LOCAL_MODEL_PROXY", self.socket_path, create=True):

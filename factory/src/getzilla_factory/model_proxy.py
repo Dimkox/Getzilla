@@ -300,7 +300,7 @@ class ModelProxy:
                  max_response_bytes: int = DEFAULT_MAX_RESPONSE_BYTES,
                  client_host: str | None = None, attribution: str | None = None,
                  local_model: bool = False):
-        self.socket_path = Path(socket_path)
+        self.socket_path = Path(socket_path).resolve(strict=False)
         if max_request_body_bytes < 1 or max_response_bytes < 1:
             raise ModelProxyError("model_proxy_limit_invalid")
         self._max_request_body_bytes = max_request_body_bytes
@@ -321,7 +321,7 @@ class ModelProxy:
                 or parts.query or parts.fragment):
             raise ModelProxyError("model_proxy_upstream_invalid")
         # A local-profile socket must never be repurposed as a public egress.
-        if bool(local_model) != (self.socket_path == LOCAL_MODEL_PROXY):
+        if bool(local_model) != (self.socket_path == LOCAL_MODEL_PROXY.resolve(strict=False)):
             raise ModelProxyError("model_proxy_local_socket_mismatch")
         if local_model and (parts.scheme != "http" or parts.hostname != "127.0.0.1"
                             or parts.path.rstrip("/") != "/v1" or attribution is not None
@@ -354,6 +354,9 @@ class ModelProxy:
         One request at a time keeps the spend of the model observable: a second caller of the same
         proxy waits instead of calling beside the first.
         """
+        if self.socket_path.resolve(strict=False) != self.socket_path or (
+                self._local_model != (self.socket_path == LOCAL_MODEL_PROXY.resolve(strict=False))):
+            raise ModelProxyError("model_proxy_local_socket_mismatch")
         self._remove_stale_socket()
         with contextlib.suppress(OSError):
             self.socket_path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)

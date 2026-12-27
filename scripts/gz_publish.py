@@ -484,8 +484,8 @@ class NativeOwnerGateTransport:
         import fcntl
         from scripts.getzilla_factory_intake import read_git, read_linux, trusted
         from getzilla_factory.github_intake_context import RepositoryIntakeContextSource
-        from getzilla_factory.intake_clone import state_for,sync_uid
-        state=state_for(api.LINUX_ONLY_BRANCH)
+        from getzilla_factory.intake_clone import NATIVE_HANDOFF_STATE,sync_uid
+        state=NATIVE_HANDOFF_STATE
         owner=sync_uid()
         info=state.lstat()
         require(state.resolve()==state and owner!=os.geteuid() and stat.S_ISDIR(info.st_mode)
