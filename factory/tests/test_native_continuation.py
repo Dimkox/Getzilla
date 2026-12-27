@@ -15,7 +15,8 @@ from getzilla_factory.native_continuation import NativeContinuation
 from getzilla_factory.workflow import NativeWorkflowBoundary, WorkflowRejected
 
 
-class NativeContinuationTests(TestCase):
+class _NativeContinuationFixture:
+    """Shared setup without inheriting or exporting any concrete test cases."""
     def setUp(self):
         temp=TemporaryDirectory()
         self.addCleanup(temp.cleanup)
@@ -54,6 +55,8 @@ class NativeContinuationTests(TestCase):
         self.consumer=NativeContinuation(self.service,self.actor,self.transport,self.source,self.root_id,'owner',self.grant,
                                          recheck_grant=self.recheck)
 
+
+class NativeContinuationTests(_NativeContinuationFixture, TestCase):
     def first_snapshot(self):
         nodes={'a':{'key':'a','depends_on':[]},'b':{'key':'b','depends_on':['a']}}
         return {'context':{'head_sha':self.subject.base_sha},'permission':'allow',

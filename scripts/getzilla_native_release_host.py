@@ -4,6 +4,8 @@ import os
 from pathlib import Path
 import re
 import stat
+import sys
+sys.dont_write_bytecode = True
 from uuid import UUID
 
 from getzilla_factory.github_delivery import DeliveryError

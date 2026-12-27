@@ -1,11 +1,10 @@
 from unittest import TestCase
-from unittest.mock import Mock,patch
-from factory.tests.test_native_continuation import NativeContinuationTests
+from unittest.mock import patch
+from factory.tests import test_native_continuation
 from getzilla_factory.native_terminal import NativeTerminal
-from getzilla_factory.github_delivery import DeliveryError
 
 
-class NativeTerminalTests(NativeContinuationTests):
+class NativeTerminalTests(test_native_continuation._NativeContinuationFixture, TestCase):
     def setUp(self):
         super().setUp()
         self.terminal=NativeTerminal(self.service,self.actor,self.transport,self.root_id,'owner',self.grant,self.recheck)

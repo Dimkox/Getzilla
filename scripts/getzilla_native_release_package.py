@@ -16,6 +16,7 @@ import signal
 import stat
 import subprocess
 import sys
+sys.dont_write_bytecode = True
 from tempfile import TemporaryDirectory
 
 # The host entry point is installed trusted code, including when -I is used
