@@ -103,6 +103,9 @@ def main(argv: list[str] | None = None, *, worker_process=None, native_product=N
     report = sub.add_parser("product-report", help="read the product's task and attempt projection")
     report.add_argument("task_id")
     report.add_argument("--mission-attempts", action="store_true")
+    report.add_argument("--attempt-details", action="store_true", help="include observed root attempt details")
+    report.add_argument("--phase-timing", action="store_true", help="include root lifecycle and recovery timing")
+    report.add_argument("--provider-usage", action="store_true", help="include observed mission provider usage")
     cancel = sub.add_parser("cancel")
     cancel.add_argument("task_id")
     cancel.add_argument("reason")
@@ -258,8 +261,11 @@ def main(argv: list[str] | None = None, *, worker_process=None, native_product=N
                 params["cursor"] = args.cursor
             response = client.get(f"/v1/tasks/{args.task_id}/events", headers=headers, params=params)
         elif args.command == "product-report":
-            response = client.get(f"/v1/tasks/{args.task_id}/product-report", headers=headers,
-                                  params={"mission_attempts": args.mission_attempts})
+            params = {"mission_attempts": args.mission_attempts}
+            for option in ("attempt_details", "phase_timing", "provider_usage"):
+                if getattr(args, option):
+                    params[option] = True
+            response = client.get(f"/v1/tasks/{args.task_id}/product-report", headers=headers, params=params)
         elif args.command == "cancel":
             response = client.post(f"/v1/tasks/{args.task_id}/cancel", headers=headers, json={"reason": args.reason})
         elif args.command == "claim":

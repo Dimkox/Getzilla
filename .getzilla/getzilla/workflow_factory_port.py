@@ -44,6 +44,12 @@ class NativeWorkflowPort:
                 os.close(descriptor)
                 artifacts.fsx.close_dir(directory)
 
+    def read_product_intake(self):
+        """Read the current owner-bound intake cut; never publish or authorize it."""
+        from .intake_publication import read_intake_cut
+
+        return read_intake_cut(self.root, include_product_sources=True)
+
     def read(self, product_root, digest):
         from . import workflow_artifacts as artifacts
         from .spec import canonical_spec_digest

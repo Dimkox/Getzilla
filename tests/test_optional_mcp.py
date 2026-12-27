@@ -413,7 +413,7 @@ class NativeTests(unittest.TestCase):
                 self.assertEqual(len(owners),2,'both server A launches must be active')
                 healthy = self.runtime.call(server_id='b', tool='fixture_read', arguments={},
                                             intent_key='branch-b', hard_timeout_seconds=10)
-                self.assertEqual(healthy['reply'].status,'success')
+                self.assertEqual(healthy['reply'].status,'success', healthy['reply'].reason)
                 local_job = supervised_execution.start(self.root,tool_id='local-true',intent_key='local-check',
                                                        hard_timeout_seconds=10)
                 local_result = supervised_execution.observe(self.root,local_job['execution_id'],wait_seconds=10)
@@ -431,28 +431,44 @@ class NativeTests(unittest.TestCase):
 
     @unittest.skipUnless(sys.platform=='linux' and Path('/usr/bin/bwrap').exists(),'Linux namespace profile required')
     def test_T22_actual_scope_saturation_has_two_owned_attempts_and_no_wait_queue(self):
-        from getzilla import execution,execution_store
+        from concurrent.futures import ThreadPoolExecutor
+        from getzilla import execution,execution_store,supervised_execution
         self.activate()
-        values=[]
-        def call(index):
-            values.append(self.runtime.call(tool='fixture_read',arguments={'mode':'hang'},intent_key='saturated-'+str(index),hard_timeout_seconds=2))
-        threads=[threading.Thread(target=call,args=(index,)) for index in range(2)]
-        for thread in threads:
-            thread.start()
-            self.addCleanup(lambda thread=thread:thread.join(5))
-        end=time.monotonic()+1.5
-        while time.monotonic()<end:
-            if len(execution_store.load_registry(self.root)['records'])==2:
-                break
-            time.sleep(.01)
-        with self.assertRaisesRegex(execution.ExecutionError,'resource_busy'):
-            self.runtime.call(tool='fixture_read',arguments={},intent_key='third',hard_timeout_seconds=2)
-        for thread in threads:
-            thread.join(5)
-            self.assertFalse(thread.is_alive())
-        self.assertEqual(len(execution_store.load_registry(self.root)['records']),2)
-        self.assertEqual(len(values),2)
-        self.assertTrue(all(value['execution']['cleanup_status']=='confirmed' for value in values))
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            attempts = [pool.submit(self.runtime.call, tool='fixture_read', arguments={'mode':'hang'},
+                                    intent_key='saturated-'+str(index), hard_timeout_seconds=45)
+                        for index in range(2)]
+            owners = []
+            try:
+                end = time.monotonic() + 10
+                while time.monotonic() < end:
+                    records = execution_store.load_registry(self.root)['records']
+                    owners = [key for key, row in records.items()
+                              if row['execution_status']=='running'
+                              and (row.get('launch') or {}).get('phase')=='released']
+                    if len(owners) == 2:
+                        break
+                    self.assertFalse(any(attempt.done() for attempt in attempts),
+                                     'scope attempts must remain active until overlap')
+                    time.sleep(.02)
+                self.assertEqual(len(owners), 2, 'both real owned launches must be active')
+                with self.assertRaisesRegex(execution.ExecutionError,'resource_busy'):
+                    self.runtime.call(tool='fixture_read',arguments={},intent_key='third',hard_timeout_seconds=2)
+                records = execution_store.load_registry(self.root)['records']
+                self.assertEqual(len(records), 2)
+                self.assertEqual([records[key]['execution_status'] for key in owners], ['running','running'])
+            finally:
+                # The test owns this isolated root. Explicit cancellation prevents
+                # scheduler delays from converting a saturation check into expiry.
+                records = execution_store.load_registry(self.root)['records']
+                for key, row in records.items():
+                    if row['execution_status'] in ('running', 'cancel_requested'):
+                        supervised_execution.cancel(self.root, key)
+            values = [attempt.result(timeout=10) for attempt in attempts]
+            self.assertEqual(len(execution_store.load_registry(self.root)['records']), 2)
+            self.assertEqual(len(values), 2)
+            self.assertTrue(all(value['execution']['execution_status']=='cancelled' for value in values))
+            self.assertTrue(all(value['execution']['cleanup_status']=='confirmed' for value in values))
 
     @unittest.skipUnless(sys.platform=='linux' and Path('/usr/bin/bwrap').exists(),'Linux namespace profile required')
     def test_actual_managed_call_uses_canonical_registry_and_replay(self):

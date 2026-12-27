@@ -126,6 +126,53 @@ def build_root_workflow_intakes(root, root_id, plan, authority, *, now):
     return result
 
 
+def build_rebound_workflow_intake(previous, root_id, *, node, handoffs, remaining_seconds,
+                                    operation_key, now):
+    """Replace an unspent node only with fresh exact-head intake handoffs.
+
+    The caller must lock and prove that the historical task has never had a run.
+    The existing intake authority is independently checked by the store.
+    """
+    if (not isinstance(previous, TaskIntakeV1) or previous.source_type != 'api'
+            or (node['repository_id'], node['route_id'], node['change_id'], node['source_type'],
+                node['source_id'], node['spec_digest'], tuple(node['acceptance_ids'])) != (
+                previous.repository_id, previous.route_id, previous.change_id, previous.source_type,
+                previous.source_id, previous.spec_digest, previous.acceptance_ids)
+            or node['source_id'] != NativeWorkflowBoundary.source_id(previous.change_id, node['node_key'], root_id)
+            or node['exact_head_sha'] == previous.governance.exact_head_sha
+            or node['source_digest'] == previous.source_digest
+            or not isinstance(handoffs, dict) or set(handoffs) != {'architecture', 'governance', 'm0_authority'}
+            or not isinstance(handoffs['m0_authority'], dict) or set(handoffs['m0_authority']) != OBSERVED_AUTHORITY
+            or type(remaining_seconds) is not int or remaining_seconds <= 0):
+        raise WorkflowRejected('continuation-intake-mismatch')
+    template = previous.to_dict()
+    template.pop('intent_digest')
+    template.pop('idempotency_key')
+    limits = dict(template['limits'], wall_seconds=min(previous.limits.wall_seconds, remaining_seconds))
+    request = canonical_digest({'action': 'workflow.rebind/v1', 'root': root_id,
+                                'operation': operation_key, 'node': node['node_key']})
+    rebound = TaskIntakeV1.from_dict(dict(dict(template, **handoffs), request_id=str(uuid5(NAMESPACE_URL, request)),
+        source_digest=node['source_digest'], exact_base_sha=node['exact_head_sha'], limits=limits), now=now)
+    head = node['exact_head_sha']
+    if (rebound.architecture.exact_base_sha != head or rebound.architecture.exact_head_sha != head
+            or rebound.m0_authority.exact_head_sha != head
+            or rebound.architecture.architecture_digest != previous.architecture.architecture_digest
+            or rebound.governance.governance_digest != previous.governance.governance_digest):
+        raise WorkflowRejected('continuation-intake-mismatch')
+    return rebound
+
+
+def root_workflow_continuation_key(root_id):
+    """First exact integration only; the original publication is never overwritten."""
+    return canonical_digest({'action': 'workflow.continue/v1', 'root_task_id': root_id})
+
+
+def predecessor_workflow_inputs(current, old_head):
+    """Reconstruct only the authority of an otherwise unchanged published graph."""
+    authority = dict(current['authority'], head_sha=old_head)
+    return dict(current, head=old_head, authority=authority, authority_digest=canonical_digest(authority))
+
+
 @dataclass(frozen=True)
 class WorkflowCandidate:
     node_key: str

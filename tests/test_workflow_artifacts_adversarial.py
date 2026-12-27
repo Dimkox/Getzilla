@@ -890,5 +890,124 @@ class SerializedCasTests(unittest.TestCase):
                 ARTIFACTS.cas_write(root, "change", "task-graph.json", ARTIFACTS.canonical_json(value), "0" * 64)
 
 
+class WorkflowContinuationScopeTests(unittest.TestCase):
+    def setUp(self):
+        from getzilla import workflow_artifacts
+        self.artifacts = workflow_artifacts
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.root = Path(temporary.name)
+        self.tasks = [
+            dict(key=key, title="Task " + key, depends_on=deps,
+                 covers=["AC-001", "INV-001", "FORBID-001"], files=files,
+                 interfaces=["example"], red=["python3", "-m", "unittest"],
+                 green=["python3", "-m", "unittest"], status="pending")
+            for key, deps, files in (
+                ("a", [], ["a.py", "a-new.py", "a-deleted.py"]), ("b", ["a"], ["b.py"]),
+                ("c", [], ["c.py"]))
+        ]
+        self.doc = ".specify/specs/tasks.md"
+        _bundle(self.root, self.tasks)
+        self.route = dict(route_id="route", session_id="worker-01", write_agent="writer",
+                          review_agents=["reviewer"], required_evidence=["verification"])
+        runtime = self.root / ".getzilla/runtime"
+        (runtime / "active-route.json").write_text(json.dumps(self.route))
+        (runtime / "active-change.json").write_text(json.dumps(
+            dict(change_id="change", path=".getzilla/runtime/changes/change")))
+        self.git("init", "--initial-branch=main")
+        for path in ["a.py", "a-deleted.py", "b.py", "c.py"]:
+            (self.root / path).write_text("# original " + path + "\n")
+        self.git("add", self.doc, "a.py", "a-deleted.py", "b.py", "c.py")
+        self.git("commit", "-m", "original")
+        self.previous = self.capture()
+
+    def task_text(self):
+        return "".join("<!-- AGB-TASK " + json.dumps(task) + " -->\n" for task in self.tasks)
+
+    def git(self, *args):
+        return subprocess.check_output(
+            ["git", "-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid", *args],
+            cwd=self.root, stderr=subprocess.STDOUT, text=True).strip()
+
+    def capture(self):
+        paths = self.artifacts.workflow_paths(self.root, "change")
+        bundle = self.artifacts.load_source_manifest(self.root, paths["manifest"])
+        graph = self.artifacts.compile_task_graph(self.root, "change", bundle, self.route)
+        from getzilla.spec import canonical_spec_digest
+        from getzilla.util import git_head
+
+        native = self.artifacts._load_native_spec(self.root, "change")
+        head = git_head(self.root)
+        authority = dict(route=self.route, spec_digest=canonical_spec_digest(native), head_sha=head)
+        authority_digest = self.digest(authority)
+        report = self.artifacts.converge(self.root, "change", bundle, graph, self.route,
+                                    current_fingerprint=authority_digest,
+                                    receipt_errors=["Factory semantic acceptance is required per node"])
+        self.assertEqual(report["status"], "pass")
+        return dict(route=self.route, change="change", native=native, graph=graph, head=head,
+                    authority=authority, authority_digest=authority_digest, report=report, bundle=bundle)
+
+    @staticmethod
+    def digest(value):
+        return hashlib.sha256(json.dumps(value, sort_keys=True, separators=(",", ":"),
+                                         ensure_ascii=False).encode()).hexdigest()
+
+    def compare(self):
+        return self.artifacts.continuation_scope(self.root, self.previous, self.capture(), digest=self.digest)
+
+    def test_real_git_rename_and_delete_only_affect_their_dependency_closure(self):
+        self.git("mv", "a.py", "a-new.py")
+        self.git("rm", "a-deleted.py")
+        self.git("commit", "-m", "integration candidate")
+        scope = self.compare()
+        self.assertEqual(scope["changed_paths"], ["a-deleted.py", "a-new.py", "a.py"])
+        self.assertEqual(scope["required_rechecks"], ["a", "b"])
+        self.assertEqual(scope["preservation_candidates"], ["c"])
+        self.assertEqual(scope["previous_head_sha"], self.previous["head"])
+        self.assertEqual(scope["current_head_sha"], self.git("rev-parse", "HEAD"))
+        self.assertNotIn("accepted", scope)
+
+    def test_unmapped_git_change_requires_all_rechecks(self):
+        (self.root / "shared.py").write_text("value = 1\n")
+        self.git("add", "shared.py")
+        self.git("commit", "-m", "unknown shared dependency")
+        scope = self.compare()
+        self.assertEqual(scope["required_rechecks"], ["a", "b", "c"])
+        self.assertEqual(scope["preservation_candidates"], [])
+
+    def test_divergent_head_cannot_be_a_continuation(self):
+        base = self.previous["head"]
+        (self.root / "a.py").write_text("value = 1\n")
+        self.git("add", "a.py")
+        self.git("commit", "-m", "first history")
+        self.previous = self.capture()
+        self.git("checkout", "--detach", base)
+        (self.root / "a.py").write_text("value = 2\n")
+        self.git("add", "a.py")
+        self.git("commit", "-m", "divergent history")
+        with self.assertRaisesRegex(self.artifacts.WorkflowArtifactError, "history-unavailable"):
+            self.compare()
+
+    def test_changed_original_obligation_is_not_silently_superseded(self):
+        spec = self.artifacts.workflow_paths(self.root, "change")["base"].parent / "change-spec.yaml"
+        source = json.loads(spec.read_text())
+        source["acceptance_criteria"][0]["statement"] = "different obligation"
+        spec.write_text(json.dumps(source))
+        (self.root / "a.py").write_text("value = 1\n")
+        self.git("add", "a.py")
+        self.git("commit", "-m", "amended candidate")
+        with self.assertRaisesRegex(self.artifacts.WorkflowArtifactError, "original-obligation"):
+            self.compare()
+
+    def test_changed_source_document_is_not_a_proof_of_unaffected_scope(self):
+        self.tasks[0]["interfaces"] = ["new interface"]
+        (self.root / self.doc).write_text(self.task_text())
+        self.git("add", self.doc)
+        self.git("commit", "-m", "source amendment")
+        scope = self.compare()
+        self.assertEqual(scope["required_rechecks"], ["a", "b", "c"])
+        self.assertEqual(scope["preservation_candidates"], [])
+
+
 if __name__ == "__main__":
     unittest.main()

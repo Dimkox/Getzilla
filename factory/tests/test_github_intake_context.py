@@ -121,6 +121,116 @@ class RepositoryIntakeContextSourceTests(unittest.TestCase):
         self.assertEqual(RepositoryIntakeContextSource(self.root, owner_uid=self.owner, fetch=fetch, trusted=trusted).verified_base('Dimkox/Getzilla'), self.base)
         self.assertEqual(seen, [HEADS_URL])
 
+    def test_linux_branch_context_rejects_main_even_at_same_sha(self):
+        branch = "l5/linux-only-20261225"
+        raw = json.dumps({"ref": "refs/heads/" + branch,
+                          "object": {"sha": self.base, "type": "commit"}}).encode()
+        fetch = Mock(return_value=raw)
+        source = RepositoryIntakeContextSource(self.root, owner_uid=self.owner, fetch=fetch,
+                                               trusted=trusted, base_ref=branch)
+        self.assertEqual(source.verified_base("Dimkox/Getzilla"), self.base)
+        fetch.assert_called_once_with(HEADS_URL.removesuffix("main") + branch)
+        fetch.return_value = answer(self.base)
+        with self.assertRaises(IssueRejected):
+            source.verified_base("Dimkox/Getzilla")
+        with self.assertRaises(ValueError):
+            RepositoryIntakeContextSource(self.root, owner_uid=self.owner, fetch=fetch,
+                                          trusted=trusted, base_ref="untrusted")
+
+    def test_linux_branch_context_identity_is_distinct_from_main_at_same_sha(self):
+        branch = module.LINUX_ONLY_BRANCH
+        raw = json.dumps({"ref": "refs/heads/" + branch,
+                          "object": {"sha": self.base, "type": "commit"}}).encode()
+        source = RepositoryIntakeContextSource(self.root, owner_uid=self.owner, fetch=Mock(return_value=raw),
+                                               trusted=trusted, base_ref=branch)
+        for projection in (self.projection, replace(self.projection, owner_label=(1, "2026-12-10T00:00:00Z"))):
+            with self.subTest(owner_label=projection.owner_label):
+                main = self.source.build_context(projection, self.base)
+                linux = source.build_context(projection, self.base)
+                self.assertEqual(source.build_context(projection, self.base), linux)
+                self.assertEqual(main.architecture, linux.architecture)
+                self.assertEqual(main.governance, linux.governance)
+                self.assertEqual(main.policy_digest, linux.policy_digest)
+                self.assertEqual(main.limits, linux.limits)
+                self.assertEqual(main.route_id, "github-" + projection.source_digest[:12])
+                self.assertEqual(main.change_id, f"issue-{projection.number}-{projection.source_digest[:8]}")
+                legacy = dict(planning=PLANNING_MARKER, exact_base_sha=self.base,
+                              source_digest=projection.source_digest, plan=asdict(projection.plan))
+                if projection.owner_label is not None:
+                    legacy.update(packet_version=2, owner_label=projection.owner_label)
+                self.assertEqual(main.spec_digest, module.canonical_digest(legacy))
+                self.assertNotEqual(main.route_id, linux.route_id)
+                self.assertNotEqual(main.change_id, linux.change_id)
+                self.assertNotEqual(main.spec_digest, linux.spec_digest)
+
+    def test_linux_source_cannot_enter_legacy_main_admission(self):
+        branch = module.LINUX_ONLY_BRANCH
+        fetch = Mock()
+        source = RepositoryIntakeContextSource(self.root, owner_uid=self.owner, fetch=fetch, trusted=trusted,
+                                               base_ref=branch)
+        actor = Actor("claw-operator", "operator", frozenset({"task:submit"}), frozenset({"Dimkox/Getzilla"}))
+        with self.assertRaisesRegex(ValueError, "branch-aware admission"):
+            configure(lambda: actor, source)
+        fetch.assert_not_called()
+
+    @unittest.skipUnless(sys.platform == "linux", "systemd intake")
+    def test_linux_branch_clone_reads_only_exact_branch(self):
+        from getzilla_factory import intake_clone as clone
+        from pathlib import Path
+        from tempfile import TemporaryDirectory
+        branch = "l5/linux-only-20261225"
+        git(self.root, "branch", branch, self.base)
+        self.addCleanup(os.umask, os.umask(0o022))
+        with TemporaryDirectory() as folder, patch.object(os, "geteuid", return_value=self.owner):
+            state = Path(folder)
+            calls = []
+            def offline(root, *args):
+                calls.append(args)
+                if "fetch" in args:
+                    self.assertIn("refs/heads/" + branch + ":refs/remotes/origin/" + branch, args)
+                    args = tuple(str(self.root) if arg == clone.URL else arg for arg in args)
+                return git(root, *args)
+            with patch.object(clone, "_git", offline):
+                clone.prepare(state, self.base, base_ref=branch)
+                self.assertEqual((state / "clone" / ".git/HEAD").read_text().strip(), self.base)
+                with self.assertRaises(ValueError):
+                    clone.prepare(state, "0" * 40, base_ref=branch)
+                with self.assertRaises(ValueError):
+                    clone.prepare(state, self.base, base_ref="untrusted")
+
+    @unittest.skipUnless(sys.platform == "linux", "systemd intake")
+    def test_linux_branch_fetch_sandbox_allows_only_fixed_refspec(self):
+        from getzilla_factory import intake_clone as clone
+        branch = "l5/linux-only-20261225"
+        args = clone._FETCH[:-1] + ("refs/heads/" + branch + ":refs/remotes/origin/" + branch,)
+        with patch.object(subprocess, "run") as run:
+            run.return_value.stdout = b""
+            with self.assertRaises(ValueError):
+                clone._git(self.root, *(args[:-1] + ("refs/heads/untrusted:refs/remotes/origin/untrusted",)))
+            run.assert_not_called()
+            clone._git(self.root, *args)
+            command, = run.call_args.args
+            self.assertIn("--clearenv", command)
+            self.assertIn("--disable-userns", command)
+            self.assertIn("credential.helper=", command)
+            self.assertIn("http.followRedirects=false", command)
+            self.assertEqual(run.call_args.kwargs["env"], {})
+
+    def test_linux_branch_reader_accepts_only_fixed_public_ref(self):
+        from getzilla_factory import github_reader as reader
+        path = "/repos/Dimkox/Getzilla/git/ref/heads/l5/linux-only-20261225"
+        with patch.object(reader, "HTTPSConnection") as connection:
+            client = connection.return_value
+            client.getresponse.return_value.status = 404
+            metadata, data = reader.read_response(path)
+            self.assertEqual((metadata["status"], data), (404, b""))
+            client.request.assert_called_once()
+            self.assertEqual(client.request.call_args.args[:2], ("GET", path))
+            for bad in (path + "/other", path.replace("Dimkox", "Other"), path + "?x=1"):
+                with self.assertRaises(ValueError):
+                    reader.read_response(bad)
+            self.assertEqual(connection.call_count, 1)
+
     @unittest.skipUnless(sys.platform == "linux", "systemd intake")
     def test_even_readonly_clone_must_not_belong_to_worker(self):
         with patch.object(os, "geteuid", return_value=self.owner), patch.object(os, "statvfs") as vfs:
@@ -485,6 +595,58 @@ class RepositoryIntakeContextSourceTests(unittest.TestCase):
                                               clock=Mock()).build_context(self.projection, self.base)
         self.assertEqual((later.route_id, later.change_id, later.spec_digest),
                          (first.route_id, first.change_id, first.spec_digest))
+
+    def test_native_handoffs_reuse_exact_main_proofs_without_issue_projection(self):
+        fetch = Mock(return_value=answer(self.base))
+        build = Mock(return_value=trusted())
+        source = RepositoryIntakeContextSource(self.root, owner_uid=self.owner, fetch=fetch, trusted=build)
+        architecture, governance = source.build_native_handoffs(self.base)
+        self.assertEqual(fetch.call_args_list, [unittest.mock.call(HEADS_URL)] * 2)
+        build.assert_called_once()
+        expected = self.source.build_context(self.projection, self.base)
+        self.assertEqual((architecture, governance), (expected.architecture, expected.governance))
+
+    def test_native_handoffs_refuse_unverified_or_advanced_main(self):
+        for responses in ([answer('a' * 40)], [answer(self.base), answer('a' * 40)]):
+            with self.subTest(responses=len(responses)):
+                build = Mock(return_value=trusted())
+                source = RepositoryIntakeContextSource(
+                    self.root, owner_uid=self.owner, fetch=Mock(side_effect=responses), trusted=build)
+                with self.assertRaises(IssueRejected):
+                    source.build_native_handoffs(self.base)
+                self.assertEqual(build.call_count, len(responses) - 1)
+        fetch = Mock()
+        build = Mock()
+        source = RepositoryIntakeContextSource(self.root, owner_uid=self.owner, fetch=fetch, trusted=build)
+        with self.assertRaises(IssueRejected):
+            source.build_native_handoffs('invalid')
+        fetch.assert_not_called()
+        build.assert_not_called()
+
+    def test_native_handoffs_refuse_changed_or_writable_checkout(self):
+        def changed(snapshot, **options):
+            (self.root / 'README.md').write_text('modified')
+            return handoff(snapshot, **options)
+
+        source = RepositoryIntakeContextSource(
+            self.root, owner_uid=self.owner, fetch=lambda url: answer(self.base),
+            trusted=lambda: (evidence, changed, Mock()))
+        with self.assertRaisesRegex(IssueRejected, 'trusted checkout is not clean'):
+            source.build_native_handoffs(self.base)
+        git(self.root, 'checkout', '--', 'README.md')
+        (self.root / 'README.md').chmod(0o666)
+        with self.assertRaisesRegex(IssueRejected, 'must not be writable'):
+            self.source.build_native_handoffs(self.base)
+
+    def test_native_handoffs_refuse_mismatched_governance(self):
+        def other(snapshot, **options):
+            return replace(handoff(snapshot, **options), architecture_digest='9' * 64)
+
+        source = RepositoryIntakeContextSource(
+            self.root, owner_uid=self.owner, fetch=lambda url: answer(self.base),
+            trusted=lambda: (evidence, other, Mock()))
+        with self.assertRaisesRegex(IssueRejected, 'governance handoff does not match'):
+            source.build_native_handoffs(self.base)
 
     def test_a_projection_of_another_repository_is_refused_before_the_clone_is_read(self):
         outside = '^issue projection or exact base is outside the trusted intake$'

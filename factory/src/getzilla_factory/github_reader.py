@@ -7,6 +7,7 @@ from contextlib import closing
 from http.client import HTTPSConnection
 
 _MAIN = "/repos/Dimkox/Getzilla/git/ref/heads/main"
+_LINUX = "/repos/Dimkox/Getzilla/git/ref/heads/l5/linux-only-20261225"
 _ISSUE = r"/repos/dimkox/getzilla/issues"
 _PAGE = r"per_page=100&page=(?:[1-9]|10)"
 _ALLOWED = re.compile(
@@ -23,9 +24,9 @@ def numeric_header(value, maximum=9_999_999_999):
 
 
 def read_response(path: str):
-    if path != _MAIN and not _ALLOWED.fullmatch(path):
+    if path not in (_MAIN, _LINUX) and not _ALLOWED.fullmatch(path):
         raise ValueError("unexpected GitHub resource")
-    limit = 65536 if path == _MAIN else 16 * 1024 * 1024
+    limit = 65536 if path in (_MAIN, _LINUX) else 16 * 1024 * 1024
     with closing(HTTPSConnection("api.github.com", timeout=10)) as client:
         client.request("GET", path, headers={"Accept": "application/vnd.github+json",
                                            "Accept-Encoding": "identity", "User-Agent": "Getzilla-Factory"})
