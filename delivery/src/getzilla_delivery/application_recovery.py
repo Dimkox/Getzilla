@@ -1,0 +1,200 @@
+"""Bounded SQLite evidence for the first application target; never restores a live DB file."""
+import ctypes
+import errno
+import hashlib
+import os
+import sqlite3
+import stat
+import tempfile
+import time
+from pathlib import Path
+
+from .landing_publication_contracts import (
+    PublicationError,
+    canonical,
+    digest,
+    member_path,
+    require_digest,
+)
+
+_MAX_BYTES = 64 * 1024 * 1024
+
+
+class SQLiteApplicationGuard:
+    """Independent read-only evidence and durable backup of a single operator-selected SQLite DB."""
+
+    def __init__(self, database='state.db'):
+        if len(member_path(database)) != 1 or not database.endswith('.db'):
+            raise PublicationError('application_database_profile')
+        self.database = database
+        self.profile_digest = digest('application-sqlite-guard', {'database': database})
+
+    @staticmethod
+    def _checked(path):
+        info = path.lstat()
+        if (path.resolve(strict=True) != path or not stat.S_ISREG(info.st_mode)
+                or info.st_uid != os.geteuid() or info.st_nlink != 1 or info.st_mode & 0o022
+                or not 0 < info.st_size <= _MAX_BYTES):
+            raise PublicationError('application_database_custody')
+        return info.st_dev, info.st_ino
+
+    @classmethod
+    def _connect(cls, path):
+        cls._checked(path)
+        connection = sqlite3.connect(path.as_uri() + '?mode=ro', uri=True, timeout=5)
+        connection.execute('PRAGMA trusted_schema=OFF')
+        connection.execute('PRAGMA query_only=ON')
+        return connection
+
+    @classmethod
+    def _observe(cls, path):
+        identity = cls._checked(path)
+        connection = cls._connect(path)
+        try:
+            connection.execute('BEGIN')
+            pages = connection.execute('PRAGMA page_count').fetchone()[0]
+            page_size = connection.execute('PRAGMA page_size').fetchone()[0]
+            if pages * page_size > _MAX_BYTES:
+                raise PublicationError('application_database_limit')
+            schema = connection.execute("SELECT type,name,tbl_name,sql FROM sqlite_schema WHERE name NOT LIKE 'sqlite_%' ORDER BY type,name").fetchall()
+            if (len(schema) > 1024 or any(row[0] == 'table' and 'VIRTUAL TABLE' in (row[3] or '').upper() for row in schema)):
+                raise PublicationError('application_database_schema')
+            schema_digest = hashlib.sha256(canonical({'schema': schema, 'user_version': connection.execute('PRAGMA user_version').fetchone()[0]})).hexdigest()
+            output = hashlib.sha256()
+            total = 0
+            for line in connection.iterdump():
+                raw = line.encode('utf-8') + b'\n'
+                total += len(raw)
+                if total > _MAX_BYTES:
+                    raise PublicationError('application_database_limit')
+                output.update(raw)
+            if cls._checked(path) != identity:
+                raise PublicationError('application_database_replaced')
+            return {'schema_digest': schema_digest, 'data_digest': output.hexdigest()}
+        except sqlite3.Error as exc:
+            raise PublicationError('application_database_observation') from exc
+        finally:
+            connection.close()
+
+    def observe(self, root):
+        return self._observe(Path(root) / 'data' / self.database)
+
+    def _backup_path(self, root, operation_key):
+        parent = Path(root) / 'state' / 'recovery-backups'
+        parent.mkdir(mode=0o700, exist_ok=True)
+        info = parent.lstat()
+        if (not stat.S_ISDIR(info.st_mode) or info.st_uid != os.geteuid()
+                or stat.S_IMODE(info.st_mode) != 0o700 or parent.resolve() != parent):
+            raise PublicationError('application_backup_custody')
+        # Legacy names were written in place and cannot prove completion.
+        return parent / (digest('application-backup-key', {'request': operation_key, 'profile': self.profile_digest})+'.v2.sqlite')
+
+    @staticmethod
+    def _promote(source, destination):
+        # Linux renameat2(RENAME_NOREPLACE) is one atomic, non-clobbering
+        # publish. Hard-link promotion would leave nlink=2 after a crash.
+        try:
+            rename = ctypes.CDLL(None, use_errno=True).renameat2
+        except AttributeError as exc:
+            raise PublicationError('application_backup_atomicity_unavailable') from exc
+        rename.argtypes = [ctypes.c_int, ctypes.c_char_p, ctypes.c_int, ctypes.c_char_p, ctypes.c_uint]
+        rename.restype = ctypes.c_int
+        if rename(-100, os.fsencode(source), -100, os.fsencode(destination), 1) != 0:
+            error = ctypes.get_errno()
+            if error == errno.EEXIST:
+                return False
+            raise OSError(error, os.strerror(error))
+        return True
+
+    @staticmethod
+    def _sync_directory(path):
+        fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        try:
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+
+    def capture(self, root, operation_key):
+        source = Path(root) / 'data' / self.database
+        destination = self._backup_path(root, operation_key)
+        if os.path.lexists(destination):
+            # A crash after promotion but before the directory sync must not
+            # return a durable receipt until the directory is synced on retry.
+            result = self._evidence(destination)
+            self._sync_directory(destination.parent)
+            return result
+        with tempfile.TemporaryDirectory(prefix='.backup-', dir=destination.parent) as stage:
+            staged = Path(stage) / 'backup.sqlite'
+            fd = os.open(staged, os.O_CREAT | os.O_EXCL | os.O_WRONLY | os.O_NOFOLLOW, 0o600)
+            os.close(fd)
+            original = self._connect(source)
+            try:
+                copy = sqlite3.connect(staged)
+                try:
+                    deadline = time.monotonic() + 15
+
+                    def progress(*_):
+                        if time.monotonic() >= deadline:
+                            raise PublicationError('application_backup_timeout')
+
+                    original.backup(copy, pages=128, progress=progress, sleep=0.01)
+                    if copy.execute('PRAGMA journal_mode=DELETE').fetchone() != ('delete',):
+                        raise PublicationError('application_backup_integrity')
+                finally:
+                    copy.close()
+            finally:
+                original.close()
+            staged.chmod(0o400)
+            expected = self._evidence(staged)
+            fd = os.open(staged, os.O_RDONLY | os.O_NOFOLLOW)
+            try:
+                os.fsync(fd)
+            finally:
+                os.close(fd)
+            self._sync_directory(staged.parent)
+            self._promote(staged, destination)
+            self._sync_directory(destination.parent)
+            actual = self._evidence(destination)
+            if actual != expected:
+                raise PublicationError('application_backup_conflict')
+            return actual
+
+    def _evidence(self, destination):
+        identity = self._checked(destination)
+        before = destination.lstat()
+        if (stat.S_IMODE(before.st_mode) != 0o400
+                or (before.st_dev, before.st_ino) != identity):
+            raise PublicationError('application_backup_custody')
+        connection = self._connect(destination)
+        try:
+            if (connection.execute('PRAGMA journal_mode').fetchone() != ('delete',)
+                    or connection.execute('PRAGMA integrity_check').fetchall() != [('ok',)]):
+                raise PublicationError('application_backup_integrity')
+        except sqlite3.Error as exc:
+            raise PublicationError('application_backup_integrity') from exc
+        finally:
+            connection.close()
+        result = self._observe(destination)
+        def stamp(info):
+            return info.st_dev, info.st_ino, info.st_size, info.st_ctime_ns, info.st_mode, info.st_nlink
+
+        fd = os.open(destination, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        with os.fdopen(fd, 'rb') as stream:
+            if stamp(os.fstat(stream.fileno())) != stamp(before):
+                raise PublicationError('application_database_replaced')
+            raw = stream.read(_MAX_BYTES + 1)
+            if (len(raw) != before.st_size or stamp(os.fstat(stream.fileno())) != stamp(before)
+                    or stamp(destination.lstat()) != stamp(before)):
+                raise PublicationError('application_database_replaced')
+        result['backup_digest'] = hashlib.sha256(raw).hexdigest()
+        return result
+
+    def verify_backup(self, root, operation_key, expected):
+        if not isinstance(expected, dict) or set(expected) != {'schema_digest', 'data_digest', 'backup_digest'}:
+            return False
+        for value in expected.values():
+            require_digest(value)
+        try:
+            return self._evidence(self._backup_path(root, operation_key)) == expected
+        except FileNotFoundError:
+            return False
