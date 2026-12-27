@@ -97,6 +97,60 @@ class IntakeTimerTests(unittest.TestCase):
             self.install()
         self.assertFalse(self.ledger.exists())
 
+    def test_linux_ledger_never_replaces_main_or_recreates_missing_state(self):
+        from factory.runtime import intake_units
+        self.install()
+        original = self.ledger.read_bytes()
+        main_inode = self.ledger.stat().st_ino
+        selector = self.units / "getzilla-packet.conf"
+        self.assertEqual(intake_units.selected_ref(self.units), "main")
+        main = ("FACTORY_WORKER_PROFILE_FILE=/etc/getzilla-factory/worker-profile-packet-v2.json\n"
+                "FACTORY_WORKER_REPOSITORY=Dimkox/Getzilla\nFACTORY_PACKET_BASE=" + "a" * 40 + "\n")
+        selector.write_text(main + "FACTORY_PACKET_BASE_REF=main\n")
+        selector.chmod(0o644)
+        self.assertEqual(intake_units.selected_ref(self.units), "main")
+        selector.write_text("FACTORY_PACKET_BASE_REF=main\n")
+        self.assertEqual(intake_units.selected_ref(self.units), "main")
+        dropin = self.units / "getzilla-factory-worker.service.d/99-packet-worker.conf"
+        dropin.parent.mkdir()
+        dropin.touch()
+        with self.assertRaises(ValueError):
+            intake_units.selected_ref(self.units)
+        selector.unlink()
+        with self.assertRaises(ValueError):
+            intake_units.selected_ref(self.units)
+        dropin.unlink()
+        dropin.parent.rmdir()
+        branch = main + "FACTORY_PACKET_BASE_REF=l5/linux-only-20261225\n"
+        selector.write_text(branch + "FACTORY_LINUX_ONLY_ISSUE=321\n")
+        selector.chmod(0o644)
+        self.assertEqual(intake_units.selected_ref(self.units), intake_units.LINUX_BASE_REF)
+        for value in (branch, branch + "FACTORY_LINUX_ONLY_ISSUE=0\n", branch + "FACTORY_LINUX_ONLY_ISSUE=01\n",
+                      branch + "FACTORY_LINUX_ONLY_ISSUE=9223372036854775808\n",
+                      main + "FACTORY_PACKET_BASE_REF=other/branch\n",
+                      "FACTORY_PACKET_BASE_REF=main\nFACTORY_LINUX_ONLY_ISSUE=321\n"):
+            selector.write_text(value)
+            with self.assertRaises(ValueError):
+                intake_units.selected_ref(self.units)
+        with self.assertRaises((ValueError, FileNotFoundError)):
+            intake_units.prepare_linux_ledger(self.state, provision=False)
+        linux = self.state / "admission-linux-only-20261225.sqlite"
+        self.assertFalse(linux.exists())
+        intake_units.prepare_linux_ledger(self.state, provision=True)
+        linux_inode = linux.stat().st_ino
+        intake_units.prepare_linux_ledger(self.state, provision=True)
+        intake_units.prepare_linux_ledger(self.state, provision=False)
+        self.assertEqual(linux.stat().st_ino, linux_inode)
+        self.assertEqual(linux.stat().st_mode & 0o777, 0o600)
+        self.assertEqual(self.ledger.stat().st_ino, main_inode)
+        self.assertEqual(self.ledger.read_bytes(), original)
+        linux.unlink()
+        for provision in (False, True):
+            with self.assertRaises((ValueError, FileNotFoundError)):
+                intake_units.prepare_linux_ledger(self.state, provision=provision)
+            self.assertFalse(linux.exists())
+        self.assertEqual(self.ledger.read_bytes(), original)
+
     def test_failed_reload_removes_only_new_units(self):
         self.install()
         timer = self.units / "getzilla-factory-intake.timer"
@@ -138,7 +192,20 @@ class IntakeTimerTests(unittest.TestCase):
         self.assertIn("StateDirectory=getzilla-intake-sync", fetch.read_text())
         self.assertIn("StateDirectoryMode=0755", fetch.read_text())
         self.assertIn("RefuseManualStart=yes", fetch.read_text())
-        self.assertNotIn("EnvironmentFile=", fetch.read_text())
+        self.assertIn("EnvironmentFile=/etc/systemd/system/getzilla-packet.conf", fetch.read_text())
+        self.assertNotIn("factory.env", fetch.read_text())
+        self.assertIn("StateDirectory=getzilla-intake-sync getzilla-intake-sync-linux-only-20261225", fetch.read_text())
+        self.assertIn("ReadOnlyPaths=/var/lib/getzilla-intake-sync /var/lib/getzilla-intake-sync-linux-only-20261225", service.read_text())
+        self.assertNotIn("Environment=FACTORY_INTAKE_LEDGER=", service.read_text())
+        runtime = Path(__file__).resolve().parents[1] / "runtime"
+        for name, state in (("getzilla-factory-publish-select", "getzilla-factory-publish-select-linux-only"),
+                            ("getzilla-factory-publish-export", "getzilla-factory-publish-linux-only"),
+                            ("gz-publish", None)):
+            unit = (runtime / (name + ".service.in")).read_text()
+            self.assertIn("EnvironmentFile=/etc/systemd/system/getzilla-packet.conf", unit)
+            if state:
+                self.assertIn(state, unit)
+        self.assertNotIn("factory.env", (runtime / "getzilla-factory-publish-export.service.in").read_text())
         self.assertIn("-IB -m getzilla_factory.intake_clone", fetch.read_text())
         self.assertIn("Requires=" + fetch.name, service.read_text())
         self.assertIn("After=" + fetch.name, service.read_text())
@@ -403,6 +470,7 @@ class IntakeTimerTests(unittest.TestCase):
         release = self.root / ("a" * 40)
         with (patch.object(os, "geteuid", return_value=0),
               patch.object(intake_units.pwd, "getpwnam", return_value=Mock(pw_uid=994)),
+              patch.object(intake_units, "selected_ref", return_value="main") as selected,
               patch.object(intake_units.subprocess, "Popen") as start,
               patch.object(intake_units.subprocess, "run") as query):
             def launch(argv, *, stdin, **kwargs):
@@ -415,6 +483,12 @@ class IntakeTimerTests(unittest.TestCase):
                 return start.return_value
 
             start.side_effect = launch
+            selected.return_value = intake_units.LINUX_BASE_REF
+            with self.assertRaises(ValueError):
+                intake_units.retry_packet(release)
+            start.assert_not_called()
+            query.assert_not_called()
+            selected.return_value = "main"
             start.return_value.__enter__.return_value.wait.return_value = 0
             message = b"unlocked"
             with self.assertRaises(ValueError):
@@ -547,6 +621,67 @@ class IntakeTimerTests(unittest.TestCase):
             refresh.assert_called_once_with(self.root, base)
             refresh.side_effect = OSError("offline")
             self.assertEqual(self.sync_refused(), dict(refused, stage="clone_unavailable"))
+
+    def test_explicit_profile_cannot_use_another_admission_ledger(self):
+        from getzilla_factory import packet_scope
+        from getzilla_factory.github_intake_context import LINUX_ONLY_BRANCH
+
+        with patch.object(packet_scope, "LEDGER", self.ledger), patch.dict(os.environ, {}, clear=True):
+            linux = packet_scope.ledger_for(LINUX_ONLY_BRANCH)
+            self.assertEqual(runner.selected_ledger("main", scheduled=True), self.ledger)
+            with patch.dict(os.environ, FACTORY_INTAKE_LEDGER=str(self.legacy)):
+                self.assertEqual(runner.selected_ledger("main", scheduled=True), self.legacy)
+                with patch.dict(os.environ, FACTORY_PACKET_BASE_REF="main"), self.assertRaises(ValueError):
+                    runner.selected_ledger("main", scheduled=True)
+            with patch.dict(os.environ, FACTORY_PACKET_BASE_REF=LINUX_ONLY_BRANCH):
+                self.assertEqual(runner.selected_ledger(LINUX_ONLY_BRANCH, scheduled=True), linux)
+                with patch.dict(os.environ, FACTORY_INTAKE_LEDGER=str(self.ledger)), self.assertRaises(ValueError):
+                    runner.selected_ledger(LINUX_ONLY_BRANCH, scheduled=True)
+            with patch.dict(os.environ, FACTORY_INTAKE_LEDGER=str(linux)), self.assertRaises(ValueError):
+                runner.selected_ledger("main", scheduled=True)
+            self.assertIsNone(packet_scope.configured_issue("main"))
+            with self.assertRaises(ValueError):
+                packet_scope.configured_issue(LINUX_ONLY_BRANCH)
+            for raw in ("", "0", "0857", "-1", "1.0", "857 ", "9223372036854775808", "٨٥٧"):
+                with self.subTest(raw=raw), patch.dict(os.environ, FACTORY_LINUX_ONLY_ISSUE=raw):
+                    with self.assertRaises(ValueError):
+                        packet_scope.configured_issue(LINUX_ONLY_BRANCH)
+            with patch.dict(os.environ, FACTORY_LINUX_ONLY_ISSUE="857"):
+                self.assertEqual(packet_scope.configured_issue(LINUX_ONLY_BRANCH), 857)
+                with self.assertRaises(ValueError):
+                    packet_scope.configured_issue("main")
+
+    def test_linux_sync_requires_exact_selected_state_and_ref(self):
+        from getzilla_factory import intake_clone
+        from getzilla_factory.github_intake_context import LINUX_ONLY_BRANCH
+
+        base = "b" * 40
+        release = self.root / base
+        release.mkdir()
+        (release / "RELEASE_SHA").write_text(base)
+        main = self.root / "getzilla-intake-sync"
+        main.mkdir()
+        with patch.object(intake_clone, "STATE", main):
+            linux = intake_clone.state_for(LINUX_ONLY_BRANCH)
+            linux.mkdir()
+            dual = str(main) + ":" + str(linux)
+            with (patch.dict(os.environ, FACTORY_PACKET_BASE_REF=LINUX_ONLY_BRANCH, FACTORY_LINUX_ONLY_ISSUE="857",
+                             STATE_DIRECTORY=dual, clear=True),
+                  patch.object(sys, "prefix", str(release / "venv")),
+                  patch.object(intake_clone, "sync_uid", return_value=os.geteuid()),
+                  patch.object(intake_clone, "check_state") as check,
+                  patch.object(intake_clone, "read_public", return_value=json.dumps(
+                      {"ref": "refs/heads/" + LINUX_ONLY_BRANCH,
+                       "object": {"type": "commit", "sha": base}}).encode()) as read,
+                  patch.object(intake_clone, "prepare") as refresh):
+                with patch.dict(os.environ, STATE_DIRECTORY=str(main)):
+                    self.assertEqual(self.sync_refused()["stage"], "state_rejected")
+                with patch.dict(os.environ, STATE_DIRECTORY=dual + ":/unexpected"):
+                    self.assertEqual(self.sync_refused()["stage"], "state_rejected")
+                self.assertEqual(intake_clone.main(), 0)
+                check.assert_called_once_with(linux)
+                read.assert_called_once_with("/repos/Dimkox/Getzilla/git/ref/heads/" + LINUX_ONLY_BRANCH)
+                refresh.assert_called_once_with(linux, base, base_ref=LINUX_ONLY_BRANCH)
 
     def test_only_read_only_checkout_for_current_release_can_run(self):
         self.install()
@@ -738,6 +873,15 @@ class IntakeTimerTests(unittest.TestCase):
             worker.run_worker_foreground(process)
             expected = "STATUS=Factory packet v2 " + "a" * 40 + " " + "b" * 32
             self.assertEqual(receiver.recv(512), expected.encode())
+            from getzilla_factory.github_intake_context import LINUX_ONLY_BRANCH
+            with patch.dict(os.environ, FACTORY_PACKET_BASE_REF=LINUX_ONLY_BRANCH, FACTORY_LINUX_ONLY_ISSUE="857"):
+                with self.assertRaises(worker.WorkerCompositionError):
+                    worker.run_worker_foreground(process)
+                process.worker.service.store.workflow_boundary = packet_scope.PacketBoundary(
+                    lambda _: None, base_ref=LINUX_ONLY_BRANCH, issue_number=857)
+                worker.run_worker_foreground(process)
+                self.assertEqual(receiver.recv(512), (expected + " " + LINUX_ONLY_BRANCH + " issue=857").encode())
+
 
     def test_guard_rechecks_worker_and_registered_exception(self):
         self.enterContext(patch.dict(os.environ, FACTORY_PACKET_BASE="a" * 40))

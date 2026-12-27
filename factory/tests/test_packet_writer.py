@@ -738,6 +738,24 @@ else:
                 "scripts/getzilla-factory-notes.py")
         self.assertEqual(packet_scope.checks(replace(plan, files=(*plan.files, *safe))), packet_scope.checks(plan))
 
+    def test_linux_packet_scope_is_separate_at_identical_sha(self):
+        from getzilla_factory import packet_scope
+        from getzilla_factory.github_intake_context import LINUX_ONLY_BRANCH
+        from getzilla_factory.github_intake import GitHubIssuePoller
+
+        main = self._intake()
+        linux = packet_scope.expected(main["exact_base_sha"], self.issue, base_ref=LINUX_ONLY_BRANCH)
+        self.assertEqual(main, packet_scope.expected(main["exact_base_sha"], self.issue))
+        for key in ("source_id", "route_id", "change_id", "spec_digest"):
+            self.assertNotEqual(main[key], linux[key])
+        self.assertEqual(linux["source_id"], "dimkox/getzilla/refs/heads/l5/linux-only-20261225/issues/857")
+        self.assertNotEqual(packet_scope.ledger_for("main"), packet_scope.ledger_for(LINUX_ONLY_BRANCH))
+        with self.assertRaises(ValueError):
+            packet_scope.ledger_for("arbitrary")
+        with self.assertRaises(ValueError):
+            GitHubIssuePoller("Dimkox/Getzilla", admission_state=packet_scope.ledger_for("main"),
+                              transport=None, packet_only=True, base_ref=LINUX_ONLY_BRANCH)
+
     def test_only_a_verified_packet_can_bind_the_installed_template(self):
         from dataclasses import replace
         from contextlib import nullcontext

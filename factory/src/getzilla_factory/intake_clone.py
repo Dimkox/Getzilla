@@ -9,7 +9,8 @@ import sys
 import tempfile
 
 from .contracts import HEX40
-from .github_intake_context import main_sha
+from .github_intake_context import branch_sha, checked_base_ref, LINUX_ONLY_BRANCH
+from .packet_scope import configured_base_ref, configured_issue
 from .github_transport import read_public
 
 STATE = Path("/var/lib/getzilla-intake-sync")
@@ -19,6 +20,10 @@ _CONFIG = ('[core]\n\trepositoryformatversion = 0\n\tfilemode = true\n\tbare = f
 # The stage that refused the checkout. stderr gets one code of this closed list and never data.
 CHECKOUT_STAGES = frozenset({"state_rejected", "state_invalid", "busy", "release_mismatch", "main_changed",
                              "clone_unavailable"})
+
+
+def state_for(base_ref):
+    return STATE if checked_base_ref(base_ref) == "main" else STATE.with_name("getzilla-intake-sync-linux-only-20261225")
 
 
 def sync_uid():
@@ -47,7 +52,7 @@ def _git(root, *args):
     # Only the explicit fetch has a network namespace shared with the host.
     network = []
     if args[0] == "fetch":
-        if args != _FETCH:
+        if args not in (_FETCH, _LINUX_FETCH):
             raise ValueError("unexpected GitHub fetch")
         network = ["--share-net", "--ro-bind", "/etc/resolv.conf", "/etc/resolv.conf",
                    "--ro-bind", "/etc/ssl/certs/ca-certificates.crt", "/etc/ssl/certs/ca-certificates.crt"]
@@ -93,12 +98,16 @@ def _validate(root):
 
 _FETCH = ("fetch", "--no-auto-maintenance", "--no-tags", "--no-recurse-submodules",
           "--no-write-fetch-head", URL, "refs/heads/main:refs/remotes/origin/main")
+_LINUX_FETCH = _FETCH[:-1] + (f"refs/heads/{LINUX_ONLY_BRANCH}:refs/remotes/origin/{LINUX_ONLY_BRANCH}",)
 
 
-def _update(root, base):
+def _update(root, base, *, base_ref="main"):
+    checked_base_ref(base_ref)
     _validate(root)
-    _git(root, *_FETCH)
-    if _git(root, "rev-parse", "--verify", "refs/remotes/origin/main^{commit}") != base:
+    remote_ref = "refs/remotes/origin/" + base_ref
+    fetch = _FETCH if base_ref == "main" else _LINUX_FETCH
+    _git(root, *fetch)
+    if _git(root, "rev-parse", "--verify", remote_ref + "^{commit}") != base:
         raise ValueError("public main changed")
     _git(root, "checkout", "--detach", "--no-recurse-submodules", base)
     _validate(root)
@@ -107,12 +116,13 @@ def _update(root, base):
         raise ValueError("unclean intake checkout")
 
 
-def prepare(state, base):
+def prepare(state, base, *, base_ref="main"):
+    checked_base_ref(base_ref)
     if not HEX40.fullmatch(base):
         raise ValueError("invalid main")
     root = state / "clone"
     if os.path.lexists(root):
-        _update(root, base)
+        _update(root, base, base_ref=base_ref)
         return
     with tempfile.TemporaryDirectory(dir=state) as folder:
         stage = Path(folder) / "clone"
@@ -120,18 +130,23 @@ def prepare(state, base):
         _git(stage, "init", "--template=", "-q")
         (stage / ".git/config").write_bytes(_CONFIG)
         (stage / ".git/info").mkdir(exist_ok=True)
-        _update(stage, base)
+        _update(stage, base, base_ref=base_ref)
         stage.rename(root)
 
 
 def main():
     stage = "state_rejected"
     try:
-        if os.geteuid() != sync_uid() or os.environ.get("STATE_DIRECTORY") != str(STATE):
+        base_ref = configured_base_ref()
+        configured_issue(base_ref)
+        state = state_for(base_ref)
+        directories = os.environ.get("STATE_DIRECTORY")
+        dual = str(STATE) + ":" + str(state_for(LINUX_ONLY_BRANCH))
+        if os.geteuid() != sync_uid() or directories not in (str(state), dual):
             raise ValueError("unexpected state directory")
         stage = "state_invalid"
-        check_state(STATE)
-        fd = os.open(STATE, os.O_DIRECTORY | os.O_NOFOLLOW)
+        check_state(state)
+        fd = os.open(state, os.O_DIRECTORY | os.O_NOFOLLOW)
         try:
             stage = "busy"
             fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -141,10 +156,14 @@ def main():
             if release.name != sha:
                 raise ValueError("release differs from its stamp")
             stage = "main_changed"
-            if main_sha(read_public("/repos/Dimkox/Getzilla/git/ref/heads/main")) != sha:
+            if branch_sha(read_public("/repos/Dimkox/Getzilla/git/ref/heads/" + base_ref),
+                          base_ref=base_ref) != sha:
                 raise ValueError("release differs from public main")
             stage = "clone_unavailable"
-            prepare(STATE, sha)
+            if base_ref == "main":
+                prepare(state, sha)
+            else:
+                prepare(state, sha, base_ref=base_ref)
         finally:
             os.close(fd)
     except Exception:
