@@ -232,7 +232,7 @@ def verdicts() -> dict[int, dict]:
     return found
 
 
-def native_codex_review_time(number: int, sha: str) -> datetime | None:
+def native_codex_review_time(number: int, sha: str, *, require_clean=False) -> datetime | None:
     """Independent review from the already installed GitHub Codex App, not user text."""
     # Pin identity by both the authenticated GitHub App and its immutable bot ID.
     candidates = []
@@ -280,6 +280,7 @@ def native_codex_review_time(number: int, sha: str) -> datetime | None:
         if (not isinstance(review, dict) or review.get("commit_sha") != sha
                 or review.get("status") != "completed"
                 or type(review.get("has_any_findings")) is not bool
+                or (require_clean and review.get("has_any_findings") is not False)
                 or review.get("has_unresolved_findings") is not False):
             return None
         # The independent code receipt does not attest optional security review.

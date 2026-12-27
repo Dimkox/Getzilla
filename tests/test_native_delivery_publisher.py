@@ -77,3 +77,55 @@ with patch('getzilla_factory.native_delivery_host.main',side_effect=native):
             rows.append({'id':'103','author':{'accountId':'operator'},'body':body})
             with self.assertRaisesRegex(ValueError,'ambiguous'):
                 gz_publish.NativeReviewTransport().observe(body,'operator')
+
+    def test_native_gate_requires_current_owner_app_review_and_both_checks(self):
+        from datetime import datetime, timezone
+        from dataclasses import replace
+        from unittest.mock import patch
+        import os
+        from factory.tests.test_github_delivery import subject
+        from scripts import gz_publish
+        value=replace(subject(),repository_id='Dimkox/Getzilla',base_ref=gz_publish.api.LINUX_ONLY_BRANCH)
+        owner='actual-owner'
+        pr={'number':42,'state':'open','draft':False,'mergeable':True,'maintainer_can_modify':False,
+            'head':{'ref':value.head_ref,'sha':value.head_sha,'repo':{'full_name':value.repository_id}},
+            'base':{'ref':value.base_ref,'sha':value.base_sha,'repo':{'full_name':value.repository_id}},
+            'body':'<!-- getzilla-delivery:'+value.operation_key+' -->'}
+        ref={'ref':'refs/heads/'+value.base_ref,'object':{'type':'commit','sha':value.base_sha}}
+        review={'sha':value.head_sha,'decision':'одобрено','body':'actual review','created':'2026-01-01T00:00:00+00:00'}
+        gate=gz_publish.NativeOwnerGateTransport()
+        with patch.dict(os.environ,{gz_publish.api.BASE_REF_ENV:value.base_ref,gz_publish.api.OWNER_ACCOUNT_ENV:owner}), \
+                patch.object(gz_publish.api,'jira_get',return_value={'accountId':owner}), \
+                patch.object(gz_publish.api,'gh_api',side_effect=lambda path:pr if '/pulls/' in path else ref), \
+                patch.object(gz_publish.api,'verdicts',return_value={42:review}), \
+                patch.object(gz_publish.api,'native_codex_review_time',return_value=datetime(2026,1,1,tzinfo=timezone.utc)) as app, \
+                patch.object(gz_publish,'native_required_checks_green',return_value=True) as checks, \
+                patch.object(gz_publish.api,'review_threads_resolved',return_value=True), \
+                patch.object(gz_publish.api,'owner_confirmed',return_value=False):
+            self.assertFalse(gate.inspect(value,42,owner)['confirmed'])
+            checks.return_value=False
+            self.assertIsNone(gate.inspect(value,42,owner))
+            checks.return_value=True
+            app.return_value=None
+            self.assertIsNone(gate.inspect(value,42,owner))
+
+    def test_native_check_inventory_requires_correct_app_identity_latest_run_and_sha(self):
+        from unittest.mock import patch
+        from scripts import gz_publish
+        sha='a'*40
+        linux={'id':1,'app':{'id':15368,'slug':'github-actions'},'name':'linux','head_sha':sha,
+               'status':'completed','conclusion':'success'}
+        gg={'id':2,'app':{'id':46505,'slug':'gitguardian'},'name':'GitGuardian Security Checks','head_sha':sha,
+            'status':'completed','conclusion':'success'}
+        rows=[linux,gg]
+        with patch.object(gz_publish.api,'gh_api',side_effect=lambda _: {'total_count':len(rows),'check_runs':rows}):
+            self.assertTrue(gz_publish.native_required_checks_green(sha))
+            rows[1]={**gg,'app':{'id':1,'slug':'gitguardian'}}
+            self.assertFalse(gz_publish.native_required_checks_green(sha))
+            rows[1]=gg
+            rows.append({**linux,'id':3,'conclusion':'failure'})
+            self.assertFalse(gz_publish.native_required_checks_green(sha))
+            rows[2]={**rows[2],'head_sha':'b'*40}
+            self.assertTrue(gz_publish.native_required_checks_green(sha))
+            rows[2]={**linux}
+            self.assertFalse(gz_publish.native_required_checks_green(sha))

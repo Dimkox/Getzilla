@@ -280,6 +280,13 @@ class AutoMergeTest(unittest.TestCase):
                     f"Подтверждаю слияние PR #1 на `{SHA}`.", REVIEWER, "2026-12-10T12:00:10+00:00")]
                 self.assert_refused("условие требует подтверждения владельца")
 
+    def test_native_receipt_requires_clean_app_not_only_resolved_findings(self):
+        self.api.native_reviews=[self.native_review(("code_review","has_any_findings",True))]
+        self.assertIsNotNone(automerge.native_codex_review_time(1,SHA))
+        self.assertIsNone(automerge.native_codex_review_time(1,SHA,require_clean=True))
+        self.api.native_reviews=[self.native_review()]
+        self.assertIsNotNone(automerge.native_codex_review_time(1,SHA,require_clean=True))
+
     def test_same_jira_account_rejected_even_with_clean_native_reviews(self):
         self.api.confirmations = [comment(
             f"Подтверждаю слияние PR #1 на `{SHA}`.", REVIEWER, "2026-12-10T12:01:00+00:00")]

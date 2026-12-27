@@ -4,6 +4,7 @@
 import base64
 from dataclasses import replace
 from datetime import datetime
+from hashlib import sha256
 import json
 import os
 from pathlib import Path
@@ -301,6 +302,106 @@ class NativeReviewTransport:
         Operator(api.LINUX_ONLY_BRANCH).request(text)
 
 
+def native_required_checks_green(sha):
+    wanted={('linux',15368,'github-actions'),('GitGuardian Security Checks',46505,'gitguardian')}
+    latest={}
+    seen=set()
+    total=None
+    count=0
+    for page in range(1,20):
+        data=api.gh_api(GITHUB+f'commits/{sha}/check-runs?filter=all&per_page=100&page={page}')
+        rows=data['check_runs']
+        if type(rows) is not list or len(rows)>100 or type(data['total_count']) is not int:
+            return False
+        if total is None:
+            total=data['total_count']
+        if total!=data['total_count'] or not 0<=total<=1900:
+            return False
+        count+=len(rows)
+        for row in rows:
+            if type(row['id']) is not int or row['id']<=0 or row['id'] in seen:
+                return False
+            seen.add(row['id'])
+            app=row['app']
+            key=(row['name'],app['id'],app['slug'])
+            if key in wanted and row['head_sha']==sha and type(row['id']) is int:
+                if key not in latest or row['id']>latest[key]['id']:
+                    latest[key]=row
+        if len(rows)<100:
+            return count==total and set(latest)==wanted and all(
+                row['status']=='completed' and row['conclusion']=='success' for row in latest.values())
+    return False
+
+
+class NativeOwnerGateTransport:
+    """Independent exact preflight for delegated confirmation; never merges."""
+    def _current(self,subject,number,principal):
+        if (api.JIRA_BASE!=JIRA or subject.repository_id!=REPOSITORY or subject.base_ref!=api.LINUX_ONLY_BRANCH
+                or os.environ.get(api.BASE_REF_ENV)!=api.LINUX_ONLY_BRANCH
+                or api.jira_get('/rest/api/3/myself').get('accountId')!=principal):
+            return False
+        pr=api.gh_api(GITHUB+f'pulls/{number}')
+        tip=api.gh_api(GITHUB+'git/ref/heads/'+subject.base_ref)
+        body=pr.get('body')
+        if (pr.get('number')!=number or pr.get('state')!='open' or pr.get('draft') is not False
+                or pr.get('mergeable') is not True or pr.get('maintainer_can_modify') is not False
+                or pr['head']['ref']!=subject.head_ref or pr['head']['sha']!=subject.head_sha
+                or pr['base']['ref']!=subject.base_ref or pr['base']['sha']!=subject.base_sha
+                or pr['head']['repo']['full_name']!=REPOSITORY or pr['base']['repo']['full_name']!=REPOSITORY
+                or not isinstance(body,str) or re.findall(r'<!-- getzilla-delivery:([0-9a-f]{64}) -->',body)!=[subject.operation_key]
+                or tip.get('ref')!='refs/heads/'+subject.base_ref or tip['object']['type']!='commit'
+                or tip['object']['sha']!=subject.base_sha):
+            return False
+        return native_required_checks_green(subject.head_sha) and api.review_threads_resolved(number,subject.head_sha)
+
+    def app_review(self,subject,number,reviewer):
+        if (os.environ.get(api.REVIEWER_ACCOUNT_ENV)!=reviewer
+                or (reviewer==os.environ.get(api.OWNER_ACCOUNT_ENV) and os.environ.get(api.SHARED_ACCOUNT_ENV)!='1')
+                or not self._current(subject,number,reviewer)):
+            return None
+        app=api.native_codex_review_time(number,subject.head_sha,require_clean=True)
+        if app is None:
+            return None
+        review=api.verdicts().get(number)
+        return {'app_created':app.isoformat(),'formal_exists':bool(review and review['sha']==subject.head_sha)}
+
+    def for_review_receipt(self):
+        return NativeReviewTransport()
+
+    def inspect(self,subject,number,owner):
+        if os.environ.get(api.OWNER_ACCOUNT_ENV)!=owner or not self._current(subject,number,owner):
+            return None
+        review=api.verdicts().get(number)
+        if not review or review['sha']!=subject.head_sha or review['decision']!='одобрено':
+            return None
+        app=api.native_codex_review_time(number,subject.head_sha)
+        if app is None:
+            return None
+        return {'review_digest':sha256(json.dumps(review,sort_keys=True,ensure_ascii=False).encode()).hexdigest(),
+                'review_created':review['created'],'app_created':app.isoformat(),
+                'confirmed':api.owner_confirmed(number,subject.head_sha,review['created'])}
+
+    def for_confirmation(self,after):
+        return NativeOwnerComments(after)
+
+
+class NativeOwnerComments:
+    def __init__(self,after):
+        self.after=after
+
+    def observe(self,text,author):
+        require(api.JIRA_BASE==JIRA,'unexpected Jira origin')
+        matches=[str(row['id']) for row in api.comments(api.JIRA_COMMENT_ISSUE)
+                 if (row.get('author') or {}).get('accountId')==author
+                 and api.flat(row['body']).strip()==text and datetime.fromisoformat(row['created'])>self.after]
+        require(len(matches)<=1,'ambiguous existing owner confirmation')
+        return matches[0] if matches else None
+
+    def request(self,text):
+        require(api.JIRA_BASE==JIRA,'unexpected Jira origin')
+        api.jira_comment(text)
+
+
 def candidate_branch(manifest, base_ref):
     prefix = "factory/" if base_ref == "main" else "factory/linux-only/"
     return f"{prefix}{manifest['issue']}-" + manifest["run_id"][:8]
@@ -476,7 +577,7 @@ def main():
         from getzilla_factory.native_delivery_controller import BoundedGitHubRunner
         from getzilla_factory.native_delivery_host import main as native_main
         return native_main(authority_port=NativeDeliveryAuthority(BoundedGitHubRunner()),
-                           review_transport=NativeReviewTransport())
+                           review_transport=NativeReviewTransport(), owner_gate_transport=NativeOwnerGateTransport())
     if native != "false":
         print("Factory publication failed invalid native profile", file=sys.stderr)
         return 1

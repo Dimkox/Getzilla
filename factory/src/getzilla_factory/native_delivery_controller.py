@@ -71,11 +71,13 @@ class BoundedGitHubRunner:
 
 class NativeDeliveryController:
     """Resume the existing branch/draft/ready journal, then observe exact CI."""
-    def __init__(self, service, transport, ci_observer, journal, *, actor, external_grant, required_checks, review_requester=None, review_external_grant=None):
+    def __init__(self, service, transport, ci_observer, journal, *, actor, external_grant, required_checks, review_requester=None, review_external_grant=None, owner_gate=None, owner_external_grant=None, codex_receipt_grant=None):
         self.service, self.transport, self.ci, self.journal = service, transport, ci_observer, journal
         self.actor, self.external_grant, self.required = actor, external_grant, required_checks
         self.review_requester=review_requester
         self.review_external_grant=review_external_grant
+        self.owner_gate,self.owner_external_grant=owner_gate,owner_external_grant
+        self.codex_receipt_grant=codex_receipt_grant
 
     def advance_verified(self, task_id, workspace_result_digest, subject_digest):
         material = self.service.get_workspace_result(task_id, workspace_result_digest, actor=self.actor)
@@ -139,7 +141,22 @@ class NativeDeliveryController:
             ci = self.ci.observe_ci(subject, ready.proposal_number, self.required)
             if ci.proposal_number != ready.proposal_number:
                 return outcome('conflict', ready.proposal_number)
-            return outcome(evaluate_ci(subject, ci, self.required), ready.proposal_number)
+            state=evaluate_ci(subject,ci,self.required)
+            if state=='gate_required' and self.owner_gate is not None:
+                if self.owner_external_grant is None:
+                    raise DeliveryError('native_owner_gate_authority_required')
+                def owner_grant(value,key):
+                    current=DeliverySubject.from_verified(self.service,execution,value.subject_digest,
+                        base_ref=value.base_ref,actor=self.actor)
+                    return current==subject and value==subject and self.owner_external_grant(value,key) is True
+                def reviewer_grant(value,key):
+                    current=DeliverySubject.from_verified(self.service,execution,value.subject_digest,
+                        base_ref=value.base_ref,actor=self.actor)
+                    return (self.codex_receipt_grant is not None and current==subject and value==subject
+                            and self.codex_receipt_grant(value,key) is True)
+                state=self.owner_gate.advance(subject,ready.proposal_number,authorize=owner_grant,
+                    authorize_review=reviewer_grant)
+            return outcome(state,ready.proposal_number)
         except (DeliveryError, OSError, AttributeError, TypeError):
             return outcome('unknown', ready.proposal_number)
 

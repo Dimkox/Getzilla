@@ -28,7 +28,7 @@ from .store import (PostgresFactoryStore, PostgresSemanticCoordinatorStore,
 PROFILE = Path('/etc/getzilla/native-delivery.json')
 _FIELDS = {'version', 'repository', 'base_ref', 'workflow_root', 'product_root', 'holdout_path',
     'holdout_digest', 'scratch', 'operator_id', 'validator', 'adjudicator_id', 'gh_path', 'gh_sha256',
-    'git_path', 'git_sha256', 'auth_environment', 'policy_id', 'session_id','review_request_author'}
+    'git_path', 'git_sha256', 'auth_environment', 'policy_id', 'session_id','review_request_author','owner_account','reviewer_account','review_mode'}
 _PATHS = ('workflow_root', 'holdout_path', 'scratch', 'gh_path', 'git_path')
 
 
@@ -46,7 +46,9 @@ def parse_profile(raw):
         raise DeliveryError('native_delivery_profile_invalid')
     if (not isinstance(value['product_root'],str) or str(UUID(value['product_root'])) != value['product_root']
             or any(not isinstance(value[k],str) or not re.fullmatch(r'[A-Za-z0-9._:-]{1,128}', value[k])
-                   for k in ('operator_id','adjudicator_id','policy_id','session_id','review_request_author'))):
+                   for k in ('operator_id','adjudicator_id','policy_id','session_id','review_request_author','owner_account','reviewer_account'))):
+        raise DeliveryError('native_delivery_profile_invalid')
+    if value['review_mode'] not in ('native_app','jira_queue'):
         raise DeliveryError('native_delivery_profile_invalid')
     env=value['auth_environment']
     if (type(env) is not dict or 'HOME' not in env or set(env)-{'HOME','GH_CONFIG_DIR','XDG_CONFIG_HOME'}
@@ -98,7 +100,8 @@ def _grant(authority_port, root, policy_id, subject, key):
     return authority_port.grant(root,policy_id,resource,key)
 
 
-def run_host_tick(profile, settings, *, authority_port, review_transport):
+def run_host_tick(profile, settings, *, authority_port, review_transport, owner_gate_transport):
+    from .native_owner_gate import NativeOwnerGate
     from .native_review_request import NativeReviewRequester
     from .server import load_actors, _runtime_readiness
 
@@ -135,20 +138,25 @@ def run_host_tick(profile, settings, *, authority_port, review_transport):
     checks=(CheckRequirement('github-actions','linux'),CheckRequirement('gitguardian','GitGuardian Security Checks'))
     controller=NativeDeliveryController(service,transport,ci,PostgresDeliveryJournal(store,actor),actor=actor,
         external_grant=lambda subject,key:_grant(authority_port,root,profile['policy_id'],subject,key),required_checks=checks,
-        review_requester=NativeReviewRequester(store,actor,review_transport,profile['review_request_author']),
-        review_external_grant=lambda subject,key:authority_port.grant(root,profile['policy_id'],'mcp__jira__native_review_request',key))
+        review_requester=(NativeReviewRequester(store,actor,review_transport,profile['review_request_author'])
+                          if profile['review_mode']=='jira_queue' else None),
+        review_external_grant=lambda subject,key:authority_port.grant(root,profile['policy_id'],'mcp__jira__native_review_request',key),
+        owner_gate=NativeOwnerGate(store,actor,owner_gate_transport,profile['owner_account'],profile['policy_id'],
+            reviewer=profile['reviewer_account'] if profile['review_mode']=='native_app' else None),
+        owner_external_grant=lambda subject,key:authority_port.grant(root,profile['policy_id'],'mcp__jira__native_owner_merge_confirmation',key),
+        codex_receipt_grant=lambda subject,key:authority_port.grant(root,profile['policy_id'],'mcp__jira__native_codex_review_receipt',key))
     return tick_native_candidate(service,controller,Path(profile['holdout_path']),profile['holdout_digest'],
         Path(profile['scratch']),verifier=identity,validator_actor=validator_actor,adjudicator_actor=adjudicator_actor,actor=actor)
 
 
-def main(*,authority_port=None,review_transport=None):
+def main(*,authority_port=None,review_transport=None,owner_gate_transport=None):
     try:
         if os.environ.get('FACTORY_NATIVE_DELIVERY_ENABLED')!='true' or any(os.environ.get(key) for key in
             ('FACTORY_PACKET_BASE','FACTORY_PACKET_BASE_REF','FACTORY_LINUX_ONLY_ISSUE')):
             raise DeliveryError('native_delivery_profile_not_enabled_or_packet_conflict')
-        if authority_port is None or review_transport is None:
+        if authority_port is None or review_transport is None or owner_gate_transport is None:
             raise DeliveryError('native_delivery_authority_port_required')
-        report=run_host_tick(read_profile(),FactorySettings.from_environment(),authority_port=authority_port,review_transport=review_transport)
+        report=run_host_tick(read_profile(),FactorySettings.from_environment(),authority_port=authority_port,review_transport=review_transport,owner_gate_transport=owner_gate_transport)
         print(json.dumps(report,sort_keys=True))
         return 0
     except Exception as exc:
