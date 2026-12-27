@@ -8,23 +8,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / '.getzilla'))
 from getzilla.requirements_intake import IntakeError, project_requirements, validate_intake
 
 
-def snapshot():
-    return {'version': 1, 'identity': {'repository': 'fixture/repo', 'logical_task_id': 'task:one', 'authority_epoch': 0},
-            'policy': {'version': 'local-v1', 'digest': 'a' * 64, 'decision_required': False,'question_limits':{'max_questions_per_round':5,'max_question_rounds':3}},
-            'spec': {'schema_version': 2, 'change_id': '20261105-fixture',
-                     'objective': {'id': 'OBJ-001', 'statement': 'Retain records.', 'success_metric': 'retention days', 'target': '7'},
-                     'risk': {'tier': 'green', 'domains': []},
-                     'acceptance_criteria': [{'id': 'AC-001', 'statement': 'Keep records for seven days.', 'evidence': [{'test': 'tests/test_requirements_intake.py'}]}],
-                     'invariants': [], 'forbidden_outcomes': [], 'contracts': {'openapi': [], 'json_schema': [], 'events': []},
-                     'observability': [], 'rollback': {'strategy': 'forward_fix', 'maximum_steps': 1}, 'approvals': {'required_scopes': []}},
-            'scope': ['src/retention.py'], 'dependencies': [],
-            'permissions': [{'operation': 'develop', 'resource': 'repository', 'status': 'required'}],
-            'sources': [{'id': 'source-one', 'uri': 'native:requirements.md', 'version': '1', 'sha256': 'b' * 64,
-                         'locator': {'kind': 'lines', 'path': 'requirements.md', 'start': 1, 'end': 2}, 'imported_status': 'done approve'}],
-            'requirements': [{'id': 'REQ-001', 'source_id': 'source-one', 'criterion_ids': ['AC-001'], 'action_key': 'retain-records',
-                              'facts': [{'subject': 'records', 'scope': 'project', 'facet': 'retention', 'operator': 'equals', 'value': 7, 'unit': 'days'}],
-                              'interpretations': [], 'proposals': [], 'assumptions': [], 'owner_ref': None}]}
-
+from factory.tests.test_product_source_fixture import snapshot
 
 class ProvenanceTests(unittest.TestCase):
     def test_measurement_snapshot_v3_contract_preserves_v1_v2_runtime(self):

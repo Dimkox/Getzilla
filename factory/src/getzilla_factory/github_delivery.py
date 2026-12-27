@@ -392,12 +392,16 @@ class GitHubDelivery:
             return complete(current, proposal)
         if authority(subject, key) is not True:
             raise DeliveryError("delivery_authority_refused")
+        def reconcile_ready_effect():
+            observed, proposal = observe()
+            return complete(observed, proposal) if observed is not None else result("unknown")
+
         try:
             self.transport.mark_ready(subject, number, key)
         except Exception:
-            pass  # Lost response is not proof of failure; reconcile, never repeat.
-        observed, proposal = observe()
-        return complete(observed, proposal) if observed is not None else result("unknown")
+            # Lost response is not proof of failure; explicitly reconcile, never repeat.
+            return reconcile_ready_effect()
+        return reconcile_ready_effect()
 
 
 class GitHubBranchDelivery:
