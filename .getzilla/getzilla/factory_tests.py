@@ -22,7 +22,6 @@ import uuid
 if not __package__:  # Preserve the source-file entrypoint as well as the archived module.
     sys.path.insert(0, str(Path(__file__).absolute().parents[1]))
 from getzilla import fsx
-from getzilla.component_state import FACTORY_SUPPORT_FILES
 from getzilla.fsx import ReadOnlyBoundRoot, _file_identity
 
 MAX_REPORT_BYTES = 4 * 1024 * 1024
@@ -31,7 +30,22 @@ MAX_TOTAL_INPUT_BYTES = 32 * 1024 * 1024
 MAX_INPUT_ENTRIES = 10000
 MAX_INPUT_DEPTH = 64
 _INPUT_DIRECTORIES = ("factory/tests", "factory/src", "factory/runtime", "factory/contracts")
-_INPUT_FILES = ("factory/pyproject.toml", "factory/uv.lock", *sorted(FACTORY_SUPPORT_FILES))
+_INPUT_FILES = (
+    "factory/pyproject.toml", "factory/uv.lock",
+    "delivery/src/getzilla_delivery/application_recovery.py",
+    "delivery/src/getzilla_delivery/application_target.py",
+    "delivery/src/getzilla_delivery/landing_filesystem.py",
+    "delivery/src/getzilla_delivery/landing_publication.py",
+    "delivery/src/getzilla_delivery/landing_publication_contracts.py",
+    "engineering/contracts/openapi/factory-result-admission.v2.json",
+    "scripts/getzilla_factory_intake.py",
+    "scripts/getzilla_landing_publish.py",
+    "scripts/getzilla_m8.py",
+    "scripts/getzilla_native_release_host.py",
+    "scripts/getzilla_native_release_package.py",
+    "scripts/getzilla_product_acceptance.py",
+    "scripts/package_stack.py",
+)
 _GENERATED_DIRECTORIES = frozenset({"__pycache__", ".pytest_cache", ".mypy_cache", ".ruff_cache"})
 _GENERATED_SUFFIXES = frozenset({".pyc", ".pyo"})
 _DATABASE_BINDINGS = (

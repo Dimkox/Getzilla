@@ -1,5 +1,5 @@
 """One exact terminal integration receipt; no new scheduler or release authority."""
-from .contracts import HEX40,HEX64,canonical_digest
+from .contracts import HEX64,canonical_digest
 from .github_delivery import DeliveryError,DeliverySubject
 from .github_delivery_merge import GhMergeObserver,MergeExpectation,MergedEffectObservation
 from .workflow import NativeWorkflowBoundary,verify_historical_merge_identity
