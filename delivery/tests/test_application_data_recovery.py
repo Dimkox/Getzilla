@@ -37,6 +37,7 @@ class ApplicationDataRecoveryTests(unittest.TestCase):
         release, raw = bundle(2)
         second = self.target.prepare('second', release, raw)
         self.second_artifact = release.artifact_sha256
+        self.second_release,self.second_raw=release,raw
         self.assertIsNotNone(second.backup)
         with sqlite3.connect(self.db) as connection:
             connection.execute('INSERT INTO records(value) VALUES (?)', ('after-backup',))
@@ -52,7 +53,7 @@ class ApplicationDataRecoveryTests(unittest.TestCase):
         self.assertEqual(self.target.previous_activation(failed), self.first)
         self.assertEqual(self.target.observe()['release_id'], self.second_artifact)
         with (patch.object(self.runtime, 'start') as start, patch.object(self.runtime, 'stop'),
-              patch.object(self.runtime, 'observe', return_value=True)):
+              patch.object(self.runtime, 'observe', side_effect=lambda _,desired:desired['release_id']==self.first_artifact)):
             first = self.target.activate_with_recovery(failed, authority=self.grant)
             self.assertEqual(first['state'], 'recovered')
             self.assertEqual(self.target.previous_activation(failed), self.first)
@@ -64,20 +65,32 @@ class ApplicationDataRecoveryTests(unittest.TestCase):
                              [('before',), ('after-backup',)])
 
     def test_ambiguous_prior_activated_receipts_fail_closed(self):
+        from dataclasses import asdict
+
+        from getzilla_delivery.application_target import (
+            ApplicationActivation,
+            ApplicationPublicationStore,
+        )
         from getzilla_delivery.landing_publication_contracts import PublicationError
 
         release, raw = bundle(1)
-        alias = self.target.prepare('same-release-independent-request', release, raw)
-        with patch.object(self.runtime, 'observe', return_value=True):
-            self.assertEqual(self.target.activate(alias.request_digest, authority=self.grant)['phase'], 'activated')
-        failed = self.fail_upgrade()
-        with self.assertRaisesRegex(PublicationError, 'application_prior_ambiguous'):
-            self.target.previous_activation(failed)
-        with patch.object(self.runtime, 'start') as start:
-            with self.assertRaisesRegex(PublicationError, 'application_prior_ambiguous'):
-                self.target.activate_with_recovery(failed, authority=self.grant)
-            start.assert_not_called()
-        self.assertEqual(self.target.observe()['release_id'], self.second_artifact)
+        observed=self.target.observe()
+        # Two unlinked legacy receipts are genuinely ambiguous. A linked alias
+        # is not: new requests explicitly name their previous activation.
+        independent=ApplicationActivation('legacy-independent',self.target.target_digest,asdict(release),
+                                          observed['manifest_digest'],None,None)
+        with self.target._locked():
+            store=ApplicationPublicationStore(self.root/'state')
+            try:
+                store.prepare(independent)
+                store.transition(independent,'prepared','activated',observation={**observed,'process_verified':True},
+                                 reason='already_observed')
+            finally:
+                store.close()
+        release,raw=bundle(2)
+        with self.assertRaisesRegex(PublicationError,'application_prior_ambiguous'):
+            self.target.prepare('second',release,raw)
+        self.assertEqual(self.target.observe()['release_id'],self.first_artifact)
 
     def test_invalid_prior_observation_and_absent_baseline_fail_closed(self):
         from getzilla_delivery.landing_publication_contracts import PublicationError, canonical
@@ -94,10 +107,11 @@ class ApplicationDataRecoveryTests(unittest.TestCase):
     def test_prior_inventory_is_bounded_and_missing_receipt_never_recovers(self):
         from getzilla_delivery.landing_publication_contracts import PublicationError
 
-        failed = self.fail_upgrade()
-        with (patch('getzilla_delivery.application_target._MAX_PRIOR_RECORDS', 1),
+        release,raw=bundle(2)
+        with (patch('getzilla_delivery.application_target._MAX_PRIOR_RECORDS', 0),
               self.assertRaisesRegex(PublicationError, 'application_prior_inventory_limit')):
-            self.target.previous_activation(failed)
+            self.target.prepare('inventory-limited',release,raw)
+        failed = self.fail_upgrade()
         with sqlite3.connect(self.root / 'state/publication.sqlite3') as connection:
             connection.execute('DELETE FROM publication_intents WHERE request_digest=?', (self.first,))
         self.assertIsNone(self.target.previous_activation(failed))
@@ -109,7 +123,7 @@ class ApplicationDataRecoveryTests(unittest.TestCase):
     def test_code_rollback_preserves_database_writes_after_backup(self):
         failed = self.fail_upgrade()
         with (patch.object(self.runtime, 'start') as start, patch.object(self.runtime, 'stop'),
-              patch.object(self.runtime, 'observe', return_value=True)):
+              patch.object(self.runtime, 'observe', side_effect=lambda _,desired:desired['release_id']==self.first_artifact)):
             result = self.target.recover(self.first, failed, authority=self.grant)
             self.assertEqual(result['state'], 'recovered')
             self.assertEqual(self.target.recover(self.first, failed, authority=self.grant)['state'], 'already_recovered')
@@ -127,7 +141,7 @@ class ApplicationDataRecoveryTests(unittest.TestCase):
                 connection.execute("DELETE FROM records WHERE value='after-backup'")
 
         with (patch.object(self.runtime, 'start', side_effect=changed), patch.object(self.runtime, 'stop'),
-              patch.object(self.runtime, 'observe', return_value=True)):
+              patch.object(self.runtime, 'observe', side_effect=lambda _,desired:desired['release_id']==self.first_artifact)):
             result = self.target.recover(self.first, failed, authority=self.grant)
             self.assertEqual(result['state'], 'recovery_unknown')
             self.assertEqual(result['receipt']['phase'], 'needs_human')
@@ -141,6 +155,109 @@ class ApplicationDataRecoveryTests(unittest.TestCase):
             self.assertEqual(result['state'], 'forward_required')
             start.assert_not_called()
         self.assertEqual(self.target.observe()['release_id'], self.second_artifact)
+
+    def test_historical_activation_replay_does_not_claim_stopped_or_replaced_process(self):
+        with patch.object(self.runtime, 'observe', return_value=False), patch.object(self.runtime, 'start') as start:
+            result=self.target.activate_with_recovery(self.first, authority=self.grant)
+            self.assertEqual(result['state'],'delivery_unverified')
+            self.assertEqual(result['delivery']['phase'],'activated')
+            start.assert_not_called()
+        failed=self.fail_upgrade()
+        with patch.object(self.runtime, 'observe', return_value=True), patch.object(self.runtime,'start') as start:
+            result=self.target.activate_with_recovery(self.first,authority=self.grant)
+            self.assertEqual(result['state'],'delivery_unverified')
+            start.assert_not_called()
+        self.assertEqual(self.target.observe()['release_id'],self.second_artifact)
+        self.assertEqual(self.target.previous_activation(failed),self.first)
+
+    def test_two_successive_recoveries_use_exact_previous_activation(self):
+        failed=self.fail_upgrade()
+        healthy_a=lambda _,desired:desired['release_id']==self.first_artifact
+        with (patch.object(self.runtime,'start'),patch.object(self.runtime,'stop'),
+              patch.object(self.runtime,'observe',side_effect=healthy_a)):
+            recovered=self.target.activate_with_recovery(failed,authority=self.grant)
+        self.assertEqual(recovered['state'],'recovered')
+        previous=recovered['recovery']['receipt']['request']['request_digest']
+        with patch.object(self.runtime,'observe',side_effect=healthy_a):
+            self.assertEqual(self.target.activate_with_recovery(self.first,authority=self.grant)['state'],'delivery_unverified')
+        release,raw=bundle(3)
+        third=self.target.prepare('third',release,raw)
+        self.assertEqual(self.target.previous_activation(third.request_digest),previous)
+        with sqlite3.connect(self.db) as connection:
+            connection.execute("INSERT INTO records(value) VALUES ('third-write')")
+        with patch.object(self.runtime,'start',side_effect=TimeoutError),patch.object(self.runtime,'observe',return_value=False):
+            self.assertEqual(self.target.activate(third.request_digest,authority=self.grant)['phase'],'needs_human')
+        with (patch.object(self.runtime,'start') as start,patch.object(self.runtime,'stop'),
+              patch.object(self.runtime,'observe',side_effect=healthy_a)):
+            result=self.target.activate_with_recovery(third.request_digest,authority=self.grant)
+            self.assertEqual(result['state'],'recovered')
+            start.assert_called_once()
+        self.assertEqual(self.target.observe()['release_id'],self.first_artifact)
+        with sqlite3.connect(self.db) as connection:
+            self.assertEqual(connection.execute('SELECT value FROM records ORDER BY id').fetchall(),
+                             [('before',),('after-backup',),('third-write',)])
+
+    def test_old_failed_request_never_rolls_back_later_healthy_same_release(self):
+        failed=self.fail_upgrade()
+        newer=self.target.prepare('second-new-receipt',self.second_release,self.second_raw)
+        with patch.object(self.runtime,'observe',return_value=True):
+            self.assertEqual(self.target.activate(newer.request_digest,authority=self.grant)['phase'],'activated')
+        with (patch.object(self.runtime,'start') as start,patch.object(self.runtime,'stop') as stop,
+              patch.object(self.runtime,'observe',return_value=True)):
+            result=self.target.activate_with_recovery(failed,authority=self.grant)
+            self.assertEqual(result['state'],'delivery_unverified')
+            start.assert_not_called()
+            stop.assert_not_called()
+        self.assertEqual(self.target.observe()['release_id'],self.second_artifact)
+
+    def test_recovery_rechecks_broken_process_after_preparation_before_stop(self):
+        failed=self.fail_upgrade()
+        original=self.target.activate
+        healthy=False
+        def observe(_,desired):
+            return healthy and desired['release_id']==self.second_artifact
+        def delayed(*args,**kwargs):
+            nonlocal healthy
+            # The replacement process becomes healthy in the gap between
+            # recovery preparation and acquiring the activation lock.
+            healthy=True
+            return original(*args,**kwargs)
+        with (patch.object(self.runtime,'start') as start,patch.object(self.runtime,'stop') as stop,
+              patch.object(self.runtime,'observe',side_effect=observe),patch.object(self.target,'activate',side_effect=delayed)):
+            result=self.target.recover(self.first,failed,authority=self.grant)
+            self.assertNotEqual(result['state'],'recovered')
+            start.assert_not_called()
+            stop.assert_not_called()
+        self.assertEqual(self.target.observe()['release_id'],self.second_artifact)
+
+    def test_interrupted_inflight_cannot_supersede_later_successful_same_artifact(self):
+        from getzilla_delivery.application_target import ApplicationPublicationStore
+
+        release,raw=bundle(2)
+        old=self.target.prepare('old-inflight',release,raw)
+        # Actual journal + pointer mutation, simulating death after dispatch
+        # but before observing the result.
+        with self.target._locked():
+            store=ApplicationPublicationStore(self.root/'state')
+            try:
+                store.transition(old,'prepared','inflight',observation=self.target._observe(),
+                                 grant_digest='c'*64,reason='effect_intent_persisted')
+                self.target._switch(old)
+            finally:
+                store.close()
+        newer=self.target.prepare('new-observed',release,raw)
+        with patch.object(self.runtime,'observe',return_value=True):
+            self.assertEqual(self.target.activate(newer.request_digest,authority=self.grant)['phase'],'activated')
+        with (patch.object(self.runtime,'start') as start,patch.object(self.runtime,'stop') as stop,
+              patch.object(self.runtime,'observe',return_value=True)):
+            replay=self.target.activate(old.request_digest,authority=self.grant)
+            self.assertEqual(replay['phase'],'needs_human')
+            self.assertEqual(replay['reason'],'inflight_lineage_superseded')
+            start.assert_not_called()
+            stop.assert_not_called()
+        third,third_raw=bundle(3)
+        request=self.target.prepare('third-after-newer',third,third_raw)
+        self.assertEqual(self.target.previous_activation(request.request_digest),newer.request_digest)
 
 
 class SQLiteBackupAtomicityTests(unittest.TestCase):
@@ -219,3 +336,44 @@ class SQLiteBackupAtomicityTests(unittest.TestCase):
         self.assertFalse(self.guard._promote(source, destination))
         self.assertEqual(destination.read_bytes(), b'previous')
         self.assertEqual(source.read_bytes(), b'new')
+
+
+class SQLiteSourceCustodyTests(unittest.TestCase):
+    def setUp(self):
+        self.temp=tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.root=Path(self.temp.name)
+        (self.root/'data').mkdir(mode=0o700)
+        (self.root/'state').mkdir(mode=0o700)
+        self.path=self.root/'data/state.db'
+        self.guard=SQLiteApplicationGuard()
+
+    def test_application_wal_is_read_from_private_consistent_snapshot(self):
+        with sqlite3.connect(self.path) as connection:
+            connection.execute('PRAGMA journal_mode=WAL')
+            connection.execute('CREATE TABLE state (value INTEGER)')
+            connection.execute('INSERT INTO state VALUES (1)')
+            connection.commit()
+            self.assertTrue((self.path.parent/'state.db-wal').exists())
+            before=self.guard.observe(self.root)
+            connection.execute('INSERT INTO state VALUES (2)')
+            connection.commit()
+            after=self.guard.observe(self.root)
+            self.assertEqual(before['schema_digest'],after['schema_digest'])
+            self.assertNotEqual(before['data_digest'],after['data_digest'])
+            backup=self.guard.capture(self.root,'live-wal')
+            self.assertEqual(after['data_digest'],backup['data_digest'])
+
+    def test_sidecar_symlink_refused_before_any_host_sqlite_open(self):
+        from getzilla_delivery.landing_publication_contracts import PublicationError
+        with sqlite3.connect(self.path) as connection:
+            connection.execute('CREATE TABLE state (value INTEGER)')
+        sidecar=self.path.parent/'state.db-wal'
+        (self.root/'fixture.txt').write_text('only a test fixture')
+        if sidecar.exists():
+            sidecar.unlink()
+        sidecar.symlink_to(self.root/'fixture.txt')
+        with (patch('getzilla_delivery.application_recovery.sqlite3.connect') as connect,
+              self.assertRaises(PublicationError)):
+            self.guard.observe(self.root)
+        connect.assert_not_called()

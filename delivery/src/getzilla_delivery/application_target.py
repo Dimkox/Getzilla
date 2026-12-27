@@ -70,6 +70,7 @@ class ApplicationActivation:
     backup: dict | None = None
     recovery_from: str | None = None
     recovery_data_digest: str | None = None
+    baseline_activation: str | None = None
 
     def __post_init__(self):
         if (not isinstance(self.request_id, str) or not re.fullmatch(r'[a-zA-Z0-9_.-]{1,128}', self.request_id)
@@ -86,16 +87,28 @@ class ApplicationActivation:
         if self.recovery_from is not None:
             require_digest(self.recovery_from)
             require_digest(self.recovery_data_digest)
+        if self.baseline_activation is not None:
+            require_digest(self.baseline_activation)
+            if self.baseline_release is None:
+                raise PublicationError('application_recovery_lineage')
         for value in (self.target_digest, self.manifest_digest, self.baseline_release, self.baseline_manifest):
             if value is not None:
                 require_digest(value)
 
+    def _body(self):
+        body=asdict(self)
+        # Preserve the exact digest/wire shape of existing journal requests.
+        # An absent baseline receipt is not enough for autonomous recovery.
+        if self.baseline_activation is None:
+            body.pop('baseline_activation')
+        return body
+
     @property
     def request_digest(self):
-        return digest('application-activation', asdict(self))
+        return digest('application-activation', self._body())
 
     def to_dict(self):
-        return {**asdict(self), 'request_digest': self.request_digest}
+        return {**self._body(), 'request_digest': self.request_digest}
 
     @classmethod
     def from_dict(cls, value):
@@ -331,15 +344,64 @@ class ApplicationTarget:
         with self._locked():
             return self._observe()
 
-    def health(self, probe):
-        if not callable(getattr(probe, 'read', None)):
+    def health(self, probe=None):
+        """Only the configured owned-runtime observer can assert process identity."""
+        if probe is not None and not callable(getattr(probe, 'read', None)):
             raise PublicationError('application_probe_type')
         with self._locked():
             current = self._observe()
-            process = probe.read()
-            exact = (current['release_id'] is not None and process is not None and process['healthy'] is True
-                     and {name: process[name] for name in current} == current and self._observe() == current)
+            exact = (self.runtime is not None and current['release_id'] is not None
+                     and self.runtime.observe(self.target_digest,current) is True and self._observe()==current)
             return {**current, 'process_verified': exact, 'qualification': 'not_run'}
+
+    def _activated_record(self, receipt, candidate):
+        observed=receipt['observation']
+        if (receipt['phase']!='activated' or candidate.target_digest!=self.target_digest
+                or not isinstance(observed,dict)
+                or observed.get('release_id')!=candidate.release['artifact_sha256']
+                or observed.get('manifest_digest')!=candidate.manifest_digest
+                or self.runtime is not None and observed.get('process_verified') is not True
+                or candidate.recovery_from is not None and observed.get('recovery_data_verified') is not True
+                or receipt['reason'] not in ('already_observed','effect_observed')):
+            raise PublicationError('application_prior_receipt_invalid')
+        if receipt['reason']=='effect_observed' or receipt['grant_digest'] is not None:
+            require_digest(receipt['grant_digest'])
+
+    def _baseline_tip(self,store,baseline):
+        if baseline['release_id'] is None:
+            return None
+        rows=store._connection.execute('SELECT request_digest FROM publication_intents ORDER BY request_digest LIMIT ?',
+                                       (_MAX_PRIOR_RECORDS+1,)).fetchall()
+        if len(rows)>_MAX_PRIOR_RECORDS:
+            raise PublicationError('application_prior_inventory_limit')
+        activated={}
+        for (key,) in rows:
+            receipt=store.get(key)
+            candidate=ApplicationActivation.from_dict(receipt['request'])
+            if candidate.target_digest==self.target_digest and receipt['phase']=='activated':
+                self._activated_record(receipt,candidate)
+                activated[key]=candidate
+        # No timestamp or row-order guessing: each new activated receipt
+        # names its exact prior activated receipt. A linked successor retires
+        # its predecessor even when the artifact is identical (code rollback).
+        retired=set()
+        for candidate in activated.values():
+            parent=candidate.baseline_activation
+            if parent is None:
+                continue
+            if parent not in activated:
+                raise PublicationError('application_prior_receipt_invalid')
+            previous=activated[parent]
+            expected=(candidate.baseline_release,candidate.baseline_manifest) if candidate.recovery_from is None else (
+                candidate.release['artifact_sha256'],candidate.manifest_digest)
+            if (previous.release['artifact_sha256'],previous.manifest_digest)!=expected:
+                raise PublicationError('application_prior_receipt_invalid')
+            retired.add(parent)
+        tips=[key for key,record in activated.items() if key not in retired and
+              (record.release['artifact_sha256'],record.manifest_digest)==(baseline['release_id'],baseline['manifest_digest'])]
+        if len(tips)>1:
+            raise PublicationError('application_prior_ambiguous')
+        return tips[0] if tips else None
 
     def prepare(self, operation_key, release, raw):
         if type(release) is not ApplicationRelease or self.verify_release(release) is not True:
@@ -357,10 +419,11 @@ class ApplicationTarget:
                         raise PublicationError('application_idempotency_conflict')
                     return request
                 baseline = self._observe()
+                baseline_activation=self._baseline_tip(store,baseline)
                 backup = (self.data_guard.capture(self.root, operation_key)
                           if self.data_guard is not None and baseline['release_id'] is not None else None)
                 request = ApplicationActivation(operation_key, self.target_digest, asdict(release), manifest_digest,
-                                                baseline['release_id'], baseline['manifest_digest'], backup)
+                                                baseline['release_id'], baseline['manifest_digest'], backup, baseline_activation=baseline_activation)
                 destination = self.root / 'releases' / release.artifact_sha256
                 if not os.path.lexists(destination):
                     with tempfile.TemporaryDirectory(prefix='.stage-', dir=destination.parent) as stage:
@@ -419,7 +482,8 @@ class ApplicationTarget:
         actual = self._observe()
         if self.runtime is None:
             return actual, actual == desired
-        ready = actual == desired and self.runtime.observe(self.target_digest, desired) is True
+        ready = (actual == desired and self.runtime.observe(self.target_digest, desired) is True
+                 and self._observe()==actual)
         observed={**actual, 'process_verified': ready}
         if request is not None and request.recovery_from is not None:
             data=self.data_guard.observe(self.root)
@@ -440,12 +504,30 @@ class ApplicationTarget:
                 release = ApplicationRelease(**request.release)
                 desired = {'release_id': release.artifact_sha256, 'manifest_digest': request.manifest_digest}
                 if saved['phase'] not in ('prepared', 'inflight'):
+                    if saved['phase']=='activated':
+                        try:
+                            _,verified=self._effect_observation(desired)
+                            verified=verified and self._baseline_tip(store,desired)==request.request_digest
+                        except (OSError,ValueError,TypeError,PublicationError):
+                            verified=False
+                        return {**saved,'current_verified':verified}
                     return saved
                 if saved['phase'] == 'prepared':
                     actual = self._observe()
+                    baseline={'release_id':request.baseline_release,'manifest_digest':request.baseline_manifest}
+                    if request.recovery_from is not None:
+                        # Recheck under the actual effect lock, not only while
+                        # preparing the recovery request in an earlier cut.
+                        if actual!=baseline or self._recovery_superseded(store,baseline):
+                            return store.transition(request,'prepared','needs_human',observation=actual,
+                                                    reason='recovery_superseded')
+                    elif (actual==baseline and self._baseline_tip(store,baseline)!=request.baseline_activation
+                            or actual!=baseline and actual==desired and self._baseline_tip(store,desired) is not None):
+                        return store.transition(request,'prepared','needs_human',observation=actual,reason='baseline_lineage_drift')
                     observed, achieved = self._effect_observation(desired, request)
                     if achieved:
-                        return store.transition(request, 'prepared', 'activated', observation=observed, reason='already_observed')
+                        return {**store.transition(request, 'prepared', 'activated', observation=observed, reason='already_observed'),
+                                'current_verified':True}
                     if actual != {'release_id': request.baseline_release, 'manifest_digest': request.baseline_manifest}:
                         return store.transition(request, 'prepared', 'needs_human', observation=actual, reason='baseline_drift')
                     if self._readback(release.artifact_sha256) != desired or self.verify_release(release) is not True:
@@ -457,6 +539,8 @@ class ApplicationTarget:
                         if request.recovery_from is not None:
                             if self.data_guard is None or self.runtime is None or request.backup is None:
                                 raise PublicationError('application_recovery_authority')
+                            if self._recovery_superseded(store,baseline):
+                                raise PublicationError('application_recovery_superseded')
                             self.runtime.stop(self.target_digest)
                             fenced=self.data_guard.observe(self.root)
                             if (fenced['schema_digest'] != request.backup['schema_digest']
@@ -472,63 +556,58 @@ class ApplicationTarget:
                     actual, achieved = self._effect_observation(desired, request)
                 except (OSError, ValueError, TypeError, PublicationError):
                     return store.transition(request, 'inflight', 'needs_human', reason='observation_unavailable_no_replay')
-                return store.transition(request, 'inflight', 'activated' if achieved else 'needs_human',
+                if achieved:
+                    # A different successful receipt may have reconciled the
+                    # same artifact while this request was interrupted. Only
+                    # the original predecessor (same-artifact restart/rollback)
+                    # may remain the matching active tip. Never mint a sibling
+                    # activated receipt or redispatch on this stale replay.
+                    try:
+                        tip=self._baseline_tip(store,desired)
+                    except PublicationError:
+                        return store.transition(request,'inflight','needs_human',observation=actual,
+                                                reason='inflight_lineage_unavailable')
+                    if tip is not None and tip!=request.baseline_activation:
+                        return store.transition(request,'inflight','needs_human',observation=actual,
+                                                reason='inflight_lineage_superseded')
+                receipt=store.transition(request, 'inflight', 'activated' if achieved else 'needs_human',
                                         observation=actual, reason='effect_observed' if achieved else 'effect_ambiguous_no_replay')
+                return {**receipt,'current_verified':True} if achieved else receipt
             finally:
                 store.close()
+
+    def _previous_activation(self,store,request):
+        if request.baseline_activation is None or request.recovery_from is not None:
+            return None
+        try:
+            receipt=store.get(request.baseline_activation)
+        except PublicationError as exc:
+            if str(exc)=='publication_request_unavailable':
+                return None
+            raise
+        candidate=ApplicationActivation.from_dict(receipt['request'])
+        self._activated_record(receipt,candidate)
+        if ((candidate.release['artifact_sha256'],candidate.manifest_digest)!=(request.baseline_release,request.baseline_manifest)
+                or self._readback(request.baseline_release)!={'release_id':request.baseline_release,
+                                                            'manifest_digest':request.baseline_manifest}):
+            raise PublicationError('application_prior_receipt_invalid')
+        return request.baseline_activation
 
     def previous_activation(self, request_digest):
-        """Resolve one exact historical activated baseline from the existing journal.
-
-        Observe the request's persisted baseline, not the current pointer. A
-        later recovery of this same request is not another historical baseline.
-        Duplicate independent receipts or unbounded/corrupt inventory refuse.
-        """
+        """Read the exact receipt selected and persisted before the failed upgrade."""
         with self._locked():
-            store = ApplicationPublicationStore(self.root / 'state', readonly=True)
+            store=ApplicationPublicationStore(self.root/'state',readonly=True)
             try:
-                saved = store.get(request_digest)
-                request = ApplicationActivation.from_dict(saved['request'])
-                if request.target_digest != self.target_digest:
+                request=ApplicationActivation.from_dict(store.get(request_digest)['request'])
+                if request.target_digest!=self.target_digest:
                     raise PublicationError('application_target_replaced')
-                if request.baseline_release is None or request.recovery_from is not None:
-                    return None
-                rows = store._connection.execute(
-                    'SELECT request_digest FROM publication_intents ORDER BY request_digest LIMIT ?',
-                    (_MAX_PRIOR_RECORDS + 1,),
-                ).fetchall()
-                if len(rows) > _MAX_PRIOR_RECORDS:
-                    raise PublicationError('application_prior_inventory_limit')
-                matches = []
-                for (key,) in rows:
-                    receipt = store.get(key)
-                    candidate = ApplicationActivation.from_dict(receipt['request'])
-                    if (candidate.target_digest != self.target_digest or receipt['phase'] != 'activated'
-                            or candidate.release['artifact_sha256'] != request.baseline_release
-                            or candidate.manifest_digest != request.baseline_manifest):
-                        continue
-                    observed = receipt['observation']
-                    if (not isinstance(observed, dict)
-                            or observed.get('release_id') != candidate.release['artifact_sha256']
-                            or observed.get('manifest_digest') != candidate.manifest_digest
-                            or self.runtime is not None and observed.get('process_verified') is not True
-                            or candidate.recovery_from is not None and observed.get('recovery_data_verified') is not True
-                            or receipt['reason'] not in ('already_observed', 'effect_observed')):
-                        raise PublicationError('application_prior_receipt_invalid')
-                    if receipt['reason'] == 'effect_observed' or receipt['grant_digest'] is not None:
-                        require_digest(receipt['grant_digest'])
-                    if key != request_digest and candidate.recovery_from != request_digest:
-                        matches.append(key)
-                if len(matches) > 1:
-                    raise PublicationError('application_prior_ambiguous')
-                if not matches:
-                    return None
-                if self._readback(request.baseline_release) != {
-                        'release_id': request.baseline_release, 'manifest_digest': request.baseline_manifest}:
-                    raise PublicationError('application_prior_receipt_invalid')
-                return matches[0]
+                return self._previous_activation(store,request)
             finally:
                 store.close()
+
+    def _recovery_superseded(self,store,broken_release):
+        _,healthy=self._effect_observation(broken_release)
+        return healthy or self._baseline_tip(store,broken_release) is not None
 
     def recover(self, previous_digest, failed_digest, *, authority):
         """Code-only rollback under the existing exact journal, never overwrite current data."""
@@ -544,7 +623,8 @@ class ApplicationTarget:
                         or prior.target_digest != self.target_digest or broken.target_digest != self.target_digest
                         or broken.baseline_release != prior.release['artifact_sha256']
                         or broken.baseline_manifest != prior.manifest_digest or broken.backup is None
-                        or broken.recovery_from is not None):
+                        or broken.recovery_from is not None
+                        or self._previous_activation(store,broken)!=previous_digest):
                     raise PublicationError('application_recovery_lineage')
                 if not self.data_guard.verify_backup(self.root, broken.request_id, broken.backup):
                     raise PublicationError('application_recovery_backup_mismatch')
@@ -557,34 +637,43 @@ class ApplicationTarget:
                 if existing:
                     request = ApplicationActivation.from_dict(existing['request'])
                     if (request.target_digest != self.target_digest or request.recovery_from != broken.request_digest
-                            or request.release != prior.release or request.manifest_digest != prior.manifest_digest):
+                            or request.release != prior.release or request.manifest_digest != prior.manifest_digest
+                            or request.baseline_activation!=previous_digest):
                         raise PublicationError('application_recovery_lineage')
                     if existing['phase'] == 'activated':
                         if (not isinstance(existing.get('observation'),dict)
                                 or existing['observation'].get('recovery_data_verified') is not True):
                             raise PublicationError('application_recovery_receipt_invalid')
                         _, healthy = self._effect_observation(desired)
+                        healthy=healthy and self._baseline_tip(store,desired)==request.request_digest
                         return {'state': 'already_recovered' if healthy else 'recovery_unknown', 'data': before,
                                 'receipt': existing}
                 else:
-                    if self._observe() != {'release_id': broken.release['artifact_sha256'], 'manifest_digest': broken.manifest_digest}:
+                    broken_release={'release_id':broken.release['artifact_sha256'],'manifest_digest':broken.manifest_digest}
+                    if self._observe()!=broken_release:
                         raise PublicationError('application_recovery_target_drift')
+                    # A lost reply can later turn into a healthy activation; a
+                    # different activated receipt for the same artifact also
+                    # retires this old failure. Neither may be rolled back.
+                    if self._recovery_superseded(store,broken_release):
+                        return {'state':'delivery_unverified','data':before}
                     request = ApplicationActivation(operation, self.target_digest, prior.release, prior.manifest_digest,
                                                     broken.release['artifact_sha256'], broken.manifest_digest,
-                                                    broken.backup, broken.request_digest, before['data_digest'])
+                                                    broken.backup, broken.request_digest, before['data_digest'], baseline_activation=previous_digest)
                     store.prepare(request)
             finally:
                 store.close()
         receipt = self.activate(request.request_digest, authority=authority)
         after = self.data_guard.observe(self.root)
-        return {'state': 'recovered' if receipt['phase'] == 'activated' and after == before else 'recovery_unknown',
+        return {'state': 'recovered' if receipt['phase']=='activated' and receipt.get('current_verified') is True and after==before else 'recovery_unknown',
                 'data': after, 'receipt': receipt}
 
     def activate_with_recovery(self, request_digest, *, previous_digest=None, authority):
         """One autonomous bounded target cycle; unknown data needs forward recovery, never blind restore."""
         delivery = self.activate(request_digest, authority=authority)
         if delivery['phase'] == 'activated':
-            return {'state': 'activated', 'delivery': delivery, 'recovery': None}
+            return {'state': 'activated' if delivery.get('current_verified') is True else 'delivery_unverified',
+                    'delivery': delivery, 'recovery': None}
         if delivery['phase'] != 'needs_human' or self.data_guard is None:
             return {'state': 'delivery_unverified', 'delivery': delivery, 'recovery': None}
         if previous_digest is None:

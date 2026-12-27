@@ -104,10 +104,30 @@ class ApplicationTargetTests(unittest.TestCase):
         self.addCleanup(worker.join, 5)
         self.addCleanup(server.shutdown)
         probe = LoopbackApplicationProbe(server.server_port)
-        self.assertTrue(self.target.health(probe)['process_verified'])
+        self.assertFalse(self.target.health(probe)['process_verified'])  # no configured owned-process observer
         second, raw = bundle(2)
         self.target.activate(self.target.prepare('operation-two', second, raw).request_digest, authority=lambda _: 'c'*64)
         self.assertFalse(self.target.health(probe)['process_verified'])
+
+    def test_health_uses_configured_runtime_not_arbitrary_probe(self):
+        from unittest.mock import Mock
+
+        from factory.runtime.getzilla_application_runtime import SystemdApplicationRuntime
+        root=self.root/'health-runtime'
+        root.mkdir(mode=0o700)
+        runtime=SystemdApplicationRuntime(port=18121)
+        target=ApplicationTarget(root,verify_release=lambda _:True,runtime=runtime)
+        release,raw=bundle(1)
+        request=target.prepare('health',release,raw)
+        with patch.object(runtime,'start'),patch.object(runtime,'observe',return_value=True):
+            target.activate(request.request_digest,authority=lambda _:'c'*64)
+        probe=Mock()
+        probe.read.return_value={**target.observe(),'healthy':True}
+        with patch.object(runtime,'observe',return_value=False):
+            self.assertFalse(target.health(probe)['process_verified'])
+        with patch.object(runtime,'observe',return_value=True):
+            self.assertTrue(target.health(probe)['process_verified'])
+        probe.read.assert_not_called()
 
     def test_runtime_failure_cannot_claim_activation_from_pointer_only(self):
         from factory.runtime.getzilla_application_runtime import SystemdApplicationRuntime

@@ -1,4 +1,5 @@
 """Bounded SQLite evidence for the first application target; never restores a live DB file."""
+from contextlib import contextmanager
 import ctypes
 import errno
 import hashlib
@@ -38,6 +39,80 @@ class SQLiteApplicationGuard:
             raise PublicationError('application_database_custody')
         return info.st_dev, info.st_ino
 
+    @staticmethod
+    def _stamp(info):
+        return (info.st_dev,info.st_ino,info.st_size,info.st_mtime_ns,info.st_ctime_ns,info.st_mode,info.st_nlink)
+
+    @classmethod
+    @contextmanager
+    def _private_snapshot(cls,path):
+        """Never let SQLite open a path writable by the application.
+
+        Copy a stable bounded DB+sidecar cut via descriptor-relative nofollow
+        opens into host-private storage. Concurrent changes refuse evidence;
+        SQLite can rebuild its own SHM only inside this separate directory.
+        """
+        suffixes=('', '-wal','-shm','-journal')
+        parent=path.parent
+        if path.resolve(strict=True)!=path or parent.resolve(strict=True)!=parent:
+            raise PublicationError('application_database_custody')
+        directory=os.open(parent,os.O_RDONLY|os.O_DIRECTORY|os.O_NOFOLLOW|os.O_CLOEXEC)
+        try:
+            parent_info=os.fstat(directory)
+            if parent_info.st_uid!=os.geteuid() or parent_info.st_mode&0o022:
+                raise PublicationError('application_database_custody')
+            def inventory():
+                values={}
+                total=0
+                for suffix in suffixes:
+                    name=path.name+suffix
+                    try:
+                        info=os.stat(name,dir_fd=directory,follow_symlinks=False)
+                    except FileNotFoundError:
+                        if not suffix:
+                            raise PublicationError('application_database_custody') from None
+                        values[suffix]=None
+                        continue
+                    if (not stat.S_ISREG(info.st_mode) or info.st_uid!=os.geteuid() or info.st_nlink!=1
+                            or info.st_mode&0o022 or not 0<=info.st_size<=_MAX_BYTES or not suffix and info.st_size==0):
+                        raise PublicationError('application_database_sidecar_custody')
+                    total+=info.st_size
+                    values[suffix]=cls._stamp(info)
+                if total>_MAX_BYTES:
+                    raise PublicationError('application_database_limit')
+                return values
+            expected=inventory()
+            with tempfile.TemporaryDirectory(prefix='getzilla-db-cut-') as name:
+                staged=Path(name)/path.name
+                for suffix in suffixes:
+                    identity=expected[suffix]
+                    if identity is None or suffix=='-shm':
+                        continue
+                    descriptor=os.open(path.name+suffix,os.O_RDONLY|os.O_NOFOLLOW|os.O_NONBLOCK|os.O_CLOEXEC,dir_fd=directory)
+                    with os.fdopen(descriptor,'rb') as original, (staged.parent/(staged.name+suffix)).open('xb') as copy:
+                        if cls._stamp(os.fstat(original.fileno()))!=identity:
+                            raise PublicationError('application_database_replaced')
+                        remaining=identity[2]
+                        while remaining:
+                            data=original.read(min(remaining,1048576))
+                            if not data:
+                                raise PublicationError('application_database_replaced')
+                            copy.write(data)
+                            remaining-=len(data)
+                        if original.read(1) or cls._stamp(os.fstat(original.fileno()))!=identity:
+                            raise PublicationError('application_database_replaced')
+                if inventory()!=expected:
+                    raise PublicationError('application_database_replaced')
+                yield staged
+                after=parent.lstat()
+                if ((after.st_dev,after.st_ino)!=(parent_info.st_dev,parent_info.st_ino)
+                        or inventory()!=expected):
+                    raise PublicationError('application_database_replaced')
+        except OSError as exc:
+            raise PublicationError('application_database_custody') from exc
+        finally:
+            os.close(directory)
+
     @classmethod
     def _connect(cls, path):
         cls._checked(path)
@@ -47,7 +122,12 @@ class SQLiteApplicationGuard:
         return connection
 
     @classmethod
-    def _observe(cls, path):
+    def _observe(cls,path):
+        with cls._private_snapshot(path) as staged:
+            return cls._observe_private(staged)
+
+    @classmethod
+    def _observe_private(cls, path):
         identity = cls._checked(path)
         connection = cls._connect(path)
         try:
@@ -127,23 +207,24 @@ class SQLiteApplicationGuard:
             staged = Path(stage) / 'backup.sqlite'
             fd = os.open(staged, os.O_CREAT | os.O_EXCL | os.O_WRONLY | os.O_NOFOLLOW, 0o600)
             os.close(fd)
-            original = self._connect(source)
-            try:
-                copy = sqlite3.connect(staged)
+            with self._private_snapshot(source) as source_cut:
+                original = self._connect(source_cut)
                 try:
-                    deadline = time.monotonic() + 15
+                    copy = sqlite3.connect(staged)
+                    try:
+                        deadline = time.monotonic() + 15
 
-                    def progress(*_):
-                        if time.monotonic() >= deadline:
-                            raise PublicationError('application_backup_timeout')
+                        def progress(*_):
+                            if time.monotonic() >= deadline:
+                                raise PublicationError('application_backup_timeout')
 
-                    original.backup(copy, pages=128, progress=progress, sleep=0.01)
-                    if copy.execute('PRAGMA journal_mode=DELETE').fetchone() != ('delete',):
-                        raise PublicationError('application_backup_integrity')
+                        original.backup(copy, pages=128, progress=progress, sleep=0.01)
+                        if copy.execute('PRAGMA journal_mode=DELETE').fetchone() != ('delete',):
+                            raise PublicationError('application_backup_integrity')
+                    finally:
+                        copy.close()
                 finally:
-                    copy.close()
-            finally:
-                original.close()
+                    original.close()
             staged.chmod(0o400)
             expected = self._evidence(staged)
             fd = os.open(staged, os.O_RDONLY | os.O_NOFOLLOW)
