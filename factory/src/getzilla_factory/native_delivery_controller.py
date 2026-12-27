@@ -71,13 +71,14 @@ class BoundedGitHubRunner:
 
 class NativeDeliveryController:
     """Resume the existing branch/draft/ready journal, then observe exact CI."""
-    def __init__(self, service, transport, ci_observer, journal, *, actor, external_grant, required_checks, review_requester=None, review_external_grant=None, owner_gate=None, owner_external_grant=None, codex_receipt_grant=None):
+    def __init__(self, service, transport, ci_observer, journal, *, actor, external_grant, required_checks, review_requester=None, review_external_grant=None, owner_gate=None, owner_external_grant=None, codex_receipt_grant=None, merge_consumer=None, merge_external_grant=None):
         self.service, self.transport, self.ci, self.journal = service, transport, ci_observer, journal
         self.actor, self.external_grant, self.required = actor, external_grant, required_checks
         self.review_requester=review_requester
         self.review_external_grant=review_external_grant
         self.owner_gate,self.owner_external_grant=owner_gate,owner_external_grant
         self.codex_receipt_grant=codex_receipt_grant
+        self.merge_consumer,self.merge_external_grant=merge_consumer,merge_external_grant
 
     def advance_verified(self, task_id, workspace_result_digest, subject_digest):
         material = self.service.get_workspace_result(task_id, workspace_result_digest, actor=self.actor)
@@ -107,6 +108,8 @@ class NativeDeliveryController:
             if (proposal.repository_id, proposal.base_ref, proposal.base_sha, proposal.head_ref,
                 proposal.head_sha, proposal.operation_key) == (subject.repository_id, subject.base_ref,
                     subject.base_sha, subject.head_ref, subject.head_sha, subject.operation_key):
+                if self.merge_consumer is not None:
+                    return self.merge_consumer.observe(subject,proposal.number)
                 return outcome('merge_observation_required', proposal.number)
             return outcome('conflict')
         if current.base_sha != subject.base_sha:

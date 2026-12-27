@@ -267,6 +267,14 @@ class GhBranchTransport(GhDraftTransport):
         if self._git("cat-file", "-t", value.head_sha) != b"commit":
             raise DeliveryError("delivery_native_result_ref_mismatch")
         self._git("merge-base", "--is-ancestor", value.base_sha, value.head_sha)
+        target = self._checked_remote(value)
+        self._git("-c", "credential.helper=", "-c",
+            f"credential.https://github.com.helper=!{self.gh_path} auth git-credential",
+            "push", "--porcelain", "--no-force", "--no-follow-tags", "--recurse-submodules=no", "--", target,
+            f"{value.head_sha}:refs/heads/{value.head_ref}")
+
+
+    def _checked_remote(self,value):
         # Disallow an effective URL rewrite before sending an exact public URL.
         # Neither Git hooks nor branch protection are disabled.
         self._git("config", "--get-regexp", r"^url\..*\.(insteadof|pushinsteadof)$", expected=1)
@@ -275,7 +283,16 @@ class GhBranchTransport(GhDraftTransport):
         # literal HTTPS argument without a url.insteadOf/pushInsteadOf rule.
         if target.encode("ascii") in self._git("remote").splitlines():
             raise DeliveryError("github_git_remote_alias")
-        self._git("-c", "credential.helper=", "-c",
-            f"credential.https://github.com.helper=!{self.gh_path} auth git-credential",
-            "push", "--porcelain", "--no-force", "--no-follow-tags", "--recurse-submodules=no", "--", target,
-            f"{value.head_sha}:refs/heads/{value.head_ref}")
+        return target
+
+    def fetch_merge_object(self,subject,merge_sha):
+        value=self._subject(subject)
+        if not isinstance(merge_sha,str) or not HEX40.fullmatch(merge_sha):
+            raise DeliveryError('merge_object_invalid')
+        target=self._checked_remote(value)
+        # Fetch just the independently authorized object; no ref, checkout, tag or FETCH_HEAD mutation.
+        self._git('-c','credential.helper=','-c',
+            f'credential.https://github.com.helper=!{self.gh_path} auth git-credential',
+            'fetch','--no-tags','--no-recurse-submodules','--no-write-fetch-head','--',target,merge_sha)
+        if self._git('cat-file','-t',merge_sha)!=b'commit':
+            raise DeliveryError('merge_local_commit_conflict')

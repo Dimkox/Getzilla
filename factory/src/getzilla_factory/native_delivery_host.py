@@ -102,6 +102,7 @@ def _grant(authority_port, root, policy_id, subject, key):
 
 def run_host_tick(profile, settings, *, authority_port, review_transport, owner_gate_transport):
     from .native_owner_gate import NativeOwnerGate
+    from .native_merge_consumer import NativeMergeConsumer
     from .native_review_request import NativeReviewRequester
     from .server import load_actors, _runtime_readiness
 
@@ -144,7 +145,9 @@ def run_host_tick(profile, settings, *, authority_port, review_transport, owner_
         owner_gate=NativeOwnerGate(store,actor,owner_gate_transport,profile['owner_account'],profile['policy_id'],
             reviewer=profile['reviewer_account'] if profile['review_mode']=='native_app' else None),
         owner_external_grant=lambda subject,key:authority_port.grant(root,profile['policy_id'],'mcp__jira__native_owner_merge_confirmation',key),
-        codex_receipt_grant=lambda subject,key:authority_port.grant(root,profile['policy_id'],'mcp__jira__native_codex_review_receipt',key))
+        codex_receipt_grant=lambda subject,key:authority_port.grant(root,profile['policy_id'],'mcp__jira__native_codex_review_receipt',key),
+        merge_consumer=NativeMergeConsumer(service,actor,transport,owner_gate_transport,profile['owner_account']),
+        merge_external_grant=lambda subject,key:authority_port.grant(root,profile['policy_id'],'mcp__github__native_merge',key))
     return tick_native_candidate(service,controller,Path(profile['holdout_path']),profile['holdout_digest'],
         Path(profile['scratch']),verifier=identity,validator_actor=validator_actor,adjudicator_actor=adjudicator_actor,actor=actor)
 

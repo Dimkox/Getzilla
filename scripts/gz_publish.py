@@ -381,6 +381,59 @@ class NativeOwnerGateTransport:
                 'review_created':review['created'],'app_created':app.isoformat(),
                 'confirmed':api.owner_confirmed(number,subject.head_sha,review['created'])}
 
+    def execute(self,subject,number,owner,proof):
+        # Re-read normal protected gate immediately before its existing exact
+        # execution path; it owns the reservation and uncertain reconciliation.
+        if proof.get('confirmed') is not True or self.inspect(subject,number,owner)!=proof:
+            return
+        import contextlib
+        import io
+        with contextlib.redirect_stdout(io.StringIO()):
+            api.main(['--execute','--pr',str(number),'--expected-head',subject.head_sha,
+                      '--expected-base-sha',subject.base_sha])
+
+    def receipt(self,subject,number):
+        import fcntl
+        if (subject.repository_id!=REPOSITORY or subject.base_ref!=api.LINUX_ONLY_BRANCH
+                or type(number) is not int or number<=0):
+            return None
+        try:
+            lock=api.STATE_FILE.with_name(api.STATE_FILE.name+'.merge.lock')
+            with os.fdopen(os.open(lock,os.O_RDONLY|os.O_NOFOLLOW),'rb') as guard:
+                info=os.fstat(guard.fileno())
+                if not stat.S_ISREG(info.st_mode) or info.st_uid!=os.geteuid() or info.st_mode&0o022:
+                    return None
+                fcntl.flock(guard,fcntl.LOCK_SH)
+                with os.fdopen(os.open(api.STATE_FILE,os.O_RDONLY|os.O_NOFOLLOW),'rb') as file:
+                    info=os.fstat(file.fileno())
+                    if (not stat.S_ISREG(info.st_mode) or info.st_uid!=os.geteuid()
+                            or stat.S_IMODE(info.st_mode)!=0o600 or info.st_size>1_048_576):
+                        return None
+                    raw=file.read(1_048_577)
+                    if len(raw)>1_048_576:
+                        return None
+                    state=json.loads(raw,object_pairs_hook=api.unique_object)
+                if (not api.valid_state(state) or f'__merge_attempt__:{number}' in state
+                        or state.get(str(number))!=f'# {number}: слит SHA {subject.head_sha}'):
+                    return None
+        except (OSError,ValueError,TypeError):
+            return None
+        pr=api.gh_api(GITHUB+f'pulls/{number}')
+        if (pr.get('number')!=number or pr.get('state')!='closed' or pr.get('merged') is not True
+                or pr.get('draft') is not False or pr['head']['sha']!=subject.head_sha
+                or pr['head']['ref']!=subject.head_ref or pr['base']['sha']!=subject.base_sha
+                or pr['base']['ref']!=subject.base_ref or pr['head']['repo']['full_name']!=REPOSITORY
+                or pr['base']['repo']['full_name']!=REPOSITORY):
+            return None
+        merge=pr.get('merge_commit_sha')
+        if not isinstance(merge,str) or not re.fullmatch(r'[0-9a-f]{40}',merge):
+            return None
+        commit=api.gh_api(GITHUB+'git/commits/'+merge)
+        if (commit.get('sha')!=merge or [row['sha'] for row in commit['parents']]!=[subject.base_sha,subject.head_sha]
+                or not isinstance(commit['tree']['sha'],str) or not re.fullmatch(r'[0-9a-f]{40}',commit['tree']['sha'])):
+            return None
+        return {'merge_sha':merge,'merge_tree':commit['tree']['sha']}
+
     def for_confirmation(self,after):
         return NativeOwnerComments(after)
 

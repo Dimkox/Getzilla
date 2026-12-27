@@ -558,7 +558,7 @@ def batch_budget_seconds(count: int) -> int:
     return min(BATCH_MAX_SECONDS, max(BATCH_MIN_SECONDS, 60 + BATCH_PR_SECONDS * count))
 
 
-def main() -> int:
+def main(argv=None) -> int:
     # Full option names only: an abbreviation must not turn the dry run into execution.
     parser = argparse.ArgumentParser(allow_abbrev=False)
     mode = parser.add_mutually_exclusive_group()
@@ -568,7 +568,7 @@ def main() -> int:
     parser.add_argument("--pr", type=pr_argument)
     parser.add_argument("--expected-head")
     parser.add_argument("--expected-base-sha")
-    args = parser.parse_args()
+    args = parser.parse_args(argv)
     if args.expected_head is not None and (not args.pr or not re.fullmatch(r"[0-9a-f]{40}", args.expected_head)):
         parser.error("--expected-head requires one PR and exact SHA")
     if args.expected_base_sha is not None and (not args.expected_head

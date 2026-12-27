@@ -129,3 +129,35 @@ with patch('getzilla_factory.native_delivery_host.main',side_effect=native):
             self.assertTrue(gz_publish.native_required_checks_green(sha))
             rows[2]={**linux}
             self.assertFalse(gz_publish.native_required_checks_green(sha))
+
+    @unittest.skipUnless(__import__('sys').platform=='linux','Linux automerge custody')
+    def test_merge_receipt_requires_existing_normal_merger_durable_record(self):
+        import json
+        from dataclasses import replace
+        from pathlib import Path
+        from tempfile import TemporaryDirectory
+        from unittest.mock import patch
+        from factory.tests.test_github_delivery import subject
+        from scripts import gz_publish
+        value=replace(subject(),repository_id='Dimkox/Getzilla',base_ref=gz_publish.api.LINUX_ONLY_BRANCH)
+        sha='e'*40
+        tree='f'*40
+        pr={'number':42,'state':'closed','draft':False,'merged':True,'merge_commit_sha':sha,
+            'head':{'ref':value.head_ref,'sha':value.head_sha,'repo':{'full_name':value.repository_id}},
+            'base':{'ref':value.base_ref,'sha':value.base_sha,'repo':{'full_name':value.repository_id}}}
+        commit={'sha':sha,'tree':{'sha':tree},'parents':[{'sha':value.base_sha},{'sha':value.head_sha}]}
+        with TemporaryDirectory() as folder:
+            state=Path(folder)/'automerge.json'
+            state.with_name(state.name+'.merge.lock').touch()
+            state.write_text(json.dumps({}))
+            state.chmod(0o600)
+            with patch.object(gz_publish.api,'STATE_FILE',state), \
+                    patch.object(gz_publish.api,'gh_api',side_effect=lambda path:pr if '/pulls/' in path else commit) as api:
+                gate=gz_publish.NativeOwnerGateTransport()
+                self.assertIsNone(gate.receipt(value,42))
+                api.assert_not_called()
+                state.write_text(json.dumps({'42':f'# 42: слит SHA {value.head_sha}'}))
+                self.assertEqual(gate.receipt(value,42),{'merge_sha':sha,'merge_tree':tree})
+                state.write_text(json.dumps({'42':f'# 42: слит SHA {value.head_sha}',
+                    '__merge_attempt__:42':{'sha':value.head_sha}}))
+                self.assertIsNone(gate.receipt(value,42))
