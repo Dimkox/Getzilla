@@ -12,7 +12,7 @@ import stat
 
 from .contracts import HEX40, HEX64
 from .github_delivery import (DeliveryError, DeliverySubject, ProposalObservation, PublicationSnapshot,
-                              selected_linux_delivery_base)
+                              _exact_proposal, selected_linux_delivery_base)
 
 
 _MARKER = re.compile(r"<!-- getzilla-delivery:([0-9a-f]{64}) -->")
@@ -162,6 +162,59 @@ class GhDraftTransport:
         })
 
 
+    def _ready_snapshot(self, subject, number):
+        value = self._subject(subject)
+        value.ready_request(number)
+        snapshot = self.observe(value)
+        if (snapshot.base_sha != value.base_sha or snapshot.head_sha != value.head_sha
+                or len(snapshot.proposals) != 1 or snapshot.proposals[0].number != number):
+            return snapshot, None
+        proposal = snapshot.proposals[0]
+        if not (_exact_proposal(value, proposal) or _exact_proposal(value, proposal, draft=False)):
+            return snapshot, None
+        # A non-draft flag alone is ambiguous: independently refuse editable,
+        # cross-repository or moving provider detail before returning readiness.
+        detail = self._run("GET", f"repos/{value.repository_id}/pulls/{number}")
+        try:
+            node_id = detail["node_id"]
+            base, head = detail["base"], detail["head"]
+            marks = _MARKER.findall(detail["body"]) if isinstance(detail.get("body"), str) else []
+            if (not isinstance(node_id, str) or not re.fullmatch(r"[A-Za-z0-9_+/=-]{1,256}", node_id)
+                    or detail["number"] != number or detail["state"] != "open"
+                    or detail["maintainer_can_modify"] is not False or type(detail["draft"]) is not bool
+                    or base["repo"]["full_name"] != value.repository_id or head["repo"]["full_name"] != value.repository_id
+                    or marks != [value.operation_key]):
+                raise DeliveryError("github_ready_observation_invalid")
+            actual = ProposalObservation(number, head["repo"]["full_name"], base["ref"], base["sha"],
+                head["ref"], head["sha"], marks[0], "OPEN", detail["draft"])
+            if actual != proposal:
+                raise DeliveryError("github_ready_observation_invalid")
+        except (KeyError, TypeError, ValueError, AttributeError) as exc:
+            raise DeliveryError("github_ready_observation_invalid") from exc
+        return snapshot, node_id
+
+    def observe_ready(self, subject, number):
+        snapshot, _ = self._ready_snapshot(subject, number)
+        return snapshot
+
+    def mark_ready(self, subject, number, operation_key):
+        value = self._subject(subject)
+        if operation_key != value.ready_operation_key(number):
+            raise DeliveryError("delivery_operation_binding")
+        snapshot, node_id = self._ready_snapshot(value, number)
+        if (node_id is None or len(snapshot.proposals) != 1 or not _exact_proposal(value, snapshot.proposals[0])
+                or self._ref(value, value.base_ref) != value.base_sha
+                or self._ref(value, value.head_ref) != value.head_sha):
+            raise DeliveryError("delivery_precondition")
+        # GraphQL is the provider's draft promotion operation, not a merge.
+        response = self._run("POST", "graphql", payload={
+            "query": "mutation($id: ID!) { markPullRequestReadyForReview(input: {pullRequestId: $id}) { pullRequest { id isDraft } } }",
+            "variables": {"id": node_id},
+        })
+        if not isinstance(response, dict) or response.get("errors"):
+            raise DeliveryError("github_ready_command_failed")
+
+
 class GhBranchTransport(GhDraftTransport):
     """Push only the trusted host's anchored result ref, with normal Git checks."""
     def __init__(self, *, repository_root, git_path, git_sha256, **kwargs):
@@ -214,6 +267,14 @@ class GhBranchTransport(GhDraftTransport):
         if self._git("cat-file", "-t", value.head_sha) != b"commit":
             raise DeliveryError("delivery_native_result_ref_mismatch")
         self._git("merge-base", "--is-ancestor", value.base_sha, value.head_sha)
+        target = self._checked_remote(value)
+        self._git("-c", "credential.helper=", "-c",
+            f"credential.https://github.com.helper=!{self.gh_path} auth git-credential",
+            "push", "--porcelain", "--no-force", "--no-follow-tags", "--recurse-submodules=no", "--", target,
+            f"{value.head_sha}:refs/heads/{value.head_ref}")
+
+
+    def _checked_remote(self,value):
         # Disallow an effective URL rewrite before sending an exact public URL.
         # Neither Git hooks nor branch protection are disabled.
         self._git("config", "--get-regexp", r"^url\..*\.(insteadof|pushinsteadof)$", expected=1)
@@ -222,7 +283,16 @@ class GhBranchTransport(GhDraftTransport):
         # literal HTTPS argument without a url.insteadOf/pushInsteadOf rule.
         if target.encode("ascii") in self._git("remote").splitlines():
             raise DeliveryError("github_git_remote_alias")
-        self._git("-c", "credential.helper=", "-c",
-            f"credential.https://github.com.helper=!{self.gh_path} auth git-credential",
-            "push", "--porcelain", "--no-force", "--no-follow-tags", "--recurse-submodules=no", "--", target,
-            f"{value.head_sha}:refs/heads/{value.head_ref}")
+        return target
+
+    def fetch_merge_object(self,subject,merge_sha):
+        value=self._subject(subject)
+        if not isinstance(merge_sha,str) or not HEX40.fullmatch(merge_sha):
+            raise DeliveryError('merge_object_invalid')
+        target=self._checked_remote(value)
+        # Fetch just the independently authorized object; no ref, checkout, tag or FETCH_HEAD mutation.
+        self._git('-c','credential.helper=','-c',
+            f'credential.https://github.com.helper=!{self.gh_path} auth git-credential',
+            'fetch','--no-tags','--no-recurse-submodules','--no-write-fetch-head','--',target,merge_sha)
+        if self._git('cat-file','-t',merge_sha)!=b'commit':
+            raise DeliveryError('merge_local_commit_conflict')

@@ -136,6 +136,16 @@ class GhMergeObserver:
                 or git("rev-parse", "--verify", value.head_sha + "^{tree}") != expectation.merge_tree.encode("ascii")):
             raise DeliveryError("merge_local_commit_conflict")
         git("merge-base", "--is-ancestor", value.base_sha, value.head_sha)
+        # The independently observed protected base can have advanced since
+        # this exact merge. Fetch only that observed object if not yet local;
+        # ancestry and final ref identity still have to pass.
+        try:
+            tip_type=git("cat-file","-t",current.base_sha)
+        except DeliveryError:
+            self.transport.fetch_merge_object(value,current.base_sha)
+            tip_type=git("cat-file","-t",current.base_sha)
+        if tip_type!=b"commit":
+            raise DeliveryError("merge_local_commit_conflict")
         git("merge-base", "--is-ancestor", expectation.merge_sha, current.base_sha)
         if self.transport._ref(value, value.base_ref) != current.base_sha:
             raise DeliveryError("merge_base_changed_during_observation")

@@ -117,10 +117,24 @@ def jira_url(path: str) -> str:
     return url
 
 
-def jira_get(path: str) -> dict:
+def jira_credentials(*, reviewer=False) -> tuple[str, str]:
+    """Use separate operator-custodied reviewer credentials; never switch process env."""
+    if reviewer:
+        owner = os.environ.get(OWNER_ACCOUNT_ENV)
+        account = os.environ.get(REVIEWER_ACCOUNT_ENV)
+        email = os.environ.get("JIRA_REVIEWER_EMAIL")
+        token = os.environ.get("JIRA_REVIEWER_API_TOKEN")
+        if email and token:
+            return email, token
+        if (email is not None or token is not None or not account or account != owner
+                or os.environ.get(SHARED_ACCOUNT_ENV) != "1"):
+            raise ValueError("native_reviewer_credentials_unavailable")
+    return os.environ["JIRA_EMAIL"], os.environ["JIRA_API_TOKEN"]
+
+
+def jira_get(path: str, *, reviewer=False) -> dict:
     url = jira_url(path)
-    email = os.environ["JIRA_EMAIL"]
-    token = os.environ["JIRA_API_TOKEN"]
+    email, token = jira_credentials(reviewer=reviewer)
     request = urllib.request.Request(url, headers={"Accept": "application/json"})
     auth = (email + ":" + token).encode()
     request.add_unredirected_header("Authorization", "Basic " + base64.b64encode(auth).decode())
@@ -232,7 +246,7 @@ def verdicts() -> dict[int, dict]:
     return found
 
 
-def native_codex_review_time(number: int, sha: str) -> datetime | None:
+def native_codex_review_time(number: int, sha: str, *, require_clean=False) -> datetime | None:
     """Independent review from the already installed GitHub Codex App, not user text."""
     # Pin identity by both the authenticated GitHub App and its immutable bot ID.
     candidates = []
@@ -280,6 +294,7 @@ def native_codex_review_time(number: int, sha: str) -> datetime | None:
         if (not isinstance(review, dict) or review.get("commit_sha") != sha
                 or review.get("status") != "completed"
                 or type(review.get("has_any_findings")) is not bool
+                or (require_clean and review.get("has_any_findings") is not False)
                 or review.get("has_unresolved_findings") is not False):
             return None
         # The independent code receipt does not attest optional security review.
@@ -557,7 +572,7 @@ def batch_budget_seconds(count: int) -> int:
     return min(BATCH_MAX_SECONDS, max(BATCH_MIN_SECONDS, 60 + BATCH_PR_SECONDS * count))
 
 
-def main() -> int:
+def main(argv=None) -> int:
     # Full option names only: an abbreviation must not turn the dry run into execution.
     parser = argparse.ArgumentParser(allow_abbrev=False)
     mode = parser.add_mutually_exclusive_group()
@@ -567,7 +582,7 @@ def main() -> int:
     parser.add_argument("--pr", type=pr_argument)
     parser.add_argument("--expected-head")
     parser.add_argument("--expected-base-sha")
-    args = parser.parse_args()
+    args = parser.parse_args(argv)
     if args.expected_head is not None and (not args.pr or not re.fullmatch(r"[0-9a-f]{40}", args.expected_head)):
         parser.error("--expected-head requires one PR and exact SHA")
     if args.expected_base_sha is not None and (not args.expected_head

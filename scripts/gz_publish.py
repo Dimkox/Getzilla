@@ -4,6 +4,7 @@
 import base64
 from dataclasses import replace
 from datetime import datetime
+from hashlib import sha256
 import json
 import os
 from pathlib import Path
@@ -274,17 +275,224 @@ class Operator:
         require(api.JIRA_BASE == JIRA, "unexpected Jira origin")
         return any(api.flat(item["body"]).strip() == text for item in api.comments(REVIEW))
 
-    def request(self, text):
+    def request(self, text, *, reviewer=False):
         require(api.JIRA_BASE == JIRA, "unexpected Jira origin")
         document = {"type": "doc", "version": 1, "content": [
             {"type": "paragraph", "content": [{"type": "text", "text": text}]}]}
         request = urllib.request.Request(JIRA + "/rest/api/3/issue/" + REVIEW + "/comment",
                                          data=json.dumps({"body": document}).encode(), method="POST",
                                          headers={"Content-Type": "application/json", "Accept": "application/json"})
-        auth = (os.environ["JIRA_EMAIL"] + ":" + os.environ["JIRA_API_TOKEN"]).encode()
+        email, token = api.jira_credentials(reviewer=reviewer)
+        auth = (email + ":" + token).encode()
         request.add_unredirected_header("Authorization", "Basic " + base64.b64encode(auth).decode())
         with api.open_api_request(request, timeout=20):
             return
+
+
+class NativeReviewTransport:
+    """Use the existing reviewer queue; verify persisted exact author and comment."""
+    def __init__(self, *, reviewer=False):
+        self.reviewer=reviewer
+
+    def observe(self,text,author):
+        require(api.JIRA_BASE==JIRA,'unexpected Jira origin')
+        matches=[str(row['id']) for row in api.comments(REVIEW)
+                 if (row.get('author') or {}).get('accountId')==author
+                 and api.flat(row['body']).strip()==text]
+        require(len(matches)<=1,'ambiguous existing review request')
+        return matches[0] if matches else None
+
+    def request(self,text):
+        if self.reviewer:
+            account=os.environ.get(api.REVIEWER_ACCOUNT_ENV)
+            require(api.JIRA_BASE==JIRA and account and api.jira_get('/rest/api/3/myself',reviewer=True).get('accountId')==account,
+                    'native reviewer identity mismatch')
+            Operator(api.LINUX_ONLY_BRANCH).request(text,reviewer=True)
+        else:
+            Operator(api.LINUX_ONLY_BRANCH).request(text)
+
+
+def native_required_checks_green(sha):
+    wanted={('linux',15368,'github-actions'),('GitGuardian Security Checks',46505,'gitguardian')}
+    latest={}
+    seen=set()
+    total=None
+    count=0
+    for page in range(1,20):
+        data=api.gh_api(GITHUB+f'commits/{sha}/check-runs?filter=all&per_page=100&page={page}')
+        rows=data['check_runs']
+        if type(rows) is not list or len(rows)>100 or type(data['total_count']) is not int:
+            return False
+        if total is None:
+            total=data['total_count']
+        if total!=data['total_count'] or not 0<=total<=1900:
+            return False
+        count+=len(rows)
+        for row in rows:
+            if type(row['id']) is not int or row['id']<=0 or row['id'] in seen:
+                return False
+            seen.add(row['id'])
+            app=row['app']
+            key=(row['name'],app['id'],app['slug'])
+            if key in wanted and row['head_sha']==sha and type(row['id']) is int:
+                if key not in latest or row['id']>latest[key]['id']:
+                    latest[key]=row
+        if len(rows)<100:
+            return count==total and set(latest)==wanted and all(
+                row['status']=='completed' and row['conclusion']=='success' for row in latest.values())
+    return False
+
+
+class NativeOwnerGateTransport:
+    """Independent exact preflight for delegated confirmation; never merges."""
+    def _current(self,subject,number,principal,*,reviewer=False):
+        if (api.JIRA_BASE!=JIRA or subject.repository_id!=REPOSITORY or subject.base_ref!=api.LINUX_ONLY_BRANCH
+                or os.environ.get(api.BASE_REF_ENV)!=api.LINUX_ONLY_BRANCH
+                or api.jira_get('/rest/api/3/myself',reviewer=reviewer).get('accountId')!=principal):
+            return False
+        pr=api.gh_api(GITHUB+f'pulls/{number}')
+        tip=api.gh_api(GITHUB+'git/ref/heads/'+subject.base_ref)
+        body=pr.get('body')
+        if (pr.get('number')!=number or pr.get('state')!='open' or pr.get('draft') is not False
+                or pr.get('mergeable') is not True or pr.get('maintainer_can_modify') is not False
+                or pr['head']['ref']!=subject.head_ref or pr['head']['sha']!=subject.head_sha
+                or pr['base']['ref']!=subject.base_ref or pr['base']['sha']!=subject.base_sha
+                or pr['head']['repo']['full_name']!=REPOSITORY or pr['base']['repo']['full_name']!=REPOSITORY
+                or not isinstance(body,str) or re.findall(r'<!-- getzilla-delivery:([0-9a-f]{64}) -->',body)!=[subject.operation_key]
+                or tip.get('ref')!='refs/heads/'+subject.base_ref or tip['object']['type']!='commit'
+                or tip['object']['sha']!=subject.base_sha):
+            return False
+        return native_required_checks_green(subject.head_sha) and api.review_threads_resolved(number,subject.head_sha)
+
+    def app_review(self,subject,number,reviewer):
+        if (os.environ.get(api.REVIEWER_ACCOUNT_ENV)!=reviewer
+                or (reviewer==os.environ.get(api.OWNER_ACCOUNT_ENV) and os.environ.get(api.SHARED_ACCOUNT_ENV)!='1')
+                or not self._current(subject,number,reviewer,reviewer=True)):
+            return None
+        app=api.native_codex_review_time(number,subject.head_sha,require_clean=True)
+        if app is None:
+            return None
+        review=api.verdicts().get(number)
+        return {'app_created':app.isoformat(),'formal_exists':bool(review and review['sha']==subject.head_sha)}
+
+    def for_review_receipt(self):
+        return NativeReviewTransport(reviewer=True)
+
+    def inspect(self,subject,number,owner):
+        if os.environ.get(api.OWNER_ACCOUNT_ENV)!=owner or not self._current(subject,number,owner):
+            return None
+        review=api.verdicts().get(number)
+        if not review or review['sha']!=subject.head_sha or review['decision']!='одобрено':
+            return None
+        app=api.native_codex_review_time(number,subject.head_sha)
+        if app is None:
+            return None
+        return {'review_digest':sha256(json.dumps(review,sort_keys=True,ensure_ascii=False).encode()).hexdigest(),
+                'review_created':review['created'],'app_created':app.isoformat(),
+                'confirmed':api.owner_confirmed(number,subject.head_sha,review['created'])}
+
+    def execute(self,subject,number,owner,proof):
+        # Re-read normal protected gate immediately before its existing exact
+        # execution path; it owns the reservation and uncertain reconciliation.
+        if proof.get('confirmed') is not True or self.inspect(subject,number,owner)!=proof:
+            return
+        import contextlib
+        import io
+        with contextlib.redirect_stdout(io.StringIO()):
+            api.main(['--execute','--pr',str(number),'--expected-head',subject.head_sha,
+                      '--expected-base-sha',subject.base_sha])
+
+    def _merge_state(self):
+        import fcntl
+        try:
+            lock=api.STATE_FILE.with_name(api.STATE_FILE.name+'.merge.lock')
+            with os.fdopen(os.open(lock,os.O_RDONLY|os.O_NOFOLLOW),'rb') as guard:
+                info=os.fstat(guard.fileno())
+                if not stat.S_ISREG(info.st_mode) or info.st_uid!=os.geteuid() or info.st_mode&0o022:
+                    return None
+                fcntl.flock(guard,fcntl.LOCK_SH)
+                with os.fdopen(os.open(api.STATE_FILE,os.O_RDONLY|os.O_NOFOLLOW),'rb') as file:
+                    info=os.fstat(file.fileno())
+                    if (not stat.S_ISREG(info.st_mode) or info.st_uid!=os.geteuid()
+                            or stat.S_IMODE(info.st_mode)!=0o600 or info.st_size>1_048_576):
+                        return None
+                    raw=file.read(1_048_577)
+                    if len(raw)>1_048_576:
+                        return None
+                    state=json.loads(raw,object_pairs_hook=api.unique_object)
+                return state if api.valid_state(state) else None
+        except (OSError,ValueError,TypeError):
+            return None
+
+    def reconcile_closed(self,subject,number):
+        # Only the existing exact durable attempt may be reconciled. The
+        # normal merger independently requires the matching closed provider
+        # effect and updates its existing reservation; no retry of the PUT.
+        if (subject.repository_id!=REPOSITORY or subject.base_ref!=api.LINUX_ONLY_BRANCH
+                or type(number) is not int or number<=0 or os.environ.get(api.BASE_REF_ENV)!=subject.base_ref):
+            return False
+        state=self._merge_state()
+        if state is None or state.get(f'__merge_attempt__:{number}')!={'sha':subject.head_sha}:
+            return False
+        pr=api.gh_api(GITHUB+f'pulls/{number}')
+        body=pr.get('body')
+        if (pr.get('number')!=number or pr.get('state')!='closed' or pr.get('merged') is not True
+                or pr.get('draft') is not False or pr['head']['sha']!=subject.head_sha
+                or pr['head']['ref']!=subject.head_ref or pr['base']['sha']!=subject.base_sha
+                or pr['base']['ref']!=subject.base_ref or pr['head']['repo']['full_name']!=REPOSITORY
+                or pr['base']['repo']['full_name']!=REPOSITORY or not isinstance(body,str)
+                or re.findall(r'<!-- getzilla-delivery:([0-9a-f]{64}) -->',body)!=[subject.operation_key]):
+            return False
+        import contextlib
+        import io
+        with contextlib.redirect_stdout(io.StringIO()):
+            api.main(['--execute','--pr',str(number),'--expected-head',subject.head_sha,
+                      '--expected-base-sha',subject.base_sha])
+        return True
+
+    def receipt(self,subject,number):
+        if (subject.repository_id!=REPOSITORY or subject.base_ref!=api.LINUX_ONLY_BRANCH
+                or type(number) is not int or number<=0):
+            return None
+        state=self._merge_state()
+        if (state is None or f'__merge_attempt__:{number}' in state
+                or state.get(str(number))!=f'# {number}: слит SHA {subject.head_sha}'):
+            return None
+        pr=api.gh_api(GITHUB+f'pulls/{number}')
+        if (pr.get('number')!=number or pr.get('state')!='closed' or pr.get('merged') is not True
+                or pr.get('draft') is not False or pr['head']['sha']!=subject.head_sha
+                or pr['head']['ref']!=subject.head_ref or pr['base']['sha']!=subject.base_sha
+                or pr['base']['ref']!=subject.base_ref or pr['head']['repo']['full_name']!=REPOSITORY
+                or pr['base']['repo']['full_name']!=REPOSITORY):
+            return None
+        merge=pr.get('merge_commit_sha')
+        if not isinstance(merge,str) or not re.fullmatch(r'[0-9a-f]{40}',merge):
+            return None
+        commit=api.gh_api(GITHUB+'git/commits/'+merge)
+        if (commit.get('sha')!=merge or [row['sha'] for row in commit['parents']]!=[subject.base_sha,subject.head_sha]
+                or not isinstance(commit['tree']['sha'],str) or not re.fullmatch(r'[0-9a-f]{40}',commit['tree']['sha'])):
+            return None
+        return {'merge_sha':merge,'merge_tree':commit['tree']['sha']}
+
+    def for_confirmation(self,after):
+        return NativeOwnerComments(after)
+
+
+class NativeOwnerComments:
+    def __init__(self,after):
+        self.after=after
+
+    def observe(self,text,author):
+        require(api.JIRA_BASE==JIRA,'unexpected Jira origin')
+        matches=[str(row['id']) for row in api.comments(api.JIRA_COMMENT_ISSUE)
+                 if (row.get('author') or {}).get('accountId')==author
+                 and api.flat(row['body']).strip()==text and datetime.fromisoformat(row['created'])>self.after]
+        require(len(matches)<=1,'ambiguous existing owner confirmation')
+        return matches[0] if matches else None
+
+    def request(self,text):
+        require(api.JIRA_BASE==JIRA,'unexpected Jira origin')
+        api.jira_comment(text)
 
 
 def candidate_branch(manifest, base_ref):
@@ -449,7 +657,23 @@ def publish(outbox, state, remote, *, base_ref="main", issue_number=None):
         os.close(lock)
 
 
-if __name__ == "__main__":
+def main():
+    native = os.environ.get("FACTORY_NATIVE_DELIVERY_ENABLED", "false")
+    if native == "true":
+        # The existing operator timer consumes one configured native tick. Its
+        # host profile refuses simultaneous legacy packet scope and missing custody.
+        sys.path.insert(0, str(Path(__file__).resolve().parents[1] / ".getzilla"))
+        from getzilla.native_delivery_authority import NativeDeliveryAuthority
+        from getzilla.workflow_factory_port import NativeWorkflowPort
+        from getzilla_factory.workflow import configure_native_workflow_port
+        configure_native_workflow_port(NativeWorkflowPort)
+        from getzilla_factory.native_delivery_controller import BoundedGitHubRunner
+        from getzilla_factory.native_delivery_host import main as native_main
+        return native_main(authority_port=NativeDeliveryAuthority(BoundedGitHubRunner()),
+                           review_transport=NativeReviewTransport(), owner_gate_transport=NativeOwnerGateTransport())
+    if native != "false":
+        print("Factory publication failed invalid native profile", file=sys.stderr)
+        return 1
     try:
         base = export.packet_scope.configured_base_ref()
         _, outbox = export.paths_for(base)
@@ -457,4 +681,9 @@ if __name__ == "__main__":
                 issue_number=export.packet_scope.configured_issue(base))
     except Exception as exc:
         print("Factory publication failed", type(exc).__name__, file=sys.stderr)
-        raise SystemExit(1) from None
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
