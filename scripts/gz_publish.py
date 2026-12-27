@@ -699,8 +699,10 @@ def main():
         configure_native_workflow_port(NativeWorkflowPort)
         from getzilla_factory.native_delivery_controller import BoundedGitHubRunner
         from getzilla_factory.native_delivery_host import main as native_main
+        from scripts.getzilla_native_release_host import compose_native_release
         return native_main(authority_port=NativeDeliveryAuthority(BoundedGitHubRunner()),
-                           review_transport=NativeReviewTransport(), owner_gate_transport=NativeOwnerGateTransport())
+                           review_transport=NativeReviewTransport(), owner_gate_transport=NativeOwnerGateTransport(),
+                           release_factory=compose_native_release)
     if native != "false":
         print("Factory publication failed invalid native profile", file=sys.stderr)
         return 1

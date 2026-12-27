@@ -632,6 +632,10 @@ class FirstMergePostgresTests(unittest.TestCase):
         observer_fixture.run("checkout", "-q", "--detach", expectation.merge_sha)
         from getzilla_factory.workflow import verify_historical_merge_identity
         with store._transaction() as cursor:
+            from getzilla_factory.native_terminal import verify_terminal_root_actor
+            verify_terminal_root_actor(cursor,root,value.repository_id,sample.actor)
+            with self.assertRaisesRegex(DeliveryError,'terminal_merge_root_actor_mismatch'):
+                verify_terminal_root_actor(cursor,root,value.repository_id,replace(sample.actor,actor_id='other'))
             self.assertTrue(verify_historical_merge_identity(cursor, value))
             for mismatched in (replace(value, head_sha="e" * 40), replace(value, subject_digest="9" * 64),
                                replace(value, verdict_digest="8" * 64), replace(value, fence=value.fence + 1)):

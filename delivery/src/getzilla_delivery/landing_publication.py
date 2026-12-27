@@ -75,6 +75,9 @@ def _validate_schema(connection):
 
 
 class PublicationStore:
+    request_type = PublicationRequestV1
+    scope = "owner-controlled-filesystem"
+
     def __init__(self, root: Path, *, readonly: bool = False):
         self.root = Path(root)
         self._root_descriptor = private_root(self.root)
@@ -165,11 +168,11 @@ class PublicationStore:
         ).fetchone()
         if row is None:
             raise PublicationError("publication_request_unavailable")
-        request = PublicationRequestV1.from_dict(decode(bytes(row[0])))
+        request = self.request_type.from_dict(decode(bytes(row[0])))
         if request.request_digest != request_digest or row[1] not in PHASES:
             raise PublicationError("publication_state_record")
         return {
-            "schema_version": 1, "scope": "owner-controlled-filesystem",
+            "schema_version": 1, "scope": self.scope,
             "request": request.to_dict(), "phase": row[1],
             "observation": decode(bytes(row[2])) if row[2] is not None else None,
             "grant_digest": row[3], "reason": row[4], "updated_at": row[5],

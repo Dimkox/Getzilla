@@ -346,6 +346,23 @@ class ExecutionPersistencePostgresTests(unittest.TestCase):
                            (value.key("tag"),))
             self.assertEqual(cursor.fetchone()[0], 1)
 
+    def test_release_dispatch_reservation_state_never_records_or_authorizes_write(self):
+        value=release_dispatch_intent('9.0.106')
+        authority=mock.Mock(return_value=True)
+        journal=self.release_dispatch_journal(authority=authority)
+        self.assertEqual(journal.reservation_state(value,'tag'),'absent')
+        self.assertEqual(journal.reservation_state(value,'release'),'absent')
+        authority.assert_not_called()
+        with self.runtime_store()._transaction() as cursor:
+            cursor.execute('SELECT count(*) FROM factory.command_results WHERE idempotency_key=%s',(value.key('tag'),))
+            self.assertEqual(cursor.fetchone()[0],0)
+        self.assertEqual(journal.reserve(value,'tag'),'reserved')
+        authority.reset_mock()
+        self.assertEqual(journal.reservation_state(value,'tag'),'unknown')
+        authority.assert_not_called()
+        with self.assertRaises(StoreError):
+            journal.reservation_state(replace(value,artifact_sha256='e'*64),'tag')
+
     def test_release_dispatch_authority_rechecked_inside_lock_and_does_not_reserve_on_refusal(self):
         value = release_dispatch_intent("9.0.102")
         authority = mock.Mock(side_effect=[True, False])
@@ -399,6 +416,37 @@ class ExecutionPersistencePostgresTests(unittest.TestCase):
             cursor.execute("SELECT count(*) FROM factory.command_results WHERE idempotency_key=%s",
                            (value.key("observed"),))
             self.assertEqual(cursor.fetchone()[0], 1)
+
+    def test_release_asset_bytes_and_identity_share_one_durable_receipt(self):
+        from hashlib import sha256
+        raw=b'exact release asset'
+        value=replace(release_dispatch_intent('9.0.105'),artifact_sha256=sha256(raw).hexdigest(),artifact_size=len(raw))
+        exact=dict(repository='Dimkox/Getzilla',tag=value.tag,tag_object='d'*40,
+            source_commit=value.source_commit,source_tree=value.source_tree,release_id=11,asset_id=12,
+            artifact_name=value.artifact_name,artifact_sha256=value.artifact_sha256,artifact_size=value.artifact_size,
+            url=f'https://github.com/Dimkox/Getzilla/releases/tag/{value.tag}')
+        self.release_dispatch_journal().reserve(value,'tag')
+        self.release_dispatch_journal(observe_tag=mock.Mock(return_value=release_dispatch_tag(value))).reserve(value,'release')
+        changed={**exact,'asset_id':13}
+        with self.assertRaisesRegex(ReleaseDispatchError,'release_asset_observation_changed'):
+            self.release_dispatch_journal(observe_release=mock.Mock(side_effect=[exact,changed])).complete_bytes(value,lambda *_:raw)
+        with self.assertRaisesRegex(ReleaseDispatchError,'release_asset_bytes_mismatch'):
+            self.release_dispatch_journal(observe_release=mock.Mock(return_value=exact)).complete_bytes(value,lambda *_:b'wrong')
+        with self.runtime_store()._transaction() as cursor:
+            cursor.execute('SELECT count(*) FROM factory.command_results WHERE idempotency_key=%s',(value.key('observed'),))
+            self.assertEqual(cursor.fetchone()[0],0)
+        observer=mock.Mock(return_value=exact)
+        reader=mock.Mock(return_value=raw)
+        journal=self.release_dispatch_journal(observe_release=observer)
+        self.assertEqual(journal.complete_bytes(value,reader),('observed',raw))
+        reader.assert_called_once_with(value,exact)
+        self.assertEqual(journal.verified_observation(value),exact)
+        with self.assertRaises((ReleaseDispatchError,StoreError)):
+            self.release_dispatch_journal(observe_release=mock.Mock(return_value=changed)).verified_observation(value)
+        self.assertEqual(journal.complete_bytes(value,reader),('observed',raw))
+        with self.runtime_store()._transaction() as cursor:
+            cursor.execute('SELECT result FROM factory.command_results WHERE idempotency_key=%s',(value.key('asset_verified'),))
+            self.assertEqual(cursor.fetchone()[0]['observation'],exact)
 
     @classmethod
     def setUpClass(cls):

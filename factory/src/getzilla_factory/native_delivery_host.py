@@ -35,7 +35,7 @@ _PATHS = ('workflow_root', 'holdout_path', 'scratch', 'gh_path', 'git_path')
 def parse_profile(raw):
     value = _strict_json(raw)
     if (type(value) is not dict or set(value) != _FIELDS or type(value['version']) is not int
-            or value['version'] != 1 or not selected_linux_delivery_base(value['repository'],value['base_ref'])):
+            or value['version'] not in (1,2) or not selected_linux_delivery_base(value['repository'],value['base_ref'])):
         raise DeliveryError('native_delivery_profile_invalid')
     for key in _PATHS:
         item = value[key]
@@ -100,7 +100,7 @@ def _grant(authority_port, root, policy_id, subject, key):
     return authority_port.grant(root,policy_id,resource,key)
 
 
-def run_host_tick(profile, settings, *, authority_port, review_transport, owner_gate_transport):
+def run_host_tick(profile, settings, *, authority_port, review_transport, owner_gate_transport, release_factory=None):
     from .native_owner_gate import NativeOwnerGate
     from .native_merge_consumer import NativeMergeConsumer
     from .native_continuation import NativeContinuation
@@ -137,6 +137,7 @@ def run_host_tick(profile, settings, *, authority_port, review_transport, owner_
                 gh_sha256=profile['gh_sha256'],auth_environment=lambda: dict(profile['auth_environment']),runner=runner)
     transport=GhBranchTransport(repository_root=root,git_path=Path(profile['git_path']),git_sha256=profile['git_sha256'],**common)
     ci=GhCIObserver(**common)
+    terminal=(release_factory(profile,service,actor,transport,authority_port,runner) if release_factory is not None else None)
     checks=(CheckRequirement('github-actions','linux'),CheckRequirement('gitguardian','GitGuardian Security Checks'))
     controller=NativeDeliveryController(service,transport,ci,PostgresDeliveryJournal(store,actor),actor=actor,
         external_grant=lambda subject,key:_grant(authority_port,root,profile['policy_id'],subject,key),required_checks=checks,
@@ -150,20 +151,26 @@ def run_host_tick(profile, settings, *, authority_port, review_transport, owner_
         merge_consumer=NativeMergeConsumer(service,actor,transport,owner_gate_transport,profile['owner_account'],
             continuation=NativeContinuation(service,actor,transport,owner_gate_transport,profile['product_root'],
                 profile['session_id'],lambda subject,key:authority_port.grant(root,profile['policy_id'],'mcp__factory__native_continuation',key),
-                recheck_grant=lambda subject,key:authority_port.recheck(root,profile['policy_id'],'mcp__factory__native_continuation',key))),
+                recheck_grant=lambda subject,key:authority_port.recheck(root,profile['policy_id'],'mcp__factory__native_continuation',key)),terminal=terminal),
         merge_external_grant=lambda subject,key:authority_port.grant(root,profile['policy_id'],'mcp__github__native_merge',key))
+    if terminal is not None:
+        from dataclasses import asdict
+        resumed=controller.merge_consumer.resume_terminal()
+        if resumed is not None:
+            return asdict(resumed)
     return tick_native_candidate(service,controller,Path(profile['holdout_path']),profile['holdout_digest'],
-        Path(profile['scratch']),verifier=identity,validator_actor=validator_actor,adjudicator_actor=adjudicator_actor,actor=actor)
+        Path(profile['scratch']),verifier=identity,validator_actor=validator_actor,adjudicator_actor=adjudicator_actor,actor=actor,
+        holdout_version=profile['version'])
 
 
-def main(*,authority_port=None,review_transport=None,owner_gate_transport=None):
+def main(*,authority_port=None,review_transport=None,owner_gate_transport=None,release_factory=None):
     try:
         if os.environ.get('FACTORY_NATIVE_DELIVERY_ENABLED')!='true' or any(os.environ.get(key) for key in
             ('FACTORY_PACKET_BASE','FACTORY_PACKET_BASE_REF','FACTORY_LINUX_ONLY_ISSUE')):
             raise DeliveryError('native_delivery_profile_not_enabled_or_packet_conflict')
         if authority_port is None or review_transport is None or owner_gate_transport is None:
             raise DeliveryError('native_delivery_authority_port_required')
-        report=run_host_tick(read_profile(),FactorySettings.from_environment(),authority_port=authority_port,review_transport=review_transport,owner_gate_transport=owner_gate_transport)
+        report=run_host_tick(read_profile(),FactorySettings.from_environment(),authority_port=authority_port,review_transport=review_transport,owner_gate_transport=owner_gate_transport,release_factory=release_factory)
         print(json.dumps(report,sort_keys=True))
         return 0
     except Exception as exc:

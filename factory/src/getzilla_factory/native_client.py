@@ -21,6 +21,8 @@ import stat
 import sys
 
 CLIENT = "getzilla-native"
+LOCAL_MODEL = "local/qwen2.5-coder-7b-q4-k-m"
+LOCAL_PROXY = "/run/getzilla-factory-local-model-proxy/model.sock"
 LIMIT = 1024 * 1024
 RESPONSE_LIMIT = 4 * LIMIT
 MAX_OCCURRENCE = 4096
@@ -96,6 +98,12 @@ def validate_names(names):
             raise Refusal("path_forbidden")
 
 
+def valid_native_model(model):
+    """Permit the pinned local artifact or the existing public free model class."""
+    return (isinstance(model, str) and len(model) <= 128
+            and (model == LOCAL_MODEL or (not model.startswith("local/") and _FREE_MODEL.fullmatch(model) is not None)))
+
+
 def bound_model(packet, names):
     """Return the one model of the packet, or refuse a packet that is not for this client."""
     try:
@@ -106,7 +114,7 @@ def bound_model(packet, names):
         model = provider["model_id"]
     except (KeyError, TypeError):
         raise Refusal("scope_mismatch") from None
-    if not isinstance(model, str) or len(model) > 128 or not _FREE_MODEL.fullmatch(model):
+    if not valid_native_model(model):
         raise Refusal("model_not_free")
     return model
 

@@ -14,12 +14,13 @@ class NativeMergedResult(DeliveryStepResult):
     observed_base_tip: str | None = None
     continuation_state: str | None = None
     successor_task_id: str | None = None
+    delivery: dict | None = None
 
 
 class NativeMergeConsumer:
-    def __init__(self,service,actor,transport,gate_port,owner,continuation=None):
+    def __init__(self,service,actor,transport,gate_port,owner,continuation=None,terminal=None):
         self.service,self.actor,self.transport,self.gate_port,self.owner=service,actor,transport,gate_port,owner
-        self.continuation=continuation
+        self.continuation,self.terminal=continuation,terminal
 
     def _result(self,subject,number,state):
         return DeliveryStepResult(state,subject.operation_key,subject.repository_id,subject.base_sha,subject.head_sha,number)
@@ -37,6 +38,12 @@ class NativeMergeConsumer:
         # confirmation and normal endpoint. A success exit is NOT merge proof.
         self.gate_port.execute(subject,number,self.owner,proof)
         return self.observe(subject,number,waiting=True)
+
+    def resume_terminal(self):
+        pending=self.terminal.pending() if self.terminal is not None else None
+        if pending is None:
+            return None
+        return self.observe(pending.subject,pending.proposal_number)
 
     def observe(self,subject,number,*,waiting=False):
         if not isinstance(subject,DeliverySubject) or subject.repository_id not in self.actor.repositories:
@@ -58,7 +65,13 @@ class NativeMergeConsumer:
         self.transport.fetch_merge_object(subject,expectation.merge_sha)
         observer=GhMergeObserver(self.transport)
         effect=observer.observe_merged(expectation,authority=authority)
-        continuation_state,successor=(self.continuation.advance(expectation,effect,observer,authority)
-            if self.continuation is not None else (None,None))
+        pending=self.terminal.pending() if self.terminal is not None else None
+        if pending is not None and pending!=expectation:
+            raise DeliveryError('terminal_merge_receipt_conflict')
+        continuation_state,successor=('continuation_terminal_required',None) if pending else (
+            self.continuation.advance(expectation,effect,observer,authority) if self.continuation is not None else (None,None))
+        delivery=None
+        if continuation_state=='continuation_terminal_required' and self.terminal is not None:
+            delivery=self.terminal.advance(expectation,effect,observer,authority)
         return NativeMergedResult('merge_observed',subject.operation_key,subject.repository_id,subject.base_sha,
-            subject.head_sha,number,expectation.merge_sha,expectation.merge_tree,expectation.operation_key,effect.observed_base_tip,continuation_state,successor)
+            subject.head_sha,number,expectation.merge_sha,expectation.merge_tree,expectation.operation_key,effect.observed_base_tip,continuation_state,successor,delivery)
