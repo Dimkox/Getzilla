@@ -17,8 +17,8 @@ REQUEST_TIMEOUT = 300
 # Keep the adaptive tier aligned with the strict Factory rotator. Allow an
 # extra 30 seconds for the local proxy and response transport, below its
 # 600-second upstream read limit.
-REQUEST_TIMEOUT_STEP = 30
-REQUEST_BYTES_PER_STEP = 32 * 1024
+REQUEST_TIMEOUT_STEP = 120
+REQUEST_BYTES_PER_STEP = 16 * 1024
 REQUEST_TIMEOUT_MAX = 540
 PROXY_RESPONSE_MARGIN = 30
 JSON_ANSWER_CODES = frozenset({
@@ -29,7 +29,11 @@ JSON_ANSWER_CODES = frozenset({
     "answer_not_json_recursion", "answer_not_json_retry_transport",
     "answer_not_json_retry_envelope",
 })
-REFUSAL_CODES = JSON_ANSWER_CODES | frozenset({
+HTTP_RESPONSE_CODES = frozenset(f"response_http_{code}" for code in range(201, 600))
+RESPONSE_DIAGNOSTIC_CODES = HTTP_RESPONSE_CODES | frozenset({
+    "response_invalid", "response_timeout", "response_transport_failed", "proxy_unavailable",
+})
+REFUSAL_CODES = JSON_ANSWER_CODES | RESPONSE_DIAGNOSTIC_CODES | frozenset({
     "model_response_unavailable", "model_id_mismatch", "finish_reason_not_stop",
     "answer_not_json", "invalid_edits", "edit_target_invalid", "non_unique_edit",
     "output_too_large", "scope_mismatch", "packet_file_unavailable", "packet_too_large",
@@ -123,19 +127,35 @@ def request(prompt, sources, *, retry=False):
     head = ("POST /chat/completions HTTP/1.1\r\nHost: 127.0.0.1:18791\r\n"
             "Content-Type: application/json\r\nAccept-Encoding: identity\r\nConnection: close\r\n"
             f"Content-Length: {len(body)}\r\n\r\n").encode()
-    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as client:
-        client.settimeout(_socket_timeout(len(body)))
-        client.connect(PROXY)
-        client.sendall(head + body)
-        with client.makefile("rb") as stream:
-            raw = stream.read(LIMIT + 1)
-    headers, _, data = raw.partition(b"\r\n\r\n")
+    try:
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as client:
+            client.settimeout(_socket_timeout(len(body)))
+            client.connect(PROXY)
+            client.sendall(head + body)
+            with client.makefile("rb") as stream:
+                raw = stream.read(LIMIT + 1)
+    except TimeoutError:
+        raise Refusal("response_timeout") from None
+    except OSError:
+        raise Refusal("response_transport_failed") from None
+    headers, separator, data = raw.partition(b"\r\n\r\n")
     lines = headers.lower().split(b"\r\n")
     sizes = [line.partition(b":")[2].strip() for line in lines if line.startswith(b"content-length:")]
-    if (len(raw) > LIMIT or lines[0].split()[:2] != [b"http/1.1", b"200"]
-            or sizes != [str(len(data)).encode()] or not data):
-        raise ValueError("model response unavailable")
-    return json.loads(data)
+    status = lines[0].split()[:2]
+    if (len(raw) > LIMIT or not separator or len(status) != 2 or status[0] != b"http/1.1"
+            or re.fullmatch(rb"[0-9]{3}", status[1]) is None):
+        raise Refusal("response_invalid")
+    code = int(status[1])
+    if code != 200:
+        if 201 <= code <= 599:
+            raise Refusal(f"response_http_{code}")
+        raise Refusal("response_invalid")
+    if sizes != [str(len(data)).encode()] or not data:
+        raise Refusal("response_invalid")
+    try:
+        return json.loads(data)
+    except (ValueError, RecursionError):
+        raise Refusal("response_invalid") from None
 
 
 def valid_response_model(value):

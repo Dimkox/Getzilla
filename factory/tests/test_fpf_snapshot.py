@@ -205,6 +205,56 @@ class FpfSnapshotTests(unittest.TestCase):
         with self.assertRaisesRegex(FpfBlocked, "optional_context_budget"):
             budget.admit(payloads=(b"12345678",), mandatory=False)
 
+    def test_context_budget_refuses_exhausted_reads_before_fetching_any_part(self):
+        budget = ContextBudget(100, 10, 10, max_payload_bytes=100, max_reads=1)
+        budget.admit(payloads=(b"seed",), mandatory=True)
+        fetched = []
+
+        def parts():
+            for item in (b"one", b"two"):
+                fetched.append(item)
+                yield item
+
+        with self.assertRaisesRegex(FpfBlocked, "mandatory_context_budget"):
+            budget.admit(payloads=parts(), mandatory=True)
+        self.assertEqual(fetched, [])
+        self.assertEqual(budget.reads, 1)
+
+        optional = ContextBudget(100, 10, 10, max_payload_bytes=100, max_reads=1)
+        optional.admit(payloads=(b"seed",), mandatory=False)
+        fetched.clear()
+        with self.assertRaisesRegex(FpfBlocked, "optional_context_budget"):
+            optional.admit(payloads=parts(), mandatory=False)
+        self.assertEqual(fetched, [])
+        self.assertEqual(optional.reads, 1)
+
+    def test_context_budget_refuses_at_first_excess_part_and_stops_fetching(self):
+        budget = ContextBudget(100, 10, 10, max_payload_bytes=5, max_reads=2)
+        fetched = []
+
+        def parts():
+            for item in (b"abc", b"de", b"f", b"g"):
+                fetched.append(item)
+                yield item
+
+        with self.assertRaisesRegex(FpfBlocked, "optional_context_budget"):
+            budget.admit(payloads=parts(), mandatory=False)
+        self.assertEqual(fetched, [b"abc", b"de", b"f"])
+        self.assertEqual(budget.reads, 0)
+
+        window = ContextBudget(21, 10, 10, max_payload_bytes=100, max_reads=2)
+        fetched.clear()
+
+        def window_parts():
+            for item in (b"a", b"b", b"c"):
+                fetched.append(item)
+                yield item
+
+        with self.assertRaisesRegex(FpfBlocked, "optional_context_budget"):
+            window.admit(payloads=window_parts(), mandatory=False)
+        self.assertEqual(fetched, [b"a", b"b"])
+        self.assertEqual(window.reads, 0)
+
     def test_caller_cannot_supply_a_self_attested_low_token_count(self):
         budget = ContextBudget(21, 10, 10, 1000, 1)
         with self.assertRaises(TypeError):

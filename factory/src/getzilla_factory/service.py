@@ -353,10 +353,12 @@ class FactoryService:
         )
 
     def native_verification_source(self, task_id, workspace_result_digest, *, actor: Actor):
-        """Return only the original obligations applicable to this finalized native result."""
+        """Read only the original obligations applicable to this finalized native result."""
         material = self.semantic_candidate(task_id, workspace_result_digest, actor=actor)
-        packet = material.get("packet")
-        if not isinstance(packet, TaskPacketV1) or packet.task_id != task_id:
+        packet, result = material.get("packet"), material.get("result")
+        if (not isinstance(packet, TaskPacketV1) or packet.task_id != task_id
+                or not isinstance(result, WorkspaceResultV1) or result.task_id != task_id
+                or result.workspace_result_digest != workspace_result_digest):
             raise ExecutionContractError("semantic_native_binding_mismatch")
         requirements = self.store.workflow_semantic_requirements(packet, include_source=True)
         return material, requirements
@@ -705,7 +707,8 @@ class FactoryService:
             selected_data = selected.to_dict()
             if packet_writer:
                 context = self.workflow_context(grant, actor=actor)
-                issue = packet_scope.bind(material, workflow_candidate, grant, context)
+                issue = packet_scope.bind(material, workflow_candidate, grant, context,
+                                          base_ref=self.store.workflow_boundary.base_ref)
                 selected_data["capability_policy"]["allowed_paths"] = sorted(issue.plan.files)
                 selected_data["prompt_template_digest"] = hashlib.sha256(packet_scope.prompt(issue).encode()).hexdigest()
             elif native_writer:

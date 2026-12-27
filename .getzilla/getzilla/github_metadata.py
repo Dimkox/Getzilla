@@ -40,6 +40,12 @@ def _url(repository, operation, argument):
         suffix = '/pulls/' + str(argument)
     elif operation == 'commit' and type(argument) is str and re.fullmatch(r'[0-9a-f]{40}', argument):
         suffix = '/git/commits/' + argument
+    elif operation in {'tag_ref', 'release'} and type(argument) is str and re.fullmatch(r'v[0-9]{1,9}\.[0-9]{1,9}\.[0-9]{1,9}', argument):
+        suffix = ('/git/ref/tags/' if operation == 'tag_ref' else '/releases/tags/') + argument
+    elif operation == 'tag_object' and type(argument) is str and re.fullmatch(r'[0-9a-f]{40}', argument):
+        suffix = '/git/tags/' + argument
+    elif operation == 'release_asset' and type(argument) is int and 0 < argument <= 9223372036854775807:
+        suffix = '/releases/assets/' + str(argument)
     else:
         raise MetadataUnavailable('metadata-operation')
     return 'https://api.github.com/repos/' + repository + suffix
@@ -279,6 +285,18 @@ class AnonymousGitHubMetadata:
 
     def commit(self, exact_sha):
         return self._request('commit', exact_sha)
+
+    def tag_ref(self, tag):
+        return self._request('tag_ref', tag)
+
+    def tag_object(self, exact_sha):
+        return self._request('tag_object', exact_sha)
+
+    def release(self, tag):
+        return self._request('release', tag)
+
+    def release_asset(self, asset_id):
+        return self._request('release_asset', asset_id)
 
     def _request(self, operation, argument):
         if self._failed:

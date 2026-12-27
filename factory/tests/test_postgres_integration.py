@@ -316,6 +316,74 @@ class PostgresFactoryTests(unittest.TestCase):
         self.store = self.runtime_store()
         self.service = FactoryService(self.store)
 
+    def test_github_delivery_concurrent_reservations_and_restarted_readback(self):
+        from concurrent.futures import ThreadPoolExecutor
+        from threading import Barrier
+        from getzilla_factory.github_delivery import (DeliveryError, DeliverySubject, PostgresDeliveryJournal, ProposalObservation)
+        from getzilla_factory.models import Actor
+        from getzilla_factory.store import StoreError
+        import uuid
+
+        value = DeliverySubject("Dimkox/Getzilla", str(uuid.uuid4()), str(uuid.uuid4()), 2,
+            "1" * 64, "2" * 64, "3" * 64, "a" * 40, "b" * 40, "main")
+        actor = Actor("delivery-test", "operator", frozenset({"semantic:read"}),
+            frozenset({value.repository_id}))
+        key, request = value.operation_key, value.request()
+        barrier = Barrier(2)
+
+        def reserve():
+            journal = PostgresDeliveryJournal(self.runtime_store(), actor)
+            barrier.wait(timeout=5)
+            return journal.prepare(key, request)
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            outcomes = list(pool.map(lambda _: reserve(), range(2)))
+        self.assertEqual(sorted(outcomes), [False, True])
+        journal = PostgresDeliveryJournal(self.runtime_store(), actor)
+        pr = ProposalObservation(42, value.repository_id, value.base_ref, value.base_sha,
+            value.head_ref, value.head_sha, key, "OPEN", True)
+        journal.complete(key, request, pr)
+        journal.complete(key, request, pr)
+        with self.assertRaises(DeliveryError):
+            journal.complete(key, request, replace(pr, head_sha="c" * 40))
+        with self.assertRaises(StoreError):
+            journal.complete(key, request, replace(pr, number=43))
+        with self.runtime_store()._transaction() as cursor:
+            cursor.execute("SELECT action, result FROM factory.command_results WHERE correlation_id=%s ORDER BY action", (key,))
+            rows = cursor.fetchall()
+        self.assertEqual(len(rows), 2)
+        self.assertEqual({action for action, _ in rows},
+            {"github.delivery.prepare/v1", "github.delivery.observed/v1"})
+
+    def test_github_delivery_branch_and_proposal_have_distinct_immutable_effects(self):
+        from getzilla_factory.github_delivery import (BranchObservation, DeliveryError, DeliverySubject, PostgresDeliveryJournal, ProposalObservation)
+        from getzilla_factory.models import Actor
+        import uuid
+
+        value = DeliverySubject("Dimkox/Getzilla", str(uuid.uuid4()), str(uuid.uuid4()), 2,
+            "1" * 64, "2" * 64, "3" * 64, "a" * 40, "b" * 40, "main")
+        actor = Actor("delivery-test", "operator", frozenset({"semantic:read"}),
+            frozenset({value.repository_id}))
+        journal = PostgresDeliveryJournal(self.runtime_store(), actor)
+        branch_key, branch_request = value.branch_operation_key, value.branch_request()
+        self.assertNotEqual(branch_key, value.operation_key)
+        self.assertTrue(journal.prepare(branch_key, branch_request))
+        ref = BranchObservation(value.repository_id, value.base_ref, value.base_sha, value.head_ref, value.head_sha)
+        journal.complete(branch_key, branch_request, ref)
+        journal.complete(branch_key, branch_request, ref)
+        self.assertFalse(journal.prepare(branch_key, branch_request))
+        with self.assertRaises(DeliveryError):
+            journal.complete(branch_key, branch_request, replace(ref, head_sha="c" * 40))
+        self.assertTrue(journal.prepare(value.operation_key, value.request()))
+        pr = ProposalObservation(42, value.repository_id, value.base_ref, value.base_sha,
+            value.head_ref, value.head_sha, value.operation_key, "OPEN", True)
+        journal.complete(value.operation_key, value.request(), pr)
+        with self.runtime_store()._transaction() as cursor:
+            cursor.execute("SELECT correlation_id, result->>'state' FROM factory.command_results WHERE correlation_id IN (%s,%s)", (branch_key, value.operation_key))
+            rows = set(cursor.fetchall())
+        self.assertEqual(rows, {(branch_key, "prepared"), (branch_key, "branch_observed"),
+            (value.operation_key, "prepared"), (value.operation_key, "proposal_observed")})
+
     def test_t03_pdf_bootstrap_checks_bytes_and_consumes_only_committed_root(self):
         from hashlib import sha256
         from io import BytesIO
@@ -508,9 +576,64 @@ class PostgresFactoryTests(unittest.TestCase):
             snapshot = store.workflow_ready(owner=WORKER.actor_id)
             self.assertEqual(snapshot['ready'], ['a'])
             self.assertEqual(snapshot['blocked']['b'], ['dependency:a'])
-            report = store.product_report(root_id, root.repository_id, 'claw', mission_children=())
+            default_report = store.product_report(root_id, root.repository_id, 'claw')
+            report = store.product_report(root_id, root.repository_id, 'claw', mission_children=(), provider_usage=True)
             self.assertTrue(report['mission_attempts']['complete'])
             self.assertEqual(report['mission_attempts']['observed_tasks'], 3)
+            self.assertEqual(report['provider_usage'], {
+                'attempt_history_complete': True, 'total_attempts': 0, 'known_attempts': 0,
+                'attempts_with_observations': 0, 'known_subtotal_usd_micros': None,
+            })
+            # The report's authorization alone does not establish that the roster
+            # is the exact persisted graph publication. Corrupt only this local
+            # disposable database's response, leaving real admissions untouched.
+            from getzilla_factory.workflow import root_workflow_publication_key
+
+            key = root_workflow_publication_key(root_id)
+            original = success.json()
+            for forged in (
+                dict(original, nodes={'a': roster['b'], 'b': roster['a']}),
+                dict(original, nodes={'a': roster['a']}),
+                dict(original, graph_digest='0' * 64),
+            ):
+                with self.subTest(forged=forged):
+                    with psycopg.connect(DATABASE_URL) as connection:
+                        connection.execute("UPDATE factory.command_results SET result=%s::jsonb WHERE idempotency_key=%s",
+                                           (json.dumps(forged), key))
+                    try:
+                        with self.assertRaisesRegex(StoreUnavailable, 'product workflow roster unavailable'):
+                            store.product_report(root_id, root.repository_id, 'claw',
+                                                 mission_children=(), provider_usage=True)
+                    finally:
+                        with psycopg.connect(DATABASE_URL) as connection:
+                            connection.execute("UPDATE factory.command_results SET result=%s::jsonb WHERE idempotency_key=%s",
+                                               (json.dumps(original), key))
+                    self.assertEqual(store.product_report(root_id, root.repository_id, 'claw'), default_report)
+            # Even an intact publication and correlated intake receipt need the
+            # original persisted child admission event and generation.
+            with psycopg.connect(DATABASE_URL) as connection:
+                connection.execute("UPDATE factory.task_events SET action='fixture_missing_intake' "
+                                   "WHERE task_id=%s AND action='intake_queued'", (roster['a'],))
+            try:
+                with self.assertRaisesRegex(StoreUnavailable, 'product workflow roster unavailable'):
+                    store.product_report(root_id, root.repository_id, 'claw', mission_children=())
+            finally:
+                with psycopg.connect(DATABASE_URL) as connection:
+                    connection.execute("UPDATE factory.task_events SET action='intake_queued' "
+                                       "WHERE task_id=%s AND action='fixture_missing_intake'", (roster['a'],))
+            with psycopg.connect(DATABASE_URL) as connection:
+                previous_generation = connection.execute(
+                    "SELECT generation FROM factory.tasks WHERE task_id=%s", (roster['a'],)).fetchone()[0]
+                connection.execute("UPDATE factory.tasks SET generation=generation+1 WHERE task_id=%s", (roster['a'],))
+            try:
+                with self.assertRaisesRegex(StoreUnavailable, 'product workflow roster unavailable'):
+                    store.product_report(root_id, root.repository_id, 'claw', mission_children=())
+            finally:
+                with psycopg.connect(DATABASE_URL) as connection:
+                    connection.execute("UPDATE factory.tasks SET generation=%s WHERE task_id=%s",
+                                       (previous_generation, roster['a']))
+            self.assertTrue(store.product_report(root_id, root.repository_id, 'claw',
+                                                 mission_children=())['mission_attempts']['complete'])
             # After the publication the graph does not depend on the deadline of the root.
             with psycopg.connect(DATABASE_URL) as connection:
                 connection.execute("UPDATE factory.tasks SET deadline_at=clock_timestamp()-interval '1 hour' WHERE task_id=%s",
@@ -1622,6 +1745,11 @@ class PostgresFactoryTests(unittest.TestCase):
             ))
         self.assertEqual(sum(isinstance(item, ResultAdmission) for item in competing_results), 1)
         self.assertEqual(sum(isinstance(item, StoreError) for item in competing_results), 1)
+
+    def test_retained_native_decision_and_accepted_root_are_required_for_source_only_binding(self):
+        from factory.tests.test_claw_target_binding import _NativeTargetBindingFixture
+
+        _NativeTargetBindingFixture.exercise(self)
 
     def test_result_dispatch_is_fenced_restart_safe_and_never_blindly_reposts_unknown(self):
         import psycopg

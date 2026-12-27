@@ -244,13 +244,29 @@ class SupervisedExecutionTests(unittest.TestCase):
         self.assertEqual(self.finish(third["execution_id"])["execution_status"], "succeeded")
 
     def test_live_preview_is_bounded_and_does_not_claim_complete_output(self):
-        self.configure("import time;print('preview-now',flush=True);time.sleep(1.5)")
+        release = self.root / "preview-release"
+        self.configure(
+            "import time;from pathlib import Path;time.sleep(.7);print('preview-now',flush=True);"
+            "release=Path(__file__).with_name('preview-release');deadline=time.monotonic()+8;\n"
+            "while not release.exists() and time.monotonic()<deadline: time.sleep(.02)\n"
+            "assert release.exists()"
+        )
         view = self.start()
-        time.sleep(0.5)
-        observed = self.observe(view["execution_id"])
-        self.assertIn("preview-now", observed["output"]["preview"])
-        self.assertFalse(observed["output"]["complete_output"])
-        self.assertFalse(observed["output"]["evidence_authority"])
+        try:
+            until = time.monotonic() + 7
+            while time.monotonic() < until:
+                observed = self.observe(view["execution_id"])
+                if "preview-now" in observed["output"]["preview"]:
+                    break
+                self.assertNotIn(observed["execution_status"], store.TERMINAL)
+                time.sleep(0.05)
+            else:
+                self.fail("live preview did not arrive within bound")
+            self.assertNotIn(observed["execution_status"], store.TERMINAL)
+            self.assertFalse(observed["output"]["complete_output"])
+            self.assertFalse(observed["output"]["evidence_authority"])
+        finally:
+            release.touch()
         self.assertEqual(self.finish(view["execution_id"])["execution_status"], "succeeded")
 
     def test_installed_file_and_archive_payloads_run_the_native_supervisor(self):

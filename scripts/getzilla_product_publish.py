@@ -21,20 +21,18 @@ from getzilla import workflow_artifacts as artifacts
 from getzilla.intake_publication import ZERO, _raw, cut_digest, read_intake_cut
 from getzilla.state import current_session, task_transition
 from getzilla.util import tree_fingerprint
+from getzilla.workflow_factory_port import NativeWorkflowPort
 
 GRAPH = "task-graph.json"
 
 
-class NativeProduct:
+class NativeProduct(NativeWorkflowPort):
     """The native intake, compiler and CAS of one checkout; the native code keeps every authority check."""
 
     read_intake = staticmethod(read_intake_cut)
     cut_digest = staticmethod(cut_digest)
     compile_graph = staticmethod(artifacts.compile_task_graph)
     converge = staticmethod(artifacts.converge)
-
-    def __init__(self, root):
-        self.root = Path(root).resolve(strict=True)
 
     def prepare_intake(self, root, request, expected_cut, expected_state):
         """Record the intake through the native owner command of this checkout, in the current session."""
@@ -96,7 +94,14 @@ class NativeProduct:
 def main(argv=None):
     from getzilla_factory.cli import main as factory_main
 
-    return factory_main(argv, native_product=NativeProduct(ROOT))
+    from getzilla_factory.workflow import configure_native_workflow_port
+
+    configure_native_workflow_port(NativeWorkflowPort)
+    args = sys.argv[1:] if argv is None else argv
+    if args == ["serve-native"]:
+        from getzilla_factory.server import main as serve
+        return serve()
+    return factory_main(args, native_product=NativeProduct(ROOT))
 
 
 if __name__ == "__main__":

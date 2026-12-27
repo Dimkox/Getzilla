@@ -239,6 +239,7 @@ class ExecutionRecovery:
         attempted = 0
         orphaned = cancelled = cleanup_failed = terminalize_failed = 0
         fresh = [candidate for candidate in page.candidates if candidate.source == "fresh"]
+        fresh.sort(key=lambda candidate: candidate.cursor)
         retries = [
             candidate
             for candidate in page.candidates
@@ -346,6 +347,7 @@ class ExecutionRecovery:
                 )
             except Exception:
                 cleanup_failed += 1
+                terminalize_failed += 1
         if not fresh_blocked and page_consumed and not page.exhausted:
             if page.scanned_through is None or safe_cursor != page.scanned_through:
                 raise ValueError("invalid_recovery_page_watermark")

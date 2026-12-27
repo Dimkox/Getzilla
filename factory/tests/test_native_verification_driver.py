@@ -91,6 +91,19 @@ class NativeDriverTests(unittest.TestCase):
         self.assertFalse(findings)
         self.assertTrue(all(entry.status == "proven" and entry.evidence_refs for entry in coverage[0].entries))
 
+    def test_original_source_changed_during_probe_cannot_publish(self):
+        from unittest.mock import patch
+        material, source = self.service.native_verification_source(
+            self.result.task_id, self.result.workspace_result_digest, actor=self.actor)
+        changed = dict(source)
+        key = self.plan[0].requirement.key
+        changed[key] = {**source[key], "statement": "changed original requirement"}
+        with patch.object(self.service, "native_verification_source",
+                          side_effect=[(material, source), (material, changed)]):
+            with self.assertRaisesRegex(ContractError, "native_verification_source_stale"):
+                self.verify(self.plan)
+        self.assertIsNone(self.coordinator.published)
+
     def test_writer_context_cannot_be_replaced_by_driver(self):
         writer_context = self.coordinator.material["packet"].authority.prompt_template_digest
         self.verifier = replace(self.verifier, context_digest=writer_context)
