@@ -17,6 +17,7 @@ import platform
 from pathlib import Path
 from typing import Protocol
 
+from . import model_proxy, native_client
 from .local_writer import IntegratedParentStart, LocalWriter, LocalWriterResult, WriterStop
 from .model_proxy import ModelProxyError, proxy_lock_path, trusted_proxy_socket
 from .packet_client import CLIENT, MODEL, PROXY
@@ -201,8 +202,9 @@ class _ProxySocketConfine:
     """The boundary of a model writer: the base boundary plus the socket and the tooling mounts."""
 
     def __init__(self, base: WriterConfine, socket_path: Path, ro_paths: tuple[Path, ...] = (),
-                 *, packet_only: bool = False):
+                 *, packet_only: bool = False, verify_socket=None):
         self.packet_only = packet_only
+        self._verify_socket = verify_socket
         self._base = base
         self._socket_path = socket_path
         self._ro_paths = ro_paths
@@ -219,6 +221,8 @@ class _ProxySocketConfine:
                 return self._base.command(replace(spec, read_only_check=True))
             if not spec.packet_files:
                 raise ModelWriterError("model_writer_files_empty")
+        if self._verify_socket is not None:
+            self._verify_socket()
         return self._base.command(replace(spec, bind_paths=spec.bind_paths + (self._socket_path,),
                                           ro_paths=self._ro_paths))
 
@@ -237,8 +241,11 @@ class ModelProxyLock:
         # can never mix in one journal window. A second worker on the same socket refuses here,
         # before any task is claimed; a missing or unreadable lock file is a stable refusal.
         self.socket_path = socket_path
+        self._local_identity = None
         try:
-            descriptor = os.open(proxy_lock_path(socket_path), os.O_RDONLY)
+            if socket_path == model_proxy.LOCAL_MODEL_PROXY:
+                self._local_identity = self._socket_identity(socket_path)
+            descriptor = os.open(proxy_lock_path(socket_path), os.O_RDONLY | os.O_NOFOLLOW)
         except OSError as exc:
             raise ModelWriterError("model_proxy_lock_unavailable") from exc
         try:
@@ -247,12 +254,29 @@ class ModelProxyLock:
             os.close(descriptor)
             raise ModelWriterError("model_proxy_in_use") from exc
         self._stream = os.fdopen(descriptor, "r")
+        if self._local_identity is not None:
+            try:
+                self.verify_current()
+            except ModelWriterError:
+                self._stream.close()
+                raise
+
+    @staticmethod
+    def _socket_identity(path):
+        info = path.lstat()
+        return info.st_dev, info.st_ino, info.st_ctime_ns, info.st_mode
 
     def verify_current(self) -> None:
         """Refuse to use a journal whose lock path no longer names our open file."""
         try:
+            if self._local_identity is not None and (
+                    trusted_proxy_socket(self.socket_path) != self.socket_path
+                    or self._socket_identity(self.socket_path) != self._local_identity):
+                raise ModelWriterError("model_proxy_socket_untrusted")
             held = os.fstat(self._stream.fileno())
             current = os.stat(proxy_lock_path(self.socket_path), follow_symlinks=False)
+        except ModelProxyError as exc:
+            raise ModelWriterError(str(exc)) from exc
         except OSError as exc:
             raise ModelWriterError("model_proxy_lock_replaced") from exc
         if (held.st_dev, held.st_ino) != (current.st_dev, current.st_ino):
@@ -270,13 +294,20 @@ class LocalModelWriter:
             # The boundary of the writer is the acceptance condition of T06: a provider with a model
             # never runs without it, and isolation stays off by default.
             raise ModelWriterError("model_writer_requires_boundary")
-        native_command = model.command(proxy_socket.resolve()) if closed_files_only else None
+        strict_local = model.identity.model_id == native_client.LOCAL_MODEL
+        if strict_local and proxy_socket != model_proxy.LOCAL_MODEL_PROXY:
+            raise ModelWriterError("model_proxy_socket_untrusted")
+        requested_socket = proxy_socket if strict_local else proxy_socket.resolve()
+        native_command = model.command(requested_socket) if closed_files_only else None
         if native_command is not None and _files_marker(native_command) is None:
             raise ModelWriterError("native_writer_files_marker_required")
         self._proxy_lock = proxy_lock if proxy_lock is not None else ModelProxyLock(proxy_socket)
         socket_path = self._proxy_lock.socket_path
-        if socket_path != proxy_socket.resolve():
+        if socket_path != requested_socket:
             raise ModelWriterError("model_proxy_socket_untrusted")
+        if strict_local:
+            self._proxy_lock.verify_current()
+        self._strict_local = strict_local
         # The policy of the tooling runs on the canonical path (symlinks resolved), so a link
         # into /etc is the same refusal as /etc itself, and it runs before the check of the
         # existence, so /etc/getzilla-factory is forbidden whether or not it exists on this
@@ -330,7 +361,8 @@ class LocalModelWriter:
         self.proxy_socket = socket_path
         self._writer = LocalWriter(
             repository, runtime, command, (("/usr/bin/false",),) if packet_only else checks,
-            confine=_ProxySocketConfine(confine, socket_path, ro_paths, packet_only=packet_only or closed_files_only),
+            confine=_ProxySocketConfine(confine, socket_path, ro_paths, packet_only=packet_only or closed_files_only,
+                                        verify_socket=self._proxy_lock.verify_current if strict_local else None),
             native_regression=closed_files_only,
             # The proof of the run keeps the client, the model, the tooling and the operating
             # system: the client command and the checks are hashed beside them, and the OS is
@@ -350,6 +382,8 @@ class LocalModelWriter:
             integrated_parent: IntegratedParentStart | None = None) -> LocalWriterResult:
         # The files of the closed area are the allowed paths of the packet, read per run: an
         # empty list has no writable file, so the run is refused before any process starts.
+        if self._strict_local:
+            self._proxy_lock.verify_current()
         files = tuple(packet.capability_policy.allowed_paths)
         if not files:
             raise ModelWriterError("model_writer_files_empty")

@@ -36,8 +36,10 @@ from urllib.parse import urlsplit
 
 import httpx
 
+from .native_client import LOCAL_MODEL, LOCAL_PROXY, _strict_json, Refusal
 from .settings import OPENROUTER_HOST, SettingsError, read_private_file, with_openrouter_attribution
 
+LOCAL_MODEL_PROXY = Path(LOCAL_PROXY)
 MAX_KEY_BYTES = 4096
 MAX_REQUEST_HEAD_BYTES = 32 * 1024
 DEFAULT_MAX_REQUEST_BODY_BYTES = 32 * 1024 * 1024
@@ -160,6 +162,10 @@ def trusted_proxy_socket(path: Path) -> Path:
         raise ModelProxyError("model_proxy_socket_untrusted")
     try:
         resolved = path.resolve(strict=True)
+        # The dedicated local endpoint is an identity, not a path alias. A
+        # resolved public socket is otherwise indistinguishable by uid/mode.
+        if resolved != path and LOCAL_MODEL_PROXY in (path, resolved):
+            raise ModelProxyError("model_proxy_socket_untrusted")
         entry = resolved.lstat()
         parent = resolved.parent.lstat()
     except OSError as exc:
@@ -296,8 +302,13 @@ class ModelProxy:
                  client: httpx.Client | None = None,
                  max_request_body_bytes: int = DEFAULT_MAX_REQUEST_BODY_BYTES,
                  max_response_bytes: int = DEFAULT_MAX_RESPONSE_BYTES,
-                 client_host: str | None = None, attribution: str | None = None):
-        self.socket_path = Path(socket_path)
+                 client_host: str | None = None, attribution: str | None = None,
+                 local_model: bool = False):
+        requested_path = Path(socket_path)
+        self.socket_path = requested_path.resolve(strict=False)
+        if (requested_path != self.socket_path
+                and LOCAL_MODEL_PROXY in (requested_path, self.socket_path)):
+            raise ModelProxyError("model_proxy_local_socket_mismatch")
         if max_request_body_bytes < 1 or max_response_bytes < 1:
             raise ModelProxyError("model_proxy_limit_invalid")
         self._max_request_body_bytes = max_request_body_bytes
@@ -317,6 +328,14 @@ class ModelProxy:
                 or parts.username is not None or parts.password is not None
                 or parts.query or parts.fragment):
             raise ModelProxyError("model_proxy_upstream_invalid")
+        # A local-profile socket must never be repurposed as a public egress.
+        if bool(local_model) != (self.socket_path == LOCAL_MODEL_PROXY):
+            raise ModelProxyError("model_proxy_local_socket_mismatch")
+        if local_model and (parts.scheme != "http" or parts.hostname != "127.0.0.1"
+                            or parts.path.rstrip("/") != "/v1" or attribution is not None
+                            or self._allowed != {("POST", "/chat/completions")}):
+            raise ModelProxyError("model_proxy_local_upstream_invalid")
+        self._local_model = local_model
         self._upstream_url = upstream_url
         self._allowed_host = parts.hostname
         self._allowed_port = parts.port or (443 if parts.scheme == "https" else 80)
@@ -343,6 +362,9 @@ class ModelProxy:
         One request at a time keeps the spend of the model observable: a second caller of the same
         proxy waits instead of calling beside the first.
         """
+        if self.socket_path.resolve(strict=False) != self.socket_path or (
+                self._local_model != (self.socket_path == LOCAL_MODEL_PROXY)):
+            raise ModelProxyError("model_proxy_local_socket_mismatch")
         self._remove_stale_socket()
         with contextlib.suppress(OSError):
             self.socket_path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
@@ -374,7 +396,7 @@ class ModelProxy:
             owned = client is None
             if client is None:
                 client = httpx.Client(base_url=self._upstream_url, timeout=UPSTREAM_TIMEOUT,
-                                      follow_redirects=False)
+                                      follow_redirects=False, trust_env=not self._local_model)
             try:
                 while stop is None or not stop.is_set():
                     try:
@@ -441,6 +463,18 @@ class ModelProxy:
             # encoded shape never equals an entry, so it is a 403 before any upstream byte.
             self._reply_error(connection, 403, "model_proxy_not_allowed")
             return
+        if self._local_model or (method == "POST" and target in ("/chat/completions", "/v1/chat/completions")):
+            try:
+                request = _strict_json(body, "response_invalid")
+            except Refusal:
+                request = None
+            named_local = isinstance(request, dict) and request.get("model") == LOCAL_MODEL
+            # Defense in depth: even a running public proxy must refuse the
+            # pinned native-local request before any bytes reach its upstream.
+            if ((self._local_model and (not named_local or request.get("stream") is not False))
+                    or (not self._local_model and named_local)):
+                self._reply_error(connection, 403, "model_proxy_local_model_forbidden")
+                return
         try:
             status, reason, headers, payload = self._forward(client, method, target, headers, body)
         except _BadRequest as exc:
@@ -668,6 +702,8 @@ def main(argv: list[str] | None = None) -> int:
                         help="Name the provider behind the upstream when the upstream is a local proxy "
                              "in front of it (a loopback address only), for example the free-model rotator "
                              "in front of OpenRouter: the attribution of Getzilla goes to that upstream.")
+    parser.add_argument("--local-model", action="store_true",
+                        help="Use the dedicated pinned local model socket and literal loopback upstream only.")
     arguments = parser.parse_args(argv)
     stop = threading.Event()
 
@@ -686,7 +722,8 @@ def main(argv: list[str] | None = None) -> int:
             client_host = arguments.client_host[0]
         ModelProxy(socket_path=arguments.socket_path, key_file=arguments.key_file,
                    upstream_url=arguments.upstream_url, allowed=arguments.allow,
-                   client_host=client_host, attribution=arguments.attribution).serve(stop)
+                   client_host=client_host, attribution=arguments.attribution,
+                   local_model=arguments.local_model).serve(stop)
     except ModelProxyError as exc:
         print(f"model proxy: {exc}", file=sys.stderr)
         return 2

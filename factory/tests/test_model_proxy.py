@@ -10,7 +10,7 @@ import tempfile
 import threading
 import time
 import unittest
-from unittest.mock import patch as mock_patch
+from unittest.mock import Mock, patch as mock_patch
 
 from getzilla_factory.model_proxy import (
     ModelProxy,
@@ -172,6 +172,22 @@ class TrustedSocketTests(TemporaryRoot):
 
 
 class ProxyStartTests(TemporaryRoot):
+    def test_public_proxy_refuses_native_local_body_before_transport(self):
+        from getzilla_factory import model_proxy
+
+        path = self.private_directory() / "model.sock"
+        proxy = self.proxy(socket_path=path, upstream="https://example.test/v1",
+                           allowed=("POST /chat/completions",))
+        body = json.dumps({"model": model_proxy.LOCAL_MODEL, "stream": False,
+                           "messages": [{"role": "user", "content": "fixture-private"}]}).encode()
+        connection, client = Mock(), Mock()
+        with mock_patch.object(proxy, "_read_request", return_value=("POST", "/chat/completions",
+                {"host": "example.test"}, body)), mock_patch.object(proxy, "_forward",
+                return_value=(200, "OK", {}, b"{}")) as forward, mock_patch.object(proxy, "_reply_error") as error:
+            proxy._serve_connection(connection, client)
+        forward.assert_not_called()
+        error.assert_called_once_with(connection, 403, "model_proxy_local_model_forbidden")
+
     def test_refuses_a_key_outside_private_custody(self):
         arguments = {"socket_path": self.private_directory() / "model.sock", "upstream": "https://h.example"}
         with self.assertRaisesRegex(ModelProxyError, "^model_proxy_key_unavailable$"):
@@ -332,6 +348,60 @@ class ProxyServeTests(TemporaryRoot):
         self.addCleanup(stop.set)
         self.addCleanup(thread.join, 5)
         return stop
+
+    def test_local_socket_alias_cannot_enable_generic_remote_proxy(self):
+        from getzilla_factory import model_proxy
+        alias = self.root / "alias"
+        alias.symlink_to(self.directory,target_is_directory=True)
+        with mock_patch.object(model_proxy,"LOCAL_MODEL_PROXY",self.socket_path):
+            with self.assertRaises(ModelProxyError):
+                self.proxy(socket_path=alias / "model.sock",upstream="https://example.test/v1")
+
+    def test_local_socket_refuses_remote_upstream_and_generic_mode(self):
+        from getzilla_factory import model_proxy
+        with mock_patch.object(model_proxy, "LOCAL_MODEL_PROXY", self.socket_path, create=True):
+            with self.assertRaises(ModelProxyError):
+                self.proxy(socket_path=self.socket_path, upstream="https://example.test/v1")
+            with self.assertRaises(ModelProxyError):
+                self.proxy(socket_path=self.socket_path, upstream="https://example.test/v1", local_model=True)
+
+    def test_running_public_proxy_never_forwards_pinned_local_request_via_later_alias(self):
+        from getzilla_factory import model_proxy
+
+        proxy = self.proxy(socket_path=self.socket_path, upstream=f"http://{self.upstream.authority}/v1",
+                           allowed=("POST /chat/completions",))
+        self.start_proxy(proxy)
+        local = self.private_directory("local-proxy") / "model.sock"
+        local.symlink_to(self.socket_path)
+        with mock_patch.object(model_proxy, "LOCAL_MODEL_PROXY", local):
+            body = json.dumps({"model": model_proxy.LOCAL_MODEL, "stream": False,
+                               "messages": [{"role": "user", "content": "fixture-private"}]}).encode()
+            response = unix_request(local, "/chat/completions", body, authority=self.upstream.authority)
+        self.assertEqual(split_response(response)[0], 403)
+        self.assertEqual(self.upstream.calls, [])
+
+    def test_local_model_proxy_forwards_only_exact_local_model_and_measured_usage(self):
+        from getzilla_factory import model_proxy
+        model = "local/qwen2.5-coder-7b-q4-k-m"
+        self.upstream.payload = json.dumps({"model": model, "usage": {
+            "prompt_tokens": 9, "completion_tokens": 4}}).encode()
+        with mock_patch.object(model_proxy, "LOCAL_MODEL_PROXY", self.socket_path, create=True):
+            proxy = self.proxy(socket_path=self.socket_path, upstream=f"http://{self.upstream.authority}/v1",
+                               allowed=("POST /chat/completions",), local_model=True)
+            self.start_proxy(proxy)
+            for body in ({"model": "vendor/other:free", "stream": False}, {"model": model, "stream": True}):
+                response = unix_request(self.socket_path, "/chat/completions", json.dumps(body).encode(),
+                                        authority=self.upstream.authority)
+                self.assertEqual(split_response(response)[0], 403)
+            self.assertEqual(self.upstream.calls, [])
+            response = unix_request(self.socket_path, "/chat/completions",
+                                    json.dumps({"model": model, "stream": False}).encode(),
+                                    authority=self.upstream.authority)
+            self.assertEqual(split_response(response)[0], 200)
+            self.assertEqual(len(self.upstream.calls), 1)
+            records, _ = read_usage_records(self.socket_path, 0)
+            self.assertTrue(records[-1]["complete"])
+            self.assertEqual(records[-1]["model"], model)
 
     def test_packet_client_uses_the_installed_loopback_upstream_over_the_unix_proxy(self):
         from unittest.mock import MagicMock
