@@ -2284,3 +2284,7 @@
 2026-12-27T16:42:25Z merge 0 PR#1268 69b4cc25 #1264/#1259/#1228 merged Jira258/13792
 2026-12-27T16:45:00Z stage 0 PR#1233 3d1161c0 T11 retarget current Linux, FIT PASS
 2026-12-27T16:52:00Z stage 0 PR#1160 a6106d35 strict installed discovery GREEN
+2026-12-27T17:33:07Z merge 0 PR#1233 db92c101 #1232 merged Jira258/13800
+2026-12-27T17:42:00Z stage 0 PR#1272 957f752a T07/T09/T16 exact union FIT PASS
+2026-12-27T17:44:00Z stage 0 PR#1214 3a9d9321 real archive session RED/GREEN7
+2026-12-27T17:47:00Z stage 0 PR#1271 823628ba Bandit fix and exact parent
