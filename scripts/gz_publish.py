@@ -275,14 +275,15 @@ class Operator:
         require(api.JIRA_BASE == JIRA, "unexpected Jira origin")
         return any(api.flat(item["body"]).strip() == text for item in api.comments(REVIEW))
 
-    def request(self, text):
+    def request(self, text, *, reviewer=False):
         require(api.JIRA_BASE == JIRA, "unexpected Jira origin")
         document = {"type": "doc", "version": 1, "content": [
             {"type": "paragraph", "content": [{"type": "text", "text": text}]}]}
         request = urllib.request.Request(JIRA + "/rest/api/3/issue/" + REVIEW + "/comment",
                                          data=json.dumps({"body": document}).encode(), method="POST",
                                          headers={"Content-Type": "application/json", "Accept": "application/json"})
-        auth = (os.environ["JIRA_EMAIL"] + ":" + os.environ["JIRA_API_TOKEN"]).encode()
+        email, token = api.jira_credentials(reviewer=reviewer)
+        auth = (email + ":" + token).encode()
         request.add_unredirected_header("Authorization", "Basic " + base64.b64encode(auth).decode())
         with api.open_api_request(request, timeout=20):
             return
@@ -290,6 +291,9 @@ class Operator:
 
 class NativeReviewTransport:
     """Use the existing reviewer queue; verify persisted exact author and comment."""
+    def __init__(self, *, reviewer=False):
+        self.reviewer=reviewer
+
     def observe(self,text,author):
         require(api.JIRA_BASE==JIRA,'unexpected Jira origin')
         matches=[str(row['id']) for row in api.comments(REVIEW)
@@ -299,7 +303,13 @@ class NativeReviewTransport:
         return matches[0] if matches else None
 
     def request(self,text):
-        Operator(api.LINUX_ONLY_BRANCH).request(text)
+        if self.reviewer:
+            account=os.environ.get(api.REVIEWER_ACCOUNT_ENV)
+            require(api.JIRA_BASE==JIRA and account and api.jira_get('/rest/api/3/myself',reviewer=True).get('accountId')==account,
+                    'native reviewer identity mismatch')
+            Operator(api.LINUX_ONLY_BRANCH).request(text,reviewer=True)
+        else:
+            Operator(api.LINUX_ONLY_BRANCH).request(text)
 
 
 def native_required_checks_green(sha):
@@ -335,10 +345,10 @@ def native_required_checks_green(sha):
 
 class NativeOwnerGateTransport:
     """Independent exact preflight for delegated confirmation; never merges."""
-    def _current(self,subject,number,principal):
+    def _current(self,subject,number,principal,*,reviewer=False):
         if (api.JIRA_BASE!=JIRA or subject.repository_id!=REPOSITORY or subject.base_ref!=api.LINUX_ONLY_BRANCH
                 or os.environ.get(api.BASE_REF_ENV)!=api.LINUX_ONLY_BRANCH
-                or api.jira_get('/rest/api/3/myself').get('accountId')!=principal):
+                or api.jira_get('/rest/api/3/myself',reviewer=reviewer).get('accountId')!=principal):
             return False
         pr=api.gh_api(GITHUB+f'pulls/{number}')
         tip=api.gh_api(GITHUB+'git/ref/heads/'+subject.base_ref)
@@ -357,7 +367,7 @@ class NativeOwnerGateTransport:
     def app_review(self,subject,number,reviewer):
         if (os.environ.get(api.REVIEWER_ACCOUNT_ENV)!=reviewer
                 or (reviewer==os.environ.get(api.OWNER_ACCOUNT_ENV) and os.environ.get(api.SHARED_ACCOUNT_ENV)!='1')
-                or not self._current(subject,number,reviewer)):
+                or not self._current(subject,number,reviewer,reviewer=True)):
             return None
         app=api.native_codex_review_time(number,subject.head_sha,require_clean=True)
         if app is None:
@@ -366,7 +376,7 @@ class NativeOwnerGateTransport:
         return {'app_created':app.isoformat(),'formal_exists':bool(review and review['sha']==subject.head_sha)}
 
     def for_review_receipt(self):
-        return NativeReviewTransport()
+        return NativeReviewTransport(reviewer=True)
 
     def inspect(self,subject,number,owner):
         if os.environ.get(api.OWNER_ACCOUNT_ENV)!=owner or not self._current(subject,number,owner):

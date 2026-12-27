@@ -117,10 +117,24 @@ def jira_url(path: str) -> str:
     return url
 
 
-def jira_get(path: str) -> dict:
+def jira_credentials(*, reviewer=False) -> tuple[str, str]:
+    """Use separate operator-custodied reviewer credentials; never switch process env."""
+    if reviewer:
+        owner = os.environ.get(OWNER_ACCOUNT_ENV)
+        account = os.environ.get(REVIEWER_ACCOUNT_ENV)
+        email = os.environ.get("JIRA_REVIEWER_EMAIL")
+        token = os.environ.get("JIRA_REVIEWER_API_TOKEN")
+        if email and token:
+            return email, token
+        if (email is not None or token is not None or not account or account != owner
+                or os.environ.get(SHARED_ACCOUNT_ENV) != "1"):
+            raise ValueError("native_reviewer_credentials_unavailable")
+    return os.environ["JIRA_EMAIL"], os.environ["JIRA_API_TOKEN"]
+
+
+def jira_get(path: str, *, reviewer=False) -> dict:
     url = jira_url(path)
-    email = os.environ["JIRA_EMAIL"]
-    token = os.environ["JIRA_API_TOKEN"]
+    email, token = jira_credentials(reviewer=reviewer)
     request = urllib.request.Request(url, headers={"Accept": "application/json"})
     auth = (email + ":" + token).encode()
     request.add_unredirected_header("Authorization", "Basic " + base64.b64encode(auth).decode())

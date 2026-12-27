@@ -78,6 +78,72 @@ with patch('getzilla_factory.native_delivery_host.main',side_effect=native):
             with self.assertRaisesRegex(ValueError,'ambiguous'):
                 gz_publish.NativeReviewTransport().observe(body,'operator')
 
+    def test_native_review_receipt_authenticates_distinct_reviewer_without_switching_owner(self):
+        import base64
+        import io
+        import json
+        import os
+        from unittest.mock import patch
+        from scripts import gz_publish
+        api=gz_publish.api
+        credentials={api.OWNER_ACCOUNT_ENV:'owner',api.REVIEWER_ACCOUNT_ENV:'reviewer',
+                     'JIRA_EMAIL':'owner@example.invalid','JIRA_API_TOKEN':'owner-fixture',
+                     'JIRA_REVIEWER_EMAIL':'reviewer@example.invalid','JIRA_REVIEWER_API_TOKEN':'reviewer-fixture'}
+        calls=[]
+        def request(req,timeout):
+            auth=req.get_header('Authorization')
+            identity=base64.b64decode(auth.split()[1]).decode()
+            calls.append((req.get_method(),identity))
+            return io.BytesIO(json.dumps({'accountId':'reviewer' if identity.startswith('reviewer@') else 'owner'}).encode())
+        with patch.dict(os.environ,credentials,clear=True),patch.object(api,'open_api_request',side_effect=request):
+            gate=gz_publish.NativeOwnerGateTransport()
+            gate.for_review_receipt().request('exact app review')
+            self.assertEqual(api.jira_get('/rest/api/3/myself')['accountId'],'owner')
+        self.assertEqual(calls,[('GET','reviewer@example.invalid:reviewer-fixture'),
+                                ('POST','reviewer@example.invalid:reviewer-fixture'),
+                                ('GET','owner@example.invalid:owner-fixture')])
+
+    def test_missing_independent_reviewer_credentials_never_posts_as_owner(self):
+        import os
+        from unittest.mock import patch
+        from scripts import gz_publish
+        api=gz_publish.api
+        credentials={api.OWNER_ACCOUNT_ENV:'owner',api.REVIEWER_ACCOUNT_ENV:'reviewer',
+                     'JIRA_EMAIL':'owner@example.invalid','JIRA_API_TOKEN':'owner-fixture'}
+        with patch.dict(os.environ,credentials,clear=True),patch.object(api,'open_api_request') as request:
+            with self.assertRaises((ValueError,RuntimeError)):
+                gz_publish.NativeOwnerGateTransport().for_review_receipt().request('exact app review')
+            request.assert_not_called()
+
+    def test_shared_account_fallback_requires_the_explicit_existing_policy(self):
+        import os
+        from unittest.mock import patch
+        from scripts import gz_publish
+        api=gz_publish.api
+        credentials={api.OWNER_ACCOUNT_ENV:'same',api.REVIEWER_ACCOUNT_ENV:'same',
+                     'JIRA_EMAIL':'same@example.invalid','JIRA_API_TOKEN':'same-fixture'}
+        with patch.dict(os.environ,credentials,clear=True):
+            with self.assertRaises(ValueError):
+                api.jira_credentials(reviewer=True)
+            with patch.dict(os.environ,{api.SHARED_ACCOUNT_ENV:'1'}):
+                self.assertEqual(api.jira_credentials(reviewer=True),('same@example.invalid','same-fixture'))
+
+    def test_native_reviewer_identity_mismatch_refuses_before_write(self):
+        import io
+        import os
+        from unittest.mock import patch
+        from scripts import gz_publish
+        api=gz_publish.api
+        credentials={api.OWNER_ACCOUNT_ENV:'owner',api.REVIEWER_ACCOUNT_ENV:'reviewer',
+                     'JIRA_EMAIL':'owner@example.invalid','JIRA_API_TOKEN':'owner-fixture',
+                     'JIRA_REVIEWER_EMAIL':'reviewer@example.invalid','JIRA_REVIEWER_API_TOKEN':'reviewer-fixture'}
+        with patch.dict(os.environ,credentials,clear=True),patch.object(api,'open_api_request',
+                side_effect=lambda *_args,**_kwargs:io.BytesIO(b'{"accountId":"other"}')) as request:
+            with self.assertRaisesRegex(ValueError,'identity mismatch'):
+                gz_publish.NativeOwnerGateTransport().for_review_receipt().request('exact app review')
+            self.assertEqual(request.call_count,1)
+            self.assertEqual(request.call_args.args[0].get_method(),'GET')
+
     def test_native_gate_requires_current_owner_app_review_and_both_checks(self):
         from datetime import datetime, timezone
         from dataclasses import replace
