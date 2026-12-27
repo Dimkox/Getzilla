@@ -149,6 +149,10 @@ class NativeContinuation:
                 raise DeliveryError('continuation_merge_observation_changed')
             if not live_authority(expectation,digest):
                 raise DeliveryError('continuation_authority_refused')
+            self.service.store._preflight_workflow_after_integration(cursor,self.root_id,expectation,
+                expected_intent_digest=root.intent_digest,observation=effect,handoffs=handoffs,actor=self.actor,now=now)
+            if not live_authority(expectation,digest):
+                raise DeliveryError('continuation_authority_refused')
             self.transport.advance_workflow_root(expectation.subject,expectation.merge_sha)
         # Author the new-head grant outside the native transition lock. The
         # store callback only rechecks it in-process (the authoring CLI needs

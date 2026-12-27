@@ -213,3 +213,14 @@ class NativeContinuationTests(TestCase):
                 self.consumer.advance(self.expectation,self.effect,self.observer,self.authority)
         self.transport.advance_workflow_root.assert_not_called()
         self.grant.assert_not_called()
+
+    def test_shared_preflight_refusal_keeps_checkout_unchanged(self):
+        self.service.store._preflight_workflow_after_integration.side_effect = WorkflowRejected('continuation-proposal-unavailable')
+        with patch.object(self.boundary,'_snapshot',return_value=self.first_snapshot()), \
+                patch.object(self.consumer,'_m0',return_value={'exact_head_sha':self.expectation.merge_sha}), \
+                patch.object(self.observer,'observe_merged',return_value=self.effect):
+            with self.assertRaisesRegex(WorkflowRejected,'continuation-proposal-unavailable'):
+                self.consumer.advance(self.expectation,self.effect,self.observer,self.authority)
+        self.service.store._preflight_workflow_after_integration.assert_called_once()
+        self.transport.advance_workflow_root.assert_not_called()
+        self.service.store.refresh_workflow_after_integration.assert_not_called()
