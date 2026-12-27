@@ -2275,3 +2275,9 @@
 2026-12-25T22:52:00Z stage 0 PR#1259 1e37e788 GREEN112 Linux CI; review quota
 2026-12-25T22:52:00Z stage 0 PR#1260 5f3bcc3b publisher branch bound GREEN37
 2026-12-25T22:52:00Z stage 0 PR#1261 91e721d1 branch intake bwrap real clone PASS GREEN27
+2026-12-27T10:30:42Z merge 0 PR#1261 6719046b exact Linux branch delivery
+2026-12-27T12:26:49Z merge 0 PR#1263 500aeda4 #1262 sole live Linux run
+2026-12-27T13:49:09Z close 0 #1262 local ZIP readback 237 files; L5 not qualified
+2026-12-27T15:55:25Z merge 0 PR#1265 76db3e96 CPU reserve2 Linux green Jira258/13783
+2026-12-27T16:22:00Z stage 0 PR#1268 9665e139 183+PG source union Jira258/13784
+2026-12-27T16:39:00Z stage 0 PR#1160 6b6f07b3 installed source graph RED/GREEN Jira258/13787
