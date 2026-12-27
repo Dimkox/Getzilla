@@ -63,6 +63,23 @@ class NativeWorkflowPort:
                 and git_output(self.root, 'merge-base', '--all', base, candidate) == base
                 and git_head(self.root) == merge)
 
+    def verify_continuation_sources(self, current, merge):
+        """The preview may change HEAD only, never the published source bundle."""
+        import re
+        from .util import git_output
+
+        base = current['head']
+        if not all(isinstance(value, str) and re.fullmatch(r"[0-9a-f]{40}", value) for value in (base, merge)):
+            return False
+        paths = {source.identity['path'].casefold() for source in current['bundle'].sources}
+        paths.update({'.getzilla/runtime', 'architecture/system.yaml'})
+        names = git_output(self.root, 'diff', '--name-only', '--no-renames', '-z', base, merge)
+        if names is None or '\ufffd' in names:
+            return False
+        changed = {name.casefold() for name in names.split('\0') if name}
+        return not any(path == name or path.startswith(name + '/') or name.startswith(path + '/')
+                       for path in paths for name in changed)
+
     def read_product_intake(self):
         """Read the current owner-bound intake cut; never publish or authorize it."""
         from .intake_publication import read_intake_cut
