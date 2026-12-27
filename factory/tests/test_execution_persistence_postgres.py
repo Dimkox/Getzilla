@@ -7103,10 +7103,10 @@ class FreshClusterArtifactAttestorMigrationTests(unittest.TestCase):
             )
 
         migrations = discover_migrations()
-        if (len(migrations) != 35 or
-                [item.version for item in migrations] != list(range(1, 36)) or
+        if (len(migrations) != 36 or
+                [item.version for item in migrations] != list(range(1, 37)) or
                 migrations[14].name != "015_execution_canonical_persistence.sql"):
-            raise AssertionError("fresh-cluster test requires the complete current migration history 001..035")
+            raise AssertionError("fresh-cluster test requires the complete current migration history 001..036")
         with psycopg.connect(FRESH_CLUSTER_DATABASE_URL) as connection:
             with connection.cursor() as cursor:
                 cursor.execute("SELECT to_regnamespace('factory'),to_regrole('factory_artifact_attestor')")

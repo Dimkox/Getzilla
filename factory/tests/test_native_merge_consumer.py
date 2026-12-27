@@ -31,3 +31,18 @@ class NativeMergeConsumerTests(TestCase):
         self.port.inspect.return_value={'confirmed':False}
         self.assertEqual(self.consumer.advance(self.subject,42,authorize=Mock(return_value=True)).state,'awaiting_owner_gate')
         self.port.execute.assert_not_called()
+
+    def test_closed_uncertain_attempt_is_reconciled_before_independent_receipt(self):
+        from types import SimpleNamespace
+        from unittest.mock import patch
+        receipt={'merge_sha':'e'*40,'merge_tree':'f'*40}
+        self.port.receipt.side_effect=[None,receipt]
+        self.port.reconcile_closed.return_value=True
+        with patch('getzilla_factory.native_merge_consumer.VerifiedMergeAuthority',return_value=Mock(return_value=True)), \
+                patch('getzilla_factory.native_merge_consumer.GhMergeObserver') as observer:
+            observer.return_value.observe_merged.return_value=SimpleNamespace(observed_base_tip='e'*40)
+            result=self.consumer.observe(self.subject,42)
+        self.assertEqual(result.state,'merge_observed')
+        self.port.reconcile_closed.assert_called_once_with(self.subject,42)
+        self.port.execute.assert_not_called()
+        self.transport.fetch_merge_object.assert_called_once_with(self.subject,'e'*40)

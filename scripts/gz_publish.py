@@ -392,11 +392,8 @@ class NativeOwnerGateTransport:
             api.main(['--execute','--pr',str(number),'--expected-head',subject.head_sha,
                       '--expected-base-sha',subject.base_sha])
 
-    def receipt(self,subject,number):
+    def _merge_state(self):
         import fcntl
-        if (subject.repository_id!=REPOSITORY or subject.base_ref!=api.LINUX_ONLY_BRANCH
-                or type(number) is not int or number<=0):
-            return None
         try:
             lock=api.STATE_FILE.with_name(api.STATE_FILE.name+'.merge.lock')
             with os.fdopen(os.open(lock,os.O_RDONLY|os.O_NOFOLLOW),'rb') as guard:
@@ -413,10 +410,43 @@ class NativeOwnerGateTransport:
                     if len(raw)>1_048_576:
                         return None
                     state=json.loads(raw,object_pairs_hook=api.unique_object)
-                if (not api.valid_state(state) or f'__merge_attempt__:{number}' in state
-                        or state.get(str(number))!=f'# {number}: слит SHA {subject.head_sha}'):
-                    return None
+                return state if api.valid_state(state) else None
         except (OSError,ValueError,TypeError):
+            return None
+
+    def reconcile_closed(self,subject,number):
+        # Only the existing exact durable attempt may be reconciled. The
+        # normal merger independently requires the matching closed provider
+        # effect and updates its existing reservation; no retry of the PUT.
+        if (subject.repository_id!=REPOSITORY or subject.base_ref!=api.LINUX_ONLY_BRANCH
+                or type(number) is not int or number<=0 or os.environ.get(api.BASE_REF_ENV)!=subject.base_ref):
+            return False
+        state=self._merge_state()
+        if state is None or state.get(f'__merge_attempt__:{number}')!={'sha':subject.head_sha}:
+            return False
+        pr=api.gh_api(GITHUB+f'pulls/{number}')
+        body=pr.get('body')
+        if (pr.get('number')!=number or pr.get('state')!='closed' or pr.get('merged') is not True
+                or pr.get('draft') is not False or pr['head']['sha']!=subject.head_sha
+                or pr['head']['ref']!=subject.head_ref or pr['base']['sha']!=subject.base_sha
+                or pr['base']['ref']!=subject.base_ref or pr['head']['repo']['full_name']!=REPOSITORY
+                or pr['base']['repo']['full_name']!=REPOSITORY or not isinstance(body,str)
+                or re.findall(r'<!-- getzilla-delivery:([0-9a-f]{64}) -->',body)!=[subject.operation_key]):
+            return False
+        import contextlib
+        import io
+        with contextlib.redirect_stdout(io.StringIO()):
+            api.main(['--execute','--pr',str(number),'--expected-head',subject.head_sha,
+                      '--expected-base-sha',subject.base_sha])
+        return True
+
+    def receipt(self,subject,number):
+        if (subject.repository_id!=REPOSITORY or subject.base_ref!=api.LINUX_ONLY_BRANCH
+                or type(number) is not int or number<=0):
+            return None
+        state=self._merge_state()
+        if (state is None or f'__merge_attempt__:{number}' in state
+                or state.get(str(number))!=f'# {number}: слит SHA {subject.head_sha}'):
             return None
         pr=api.gh_api(GITHUB+f'pulls/{number}')
         if (pr.get('number')!=number or pr.get('state')!='closed' or pr.get('merged') is not True

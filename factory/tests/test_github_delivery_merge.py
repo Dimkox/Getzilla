@@ -20,7 +20,7 @@ from getzilla_factory.github_delivery_merge import GhMergeObserver, MergeExpecta
 
 @unittest.skipUnless(sys.platform == "linux", "pinned native Git runs on Linux")
 class MergedEffectTests(unittest.TestCase):
-    def setUp(self):
+    def setUp(self, *, native_regression=False):
         temp = TemporaryDirectory()
         self.addCleanup(temp.cleanup)
         root = Path(temp.name).resolve()
@@ -38,6 +38,14 @@ class MergedEffectTests(unittest.TestCase):
         run("init", "-q")
         run("config", "user.name", "test")
         run("config", "user.email", "test@example.invalid")
+        if native_regression:
+            # Keep the actual failing assertion in the reviewed parent tree.
+            # A missing unittest module is not a semantic RED and must not pass.
+            (repo / "b.py").write_text("def answer():\n    return 0\n", encoding="utf-8")
+            (repo / "test_b.py").write_text("import unittest\nfrom b import answer\n"
+                "class ProductTest(unittest.TestCase):\n"
+                "    def test_answer(self):\n        self.assertEqual(answer(), 42)\n", encoding="utf-8")
+            run("add", "b.py", "test_b.py")
         for item in ("base", "head"):
             (repo / "payload.txt").write_text(item, encoding="utf-8", newline="\n")
             run("add", "payload.txt")

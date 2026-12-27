@@ -161,3 +161,35 @@ with patch('getzilla_factory.native_delivery_host.main',side_effect=native):
                 state.write_text(json.dumps({'42':f'# 42: слит SHA {value.head_sha}',
                     '__merge_attempt__:42':{'sha':value.head_sha}}))
                 self.assertIsNone(gate.receipt(value,42))
+
+    @unittest.skipUnless(__import__('sys').platform=='linux','Linux automerge custody')
+    def test_closed_exact_pending_merge_reconciles_using_existing_normal_gate(self):
+        import os
+        import json
+        from dataclasses import replace
+        from pathlib import Path
+        from tempfile import TemporaryDirectory
+        from unittest.mock import patch
+        from factory.tests.test_github_delivery import subject
+        from scripts import gz_publish
+        value=replace(subject(),repository_id='Dimkox/Getzilla',base_ref=gz_publish.api.LINUX_ONLY_BRANCH)
+        pr={'number':42,'state':'closed','draft':False,'merged':True,
+            'body':'<!-- getzilla-delivery:'+value.operation_key+' -->',
+            'head':{'ref':value.head_ref,'sha':value.head_sha,'repo':{'full_name':value.repository_id}},
+            'base':{'ref':value.base_ref,'sha':value.base_sha,'repo':{'full_name':value.repository_id}}}
+        with TemporaryDirectory() as folder:
+            state=Path(folder)/'automerge.json'
+            state.with_name(state.name+'.merge.lock').touch()
+            state.write_text(json.dumps({'__merge_attempt__:42':{'sha':value.head_sha}}))
+            state.chmod(0o600)
+            with patch.dict(os.environ,{gz_publish.api.BASE_REF_ENV:value.base_ref}), \
+                    patch.object(gz_publish.api,'STATE_FILE',state), \
+                    patch.object(gz_publish.api,'gh_api',return_value=pr), \
+                    patch.object(gz_publish.api,'main',return_value=0) as normal:
+                gate=gz_publish.NativeOwnerGateTransport()
+                self.assertTrue(gate.reconcile_closed(value,42))
+                normal.assert_called_once_with(['--execute','--pr','42','--expected-head',value.head_sha,'--expected-base-sha',value.base_sha])
+                normal.reset_mock()
+                pr['state']='open'
+                self.assertFalse(gate.reconcile_closed(value,42))
+                normal.assert_not_called()

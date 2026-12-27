@@ -17,7 +17,7 @@ import platform
 from pathlib import Path
 from typing import Protocol
 
-from .local_writer import LocalWriter, LocalWriterResult, WriterStop
+from .local_writer import IntegratedParentStart, LocalWriter, LocalWriterResult, WriterStop
 from .model_proxy import ModelProxyError, proxy_lock_path, trusted_proxy_socket
 from .packet_client import CLIENT, MODEL, PROXY
 from .pricing import PriceTableV1, PricingContractError
@@ -346,7 +346,8 @@ class LocalModelWriter:
         return self._writer.identity_extra
 
     def run(self, packet, prompt: str, stop: WriterStop | None = None,
-            parent_results: tuple[dict, ...] = (), parent_starts: tuple[str, ...] = ()) -> LocalWriterResult:
+            parent_results: tuple[dict, ...] = (), parent_starts: tuple[str, ...] = (),
+            integrated_parent: IntegratedParentStart | None = None) -> LocalWriterResult:
         # The files of the closed area are the allowed paths of the packet, read per run: an
         # empty list has no writable file, so the run is refused before any process starts.
         files = tuple(packet.capability_policy.allowed_paths)
@@ -371,6 +372,9 @@ class LocalModelWriter:
                 native_regression=writer.native_regression,
             )
         # The model writer starts on the same verified parents as the writer without a model.
+        if integrated_parent is not None:
+            return writer.run(packet, prompt, stop=stop, parent_results=parent_results,
+                              parent_starts=parent_starts, integrated_parent=integrated_parent)
         if parent_starts:
             return writer.run(packet, prompt, stop=stop, parent_results=parent_results, parent_starts=parent_starts)
         return writer.run(packet, prompt, stop=stop, parent_results=parent_results)

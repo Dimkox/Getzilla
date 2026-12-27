@@ -40,6 +40,8 @@ class NativeMergeConsumer:
             raise DeliveryError('native_merge_subject_invalid')
         subject.ready_request(number)
         receipt=self.gate_port.receipt(subject,number)
+        if receipt is None and self.gate_port.reconcile_closed(subject,number) is True:
+            receipt=self.gate_port.receipt(subject,number)
         if receipt is None:
             return self._result(subject,number,'awaiting_merge' if waiting else 'merge_observation_required')
         if (type(receipt) is not dict or set(receipt)!={'merge_sha','merge_tree'}
