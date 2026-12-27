@@ -66,17 +66,26 @@ class NativeWorkflowPort:
     def verify_continuation_sources(self, current, merge):
         """The preview may change HEAD only, never the published source bundle."""
         import re
-        from .util import git_output
+        from .architecture_diff import run_git_read
 
         base = current['head']
         if not all(isinstance(value, str) and re.fullmatch(r"[0-9a-f]{40}", value) for value in (base, merge)):
             return False
         paths = {source.identity['path'].casefold() for source in current['bundle'].sources}
-        paths.update({'.getzilla/runtime', 'architecture/system.yaml'})
-        names = git_output(self.root, 'diff', '--name-only', '--no-renames', '-z', base, merge)
-        if names is None or '\ufffd' in names:
+        # The first Linux application continuation may advance source code,
+        # never native engine/config/runtime, architecture, or a tracked package.
+        paths.update({'.getzilla', 'architecture', 'engineering/changes'})
+        try:
+            code, names, _error = run_git_read(
+                self.root, ['diff', '--name-only', '--no-renames', '-z', base, merge])
+            if code or (names and not names.endswith(b'\0')):
+                return False
+            parts = names[:-1].decode('utf-8', 'strict').split('\0') if names else []
+            if any(not name for name in parts):
+                return False
+            changed = {name.casefold() for name in parts}
+        except (OSError, ValueError):
             return False
-        changed = {name.casefold() for name in names.split('\0') if name}
         return not any(path == name or path.startswith(name + '/') or name.startswith(path + '/')
                        for path in paths for name in changed)
 

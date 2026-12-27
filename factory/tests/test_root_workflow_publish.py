@@ -780,3 +780,41 @@ class FirstMergePostgresTests(unittest.TestCase):
         service.release(root_lease, outcome=FailureClass.WORKER_LOST, actor=worker, now=sample.now)
         with self.assertRaises(FenceError):
             charge(pending.observation_id, revision=1, key="4" * 64)
+
+
+class NativeContinuationAuthorityInventoryTests(unittest.TestCase):
+    def test_tracked_authority_paths_and_exact_source_names_cannot_change(self):
+        import subprocess
+        import tempfile
+        from pathlib import Path
+        from types import SimpleNamespace
+        from getzilla.workflow_factory_port import NativeWorkflowPort
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            def git(*args):
+                return subprocess.check_output(['git', *args], cwd=root, text=True).strip()
+            git('init', '-q')
+            git('config', 'user.name', 'test')
+            git('config', 'user.email', 'test@example.invalid')
+            paths = [' app-plan.md', 'app.py', '.getzilla/config/policy.json',
+                     'architecture/requirements.json', 'engineering/changes/legacy/workflow/task-graph.json',
+                     'engineering/changes/legacy/change-spec.yaml', 'engineering/changes/legacy/tasks.md']
+            for name in paths:
+                path = root / name
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_text('before\n')
+            git('add', '--all')
+            git('commit', '-qm', 'base')
+            base = git('rev-parse', 'HEAD')
+            current = {'head': base, 'bundle': SimpleNamespace(
+                sources=[SimpleNamespace(identity={'path': ' app-plan.md'})])}
+            port = NativeWorkflowPort(root)
+            for name in paths:
+                with self.subTest(path=name):
+                    git('reset', '--hard', base)
+                    (root / name).write_text('after\n')
+                    git('add', '--all')
+                    git('commit', '-qm', 'change')
+                    self.assertEqual(port.verify_continuation_sources(current, git('rev-parse', 'HEAD')),
+                                     name == 'app.py')
