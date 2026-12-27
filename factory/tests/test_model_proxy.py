@@ -333,6 +333,37 @@ class ProxyServeTests(TemporaryRoot):
         self.addCleanup(thread.join, 5)
         return stop
 
+    def test_local_socket_refuses_remote_upstream_and_generic_mode(self):
+        from getzilla_factory import model_proxy
+        with mock_patch.object(model_proxy, "LOCAL_MODEL_PROXY", self.socket_path, create=True):
+            with self.assertRaises(ModelProxyError):
+                self.proxy(socket_path=self.socket_path, upstream="https://example.test/v1")
+            with self.assertRaises(ModelProxyError):
+                self.proxy(socket_path=self.socket_path, upstream="https://example.test/v1", local_model=True)
+
+    def test_local_model_proxy_forwards_only_exact_local_model_and_measured_usage(self):
+        from getzilla_factory import model_proxy
+        model = "local/qwen2.5-coder-7b-q4-k-m"
+        self.upstream.payload = json.dumps({"model": model, "usage": {
+            "prompt_tokens": 9, "completion_tokens": 4}}).encode()
+        with mock_patch.object(model_proxy, "LOCAL_MODEL_PROXY", self.socket_path, create=True):
+            proxy = self.proxy(socket_path=self.socket_path, upstream=f"http://{self.upstream.authority}/v1",
+                               allowed=("POST /chat/completions",), local_model=True)
+            self.start_proxy(proxy)
+            for body in ({"model": "vendor/other:free", "stream": False}, {"model": model, "stream": True}):
+                response = unix_request(self.socket_path, "/chat/completions", json.dumps(body).encode(),
+                                        authority=self.upstream.authority)
+                self.assertEqual(split_response(response)[0], 403)
+            self.assertEqual(self.upstream.calls, [])
+            response = unix_request(self.socket_path, "/chat/completions",
+                                    json.dumps({"model": model, "stream": False}).encode(),
+                                    authority=self.upstream.authority)
+            self.assertEqual(split_response(response)[0], 200)
+            self.assertEqual(len(self.upstream.calls), 1)
+            records, _ = read_usage_records(self.socket_path, 0)
+            self.assertTrue(records[-1]["complete"])
+            self.assertEqual(records[-1]["model"], model)
+
     def test_packet_client_uses_the_installed_loopback_upstream_over_the_unix_proxy(self):
         from unittest.mock import MagicMock
         from getzilla_factory import packet_client

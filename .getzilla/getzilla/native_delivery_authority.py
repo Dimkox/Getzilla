@@ -8,7 +8,7 @@ from .state import bind_session, current_session, has_valid_approval
 
 
 _RESOURCES=frozenset({'mcp__github__native_branch_push','mcp__github__native_draft_create',
-                      'mcp__github__native_ready','mcp__jira__native_review_request','mcp__jira__native_owner_merge_confirmation','mcp__jira__native_codex_review_receipt','mcp__github__native_merge'})
+                      'mcp__github__native_ready','mcp__jira__native_review_request','mcp__jira__native_owner_merge_confirmation','mcp__jira__native_codex_review_receipt','mcp__github__native_merge','mcp__factory__native_continuation'})
 _OPERATOR_CLI=Path(__file__).resolve().parents[2]/'scripts'/'getzilla_approve.py'
 
 
@@ -26,7 +26,7 @@ class NativeDeliveryAuthority:
                 or not isinstance(key,str) or not re.fullmatch(r'[0-9a-f]{64}',key)
                 or not isinstance(policy_id,str) or not re.fullmatch(r'[A-Za-z0-9._:-]{1,128}',policy_id)):
             raise ValueError('native_delivery_grant_invalid')
-        if (resource in {'mcp__jira__native_owner_merge_confirmation','mcp__jira__native_codex_review_receipt','mcp__github__native_merge'}
+        if (resource in {'mcp__jira__native_owner_merge_confirmation','mcp__jira__native_codex_review_receipt','mcp__github__native_merge','mcp__factory__native_continuation'}
                 or not has_valid_approval(root,'external-write',action='external-write',resource=resource)):
             session=current_session()
             if not session:
