@@ -3,7 +3,6 @@ import json
 import os
 from pathlib import Path
 import socket
-import stat
 import subprocess
 import sys
 import tempfile
@@ -20,12 +19,11 @@ from getzilla_factory.model_writer import (
     LocalModelWriter,
     ModelClientIdentity,
     ModelWriterError,
-    ModelProxyLock,
     ModelWriterProfile,
     _ProxySocketConfine,
     local_model_writer,
 )
-from getzilla_factory.writer_confine import BubblewrapConfine, WriterSpec
+from getzilla_factory.writer_confine import BubblewrapConfine
 
 from factory.tests.test_execution_contracts import valid_packet
 from factory.tests.test_model_proxy import FakeUpstream
@@ -82,7 +80,6 @@ SANDBOX_CLIENT = (
 # raises the redirector, drives the client against http://127.0.0.1/<port> so the request leaves
 # through the mounted socket of the proxy, holds no key, and cannot write into the tooling.
 TOOLING_REDIRECTOR = """import socket
-import stat
 import socketserver
 import sys
 import threading
@@ -131,7 +128,6 @@ import http.client
 import json
 import os
 import socket
-import stat
 import subprocess
 import sys
 import time
@@ -249,47 +245,6 @@ class CompositionTests(unittest.TestCase):
         self.assertTrue(writer._writer.confine.packet_only)
         self.assertTrue(writer.identity_extra['closed_files_only'])
         self.assertEqual(writer._writer.checks, ((sys.executable, "-c", "pass"),))
-
-    def socket_inode(self, directory):
-        # Custody tests need actual socket-type inodes, not a listening peer.
-        directory.mkdir(mode=0o700)
-        path = directory / "model.sock"
-        os.mknod(path, stat.S_IFSOCK | 0o600)
-        lock = directory / "model.sock.lock"
-        lock.touch(mode=0o600)
-        return path
-
-    def test_local_alias_is_refused_before_lock_or_client(self):
-        from getzilla_factory import model_proxy, native_client
-
-        public = self.socket_inode(self.root / "public-proxy")
-        local = self.root / "local-proxy" / "model.sock"
-        local.parent.mkdir(mode=0o700)
-        local.symlink_to(public)
-        client = HeadlessModelClient(identity(model_id=native_client.LOCAL_MODEL),
-            (sys.executable, "-c", ANSWER_CLIENT, MODEL_PROXY_SOCKET_PLACEHOLDER, "{files}"))
-        with patch.object(model_proxy, "LOCAL_MODEL_PROXY", local):
-            with self.assertRaisesRegex(ModelWriterError, "model_proxy_socket_untrusted"):
-                self.writer(model=client, proxy_socket=local, closed_files_only=True)
-
-    def test_local_socket_rebinding_is_refused_before_mount(self):
-        from getzilla_factory import model_proxy, native_client
-
-        public = self.socket_inode(self.root / "public-proxy")
-        local = self.socket_inode(self.root / "local-proxy")
-        client = HeadlessModelClient(identity(model_id=native_client.LOCAL_MODEL),
-            (sys.executable, "-c", ANSWER_CLIENT, MODEL_PROXY_SOCKET_PLACEHOLDER, "{files}"))
-        with patch.object(model_proxy, "LOCAL_MODEL_PROXY", local):
-            lock = ModelProxyLock(local)
-            self.addCleanup(lock._stream.close)
-            writer = self.writer(model=client, proxy_socket=local, proxy_lock=lock, closed_files_only=True)
-            local.unlink()
-            local.symlink_to(public)
-            spec = WriterSpec(self.root, self.root, self.root, packet_files=("answer.py",))
-            with patch.object(writer._writer.confine._base, "command") as mount:
-                with self.assertRaises(ModelWriterError):
-                    writer._writer.confine.command(spec)
-                mount.assert_not_called()
 
     def test_a_model_writer_without_a_boundary_is_refused(self):
         with self.assertRaisesRegex(ModelWriterError, "^model_writer_requires_boundary$"):

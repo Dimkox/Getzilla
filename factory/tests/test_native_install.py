@@ -182,14 +182,6 @@ class ProfileBindingTests(NativeInstallCase):
             self.refuse_change("native_client_mount_mismatch", "model", sandbox_ro_paths=paths)
         self.refuse_change("native_client_mount_mismatch", "model", proxy_socket=str(self.root / "other.sock"))
 
-    def test_local_model_requires_its_separate_proxy_socket(self):
-        data = self.data()
-        model = "local/qwen2.5-coder-7b-q4-k-m"
-        data["model"]["model_id"] = data["selection"]["provider"]["model_id"] = model
-        self.refuse("native_client_mount_mismatch", self.verify, data)
-        data["model"]["proxy_socket"] = "/run/getzilla-factory-local-model-proxy/model.sock"
-        self.assertEqual(self.verify(data), (self.tool, DIGEST))
-
     def test_a_paid_or_different_model_is_refused(self):
         self.refuse_change("native_client_model_not_free", "model", model_id="vendor/other:free")
         data = self.data()

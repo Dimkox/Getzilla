@@ -11,7 +11,6 @@ from typing import Any, Mapping
 
 from .contracts import HEX40, HEX64, TaskLimitsV1
 from .models import FailureClass
-from .native_client import valid_native_model
 
 
 PROTOCOL_VERSION = "adaptive-factory.execution/v1"
@@ -131,7 +130,8 @@ def native_writer_scope(context, task_id, node_key, base, head, acceptance, perm
 
 def native_model_window_is_exact(records, expected_model):
     """Native opt-in cannot apply nominal zero rates to another observed model."""
-    valid = valid_native_model(expected_model)
+    valid = (isinstance(expected_model, str) and len(expected_model) <= 128 and expected_model.endswith(':free')
+             and re.fullmatch(r'[a-z0-9][a-z0-9._-]*/[a-z0-9][a-z0-9._:-]*', expected_model) is not None)
     return (valid and bool(records) and all(
         isinstance(record, dict) and record.get('complete') is True
         and record.get('status') == 200 and record.get('model') == expected_model

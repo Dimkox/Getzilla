@@ -13,7 +13,7 @@ import stat
 import sys
 import tempfile
 
-from . import execution_contracts, native_client, packet_client, packet_scope
+from . import execution_contracts, packet_client, packet_scope
 from .launcher import MAX_PROFILE_BYTES, NATIVE_PROFILE_TEMPLATE_DIGEST, load_worker_profile
 from .model_writer import FILES_PLACEHOLDER
 from .pricing import PriceTableV1
@@ -172,11 +172,9 @@ def install_native_profile(source, destination, graph):
     if data["allowed_roles"] != ["writer"] or model is None or packet_client.CLIENT in (
             model.client_id, provider.adapter_id):
         raise ValueError("unsupported worker profile")
-    if (model.model_id != provider.model_id or not native_client.valid_native_model(model.model_id)
+    if (model.model_id != provider.model_id or not packet_client.valid_response_model(model.model_id)
             or model.price_table != PriceTableV1(1, 0, 0, 0, 0, 0)):
         raise ValueError("native_profile_model_not_free")
-    if model.model_id == native_client.LOCAL_MODEL and str(model.proxy_socket) != native_client.LOCAL_PROXY:
-        raise ValueError("native_profile_local_proxy_required")
     if model.client_command[-1] != FILES_PLACEHOLDER:
         raise ValueError("native_profile_files_marker_required")
     with Path(graph).open("rb") as stream:

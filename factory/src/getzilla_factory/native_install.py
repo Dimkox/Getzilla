@@ -18,8 +18,7 @@ import tempfile
 
 from .launcher import MAX_PROFILE_BYTES, load_worker_profile
 from .model_writer import FILES_PLACEHOLDER, MODEL_PROXY_SOCKET_PLACEHOLDER
-from .packet_client import PROXY
-from .native_client import LOCAL_MODEL, LOCAL_PROXY, valid_native_model
+from .packet_client import PROXY, valid_response_model
 from .packet_install import TOOLS
 from .pricing import PriceTableV1
 from .settings import read_private_file
@@ -112,10 +111,9 @@ def verify_loaded_binding(loaded):
     if model.client_command != ("/usr/bin/python3", "-IBS", str(tool), MODEL_PROXY_SOCKET_PLACEHOLDER,
                                 FILES_PLACEHOLDER):
         raise ValueError("native_client_command_mismatch")
-    expected_proxy = LOCAL_PROXY if model.model_id == LOCAL_MODEL else PROXY
-    if tuple(map(str, model.sandbox_ro_paths)) != (str(tool),) or str(model.proxy_socket) != expected_proxy:
+    if tuple(map(str, model.sandbox_ro_paths)) != (str(tool),) or str(model.proxy_socket) != PROXY:
         raise ValueError("native_client_mount_mismatch")
-    if (model.model_id != provider.model_id or not valid_native_model(model.model_id)
+    if (model.model_id != provider.model_id or not valid_response_model(model.model_id)
             or model.price_table != PriceTableV1(1, 0, 0, 0, 0, 0)):
         raise ValueError("native_client_model_not_free")
     return tool, digest

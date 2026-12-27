@@ -305,12 +305,6 @@ class NativeClientTests(NativeClientCase):
             with self.subTest(model=model):
                 self.refuse("model_not_free", called=False)
 
-    def test_pinned_local_model_accepts_only_exact_response(self):
-        model = "local/qwen2.5-coder-7b-q4-k-m"
-        self.task["packet"]["provider"]["model_id"] = model
-        self.apply(self.reply(model=model, usage={"prompt_tokens": 9, "completion_tokens": 4}))
-        self.assertEqual(self.answer.read_text(), AFTER)
-
     def test_the_answer_of_another_or_a_paid_model_is_refused(self):
         for model in ("vendor/other:free", "vendor/example", None):
             with self.subTest(model=model):

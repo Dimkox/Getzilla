@@ -123,12 +123,6 @@ class NativeClaimBindingTests(unittest.TestCase):
 
 
 class NativeObservedModelTests(unittest.TestCase):
-    def test_native_usage_requires_exact_local_model(self):
-        model = 'local/qwen2.5-coder-7b-q4-k-m'
-        exact = {'complete': True, 'status': 200, 'model': model}
-        self.assertTrue(native_scope.native_model_window_is_exact([exact], model))
-        self.assertFalse(native_scope.native_model_window_is_exact([exact], 'local/other'))
-
     def test_native_usage_requires_complete_exact_free_response_model(self):
         exact = {'complete': True, 'status': 200, 'model': 'vendor/example:free'}
         self.assertTrue(native_scope.native_model_window_is_exact([exact], 'vendor/example:free'))
