@@ -1172,6 +1172,8 @@ def has_valid_approval(
     *,
     action: str | None = None,
     resource: str | None = None,
+    reason: str | None = None,
+    policy_id: str | None = None,
 ) -> bool:
     """Recheck exact task/epoch/owner and all existing source, resource and TTL fences."""
     route = get_active_route(root)
@@ -1221,6 +1223,11 @@ def has_valid_approval(
     for approval in approvals:
         kind = approval_record_kind(approval)
         if kind not in {'active', 'operational'}:
+            continue
+        if reason is not None and approval.get('reason') != reason:
+            continue
+        if policy_id is not None and (kind != 'operational' or
+                approval['operational_binding'].get('policy_id') != policy_id):
             continue
         query = {**bindings, '_query': (scope, action, normalized_resource)}
         if kind == 'active':

@@ -55,6 +55,36 @@ class OperationalAdmissionTests(unittest.TestCase):
                 read.side_effect = OSError("operator read failed")
                 self.assertFalse(self.exercise(root))
 
+    def test_native_continuation_readback_under_task_lock_is_exact_and_read_only(self):
+        from unittest.mock import Mock
+        from getzilla.native_delivery_authority import NativeDeliveryAuthority
+
+        resource="mcp__factory__native_continuation"
+        key="a"*64
+        with github_project() as root:
+            parent=OperationalPolicyV2(
+                2,"owner",1,state.current_session(),"Dimkox/Getzilla","claw",
+                (OperationalRuleV2("external-write","external-write",resource),),
+                300,datetime.now(timezone.utc)+timedelta(hours=1),"revocation-1",
+            )
+            with patch("getzilla.operational_admission.scope_gaps",return_value=[]), patch(
+                "getzilla.operational_admission.context_binding",return_value={"context_revision":0,"digest":"a"*64},
+            ), patch("getzilla.operational_admission.current_policy",return_value=parent) as read:
+                state.add_approval(root,"external-write","Native delivery exact operation "+key,1,
+                    actions=["external-write"],resources=[resource],policy_id="owner")
+                runner=Mock()
+                port=NativeDeliveryAuthority(runner)
+                with state.task_transition(root):
+                    # The actual same-process task lock is reentrant; no child
+                    # process is needed to read the exact operational grant.
+                    self.assertTrue(port.recheck(root,"owner",resource,key))
+                    self.assertFalse(port.recheck(root,"other",resource,key))
+                    self.assertFalse(port.recheck(root,"owner",resource,"b"*64))
+                    self.assertTrue(state.has_valid_approval(root,"external-write",action="external-write",resource=resource))
+                    read.return_value=None
+                    self.assertFalse(port.recheck(root,"owner",resource,key))
+                runner.run.assert_not_called()
+
     def test_operator_snapshot_requires_explicit_revocation_state(self):
         parent = asdict(OperationalPolicyV2(
             2, "owner", 1, "operator", "Dimkox/Getzilla", "claw",

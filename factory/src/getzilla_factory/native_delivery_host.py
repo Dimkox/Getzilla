@@ -149,7 +149,8 @@ def run_host_tick(profile, settings, *, authority_port, review_transport, owner_
         codex_receipt_grant=lambda subject,key:authority_port.grant(root,profile['policy_id'],'mcp__jira__native_codex_review_receipt',key),
         merge_consumer=NativeMergeConsumer(service,actor,transport,owner_gate_transport,profile['owner_account'],
             continuation=NativeContinuation(service,actor,transport,owner_gate_transport,profile['product_root'],
-                profile['session_id'],lambda subject,key:authority_port.grant(root,profile['policy_id'],'mcp__factory__native_continuation',key))),
+                profile['session_id'],lambda subject,key:authority_port.grant(root,profile['policy_id'],'mcp__factory__native_continuation',key),
+                recheck_grant=lambda subject,key:authority_port.recheck(root,profile['policy_id'],'mcp__factory__native_continuation',key))),
         merge_external_grant=lambda subject,key:authority_port.grant(root,profile['policy_id'],'mcp__github__native_merge',key))
     return tick_native_candidate(service,controller,Path(profile['holdout_path']),profile['holdout_digest'],
         Path(profile['scratch']),verifier=identity,validator_actor=validator_actor,adjudicator_actor=adjudicator_actor,actor=actor)

@@ -162,6 +162,10 @@ def trusted_proxy_socket(path: Path) -> Path:
         raise ModelProxyError("model_proxy_socket_untrusted")
     try:
         resolved = path.resolve(strict=True)
+        # The dedicated local endpoint is an identity, not a path alias. A
+        # resolved public socket is otherwise indistinguishable by uid/mode.
+        if resolved != path and LOCAL_MODEL_PROXY in (path, resolved):
+            raise ModelProxyError("model_proxy_socket_untrusted")
         entry = resolved.lstat()
         parent = resolved.parent.lstat()
     except OSError as exc:
@@ -300,7 +304,11 @@ class ModelProxy:
                  max_response_bytes: int = DEFAULT_MAX_RESPONSE_BYTES,
                  client_host: str | None = None, attribution: str | None = None,
                  local_model: bool = False):
-        self.socket_path = Path(socket_path).resolve(strict=False)
+        requested_path = Path(socket_path)
+        self.socket_path = requested_path.resolve(strict=False)
+        if (requested_path != self.socket_path
+                and LOCAL_MODEL_PROXY in (requested_path, self.socket_path)):
+            raise ModelProxyError("model_proxy_local_socket_mismatch")
         if max_request_body_bytes < 1 or max_response_bytes < 1:
             raise ModelProxyError("model_proxy_limit_invalid")
         self._max_request_body_bytes = max_request_body_bytes
@@ -321,7 +329,7 @@ class ModelProxy:
                 or parts.query or parts.fragment):
             raise ModelProxyError("model_proxy_upstream_invalid")
         # A local-profile socket must never be repurposed as a public egress.
-        if bool(local_model) != (self.socket_path == LOCAL_MODEL_PROXY.resolve(strict=False)):
+        if bool(local_model) != (self.socket_path == LOCAL_MODEL_PROXY):
             raise ModelProxyError("model_proxy_local_socket_mismatch")
         if local_model and (parts.scheme != "http" or parts.hostname != "127.0.0.1"
                             or parts.path.rstrip("/") != "/v1" or attribution is not None
@@ -355,7 +363,7 @@ class ModelProxy:
         proxy waits instead of calling beside the first.
         """
         if self.socket_path.resolve(strict=False) != self.socket_path or (
-                self._local_model != (self.socket_path == LOCAL_MODEL_PROXY.resolve(strict=False))):
+                self._local_model != (self.socket_path == LOCAL_MODEL_PROXY)):
             raise ModelProxyError("model_proxy_local_socket_mismatch")
         self._remove_stale_socket()
         with contextlib.suppress(OSError):
@@ -455,13 +463,16 @@ class ModelProxy:
             # encoded shape never equals an entry, so it is a 403 before any upstream byte.
             self._reply_error(connection, 403, "model_proxy_not_allowed")
             return
-        if self._local_model:
+        if self._local_model or (method == "POST" and target in ("/chat/completions", "/v1/chat/completions")):
             try:
                 request = _strict_json(body, "response_invalid")
             except Refusal:
                 request = None
-            if (not isinstance(request, dict) or request.get("model") != LOCAL_MODEL
-                    or request.get("stream") is not False):
+            named_local = isinstance(request, dict) and request.get("model") == LOCAL_MODEL
+            # Defense in depth: even a running public proxy must refuse the
+            # pinned native-local request before any bytes reach its upstream.
+            if ((self._local_model and (not named_local or request.get("stream") is not False))
+                    or (not self._local_model and named_local)):
                 self._reply_error(connection, 403, "model_proxy_local_model_forbidden")
                 return
         try:

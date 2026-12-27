@@ -21,11 +21,20 @@ class NativeDeliveryAuthority:
         if current_session()!=session_id:
             raise ValueError('native_delivery_session_invalid')
 
-    def grant(self,root,policy_id,resource,key):
+    @staticmethod
+    def _validate(root,policy_id,resource,key):
         if (not isinstance(root,Path) or not root.is_absolute() or resource not in _RESOURCES
                 or not isinstance(key,str) or not re.fullmatch(r'[0-9a-f]{64}',key)
                 or not isinstance(policy_id,str) or not re.fullmatch(r'[A-Za-z0-9._:-]{1,128}',policy_id)):
             raise ValueError('native_delivery_grant_invalid')
+
+    def recheck(self,root,policy_id,resource,key):
+        self._validate(root,policy_id,resource,key)
+        return has_valid_approval(root,'external-write',action='external-write',resource=resource,
+            reason='Native delivery exact operation '+key,policy_id=policy_id) is True
+
+    def grant(self,root,policy_id,resource,key):
+        self._validate(root,policy_id,resource,key)
         if (resource in {'mcp__jira__native_owner_merge_confirmation','mcp__jira__native_codex_review_receipt','mcp__github__native_merge','mcp__factory__native_continuation'}
                 or not has_valid_approval(root,'external-write',action='external-write',resource=resource)):
             session=current_session()
@@ -42,4 +51,6 @@ class NativeDeliveryAuthority:
             if result.returncode!=0:
                 return False
         # A successful command is not itself authority: re-read exact custody.
+        if resource=='mcp__factory__native_continuation':
+            return self.recheck(root,policy_id,resource,key)
         return has_valid_approval(root,'external-write',action='external-write',resource=resource) is True

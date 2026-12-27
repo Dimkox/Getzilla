@@ -6,6 +6,7 @@ from unittest import TestCase
 from unittest.mock import Mock, patch
 
 from factory.tests.test_github_delivery import subject
+from getzilla_factory.github_delivery import DeliveryError
 from getzilla_factory.contracts import canonical_digest
 from getzilla_factory.github_delivery_merge import GhMergeObserver, MergeExpectation, MergedEffectObservation
 from getzilla_factory.github_delivery_transport import GhBranchTransport
@@ -34,8 +35,12 @@ class NativeContinuationTests(TestCase):
             product_root=self.root_id,native_port=port)
         self.service=Mock()
         self.service.store.workflow_boundary=self.boundary
+        self.service.store.refresh_workflow_after_integration.return_value={
+            'operation_key':self.expectation.operation_key,'root_task_id':self.root_id,
+            'nodes':{'a':self.subject.task_id,'b':'new-successor'}}
         self.service.get_task.return_value=SimpleNamespace(repository_id=self.subject.repository_id,intent_digest='a'*64)
         self.cursor=Mock()
+        self.cursor.fetchone.return_value=(True,)
         @contextmanager
         def transaction():
             yield self.cursor
@@ -45,11 +50,38 @@ class NativeContinuationTests(TestCase):
             'governance':{'exact_head_sha':self.expectation.merge_sha,'governance_digest':'b'*64}}
         self.grant=Mock(return_value=True)
         self.authority=Mock(return_value=True)
-        self.consumer=NativeContinuation(self.service,self.actor,self.transport,self.source,self.root_id,'owner',self.grant)
+        self.recheck=Mock(return_value=True)
+        self.consumer=NativeContinuation(self.service,self.actor,self.transport,self.source,self.root_id,'owner',self.grant,
+                                         recheck_grant=self.recheck)
+
+    def first_snapshot(self):
+        nodes={'a':{'key':'a','depends_on':[]},'b':{'key':'b','depends_on':['a']}}
+        return {'context':{'head_sha':self.subject.base_sha},'permission':'allow',
+                'bindings':{'a':self.subject.task_id,'b':'new-successor'},'accepted':{'a':{'evidence':{
+                    'run_id':self.subject.run_id,'fence':self.subject.fence,'result_digest':self.subject.workspace_result_digest,
+                    'verdict_digest':self.subject.verdict_digest}}}},nodes
+
+    def test_second_merge_defers_terminal_without_mutation(self):
+        snapshot,nodes=self.first_snapshot()
+        snapshot['context']['observed_integration']={'operation_key':'d'*64,'current_head_sha':self.subject.base_sha}
+        with patch.object(self.boundary,'_snapshot',return_value=(snapshot,nodes)):
+            self.assertEqual(self.consumer.advance(self.expectation,self.effect,self.observer,self.authority),
+                             ('continuation_terminal_required',None))
+        self.transport.advance_workflow_root.assert_not_called()
+        self.grant.assert_not_called()
+
+    def test_nonfirst_candidate_fails_before_checkout(self):
+        snapshot,nodes=self.first_snapshot()
+        snapshot['bindings']={'a':'first-task','b':self.subject.task_id}
+        with patch.object(self.boundary,'_snapshot',return_value=(snapshot,nodes)):
+            with self.assertRaisesRegex(DeliveryError,'continuation_first_node_required'):
+                self.consumer.advance(self.expectation,self.effect,self.observer,self.authority)
+        self.transport.advance_workflow_root.assert_not_called()
+        self.grant.assert_not_called()
 
     def test_absent_trust_m0_does_not_change_workflow_root(self):
-        self.cursor.fetchone.return_value=None
-        with patch.object(self.boundary,'_snapshot',side_effect=WorkflowRejected('no continuation')):
+        with patch.object(self.boundary,'_snapshot',return_value=self.first_snapshot()), \
+                patch.object(self.consumer,'_m0',return_value=None):
             self.assertEqual(self.consumer.advance(self.expectation,self.effect,self.observer,self.authority),
                 ('continuation_waiting_m0',None))
         self.transport.advance_workflow_root.assert_not_called()
@@ -69,9 +101,115 @@ class NativeContinuationTests(TestCase):
             return {'operation_key':expectation.operation_key,'root_task_id':root,
                     'nodes':{'a':self.subject.task_id,'b':'new-successor'}}
         self.service.store.refresh_workflow_after_integration.side_effect=refresh
-        with patch.object(self.boundary,'_snapshot',side_effect=WorkflowRejected('no continuation')), \
-                patch.object(self.consumer,'_m0',return_value=m0):
+        with patch.object(self.boundary,'_snapshot',return_value=self.first_snapshot()), \
+                patch.object(self.consumer,'_m0',return_value=m0), \
+                patch.object(self.observer,'observe_merged',return_value=self.effect):
             self.assertEqual(self.consumer.advance(self.expectation,self.effect,self.observer,self.authority),
                 ('continuation_observed','new-successor'))
         self.transport.advance_workflow_root.assert_called_once_with(self.subject,self.expectation.merge_sha)
         self.service.store.refresh_workflow_after_integration.assert_called_once()
+
+    def test_changed_observation_refuses_before_checkout(self):
+        changed=MergedEffectObservation(self.expectation,'d'*40)
+        with patch.object(self.boundary,'_snapshot',return_value=self.first_snapshot()), \
+                patch.object(self.consumer,'_m0',return_value={'exact_head_sha':self.expectation.merge_sha}), \
+                patch.object(self.observer,'observe_merged',return_value=changed):
+            with self.assertRaisesRegex(DeliveryError,'continuation_merge_observation_changed'):
+                self.consumer.advance(self.expectation,self.effect,self.observer,self.authority)
+        self.transport.advance_workflow_root.assert_not_called()
+        self.service.store.refresh_workflow_after_integration.assert_not_called()
+
+    def test_revoked_external_grant_refuses_before_checkout(self):
+        self.recheck.return_value=False
+        with patch.object(self.boundary,'_snapshot',return_value=self.first_snapshot()), \
+                patch.object(self.consumer,'_m0',return_value={'exact_head_sha':self.expectation.merge_sha}), \
+                patch.object(self.observer,'observe_merged',return_value=self.effect):
+            with self.assertRaisesRegex(DeliveryError,'continuation_authority_refused'):
+                self.consumer.advance(self.expectation,self.effect,self.observer,self.authority)
+        self.transport.advance_workflow_root.assert_not_called()
+        self.service.store.refresh_workflow_after_integration.assert_not_called()
+
+    def test_store_callback_reconsults_external_and_merge_authority(self):
+        def refresh(root,expectation,**args):
+            authorize=args['authority']
+            digest=canonical_digest(args['handoffs'])
+            self.assertTrue(authorize(expectation,digest))
+            self.recheck.return_value=False
+            self.assertFalse(authorize(expectation,digest))
+            self.recheck.return_value=True
+            self.authority.return_value=False
+            self.assertFalse(authorize(expectation,digest))
+            raise DeliveryError('store refused revoked authority')
+        self.service.store.refresh_workflow_after_integration.side_effect=refresh
+        with patch.object(self.boundary,'_snapshot',return_value=self.first_snapshot()), \
+                patch.object(self.consumer,'_m0',return_value={'exact_head_sha':self.expectation.merge_sha}), \
+                patch.object(self.observer,'observe_merged',return_value=self.effect):
+            with self.assertRaisesRegex(DeliveryError,'store refused revoked authority'):
+                self.consumer.advance(self.expectation,self.effect,self.observer,self.authority)
+        self.transport.advance_workflow_root.assert_called_once()
+
+    def test_restart_requires_current_exact_observation_before_reporting_successor(self):
+        snapshot={'context':{'observed_integration':{'operation_key':self.expectation.operation_key,
+                   'current_head_sha':self.expectation.merge_sha}},'permission':'allow',
+                   'bindings':{'a':self.subject.task_id,'b':'new-successor'}}
+        with patch.object(self.boundary,'_snapshot',return_value=(snapshot,{})), \
+                patch.object(self.observer,'observe_merged',return_value=MergedEffectObservation(self.expectation,'d'*40)):
+            with self.assertRaisesRegex(DeliveryError,'continuation_merge_observation_changed'):
+                self.consumer.advance(self.expectation,self.effect,self.observer,self.authority)
+        self.transport.advance_workflow_root.assert_not_called()
+        self.service.store.refresh_workflow_after_integration.assert_not_called()
+
+    def test_grant_authoring_never_occurs_under_native_lock(self):
+        locked=False
+        head=self.subject.base_sha
+        authored=[]
+        @contextmanager
+        def native_lock():
+            nonlocal locked
+            self.assertFalse(locked)
+            locked=True
+            try:
+                yield
+            finally:
+                locked=False
+        def issue(*_):
+            self.assertFalse(locked)
+            authored.append(head)
+            return True
+        def check(*_):
+            return head in authored
+        def move(*_):
+            nonlocal head
+            self.assertTrue(locked)
+            head=self.expectation.merge_sha
+        def refresh(root,expectation,**args):
+            with native_lock():
+                self.assertTrue(args['authority'](expectation,canonical_digest(args['handoffs'])))
+            return self.service.store.refresh_workflow_after_integration.return_value
+        self.boundary.native_port.locked.side_effect=native_lock
+        self.grant.side_effect=issue
+        self.recheck.side_effect=check
+        self.transport.advance_workflow_root.side_effect=move
+        self.service.store.refresh_workflow_after_integration.side_effect=refresh
+        with patch.object(self.boundary,'_snapshot',return_value=self.first_snapshot()), \
+                patch.object(self.consumer,'_m0',return_value={'exact_head_sha':self.expectation.merge_sha}), \
+                patch.object(self.observer,'observe_merged',return_value=self.effect):
+            self.assertEqual(self.consumer.advance(self.expectation,self.effect,self.observer,self.authority),
+                             ('continuation_observed','new-successor'))
+        self.assertEqual(authored,[self.subject.base_sha,self.expectation.merge_sha])
+
+    def test_spent_successor_refuses_before_checkout(self):
+        self.cursor.fetchone.side_effect=[(True,),(True,),None]
+        with patch.object(self.boundary,'_snapshot',return_value=self.first_snapshot()):
+            with self.assertRaisesRegex(DeliveryError,'continuation_successor_already_spent'):
+                self.consumer.advance(self.expectation,self.effect,self.observer,self.authority)
+        self.transport.advance_workflow_root.assert_not_called()
+        self.grant.assert_not_called()
+
+    def test_unfinalized_first_run_refuses_before_checkout(self):
+        self.cursor.fetchone.side_effect=[(True,),None]
+        with patch.object(self.boundary,'_snapshot',return_value=self.first_snapshot()):
+            with self.assertRaisesRegex(DeliveryError,'continuation_first_run_not_finalized'):
+                self.consumer.advance(self.expectation,self.effect,self.observer,self.authority)
+        self.transport.advance_workflow_root.assert_not_called()
+        self.grant.assert_not_called()
