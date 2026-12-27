@@ -14,7 +14,7 @@ def _utc(value):
         if offset is None:
             return None
         return value.astimezone(UTC)
-    except (ValueError, OverflowError):
+    except (TypeError, ValueError, OverflowError):
         return None
 
 
