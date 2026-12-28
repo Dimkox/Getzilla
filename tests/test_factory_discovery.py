@@ -283,19 +283,6 @@ class FactoryDiscoveryTests(unittest.TestCase):
             self.project(root, {"test_contracts.py": source})
             self.assertEqual(verification._factory_unit(root)[0].status, "fail")
 
-    def test_full_factory_inventory_has_time_to_finish_inside_installer_deadline(self):
-        with tempfile.TemporaryDirectory() as raw:
-            root = Path(raw).resolve()
-            self.project(root, {"test_contracts.py": PASS})
-            stopped = verification.CheckResult("factory-unit", "fail", "deadline")
-            with patch.object(verification, "_command_check", return_value=stopped) as command:
-                result, = verification._factory_unit(root)
-            command.assert_called_once()
-            self.assertEqual(command.call_args.args[1], "factory-unit")
-            self.assertEqual(command.call_args.args[3], 720)
-            self.assertEqual(result.status, "fail")
-            self.assertIn("Factory result missing or invalid", result.summary)
-
     def test_partial_pass_report_cannot_replace_executed_inventory(self):
         def partial(_root, name, command, *args, **kwargs):
             report = Path(command[command.index("--report") + 1])

@@ -263,9 +263,6 @@ def _record_verification_receipt(root: Path, report: dict[str, object], fingerpr
                 report['checks'].append(CheckResult('receipt-cleanup', 'fail', _failure_message(cleanup)).to_dict())
 
 
-# Match the full-suite budget in factory/tests/run_disposable_exit.py. Leave
-# time for setup, report validation and cleanup inside the 900 s installer test.
-_FACTORY_UNIT_TIMEOUT_SECONDS = 720
 # New packages live in the ignored runtime namespace; tracked legacy packages stay valid.
 _FACTORY_POSTGRES_EXIT_TIMEOUT_SECONDS = 900
 _LIVE_FACTORY_OUTER_TIMEOUT_SECONDS = 1800
@@ -1570,7 +1567,7 @@ def _factory_unit(root: Path) -> list[CheckResult]:
         result = _command_check(
             root, 'factory-unit', [sys.executable, '-P', '-m', 'getzilla.factory_tests',
                                   '--root', str(root), '--request', str(request), '--report', str(report)],
-            _FACTORY_UNIT_TIMEOUT_SECONDS, env=environment,
+            300, env=environment,
         )
         try:
             if report.stat().st_size > MAX_REPORT_BYTES:
