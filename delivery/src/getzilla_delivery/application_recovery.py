@@ -5,6 +5,7 @@ import hashlib
 import os
 import sqlite3
 import stat
+import struct
 import tempfile
 import time
 from contextlib import contextmanager
@@ -19,6 +20,70 @@ from .landing_publication_contracts import (
 )
 
 _MAX_BYTES = 64 * 1024 * 1024
+_MAX_SCHEMA = 1024
+
+
+def _ordered_rows(connection, name, column_count, without_rowid):
+    # Only the delimited identifier comes from the DB. Never execute schema SQL.
+    table = '"' + name.replace('"', '""') + '"'
+    columns = connection.execute(f'PRAGMA main.table_xinfo({table})').fetchall()
+    if not columns or len(columns) != column_count or any(column[6] for column in columns):
+        # Do not evaluate generated expressions or omit hidden columns.
+        raise PublicationError('application_database_schema')
+    if without_rowid:
+        # The complete primary key is already part of *. Use trusted ordinals.
+        keys = [f'{index} COLLATE BINARY' for index, col in enumerate(columns, 1) if col[5]]
+        if not keys:
+            raise PublicationError('application_database_schema')
+        projection, order = '*', ','.join(keys)
+    else:
+        names = {column[1].lower() for column in columns}
+        alias = next((key for key in ('rowid', '_rowid_', 'oid') if key not in names), None)
+        if alias is None:
+            raise PublicationError('application_database_schema')
+        projection, order = alias + ', *', '1'
+    return connection.execute(f'SELECT {projection} FROM main.{table} ORDER BY {order}')
+
+
+def _data_digest(connection, schema_bytes):
+    # SQL literals truncate TEXT at NUL and do not capture implicit row IDs.
+    output = hashlib.sha256(b'application-sqlite-rows-v1\x00')
+    remaining = _MAX_BYTES
+
+    def frame(tag, payload=b''):
+        nonlocal remaining
+        remaining -= 5 + len(payload)
+        if remaining < 0:
+            raise PublicationError('application_database_limit')
+        output.update(tag + struct.pack('>I', len(payload)))
+        output.update(payload)
+
+    frame(b'S', schema_bytes)
+    tables = connection.execute('PRAGMA main.table_list').fetchmany(_MAX_SCHEMA + 2)
+    if not tables or len(tables) > _MAX_SCHEMA + 1:
+        raise PublicationError('application_database_schema')
+    for _, name, kind, count, without_rowid, *_ in sorted(tables):
+        if name == 'sqlite_schema' or kind == 'view':
+            continue
+        if kind != 'table':
+            raise PublicationError('application_database_schema')
+        frame(b'T', name.encode('utf-8'))
+        for row in _ordered_rows(connection, name, count, without_rowid):
+            frame(b'R')
+            for value in row:
+                if value is None:
+                    frame(b'n')
+                elif isinstance(value, int):
+                    frame(b'i', struct.pack('>q', value))
+                elif isinstance(value, float):
+                    frame(b'f', struct.pack('>d', value))
+                elif isinstance(value, str):
+                    frame(b't', value.encode('utf-8'))
+                elif isinstance(value, bytes):
+                    frame(b'b', value)
+                else:
+                    raise PublicationError('application_database_observation')
+    return output.hexdigest()
 
 
 class SQLiteApplicationGuard:
@@ -131,6 +196,7 @@ class SQLiteApplicationGuard:
         identity = cls._checked(path)
         connection = cls._connect(path)
         try:
+            connection.setlimit(sqlite3.SQLITE_LIMIT_LENGTH, _MAX_BYTES)
             connection.execute('BEGIN')
             pages = connection.execute('PRAGMA page_count').fetchone()[0]
             page_size = connection.execute('PRAGMA page_size').fetchone()[0]
@@ -139,21 +205,16 @@ class SQLiteApplicationGuard:
             schema = connection.execute(
                 "SELECT type,name,tbl_name,sql FROM sqlite_schema "
                 "WHERE name NOT LIKE 'sqlite!_%' ESCAPE '!' ORDER BY type,name"
-            ).fetchall()
-            if (len(schema) > 1024 or any(row[0] == 'table' and 'VIRTUAL TABLE' in (row[3] or '').upper() for row in schema)):
+            ).fetchmany(_MAX_SCHEMA + 1)
+            if (len(schema) > _MAX_SCHEMA or
+                    any(row[0] == 'table' and 'VIRTUAL TABLE' in (row[3] or '').upper() for row in schema)):
                 raise PublicationError('application_database_schema')
-            schema_digest = hashlib.sha256(canonical({'schema': schema, 'user_version': connection.execute('PRAGMA user_version').fetchone()[0]})).hexdigest()
-            output = hashlib.sha256()
-            total = 0
-            for line in connection.iterdump():
-                raw = line.encode('utf-8') + b'\n'
-                total += len(raw)
-                if total > _MAX_BYTES:
-                    raise PublicationError('application_database_limit')
-                output.update(raw)
+            version = connection.execute('PRAGMA user_version').fetchone()[0]
+            schema_bytes = canonical({'schema': schema, 'user_version': version})
+            data_digest = _data_digest(connection, schema_bytes)
             if cls._checked(path) != identity:
                 raise PublicationError('application_database_replaced')
-            return {'schema_digest': schema_digest, 'data_digest': output.hexdigest()}
+            return {'schema_digest': hashlib.sha256(schema_bytes).hexdigest(), 'data_digest': data_digest}
         except sqlite3.Error as exc:
             raise PublicationError('application_database_observation') from exc
         finally:

@@ -28,6 +28,7 @@ class ApplicationDataRecoveryTests(unittest.TestCase):
         with patch.object(self.runtime, 'start'), patch.object(self.runtime, 'observe', return_value=True):
             self.target.activate(first.request_digest, authority=self.grant)
         self.first = first.request_digest
+        self.first_release = release
         self.first_artifact = release.artifact_sha256
         with sqlite3.connect(self.db) as connection:
             connection.execute('CREATE TABLE records (id INTEGER PRIMARY KEY, value TEXT NOT NULL)')
@@ -73,11 +74,10 @@ class ApplicationDataRecoveryTests(unittest.TestCase):
         )
         from getzilla_delivery.landing_publication_contracts import PublicationError
 
-        release, raw = bundle(1)
         observed=self.target.observe()
         # Two unlinked legacy receipts are genuinely ambiguous. A linked alias
-        # is not: new requests explicitly name their previous activation.
-        independent=ApplicationActivation('legacy-independent',self.target.target_digest,asdict(release),
+        # names its previous activation. Reuse the exact ZIP including its timestamp.
+        independent=ApplicationActivation('legacy-independent',self.target.target_digest,asdict(self.first_release),
                                           observed['manifest_digest'],None,None)
         with self.target._locked():
             store=ApplicationPublicationStore(self.root/'state')
@@ -133,20 +133,35 @@ class ApplicationDataRecoveryTests(unittest.TestCase):
                              [('before',), ('after-backup',)])
         self.assertEqual(self.target.observe()['release_id'], self.first_artifact)
 
-    def test_recovery_never_promotes_a_post_rollback_data_mutation(self):
+    def assert_recovery_rejects_mutation(self, statement, params=()):
         failed = self.fail_upgrade()
 
         def changed(*_):
             with sqlite3.connect(self.db) as connection:
-                connection.execute("DELETE FROM records WHERE value='after-backup'")
+                connection.execute(statement, params)
 
-        with (patch.object(self.runtime, 'start', side_effect=changed), patch.object(self.runtime, 'stop'),
+        with (patch.object(self.runtime, 'start', side_effect=changed) as start, patch.object(self.runtime, 'stop'),
               patch.object(self.runtime, 'observe', side_effect=lambda _,desired:desired['release_id']==self.first_artifact)):
             result = self.target.recover(self.first, failed, authority=self.grant)
             self.assertEqual(result['state'], 'recovery_unknown')
             self.assertEqual(result['receipt']['phase'], 'needs_human')
             self.assertFalse(result['receipt']['observation']['recovery_data_verified'])
             self.assertEqual(self.target.recover(self.first, failed, authority=self.grant)['state'], 'recovery_unknown')
+            start.assert_called_once()
+
+    def test_recovery_never_promotes_a_post_rollback_data_mutation(self):
+        self.assert_recovery_rejects_mutation("DELETE FROM records WHERE value='after-backup'")
+
+    def test_recovery_checks_text_after_embedded_nul(self):
+        with sqlite3.connect(self.db) as connection:
+            connection.execute('UPDATE records SET value=? WHERE id=1', ('same\x00before',))
+        self.assert_recovery_rejects_mutation('UPDATE records SET value=? WHERE id=1', ('same\x00after',))
+
+    def test_recovery_checks_hidden_rowid_even_when_rowid_column_exists(self):
+        with sqlite3.connect(self.db) as connection:
+            connection.execute('CREATE TABLE messages (RowID TEXT, value TEXT)')
+            connection.execute("INSERT INTO messages VALUES ('visible', 'unchanged')")
+        self.assert_recovery_rejects_mutation('UPDATE messages SET _rowid_=73')
 
     def test_schema_change_requires_forward_and_never_switches_pointer(self):
         failed = self.fail_upgrade(change_schema=True)
@@ -379,6 +394,48 @@ class SQLiteSourceCustodyTests(unittest.TestCase):
         (self.root/'state').mkdir(mode=0o700)
         self.path=self.root/'data/state.db'
         self.guard=SQLiteApplicationGuard()
+
+    def test_typed_values_and_composite_keys_are_stable_across_backup(self):
+        table = 'CREATE TABLE "a""b" (value, a TEXT, b INTEGER, PRIMARY KEY (b, a)) WITHOUT ROWID'
+        with sqlite3.connect(self.path) as connection:
+            connection.execute(table)
+            connection.execute('INSERT INTO "a""b" VALUES (?, ?, ?)', (b'other', 'x', 2))
+            connection.execute('INSERT INTO "a""b" VALUES (?, ?, ?)', (None, 'x', 1))
+            connection.commit()
+            captured = self.guard.capture(self.root, 'quoted')
+            self.assertEqual(self.guard.observe(self.root)['data_digest'], captured['data_digest'])
+            seen = set()
+            for value in (None, 1, 1.0, 1.0000000000000002, '1', b'1', 'a\x00b', 'a\x00c', b'a\x00b'):
+                connection.execute('UPDATE "a""b" SET value=? WHERE b=1', (value,))
+                connection.commit()
+                observed = self.guard.observe(self.root)
+                self.assertEqual(observed['schema_digest'], captured['schema_digest'])
+                self.assertNotIn(observed['data_digest'], seen)
+                seen.add(observed['data_digest'])
+            connection.execute('UPDATE "a""b" SET value=NULL WHERE b=1')
+            connection.commit()
+        self.assertEqual(self.guard.observe(self.root)['data_digest'], captured['data_digest'])
+        self.assertEqual(self.guard.capture(self.root, 'quoted'), captured)
+
+    def test_inaccessible_rowid_and_generated_expressions_refuse_evidence(self):
+        from getzilla_delivery.landing_publication_contracts import PublicationError
+
+        for definition in ('RowID, _RowID_, OID', 'value, computed AS (value + 1)'):
+            with self.subTest(definition=definition), sqlite3.connect(self.path) as connection:
+                connection.execute('DROP TABLE IF EXISTS state')
+                connection.execute(f'CREATE TABLE state ({definition})')
+                with self.assertRaisesRegex(PublicationError, 'application_database_schema'):
+                    self.guard.observe(self.root)
+
+    def test_encoded_rows_have_their_own_byte_budget(self):
+        from getzilla_delivery.landing_publication_contracts import PublicationError
+
+        with sqlite3.connect(self.path) as connection:
+            connection.execute('CREATE TABLE state (value)')
+            connection.executemany('INSERT INTO state VALUES (?)', [(None,)] * 3000)
+        with (patch('getzilla_delivery.application_recovery._MAX_BYTES', self.path.stat().st_size),
+              self.assertRaisesRegex(PublicationError, 'application_database_limit')):
+            self.guard.observe(self.root)
 
     def test_application_wal_is_read_from_private_consistent_snapshot(self):
         with sqlite3.connect(self.path) as connection:
