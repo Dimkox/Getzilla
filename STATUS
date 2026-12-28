@@ -2374,3 +2374,4 @@
 2026-12-28T14:54:12Z fix 0 PR#1281 #1292 b1cb9793 refuse missing app before release, 66 focused tests passed
 2026-12-28T14:54:12Z test 0 PR#1277 129 checks incl 30 on isolated PostgreSQL 17, FIT passed
 2026-12-28T14:54:12Z review 0 PR#1277 04cd949a3f2c3ee7cb3ef63922fe894a5b156dc7
+2026-12-28T14:56:11Z review_result INCONCLUSIVE PR#1277 04cd949a3f2c3ee7cb3ef63922fe894a5b156dc7
