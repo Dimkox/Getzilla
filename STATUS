@@ -2368,3 +2368,9 @@
 2026-12-28T14:29:32Z test 0 PR#1289 25 tests incl PG17 and 3 text writes, FIT and Ruff passed
 2026-12-28T14:29:32Z review 0 PR#1289 016e4a6c5d4e0cb78917b6f0ab9b99b8eb387669
 2026-12-28T14:35:57Z review_result INCONCLUSIVE PR#1289 016e4a6c5d4e0cb78917b6f0ab9b99b8eb387669
+2026-12-28T14:54:12Z ci 0 PR#1291 protected push Linux 161803030625 passed, M0 skipped
+2026-12-28T14:54:12Z merge 0 PR#1289 b67933033bca37ce5049dcde96cf31fca50af618 Linux 161808024090, GG passed
+2026-12-28T14:54:12Z test 0 PR#1281 mixed source 347 focused tests passed, live release still unverified
+2026-12-28T14:54:12Z fix 0 PR#1281 #1292 b1cb9793 refuse missing app before release, 66 focused tests passed
+2026-12-28T14:54:12Z test 0 PR#1277 129 checks incl 30 on isolated PostgreSQL 17, FIT passed
+2026-12-28T14:54:12Z review 0 PR#1277 04cd949a3f2c3ee7cb3ef63922fe894a5b156dc7
