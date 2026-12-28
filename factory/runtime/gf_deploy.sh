@@ -135,23 +135,36 @@ case "${1:-}" in
     # Host-local deployment tools, readable by the service user.
     install -d -m 0755 "$release_root/tool"
     install -m 0644 "$tool_dir/gf_bootstrap.py" "$release_root/tool/gf_bootstrap.py"
-    if [ ! -x "$target/venv/bin/getzilla-factory" ]; then
+    if [ ! -d "$target/repository/.git" ]; then
       install -d -m 0755 "$release_root" "$release_root/releases"
       [ -e "$target" ] || mkdir -m 0755 "$target"
-      if [ ! -d "$target/repository/.git" ]; then
-        git -c safe.directory="$source" -c protocol.file.allow=always clone -q --no-local --no-hardlinks --no-checkout \
-          -- "$source" "$target/repository"
-        # A clone copies branches only: a merge commit that the source has as a remote-tracking ref is
-        # fetched by its exact SHA.
-        git -C "$target/repository" -c "safe.directory=$source" fetch -q "$source" "$sha"
-        git -C "$target/repository" checkout -q --detach "$sha"
-        git -C "$target/repository" remote set-url origin https://github.com/Dimkox/getzilla.git
-      fi
-      python3 -m venv "$target/venv"
-      "$target/venv/bin/python" -m pip install -q --disable-pip-version-check -c "$constraints" "$target/repository/factory"
-      "$target/venv/bin/python" -m pip check -q
-      printf '%s\n' "$sha" > "$target/RELEASE_SHA"
+      git -c safe.directory="$source" -c protocol.file.allow=always clone -q --no-local --no-hardlinks --no-checkout \
+        -- "$source" "$target/repository"
+      # A remote-tracking merge may require an explicit fetch by SHA.
+      git -C "$target/repository" -c "safe.directory=$source" fetch -q "$source" "$sha"
+      git -C "$target/repository" checkout -q --detach "$sha"
+      git -C "$target/repository" remote set-url origin https://github.com/Dimkox/getzilla.git
     fi
+    [[ $(git -C "$target/repository" rev-parse --verify HEAD) == "$sha" ]]
+    git -C "$target/repository" diff --quiet "$sha" -- factory delivery scripts/getzilla_native_release_host.py
+    packages=("$target/repository/factory")
+    if [ -f "$target/repository/scripts/getzilla_native_release_host.py" ]; then
+      packages+=("$target/repository/delivery")
+    fi
+    if [ -f "$target/RELEASE_SHA" ]; then
+      [[ $(cat "$target/RELEASE_SHA") == "$sha" ]]
+    else
+      python3 -m venv "$target/venv"
+      "$target/venv/bin/python" -m pip install -q --disable-pip-version-check -c "$constraints" "${packages[@]}"
+    fi
+    # The native host defers these imports until activation. Check even a reused venv.
+    [ -x "$target/venv/bin/getzilla-factory" ]
+    "$target/venv/bin/python" -m pip check -q
+    if [ "${#packages[@]}" -gt 1 ]; then
+      "$target/venv/bin/python" -IB -c 'from getzilla_delivery.application_target import ApplicationRelease, ApplicationTarget
+from getzilla_delivery.application_recovery import SQLiteApplicationGuard'
+    fi
+    [ -f "$target/RELEASE_SHA" ] || printf '%s\n' "$sha" > "$target/RELEASE_SHA"
     chmod -R a+rX "$target"
     ln -sfn "$target" "$release_root/current"
     echo "release $sha: $("$target/venv/bin/python" -m pip list --disable-pip-version-check 2>/dev/null | grep -i -E '^(getzilla-factory|fastapi|psycopg|httpx|uvicorn) ' | tr '\n' ';')"
