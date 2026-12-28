@@ -2437,3 +2437,5 @@
 2026-12-28T17:15:25Z issue 1297 #1297 generation 2 same AC4 text, supersedes #1290, no replay
 2026-12-28T17:15:25Z test 0 #1297 405a9f2b installed plan and exact selectors 1+33 passed
 2026-12-28T17:15:25Z issue 0 PR#1281 #1285 #1287 #1288 Linux code fixes closed, live M0 deferred
+2026-12-28T17:18:09Z ops 0 #1297 rollback-1290 verified; selector changed only GZDEV-258/14013
+2026-12-28T17:18:09Z worker 0 #1297 405a9f2b 61f7d9f5d0ce4410a41ff8ff79246a17 HTTP 200 no pending task
