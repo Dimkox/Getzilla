@@ -465,10 +465,13 @@ class ModelProxy:
             return
         if self._local_model or (method == "POST" and target in ("/chat/completions", "/v1/chat/completions")):
             try:
-                request = _strict_json(body, "response_invalid")
+                request = _strict_json(body, "model_proxy_request_invalid")
             except Refusal:
                 request = None
-            named_local = isinstance(request, dict) and request.get("model") == LOCAL_MODEL
+            if not isinstance(request, dict):
+                self._reply_error(connection, 400, "model_proxy_request_invalid")
+                return
+            named_local = request.get("model") == LOCAL_MODEL
             # Defense in depth: even a running public proxy must refuse the
             # pinned native-local request before any bytes reach its upstream.
             if ((self._local_model and (not named_local or request.get("stream") is not False))

@@ -27,8 +27,10 @@ from getzilla_factory.settings import (
 )
 
 
-def unix_request(socket_path, target, body=b"", headers=None, authority=None, method="POST"):
+def unix_request(socket_path, target, body=None, headers=None, authority=None, method="POST"):
     """One HTTP/1.1 request over a unix socket, with only the standard library."""
+    if body is None:
+        body = b"{}" if method == "POST" else b""
     connection = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
     connection.settimeout(10)
     try:
@@ -379,6 +381,31 @@ class ProxyServeTests(TemporaryRoot):
             response = unix_request(local, "/chat/completions", body, authority=self.upstream.authority)
         self.assertEqual(split_response(response)[0], 403)
         self.assertEqual(self.upstream.calls, [])
+
+    def test_public_proxy_rejects_ambiguous_chat_before_forwarding_or_recording_usage(self):
+        from getzilla_factory.model_proxy import LOCAL_MODEL
+
+        paths = ("/chat/completions", "/v1/chat/completions")
+        proxy = self.proxy(socket_path=self.socket_path, upstream=f"http://{self.upstream.authority}",
+                           allowed=tuple(f"POST {path}" for path in paths))
+        stop = self.start_proxy(proxy)
+        self.addCleanup(stop.set)
+        before = read_usage_records(self.socket_path)
+        local = json.dumps(LOCAL_MODEL).encode()
+        duplicate = b'{"model":' + local + b',"model":"other:free","messages":["fixture-private"]}'
+        for path in paths:
+            for body in (duplicate, b'{"model":', b'{"model":"other:free","stream":NaN}', b"[]", b""):
+                with self.subTest(path=path, body=body):
+                    raw = unix_request(self.socket_path, path, body, authority=self.upstream.authority)
+                    status, _, payload = split_response(raw)
+                    self.assertEqual(status, 400)
+                    self.assertEqual(json.loads(payload), {"error": {"code": "model_proxy_request_invalid"}})
+        self.assertEqual(self.upstream.calls, [])
+        self.assertEqual(read_usage_records(self.socket_path), before)
+        valid = b'{"model": "other:free", "stream": false}'
+        raw = unix_request(self.socket_path, paths[0], valid, authority=self.upstream.authority)
+        self.assertEqual(split_response(raw)[0], 200)
+        self.assertEqual([call["body"] for call in self.upstream.calls], [valid])
 
     def test_local_model_proxy_forwards_only_exact_local_model_and_measured_usage(self):
         from getzilla_factory import model_proxy
