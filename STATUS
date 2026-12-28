@@ -2387,3 +2387,6 @@
 2026-12-28T15:10:45Z review 0 PR#1279 37cd65ea233e74bbb6f18317bb363fe94971170c
 2026-12-28T15:11:30Z review_result INCONCLUSIVE PR#1279 37cd65ea233e74bbb6f18317bb363fe94971170c exact App review unavailable; CI queued
 2026-12-28T15:13:44Z review_cli 1 PR#1279 37cd65ea AC-004 recovery replay rejected, #566 repair in progress
+2026-12-28T15:17:08Z fix 0 PR#1279 456351cd preserves writes on repeat, 55 passed, recheck after #1280
+2026-12-28T15:17:08Z test 0 PR#1280 d63c35ab to 67e89893 153 tests and FIT passed
+2026-12-28T15:17:08Z review 0 PR#1280 67e898931a81c7668c75aaf7e79c31a6c4f90d27
