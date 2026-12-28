@@ -2433,3 +2433,7 @@
 2026-12-28T16:56:04Z label 0 #1290 factory once event 41010489968 after 619s on 405a9f2b
 2026-12-28T16:56:04Z intake 0 #1290 submitted=1 skipped=0 rejected=0 GZDEV-258/13983
 2026-12-28T16:56:04Z worker 0 #1290 run b169210a-559e-4bb0-ac4b-0d8e24b3d3a5 leased, no replay
+2026-12-28T17:15:25Z refused 1290 #1290 answer_not_json_retry_transport, 1 run 1071s $0, no PR
+2026-12-28T17:15:25Z issue 1297 #1297 generation 2 same AC4 text, supersedes #1290, no replay
+2026-12-28T17:15:25Z test 0 #1297 405a9f2b installed plan and exact selectors 1+33 passed
+2026-12-28T17:15:25Z issue 0 PR#1281 #1285 #1287 #1288 Linux code fixes closed, live M0 deferred
