@@ -2507,3 +2507,7 @@
 2026-12-28T19:49:50Z observer 0 PR#1301 09729096 responded INCONCLUSIVE on 3c5434fc, quota 8162042466
 2026-12-28T19:49:50Z ci 0 PR#1301 Linux 161991038780 GitGuardian 161985210586 all threads closed
 2026-12-28T19:49:50Z merge 0 PR#1301 04122ee1 CLI GZDEV-265/14098 delegated 258/14100 protected CI running
+2026-12-28T19:57:22Z test 0 #1299 4174618e focused 145 PG17 3 FIT 671249f9, real public read 1.744s
+2026-12-28T19:57:22Z test 0 #1282 12 queue tests, 72 automerge tests and 3 text checks passed
+2026-12-28T19:57:22Z test 0 #1302 main and Linux both false resume with zero dispatches and two idle notices
+2026-12-28T19:57:22Z issue 1302 #1302 mixed idle and lost claim from #336, unlabelled pending cutover
