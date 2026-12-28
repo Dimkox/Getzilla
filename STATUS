@@ -2430,3 +2430,6 @@
 2026-12-28T16:50:34Z test 0 #1290 installed 405a9f2b planner AC-004/005; 2 files, GitHub reader HTTP 200 58 left
 2026-12-28T16:50:34Z issue 0 PR#1281 #1292 #1293 #1294 closed after verified Linux and Claw readback
 2026-12-28T16:50:34Z check 0 PR#1281 #1263 terminal on live publisher, Entire Bot and both parents verified
+2026-12-28T16:56:04Z label 0 #1290 factory once event 41010489968 after 619s on 405a9f2b
+2026-12-28T16:56:04Z intake 0 #1290 submitted=1 skipped=0 rejected=0 GZDEV-258/13983
+2026-12-28T16:56:04Z worker 0 #1290 run b169210a-559e-4bb0-ac4b-0d8e24b3d3a5 leased, no replay
