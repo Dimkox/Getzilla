@@ -2391,3 +2391,7 @@
 2026-12-28T15:17:08Z test 0 PR#1280 d63c35ab to 67e89893 153 tests and FIT passed
 2026-12-28T15:17:08Z review 0 PR#1280 67e898931a81c7668c75aaf7e79c31a6c4f90d27
 2026-12-28T15:26:01Z review_result INCONCLUSIVE PR#1280 67e898931a81c7668c75aaf7e79c31a6c4f90d27
+2026-12-28T15:30:00Z ci 0 PR#1277 d63c35ab protected push Linux 161827058727 passed
+2026-12-28T15:30:00Z review_cli 0 PR#1280 67e89893 4/4 approved GZDEV-265/13940, Factory CI passed
+2026-12-28T15:30:00Z test 0 PR#1281 mixed source 4519f1ab 158 tests passed after SQLite repair
+2026-12-28T15:30:00Z fix 0 PR#1281 #1294 7ce93bac 148 controls OK, native off marker, packet timer unchanged
