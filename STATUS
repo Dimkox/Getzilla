@@ -2381,3 +2381,7 @@
 2026-12-28T15:02:46Z ask 1 PR#1289 #1293 test_external_stop_stops_the_group_of_a_running_writer_and_records_the_reason
 2026-12-28T15:06:09Z fix 0 PR#1281 #1293 a5aac241 two ESRCH errors reproduced, 2 probes + 35 tests pass
 2026-12-28T15:06:09Z ci 0 PR#1277 Factory 161811550056 passed, Linux aggregate pending
+2026-12-28T15:10:45Z merge 0 PR#1277 d63c35abf0a28a56f0b5a1a42d4c5459795c6f7f Linux 161819573297, GG passed
+2026-12-28T15:10:45Z host 0 #1290 standby 0acb8f0a schema036 HTTP200 no task, queue or lease, M0 absent
+2026-12-28T15:10:45Z test 0 PR#1279 d63c35ab to 37cd65ea 50 tests, FIT and Ruff passed
+2026-12-28T15:10:45Z review 0 PR#1279 37cd65ea233e74bbb6f18317bb363fe94971170c
