@@ -1,8 +1,8 @@
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 import unittest
 from uuid import uuid4
 
-from getzilla_factory.contracts import TaskIntakeV1
+from getzilla_factory.contracts import ContractError, TaskIntakeV1
 from getzilla_factory.workflow import NativeWorkflowBoundary, WorkflowRejected, build_root_workflow_intakes
 
 from factory.tests.test_contracts import valid_intake
@@ -55,8 +55,6 @@ class RootWorkflowPublicationTests(_RootWorkflowFixture, unittest.TestCase):
             build_root_workflow_intakes(self.root, self.root_id, self.plan, dict(self.proof, issuer='extra'), now=self.now)
 
     def test_nodes_enter_on_an_installed_exception_as_on_an_observation(self):
-        from datetime import timedelta
-
         exception = dict(bootstrap_exception='claw-root-nodes', issuer='owner', scope='claw',
                          expires_at=(self.now + timedelta(hours=2)).isoformat())
         records = build_root_workflow_intakes(self.root, self.root_id, self.plan, exception, now=self.now)
@@ -172,6 +170,7 @@ class FirstMergeTransactionTests(unittest.TestCase):
         self.addCleanup(fixture.doCleanups)
         self.fixture = fixture
         self.now = datetime.now(timezone.utc)
+        self.transaction_at = self.before_intake = self.after_intake = self.now
         self.root_id, self.a, self.b, self.new_b, self.run_id = [str(uuid4()) for _ in range(5)]
         fixture.value = replace(fixture.value, task_id=self.a, run_id=self.run_id)
         fixture.expectation = replace(fixture.expectation, subject=fixture.value)
@@ -239,10 +238,14 @@ class FirstMergeTransactionTests(unittest.TestCase):
         class Cursor:
             result = None
 
-            def execute(self, query, values):
+            def execute(self, query, values=()):
                 if "pg_advisory_xact_lock" in query:
                     return
-                if "SELECT i.body, t.intake_actor_kind" in query:
+                if query == "SELECT transaction_timestamp(), clock_timestamp()":
+                    self.result = (outer.transaction_at, outer.before_intake)
+                elif query == "SELECT clock_timestamp()":
+                    self.result = (outer.after_intake,)
+                elif "SELECT i.body, t.intake_actor_kind" in query:
                     self.result = (outer.root.to_dict(), outer.actor.kind, outer.actor.actor_id, outer.now)
                 elif "action='workflow.publish/v1'" in query:
                     self.result = (outer.initial,)
@@ -285,7 +288,7 @@ class FirstMergeTransactionTests(unittest.TestCase):
             self.assertIs(shared_cursor, self.cursor)
             self.assertEqual(correlation_id, self.merge_key)
             self.intakes.append(replacement)
-            self.rows[self.new_b] = ("queued", None, replacement.to_dict(), self.now, 150, False, True)
+            self.rows[self.new_b] = ("queued", None, replacement.to_dict(), self.transaction_at, 150, False, True)
             return SimpleNamespace(task=SimpleNamespace(task_id=self.new_b), created=True)
 
         def record(cursor, key, actor, action, digest, correlation, response):
@@ -419,6 +422,50 @@ class FirstMergeTransactionTests(unittest.TestCase):
         self.assertEqual(self.boundary.parent_results(self.cursor, self.new_b, "worker"),
             (dict(task_id=self.a, run_id=self.run_id, fence=self.proof["fence"],
                   result_digest=self.proof["result_digest"]),))
+
+    def test_continuation_rejects_m0_that_expired_before_transaction(self):
+        self.handoffs["m0_authority"]["observed_at"] = (self.now - timedelta(seconds=299)).isoformat()
+        self.transaction_at = self.before_intake = self.after_intake = self.now + timedelta(seconds=2)
+        with self.assertRaisesRegex(ContractError, "stale_m0"):
+            self.refresh()
+        self.store._intake_transaction.assert_not_called()
+        self.store._record_command.assert_not_called()
+
+    def test_continuation_rejects_m0_that_expired_before_intake(self):
+        self.handoffs["m0_authority"]["observed_at"] = (self.now - timedelta(seconds=299)).isoformat()
+        self.before_intake = self.after_intake = self.now + timedelta(seconds=2)
+        with self.assertRaisesRegex(ContractError, "stale_m0"):
+            self.refresh()
+        self.store._intake_transaction.assert_not_called()
+        self.store._record_command.assert_not_called()
+
+    def test_continuation_rejects_observation_after_task_creation_timestamp(self):
+        self.transaction_at = self.now - timedelta(microseconds=1)
+        with self.assertRaisesRegex(ContractError, "stale_m0"):
+            self.refresh()
+        self.store._intake_transaction.assert_not_called()
+        self.store._record_command.assert_not_called()
+
+    def test_continuation_aborts_transaction_if_m0_expires_during_intake(self):
+        self.handoffs["m0_authority"]["observed_at"] = (self.now - timedelta(seconds=299)).isoformat()
+        self.after_intake = self.now + timedelta(seconds=2)
+        with self.assertRaisesRegex(ContractError, "stale_m0"):
+            self.refresh()
+        self.store._intake_transaction.assert_called_once()
+        self.store._record_command.assert_not_called()
+        self.assertIsNone(self.publication)
+
+    def test_continuation_accepts_age_300_and_replays_after_expiry(self):
+        self.handoffs["m0_authority"]["observed_at"] = (self.now - timedelta(seconds=299)).isoformat()
+        self.transaction_at = self.before_intake = self.after_intake = self.now + timedelta(seconds=1)
+        result = self.refresh()
+        state, nodes = self.boundary._snapshot(self.cursor)
+        self.assertEqual(self.boundary._ready(state, nodes)["ready"], ["b"])
+        self.now += timedelta(seconds=2)
+        self.transaction_at = self.before_intake = self.after_intake = self.now
+        self.assertEqual(self.refresh(), result)
+        self.store._intake_transaction.assert_called_once()
+        self.store._record_command.assert_called_once()
 
     def test_continuation_authority_binds_canonical_exact_handoff_digest(self):
         from getzilla_factory.contracts import canonical_digest
