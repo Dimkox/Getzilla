@@ -2490,3 +2490,6 @@
 2026-12-28T19:18:11Z push 0 PR#1298 90331609 fast forward, 4 fresh CLI reviews Jira265/14095
 2026-12-28T19:18:11Z review 0 PR#1298 90331609bcbd4ac46ed4673236ff9ccfa25e4999
 2026-12-28T19:24:45Z review_result INCONCLUSIVE PR#1298 90331609bcbd4ac46ed4673236ff9ccfa25e4999
+2026-12-28T19:25:23Z ci 1 PR#1300 merge 273e2068 shard 1 #799 at 308.93s job 161967230139
+2026-12-28T19:25:23Z deploy 1 PR#1300 hold on 405a9f2b pending green protected merge, no retry #799/8161689424
+2026-12-28T19:25:23Z observer 0 PR#1298 old answer belongs to 83e9121b, new reply is INCONCLUSIVE on 90331609
