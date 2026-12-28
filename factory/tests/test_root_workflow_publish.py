@@ -310,6 +310,87 @@ class FirstMergeTransactionTests(unittest.TestCase):
             expected_intent_digest=self.root.intent_digest, observer=self.fixture.observer,
             authority=self.fixture.authority, handoffs=self.handoffs, actor=self.actor, now=self.now)
 
+    def preflight(self, **overrides):
+        from getzilla_factory.github_delivery_merge import MergedEffectObservation
+        expectation = self.fixture.expectation
+        observation = MergedEffectObservation(expectation, expectation.merge_sha)
+        args = dict(expected_intent_digest=self.root.intent_digest, observation=observation,
+            handoffs=self.handoffs, actor=self.actor, now=self.now)
+        args.update(overrides)
+        with self.boundary.locked(), self.store._transaction() as cursor:
+            return self.store._preflight_workflow_after_integration(cursor, self.root_id, expectation, **args)
+
+    def test_preflight_refuses_merge_changing_published_graph_source(self):
+        from dataclasses import replace
+        from getzilla_factory.github_delivery_merge import MergedEffectObservation
+        fixture = self.fixture
+        source = self.boundary.root / '.specify/specs/tasks.md'
+        original = source.read_bytes()
+        fixture.run('add', '-f', '--', '.specify/specs/tasks.md')
+        fixture.run('commit', '-qm', 'changed graph source')
+        changed_head = fixture.run('rev-parse', 'HEAD')
+        fixture.run('checkout', '-q', '--detach', fixture.value.base_sha)
+        source.parent.mkdir(parents=True, exist_ok=True)
+        source.write_bytes(original)
+        expectation = replace(fixture.expectation, merge_sha=changed_head)
+        observation = MergedEffectObservation(expectation, changed_head)
+        with self.boundary.locked(), self.store._transaction() as cursor:
+            with self.assertRaisesRegex(WorkflowRejected, 'continuation-native-source-changed'):
+                self.store._preflight_workflow_after_integration(cursor, self.root_id, expectation,
+                    expected_intent_digest=self.root.intent_digest, observation=observation,
+                    handoffs=self.handoffs, actor=self.actor, now=self.now)
+        self.assertEqual(fixture.run('rev-parse', 'HEAD'), fixture.value.base_sha)
+        self.assertEqual(self.intakes, [])
+        self.assertIsNone(self.publication)
+
+    def test_preflight_validates_same_admission_without_effects_at_old_head(self):
+        fixture = self.fixture
+        fixture.run("checkout", "-q", "--detach", fixture.value.base_sha)
+        self.preflight()
+        self.assertEqual(fixture.run("rev-parse", "HEAD"), fixture.value.base_sha)
+        self.assertEqual(self.intakes, [])
+        self.assertIsNone(self.publication)
+        # The exact post-FF transaction independently reuses the same checks.
+        fixture.run("checkout", "-q", "--detach", fixture.expectation.merge_sha)
+        self.assertEqual(self.refresh()['nodes']['b'], self.new_b)
+        self.assertEqual(len(self.intakes), 1)
+
+    def test_preflight_missing_proposal_wrong_actor_and_intent_refuse_before_effect(self):
+        from dataclasses import replace
+        self.fixture.run("checkout", "-q", "--detach", self.fixture.value.base_sha)
+        actor = replace(self.actor, actor_id="another-operator")
+        with self.assertRaisesRegex(WorkflowRejected, "root-intake-actor"):
+            self.preflight(actor=actor)
+        with self.assertRaisesRegex(WorkflowRejected, "original-intent-mismatch"):
+            self.preflight(expected_intent_digest="0" * 64)
+        self.proposal = None
+        with self.assertRaisesRegex(WorkflowRejected, "proposal-unavailable"):
+            self.preflight()
+        self.assertEqual(self.intakes, [])
+        self.assertIsNone(self.publication)
+        self.assertEqual(self.fixture.run("rev-parse", "HEAD"), self.fixture.value.base_sha)
+
+    def test_preflight_refuses_bad_source_mapping_handoffs_and_untrusted_m0(self):
+        from copy import deepcopy
+        self.fixture.run("checkout", "-q", "--detach", self.fixture.value.base_sha)
+        old = self.rows[self.b]
+        wrong_body = dict(old[2], policy_digest="0" * 64)
+        self.rows[self.b] = (*old[:2], wrong_body, *old[3:])
+        with self.assertRaisesRegex(WorkflowRejected, "task-mapping"):
+            self.preflight()
+        self.rows[self.b] = old
+        handoffs = deepcopy(self.handoffs)
+        handoffs["m0_authority"]["exact_head_sha"] = self.fixture.value.base_sha
+        with self.assertRaises(ValueError):
+            self.preflight(handoffs=handoffs)
+        self.store._verify_m0_authority.return_value = False
+        from getzilla_factory.store import AuthorityError
+        with self.assertRaises(AuthorityError):
+            self.preflight()
+        self.assertEqual(self.intakes, [])
+        self.assertIsNone(self.publication)
+        self.assertEqual(self.fixture.run("rev-parse", "HEAD"), self.fixture.value.base_sha)
+
     def test_exact_merge_rebinds_unspent_successor_and_unlocks_same_workflow(self):
         result = self.refresh()
         self.assertEqual(result["predecessor"], self.initial)
@@ -389,6 +470,9 @@ class FirstMergeTransactionTests(unittest.TestCase):
         self.proof = dict(self.proof, verdict_digest="0" * 64)
         with self.assertRaisesRegex(WorkflowRejected, "merged-evidence-unavailable"):
             self.boundary._snapshot(self.cursor)
+        with self.assertRaisesRegex(WorkflowRejected, "merged-evidence-unavailable"):
+            self.refresh()
+        self.assertEqual(len(self.intakes), 1)
 
     def test_missing_current_m0_proof_never_rebinds(self):
         from getzilla_factory.store import AuthorityError
@@ -505,6 +589,27 @@ class FirstMergePostgresTests(unittest.TestCase):
         observer_fixture.authority.side_effect = lambda *values: values == (observer_fixture.expectation, authorized_digest)
         args = dict(expected_intent_digest=sample.root.intent_digest, observer=observer_fixture.observer,
             authority=observer_fixture.authority, handoffs=sample.handoffs, actor=sample.actor, now=sample.now)
+        # Execute the same read-only preflight against the actual original Git
+        # head and PostgreSQL rows. Neither receipt nor successor may exist yet.
+        from getzilla_factory.github_delivery_merge import MergedEffectObservation
+        expectation = observer_fixture.expectation
+        observation = MergedEffectObservation(expectation, expectation.merge_sha)
+        observer_fixture.run("checkout", "-q", "--detach", value.base_sha)
+        preflight_args = dict(expected_intent_digest=sample.root.intent_digest, observation=observation,
+            handoffs=sample.handoffs, actor=sample.actor, now=sample.now)
+        with boundary.locked(), store._transaction() as cursor:
+            store._preflight_workflow_after_integration(cursor, root, expectation, **preflight_args)
+            cursor.execute("SELECT count(*) FROM factory.tasks")
+            self.assertEqual(cursor.fetchone()[0], 3)
+            cursor.execute("SELECT count(*) FROM factory.command_results WHERE idempotency_key=%s",
+                           (root_workflow_continuation_key(root),))
+            self.assertEqual(cursor.fetchone()[0], 0)
+        with boundary.locked(), store._transaction() as cursor:
+            with self.assertRaisesRegex(WorkflowRejected, "root-intake-actor"):
+                store._preflight_workflow_after_integration(cursor, root, expectation,
+                    **dict(preflight_args, actor=replace(sample.actor, actor_id="different-operator")))
+        self.assertEqual(observer_fixture.run("rev-parse", "HEAD"), value.base_sha)
+        observer_fixture.run("checkout", "-q", "--detach", expectation.merge_sha)
         from getzilla_factory.workflow import verify_historical_merge_identity
         with store._transaction() as cursor:
             self.assertTrue(verify_historical_merge_identity(cursor, value))
@@ -675,3 +780,59 @@ class FirstMergePostgresTests(unittest.TestCase):
         service.release(root_lease, outcome=FailureClass.WORKER_LOST, actor=worker, now=sample.now)
         with self.assertRaises(FenceError):
             charge(pending.observation_id, revision=1, key="4" * 64)
+
+
+class NativeContinuationAuthorityInventoryTests(unittest.TestCase):
+    def test_tracked_authority_paths_and_exact_source_names_cannot_change(self):
+        import subprocess
+        import tempfile
+        from pathlib import Path
+        from types import SimpleNamespace
+        from getzilla.workflow_factory_port import NativeWorkflowPort
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            def git(*args):
+                return subprocess.check_output(['git', *args], cwd=root, text=True).strip()
+            git('init', '-q')
+            git('config', 'user.name', 'test')
+            git('config', 'user.email', 'test@example.invalid')
+            paths = [' app-plan.md', 'app.py', '.getzilla/config/policy.json',
+                     'architecture/requirements.json', 'schemas/change-spec.schema.json',
+                     'engineering/changes/legacy/workflow/task-graph.json',
+                     'engineering/changes/legacy/change-spec.yaml', 'engineering/changes/legacy/tasks.md',
+                     'tests/contract.py', 'contracts/api.txt']
+            for name in paths:
+                path = root / name
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_text('before\n')
+            git('add', '--all')
+            git('commit', '-qm', 'base')
+            base = git('rev-parse', 'HEAD')
+            current = {'head': base, 'bundle': SimpleNamespace(
+                sources=[SimpleNamespace(identity={'path': ' app-plan.md'})]),
+                'native': {'contracts': {'api': ['contracts/api.txt']},
+                           'acceptance_criteria': [{'evidence': [{'test': 'tests/contract.py::case'}]}]}}
+            port = NativeWorkflowPort(root)
+            for name in paths:
+                with self.subTest(path=name):
+                    git('reset', '--hard', base)
+                    (root / name).write_text('after\n')
+                    git('add', '--all')
+                    git('commit', '-qm', 'change')
+                    self.assertEqual(port.verify_continuation_sources(current, git('rev-parse', 'HEAD')),
+                                     name in {'app.py', 'tests/contract.py', 'contracts/api.txt'})
+            for name in ('tests/contract.py', 'contracts/api.txt'):
+                for replacement in ('delete', 'symlink', 'executable'):
+                    with self.subTest(path=name, replacement=replacement):
+                        git('reset', '--hard', base)
+                        target = root / name
+                        if replacement == 'executable':
+                            target.chmod(0o755)
+                        else:
+                            target.unlink()
+                            if replacement == 'symlink':
+                                target.symlink_to(root / 'app.py')
+                        git('add', '--all')
+                        git('commit', '-qm', 'change contract target')
+                        self.assertFalse(port.verify_continuation_sources(current, git('rev-parse', 'HEAD')))
