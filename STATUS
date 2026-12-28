@@ -2418,3 +2418,6 @@
 2026-12-28T16:17:46Z test 0 PR#1281 #1290 planner accepted both tests on 48a06544, no label or submit
 2026-12-28T16:31:33Z merge 0 PR#1281 405a9f2be48b42d129242b8b7a9df1d8f38422e8 Linux 161868801014 GG passed
 2026-12-28T16:31:33Z check 1 PR#1281 Entire trail unapproved, APK unsupported #881/8156730630
+2026-12-28T16:33:41Z stage 0 PR#1281 405a9f2b standby verified 161 files, 036 matches GZDEV-258/13958
+2026-12-28T16:33:41Z ops 0 PR#1281 last PR #1263 readback passed, 87 merged 1 closed, queue idle
+2026-12-28T16:33:41Z test 0 PR#1281 switch precheck GZDEV-258/13964, active 0acb8f0a, no intake
