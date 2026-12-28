@@ -2300,3 +2300,4 @@
 2026-12-27T19:46:00Z stage 0 PR#1276 da5bce22 independent Jira review/owner credential route P2 fixed; FIT PASS
 2026-12-27T19:50:00Z stage 0 PR#1277 07e9f8c6 continuation+local model exact remote FIT PASS; review pending
 2026-12-27T19:57:00Z claw 0 application target real HTTP+CLI versions1/2, SQLite persisted, lost response reconciled; synthetic artifacts, not L5 Jira258/13824
+2026-12-28T00:06:23Z review_result INCONCLUSIVE PR#1277 e6889971b83c0ce990560709bf9cbe83709b618a requested SHA mismatch; exact review required
