@@ -2315,3 +2315,6 @@
 2026-12-28T12:57:43Z fix 0 PR#1280 5b719d43 reject invalid requests pre-egress, 68 tests
 2026-12-28T12:57:43Z fix 0 PR#1281 fa5e0cc9 install delivery before activation, 17 tests
 2026-12-28T12:57:43Z fit 0 PR#1284 baeecb68 FIT a759250b, Linux GG App passed, checking live base
+2026-12-28T12:59:51Z review 0 PR#1284 23a32120f6ae90ace79b5573d496d97d4d929f5a
+2026-12-28T12:59:51Z fit 0 PR#1284 a759250b 23a32120 11 tests pass, current merge branch verified
+2026-12-28T12:59:51Z fix 0 #1285 8b4a454e accept verified worker response and bind observations, FIT
