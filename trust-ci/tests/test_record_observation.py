@@ -7,6 +7,7 @@ import sys
 import tempfile
 import unittest
 from contextlib import redirect_stdout
+from dataclasses import replace
 from datetime import timedelta
 from io import StringIO
 from pathlib import Path
@@ -207,15 +208,31 @@ class ObservationRowTest(unittest.TestCase):
         self.assertIsNotNone(re.fullmatch(CHECK_NAME_PATTERN, row['check_name']))
         self.assertEqual(row['check_name'].rsplit('@', 1)[1], policy_digest[:12])
         self.assertIsNotNone(re.fullmatch(r'^[0-9a-f]{64}$', policy_digest))
+        self.assertEqual(row['repository_id'], 'Dimkox/Getzilla')
+        self.assertEqual(row['policy_digest'], self.policy.digest)
         self.assertIsNotNone(re.fullmatch(HEAD_SHA_PATTERN, row['exact_head_sha']))
         self.assertEqual(row['exact_head_sha'], sha('a'))
         self.assertIsNotNone(re.fullmatch(EVIDENCE_DIGEST_PATTERN, row['evidence_digest']))
         self.assertEqual(row['evidence_digest'], hashlib.sha256(self.evidence).hexdigest())
         self.assertEqual(
             set(row),
-            {'observation_id', 'observed_at', 'check_name', 'exact_head_sha', 'issuer', 'evidence_digest'},
+            {'observation_id', 'observed_at', 'check_name', 'exact_head_sha', 'issuer', 'evidence_digest',
+             'repository_id', 'policy_digest'},
         )
         self.assertTrue(row['observed_at'].tzinfo is not None)
+
+    def test_refuses_a_repository_outside_the_exact_policy(self):
+        for repository in ('Dimkox/Other', 'dimkox/getzilla', ' Dimkox/Getzilla '):
+            with self.subTest(repository=repository), self.assertRaises(ObservationError):
+                self.build(repository=repository)
+
+    def test_owner_policy_preserves_repository_case_within_factory_byte_limit(self):
+        policy = replace(self.policy, owner_scope='MixedOwner', allowed_repositories=('MixedOwner/*',))
+        repository = 'MixedOwner/' + 'A' * 117
+        row, _ = self.build(repository=repository, policy=policy)
+        self.assertEqual(row['repository_id'], repository)
+        with self.assertRaises(ObservationError):
+            self.build(repository=repository + 'a', policy=policy)
 
     def test_fresh_observation_fits_the_intake_age_window(self):
         row, _ = self.build()
@@ -260,6 +277,10 @@ class ObservationRowTest(unittest.TestCase):
         with self.assertRaises(ObservationError):
             self.build(policy=foreign)
 
+    def test_check_name_prefix_cannot_replace_the_full_policy_digest(self):
+        with self.assertRaises(ObservationError):
+            self.build(policy=replace(self.policy, digest=self.policy.digest[:12]))
+
 
 class InsertObservationTest(unittest.TestCase):
     """The write path stays a single INSERT ... ON CONFLICT DO NOTHING statement."""
@@ -294,6 +315,8 @@ class InsertObservationTest(unittest.TestCase):
         statement, parameters = self.calls[0]
         normalized = ' '.join(statement.split())
         self.assertIn('INSERT INTO factory.m0_authority_observations', normalized)
+        self.assertIn('evidence_digest, repository_id, policy_digest, revoked_at', normalized)
+        self.assertIn('VALUES (%s, %s, %s, %s, %s, %s, %s, %s, NULL)', normalized)
         self.assertIn('ON CONFLICT DO NOTHING', normalized)
         self.assertNotIn('UPDATE ', normalized)
         self.assertNotIn('DELETE ', normalized)
@@ -306,6 +329,8 @@ class InsertObservationTest(unittest.TestCase):
                 row['exact_head_sha'],
                 row['issuer'],
                 row['evidence_digest'],
+                'Dimkox/Getzilla',
+                self.policy.digest,
             ],
         )
 
@@ -381,11 +406,17 @@ class RecordObservationCommandTest(unittest.TestCase):
         self.assertEqual(report['check_run']['id'], 7)
         self.assertEqual(report['check_run']['app_id'], APP_ID)
         self.assertEqual(report['check_run']['conclusion'], 'success')
+        self.assertEqual(self.calls[0][1][6:], (self.fetched['repository'], report['policy_digest']))
 
     def test_command_refuses_a_foreign_app_response_without_writing(self):
         forged = check_run_response(app_id=999999, name=self.response['check_runs'][0]['name'])
         with self.assertRaises(SystemExit):
             self.run_command(fetch_response=canonical_json(forged))
+        self.assertEqual(self.calls, [])
+
+    def test_command_still_requires_a_list_response(self):
+        with self.assertRaises(SystemExit):
+            self.run_command(fetch_response=canonical_json(self.response['check_runs'][0]))
         self.assertEqual(self.calls, [])
 
     def test_command_refuses_a_failed_check_without_writing(self):
@@ -493,10 +524,36 @@ class WorkerRecorderTest(unittest.TestCase):
         self.assertEqual(parameters[4], 'trust-ci-worker/worker-01')
         self.assertEqual(parameters[3], sha('a'))
         self.assertEqual(parameters[5], canonical_response_digest(check_run_response()))
+        self.assertEqual(parameters[6:], (self.job().repository, self.policy.digest))
 
     def test_refuses_a_foreign_app_response(self):
         with self.assertRaises(ObservationError):
             self.record(check_run_response(app_id=999999))
+        self.assertEqual(self.calls, [])
+
+    def test_single_patch_result_binds_the_original_evidence(self):
+        run = check_run_response(name=self.policy.check_name)['check_runs'][0]
+        run['status'] = 'completed'
+        report = self.record(run)
+        self.assertTrue(report['recorded'])
+        self.assertEqual(report['check_run_id'], run['id'])
+        self.assertEqual(len(self.calls), 1)
+        self.assertEqual(self.calls[0][1][5:], (
+            canonical_response_digest(run), self.job().repository, self.policy.digest,
+        ))
+
+    def test_single_patch_result_requires_all_verified_fields(self):
+        run = check_run_response(name=self.policy.check_name)['check_runs'][0]
+        run['status'] = 'completed'
+        for field, wrong in (
+            ('app', {'id': APP_ID + 1}), ('name', 'adaptive-trust-ci/verified@ffffffffffff'),
+            ('head_sha', sha('b')), ('conclusion', 'failure'),
+        ):
+            missing = dict(run)
+            del missing[field]
+            for response in (missing, {**run, field: wrong}):
+                with self.subTest(field=field, missing=field not in response), self.assertRaises(ObservationError):
+                    self.record(response)
         self.assertEqual(self.calls, [])
 
 
