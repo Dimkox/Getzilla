@@ -368,6 +368,24 @@ class FactoryIntakeRunnerTests(unittest.TestCase):
                 db.execute("UPDATE issue_admission SET context=?", (saved,))
             self.store.intake.assert_not_called()
 
+    def test_public_dns_wait_is_fixed_inside_the_existing_reader_deadline(self):
+        with (patch.dict(os.environ, RES_OPTIONS="timeout:30 attempts:5"),
+              patch.object(github_transport.subprocess, "run", side_effect=self.respond) as run):
+            github_transport.read_public(github_reader._MAIN)
+        run.assert_called_once()
+        argv, = run.call_args.args
+        options = argv.index("--clearenv") + 1
+        self.assertEqual(argv[options:options + 3], ["--setenv", "RES_OPTIONS", "timeout:1 attempts:2"])
+        self.assertEqual(argv.count("--setenv"), 1)
+        self.assertEqual(run.call_args.kwargs["timeout"], 15)
+
+    def test_initial_page_reader_timeout_hides_process_output(self):
+        self.respond = Mock(side_effect=subprocess.TimeoutExpired("private", 15, stderr=b"test-only-operator-token"))
+        self.assertEqual(self.invoke(1)[1], dict(submitted=0, skipped=0, rejected=1,
+                                                reason_code="github_reader_timeout"))
+        self.respond.assert_called_once()
+        self.store.intake.assert_not_called()
+
     def test_interrupted_same_base_pin_still_delivers_after_full_checks(self):
         import sqlite3
         from contextlib import closing

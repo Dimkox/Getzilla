@@ -11,7 +11,7 @@ import tempfile
 from .contracts import HEX40
 from .github_intake_context import branch_sha, checked_base_ref, LINUX_ONLY_BRANCH
 from .packet_scope import configured_base_ref, configured_issue
-from .github_transport import read_public
+from .github_transport import GitHubReaderTimeout, read_public
 
 STATE = Path("/var/lib/getzilla-intake-sync")
 NATIVE_HANDOFF_STATE = Path("/var/lib/getzilla-native-handoff-sync-linux-only-20261225")
@@ -20,7 +20,11 @@ _CONFIG = ('[core]\n\trepositoryformatversion = 0\n\tfilemode = true\n\tbare = f
            '[remote "origin"]\n\turl = ' + URL + '\n').encode()
 # The stage that refused the checkout. stderr gets one code of this closed list and never data.
 CHECKOUT_STAGES = frozenset({"state_rejected", "state_invalid", "busy", "release_mismatch", "main_changed",
-                             "clone_unavailable"})
+                             "clone_unavailable", "trusted_base_unavailable", GitHubReaderTimeout.code})
+
+
+class _BranchChanged(ValueError):
+    """Two verified revisions disagree."""
 
 
 def state_for(base_ref):
@@ -125,7 +129,7 @@ def _native_update_sha(state):
     sha = branch_sha(read_public("/repos/Dimkox/Getzilla/git/ref/heads/" + LINUX_ONLY_BRANCH),
                      base_ref=LINUX_ONLY_BRANCH)
     if tip is not None and sha != tip:
-        raise ValueError("public branch changed during sync")
+        raise _BranchChanged("public branch changed during sync")
     return sha
 
 
@@ -190,7 +194,7 @@ def main(*, native_handoffs=False):
             stage = "busy"
             fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
             if native_handoffs:
-                stage = "main_changed"
+                stage = "trusted_base_unavailable"
                 sha = _native_update_sha(state)
                 if sha is None:
                     return 0
@@ -200,10 +204,10 @@ def main(*, native_handoffs=False):
                 sha = (release / "RELEASE_SHA").read_text(encoding="ascii").strip()
                 if release.name != sha:
                     raise ValueError("release differs from its stamp")
-                stage = "main_changed"
+                stage = "trusted_base_unavailable"
                 if branch_sha(read_public("/repos/Dimkox/Getzilla/git/ref/heads/" + base_ref),
                               base_ref=base_ref) != sha:
-                    raise ValueError("release differs from public main")
+                    raise _BranchChanged("release differs from public main")
             stage = "clone_unavailable"
             if base_ref == "main":
                 prepare(state, sha)
@@ -211,7 +215,11 @@ def main(*, native_handoffs=False):
                 prepare(state, sha, base_ref=base_ref)
         finally:
             os.close(fd)
-    except Exception:
+    except Exception as exc:
+        if isinstance(exc, GitHubReaderTimeout):
+            stage = GitHubReaderTimeout.code
+        elif isinstance(exc, _BranchChanged):
+            stage = "main_changed"
         print(json.dumps({"error": "checkout_unavailable",
                           "stage": stage if stage in CHECKOUT_STAGES else "unknown"}), file=sys.stderr)
         return 2

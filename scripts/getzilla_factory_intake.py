@@ -14,7 +14,7 @@ from getzilla_factory.github_intake import GitHubIssuePoller, GitHubPollResult, 
 from getzilla_factory.github_intake_context import HEADS_URL, LINUX_HEADS_URL, REPOSITORY, RepositoryIntakeContextSource
 from getzilla_factory import packet_scope
 from getzilla_factory.github_intake_preparer import run_installed
-from getzilla_factory.github_transport import GitHubRateLimited, PublicGitHubTransport, read_public
+from getzilla_factory.github_transport import GitHubRateLimited, GitHubReaderTimeout, PublicGitHubTransport, read_public
 
 RELEASE_ROOT = Path("/opt/getzilla-factory")
 # The root-supervised retry operation was authorized for this exact historical
@@ -25,7 +25,7 @@ _RETRY_PIN = (38921588843, "2026-12-10T17:43:20Z",
 SCHEDULE_STAGES = frozenset({
     "settings_rejected", "ledger_unavailable", "checkout_unavailable", "base_invalid", "release_mismatch",
     "sync_uid_rejected", "actors_unavailable", "context_unavailable", "governance_unavailable",
-    "main_changed", "ledger_context_mismatch", "scan_unavailable",
+    "trusted_base_unavailable", GitHubReaderTimeout.code, "main_changed", "ledger_context_mismatch", "scan_unavailable",
 })
 
 
@@ -312,8 +312,9 @@ def scheduled(*, check=False):
                                                        read_git=read_git, trusted=trusted, clock=utcnow, base_ref=base_ref)
                 stage = "governance_unavailable"
                 policy = governance_digests(load_governance(release / "repository"))["governance_digest"]
-                stage = "main_changed"
+                stage = "trusted_base_unavailable"
                 if source.verified_base(REPOSITORY) != base:
+                    stage = "main_changed"
                     raise ValueError("main changed")
                 stage = "ledger_context_mismatch"
                 check_ledger(db, source, base, policy, issue_number=issue_number)
@@ -324,6 +325,8 @@ def scheduled(*, check=False):
                     schedule_guard(policy)
                     return 0
                 return main(scheduled=True, policy=policy, source=source, actors=actors)
+    except GitHubReaderTimeout:
+        return schedule_refused(GitHubReaderTimeout.code)
     except GitHubRateLimited as exc:
         print(json.dumps(dict(submitted=0, skipped=0, rejected=0,
                               deferred="github_rate_limited", retry_at=exc.retry_at), sort_keys=True))
@@ -344,6 +347,8 @@ def main(*, clock=utcnow, scheduled=False, policy=None, source=None, actors=None
                 result.update(deferred="github_rate_limited", retry_at=event.deferred_until)
         else:
             result["rejected"] += 1
+            if event == GitHubReaderTimeout.code:
+                result["reason_code"] = GitHubReaderTimeout.code
             if isinstance(event, GitHubIssueRejection):
                 result.setdefault("rejections", []).append({
                     "issue_number": event.issue_number,

@@ -144,6 +144,13 @@ Keep the timer disabled during installation.
 5. Run `systemctl enable --now getzilla-factory-intake.timer`. Check the
    first hourly result and the stored task count. A submission can be a replay.
 
+`github_reader_timeout` means the isolated public reader exceeded 15 seconds.
+The reader limits DNS waits inside its sandbox. The timeout alone does not
+identify which part of the read stalled. A failed branch read reports
+`trusted_base_unavailable`. A verified revision mismatch reports `main_changed`.
+Check the selected issue, base, admission ledger and task count before resuming.
+Keep the original pin and label. A read failure gives no evidence of a model refusal.
+
 For an approved retry of #857, first install the new base and repeat the
 worker stability checks. Run `gf_deploy.sh retry-packet SHA` as root.
 The command runs the ledger change as UID 994 under the scan lock.
