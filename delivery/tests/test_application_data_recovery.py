@@ -163,6 +163,117 @@ class ApplicationDataRecoveryTests(unittest.TestCase):
             connection.execute("INSERT INTO messages VALUES ('visible', 'unchanged')")
         self.assert_recovery_rejects_mutation('UPDATE messages SET _rowid_=73')
 
+    def assert_recovery_gap(self, statement, params=()):
+        with sqlite3.connect(self.db) as connection:
+            connection.execute('CREATE TABLE messages (RowID TEXT, value TEXT)')
+            connection.execute('INSERT INTO messages VALUES (?, ?)', ('visible', 'same\x00before'))
+        failed = self.fail_upgrade()
+        activate = self.target.activate
+
+        def delayed(*args, **kwargs):
+            receipt = activate(*args, **kwargs)
+            if receipt['phase'] == 'activated' and receipt['request']['recovery_from'] == failed:
+                # The durable activation observation precedes recover's final data read.
+                with sqlite3.connect(self.db) as connection:
+                    connection.execute(statement, params)
+            return receipt
+
+        with (patch.object(self.runtime, 'start') as start, patch.object(self.runtime, 'stop') as stop,
+              patch.object(self.runtime, 'observe', side_effect=lambda _, desired: desired['release_id'] == self.first_artifact)):
+            with patch.object(self.target, 'activate', side_effect=delayed):
+                first = self.target.activate_with_recovery(failed, authority=self.grant)
+            self.assertEqual(first['state'], 'recovery_unknown')
+            receipt = first['recovery']['receipt']
+            self.assertEqual(receipt['phase'], 'activated')
+            self.assertFalse(receipt['current_verified'])
+            request = receipt['request']
+            self.assertNotEqual(first['recovery']['data']['data_digest'], request['recovery_data_digest'])
+            current_db = self.db.read_bytes()
+            journal = self.root / 'state/publication.sqlite3'
+            saved_journal = journal.read_bytes()
+            restarted = ApplicationTarget(self.root, verify_release=lambda _: True, runtime=self.runtime,
+                                          data_guard=SQLiteApplicationGuard())
+            retry = restarted.activate_with_recovery(failed, authority=self.grant)
+            direct = restarted.activate(request['request_digest'], authority=self.grant)
+            automatic = restarted.activate_with_recovery(request['request_digest'], authority=self.grant)
+            self.assertEqual((retry['state'], direct['current_verified'], automatic['state']),
+                             ('recovery_unknown', False, 'delivery_unverified'))
+            self.assertFalse(retry['recovery']['receipt']['current_verified'])
+            self.assertEqual(direct['observation'], receipt['observation'])
+            self.assertEqual(self.db.read_bytes(), current_db)
+            self.assertEqual(journal.read_bytes(), saved_journal)
+            start.assert_called_once()
+            stop.assert_called_once()
+
+    def test_replay_rechecks_nul_text_changed_after_activation(self):
+        self.assert_recovery_gap('UPDATE messages SET value=?', ('same\x00after',))
+
+    def test_replay_rechecks_hidden_rowid_changed_after_activation(self):
+        self.assert_recovery_gap('UPDATE messages SET _rowid_=73')
+
+    def test_recovery_replay_requires_both_observations_to_match(self):
+        failed = self.fail_upgrade()
+        with (patch.object(self.runtime, 'start') as start, patch.object(self.runtime, 'stop') as stop,
+              patch.object(self.runtime, 'observe', side_effect=lambda _, desired: desired['release_id'] == self.first_artifact)):
+            original = self.target.recover(self.first, failed, authority=self.grant)
+            self.assertEqual(original['state'], 'recovered')
+            with sqlite3.connect(self.db) as connection:
+                connection.execute("UPDATE records SET value='transient' WHERE id=1")
+
+            def restore_during_probe(*_):
+                with sqlite3.connect(self.db) as connection:
+                    connection.execute("UPDATE records SET value='before' WHERE id=1")
+                return True
+
+            with patch.object(self.runtime, 'observe', side_effect=restore_during_probe):
+                replay = self.target.recover(self.first, failed, authority=self.grant)
+            self.assertEqual(replay['state'], 'recovery_unknown')
+            self.assertEqual(self.target.recover(self.first, failed, authority=self.grant)['state'], 'already_recovered')
+            start.assert_called_once()
+            stop.assert_called_once()
+
+    def test_confirmed_recovery_allows_new_writes_without_recertifying_them(self):
+        failed = self.fail_upgrade()
+        with (patch.object(self.runtime, 'start') as start, patch.object(self.runtime, 'stop') as stop,
+              patch.object(self.runtime, 'observe', side_effect=lambda _, desired: desired['release_id'] == self.first_artifact)):
+            original = self.target.recover(self.first, failed, authority=self.grant)
+            self.assertEqual(original['state'], 'recovered')
+            recovery = original['receipt']['request']['request_digest']
+            self.assertEqual(self.target.recover(self.first, failed, authority=self.grant)['state'], 'already_recovered')
+            self.assertTrue(self.target.activate(recovery, authority=self.grant)['current_verified'])
+            with sqlite3.connect(self.db) as connection:
+                connection.execute("INSERT INTO records(value) VALUES ('new legitimate write')")
+            replay = self.target.recover(self.first, failed, authority=self.grant)
+            self.assertEqual(replay['state'], 'recovery_unknown')
+            self.assertFalse(self.target.activate(recovery, authority=self.grant)['current_verified'])
+            self.assertEqual(replay['receipt']['observation'], original['receipt']['observation'])
+            release, raw = bundle(3)
+            next_request = self.target.prepare('after-recovery', release, raw)
+            self.assertEqual(self.target.previous_activation(next_request.request_digest), recovery)
+            with sqlite3.connect(self.db) as connection:
+                self.assertEqual(connection.execute('SELECT value FROM records ORDER BY id DESC LIMIT 1').fetchone(),
+                                 ('new legitimate write',))
+            start.assert_called_once()
+            stop.assert_called_once()
+
+    def test_write_during_stop_preserves_failed_pointer_and_never_restarts(self):
+        failed = self.fail_upgrade()
+
+        def changed(*_):
+            with sqlite3.connect(self.db) as connection:
+                connection.execute("UPDATE records SET value='during stop' WHERE id=1")
+
+        with (patch.object(self.runtime, 'stop', side_effect=changed) as stop,
+              patch.object(self.runtime, 'start') as start, patch.object(self.runtime, 'observe', return_value=False)):
+            for _ in range(2):
+                result = self.target.recover(self.first, failed, authority=self.grant)
+                self.assertEqual(result['state'], 'recovery_unknown')
+                self.assertEqual(self.target.observe()['release_id'], self.second_artifact)
+            stop.assert_called_once()
+            start.assert_not_called()
+        with sqlite3.connect(self.db) as connection:
+            self.assertEqual(connection.execute('SELECT value FROM records WHERE id=1').fetchone(), ('during stop',))
+
     def test_schema_change_requires_forward_and_never_switches_pointer(self):
         failed = self.fail_upgrade(change_schema=True)
         with patch.object(self.runtime, 'start') as start:

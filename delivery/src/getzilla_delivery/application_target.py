@@ -506,7 +506,7 @@ class ApplicationTarget:
                 if saved['phase'] not in ('prepared', 'inflight'):
                     if saved['phase']=='activated':
                         try:
-                            _,verified=self._effect_observation(desired)
+                            _, verified = self._effect_observation(desired, request)
                             verified=verified and self._baseline_tip(store,desired)==request.request_digest
                         except (OSError,ValueError,TypeError,PublicationError):
                             verified=False
@@ -644,10 +644,13 @@ class ApplicationTarget:
                         if (not isinstance(existing.get('observation'),dict)
                                 or existing['observation'].get('recovery_data_verified') is not True):
                             raise PublicationError('application_recovery_receipt_invalid')
-                        _, healthy = self._effect_observation(desired)
-                        healthy=healthy and self._baseline_tip(store,desired)==request.request_digest
-                        return {'state': 'already_recovered' if healthy else 'recovery_unknown', 'data': before,
-                                'receipt': existing}
+                        # The saved activation is historical. Check the recovery's
+                        # exact data again, including changes during the health probe.
+                        current, healthy = self._effect_observation(desired, request)
+                        verified = (healthy and current['data'] == before
+                                    and self._baseline_tip(store, desired) == request.request_digest)
+                        return {'state': 'already_recovered' if verified else 'recovery_unknown',
+                                'data': current['data'], 'receipt': {**existing, 'current_verified': verified}}
                 else:
                     broken_release={'release_id':broken.release['artifact_sha256'],'manifest_digest':broken.manifest_digest}
                     if self._observe()!=broken_release:
@@ -665,8 +668,10 @@ class ApplicationTarget:
                 store.close()
         receipt = self.activate(request.request_digest, authority=authority)
         after = self.data_guard.observe(self.root)
-        return {'state': 'recovered' if receipt['phase']=='activated' and receipt.get('current_verified') is True and after==before else 'recovery_unknown',
-                'data': after, 'receipt': receipt}
+        verified = (receipt['phase'] == 'activated' and receipt.get('current_verified') is True
+                    and after == before and after['data_digest'] == request.recovery_data_digest)
+        return {'state': 'recovered' if verified else 'recovery_unknown',
+                'data': after, 'receipt': {**receipt, 'current_verified': verified}}
 
     def activate_with_recovery(self, request_digest, *, previous_digest=None, authority):
         """One autonomous bounded target cycle; unknown data needs forward recovery, never blind restore."""
