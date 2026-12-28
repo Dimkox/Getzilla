@@ -2450,3 +2450,8 @@
 2026-12-28T17:55:46Z test 0 #1163 both refs 15 passed; idle then claim-lost missed wait, false resume
 2026-12-28T17:55:46Z ops 0 #1163 rollback-1297 verified, no prior entry, selected via 14043-14058
 2026-12-28T17:55:46Z worker 0 #1163 405a9f2b 34bc8d92563742749dccea664875f379 HTTP 200
+2026-12-28T18:14:37Z label 0 #1163 factory event 41017741215 on 405a9f2b after stable worker
+2026-12-28T18:14:37Z intake 1 #1163 github_poll_transport_failed at current GET, no admission 14064
+2026-12-28T18:14:37Z check 0 #1163 same installed reader GET 200, 53 remaining, same event 14065
+2026-12-28T18:14:37Z test 0 #1296 83e9121b 58 tests, PG17 and FIT 7e0e8459 on 405a9f2b
+2026-12-28T18:14:37Z review 0 PR#1298 83e9121bf3e3f620a2268c8d65795f4dae30aeb9
