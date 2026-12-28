@@ -58,7 +58,9 @@ class _JsonAnswerRefusal(Refusal):
 
     @property
     def wire_code(self):
-        return self.diagnostic if self.diagnostic in JSON_ANSWER_CODES else str(self)
+        if self.diagnostic in JSON_ANSWER_CODES or self.diagnostic in RESPONSE_DIAGNOSTIC_CODES:
+            return self.diagnostic
+        return str(self)
 
 
 class _DuplicateJsonKey(ValueError):
@@ -261,6 +263,11 @@ def _request_edits(task, sources):
     # Do not echo, persist or inspect the failed answer text beyond strict parsing.
     try:
         second = request(task["prompt"], sources, retry=True)
+    except Refusal as exc:
+        detail = exc.wire_code
+        if detail in RESPONSE_DIAGNOSTIC_CODES:
+            raise _JsonAnswerRefusal(detail) from None
+        raise _JsonAnswerRefusal("answer_not_json_retry_transport") from None
     except (OSError, ValueError, RecursionError):
         raise _JsonAnswerRefusal("answer_not_json_retry_transport") from None
     if isinstance(second, dict):
