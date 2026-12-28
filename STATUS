@@ -2416,3 +2416,5 @@
 2026-12-28T16:17:46Z review_cli 0 PR#1281 48a06544 approved 4/4 GZDEV-265/13948, all terminal mutations caught
 2026-12-28T16:17:46Z ops 0 PR#1279 protected c14716a2 Linux 161858951937 confirmed
 2026-12-28T16:17:46Z test 0 PR#1281 #1290 planner accepted both tests on 48a06544, no label or submit
+2026-12-28T16:31:33Z merge 0 PR#1281 405a9f2be48b42d129242b8b7a9df1d8f38422e8 Linux 161868801014 GG passed
+2026-12-28T16:31:33Z check 1 PR#1281 Entire trail unapproved, APK unsupported #881/8156730630
