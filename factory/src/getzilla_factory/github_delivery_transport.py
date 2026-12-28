@@ -296,3 +296,29 @@ class GhBranchTransport(GhDraftTransport):
             'fetch','--no-tags','--no-recurse-submodules','--no-write-fetch-head','--',target,merge_sha)
         if self._git('cat-file','-t',merge_sha)!=b'commit':
             raise DeliveryError('merge_local_commit_conflict')
+
+
+    def advance_workflow_root(self,subject,merge_sha):
+        value=self._subject(subject)
+        if not isinstance(merge_sha,str) or not HEX40.fullmatch(merge_sha):
+            raise DeliveryError('continuation_root_invalid')
+        current=self._git('rev-parse','--verify','HEAD').decode('ascii')
+        if self._git('status','--porcelain','--untracked-files=all'):
+            raise DeliveryError('continuation_root_not_clean')
+        if current==merge_sha:
+            return
+        if (current!=value.base_sha
+                or self._git('cat-file','-t',merge_sha)!=b'commit'):
+            raise DeliveryError('continuation_root_not_clean')
+        try:
+            branch=self._git('symbolic-ref','--quiet','HEAD')
+        except DeliveryError:
+            self._git('symbolic-ref','--quiet','HEAD',expected=1)
+            branch=b''
+        if branch and branch!=b'refs/heads/'+value.base_ref.encode('ascii'):
+            raise DeliveryError('continuation_root_branch_mismatch')
+        self._git('merge-base','--is-ancestor',value.base_sha,merge_sha)
+        self._git('merge','--ff-only','--no-edit',merge_sha)
+        if (self._git('rev-parse','--verify','HEAD')!=merge_sha.encode('ascii')
+                or self._git('status','--porcelain','--untracked-files=all')):
+            raise DeliveryError('continuation_root_readback_failed')

@@ -12,11 +12,14 @@ class NativeMergedResult(DeliveryStepResult):
     merge_tree: str | None = None
     merge_operation_key: str | None = None
     observed_base_tip: str | None = None
+    continuation_state: str | None = None
+    successor_task_id: str | None = None
 
 
 class NativeMergeConsumer:
-    def __init__(self,service,actor,transport,gate_port,owner):
+    def __init__(self,service,actor,transport,gate_port,owner,continuation=None):
         self.service,self.actor,self.transport,self.gate_port,self.owner=service,actor,transport,gate_port,owner
+        self.continuation=continuation
 
     def _result(self,subject,number,state):
         return DeliveryStepResult(state,subject.operation_key,subject.repository_id,subject.base_sha,subject.head_sha,number)
@@ -53,6 +56,9 @@ class NativeMergeConsumer:
         if authority(expectation) is not True:
             raise DeliveryError('native_merge_receipt_refused')
         self.transport.fetch_merge_object(subject,expectation.merge_sha)
-        effect=GhMergeObserver(self.transport).observe_merged(expectation,authority=authority)
+        observer=GhMergeObserver(self.transport)
+        effect=observer.observe_merged(expectation,authority=authority)
+        continuation_state,successor=(self.continuation.advance(expectation,effect,observer,authority)
+            if self.continuation is not None else (None,None))
         return NativeMergedResult('merge_observed',subject.operation_key,subject.repository_id,subject.base_sha,
-            subject.head_sha,number,expectation.merge_sha,expectation.merge_tree,expectation.operation_key,effect.observed_base_tip)
+            subject.head_sha,number,expectation.merge_sha,expectation.merge_tree,expectation.operation_key,effect.observed_base_tip,continuation_state,successor)

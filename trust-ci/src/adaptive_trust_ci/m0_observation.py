@@ -28,8 +28,8 @@ MAX_EVIDENCE_BYTES = 1_000_000
 INSERT_OBSERVATION_SQL = """
             INSERT INTO factory.m0_authority_observations (
                 observation_id, observed_at, check_name, exact_head_sha,
-                issuer, evidence_digest, revoked_at
-            ) VALUES (%s, %s, %s, %s, %s, %s, NULL)
+                issuer, evidence_digest, repository_id, policy_digest, revoked_at
+            ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, NULL)
             ON CONFLICT DO NOTHING
             """
 
@@ -94,9 +94,11 @@ def build_observation_row(
     observed_at: datetime | None = None,
 ) -> tuple[dict[str, Any], str]:
     try:
-        require_repository(repository)
+        repository_id = require_repository(repository)
     except ValueError as exc:
         raise ObservationError(f'repository: {exc}') from exc
+    if repository_id != repository or len(repository_id.encode('utf-8')) > 128:
+        raise ObservationError('repository must be an exact owner/name of at most 128 bytes')
     try:
         exact_head_sha = require_sha(head_sha, 'head-sha')
     except ValueError as exc:
@@ -115,6 +117,10 @@ def build_observation_row(
         raise ObservationError(
             f'deployed policy check name {check_name!r} is not accepted by factory.m0_authority_observations'
         )
+    if re.fullmatch(r'[0-9a-f]{64}', policy.digest) is None or not check_name.endswith('@' + policy.digest[:12]):
+        raise ObservationError('the full policy digest must match the check name epoch')
+    if not policy.allows_repository(repository_id):
+        raise ObservationError('repository is outside the deployed policy')
     row = {
         'observation_id': str(uuid.uuid4()),
         'observed_at': utc_now() if observed_at is None else observed_at,
@@ -122,6 +128,8 @@ def build_observation_row(
         'exact_head_sha': exact_head_sha,
         'issuer': issuer,
         'evidence_digest': hashlib.sha256(evidence_bytes).hexdigest(),
+        'repository_id': repository_id,
+        'policy_digest': policy.digest,
     }
     return row, policy.digest
 
@@ -139,6 +147,8 @@ def insert_observation(database_url: str, row: Mapping[str, Any]) -> bool:
         row['exact_head_sha'],
         row['issuer'],
         row['evidence_digest'],
+        row['repository_id'],
+        row['policy_digest'],
     )
     with psycopg.connect(database_url, autocommit=True) as connection, connection.cursor() as cursor:
         cursor.execute(INSERT_OBSERVATION_SQL, parameters)
@@ -157,8 +167,13 @@ def build_worker_recorder(settings: Any) -> Callable[..., dict[str, Any]]:
     worker_id = settings.worker_id
 
     def recorder(*, job, policy, response) -> dict[str, Any]:
+        # PATCH returns one run. Adapt only the verifier input so the
+        # evidence digest still covers the worker's original response.
+        verification_response = response
+        if isinstance(response, Mapping) and 'check_runs' not in response:
+            verification_response = {'check_runs': [response]}
         run = verified_check_run(
-            response,
+            verification_response,
             check_name=policy.check_name,
             head_sha=require_sha(job.head_sha, 'job head_sha'),
             app_id=app_id,
