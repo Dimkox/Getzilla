@@ -94,6 +94,21 @@ class PacketClientTests(unittest.TestCase):
         self.assertEqual(call.call_count, 2)
         self.assertEqual((self.tree / "answer.py").read_text(), "value = 1\n")
 
+    def test_retry_keeps_only_known_response_diagnostics(self):
+        self.retry_task()
+        for detail in ("response_http_504", "response_timeout", "response_invalid",
+                       "response_transport_failed", "response_http_600", "private", "invalid_edits"):
+            expected = ("answer_not_json_retry_transport"
+                        if detail in {"response_http_600", "private", "invalid_edits"} else detail)
+            failure = packet_client.Refusal(detail)
+            with self.subTest(detail=detail), patch.object(
+                    packet_client, "request", side_effect=[self.bad_json_reply(), failure]) as call:
+                with self.assertRaisesRegex(packet_client.Refusal, "^answer_not_json$") as caught:
+                    packet_client.apply(self.task, self.paths, root=self.tree)
+                self.assertEqual(call.call_count, 2)
+                self.assertEqual((self.tree / "answer.py").read_text(), "value = 1\n")
+                self.assertEqual(caught.exception.wire_code, expected)
+
     def test_retry_error_envelope_preserves_first_refusal(self):
         self.retry_task()
         for second in ({"error": {"message": "private transport output"}}, None):
@@ -209,7 +224,10 @@ class PacketClientTests(unittest.TestCase):
 
     def test_other_refusals_do_not_retry_even_with_time(self):
         self.retry_task()
-        choices = lambda content, reason="stop": [dict(finish_reason=reason, message=dict(content=content))]
+
+        def choices(content, reason="stop"):
+            return [dict(finish_reason=reason, message=dict(content=content))]
+
         for expected, response in (
             ("model_id_mismatch", dict(self.reply, model="vendor/model")),
             ("finish_reason_not_stop", dict(self.reply, choices=choices("{}", "length"))),
