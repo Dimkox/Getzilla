@@ -2331,3 +2331,6 @@
 2026-12-28T13:17:37Z push 0 #1285 22d24f19 tests 53+3 and FIT pass on ad8a6c20
 2026-12-28T13:17:37Z review 0 PR#1286 22d24f19eecbdea7a5686f7dced63414f211d072
 2026-12-28T13:17:37Z claw 1 ad8a6c20 Trust CI api doctor ApprovalError, unchanged services
+2026-12-28T13:22:28Z push 0 PR#1280 8bc67e99 153 tests passed, FIT ad8a6c20, authenticated FF
+2026-12-28T13:22:28Z review 0 PR#1280 8bc67e9931333548380ebc9cff3c510f248c50cd
+2026-12-28T13:22:28Z claw 1 PR#1281 doctor API requires active human trust entry, no API or worker start
