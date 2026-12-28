@@ -12,13 +12,28 @@ from unittest.mock import Mock, patch
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "factory" / "src"))
+from getzilla_factory.contracts import canonical_digest
 from scripts import getzilla_factory_report as report
 
 
 NOW = datetime(2026, 12, 21, 20, 7, tzinfo=timezone.utc)
 
 
+USAGE_FAILURE = canonical_digest({
+    "failure": "protocol",
+    "reason": "model_writer_usage_unavailable: no completed model call",
+})
+
+
 class FactoryTaskReportTests(unittest.TestCase):
+    def test_quarantined_usage_has_a_separate_outcome_without_a_model_or_proposal(self):
+        rows = [(1297, 1, "needs_human", NOW, code, None, None)
+                for code in ("model_writer_usage_unavailable", "protocol", "untrusted")]
+        data = report.project(rows)
+        self.assertEqual([x["failure_detail"] for x in data],
+                         ["model_writer_usage_unavailable", "unclassified_failure", "unclassified_failure"])
+        self.assertTrue(all(x["model"] is None for x in data))
+
     def test_only_approved_fields_leave_the_projection(self):
         rows = [
             (1071, 2, "needs_human", NOW, "validation",
@@ -102,9 +117,12 @@ class FactoryTaskReportTests(unittest.TestCase):
                        "CASE WHEN selector.linux_source IS NULL THEN t.source_id ~ "
                        "'^dimkox/getzilla/issues/[1-9][0-9]{0,8}$' ELSE t.source_id = selector.linux_source END",
                        "role='writer' ORDER BY fence DESC LIMIT 1", "run_id=r.run_id ORDER BY attempt_no DESC LIMIT 1",
-                       "split_part(t.source_id,'/',-1)::bigint", "LIMIT %s"):
+                       "split_part(t.source_id,'/',-1)::bigint", "LIMIT %s",
+                       "a.failure_code='protocol' AND a.failure_digest=%s",
+                       "WHEN a.failure_code='model_writer_usage_unavailable' THEN 'unclassified_failure'",
+                       "SELECT failure_code, failure_digest FROM factory.attempts"):
             self.assertIn(clause, sql)
-        self.assertEqual(values, (None, 20))
+        self.assertEqual(values, (None, 20, USAGE_FAILURE))
 
     def test_linux_report_is_separate_and_selects_only_the_bound_issue(self):
         ref = "l5/linux-only-20261225"
@@ -119,7 +137,7 @@ class FactoryTaskReportTests(unittest.TestCase):
             tx.return_value.__enter__.return_value = cursor
             self.assertEqual(report.main(), 0)
         self.assertEqual([c.args[1] for c in cursor.execute.call_args_list], [
-            (None, 20), (f"dimkox/getzilla/refs/heads/{ref}/issues/1297", 20)])
+            (None, 20, USAGE_FAILURE), (f"dimkox/getzilla/refs/heads/{ref}/issues/1297", 20, USAGE_FAILURE)])
         main, linux = write.call_args_list
         self.assertEqual(main.args[0], report.REPORT)
         self.assertEqual(main.args[1][0]["state"], "queued")

@@ -14,13 +14,20 @@ if __name__ == "__main__":
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from getzilla_factory import packet_scope
+from getzilla_factory.contracts import canonical_digest
 from getzilla_factory.packet_client import REFUSAL_CODES, valid_response_model
 from scripts.getzilla_factory_intake import lab_transaction
 
 REPORT = Path("/var/lib/getzilla-factory-report/report.json")
 LIMIT = 20
 PROCESS_CODES = frozenset({"packet_process_timeout", "packet_process_failed"})
-ATTEMPT_CODES = frozenset({"validation", "worker_lost", "orphaned_projection"})
+ATTEMPT_CODES = frozenset({"validation", "worker_lost", "orphaned_projection", "model_writer_usage_unavailable"})
+# A protocol release has no writer proposal. Match only the exact attempt evidence
+# recorded by PostgresFactoryStore._release_locked for missing usage.
+USAGE_FAILURE = canonical_digest({
+    "failure": "protocol",
+    "reason": "model_writer_usage_unavailable: no completed model call",
+})
 TERMINAL_WITHOUT_RESULT = frozenset({"needs_human", "dead"})
 WRITER_FAILURE = re.compile(
     r"local writer result ([a-z_]+)(?:: ([a-z_]+|response_http_[2-5][0-9]{2}))?(?: \(model=([^()]+)\))?"
@@ -44,7 +51,11 @@ WITH recent AS (
     ORDER BY t.accepted_at DESC, t.task_id DESC
     LIMIT %s
 )
-SELECT t.issue, t.generation, t.state, t.updated_at, a.failure_code,
+SELECT t.issue, t.generation, t.state, t.updated_at,
+       CASE WHEN a.failure_code='protocol' AND a.failure_digest=%s
+            THEN 'model_writer_usage_unavailable'
+            WHEN a.failure_code='model_writer_usage_unavailable' THEN 'unclassified_failure'
+            ELSE a.failure_code END,
        result.value#>>'{row,failure_reason}',
        CASE WHEN result.value#>>'{row,terminal_stage}'='completed' THEN
            factory.execution_proposal_by_key(
@@ -59,7 +70,7 @@ LEFT JOIN LATERAL (
     ORDER BY fence DESC LIMIT 1
 ) r ON true
 LEFT JOIN LATERAL (
-    SELECT failure_code FROM factory.attempts
+    SELECT failure_code, failure_digest FROM factory.attempts
     WHERE task_id=t.task_id AND run_id=r.run_id
     ORDER BY attempt_no DESC LIMIT 1
 ) a ON true
@@ -108,7 +119,7 @@ def read_report(*, base_ref="main", issue_number=None):
     packet_scope.checked_issue(base_ref, issue_number)
     source = None if issue_number is None else f"dimkox/getzilla/refs/heads/{base_ref}/issues/{issue_number}"
     with lab_transaction(consistent_read=True, connect_timeout=3, statement_timeout="5s") as cursor:
-        cursor.execute(QUERY, (source, LIMIT))
+        cursor.execute(QUERY, (source, LIMIT, USAGE_FAILURE))
         return project(cursor.fetchall())
 
 

@@ -94,7 +94,9 @@ approved SSH route without sudo. Check freshness, mode `0644` and at most
 time. Keep this main report for the deployment check. For a selected Linux-only
 issue, read `report-linux-only.json` in the same directory. Check its own
 freshness, mode and exact issue number. The same field and row limits apply.
-An empty or stale report cannot prove a refusal. When the main profile is
+An empty or stale report cannot prove a refusal. A result of
+`model_writer_usage_unavailable` means that the worker could not establish
+usage. Preserve the quarantine. Do not retry or report zero usage. When the main profile is
 active, the next successful refresh clears the Linux view.
 Do not change the publish or publish-select state directories. The local
 report does not make claw reachable when the approved SSH route is unavailable.
