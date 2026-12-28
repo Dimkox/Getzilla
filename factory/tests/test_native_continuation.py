@@ -5,9 +5,10 @@ from types import SimpleNamespace
 from unittest import TestCase
 from unittest.mock import Mock, patch
 
+from factory.tests.test_contracts import NOW, valid_intake
 from factory.tests.test_github_delivery import subject
 from getzilla_factory.github_delivery import DeliveryError
-from getzilla_factory.contracts import canonical_digest
+from getzilla_factory.contracts import TaskIntakeV1, canonical_digest
 from getzilla_factory.github_delivery_merge import GhMergeObserver, MergeExpectation, MergedEffectObservation
 from getzilla_factory.github_delivery_transport import GhBranchTransport
 from getzilla_factory.models import Actor
@@ -38,7 +39,16 @@ class NativeContinuationTests(TestCase):
         self.service.store.refresh_workflow_after_integration.return_value={
             'operation_key':self.expectation.operation_key,'root_task_id':self.root_id,
             'nodes':{'a':self.subject.task_id,'b':'new-successor'}}
-        self.service.get_task.return_value=SimpleNamespace(repository_id=self.subject.repository_id,intent_digest='a'*64)
+        payload=valid_intake()
+        payload.update(repository_id=self.subject.repository_id,exact_base_sha=self.subject.base_sha)
+        for field in ('architecture','governance','m0_authority'):
+            payload[field]['exact_head_sha']=self.subject.base_sha
+        self.admitted=TaskIntakeV1.from_dict(payload,now=NOW)
+        self.service.get_task.return_value=SimpleNamespace(repository_id=self.subject.repository_id,
+                                                           intent_digest=self.admitted.intent_digest)
+        port.read.return_value={'head':self.subject.base_sha,'authority':{},
+                                'change':self.admitted.change_id,'route':{'route_id':self.admitted.route_id}}
+        self.boundary.admitted_root=Mock(return_value=self.admitted)
         self.cursor=Mock()
         self.cursor.fetchone.return_value=(True,)
         @contextmanager
@@ -47,7 +57,8 @@ class NativeContinuationTests(TestCase):
         self.service.store._transaction=transaction
         self.source=Mock()
         self.source.handoffs.return_value={'architecture':{'exact_head_sha':self.expectation.merge_sha},
-            'governance':{'exact_head_sha':self.expectation.merge_sha,'governance_digest':'b'*64}}
+            'governance':{'exact_head_sha':self.expectation.merge_sha,
+                          'governance_digest':self.admitted.governance.governance_digest}}
         self.grant=Mock(return_value=True)
         self.authority=Mock(return_value=True)
         self.recheck=Mock(return_value=True)
@@ -80,22 +91,61 @@ class NativeContinuationTests(TestCase):
         self.grant.assert_not_called()
 
     def test_absent_trust_m0_does_not_change_workflow_root(self):
-        with patch.object(self.boundary,'_snapshot',return_value=self.first_snapshot()), \
-                patch.object(self.consumer,'_m0',return_value=None):
+        self.cursor.fetchone.side_effect=[(True,),(True,),(True,),None]
+        with patch.object(self.boundary,'_snapshot',return_value=self.first_snapshot()):
             self.assertEqual(self.consumer.advance(self.expectation,self.effect,self.observer,self.authority),
                 ('continuation_waiting_m0',None))
+        self.assertNotEqual(self.admitted.policy_digest,self.admitted.governance.governance_digest)
+        self.assertEqual(self.cursor.execute.call_args.args[1][:3],
+                         (self.subject.repository_id,self.admitted.policy_digest,self.expectation.merge_sha))
         self.transport.advance_workflow_root.assert_not_called()
         self.service.store.refresh_workflow_after_integration.assert_not_called()
         self.grant.assert_not_called()
 
+    def test_root_intent_mismatch_stops_before_m0_or_checkout(self):
+        self.service.get_task.return_value.intent_digest='0'*64
+        with patch.object(self.boundary,'_snapshot',return_value=self.first_snapshot()), \
+                patch.object(self.consumer,'_m0',return_value=None) as lookup:
+            with self.assertRaisesRegex(DeliveryError,'continuation_root_mismatch'):
+                self.consumer.advance(self.expectation,self.effect,self.observer,self.authority)
+        lookup.assert_not_called()
+        self.transport.advance_workflow_root.assert_not_called()
+        self.grant.assert_not_called()
+
+    def test_restart_after_checkout_uses_original_root_policy(self):
+        self.boundary.native_port.read.return_value['head']=self.expectation.merge_sha
+        self.transport._git.return_value=self.expectation.merge_sha.encode('ascii')
+        with patch.object(self.boundary,'_snapshot',side_effect=WorkflowRejected('stale-source')), \
+                patch.object(self.consumer,'_m0',return_value=None) as lookup:
+            self.assertEqual(self.consumer.advance(self.expectation,self.effect,self.observer,self.authority),
+                             ('continuation_waiting_m0',None))
+        self.boundary.admitted_root.assert_called_once()
+        args,kwargs=self.boundary.admitted_root.call_args
+        self.assertIs(args[0],self.cursor)
+        self.assertEqual(args[1]['head'],self.subject.base_sha)
+        self.assertEqual(kwargs,dict(actor=self.actor,live=False,verify=False))
+        self.assertEqual(lookup.call_args.args[2],self.admitted.policy_digest)
+        self.transport.advance_workflow_root.assert_not_called()
+        self.grant.assert_not_called()
+
+    def test_changed_governance_stops_before_m0_or_checkout(self):
+        self.source.handoffs.return_value['governance']['governance_digest']=self.admitted.policy_digest
+        with patch.object(self.boundary,'_snapshot',return_value=self.first_snapshot()), \
+                patch.object(self.consumer,'_m0',return_value=None) as lookup:
+            with self.assertRaisesRegex(DeliveryError,'continuation_handoff_invalid'):
+                self.consumer.advance(self.expectation,self.effect,self.observer,self.authority)
+        lookup.assert_not_called()
+        self.transport.advance_workflow_root.assert_not_called()
+        self.grant.assert_not_called()
+
     def test_fresh_trusted_handoff_calls_existing_exact_rebind(self):
-        m0={'observed_at':'2026-01-01T00:00:00Z','check_name':'adaptive-trust-ci/verified@bbbbbbbbbbbb',
+        m0={'observed_at':'2026-01-01T00:00:00Z','check_name':self.admitted.m0_authority.check_name,
             'exact_head_sha':self.expectation.merge_sha}
         def refresh(root,expectation,**args):
             self.assertEqual(root,self.root_id)
             self.assertEqual(expectation,self.expectation)
             self.assertIs(args['observer'],self.observer)
-            self.assertEqual(args['expected_intent_digest'],'a'*64)
+            self.assertEqual(args['expected_intent_digest'],self.admitted.intent_digest)
             self.assertTrue(args['authority'](expectation,canonical_digest(args['handoffs'])))
             self.assertFalse(args['authority'](expectation,'c'*64))
             return {'operation_key':expectation.operation_key,'root_task_id':root,

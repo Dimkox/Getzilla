@@ -4,7 +4,9 @@ from datetime import datetime, timedelta, timezone
 from .contracts import HEX64, canonical_digest
 from .github_delivery import DeliveryError
 from .github_delivery_merge import GhMergeObserver, MergeExpectation, MergedEffectObservation
-from .workflow import NativeWorkflowBoundary, WorkflowRejected, verify_historical_merge_identity
+from .workflow import (
+    NativeWorkflowBoundary, WorkflowRejected, predecessor_workflow_inputs, verify_historical_merge_identity,
+)
 from .models import Actor
 
 
@@ -111,16 +113,28 @@ class NativeContinuation:
             prior=self._precondition(boundary,cursor,expectation,effect,observer,merge_authority)
             if prior is not None:
                 return prior
+            # The checkout may already have advanced when resuming after a crash.
+            # The admitted predecessor still owns the policy for its successor.
+            current=boundary._native_inputs()
+            base=expectation.subject.base_sha
+            if current['head'] not in (base,expectation.merge_sha):
+                raise DeliveryError('continuation_root_mismatch')
+            previous=predecessor_workflow_inputs(current,base)
+            admitted=boundary.admitted_root(cursor,previous,actor=self.actor,live=False,verify=False)
+            if (admitted.repository_id!=boundary.repository_id or admitted.intent_digest!=root.intent_digest
+                    or admitted.exact_base_sha!=base or admitted.governance.exact_head_sha!=base):
+                raise DeliveryError('continuation_root_mismatch')
         try:
             fresh=self.source.handoffs(expectation.merge_sha)
         except (OSError,ValueError,RuntimeError):
             return 'continuation_waiting_handoffs',None
         if (type(fresh) is not dict or set(fresh)!={'architecture','governance'}
                 or fresh['architecture']['exact_head_sha']!=expectation.merge_sha
-                or fresh['governance']['exact_head_sha']!=expectation.merge_sha):
+                or fresh['governance']['exact_head_sha']!=expectation.merge_sha
+                or fresh['governance'].get('governance_digest')!=admitted.governance.governance_digest):
             raise DeliveryError('continuation_handoff_invalid')
         now=datetime.now(timezone.utc)
-        observed=self._m0(boundary.repository_id,expectation.merge_sha,fresh['governance']['governance_digest'],now)
+        observed=self._m0(boundary.repository_id,expectation.merge_sha,admitted.policy_digest,now)
         if observed is None:
             return 'continuation_waiting_m0',None
         handoffs={**fresh,'m0_authority':observed}
