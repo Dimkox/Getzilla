@@ -2484,3 +2484,8 @@
 2026-12-28T19:11:48Z merged 0 PR#1300 273e2068 on Linux-only, parents and tree match, operator GZDEV-258/14093
 2026-12-28T19:11:48Z lab 0 PR#1300 installed 237 files in isolation, ZIP 34862828 bytes SHA256 fc36618a
 2026-12-28T19:11:48Z test 0 PR#1298 base 273e2068 head 90331609, 58 checks + isolated SQL, FIT c9817df7
+2026-12-28T19:18:11Z observer 0 PR#1300 verified exact retirement on Claw for both #1263 and #1300
+2026-12-28T19:18:11Z reconcile 0 #1163 89 journal and outbox pairs, 88 merges, #994 closed, none pending
+2026-12-28T19:18:11Z issue 0 #1163 closed after merge and lab delivery, GZDEV-258/14094
+2026-12-28T19:18:11Z push 0 PR#1298 90331609 fast forward, 4 fresh CLI reviews Jira265/14095
+2026-12-28T19:18:11Z review 0 PR#1298 90331609bcbd4ac46ed4673236ff9ccfa25e4999
