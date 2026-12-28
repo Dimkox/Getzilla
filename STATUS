@@ -2364,3 +2364,6 @@
 2026-12-28T14:26:10Z backup 0 PR#1281 final01 15fac576 restored on PG17, 48 tables roles and ACL checked
 2026-12-28T14:26:10Z migrate 0 PR#1281 factory_lab 036 only, 36 checksums, identity verified, no pending
 2026-12-28T14:26:10Z claw 0 PR#1281 0acb8f0a ready HTTP200 worker #1290 restarts=0, intake not started
+2026-12-28T14:29:32Z merge 0 PR#1291 bd8d985c16783f1e184e3f33dd626bdfb1720ac5 Linux 161795286457, GG passed
+2026-12-28T14:29:32Z test 0 PR#1289 25 tests incl PG17 and 3 text writes, FIT and Ruff passed
+2026-12-28T14:29:32Z review 0 PR#1289 016e4a6c5d4e0cb78917b6f0ab9b99b8eb387669
