@@ -10,7 +10,7 @@ import tempfile
 import threading
 import time
 import unittest
-from unittest.mock import Mock, patch as mock_patch
+from unittest.mock import Mock, call, patch as mock_patch
 
 from getzilla_factory.model_proxy import (
     ModelProxy,
@@ -113,6 +113,21 @@ class FakeUpstream:
         self.server.shutdown()
         self.server.server_close()
         self.thread.join(5)
+
+
+def start_proxy_thread(case, proxy):
+    """Stop the fixture before waiting, including when a readiness assertion fails."""
+    stop = threading.Event()
+    thread = threading.Thread(target=proxy.serve, args=(stop,), daemon=True)
+
+    def shutdown():
+        stop.set()
+        thread.join(5)
+        case.assertFalse(thread.is_alive(), "the proxy did not stop")
+
+    thread.start()
+    case.addCleanup(shutdown)
+    return stop
 
 
 class TemporaryRoot(unittest.TestCase):
@@ -340,15 +355,11 @@ class ProxyServeTests(TemporaryRoot):
         self.socket_path = self.directory / "model.sock"
 
     def start_proxy(self, proxy):
-        stop = threading.Event()
-        thread = threading.Thread(target=proxy.serve, args=(stop,), daemon=True)
-        thread.start()
+        stop = start_proxy_thread(self, proxy)
         deadline = time.monotonic() + 5
         while not self.socket_path.exists() and time.monotonic() < deadline:
             time.sleep(0.01)
         self.assertTrue(self.socket_path.exists(), "the proxy did not bind its socket")
-        self.addCleanup(stop.set)
-        self.addCleanup(thread.join, 5)
         return stop
 
     def test_local_socket_alias_cannot_enable_generic_remote_proxy(self):
@@ -388,8 +399,7 @@ class ProxyServeTests(TemporaryRoot):
         paths = ("/chat/completions", "/v1/chat/completions")
         proxy = self.proxy(socket_path=self.socket_path, upstream=f"http://{self.upstream.authority}",
                            allowed=tuple(f"POST {path}" for path in paths))
-        stop = self.start_proxy(proxy)
-        self.addCleanup(stop.set)
+        self.start_proxy(proxy)
         before = read_usage_records(self.socket_path)
         local = json.dumps(LOCAL_MODEL).encode()
         duplicate = b'{"model":' + local + b',"model":"other:free","messages":["fixture-private"]}'
@@ -613,6 +623,10 @@ class ProxyServeTests(TemporaryRoot):
         holder.append(thread)
         with mock_patch.object(socket.socket, "listen", slow_listen):
             thread.start()
+            # Unblock the delayed listener also on assertion failure. Cleanups run in reverse.
+            self.addCleanup(thread.join, 10)
+            self.addCleanup(stop.set)
+            self.addCleanup(release.set)
             self.assertTrue(listening.wait(10), "the proxy did not reach listen")
             self.assertFalse(self.socket_path.exists(),
                              "the working socket path exists before the proxy listens")
@@ -836,6 +850,23 @@ class ProxyServeTests(TemporaryRoot):
         self.assertEqual((after.st_dev, after.st_ino), (before.st_dev, before.st_ino))
 
     def test_the_proxy_stops_and_removes_its_socket(self):
+        # Check termination order without a wall-clock assertion or a five-second timeout.
+        for alive in (False, True):
+            with self.subTest(alive_after_join=alive):
+                case = unittest.FunctionTestCase(lambda: None)
+                trace = Mock()
+                trace.thread.is_alive.return_value = alive
+                with mock_patch(__name__ + ".threading") as fixture:
+                    fixture.Event.return_value = trace.stop
+                    fixture.Thread.return_value = trace.thread
+                    start_proxy_thread(case, Mock())
+                result = case.run()
+                self.assertEqual(trace.mock_calls, [
+                    call.thread.start(), call.stop.set(), call.thread.join(5), call.thread.is_alive(),
+                ])
+                self.assertFalse(result.errors)
+                self.assertEqual(len(result.failures), int(alive))
+
         stop = self.start_proxy(self.proxy(socket_path=self.socket_path, upstream=f"http://{self.upstream.authority}"))
         stop.set()
         deadline = time.monotonic() + 5
