@@ -2511,3 +2511,6 @@
 2026-12-28T19:57:22Z test 0 #1282 12 queue tests, 72 automerge tests and 3 text checks passed
 2026-12-28T19:57:22Z test 0 #1302 main and Linux both false resume with zero dispatches and two idle notices
 2026-12-28T19:57:22Z issue 1302 #1302 mixed idle and lost claim from #336, unlabelled pending cutover
+2026-12-28T19:58:55Z push 0 PR#1303 4174618e fix #1299 on protected 04122ee1 with FIT 671249f9
+2026-12-28T19:58:55Z observer 0 PR#1303 missing on be99a146, no Jira duplicate, App quota 8162554289
+2026-12-28T19:58:55Z review 0 PR#1303 4174618e8d31993d053f98bfc20cd865b0af2ec9
