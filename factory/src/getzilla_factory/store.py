@@ -3299,6 +3299,187 @@ class PostgresFactoryStore:
             self._record_command(cursor, key, actor, action, request_digest, key, response)
             return response
 
+    @staticmethod
+    def _continuation_handoffs(handoffs):
+        """Canonicalize a copy of the exact evidence shared by both admission cuts."""
+        from copy import deepcopy
+        from .workflow import WorkflowRejected
+        if not isinstance(handoffs, dict) or set(handoffs) != {'architecture', 'governance', 'm0_authority'}:
+            raise WorkflowRejected('continuation-authority-required')
+        try:
+            value = deepcopy(handoffs)
+            observed = datetime.fromisoformat(value['m0_authority']['observed_at'])
+            if observed.tzinfo is None:
+                raise ValueError()
+            value['m0_authority']['observed_at'] = observed.astimezone(timezone.utc).isoformat().replace('+00:00', 'Z')
+            return value, canonical_digest(value)
+        except (AttributeError, KeyError, TypeError, ValueError) as exc:
+            raise WorkflowRejected('continuation-authority-required') from exc
+
+    def _prepare_workflow_continuation(self, cursor, task_id, expectation, *, current,
+                                       expected_intent_digest, observation, request, handoffs,
+                                       handoffs_digest, actor, now):
+        """One read/lock-only admission predicate, shared before and after checkout FF.
+
+        The caller owns the native lock and SQL transaction. Preview inputs may
+        project only the new head; the final transaction always reads the actual
+        native inputs again. This method neither creates a task nor writes a
+        receipt, and must not consult network/authorization callbacks.
+        """
+        from .workflow import (
+            WorkflowRejected, build_rebound_workflow_intake, predecessor_workflow_inputs,
+            root_workflow_continuation_key, root_workflow_publication_key,
+            verify_historical_merge_identity,
+        )
+        boundary, subject = self.workflow_boundary, expectation.subject
+        key, action = root_workflow_continuation_key(task_id), 'workflow.continue/v1'
+        if current['head'] != expectation.merge_sha or current['report']['status'] != 'pass':
+            raise WorkflowRejected('continuation-native-mismatch')
+        previous = predecessor_workflow_inputs(current, subject.base_sha)
+        root = boundary.admitted_root(cursor, previous, actor=actor, live=False, verify=False)
+        if (root.intent_digest != expected_intent_digest or root.exact_base_sha != subject.base_sha or root.governance.exact_head_sha != subject.base_sha):
+            raise WorkflowRejected('continuation-original-intent-mismatch')
+        replay, prior, digest = self._command_replay(cursor, key, actor, action, request)
+        if replay:
+            observed, _ = boundary._snapshot(cursor)
+            integration = observed['context'].get('observed_integration')
+            if (not isinstance(prior, dict) or not isinstance(integration, dict)
+                    or integration.get('operation_key') != observation.operation_key
+                    or integration.get('current_head_sha') != expectation.merge_sha
+                    or prior.get('nodes') != observed['bindings']):
+                raise WorkflowRejected('continuation-publication-mismatch')
+            return True, prior, digest, None
+        cursor.execute("""SELECT result FROM factory.command_results
+            WHERE idempotency_key=%s AND action='workflow.publish/v1'""",
+            (root_workflow_publication_key(task_id),))
+        publication_row = cursor.fetchone()
+        publication = publication_row[0] if publication_row else None
+        if (not isinstance(publication, dict) or set(publication) !=
+                {'root_task_id', 'nodes', 'graph_digest', 'authority_digest'}
+                or publication['root_task_id'] != task_id
+                or publication['graph_digest'] != current['graph']['graph_digest']
+                or publication['authority_digest'] != previous['authority_digest']):
+            raise WorkflowRejected('continuation-original-publication-mismatch')
+        plan = boundary.describe(current)
+        nodes = {node['node_key']: node for node in plan['nodes']}
+        graph = {node['key']: node for node in current['graph']['tasks']}
+        bindings = publication['nodes']
+        merged = [k for k, task in bindings.items() if task == subject.task_id]
+        if (len(nodes) != 2 or set(nodes) != set(bindings) or len(merged) != 1):
+            raise WorkflowRejected('continuation-first-chain-required')
+        a = merged[0]
+        b = next(k for k in nodes if k != a)
+        if graph[a]['depends_on'] or graph[b]['depends_on'] != [graph[a]['task_id']]:
+            raise WorkflowRejected('continuation-first-chain-required')
+        # The exact draft proposal was durably observed by T09 before merge.
+        proposal_key = canonical_digest({'contract': 'github.delivery.observed/v1',
+                                          'operation_key': subject.operation_key})
+        cursor.execute("""SELECT result FROM factory.command_results
+            WHERE idempotency_key=%s AND action='github.delivery.observed/v1'""", (proposal_key,))
+        proposal_row = cursor.fetchone()
+        expected_proposal = dict(number=expectation.proposal_number, repository_id=subject.repository_id,
+            base_ref=subject.base_ref, base_sha=subject.base_sha, head_ref=subject.head_ref,
+            head_sha=subject.head_sha, operation_key=subject.operation_key, state='OPEN', draft=True)
+        if not proposal_row or proposal_row[0] != dict(state='proposal_observed', observation=expected_proposal):
+            raise WorkflowRejected('continuation-proposal-unavailable')
+        # Use the same source lock ordering as native admission/claim.
+        for source_id in sorted(node['source_id'] for node in nodes.values()):
+            cursor.execute('SELECT pg_advisory_xact_lock(hashtextextended(%s,0))',
+                           (f'{boundary.repository_id}\x1fapi\x1f{source_id}',))
+        rows = {}
+        for name in sorted(nodes, key=lambda item: nodes[item]['source_id']):
+            node = nodes[name]
+            cursor.execute("""SELECT t.state,t.current_run_id,i.body,t.created_at,
+                    floor(extract(epoch FROM t.deadline_at-clock_timestamp()))::int,
+                    EXISTS (SELECT 1 FROM factory.runs r WHERE r.task_id=t.task_id),
+                    (t.cost_reserved_micros=0 AND t.cost_observed_micros=0
+                     AND t.tokens_reserved=0 AND t.tokens_observed=0 AND NOT t.accounting_blocked)
+                FROM factory.tasks t JOIN factory.accepted_intents i ON i.intent_id=t.intent_id
+                WHERE t.task_id=%s AND t.repository_id=%s AND t.source_type='api' AND t.source_id=%s
+                AND t.generation=(SELECT max(newer.generation) FROM factory.tasks newer
+                    WHERE newer.repository_id=t.repository_id AND newer.source_type=t.source_type
+                    AND newer.source_id=t.source_id)
+                FOR UPDATE OF t""", (bindings[name], boundary.repository_id, node['source_id']))
+            row = cursor.fetchone()
+            if not row:
+                raise WorkflowRejected('continuation-task-mapping')
+            body = row[2]
+            if (body['source_digest'] != boundary.intent_source_digest(
+                    publication['graph_digest'], previous['authority_digest'], name)
+                    or body['spec_digest'] != current['authority']['spec_digest']
+                    or body['governance']['exact_head_sha'] != subject.base_sha
+                    or body['exact_base_sha'] != subject.base_sha
+                    or body['policy_digest'] != root.policy_digest
+                    or body['acceptance_ids'] != node['acceptance_ids']):
+                raise WorkflowRejected('continuation-task-mapping')
+            rows[name] = row
+        if rows[a][0] != 'ready_for_human' or rows[a][1] is not None or not rows[a][5]:
+            raise WorkflowRejected('continuation-merged-evidence-unavailable')
+        if rows[b][0] != 'queued' or rows[b][1] is not None or rows[b][5] or not rows[b][6]:
+            raise WorkflowRejected('continuation-successor-already-spent')
+        cursor.execute('SELECT factory.workflow_prerequisite_evidence_v1(%s,%s,%s,%s,%s)',
+            (bindings[a], boundary.repository_id, rows[a][2]['source_digest'],
+             current['authority']['spec_digest'], subject.base_sha))
+        proof_row = cursor.fetchone()
+        proof = proof_row[0].get('proof') if proof_row and isinstance(proof_row[0], dict) else None
+        if not isinstance(proof, dict) or (proof.get('run_id'), proof.get('fence'),
+                proof.get('result_digest'), proof.get('verdict_digest')) != (
+                subject.run_id, subject.fence, subject.workspace_result_digest, subject.verdict_digest):
+            raise WorkflowRejected('continuation-merged-evidence-unavailable')
+        if not verify_historical_merge_identity(cursor, subject):
+            raise WorkflowRejected('continuation-merged-evidence-unavailable')
+        body = {k: v for k, v in rows[b][2].items() if k not in {'intent_digest', 'idempotency_key'}}
+        body['m0_authority'] = {k: v for k, v in body['m0_authority'].items() if v is not None}
+        prior_intake = TaskIntakeV1.from_dict(body, now=rows[b][3])
+        if prior_intake.intent_digest != rows[b][2]['intent_digest']:
+            raise WorkflowRejected('continuation-task-mapping')
+        replacement = build_rebound_workflow_intake(prior_intake, task_id, node=nodes[b],
+            handoffs=handoffs, remaining_seconds=rows[b][4], operation_key=observation.operation_key, now=now)
+        material = replacement.to_dict()
+        actual_handoffs = {name: material[name] for name in ('architecture', 'governance', 'm0_authority')}
+        actual_handoffs['m0_authority'] = {k: v for k, v in actual_handoffs['m0_authority'].items() if v is not None}
+        if canonical_digest(actual_handoffs) != handoffs_digest:
+            raise WorkflowRejected('continuation-authority-required')
+        if not self._verify_m0_authority(cursor, replacement):
+            raise AuthorityError('M0 authority is not trusted for continuation')
+        return False, None, digest, (replacement, root, publication, bindings, a, b, proof)
+
+    def _preflight_workflow_after_integration(self, cursor, task_id, expectation, *,
+                                              expected_intent_digest, observation, handoffs, actor, now):
+        """Before FF, validate the eventual rebound without changing SQL or Git.
+
+        Caller holds both locks and independently observes/authorizes the effect.
+        A recovery already at the exact merge uses actual current inputs, never
+        a new forward checkout mutation. No other HEAD is admissible.
+        """
+        from .github_delivery_merge import MergeExpectation, MergedEffectObservation
+        from .workflow import NativeWorkflowBoundary, WorkflowRejected, predecessor_workflow_inputs
+        boundary = self.workflow_boundary
+        if (type(boundary) is not NativeWorkflowBoundary or task_id != boundary.product_root
+                or type(expectation) is not MergeExpectation or type(observation) is not MergedEffectObservation
+                or observation.expectation != expectation or observation.observed_base_tip != expectation.merge_sha
+                or actor.kind != 'operator' or not {'task:submit', 'semantic:read'} <= actor.scopes
+                or boundary.repository_id not in actor.repositories
+                or expectation.subject.repository_id != boundary.repository_id):
+            raise WorkflowRejected('continuation-authority-required')
+        handoffs, handoffs_digest = self._continuation_handoffs(handoffs)
+        request = dict(root_task_id=task_id, expected_intent_digest=expected_intent_digest,
+                       observation=observation.to_dict(), handoffs=handoffs)
+        current = boundary._native_inputs()
+        original_head = current['head']
+        if original_head == expectation.subject.base_sha:
+            verify_sources = getattr(boundary.native_port, 'verify_continuation_sources', None)
+            if not callable(verify_sources) or verify_sources(current, expectation.merge_sha) is not True:
+                raise WorkflowRejected('continuation-native-source-changed')
+            current = predecessor_workflow_inputs(current, expectation.merge_sha)
+        elif original_head != expectation.merge_sha:
+            raise WorkflowRejected('continuation-native-mismatch')
+        replay, _, _, _ = self._prepare_workflow_continuation(cursor, task_id, expectation, current=current,
+            expected_intent_digest=expected_intent_digest, observation=observation, request=request,
+            handoffs=handoffs, handoffs_digest=handoffs_digest, actor=actor, now=now)
+        if replay and original_head != expectation.merge_sha:
+            raise WorkflowRejected('continuation-publication-mismatch')
+
     def refresh_workflow_after_integration(self, task_id, expectation, *, expected_intent_digest,
                                            observer, authority, handoffs, actor, now):
         """First exact two-node integration; no new root, queue, or fresh budget.
@@ -3311,9 +3492,7 @@ class PostgresFactoryStore:
         """
         from .github_delivery_merge import GhMergeObserver, MergeExpectation
         from .workflow import (
-            NativeWorkflowBoundary, WorkflowRejected, build_rebound_workflow_intake,
-            predecessor_workflow_inputs, root_workflow_continuation_key, root_workflow_publication_key,
-            verify_historical_merge_identity,
+            NativeWorkflowBoundary, WorkflowRejected, root_workflow_continuation_key,
         )
 
         boundary = self.workflow_boundary
@@ -3325,24 +3504,9 @@ class PostgresFactoryStore:
                 or not isinstance(handoffs, dict)
                 or set(handoffs) != {'architecture', 'governance', 'm0_authority'}):
             raise WorkflowRejected('continuation-authority-required')
-        from copy import deepcopy
-
-        subject = expectation.subject
         key = root_workflow_continuation_key(task_id)
         action = 'workflow.continue/v1'
-        # Bind the same canonical timestamp stored in the accepted successor
-        # intake; raw equivalent UTC spellings cannot be reconstructed later.
-        # Snapshot mutable input before the trusted authorization callback.
-        try:
-            handoffs = deepcopy(handoffs)
-            observed = datetime.fromisoformat(handoffs['m0_authority']['observed_at'])
-            if observed.tzinfo is None:
-                raise ValueError()
-            request_handoffs = dict(handoffs, m0_authority=dict(handoffs['m0_authority'],
-                observed_at=observed.astimezone(timezone.utc).isoformat().replace('+00:00', 'Z')))
-            handoffs_digest = canonical_digest(request_handoffs)
-        except (AttributeError, KeyError, TypeError, ValueError) as exc:
-            raise WorkflowRejected('continuation-authority-required') from exc
+        request_handoffs, handoffs_digest = self._continuation_handoffs(handoffs)
 
         def bound_authority(value):
             # The existing trusted host authority must authorize this exact
@@ -3367,110 +3531,14 @@ class PostgresFactoryStore:
 
         with observed_native_lock(), self._transaction() as cursor:
             current = boundary._native_inputs()
-            if current['head'] != expectation.merge_sha or current['report']['status'] != 'pass':
-                raise WorkflowRejected('continuation-native-mismatch')
-            previous = predecessor_workflow_inputs(current, subject.base_sha)
-            root = boundary.admitted_root(cursor, previous, actor=actor, live=False, verify=False)
-            if (root.intent_digest != expected_intent_digest or root.exact_base_sha != subject.base_sha or root.governance.exact_head_sha != subject.base_sha):
-                raise WorkflowRejected('continuation-original-intent-mismatch')
             if bound_authority(expectation) is not True:
                 raise WorkflowRejected('continuation-authority-required')
-            replay, prior, digest = self._command_replay(cursor, key, actor, action, request)
+            replay, prior, digest, prepared = self._prepare_workflow_continuation(cursor, task_id, expectation,
+                current=current, expected_intent_digest=expected_intent_digest, observation=observation,
+                request=request, handoffs=request_handoffs, handoffs_digest=handoffs_digest, actor=actor, now=now)
             if replay:
                 return prior
-            cursor.execute("""SELECT result FROM factory.command_results
-                WHERE idempotency_key=%s AND action='workflow.publish/v1'""",
-                (root_workflow_publication_key(task_id),))
-            publication_row = cursor.fetchone()
-            publication = publication_row[0] if publication_row else None
-            if (not isinstance(publication, dict) or set(publication) !=
-                    {'root_task_id', 'nodes', 'graph_digest', 'authority_digest'}
-                    or publication['root_task_id'] != task_id
-                    or publication['graph_digest'] != current['graph']['graph_digest']
-                    or publication['authority_digest'] != previous['authority_digest']):
-                raise WorkflowRejected('continuation-original-publication-mismatch')
-            plan = boundary.describe(current)
-            nodes = {node['node_key']: node for node in plan['nodes']}
-            graph = {node['key']: node for node in current['graph']['tasks']}
-            bindings = publication['nodes']
-            merged = [k for k, task in bindings.items() if task == subject.task_id]
-            if (len(nodes) != 2 or set(nodes) != set(bindings) or len(merged) != 1):
-                raise WorkflowRejected('continuation-first-chain-required')
-            a = merged[0]
-            b = next(k for k in nodes if k != a)
-            if graph[a]['depends_on'] or graph[b]['depends_on'] != [graph[a]['task_id']]:
-                raise WorkflowRejected('continuation-first-chain-required')
-            # The exact draft proposal was durably observed by T09 before merge.
-            proposal_key = canonical_digest({'contract': 'github.delivery.observed/v1',
-                                              'operation_key': subject.operation_key})
-            cursor.execute("""SELECT result FROM factory.command_results
-                WHERE idempotency_key=%s AND action='github.delivery.observed/v1'""", (proposal_key,))
-            proposal_row = cursor.fetchone()
-            expected_proposal = dict(number=expectation.proposal_number, repository_id=subject.repository_id,
-                base_ref=subject.base_ref, base_sha=subject.base_sha, head_ref=subject.head_ref,
-                head_sha=subject.head_sha, operation_key=subject.operation_key, state='OPEN', draft=True)
-            if not proposal_row or proposal_row[0] != dict(state='proposal_observed', observation=expected_proposal):
-                raise WorkflowRejected('continuation-proposal-unavailable')
-            # Use the same source lock ordering as native admission/claim.
-            for source_id in sorted(node['source_id'] for node in nodes.values()):
-                cursor.execute('SELECT pg_advisory_xact_lock(hashtextextended(%s,0))',
-                               (f'{boundary.repository_id}\x1fapi\x1f{source_id}',))
-            rows = {}
-            for name in sorted(nodes, key=lambda item: nodes[item]['source_id']):
-                node = nodes[name]
-                cursor.execute("""SELECT t.state,t.current_run_id,i.body,t.created_at,
-                        floor(extract(epoch FROM t.deadline_at-clock_timestamp()))::int,
-                        EXISTS (SELECT 1 FROM factory.runs r WHERE r.task_id=t.task_id),
-                        (t.cost_reserved_micros=0 AND t.cost_observed_micros=0
-                         AND t.tokens_reserved=0 AND t.tokens_observed=0 AND NOT t.accounting_blocked)
-                    FROM factory.tasks t JOIN factory.accepted_intents i ON i.intent_id=t.intent_id
-                    WHERE t.task_id=%s AND t.repository_id=%s AND t.source_type='api' AND t.source_id=%s
-                    AND t.generation=(SELECT max(newer.generation) FROM factory.tasks newer
-                        WHERE newer.repository_id=t.repository_id AND newer.source_type=t.source_type
-                        AND newer.source_id=t.source_id)
-                    FOR UPDATE OF t""", (bindings[name], boundary.repository_id, node['source_id']))
-                row = cursor.fetchone()
-                if not row:
-                    raise WorkflowRejected('continuation-task-mapping')
-                body = row[2]
-                if (body['source_digest'] != boundary.intent_source_digest(
-                        publication['graph_digest'], previous['authority_digest'], name)
-                        or body['spec_digest'] != current['authority']['spec_digest']
-                        or body['governance']['exact_head_sha'] != subject.base_sha
-                        or body['exact_base_sha'] != subject.base_sha
-                        or body['policy_digest'] != root.policy_digest
-                        or body['acceptance_ids'] != node['acceptance_ids']):
-                    raise WorkflowRejected('continuation-task-mapping')
-                rows[name] = row
-            if rows[a][0] != 'ready_for_human' or rows[a][1] is not None or not rows[a][5]:
-                raise WorkflowRejected('continuation-merged-evidence-unavailable')
-            if rows[b][0] != 'queued' or rows[b][1] is not None or rows[b][5] or not rows[b][6]:
-                raise WorkflowRejected('continuation-successor-already-spent')
-            cursor.execute('SELECT factory.workflow_prerequisite_evidence_v1(%s,%s,%s,%s,%s)',
-                (bindings[a], boundary.repository_id, rows[a][2]['source_digest'],
-                 current['authority']['spec_digest'], subject.base_sha))
-            proof_row = cursor.fetchone()
-            proof = proof_row[0].get('proof') if proof_row and isinstance(proof_row[0], dict) else None
-            if not isinstance(proof, dict) or (proof.get('run_id'), proof.get('fence'),
-                    proof.get('result_digest'), proof.get('verdict_digest')) != (
-                    subject.run_id, subject.fence, subject.workspace_result_digest, subject.verdict_digest):
-                raise WorkflowRejected('continuation-merged-evidence-unavailable')
-            if not verify_historical_merge_identity(cursor, subject):
-                raise WorkflowRejected('continuation-merged-evidence-unavailable')
-            body = {k: v for k, v in rows[b][2].items() if k not in {'intent_digest', 'idempotency_key'}}
-            body['m0_authority'] = {k: v for k, v in body['m0_authority'].items() if v is not None}
-            prior_intake = TaskIntakeV1.from_dict(body, now=rows[b][3])
-            if prior_intake.intent_digest != rows[b][2]['intent_digest']:
-                raise WorkflowRejected('continuation-task-mapping')
-            replacement = build_rebound_workflow_intake(prior_intake, task_id, node=nodes[b],
-                handoffs=handoffs, remaining_seconds=rows[b][4], operation_key=observation.operation_key, now=now)
-            material = replacement.to_dict()
-            actual_handoffs = {name: material[name] for name in ('architecture', 'governance', 'm0_authority')}
-            actual_handoffs['m0_authority'] = {k: v for k, v in actual_handoffs['m0_authority'].items() if v is not None}
-            if canonical_digest(actual_handoffs) != handoffs_digest:
-                raise WorkflowRejected('continuation-authority-required')
-            if not self._verify_m0_authority(cursor, replacement):
-                raise AuthorityError('M0 authority is not trusted for continuation')
+            replacement, root, publication, bindings, a, b, proof = prepared
             if bound_authority(expectation) is not True:
                 raise WorkflowRejected('continuation-authority-required')
             result = self._intake_transaction(replacement, actor, correlation_id=key, shared_cursor=cursor)
