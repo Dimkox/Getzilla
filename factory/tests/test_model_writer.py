@@ -7,7 +7,6 @@ import stat
 import subprocess
 import sys
 import tempfile
-import threading
 import time
 import unittest
 from unittest.mock import patch
@@ -28,7 +27,7 @@ from getzilla_factory.model_writer import (
 from getzilla_factory.writer_confine import BubblewrapConfine, WriterSpec
 
 from factory.tests.test_execution_contracts import valid_packet
-from factory.tests.test_model_proxy import FakeUpstream
+from factory.tests.test_model_proxy import FakeUpstream, start_proxy_thread
 
 ANSWER_CLIENT = (
     "import json, sys\n"
@@ -668,14 +667,10 @@ class ConfinedModelWriterTests(ProofOfRunFixture, unittest.TestCase):
         key = self.root / "model.key"
         key.write_bytes(b"test-key-123\n")
         key.chmod(0o600)
-        stop = threading.Event()
         proxy = ModelProxy(socket_path=self.proxy_socket, key_file=key,
                            upstream_url=f"http://{upstream.authority}",
                            allowed=("POST /v1/chat/completions",))
-        proxy_thread = threading.Thread(target=proxy.serve, args=(stop,), daemon=True)
-        proxy_thread.start()
-        self.addCleanup(stop.set)
-        self.addCleanup(proxy_thread.join, 5)
+        start_proxy_thread(self, proxy)
         deadline = time.monotonic() + 5
         while time.monotonic() < deadline:
             probe = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
@@ -738,14 +733,10 @@ class ConfinedModelWriterTests(ProofOfRunFixture, unittest.TestCase):
         key = self.root / "model.key"
         key.write_bytes(b"test-key-123\n")
         key.chmod(0o600)
-        stop = threading.Event()
         proxy = ModelProxy(socket_path=self.proxy_socket, key_file=key,
                            upstream_url=f"http://{upstream.authority}",
                            allowed=("POST /chat/completions",))
-        proxy_thread = threading.Thread(target=proxy.serve, args=(stop,), daemon=True)
-        proxy_thread.start()
-        self.addCleanup(stop.set)
-        self.addCleanup(proxy_thread.join, 5)
+        start_proxy_thread(self, proxy)
         deadline = time.monotonic() + 5
         while time.monotonic() < deadline:
             probe = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
