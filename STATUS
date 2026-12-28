@@ -2481,3 +2481,6 @@
 2026-12-28T19:07:10Z ci 0 PR#1300 Linux 161962782323 and GitGuardian 161950538155 passed on 3e611133
 2026-12-28T19:07:10Z check 1 PR#1300 security-expanded and Entire advisory fail, no blocking finding
 2026-12-28T19:07:10Z test 0 #1299 P2 fetch drift fixed a58f179a, 145 + 3 PG17, FIT b5912d69
+2026-12-28T19:11:48Z merged 0 PR#1300 273e2068 on Linux-only, parents and tree match, operator GZDEV-258/14093
+2026-12-28T19:11:48Z lab 0 PR#1300 installed 237 files in isolation, ZIP 34862828 bytes SHA256 fc36618a
+2026-12-28T19:11:48Z test 0 PR#1298 base 273e2068 head 90331609, 58 checks + isolated SQL, FIT c9817df7
