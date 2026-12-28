@@ -33,7 +33,7 @@ from .execution_contracts import (ExecutionContractError, ExecutionSelectionV1, 
                                   TaskPacketV1, native_model_window_is_exact, native_writer_scope, native_unittest_command)
 from .local_writer import IntegratedParentStart, LocalWriter, WriterStop, local_result_envelope
 from .model_writer import ModelProxyLock, ModelWriterError, ModelWriterProfile, local_model_writer
-from . import packet_client, packet_scope
+from . import native_client, packet_client, packet_scope
 from .model_proxy import ModelProxyError, require_healthy_usage_journal, snapshot_usage_journal
 from .models import Actor, ExecutionGrant, ExecutionStage, FailureClass, LeaseGrant
 from .pricing import PriceTableV1, price_table_digest
@@ -575,7 +575,9 @@ def default_writer_port(profile: WorkerProfile, confine: WriterConfine | None, *
     if native and (type(confine) is not BubblewrapConfine or profile.model is None
                    or profile.selection.provider.provider_id == LOCAL_WRITER_PROVIDER_ID
                    or profile.model.model_id != profile.selection.provider.model_id
-                   or not packet_client.valid_response_model(profile.model.model_id)
+                   or not native_client.valid_native_model(profile.model.model_id)
+                   or (profile.model.model_id == native_client.LOCAL_MODEL
+                       and str(profile.model.proxy_socket) != native_client.LOCAL_PROXY)
                    or profile.model.price_table != PriceTableV1(1, 0, 0, 0, 0, 0)):
         raise LauncherError("native_writer_free_confined_profile_required")
     if profile.selection.provider.provider_id != LOCAL_WRITER_PROVIDER_ID:
