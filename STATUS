@@ -2301,3 +2301,9 @@
 2026-12-27T19:50:00Z stage 0 PR#1277 07e9f8c6 continuation+local model exact remote FIT PASS; review pending
 2026-12-27T19:57:00Z claw 0 application target real HTTP+CLI versions1/2, SQLite persisted, lost response reconciled; synthetic artifacts, not L5 Jira258/13824
 2026-12-28T00:06:23Z review_result INCONCLUSIVE PR#1277 e6889971b83c0ce990560709bf9cbe83709b618a requested SHA mismatch; exact review required
+2026-12-28T12:43:52Z triage 1 PR#1281 e76e7cd9 artifact 18004224584 package-artifacts/other, Linux green
+2026-12-28T12:43:52Z claw 0 6719046b closed issue 1262 packet profile, native delivery not installed
+2026-12-28T12:43:52Z fit 1 PR#1281 base 8696466e #1277 and #1281 over budget, stage prerequisites first
+2026-12-28T12:43:52Z review 0 PR#1278 ce97592f212483e78162ea4076efd150ba677e74
+2026-12-28T12:43:52Z review 0 PR#1279 ff305537bec940460998f42fb5bf8e183434676c
+2026-12-28T12:43:52Z review 0 PR#1280 c37bc5711496be835295a59b31e18fe43fe2a482
