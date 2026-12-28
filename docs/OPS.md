@@ -91,7 +91,12 @@ deployment, enable `getzilla-factory-report.timer`, with rollback
 replaced unit files. Read `/var/lib/getzilla-factory-report/report.json` over the
 approved SSH route without sudo. Check freshness, mode `0644` and at most
 20 entries containing only issue, generation, state, failure detail, model and
-time. Do not change the publish or publish-select state directories. The local
+time. Keep this main report for the deployment check. For a selected Linux-only
+issue, read `report-linux-only.json` in the same directory. Check its own
+freshness, mode and exact issue number. The same field and row limits apply.
+An empty or stale report cannot prove a refusal. When the main profile is
+active, the next successful refresh clears the Linux view.
+Do not change the publish or publish-select state directories. The local
 report does not make claw reachable when the approved SSH route is unavailable.
 
 Do not change sudo scope or deploy networking to work around an offline host.

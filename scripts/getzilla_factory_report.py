@@ -13,6 +13,7 @@ import tempfile
 if __name__ == "__main__":
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
+from getzilla_factory import packet_scope
 from getzilla_factory.packet_client import REFUSAL_CODES, valid_response_model
 from scripts.getzilla_factory_intake import lab_transaction
 
@@ -21,19 +22,24 @@ LIMIT = 20
 PROCESS_CODES = frozenset({"packet_process_timeout", "packet_process_failed"})
 ATTEMPT_CODES = frozenset({"validation", "worker_lost", "orphaned_projection"})
 TERMINAL_WITHOUT_RESULT = frozenset({"needs_human", "dead"})
-WRITER_FAILURE = re.compile(r"local writer result ([a-z_]+)(?:: ([a-z_]+))?(?: \(model=([^()]+)\))?")
+WRITER_FAILURE = re.compile(
+    r"local writer result ([a-z_]+)(?:: ([a-z_]+|response_http_[2-5][0-9]{2}))?(?: \(model=([^()]+)\))?"
+)
 WRITER_SUCCESS = re.compile(r"local writer checks passed \(model=([^()]+)\)")
 
 # Match the packet publisher's repository/operator scope. Only the latest writer run
 # contributes evidence; never borrow a former attempt's model for an active retry.
 QUERY = """
 WITH recent AS (
-    SELECT t.task_id, split_part(t.source_id,'/',4)::integer AS issue,
+    SELECT t.task_id, split_part(t.source_id,'/',-1)::bigint AS issue,
            t.generation, t.state, t.updated_at, t.accepted_at
     FROM factory.tasks t
+    CROSS JOIN (SELECT %s::text AS linux_source) selector
     WHERE current_database()='factory_lab' AND current_setting('transaction_read_only')='on'
       AND t.repository_id='Dimkox/Getzilla' AND t.source_type='github_issue_projection'
-      AND t.source_id ~ '^dimkox/getzilla/issues/[1-9][0-9]{0,8}$'
+      AND CASE WHEN selector.linux_source IS NULL
+               THEN t.source_id ~ '^dimkox/getzilla/issues/[1-9][0-9]{0,8}$'
+               ELSE t.source_id = selector.linux_source END
       AND t.intake_actor_kind='operator' AND t.intake_actor_id='claw-operator'
     ORDER BY t.accepted_at DESC, t.task_id DESC
     LIMIT %s
@@ -98,9 +104,11 @@ def project(rows):
     return report
 
 
-def read_report():
+def read_report(*, base_ref="main", issue_number=None):
+    packet_scope.checked_issue(base_ref, issue_number)
+    source = None if issue_number is None else f"dimkox/getzilla/refs/heads/{base_ref}/issues/{issue_number}"
     with lab_transaction(consistent_read=True, connect_timeout=3, statement_timeout="5s") as cursor:
-        cursor.execute(QUERY, (LIMIT,))
+        cursor.execute(QUERY, (source, LIMIT))
         return project(cursor.fetchall())
 
 
@@ -122,7 +130,13 @@ def write_report(destination, rows):
 
 def main():
     try:
-        write_report(REPORT, read_report())
+        ref = packet_scope.configured_base_ref()
+        issue = packet_scope.configured_issue(ref)
+        # The main deployment guard consumes REPORT. Never replace its view with a Linux task.
+        rows = read_report()
+        linux = [] if issue is None else read_report(base_ref=ref, issue_number=issue)
+        write_report(REPORT, rows)
+        write_report(REPORT.with_name("report-linux-only.json"), linux)
     except Exception:
         # Keep the last complete report. Driver and filesystem errors can contain private data.
         print("factory report unavailable", file=sys.stderr)
