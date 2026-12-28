@@ -2395,3 +2395,8 @@
 2026-12-28T15:30:00Z review_cli 0 PR#1280 67e89893 4/4 approved GZDEV-265/13940, Factory CI passed
 2026-12-28T15:30:00Z test 0 PR#1281 mixed source 4519f1ab 158 tests passed after SQLite repair
 2026-12-28T15:30:00Z fix 0 PR#1281 #1294 7ce93bac 148 controls OK, native off marker, packet timer unchanged
+2026-12-28T15:42:46Z scope 0 PR#1281 Trust CI setup deferred by owner GZDEV-258/13941, packet work proceeds
+2026-12-28T15:42:46Z test 0 PR#1281 ffdbf60d packages installed in staging, two invalid profiles refused
+2026-12-28T15:42:46Z merge 0 PR#1280 949c5db9c5a7324e426419d52408ab090e8198a8 Linux 161839730434 GG passed
+2026-12-28T15:42:46Z test 0 PR#1279 d9bb3ac7 includes repaired SQLite replay, 55 passed, Ruff and FIT passed
+2026-12-28T15:42:46Z review 0 PR#1279 d9bb3ac7564135894321f13ca9bb0576ffe3e1d3
