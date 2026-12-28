@@ -50,19 +50,22 @@ def check_state(state):
 
 
 def _git(root, *args):
-    # Only the explicit fetch has a network namespace shared with the host.
+    # Only the fixed public fetches and the native ref probe can use the network.
     network = []
-    if args[0] == "fetch":
-        if args not in (_FETCH, _LINUX_FETCH):
-            raise ValueError("unexpected GitHub fetch")
+    if args[0] in ("fetch", "ls-remote"):
+        if args not in (_FETCH, _LINUX_FETCH, _LINUX_PROBE):
+            raise ValueError(f"unexpected GitHub {args[0]}")
         network = ["--share-net", "--ro-bind", "/etc/resolv.conf", "/etc/resolv.conf",
                    "--ro-bind", "/etc/ssl/certs/ca-certificates.crt", "/etc/ssl/certs/ca-certificates.crt"]
+    # ls-remote needs no checkout, including its local Git configuration.
+    workspace = (["--chdir", "/scratch"] if args == _LINUX_PROBE
+                 else ["--bind", str(root), "/clone", "--chdir", "/clone"])
     argv = [
         "/usr/bin/bwrap", "--unshare-all", "--unshare-user", *network, "--disable-userns",
         "--die-with-parent", "--new-session", "--cap-drop", "ALL", "--clearenv",
         "--ro-bind", "/usr", "/usr", "--ro-bind", "/lib", "/lib", "--ro-bind-try", "/lib64", "/lib64",
         "--dev", "/dev", "--tmpfs", "/scratch", "--setenv", "TMPDIR", "/scratch",
-        "--bind", str(root), "/clone", "--chdir", "/clone",
+        *workspace,
         "--setenv", "HOME", "/nonexistent", "--setenv", "PATH", "/usr/bin:/bin",
         "--setenv", "GIT_CONFIG_NOSYSTEM", "1", "--setenv", "GIT_CONFIG_GLOBAL", "/dev/null",
         "--setenv", "GIT_TERMINAL_PROMPT", "0", "--setenv", "GIT_ALLOW_PROTOCOL", "https",
@@ -70,9 +73,10 @@ def _git(root, *args):
         "-c", "credential.helper=", "-c", "http.followRedirects=false", "-c", "fetch.fsckObjects=true",
         "-c", "core.fsmonitor=false", "-c", "submodule.recurse=false", *args,
     ]
-    return subprocess.run(argv, env={}, cwd="/", close_fds=True, stdin=subprocess.DEVNULL,
-                          stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, check=True, timeout=240
-                          ).stdout.decode("ascii").strip()
+    output = subprocess.run(argv, env={}, cwd="/", close_fds=True, stdin=subprocess.DEVNULL,
+                            stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, check=True,
+                            timeout=240).stdout.decode("ascii")
+    return output.removesuffix("\n") if args == _LINUX_PROBE else output.strip()
 
 
 def _validate(root):
@@ -100,6 +104,29 @@ def _validate(root):
 _FETCH = ("fetch", "--no-auto-maintenance", "--no-tags", "--no-recurse-submodules",
           "--no-write-fetch-head", URL, "refs/heads/main:refs/remotes/origin/main")
 _LINUX_FETCH = _FETCH[:-1] + (f"refs/heads/{LINUX_ONLY_BRANCH}:refs/remotes/origin/{LINUX_ONLY_BRANCH}",)
+_LINUX_PROBE = ("ls-remote", "--refs", "--exit-code", URL, "refs/heads/" + LINUX_ONLY_BRANCH)
+
+
+def _native_update_sha(state):
+    """Skip REST only for a clean, unchanged clone under the sync lock."""
+    root = state / "clone"
+    tip = None
+    if os.path.lexists(root):
+        _validate(root)
+        tip, _, ref = _git(root, *_LINUX_PROBE).partition("\t")
+        if not HEX40.fullmatch(tip) or ref != _LINUX_PROBE[-1]:
+            raise ValueError("unexpected public Git ref")
+        if (root / ".git/HEAD").read_bytes() == (tip + "\n").encode("ascii"):
+            remote = "refs/remotes/origin/" + LINUX_ONLY_BRANCH
+            if (_git(root, "rev-parse", "--verify", remote + "^{commit}") != tip
+                    or _git(root, "status", "--porcelain", "--untracked-files=all", "--ignored")):
+                raise ValueError("unclean native checkout")
+            return None
+    sha = branch_sha(read_public("/repos/Dimkox/Getzilla/git/ref/heads/" + LINUX_ONLY_BRANCH),
+                     base_ref=LINUX_ONLY_BRANCH)
+    if tip is not None and sha != tip:
+        raise ValueError("public branch changed during sync")
+    return sha
 
 
 def _update(root, base, *, base_ref="main"):
@@ -164,8 +191,9 @@ def main(*, native_handoffs=False):
             fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
             if native_handoffs:
                 stage = "main_changed"
-                sha = branch_sha(read_public("/repos/Dimkox/Getzilla/git/ref/heads/" + base_ref),
-                                 base_ref=base_ref)
+                sha = _native_update_sha(state)
+                if sha is None:
+                    return 0
             else:
                 stage = "release_mismatch"
                 release = Path(sys.prefix).resolve().parent

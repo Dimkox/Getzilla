@@ -26,7 +26,8 @@ stack is an owner step.
   old jobs and approvals by design.
 * Factory intake reads one row from `factory.m0_authority_observations` through
   `factory.m0_observation_valid`: exact `observed_at`, `check_name`,
-  `exact_head_sha`, `revoked_at IS NULL`, and `check_name =
+  `exact_head_sha`, case-sensitive `repository_id`, full `policy_digest`,
+  `revoked_at IS NULL`, and `check_name =
   'adaptive-trust-ci/verified@' || left(policy_digest, 12)`. The intake payload
   itself must be 0–300 seconds old at intake time (`contracts.py`
   `M0AuthorityV1`). The write path below makes the INSERT an explicit,
@@ -40,12 +41,14 @@ CI App (`app.id == TRUST_CI_GITHUB_APP_ID`), the deployed policy-epoch name,
 the exact head SHA, and `conclusion == "success"`, for the exact repository.
 `evidence_digest` stores the SHA-256 of that API response: the raw HTTP body
 for the CLI path, its canonical JSON for the worker path. Operator-supplied
-files never become evidence.
+files never become evidence. Both paths insert the admitted repository name
+and the full active policy digest. Rows written without those fields cannot
+qualify for intake. A retry leaves an existing row unchanged.
 
 Preferred path — automatic, no human step. When the owner configures
 `TRUST_CI_M0_DATABASE_URL` in the worker environment, the worker appends the
 observation right after it publishes a successful App-owned check run, using
-the completion response it just received from the GitHub API as the evidence.
+the single check run returned by GitHub's PATCH request as the evidence.
 Failures to record never invalidate an already published check; the worker
 prints `M0 observation not recorded: ...` and the operator can repair with the
 command below. This needs the owner to provision the INSERT-only role and the
