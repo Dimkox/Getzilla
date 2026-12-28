@@ -2458,3 +2458,6 @@
 2026-12-28T18:22:00Z intake 1 #1163 trusted_base_unavailable, pin 8cfbdbf6, no PG task GZDEV-258/14069
 2026-12-28T18:22:00Z sync 2 #1163 main_changed before intake, Git and API still 405a9f2b GZDEV-258/14073
 2026-12-28T18:22:00Z issue 0 #1299 DNS 15.013s exceeds 15s outer read bound, unchanged resolvers trial 200
+2026-12-28T18:25:40Z ops 0 #1299 one-run DNS wait for intake only, rollback verified GZDEV-258/14075
+2026-12-28T18:25:40Z intake 0 #1163 submitted=1 skipped=0 rejected=0, same pin, GZDEV-258/14077
+2026-12-28T18:25:40Z worker 0 #1163 run 43bede09-463d-40ed-9726-38ed72eebb8e leased, no replay
