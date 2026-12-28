@@ -2443,3 +2443,6 @@
 2026-12-28T17:28:59Z intake 0 #1297 submitted=1 skipped=0 rejected=0 GZDEV-258/14025
 2026-12-28T17:28:59Z worker 0 #1297 run 8b576119-da17-421d-8dd1-4cb24c183753 leased, no replay
 2026-12-28T17:28:59Z issue 0 #1296 Linux operator report and missing retry status, comment 8158486438
+2026-12-28T17:45:42Z refused 1297 #1297 response_http_504 after 543s, usage unavailable, quarantine retained
+2026-12-28T17:45:42Z check 0 #1297 release 405a9f2b unchanged, no branch or PR, GZDEV-258/14036
+2026-12-28T17:45:42Z test 0 #1296 59c8daee 57 tests, isolated PG17, FIT pass and four CLI approvals
