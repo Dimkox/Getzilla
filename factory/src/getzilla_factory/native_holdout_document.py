@@ -8,8 +8,10 @@ from dataclasses import dataclass, field
 from hashlib import sha256
 from pathlib import Path
 import stat
+import re
+from uuid import UUID
 
-from .contracts import ContractError, HEX40, HEX64, canonical_digest
+from .contracts import ContractError, HEX40, HEX64, TaskIntakeV1, canonical_digest
 from .execution_contracts import TaskPacketV1, WorkspaceResultV1
 from .models import Actor
 from .native_install import _read, _verify_directory
@@ -18,7 +20,8 @@ from .semantic_contracts import RequirementRefV1
 from .service import FactoryService
 from .store import PostgresFactoryStore, PostgresSemanticCoordinatorStore
 from .workspace import WorkspaceSnapshotV1
-from .workflow import NativeWorkflowBoundary
+from .workflow import (NativeWorkflowBoundary, WorkflowRejected, predecessor_workflow_inputs,
+                       root_workflow_continuation_key, root_workflow_publication_key)
 
 INVALID = 'native_holdout_document_invalid'
 
@@ -40,6 +43,23 @@ class NativeHoldoutDocument:
     risk_level: str
     diff_limit: int
     bindings: tuple[HoldoutBinding, ...] = field(repr=False)
+
+
+@dataclass(frozen=True)
+class NativeHoldoutNode:
+    node_key: str
+    risk_level: str
+    diff_limit: int
+    bindings: tuple[HoldoutBinding, ...] = field(repr=False)
+
+
+@dataclass(frozen=True)
+class NativeHoldoutPlan:
+    plan_digest: str
+    repository_id: str
+    product_root: str
+    graph_digest: str
+    nodes: tuple[NativeHoldoutNode, ...] = field(repr=False)
 
 
 @dataclass(frozen=True)
@@ -86,39 +106,197 @@ class NativeHoldoutObservation:
         })
 
 
+def _parse_bindings(value):
+    if (value['risk_level'] not in ('low', 'medium', 'high', 'critical')
+            or type(value['diff_limit']) is not int or not 1 <= value['diff_limit'] <= 1_000_000
+            or type(value['bindings']) is not list or not 1 <= len(value['bindings']) <= 16):
+        raise ValueError(INVALID)
+    bindings = []
+    for item in value['bindings']:
+        if (type(item) is not dict or set(item) != {'requirement', 'source_digest', 'probe'}
+                or not HEX64.fullmatch(item['source_digest']) or type(item['probe']) is not dict
+                or not {'name', 'module', 'function', 'arguments_json', 'expected_json'}
+                <= set(item['probe']) <= {'name', 'module', 'function', 'arguments_json', 'expected_json',
+                    'expected_arguments_json', 'utc_datetime_args', 'expected_value_error_sha256'}):
+            raise ValueError(INVALID)
+        bindings.append(HoldoutBinding(RequirementRefV1.from_dict(item['requirement']), item['source_digest'],
+                                       NativeBehaviorProbe(**item['probe'])))
+    keys = [binding.requirement.key for binding in bindings]
+    if keys != sorted(set(keys)):
+        raise ValueError(INVALID)
+    return tuple(bindings)
+
+
 def _parse_document(raw, digest):
     try:
         if (type(raw) is not bytes or not 1 <= len(raw) <= 65536 or type(digest) is not str
                 or not HEX64.fullmatch(digest) or sha256(raw).hexdigest() != digest):
             raise ValueError(INVALID)
         value = _strict_json(raw)
-        if (type(value) is not dict or set(value) != {'schema_version', 'repository_id', 'task_id', 'intent_digest',
-                'input_head_sha', 'risk_level', 'diff_limit', 'bindings'}
-                or type(value['schema_version']) is not int or value['schema_version'] != 1
-                or any(type(value[key]) is not str or not value[key] or len(value[key]) > 200
-                       for key in ('repository_id', 'task_id'))
-                or not HEX64.fullmatch(value['intent_digest']) or not HEX40.fullmatch(value['input_head_sha'])
-                or value['risk_level'] not in ('low', 'medium', 'high', 'critical')
-                or type(value['diff_limit']) is not int or not 1 <= value['diff_limit'] <= 1_000_000
-                or type(value['bindings']) is not list or not 1 <= len(value['bindings']) <= 16):
+        if (type(value) is not dict or type(value['schema_version']) is not int
+                or type(value['repository_id']) is not str or not 1 <= len(value['repository_id']) <= 200):
             raise ValueError(INVALID)
-        bindings = []
-        for item in value['bindings']:
-            if (type(item) is not dict or set(item) != {'requirement', 'source_digest', 'probe'}
-                    or not HEX64.fullmatch(item['source_digest']) or type(item['probe']) is not dict
-                    or not {'name', 'module', 'function', 'arguments_json', 'expected_json'}
-                    <= set(item['probe']) <= {'name', 'module', 'function', 'arguments_json', 'expected_json',
-                        'expected_arguments_json', 'utc_datetime_args', 'expected_value_error_sha256'}):
+        if value['schema_version'] == 2:
+            if (set(value) != {'schema_version','repository_id','product_root','graph_digest','nodes'}
+                    or type(value['product_root']) is not str or str(UUID(value['product_root'])) != value['product_root']
+                    or not HEX64.fullmatch(value['graph_digest'])
+                    or type(value['nodes']) is not list or len(value['nodes']) != 2):
                 raise ValueError(INVALID)
-            bindings.append(HoldoutBinding(RequirementRefV1.from_dict(item['requirement']), item['source_digest'],
-                                           NativeBehaviorProbe(**item['probe'])))
-        keys = [binding.requirement.key for binding in bindings]
-        if keys != sorted(set(keys)):
+            nodes = []
+            for node in value['nodes']:
+                if (type(node) is not dict or set(node) != {'node_key','risk_level','diff_limit','bindings'}
+                        or not re.fullmatch(r'[A-Za-z0-9._:-]{1,128}',node['node_key'])):
+                    raise ValueError(INVALID)
+                nodes.append(NativeHoldoutNode(node['node_key'],node['risk_level'],node['diff_limit'],_parse_bindings(node)))
+            if nodes[0].node_key == nodes[1].node_key:
+                raise ValueError(INVALID)
+            return NativeHoldoutPlan(digest,value['repository_id'],value['product_root'],value['graph_digest'],tuple(nodes))
+        if (set(value) != {'schema_version', 'repository_id', 'task_id', 'intent_digest',
+                'input_head_sha', 'risk_level', 'diff_limit', 'bindings'} or value['schema_version'] != 1
+                or type(value['task_id']) is not str or not 1 <= len(value['task_id']) <= 200
+                or not HEX64.fullmatch(value['intent_digest']) or not HEX40.fullmatch(value['input_head_sha'])):
             raise ValueError(INVALID)
         return NativeHoldoutDocument(digest, value['repository_id'], value['task_id'], value['intent_digest'],
-            value['input_head_sha'], value['risk_level'], value['diff_limit'], tuple(bindings))
+            value['input_head_sha'], value['risk_level'], value['diff_limit'], _parse_bindings(value))
     except (ValueError, KeyError, TypeError, RecursionError, UnicodeError) as exc:
         raise ContractError(INVALID) from exc
+
+
+def _bound_document(plan,node,task_id,intent_digest,head):
+    if (type(task_id) is not str or not 1 <= len(task_id) <= 200
+            or type(intent_digest) is not str or not HEX64.fullmatch(intent_digest)
+            or type(head) is not str or not HEX40.fullmatch(head)):
+        raise ContractError('native_holdout_plan_binding')
+    digest = canonical_digest({'contract':'factory.native.holdout-document/v2', 'plan_digest':plan.plan_digest,
+        'node_key':node.node_key,'task_id':task_id,'intent_digest':intent_digest,'input_head_sha':head})
+    return NativeHoldoutDocument(digest,plan.repository_id,task_id,intent_digest,head,node.risk_level,
+                                 node.diff_limit,node.bindings)
+
+
+def _validate_plan_nodes(plan,nodes,requirements):
+    from .acceptance import requirement_ref
+
+    first,second = (item.node_key for item in plan.nodes)
+    if (set(nodes) != {first,second} or nodes[first]['depends_on'] or nodes[second]['depends_on'] != [first]):
+        raise ContractError('native_holdout_plan_graph')
+    for node in plan.nodes:
+        # Same exact source scope as workflow_semantic_requirements. Verify
+        # both nodes before selecting either, not just individual AC names.
+        keys = set(nodes[node.node_key]['covers']) | {key for key in requirements if key.startswith(('INV-','FORBID-'))}
+        records = {RequirementRefV1.from_dict(requirement_ref(key)).key:requirements[key] for key in keys}
+        _match_source_bindings(node.bindings,records)
+
+
+def _document_for_snapshot(plan,snapshot,nodes):
+    try:
+        if (snapshot['graph_digest'] != plan.graph_digest or snapshot['permission'] != 'allow'
+                or snapshot['source_current'] is not True or snapshot['convergence'] != 'pass'):
+            raise ContractError('native_holdout_plan_graph')
+        context = snapshot['context']
+        _validate_plan_nodes(plan,nodes,context['requirements'])
+        first,second = plan.nodes
+        if (set(snapshot['bindings']) != {first.node_key,second.node_key}
+                or len(set(snapshot['bindings'].values())) != 2):
+            raise ContractError('native_holdout_plan_binding')
+        integration = context.get('observed_integration')
+        node = first
+        if integration is not None:
+            if (integration['merged_node'] != first.node_key or integration['current_head_sha'] != context['head_sha']
+                    or not HEX64.fullmatch(integration['operation_key'])
+                    or snapshot['accepted'][first.node_key]['historical_integration'] != integration['operation_key']):
+                raise ContractError('native_holdout_plan_integration')
+            node = second
+        if context['base_sha'][node.node_key] != context['head_sha']:
+            raise ContractError('native_holdout_plan_binding')
+        return _bound_document(plan,node,snapshot['bindings'][node.node_key],
+                               context['intent_digests'][node.node_key],context['head_sha'])
+    except (KeyError,TypeError,ValueError,AttributeError) as exc:
+        raise ContractError('native_holdout_plan_binding') from exc
+
+
+def _closed_recovery_document(plan,boundary,cursor,actor):
+    """Recover only original first-node identity after a lost continuation cut.
+
+    This is not a current source qualification. The tick may only read its
+    existing exact verification receipt and independently observed closed merge.
+    """
+    cursor.execute("SELECT 1 FROM factory.command_results WHERE idempotency_key=%s AND action='workflow.continue/v1'",
+                   (root_workflow_continuation_key(plan.product_root),))
+    if cursor.fetchone() is not None:
+        raise ContractError('native_holdout_plan_snapshot_unavailable')
+    cursor.execute("SELECT result FROM factory.command_results WHERE idempotency_key=%s AND action='workflow.publish/v1'",
+                   (root_workflow_publication_key(plan.product_root),))
+    row=cursor.fetchone()
+    publication=row[0] if row else None
+    first,second=plan.nodes
+    if (type(publication) is not dict or set(publication)!={'root_task_id','nodes','graph_digest','authority_digest'}
+            or publication['root_task_id']!=plan.product_root or publication['graph_digest']!=plan.graph_digest
+            or type(publication['nodes']) is not dict or set(publication['nodes'])!={first.node_key,second.node_key}
+            or len(set(publication['nodes'].values()))!=2):
+        raise ContractError('native_holdout_plan_snapshot_unavailable')
+    task_id=publication['nodes'][first.node_key]
+    cursor.execute('''SELECT i.body,t.created_at FROM factory.tasks t JOIN factory.accepted_intents i ON i.intent_id=t.intent_id
+        WHERE t.task_id=%s AND t.repository_id=%s AND t.source_type='api' AND t.state='ready_for_human'
+          AND t.generation=(SELECT max(n.generation) FROM factory.tasks n WHERE n.repository_id=t.repository_id
+            AND n.source_type=t.source_type AND n.source_id=t.source_id) FOR SHARE OF t''',(task_id,plan.repository_id))
+    row=cursor.fetchone()
+    if not row:
+        raise ContractError('native_holdout_plan_snapshot_unavailable')
+    body,admitted_at=row
+    data={key:value for key,value in body.items() if key not in ('intent_digest','idempotency_key')}
+    data['m0_authority']={key:value for key,value in body['m0_authority'].items() if value is not None}
+    intake=TaskIntakeV1.from_dict(data,now=admitted_at)
+    current=boundary._native_inputs()
+    if (current['graph']['graph_digest']!=plan.graph_digest or current['head']==intake.exact_base_sha
+            or current['route']['session_id']!=boundary.native_port.owner()):
+        raise ContractError('native_holdout_plan_snapshot_unavailable')
+    previous=predecessor_workflow_inputs(current,intake.exact_base_sha)
+    root=boundary.admitted_root(cursor,previous,actor=actor,live=False,verify=False)
+    keys={node['task_id']:node['key'] for node in current['graph']['tasks']}
+    nodes={node['key']:dict(node,depends_on=[keys[item] for item in node['depends_on']]) for node in current['graph']['tasks']}
+    requirements={item['id']:item for group in ('acceptance_criteria','invariants','forbidden_outcomes')
+                  for item in current['native'].get(group,[])}
+    _validate_plan_nodes(plan,nodes,requirements)
+    if (previous['authority_digest']!=publication['authority_digest'] or root.exact_base_sha!=intake.exact_base_sha
+            or intake.intent_digest!=body['intent_digest'] or intake.repository_id!=plan.repository_id
+            or intake.source_type!='api' or intake.source_id!=boundary.source_id(root.change_id,first.node_key,plan.product_root)
+            or intake.source_digest!=boundary.intent_source_digest(plan.graph_digest,previous['authority_digest'],first.node_key)
+            or intake.route_id!=root.route_id or intake.change_id!=root.change_id
+            or intake.spec_digest!=root.spec_digest or intake.spec_digest!=previous['authority']['spec_digest']
+            or intake.policy_digest!=root.policy_digest or intake.governance.exact_head_sha!=intake.exact_base_sha
+            or set(intake.acceptance_ids)!={key for key in nodes[first.node_key]['covers'] if key.startswith('AC-')}):
+        raise ContractError('native_holdout_plan_snapshot_unavailable')
+    return _bound_document(plan,first,task_id,intake.intent_digest,intake.exact_base_sha)
+
+
+def resolve_native_holdout(service,document,*,actor,allow_closed_recovery=False):
+    if type(document) is not NativeHoldoutPlan:
+        return document,False
+    plan=document
+    boundary=service.store.workflow_boundary
+    if (type(service) is not FactoryService or type(service.store) is not PostgresFactoryStore
+            or type(service.semantic_store) is not PostgresSemanticCoordinatorStore
+            or type(boundary) is not NativeWorkflowBoundary or boundary.repository_id!=plan.repository_id
+            or boundary.product_root!=plan.product_root or type(actor) is not Actor or actor.kind!='operator'
+            or actor.repositories!=frozenset({plan.repository_id}) or not {'task:read','semantic:publish'}<=actor.scopes):
+        raise ContractError('native_holdout_plan_authority')
+    try:
+        with boundary.locked(),service.store._transaction() as cursor:
+            try:
+                snapshot,nodes=boundary._snapshot(cursor)
+            except WorkflowRejected:
+                if not allow_closed_recovery:
+                    raise
+                return _closed_recovery_document(plan,boundary,cursor,actor),True
+            if snapshot['owner']!=boundary.native_port.owner():
+                raise ContractError('native_holdout_plan_authority')
+            resolved=_document_for_snapshot(plan,snapshot,nodes)
+            if (snapshot['context'].get('observed_integration') is not None
+                    and not boundary._satisfied_dependency(snapshot,plan.nodes[0].node_key)):
+                raise ContractError('native_holdout_plan_integration')
+            return resolved,False
+    except (WorkflowRejected,KeyError,TypeError,AttributeError,ValueError) as exc:
+        raise ContractError('native_holdout_plan_snapshot_unavailable') from exc
 
 
 def read_pinned_native_holdout(path, digest, *, enabled=False):
@@ -139,11 +317,16 @@ def read_pinned_native_holdout(path, digest, *, enabled=False):
 
 def match_original_source_records(document, records):
     """Compare supplied records only; caller still needs an authoritative source read."""
-    if (type(document) is not NativeHoldoutDocument or type(records) is not dict
-            or set(records) != {binding.requirement.key for binding in document.bindings}):
+    if type(document) is not NativeHoldoutDocument:
+        raise ContractError('native_holdout_source_mismatch')
+    _match_source_bindings(document.bindings,records)
+
+
+def _match_source_bindings(bindings,records):
+    if type(records) is not dict or set(records) != {binding.requirement.key for binding in bindings}:
         raise ContractError('native_holdout_source_mismatch')
     try:
-        for binding in document.bindings:
+        for binding in bindings:
             record = records[binding.requirement.key]
             if (type(record) is not dict or record.get('id') != binding.requirement.requirement_id
                     or type(record.get('statement')) is not str or not record['statement'].strip()
@@ -164,7 +347,8 @@ def read_native_holdout_source(service, result, path, digest, *, actor, enabled=
 
 
 def _read_native_holdout(service, result, path, digest, *, actor, enabled, source):
-    document = read_pinned_native_holdout(path, digest, enabled=enabled)
+    pinned = read_pinned_native_holdout(path, digest, enabled=enabled)
+    document,_ = resolve_native_holdout(service,pinned,actor=actor)
     if (type(service) is not FactoryService or type(service.store) is not PostgresFactoryStore
             or type(service.semantic_store) is not PostgresSemanticCoordinatorStore
             or type(actor) is not Actor or actor.kind != 'operator'
@@ -187,7 +371,7 @@ def _read_native_holdout(service, result, path, digest, *, actor, enabled, sourc
             or snapshot.input_head_sha != document.input_head_sha
             or packet.authority.exact_head_sha != document.input_head_sha
             or snapshot.result_head_sha != result.exact_head_sha
-            or packet.authority.prompt_template_digest == document.document_digest):
+            or packet.authority.prompt_template_digest in (document.document_digest,digest)):
         raise ContractError('native_holdout_identity_mismatch')
     if source:
         match_original_source_records(document, records)

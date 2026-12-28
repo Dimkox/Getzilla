@@ -286,16 +286,20 @@ def verify_or_reuse_pinned(service, result, path, digest, scratch, *, verifier, 
 
 
 def tick_native_candidate(service, controller, holdout_path, holdout_digest, scratch, *, verifier,
-                          validator_actor, adjudicator_actor, actor):
-    """One host tick for the independently pinned task, not a second scheduler."""
+                          validator_actor, adjudicator_actor, actor, holdout_version=None):
+    """One host tick for an independently pinned task or two-node plan, not a second scheduler."""
     from dataclasses import asdict
     from .models import TaskStatus
-    from .native_holdout_document import read_pinned_native_holdout
+    from .native_holdout_document import NativeHoldoutPlan, read_pinned_native_holdout, resolve_native_holdout
     from .contracts import HEX64
 
-    document = read_pinned_native_holdout(holdout_path, holdout_digest, enabled=True)
+    pinned = read_pinned_native_holdout(holdout_path, holdout_digest, enabled=True)
+    if holdout_version is not None and (holdout_version != (2 if type(pinned) is NativeHoldoutPlan else 1)):
+        raise DeliveryError('native_delivery_holdout_version')
+    document,closed_recovery = resolve_native_holdout(service,pinned,actor=actor,allow_closed_recovery=True)
     task = service.get_task(document.task_id, actor=actor)
-    if task.repository_id != document.repository_id:
+    if (task.repository_id != document.repository_id
+            or (type(pinned) is NativeHoldoutPlan and task.intent_digest != document.intent_digest)):
         raise DeliveryError('native_delivery_task_binding')
     if task.status != TaskStatus.READY_FOR_HUMAN:
         return {'state': 'waiting_result', 'task_id': document.task_id}
@@ -325,6 +329,10 @@ def tick_native_candidate(service, controller, holdout_path, holdout_digest, scr
                 if observed is not None:
                     return {'task_id':document.task_id,'workspace_result_digest':result.workspace_result_digest,
                             'subject_digest':pinned.subject_digest,**asdict(observed)}
+    if closed_recovery:
+        # A stale native snapshot may reconcile a previously proven exact
+        # closed merge; it must not start new probes, publish or advance PRs.
+        return {'state':'continuation_waiting_reconciliation','task_id':document.task_id}
     verdict = verify_or_reuse_pinned(service, result, holdout_path, holdout_digest, scratch, verifier=verifier,
         validator_actor=validator_actor, adjudicator_actor=adjudicator_actor, actor=actor)
     if verdict.decision != 'pass':

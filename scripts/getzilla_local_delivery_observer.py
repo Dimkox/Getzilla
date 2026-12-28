@@ -146,8 +146,12 @@ def auto_arm(root, publisher, issue, base, automerge_state, api, manifest_identi
     title = f"Factory #{issue} task {meta['task_id']} run {run} base {base} model {meta['model']}"
     body = title + f"\n\nReview the changes for #{issue} at {head}."
     if (pull['head']['ref'] != candidate_branch(meta, BRANCH) or pull['base']['sha'] != base
-            or pull.get('title') != title or pull.get('body') != body):
+            or pull.get('title') != title):
         raise ObserverError('publisher_pull_mismatch')
+    if pull.get('body') != body:
+        from scripts.gz_publish import verified_trail_link
+        if not verified_trail_link(api, pull, body, base):
+            raise ObserverError('publisher_pull_mismatch')
     selected = {'number': number, 'head': head, 'base': base, 'issue': issue, 'run_id': run}
     if pull.get('state') == 'open' and pull.get('merged') is False and pull.get('draft') is False:
         if _tip(api) != base:

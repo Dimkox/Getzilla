@@ -153,6 +153,44 @@ def _copy_seed_objects(source, destination):
                 shutil.copyfile(current / name, target / name)
 
 
+_ENTIRE_LINK = re.compile(
+    r"<!-- entire-trail-link-start -->\n"
+    r"https://entire\.com/gh/dimkox/Getzilla/-/trails/[1-9][0-9]{0,18}/changes/[1-9][0-9]{0,18}\n"
+    r"<!-- entire-trail-link-end -->\n\n"
+)
+
+
+def verified_trail_link(read, pull, expected_body, base):
+    """Confirm a single Entire edit on the same Linux packet. A link grants no approval."""
+    body = pull.get("body")
+    if (pull["base"]["ref"] != api.LINUX_ONLY_BRANCH or pull["base"].get("sha") != base
+            or not isinstance(body, str) or not body.endswith(expected_body)
+            or not _ENTIRE_LINK.fullmatch(body[:-len(expected_body)])):
+        return False
+    query = """
+        query($number: Int!) {
+          repository(owner: "Dimkox", name: "Getzilla") {
+            pullRequest(number: $number) {
+              number headRefName headRefOid baseRefName baseRefOid title body
+              editor { __typename login ... on Bot { id } }
+            }
+          }
+        }
+    """
+    reply = read("graphql", "POST", {"query": query, "variables": {"number": pull["number"]}})
+    if not isinstance(reply, dict) or "errors" in reply:
+        return False
+    try:
+        node = reply["data"]["repository"]["pullRequest"]
+    except (KeyError, TypeError):
+        return False
+    return node == {
+        "number": pull["number"], "headRefName": pull["head"]["ref"], "headRefOid": pull["head"]["sha"],
+        "baseRefName": api.LINUX_ONLY_BRANCH, "baseRefOid": base, "title": pull["title"], "body": body,
+        "editor": {"__typename": "Bot", "login": "entire", "id": "BOT_kgDODyP5Tg"},
+    }
+
+
 class Operator:
     """Never update a ref. The GitHub create-ref API also rejects a concurrent creator."""
 
@@ -250,7 +288,8 @@ class Operator:
         require(pr["number"] == number and pr["state"] == "open" and pr["base"]["ref"] == self.base_ref
                 and (self.base_ref == "main" or pr["base"].get("sha") == manifest["base"])
                 and pr["head"]["repo"]["full_name"] == REPOSITORY and pr["head"]["ref"] == branch
-                and pr["head"]["sha"] == manifest["head"] and pr["title"] == title and pr["body"] == body,
+                and pr["head"]["sha"] == manifest["head"] and pr["title"] == title
+                and (pr["body"] == body or verified_trail_link(api.gh_api, pr, body, manifest["base"])),
                 "pull request changed")
 
     def completed_pr(self, number, manifest):
@@ -262,7 +301,8 @@ class Operator:
                 and pr.get("merged") is True and isinstance(pr.get("merged_at"), str) and pr["merged_at"]
                 and pr["base"]["ref"] == self.base_ref and pr["base"]["repo"]["full_name"] == REPOSITORY
                 and pr["head"]["repo"]["full_name"] == REPOSITORY and pr["head"]["ref"] == branch
-                and pr["head"]["sha"] == manifest["head"] and pr["title"] == title and pr["body"] == body,
+                and pr["head"]["sha"] == manifest["head"] and pr["title"] == title
+                and (pr["body"] == body or verified_trail_link(api.gh_api, pr, body, manifest["base"])),
                 "previous mission not terminal")
         merge = pr.get("merge_commit_sha")
         require(isinstance(merge, str) and re.fullmatch(r"[a-f0-9]{40}", merge),
@@ -699,9 +739,11 @@ def main():
         configure_native_workflow_port(NativeWorkflowPort)
         from getzilla_factory.native_delivery_controller import BoundedGitHubRunner
         from getzilla_factory.native_delivery_host import main as native_main
+        from scripts.getzilla_native_release_host import compose_native_release
         return native_main(authority_port=NativeDeliveryAuthority(BoundedGitHubRunner()),
-                           review_transport=NativeReviewTransport(), owner_gate_transport=NativeOwnerGateTransport())
-    if native != "false":
+                           review_transport=NativeReviewTransport(), owner_gate_transport=NativeOwnerGateTransport(),
+                           release_factory=compose_native_release)
+    if native != "false" or "FACTORY_NATIVE_PACKET_SELECTOR" in os.environ:
         print("Factory publication failed invalid native profile", file=sys.stderr)
         return 1
     try:

@@ -3,6 +3,50 @@ import unittest
 
 
 class ExistingPublisherTests(unittest.TestCase):
+    def test_native_override_without_mode_cannot_fall_back_to_packet_publication(self):
+        import os
+        from unittest.mock import patch
+        from scripts import gz_publish
+        with (patch.dict(os.environ, {'FACTORY_NATIVE_PACKET_SELECTOR': 'off'}, clear=True),
+              patch.object(gz_publish, 'publish') as publish,
+              patch.object(gz_publish, 'Operator') as operator):
+            self.assertEqual(gz_publish.main(), 1)
+            publish.assert_not_called()
+            operator.assert_not_called()
+
+    def test_native_schedule_keeps_the_packet_timer_and_bounds_idle_m0_latency(self):
+        from pathlib import Path
+        units = Path(__file__).resolve().parents[1] / 'factory/runtime'
+        service = (units / 'gz-publish-native.service.conf.in').read_text()
+        self.assertIn('EnvironmentFile=/etc/systemd/system/getzilla-packet.conf\n',
+                      (units / 'gz-publish.service.in').read_text())
+        self.assertNotIn('EnvironmentFile=', service)
+        self.assertNotIn('UnsetEnvironment=', service)
+        for value in ('FACTORY_NATIVE_DELIVERY_ENABLED=true', 'FACTORY_NATIVE_PACKET_SELECTOR=off',
+                      'GZ_AUTOMERGE_BASE_REF=l5/linux-only-20261225'):
+            self.assertIn(f'Environment={value}\n', service)
+        for value in ('FACTORY_NATIVE_DELIVERY_ENABLED=true', 'FACTORY_NATIVE_PACKET_SELECTOR=off',
+                      'FACTORY_PACKET_BASE_REF=main', 'GZ_AUTOMERGE_BASE_REF=l5/linux-only-20261225'):
+            key, expected = value.split('=')
+            self.assertIn('ExecStartPre=/usr/bin/test "${' + key + '}" = ' + expected + '\n', service)
+        timer = (units / 'gz-publish-native.timer.conf.in').read_text()
+        triggers = [line for line in timer.splitlines() if line.startswith('On')]
+        self.assertEqual(triggers[:3], ['OnActiveSec=', 'OnUnitInactiveSec=', 'OnActiveSec=1s'])
+        self.assertEqual(len(triggers), 4)
+        self.assertTrue(triggers[-1].startswith('OnUnitInactiveSec='))
+        self.assertIn('OnUnitInactiveSec=10min\n', (units / 'gz-publish.timer.in').read_text())
+        sync = (units / 'getzilla-native-handoff-sync.timer.in').read_text()
+
+        def seconds(text, name):
+            value = [line.split('=', 1)[1] for line in text.splitlines() if line.startswith(name + '=')][-1]
+            self.assertRegex(value, r'^[1-9][0-9]*s$')
+            return int(value[:-1])
+
+        idle = sum(seconds(unit, field) for unit in (timer, sync) for field in ('OnUnitInactiveSec', 'AccuracySec'))
+        self.assertLess(idle, 300)
+        # Each operator tick can read the public branch before and after the local handoff.
+        self.assertLess(2 * (1 + 3600 // seconds(timer, 'OnUnitInactiveSec')), 60)
+
     def test_existing_publisher_only_switches_on_explicit_native_mode(self):
         from unittest.mock import patch
         import os
@@ -214,7 +258,7 @@ with patch('getzilla_factory.native_delivery_host.main',side_effect=native):
         commit={'sha':sha,'tree':{'sha':tree},'parents':[{'sha':value.base_sha},{'sha':value.head_sha}]}
         with TemporaryDirectory() as folder:
             state=Path(folder)/'automerge.json'
-            state.with_name(state.name+'.merge.lock').touch()
+            state.with_name(state.name+'.merge.lock').touch(mode=0o600)
             state.write_text(json.dumps({}))
             state.chmod(0o600)
             with patch.object(gz_publish.api,'STATE_FILE',state), \
@@ -245,7 +289,7 @@ with patch('getzilla_factory.native_delivery_host.main',side_effect=native):
             'base':{'ref':value.base_ref,'sha':value.base_sha,'repo':{'full_name':value.repository_id}}}
         with TemporaryDirectory() as folder:
             state=Path(folder)/'automerge.json'
-            state.with_name(state.name+'.merge.lock').touch()
+            state.with_name(state.name+'.merge.lock').touch(mode=0o600)
             state.write_text(json.dumps({'__merge_attempt__:42':{'sha':value.head_sha}}))
             state.chmod(0o600)
             with patch.dict(os.environ,{gz_publish.api.BASE_REF_ENV:value.base_ref}), \

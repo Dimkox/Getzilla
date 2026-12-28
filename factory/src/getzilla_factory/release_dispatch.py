@@ -7,6 +7,7 @@ it can reserve work. An existing reservation always prevents redispatch.
 """
 
 from dataclasses import asdict, dataclass
+from hashlib import sha256
 import re
 
 from .contracts import HEX40, HEX64, canonical_digest
@@ -15,7 +16,7 @@ from .models import Actor
 
 _REPOSITORY = "Dimkox/Getzilla"
 _VERSION = re.compile(r"[0-9]+\.[0-9]+\.[0-9]+")
-_STAGES = ("tag", "release", "observed")
+_STAGES = ("tag", "release", "observed", "asset_verified")
 
 
 class ReleaseDispatchError(ValueError):
@@ -120,6 +121,10 @@ class ReleaseDispatchJournal:
         replay, prior, _ = self._replay(cursor, intent, stage)
         if not replay:
             raise ReleaseDispatchError(f"{stage}_reservation_missing")
+        return self._checked_reservation(prior,intent,stage)
+
+    @staticmethod
+    def _checked_reservation(prior,intent,stage):
         fields = {"state", "request"} | ({"tag_object"} if stage == "release" else set())
         if (type(prior) is not dict or set(prior) != fields or prior["state"] != "reserved"
                 or prior["request"] != intent.request()
@@ -127,6 +132,18 @@ class ReleaseDispatchJournal:
                                             or not HEX40.fullmatch(prior["tag_object"])))):
             raise ReleaseDispatchError("release_reservation_invalid")
         return prior
+
+    def reservation_state(self,intent,stage):
+        """Read exact ledger identity before preflight; never reserve or authorize a write."""
+        self._require_intent(intent)
+        if stage not in ("tag","release"):
+            raise ReleaseDispatchError("release_stage_invalid")
+        with self.store._transaction() as cursor:
+            replay,prior,_=self._replay(cursor,intent,stage)
+            if not replay:
+                return "absent"
+            self._checked_reservation(prior,intent,stage)
+            return "unknown"
 
     def reserve(self, intent, stage):
         """Return reserved once; all matching retries are unknown, never dispatch."""
@@ -137,9 +154,10 @@ class ReleaseDispatchJournal:
         with self.store._transaction() as cursor:
             if stage == "release":
                 self._require_reservation(cursor, intent, "tag")
-            replay, _, digest = self._replay(
+            replay, prior, digest = self._replay(
                 cursor, intent, stage, authorize=lambda: self._authorize(intent, stage))
             if replay:
+                self._checked_reservation(prior,intent,stage)
                 return "unknown"
             result = dict(state="reserved", request=intent.request())
             if stage == "release":
@@ -154,26 +172,82 @@ class ReleaseDispatchJournal:
             self._record(cursor, intent, stage, digest, result)
         return "reserved"
 
+    def _checked_observation(self, intent, prior):
+        observed = self.observe_release(intent) if self.observe_release is not None else None
+        if observed is None:
+            return None
+        facts = intent.request()
+        expected = {key: value for key, value in facts.items() if key != "version"}
+        expected.update(tag_object=prior["tag_object"],
+                        url=f"https://github.com/{_REPOSITORY}/releases/tag/{intent.tag}")
+        if (type(observed) is not dict or set(observed) != set(expected) | {"release_id", "asset_id"}
+                or any(type(observed[key]) is not type(value) or observed[key] != value
+                       for key, value in expected.items())
+                or any(type(observed[key]) is not int or not 0 < observed[key] < 2**63
+                       for key in ("release_id", "asset_id"))):
+            raise ReleaseDispatchError("release_readback_invalid")
+        return observed
+
+    def _record_observed(self,cursor,intent,observed):
+        request=dict(request=intent.request(),observation=observed)
+        replay,_,digest=self._replay(cursor,intent,"observed",request=request)
+        if not replay:
+            self._record(cursor,intent,"observed",digest,dict(state="observed",observation=observed))
+
     def complete(self, intent):
-        """Record a final exact observation, never infer success from reservation."""
+        """Record exact metadata observation (legacy readback, not verified bytes)."""
         self._require_intent(intent)
         with self.store._transaction() as cursor:
-            prior = self._require_reservation(cursor, intent, "release")
-            observed = self.observe_release(intent) if self.observe_release is not None else None
+            prior=self._require_reservation(cursor,intent,"release")
+            observed=self._checked_observation(intent,prior)
             if observed is None:
                 return "unknown"
-            facts = intent.request()
-            expected = {key: value for key, value in facts.items() if key != "version"}
-            expected.update(tag_object=prior["tag_object"],
-                            url=f"https://github.com/{_REPOSITORY}/releases/tag/{intent.tag}")
-            if (type(observed) is not dict or set(observed) != set(expected) | {"release_id", "asset_id"}
-                    or any(type(observed[key]) is not type(value) or observed[key] != value
-                           for key, value in expected.items())
-                    or any(type(observed[key]) is not int or not 0 < observed[key] < 2**63
-                           for key in ("release_id", "asset_id"))):
-                raise ReleaseDispatchError("release_readback_invalid")
-            request = dict(request=facts, observation=observed)
-            replay, _, digest = self._replay(cursor, intent, "observed", request=request)
-            if not replay:
-                self._record(cursor, intent, "observed", digest, dict(state="observed", observation=observed))
+            self._record_observed(cursor,intent,observed)
         return "observed"
+
+    def complete_bytes(self,intent,reader):
+        """Qualify bytes and exact provider IDs before any final journal write."""
+        self._require_intent(intent)
+        if not callable(reader):
+            raise ReleaseDispatchError("release_asset_observer_required")
+        with self.store._transaction() as cursor:
+            prior=self._require_reservation(cursor,intent,"release")
+            observed=self._checked_observation(intent,prior)
+            if observed is None:
+                return "unknown",None
+            # A release and asset identity is immutable for this receipt; the
+            # independent downloader must read that exact observation, not a
+            # new same-name asset encountered after the metadata check.
+            raw=reader(intent,dict(observed))
+            if raw is None:
+                return "unknown",None
+            if type(raw) is not bytes or len(raw)!=intent.artifact_size or sha256(raw).hexdigest()!=intent.artifact_sha256:
+                raise ReleaseDispatchError("release_asset_bytes_mismatch")
+            if self._checked_observation(intent,prior)!=observed:
+                raise ReleaseDispatchError("release_asset_observation_changed")
+            self._record_observed(cursor,intent,observed)
+            proof=dict(state="asset_verified",observation=observed,bytes_sha256=intent.artifact_sha256,
+                       bytes_size=intent.artifact_size)
+            request=dict(request=intent.request(),proof=proof)
+            replay,previous,digest=self._replay(cursor,intent,"asset_verified",request=request)
+            if replay and previous!=proof:
+                raise ReleaseDispatchError("release_asset_receipt_conflict")
+            if not replay:
+                self._record(cursor,intent,"asset_verified",digest,proof)
+        return "observed",raw
+
+    def verified_observation(self,intent):
+        """Independently re-read the exact same byte-qualified provider identity."""
+        self._require_intent(intent)
+        with self.store._transaction() as cursor:
+            prior=self._require_reservation(cursor,intent,"release")
+            observed=self._checked_observation(intent,prior)
+            if observed is None:
+                raise ReleaseDispatchError("release_readback_unavailable")
+            proof=dict(state="asset_verified",observation=observed,bytes_sha256=intent.artifact_sha256,
+                       bytes_size=intent.artifact_size)
+            request=dict(request=intent.request(),proof=proof)
+            replay,previous,_=self._replay(cursor,intent,"asset_verified",request=request)
+            if not replay or previous!=proof:
+                raise ReleaseDispatchError("release_asset_receipt_unavailable")
+            return observed

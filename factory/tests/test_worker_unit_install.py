@@ -5,11 +5,97 @@ import subprocess
 import sys
 import tempfile
 import unittest
+import venv
 from pathlib import Path
 
 
 @unittest.skipUnless(sys.platform == "linux", "the release toolkit uses Linux systemd")
 class WorkerUnitInstallTests(unittest.TestCase):
+    def release_fixture(self, *, native):
+        source = self.root / "source"
+        (source / "factory").mkdir(parents=True)
+        (source / "factory/pyproject.toml").touch()
+        if native:
+            (source / "scripts").mkdir()
+            (source / "scripts/getzilla_native_release_host.py").touch()
+            package = source / "delivery/getzilla_delivery"
+            package.mkdir(parents=True)
+            (package / "application_target.py").write_text("ApplicationRelease = ApplicationTarget = object\n")
+            (package / "application_recovery.py").write_text("SQLiteApplicationGuard = object\n")
+        subprocess.run(["git", "init", "-q"], cwd=source, check=True)
+        subprocess.run(["git", "add", "."], cwd=source, check=True)
+        subprocess.run(["git", "-c", "user.name=Test", "-c", "user.email=test@example.invalid",
+                        "commit", "-qm", "release"], cwd=source, check=True)
+        sha = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=source, text=True).strip()
+        target = self.root / "releases" / sha
+        environment = target / "venv"
+        venv.create(environment, with_pip=False)
+        # Exercise the actual isolated interpreter. Fake pip installs only the checkout
+        # directories requested by the release stage and never contacts a package index.
+        site = next((environment / "lib").glob("python*/site-packages"))
+        (site / "pip.py").write_text(
+            "from pathlib import Path\nimport shutil, sys\n"
+            "if sys.argv[1] == 'install':\n"
+            "    repo = Path(sys.prefix).parent / 'repository'\n"
+            "    if str(repo / 'factory') in sys.argv:\n"
+            "        cli = Path(sys.prefix) / 'bin/getzilla-factory'\n"
+            "        cli.touch()\n        cli.chmod(0o755)\n"
+            "    if str(repo / 'delivery') in sys.argv and not (repo.parent / 'partial').exists():\n"
+            "        shutil.copytree(repo / 'delivery/getzilla_delivery', Path(__file__).parent / 'getzilla_delivery')\n"
+            "elif sys.argv[1] == 'list':\n    print('getzilla-factory 0.1.0')\n"
+            "elif sys.argv[1] != 'check':\n    sys.exit(2)\n"
+        )
+        creator = self.root / "python3"
+        creator.write_text('#!/bin/sh\ntest "$1 $2" = "-m venv" && test -x "$3/bin/python"\n')
+        creator.chmod(0o700)
+        (self.root / "gf_bootstrap.py").touch()
+        (self.root / "constraints").touch()
+        current = self.root / "current"
+        previous = self.root / "releases" / self.sha
+        current.symlink_to(previous)
+
+        def release():
+            return subprocess.run(
+                ["bash", str(self.script), "release", sha], cwd=self.root, capture_output=True,
+                env={"PATH": f"{self.root}:/usr/bin:/bin", "GF_SOURCE": str(source),
+                     "GF_CONSTRAINTS": str(self.root / "constraints"), "PIP_NO_INDEX": "1"}, timeout=15,
+            )
+
+        return release, target, site, current, previous
+
+    def test_legacy_release_does_not_require_the_native_host_packages(self):
+        release, target, site, current, _ = self.release_fixture(native=False)
+        result = release()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(current.resolve(), target)
+        self.assertFalse((site / "getzilla_delivery").exists())
+
+    def test_release_checks_native_delivery_before_switching_current_even_on_retry(self):
+        release, target, site, current, previous = self.release_fixture(native=True)
+        # A partial installer may leave an executable even though activation cannot work.
+        partial = target / "partial"
+        partial.touch()
+        self.assertNotEqual(release().returncode, 0)
+        self.assertEqual(current.resolve(), previous)
+        self.assertFalse((target / "RELEASE_SHA").exists())
+        self.assertTrue((target / "venv/bin/getzilla-factory").is_file())
+        partial.unlink()
+        result = release()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(current.resolve(), target)
+        installed = site / "getzilla_delivery/application_recovery.py"
+        self.assertTrue(installed.is_file())
+        self.assertEqual(release().returncode, 0)
+        current.unlink()
+        current.symlink_to(previous)
+        (target / "RELEASE_SHA").write_text(self.sha)
+        self.assertNotEqual(release().returncode, 0)
+        self.assertEqual(current.resolve(), previous)
+        (target / "RELEASE_SHA").write_text(target.name)
+        installed.unlink()
+        self.assertNotEqual(release().returncode, 0)
+        self.assertEqual(current.resolve(), previous)
+
     def test_retry_uses_the_installed_release_only(self):
         release = self.root / "releases" / self.sha
         installer = release / "repository/factory/runtime/intake_units.py"

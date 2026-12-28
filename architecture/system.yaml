@@ -3916,6 +3916,9 @@
         "factory/src/getzilla_factory/github_delivery_ci.py",
         "factory/src/getzilla_factory/github_delivery_merge.py",
         "factory/src/getzilla_factory/release_dispatch.py",
+        "factory/src/getzilla_factory/native_terminal.py",
+        "factory/src/getzilla_factory/native_release_cycle.py",
+        "scripts/getzilla_native_release_package.py",
         "factory/src/getzilla_factory/github_release_observer.py",
         "factory/src/getzilla_factory/product_intake.py",
         "factory/src/getzilla_factory/product_lifecycle.py",
@@ -4439,7 +4442,8 @@
       "owner": "repository engineering",
       "public_contracts": [],
       "repository_paths": [
-        "scripts/gz_publish.py"
+        "scripts/gz_publish.py",
+        "scripts/getzilla_native_release_host.py"
       ],
       "runtime": {
         "evidence": "source_described",

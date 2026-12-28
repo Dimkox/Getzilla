@@ -411,3 +411,34 @@ The worker refuses to start without bubblewrap, without a product root, or on an
 
 `factory/tests/native_writer_chain_case.py` runs the chain from the intent to the completed node on a disposable
 PostgreSQL. The model answer in this case is fixed. The case does not qualify a live model.
+
+### Select native delivery for the existing Linux publisher
+
+The packet publisher keeps its ten-minute interval. Use the native settings only for
+an approved graph on `l5/linux-only-20261225`. Require the separately provisioned
+root-owned native profile, independent role settings, reviewed holdout and live M0
+source. The timer supplies no authority.
+
+1. Stop the packet schedulers in the quiescent window above. Reconcile outstanding
+   operations and save the old units and timer states. Run the existing
+   `gf_deploy.sh packet-worker-off` for the installed packet selection before
+   installing the native writer. Keep the one-line `FACTORY_PACKET_BASE_REF=main`
+   selector. Both packet worker and server drop-ins must be absent.
+2. Install the release's `getzilla-native-handoff-sync.service.in` and
+   `getzilla-native-handoff-sync.timer.in` as system units without the `.in`
+   suffix. Use the existing independent sync account. Verify a successful sync
+   of the protected tip before enabling the sync timer.
+3. Install `gz-publish-native.service.conf.in` and `gz-publish-native.timer.conf.in`
+   as `90-native.conf` under the operator's `gz-publish.service.d/` and
+   `gz-publish.timer.d/`, respectively. Keep the original service and timer.
+   Reload both managers after changing their units. Check the effective settings
+   and operator role bindings before starting the existing publisher timer.
+4. On an idle host the two timer waits including accuracy total at most 220 seconds.
+   Job runtime and network delays can still exhaust the 300-second M0 window.
+   On `continuation_waiting_m0`, check the external observation for the exact
+   merge and policy. Never reuse an expired observation.
+
+For rollback, stop both timers and reconcile in-flight work. Remove only the two
+native overrides installed in this change. Restore the saved units and selected
+profile under the same quiescence checks. Reload both managers and verify the
+packet interval and selected SHA before restoring the previous timer states.

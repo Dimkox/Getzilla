@@ -12,6 +12,7 @@ import os
 from uuid import UUID
 
 from .contracts import HEX64
+from .github_intake_context import LINUX_ONLY_BRANCH
 from .github_delivery import DeliveryError, PostgresDeliveryJournal, selected_linux_delivery_base
 from .github_delivery_ci import CheckRequirement, GhCIObserver
 from .github_delivery_transport import GhBranchTransport
@@ -26,6 +27,7 @@ from .store import (PostgresFactoryStore, PostgresSemanticCoordinatorStore,
 
 
 PROFILE = Path('/etc/getzilla/native-delivery.json')
+PACKET_SELECTOR = Path('/etc/systemd/system/getzilla-packet.conf')
 _FIELDS = {'version', 'repository', 'base_ref', 'workflow_root', 'product_root', 'holdout_path',
     'holdout_digest', 'scratch', 'operator_id', 'validator', 'adjudicator_id', 'gh_path', 'gh_sha256',
     'git_path', 'git_sha256', 'auth_environment', 'policy_id', 'session_id','review_request_author','owner_account','reviewer_account','review_mode'}
@@ -35,7 +37,7 @@ _PATHS = ('workflow_root', 'holdout_path', 'scratch', 'gh_path', 'git_path')
 def parse_profile(raw):
     value = _strict_json(raw)
     if (type(value) is not dict or set(value) != _FIELDS or type(value['version']) is not int
-            or value['version'] != 1 or not selected_linux_delivery_base(value['repository'],value['base_ref'])):
+            or value['version'] not in (1,2) or not selected_linux_delivery_base(value['repository'],value['base_ref'])):
         raise DeliveryError('native_delivery_profile_invalid')
     for key in _PATHS:
         item = value[key]
@@ -100,7 +102,7 @@ def _grant(authority_port, root, policy_id, subject, key):
     return authority_port.grant(root,policy_id,resource,key)
 
 
-def run_host_tick(profile, settings, *, authority_port, review_transport, owner_gate_transport):
+def run_host_tick(profile, settings, *, authority_port, review_transport, owner_gate_transport, release_factory=None):
     from .native_owner_gate import NativeOwnerGate
     from .native_merge_consumer import NativeMergeConsumer
     from .native_continuation import NativeContinuation
@@ -137,6 +139,7 @@ def run_host_tick(profile, settings, *, authority_port, review_transport, owner_
                 gh_sha256=profile['gh_sha256'],auth_environment=lambda: dict(profile['auth_environment']),runner=runner)
     transport=GhBranchTransport(repository_root=root,git_path=Path(profile['git_path']),git_sha256=profile['git_sha256'],**common)
     ci=GhCIObserver(**common)
+    terminal=(release_factory(profile,service,actor,transport,authority_port,runner) if release_factory is not None else None)
     checks=(CheckRequirement('github-actions','linux'),CheckRequirement('gitguardian','GitGuardian Security Checks'))
     controller=NativeDeliveryController(service,transport,ci,PostgresDeliveryJournal(store,actor),actor=actor,
         external_grant=lambda subject,key:_grant(authority_port,root,profile['policy_id'],subject,key),required_checks=checks,
@@ -150,20 +153,58 @@ def run_host_tick(profile, settings, *, authority_port, review_transport, owner_
         merge_consumer=NativeMergeConsumer(service,actor,transport,owner_gate_transport,profile['owner_account'],
             continuation=NativeContinuation(service,actor,transport,owner_gate_transport,profile['product_root'],
                 profile['session_id'],lambda subject,key:authority_port.grant(root,profile['policy_id'],'mcp__factory__native_continuation',key),
-                recheck_grant=lambda subject,key:authority_port.recheck(root,profile['policy_id'],'mcp__factory__native_continuation',key))),
+                recheck_grant=lambda subject,key:authority_port.recheck(root,profile['policy_id'],'mcp__factory__native_continuation',key)),terminal=terminal),
         merge_external_grant=lambda subject,key:authority_port.grant(root,profile['policy_id'],'mcp__github__native_merge',key))
+    if terminal is not None:
+        from dataclasses import asdict
+        resumed=controller.merge_consumer.resume_terminal()
+        if resumed is not None:
+            return asdict(resumed)
     return tick_native_candidate(service,controller,Path(profile['holdout_path']),profile['holdout_digest'],
-        Path(profile['scratch']),verifier=identity,validator_actor=validator_actor,adjudicator_actor=adjudicator_actor,actor=actor)
+        Path(profile['scratch']),verifier=identity,validator_actor=validator_actor,adjudicator_actor=adjudicator_actor,actor=actor,
+        holdout_version=profile['version'])
 
 
-def main(*,authority_port=None,review_transport=None,owner_gate_transport=None):
+def _packet_inactive():
+    """Distinguish the installed packet-worker-off marker from an active packet."""
+    if 'FACTORY_PACKET_BASE' in os.environ or 'FACTORY_LINUX_ONLY_ISSUE' in os.environ:
+        return False
+    if 'FACTORY_NATIVE_PACKET_SELECTOR' not in os.environ:
+        return 'FACTORY_PACKET_BASE_REF' not in os.environ
+    if (os.environ['FACTORY_NATIVE_PACKET_SELECTOR'] != 'off'
+            or 'FACTORY_WORKER_PROFILE_FILE' in os.environ or 'FACTORY_WORKER_REPOSITORY' in os.environ
+            or os.environ.get('FACTORY_PACKET_BASE_REF') != 'main'
+            or os.environ.get('GZ_AUTOMERGE_BASE_REF') != LINUX_ONLY_BRANCH):
+        return False
+    # gf_deploy.sh retains this one line only after removing both packet drop-ins.
+    system = PACKET_SELECTOR.parent
+    _verify_directory(system)
+    raw, info = _read(PACKET_SELECTOR, 'native_packet_selector_unavailable')
+    if (info.st_uid != 0 or stat.S_IMODE(info.st_mode) != 0o644
+            or raw != b'FACTORY_PACKET_BASE_REF=main\n'):
+        return False
+    for service in ('getzilla-factory.service', 'getzilla-factory-worker.service'):
+        directory = system / (service + '.d')
+        try:
+            directory.lstat()
+        except FileNotFoundError:
+            continue
+        _verify_directory(directory)
+        try:
+            (directory / '99-packet-worker.conf').lstat()
+        except FileNotFoundError:
+            continue
+        return False
+    return True
+
+
+def main(*,authority_port=None,review_transport=None,owner_gate_transport=None,release_factory=None):
     try:
-        if os.environ.get('FACTORY_NATIVE_DELIVERY_ENABLED')!='true' or any(os.environ.get(key) for key in
-            ('FACTORY_PACKET_BASE','FACTORY_PACKET_BASE_REF','FACTORY_LINUX_ONLY_ISSUE')):
+        if os.environ.get('FACTORY_NATIVE_DELIVERY_ENABLED')!='true' or not _packet_inactive():
             raise DeliveryError('native_delivery_profile_not_enabled_or_packet_conflict')
         if authority_port is None or review_transport is None or owner_gate_transport is None:
             raise DeliveryError('native_delivery_authority_port_required')
-        report=run_host_tick(read_profile(),FactorySettings.from_environment(),authority_port=authority_port,review_transport=review_transport,owner_gate_transport=owner_gate_transport)
+        report=run_host_tick(read_profile(),FactorySettings.from_environment(),authority_port=authority_port,review_transport=review_transport,owner_gate_transport=owner_gate_transport,release_factory=release_factory)
         print(json.dumps(report,sort_keys=True))
         return 0
     except Exception as exc:

@@ -115,6 +115,11 @@ class InstallerTests(unittest.TestCase):
             'scripts/getzilla_landing_publish.py',
             'scripts/getzilla_factory_intake.py',
             'scripts/getzilla_product_acceptance.py',
+            'scripts/getzilla_native_release_host.py',
+            'scripts/getzilla_native_release_package.py',
+            'scripts/package_stack.py',
+            'delivery/src/getzilla_delivery/application_recovery.py',
+            'delivery/src/getzilla_delivery/application_target.py',
             'delivery/src/getzilla_delivery/landing_filesystem.py',
             'delivery/src/getzilla_delivery/landing_publication.py',
             'delivery/src/getzilla_delivery/landing_publication_contracts.py',
@@ -127,6 +132,8 @@ class InstallerTests(unittest.TestCase):
         self.assertFalse(support & core)
         for path in support:
             self.assertEqual(MODULE.component_of(path), 'factory', path)
+        from getzilla import factory_tests
+        self.assertEqual(set(factory_tests._INPUT_FILES), support | {'factory/pyproject.toml','factory/uv.lock'})
         self.assertEqual({path for path in full if path.startswith('delivery/')},
                          {path for path in support if path.startswith('delivery/')})
         core_proofs = {'engineering/verification-dispositions.json',
@@ -157,13 +164,16 @@ assert expected and expected <= set(sys.modules)
 for name in expected | {'getzilla_factory.owner_autonomy', 'getzilla_delivery.landing_filesystem',
                         'getzilla_delivery.landing_publication', 'getzilla_delivery.landing_publication_contracts',
                         'scripts.getzilla_m8', 'scripts.getzilla_landing_publish', 'scripts.getzilla_factory_intake',
-                        'scripts.getzilla_product_acceptance'}:
+                        'scripts.getzilla_product_acceptance','scripts.getzilla_native_release_host',
+                        'scripts.getzilla_native_release_package','scripts.package_stack',
+                        'getzilla_delivery.application_recovery','getzilla_delivery.application_target'}:
     module = importlib.import_module(name)
     assert pathlib.Path(module.__file__).resolve().is_relative_to(root), name
 assert suite.countTestCases() > 0
 targets = sys.argv[2:] or ['factory.tests.test_owner_autonomy', 'factory.tests.test_decision_contracts',
     'factory.tests.test_landing_publication_cli',
     'factory.tests.test_product_loop_e2e',
+    'factory.tests.test_native_release_package', 'factory.tests.test_native_release_host',
     'factory.tests.test_result_admission_api.ResultEnvelopeV2Tests.test_v2_schema_and_openapi_embed_the_same_canonical_contract']
 result = unittest.TextTestRunner(verbosity=1).run(loader.loadTestsFromNames(targets))
 raise SystemExit(0 if result.wasSuccessful() and result.testsRun and not result.skipped else 1)

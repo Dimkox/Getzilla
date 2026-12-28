@@ -191,6 +191,57 @@ class BoundedRunnerTests(unittest.TestCase):
 
 
 class HostCompositionTests(unittest.TestCase):
+    def test_native_publisher_requires_the_installed_packet_off_state(self):
+        import os
+        import tempfile
+        from types import SimpleNamespace
+        from unittest.mock import patch
+        from getzilla_factory import native_delivery_host as host
+
+        marker = b'FACTORY_PACKET_BASE_REF=main\n'
+        env = {'FACTORY_NATIVE_DELIVERY_ENABLED': 'true', 'FACTORY_NATIVE_PACKET_SELECTOR': 'off',
+               'FACTORY_PACKET_BASE_REF': 'main', 'GZ_AUTOMERGE_BASE_REF': 'l5/linux-only-20261225'}
+        with (tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ, env, clear=True),
+              patch.object(host, 'PACKET_SELECTOR', Path(tmp) / 'getzilla-packet.conf', create=True),
+              patch.object(host, '_verify_directory') as directory, patch.object(host, '_read') as read,
+              patch.object(host, 'read_profile') as profile, patch.object(host.FactorySettings, 'from_environment') as settings,
+              patch.object(host, 'run_host_tick', return_value={'state': 'waiting_result'}) as tick):
+            def invoke():
+                return host.main(authority_port=object(), review_transport=object(), owner_gate_transport=object())
+
+            info = SimpleNamespace(st_uid=0, st_mode=0o100644)
+            read.return_value = (marker, info)
+            self.assertEqual(invoke(), 0)
+            tick.assert_called_once()
+            directory.assert_any_call(Path(tmp))
+            profile.reset_mock()
+            settings.reset_mock()
+            for name in ('FACTORY_PACKET_BASE', 'FACTORY_LINUX_ONLY_ISSUE', 'FACTORY_WORKER_PROFILE_FILE',
+                         'FACTORY_WORKER_REPOSITORY', 'FACTORY_PACKET_BASE_REF', 'FACTORY_NATIVE_PACKET_SELECTOR',
+                         'GZ_AUTOMERGE_BASE_REF'):
+                with self.subTest(name=name), patch.dict(os.environ, {name: 'other'}):
+                    self.assertEqual(invoke(), 1)
+            for name in ('FACTORY_PACKET_BASE_REF', 'FACTORY_NATIVE_PACKET_SELECTOR'):
+                with patch.dict(os.environ):
+                    del os.environ[name]
+                    self.assertEqual(invoke(), 1)
+            for raw, uid, mode in ((marker + b'FACTORY_PACKET_BASE=old\n', 0, 0o644),
+                                   (marker, 123, 0o644), (marker, 0, 0o664)):
+                read.return_value = raw, SimpleNamespace(st_uid=uid, st_mode=mode)
+                self.assertEqual(invoke(), 1)
+            read.return_value = marker, info
+            for unit in ('getzilla-factory.service', 'getzilla-factory-worker.service'):
+                packet = Path(tmp) / (unit + '.d') / '99-packet-worker.conf'
+                packet.parent.mkdir()
+                packet.touch()
+                self.assertEqual(invoke(), 1)
+                packet.unlink()
+            read.side_effect = ValueError('missing selector')
+            self.assertEqual(invoke(), 1)
+            profile.assert_not_called()
+            settings.assert_not_called()
+            tick.assert_called_once()
+
     def test_native_host_refuses_simultaneous_packet_scope_before_reading_secrets(self):
         from unittest.mock import patch
         import os
@@ -222,3 +273,91 @@ class HostCompositionTests(unittest.TestCase):
             verify.return_value=SimpleNamespace(decision='repair',subject_digest='b'*64)
             self.assertEqual(tick_native_candidate(service,controller,None,None,None,**kwargs)['state'],'repair_required')
             controller.advance_verified.assert_not_called()
+
+    def test_v2_tick_resolves_rebound_successor_and_never_uses_old_task(self):
+        import json
+        from hashlib import sha256
+        from types import SimpleNamespace
+        from unittest.mock import patch
+        from getzilla_factory import native_holdout_document as holdout
+        from getzilla_factory.models import TaskStatus
+        from getzilla_factory.native_delivery_controller import tick_native_candidate
+        from factory.tests.test_native_holdout_document import plan_data,plan_snapshot
+
+        raw=json.dumps(plan_data()).encode()
+        plan=holdout._parse_document(raw,sha256(raw).hexdigest())
+        selected=holdout._document_for_snapshot(plan,*plan_snapshot(continued=True))
+        service=Mock()
+        service.get_task.return_value=SimpleNamespace(repository_id=selected.repository_id,
+            intent_digest=selected.intent_digest,status=TaskStatus.READY_FOR_HUMAN)
+        service.list_task_results.return_value=[{'terminal_stage':'completed','workspace_result_digest':'a'*64}]
+        result=SimpleNamespace(workspace_result_digest='a'*64)
+        service.get_workspace_result.return_value={'result':result}
+        controller=Mock()
+        kwargs=dict(verifier=Mock(),validator_actor=Mock(),adjudicator_actor=Mock(),actor=Mock())
+        with patch.object(holdout,'read_pinned_native_holdout',return_value=plan), \
+                patch.object(holdout,'resolve_native_holdout',return_value=(selected,False)), \
+                patch('getzilla_factory.native_delivery_controller.verify_or_reuse_pinned') as verify:
+            verify.return_value=SimpleNamespace(decision='repair',subject_digest='b'*64)
+            observed=tick_native_candidate(service,controller,None,None,None,holdout_version=2,**kwargs)
+        self.assertEqual(observed['task_id'],'rebound-task-2')
+        service.get_task.assert_called_once_with('rebound-task-2',actor=kwargs['actor'])
+        verify.assert_called_once()
+        controller.advance_verified.assert_not_called()
+
+    def test_closed_recovery_without_pinned_receipt_never_runs_holdout_or_delivery(self):
+        from contextlib import nullcontext
+        from types import SimpleNamespace
+        from unittest.mock import patch
+        from getzilla_factory import native_holdout_document as holdout
+        from getzilla_factory.models import TaskStatus
+        from getzilla_factory.native_delivery_controller import NativeDeliveryController,tick_native_candidate
+        from factory.tests.test_native_holdout_document import plan_data,plan_snapshot
+        import json
+        from hashlib import sha256
+
+        raw=json.dumps(plan_data()).encode()
+        plan=holdout._parse_document(raw,sha256(raw).hexdigest())
+        selected=holdout._document_for_snapshot(plan,*plan_snapshot())
+        service=Mock()
+        service.get_task.return_value=SimpleNamespace(repository_id=selected.repository_id,
+            intent_digest=selected.intent_digest,status=TaskStatus.READY_FOR_HUMAN)
+        service.list_task_results.return_value=[{'terminal_stage':'completed','workspace_result_digest':'a'*64}]
+        result=SimpleNamespace(task_id=selected.task_id,workspace_result_digest='a'*64,exact_head_sha='e'*40)
+        service.get_workspace_result.return_value={'result':result}
+        service.store._transaction.return_value=nullcontext(Mock())
+        service.store._command_replay.return_value=(False,None,'c'*64)
+        controller=Mock(spec=NativeDeliveryController)
+        controller.merge_consumer=Mock()
+        verifier=Mock()
+        verifier.to_dict.return_value={'identity':'fixture'}
+        kwargs=dict(verifier=verifier,validator_actor=SimpleNamespace(actor_id='v'),
+                    adjudicator_actor=SimpleNamespace(actor_id='a'),actor=Mock())
+        with patch.object(holdout,'read_pinned_native_holdout',return_value=plan), \
+                patch.object(holdout,'resolve_native_holdout',return_value=(selected,True)), \
+                patch('getzilla_factory.native_delivery_controller.verify_or_reuse_pinned') as verify:
+            observed=tick_native_candidate(service,controller,None,None,None,holdout_version=2,**kwargs)
+        self.assertEqual(observed['state'],'continuation_waiting_reconciliation')
+        verify.assert_not_called()
+        controller.advance_verified.assert_not_called()
+        controller.observe_closed_verified.assert_not_called()
+
+    def test_host_profile_version_two_uses_same_pinned_custody_fields(self):
+        import json
+        from getzilla_factory import native_delivery_host as host
+        from getzilla_factory.github_delivery import DeliveryError
+        profile={'version':1,'repository':'Dimkox/Getzilla','base_ref':'l5/linux-only-20261225',
+                 'workflow_root':'/var/lib/getzilla/root','product_root':'11111111-1111-4111-8111-111111111111',
+                 'holdout_path':'/etc/getzilla/holdout.json','holdout_digest':'a'*64,'scratch':'/var/lib/getzilla/scratch',
+                 'operator_id':'operator','validator':{'validator_id':'validator','role':'semantic_validator',
+                     'capabilities':['semantic_validate'],'definition_digest':'a'*64,'model_digest':'b'*64,'context_digest':'c'*64},
+                 'adjudicator_id':'adjudicator','gh_path':'/usr/bin/gh','gh_sha256':'b'*64,
+                 'git_path':'/usr/bin/git','git_sha256':'c'*64,'auth_environment':{'HOME':'/home/operator'},
+                 'policy_id':'policy','session_id':'session','review_request_author':'reviewer','owner_account':'owner',
+                 'reviewer_account':'reviewer','review_mode':'native_app'}
+        for version in (1,2):
+            profile['version']=version
+            self.assertEqual(host.parse_profile(json.dumps(profile).encode()),profile)
+        profile['holdout_digest']='not-pinned'
+        with self.assertRaises(DeliveryError):
+            host.parse_profile(json.dumps(profile).encode())

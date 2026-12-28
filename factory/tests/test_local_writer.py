@@ -11,6 +11,29 @@ from getzilla_factory.execution_contracts import TaskPacketV1
 from factory.tests.test_execution_contracts import valid_packet
 
 
+def _descendant_stopped(pid):
+    try:
+        stat = Path(f'/proc/{pid}/stat').read_text()
+    except (FileNotFoundError, ProcessLookupError):
+        # A reaped process disappears at open (ENOENT) or during the read (ESRCH).
+        return True
+    return stat.rsplit(')', 1)[1].split()[0] == 'Z'
+
+
+class ProcfsObservationTests(unittest.TestCase):
+    def test_only_disappearance_or_a_zombie_counts_as_stopped(self):
+        from unittest.mock import patch
+        for error in (FileNotFoundError, ProcessLookupError):
+            with self.subTest(error=error), patch.object(Path, 'read_text', side_effect=error):
+                self.assertTrue(_descendant_stopped(123))
+        with patch.object(Path, 'read_text', side_effect=PermissionError):
+            with self.assertRaises(PermissionError):
+                _descendant_stopped(123)
+        for state in ('Z', 'R', 'S'):
+            with self.subTest(state=state), patch.object(Path, 'read_text', return_value=f'123 (a)b) {state} 1'):
+                self.assertEqual(_descendant_stopped(123), state == 'Z')
+
+
 @unittest.skipUnless(sys.platform == 'linux', 'local writer currently supports Linux')
 class LocalWriterTests(unittest.TestCase):
     def setUp(self):
@@ -865,15 +888,10 @@ class LocalWriterTests(unittest.TestCase):
             self.assertEqual(owned_signals, [signal.SIGTERM, signal.SIGKILL])
             self.assertIn(b'return 41', result.patch.read_bytes())
             pid = int(pid_file.read_text())
-            def stopped():
-                try:
-                    return Path(f'/proc/{pid}/stat').read_text().rsplit(')', 1)[1].split()[0] == 'Z'
-                except FileNotFoundError:
-                    return True
             deadline = time.monotonic() + 1
-            while not stopped() and time.monotonic() < deadline:
+            while not _descendant_stopped(pid) and time.monotonic() < deadline:
                 time.sleep(0.01)
-            self.assertTrue(stopped(), 'owned descendant remained live after task timeout')
+            self.assertTrue(_descendant_stopped(pid), 'owned descendant remained live after task timeout')
             self.assertIn('return 0', (self.repo / 'answer.py').read_text())
         finally:
             if pid_file.exists():
@@ -939,15 +957,10 @@ class LocalWriterTests(unittest.TestCase):
         # The worktree of a stopped run stays in place: the caller holds it for quarantine.
         self.assertTrue(result.workspace.exists())
         pid = int(pid_file.read_text())
-        def stopped():
-            try:
-                return Path(f'/proc/{pid}/stat').read_text().rsplit(')', 1)[1].split()[0] == 'Z'
-            except FileNotFoundError:
-                return True
         deadline = time.monotonic() + 1
-        while not stopped() and time.monotonic() < deadline:
+        while not _descendant_stopped(pid) and time.monotonic() < deadline:
             time.sleep(0.01)
-        self.assertTrue(stopped(), 'owned descendant remained live after the outside stop')
+        self.assertTrue(_descendant_stopped(pid), 'owned descendant remained live after the outside stop')
 
     def test_deadline_records_the_deadline_reason_in_the_report(self):
         packet = self.packet.to_dict()

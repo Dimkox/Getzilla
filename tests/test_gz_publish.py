@@ -261,6 +261,79 @@ class PublicationTests(unittest.TestCase):
         self.remote.open_pr.assert_not_called()
         self.remote.request.assert_not_called()
 
+    def test_linux_entire_link_needs_exact_factory_body_and_same_bot_edit(self):
+        from scripts import getzilla_local_delivery_observer as observer
+        meta = json.loads((self.export_linux() / "manifest.json").read_text())
+        branch = publish.api.LINUX_ONLY_BRANCH
+        operator = publish.Operator(branch)
+        candidate = publish.candidate_branch(meta, branch)
+        title, body = publish.marker(meta)
+        link = ("<!-- entire-trail-link-start -->\n"
+                "https://entire.com/gh/dimkox/Getzilla/-/trails/596/changes/589\n"
+                "<!-- entire-trail-link-end -->\n\n")
+        base = dict(repo=dict(full_name=publish.REPOSITORY), ref=branch, sha=self.base)
+        head = dict(repo=dict(full_name=publish.REPOSITORY), ref=candidate, sha=meta["head"])
+        pull = dict(number=31, state="open", merged=False, draft=False, base=base, head=head,
+                    title=title, body=link + body)
+        bot = {"__typename": "Bot", "login": "entire", "id": "BOT_kgDODyP5Tg"}
+        node = dict(number=31, headRefName=candidate, headRefOid=meta["head"], baseRefName=branch,
+                    baseRefOid=self.base, title=title, body=link + body, editor=bot)
+
+        def proof(**updates):
+            return {"data": {"repository": {"pullRequest": dict(node, **updates)}}}
+
+        def check():
+            operator.check_pr(31, candidate, meta, title, body)
+
+        with patch.object(publish.api, "gh_api", side_effect=[pull, proof()]) as api:
+            check()
+        self.assertEqual(api.call_args.args[:2], ("graphql", "POST"))
+        self.assertEqual(api.call_args.args[2]["variables"], {"number": 31})
+        for reply in (dict(proof(), errors=[{}]), {}, {"data": None}, proof(editor=None),
+                      proof(editor=dict(bot, id="other")), proof(editor=dict(bot, login="somebody")),
+                      proof(editor=dict(bot, __typename="User")), proof(number=32), proof(body=body),
+                      proof(headRefName="different"), proof(headRefOid="0"*40), proof(title=title+"!"),
+                      proof(baseRefOid="1"*40), proof(baseRefName="main")):
+            with self.subTest(reply=reply), patch.object(publish.api, "gh_api", side_effect=[pull, reply]):
+                with self.assertRaisesRegex(ValueError, "pull request changed"):
+                    check()
+        for invalid in (link + link + body, body + link, link + body + "\n", link + body[:-1],
+                        link.replace("Getzilla", "Other") + body, link.replace("/596/", "/0/") + body,
+                        link.replace("entire.com", "example.invalid") + body):
+            with patch.object(publish.api, "gh_api", return_value=dict(pull, body=invalid)) as api:
+                with self.assertRaisesRegex(ValueError, "pull request changed"):
+                    check()
+                api.assert_called_once()
+        with patch.object(publish.api, "gh_api", return_value=dict(pull, base=dict(base, ref="main"))) as api:
+            with self.assertRaisesRegex(ValueError, "pull request changed"):
+                publish.Operator().check_pr(31, candidate, meta, title, body)
+            api.assert_called_once()
+
+        # A previous reviewed mission must still have its exact merge parents.
+        merge = "d"*40
+        closed = dict(pull, state="closed", merged=True, merged_at="2026-12-27T12:26:49Z", merge_commit_sha=merge)
+        commit = dict(sha=merge, parents=[dict(sha=self.base), dict(sha=meta["head"])])
+        with patch.object(publish.api, "gh_api", side_effect=[closed, proof(), commit]):
+            operator.completed_pr(31, meta)
+        with patch.object(publish.api, "gh_api", side_effect=[closed, proof(), dict(commit, parents=[])]):
+            with self.assertRaisesRegex(ValueError, "merge changed"):
+                operator.completed_pr(31, meta)
+
+        self.state.mkdir(mode=0o700)
+        export.save(self.state / (RUN + ".json"), dict(stage="reviewed", number=31, manifest=meta, base_ref=branch))
+        enrolled = self.root / "observer"
+        enrolled.mkdir(mode=0o700)
+
+        def enroll(read):
+            return observer.auto_arm(enrolled, self.state, 963, self.base, {}, read,
+                                     lambda m: export.identity(m, base_ref=branch), publish.candidate_branch)
+
+        with self.assertRaisesRegex(observer.ObserverError, "publisher_pull_mismatch"):
+            enroll(Mock(side_effect=[pull, proof(editor=None)]))
+        self.assertFalse((enrolled / "selected.json").exists())
+        tip = dict(ref="refs/heads/" + branch, object=dict(type="commit", sha=self.base))
+        self.assertEqual(enroll(Mock(side_effect=[pull, proof(), tip]))["state"], "armed")
+
     def test_branch_batch_does_not_consume_main_batch(self):
         branch = publish.api.LINUX_ONLY_BRANCH
         ready = self.root / "ready.json"
