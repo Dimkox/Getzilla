@@ -2468,3 +2468,9 @@
 2026-12-28T18:41:09Z pr 0 PR#1300 gz-publish 3e611133 on 405a9f2b, one publication
 2026-12-28T18:41:09Z review 0 PR#1300 3e6111334ff1019d0a31cd901370c7b1433fb724
 2026-12-28T18:46:37Z review_result INCONCLUSIVE PR#1300 3e6111334ff1019d0a31cd901370c7b1433fb724
+2026-12-28T18:53:55Z ops 0 #1163 export and publisher timers active GZDEV-258/14085-14088
+2026-12-28T18:53:55Z check 0 PR#1300 4 independent CLI approvals 3e611133, App quota 8160514408
+2026-12-28T18:53:55Z low 0 PR#1300 pre-existing mixed idle/claim-lost notice #336/8160732434
+2026-12-28T18:53:55Z ci 1 PR#1300 platform-plan checkout cancelled at 5m before tests job 161950551190
+2026-12-28T18:53:55Z ci 0 PR#1300 targeted plan rerun passed 161957852508, Linux pending
+2026-12-28T18:53:55Z test 0 #1299 4e3f0c38 143 + 3 PG17, actual GET 2.64s FIT 5c1812b4
