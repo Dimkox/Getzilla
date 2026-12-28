@@ -2385,3 +2385,4 @@
 2026-12-28T15:10:45Z host 0 #1290 standby 0acb8f0a schema036 HTTP200 no task, queue or lease, M0 absent
 2026-12-28T15:10:45Z test 0 PR#1279 d63c35ab to 37cd65ea 50 tests, FIT and Ruff passed
 2026-12-28T15:10:45Z review 0 PR#1279 37cd65ea233e74bbb6f18317bb363fe94971170c
+2026-12-28T15:11:30Z review_result INCONCLUSIVE PR#1279 37cd65ea233e74bbb6f18317bb363fe94971170c exact App review unavailable; CI queued
