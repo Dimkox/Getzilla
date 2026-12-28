@@ -1,4 +1,5 @@
 from contextlib import contextmanager, nullcontext
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
@@ -8,7 +9,7 @@ from unittest.mock import Mock, patch
 from factory.tests.test_contracts import NOW, valid_intake
 from factory.tests.test_github_delivery import subject
 from getzilla_factory.github_delivery import DeliveryError
-from getzilla_factory.contracts import TaskIntakeV1, canonical_digest
+from getzilla_factory.contracts import ContractError, M0AuthorityV1, TaskIntakeV1, canonical_digest
 from getzilla_factory.github_delivery_merge import GhMergeObserver, MergeExpectation, MergedEffectObservation
 from getzilla_factory.github_delivery_transport import GhBranchTransport
 from getzilla_factory.models import Actor
@@ -44,6 +45,8 @@ class NativeContinuationTests(TestCase):
         for field in ('architecture','governance','m0_authority'):
             payload[field]['exact_head_sha']=self.subject.base_sha
         self.admitted=TaskIntakeV1.from_dict(payload,now=NOW)
+        self.m0={'observed_at':datetime.now(timezone.utc).isoformat(),
+                 'check_name':self.admitted.m0_authority.check_name,'exact_head_sha':self.expectation.merge_sha}
         self.service.get_task.return_value=SimpleNamespace(repository_id=self.subject.repository_id,
                                                            intent_digest=self.admitted.intent_digest)
         port.read.return_value={'head':self.subject.base_sha,'authority':{},
@@ -139,8 +142,6 @@ class NativeContinuationTests(TestCase):
         self.grant.assert_not_called()
 
     def test_fresh_trusted_handoff_calls_existing_exact_rebind(self):
-        m0={'observed_at':'2026-01-01T00:00:00Z','check_name':self.admitted.m0_authority.check_name,
-            'exact_head_sha':self.expectation.merge_sha}
         def refresh(root,expectation,**args):
             self.assertEqual(root,self.root_id)
             self.assertEqual(expectation,self.expectation)
@@ -152,17 +153,102 @@ class NativeContinuationTests(TestCase):
                     'nodes':{'a':self.subject.task_id,'b':'new-successor'}}
         self.service.store.refresh_workflow_after_integration.side_effect=refresh
         with patch.object(self.boundary,'_snapshot',return_value=self.first_snapshot()), \
-                patch.object(self.consumer,'_m0',return_value=m0), \
+                patch.object(self.consumer,'_m0',return_value=self.m0), \
                 patch.object(self.observer,'observe_merged',return_value=self.effect):
             self.assertEqual(self.consumer.advance(self.expectation,self.effect,self.observer,self.authority),
                 ('continuation_observed','new-successor'))
         self.transport.advance_workflow_root.assert_called_once_with(self.subject,self.expectation.merge_sha)
         self.service.store.refresh_workflow_after_integration.assert_called_once()
 
+    def test_expiry_during_provider_read_rechecks_preflight_time(self):
+        observed=datetime.fromisoformat(self.m0['observed_at'])
+        def verify(*args,**kwargs):
+            self.assertEqual(kwargs['now'],observed+timedelta(seconds=301))
+            M0AuthorityV1.from_dict(kwargs['handoffs']['m0_authority'],kwargs['now'])
+        self.service.store._preflight_workflow_after_integration.side_effect=verify
+        with (patch('getzilla_factory.native_continuation.datetime') as clock,
+              patch.object(self.boundary,'_snapshot',return_value=self.first_snapshot()),
+              patch.object(self.consumer,'_m0',return_value=self.m0),
+              patch.object(self.observer,'observe_merged',return_value=self.effect) as observe):
+            clock.now.return_value=observed+timedelta(seconds=299)
+            def read(*args,**kwargs):
+                clock.now.return_value=observed+timedelta(seconds=301)
+                return self.effect
+            observe.side_effect=read
+            self.assertEqual(self.consumer.advance(self.expectation,self.effect,self.observer,self.authority),
+                             ('continuation_waiting_m0',None))
+        self.transport.advance_workflow_root.assert_not_called()
+        self.service.store.refresh_workflow_after_integration.assert_not_called()
+
+    def test_expiry_during_preflight_waits_before_checkout(self):
+        observed=datetime.fromisoformat(self.m0['observed_at'])
+        with (patch('getzilla_factory.native_continuation.datetime') as clock,
+              patch.object(self.boundary,'_snapshot',return_value=self.first_snapshot()),
+              patch.object(self.consumer,'_m0',return_value=self.m0),
+              patch.object(self.observer,'observe_merged',return_value=self.effect)):
+            clock.now.return_value=observed+timedelta(seconds=299)
+            def preflight(*args,**kwargs):
+                M0AuthorityV1.from_dict(kwargs['handoffs']['m0_authority'],kwargs['now'])
+                clock.now.return_value=observed+timedelta(seconds=301)
+            self.service.store._preflight_workflow_after_integration.side_effect=preflight
+            self.assertEqual(self.consumer.advance(self.expectation,self.effect,self.observer,self.authority),
+                             ('continuation_waiting_m0',None))
+        self.transport.advance_workflow_root.assert_not_called()
+        self.service.store.refresh_workflow_after_integration.assert_not_called()
+
+    def test_expiry_after_checkout_retries_with_fresh_m0_without_second_merge(self):
+        observed=datetime.fromisoformat(self.m0['observed_at'])
+        fresh=dict(self.m0,observed_at=(observed+timedelta(seconds=301)).isoformat())
+        current=self.boundary.native_port.read.return_value
+        self.transport._subject.return_value=self.subject
+        def git(command,*args):
+            if command=='rev-parse':
+                return current['head'].encode('ascii')
+            if command=='cat-file':
+                return b'commit'
+            if command=='merge':
+                current['head']=self.expectation.merge_sha
+                clock.now.return_value=observed+timedelta(seconds=301)
+            return b''
+        self.transport._git.side_effect=git
+        self.transport.advance_workflow_root.side_effect=lambda *args: GhBranchTransport.advance_workflow_root(
+            self.transport,*args)
+        def snapshot(cursor):
+            if current['head']==self.expectation.merge_sha:
+                raise WorkflowRejected('stale-source')
+            return self.first_snapshot()
+        refresh=self.service.store.refresh_workflow_after_integration
+        with (patch('getzilla_factory.native_continuation.datetime') as clock,
+              patch.object(self.boundary,'_snapshot',side_effect=snapshot),
+              patch.object(self.consumer,'_m0',side_effect=[self.m0,fresh]),
+              patch.object(self.observer,'observe_merged',return_value=self.effect)):
+            clock.now.return_value=observed+timedelta(seconds=300)
+            def publish(*args,**kwargs):
+                self.assertEqual(kwargs['now'],observed+timedelta(seconds=301))
+                M0AuthorityV1.from_dict(kwargs['handoffs']['m0_authority'],kwargs['now'])
+                return refresh.return_value
+            refresh.side_effect=publish
+            self.assertEqual(self.consumer.advance(self.expectation,self.effect,self.observer,self.authority),
+                             ('continuation_waiting_m0',None))
+            self.assertEqual(current['head'],self.expectation.merge_sha)
+            self.assertEqual(self.consumer.advance(self.expectation,self.effect,self.observer,self.authority),
+                             ('continuation_observed','new-successor'))
+        self.assertEqual([call.kwargs['handoffs']['m0_authority'] for call in refresh.call_args_list],
+                         [self.m0,fresh])
+        self.assertEqual(sum(call.args[0]=='merge' for call in self.transport._git.call_args_list),1)
+
+    def test_other_admission_errors_do_not_become_m0_retries(self):
+        self.service.store.refresh_workflow_after_integration.side_effect=ContractError('invalid_identifier')
+        with (patch.object(self.boundary,'_snapshot',return_value=self.first_snapshot()),
+              patch.object(self.consumer,'_m0',return_value=self.m0),
+              patch.object(self.observer,'observe_merged',return_value=self.effect)):
+            with self.assertRaisesRegex(ContractError,'invalid_identifier'):
+                self.consumer.advance(self.expectation,self.effect,self.observer,self.authority)
+
     def test_changed_observation_refuses_before_checkout(self):
         changed=MergedEffectObservation(self.expectation,'d'*40)
         with patch.object(self.boundary,'_snapshot',return_value=self.first_snapshot()), \
-                patch.object(self.consumer,'_m0',return_value={'exact_head_sha':self.expectation.merge_sha}), \
+                patch.object(self.consumer,'_m0',return_value=self.m0), \
                 patch.object(self.observer,'observe_merged',return_value=changed):
             with self.assertRaisesRegex(DeliveryError,'continuation_merge_observation_changed'):
                 self.consumer.advance(self.expectation,self.effect,self.observer,self.authority)
@@ -172,7 +258,7 @@ class NativeContinuationTests(TestCase):
     def test_revoked_external_grant_refuses_before_checkout(self):
         self.recheck.return_value=False
         with patch.object(self.boundary,'_snapshot',return_value=self.first_snapshot()), \
-                patch.object(self.consumer,'_m0',return_value={'exact_head_sha':self.expectation.merge_sha}), \
+                patch.object(self.consumer,'_m0',return_value=self.m0), \
                 patch.object(self.observer,'observe_merged',return_value=self.effect):
             with self.assertRaisesRegex(DeliveryError,'continuation_authority_refused'):
                 self.consumer.advance(self.expectation,self.effect,self.observer,self.authority)
@@ -192,7 +278,7 @@ class NativeContinuationTests(TestCase):
             raise DeliveryError('store refused revoked authority')
         self.service.store.refresh_workflow_after_integration.side_effect=refresh
         with patch.object(self.boundary,'_snapshot',return_value=self.first_snapshot()), \
-                patch.object(self.consumer,'_m0',return_value={'exact_head_sha':self.expectation.merge_sha}), \
+                patch.object(self.consumer,'_m0',return_value=self.m0), \
                 patch.object(self.observer,'observe_merged',return_value=self.effect):
             with self.assertRaisesRegex(DeliveryError,'store refused revoked authority'):
                 self.consumer.advance(self.expectation,self.effect,self.observer,self.authority)
@@ -242,7 +328,7 @@ class NativeContinuationTests(TestCase):
         self.transport.advance_workflow_root.side_effect=move
         self.service.store.refresh_workflow_after_integration.side_effect=refresh
         with patch.object(self.boundary,'_snapshot',return_value=self.first_snapshot()), \
-                patch.object(self.consumer,'_m0',return_value={'exact_head_sha':self.expectation.merge_sha}), \
+                patch.object(self.consumer,'_m0',return_value=self.m0), \
                 patch.object(self.observer,'observe_merged',return_value=self.effect):
             self.assertEqual(self.consumer.advance(self.expectation,self.effect,self.observer,self.authority),
                              ('continuation_observed','new-successor'))
@@ -267,7 +353,7 @@ class NativeContinuationTests(TestCase):
     def test_shared_preflight_refusal_keeps_checkout_unchanged(self):
         self.service.store._preflight_workflow_after_integration.side_effect = WorkflowRejected('continuation-proposal-unavailable')
         with patch.object(self.boundary,'_snapshot',return_value=self.first_snapshot()), \
-                patch.object(self.consumer,'_m0',return_value={'exact_head_sha':self.expectation.merge_sha}), \
+                patch.object(self.consumer,'_m0',return_value=self.m0), \
                 patch.object(self.observer,'observe_merged',return_value=self.effect):
             with self.assertRaisesRegex(WorkflowRejected,'continuation-proposal-unavailable'):
                 self.consumer.advance(self.expectation,self.effect,self.observer,self.authority)

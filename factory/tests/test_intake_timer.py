@@ -674,6 +674,85 @@ class IntakeTimerTests(unittest.TestCase):
                 self.assertEqual(intake_clone.main(native_handoffs=True),2)
             refresh.assert_called_once()
 
+    @contextmanager
+    def native_sync(self, base):
+        from getzilla_factory import intake_clone
+        self.addCleanup(os.umask, os.umask(0o022))
+        state = self.root / "native"
+        meta = state / "clone" / ".git"
+        meta.mkdir(parents=True)
+        (meta / "config").write_bytes(intake_clone._CONFIG)
+        (meta / "HEAD").write_text(base + "\n")
+        with (patch.dict(os.environ, STATE_DIRECTORY=str(state), clear=True),
+              patch.object(intake_clone, "NATIVE_HANDOFF_STATE", state),
+              patch.object(intake_clone, "sync_uid", return_value=os.geteuid()),
+              patch.object(intake_clone, "check_state"),
+              patch.object(intake_clone, "read_public") as rest,
+              patch.object(intake_clone, "prepare") as refresh):
+            yield intake_clone, rest, refresh
+
+    def test_idle_native_sync_checks_only_one_public_git_ref_without_rest(self):
+        from getzilla_factory.github_intake_context import LINUX_ONLY_BRANCH
+        base = "c" * 40
+        ref = "refs/heads/" + LINUX_ONLY_BRANCH
+        with self.native_sync(base) as (clone, rest, refresh), patch.object(clone.subprocess, "run") as run:
+            run.side_effect = [Mock(stdout=f"{base}\t{ref}\n".encode()), Mock(stdout=base.encode()), Mock(stdout=b"")]
+            self.assertEqual(clone.main(native_handoffs=True), 0)
+            probe, verify, status = run.call_args_list
+            command, = probe.args
+            self.assertEqual(command[-5:], ["ls-remote", "--refs", "--exit-code", clone.URL, ref])
+            self.assertNotIn(str(clone.NATIVE_HANDOFF_STATE / "clone"), command)
+            for flag in ("--clearenv", "--share-net", "GIT_CONFIG_NOSYSTEM", "GIT_TERMINAL_PROMPT",
+                         "GIT_ALLOW_PROTOCOL", "https", "credential.helper=", "http.followRedirects=false"):
+                self.assertIn(flag, command)
+            self.assertEqual(probe.kwargs["env"], {})
+            self.assertTrue(probe.kwargs["check"])
+            self.assertIn("rev-parse", verify.args[0])
+            self.assertIn("status", status.args[0])
+            self.assertNotIn("--share-net", status.args[0])
+            rest.assert_not_called()
+            refresh.assert_not_called()
+            with self.assertRaises(ValueError):
+                clone._git(self.root, "ls-remote", "--refs", "--exit-code", clone.URL, "refs/heads/main")
+            self.assertEqual(run.call_count, 3)
+
+    def test_changed_native_sync_requires_the_same_public_commit_before_fetch(self):
+        from getzilla_factory.github_intake_context import LINUX_ONLY_BRANCH
+        changed = "d" * 40
+        ref = "refs/heads/" + LINUX_ONLY_BRANCH
+        with self.native_sync("c" * 40) as (clone, rest, refresh), patch.object(clone, "_git") as git:
+            git.return_value = f"{changed}\t{ref}"
+            for remote, sha in ((ref, "e" * 40), ("refs/heads/main", changed)):
+                rest.return_value = json.dumps({"ref": remote, "object": {"type": "commit", "sha": sha}}).encode()
+                self.assertEqual(clone.main(native_handoffs=True), 2)
+                refresh.assert_not_called()
+            rest.return_value = json.dumps({"ref": ref, "object": {"type": "commit", "sha": changed}}).encode()
+            self.assertEqual(clone.main(native_handoffs=True), 0)
+            rest.assert_called_with("/repos/Dimkox/Getzilla/git/ref/heads/" + LINUX_ONLY_BRANCH)
+            refresh.assert_called_once_with(clone.NATIVE_HANDOFF_STATE, changed, base_ref=LINUX_ONLY_BRANCH)
+
+    def test_native_sync_rejects_bad_probe_or_dirty_checkout_without_rest(self):
+        from getzilla_factory.github_intake_context import LINUX_ONLY_BRANCH
+        base = "c" * 40
+        line = f"{base}\trefs/heads/{LINUX_ONLY_BRANCH}"
+        with self.native_sync(base) as (clone, rest, refresh), patch.object(clone, "_git") as git:
+            for output in ("", "bad\trefs/heads/" + LINUX_ONLY_BRANCH, f"{base}\trefs/heads/main",
+                           line + "\n" + line, line + " ", OSError("offline")):
+                git.reset_mock()
+                git.side_effect = [output]
+                self.assertEqual(clone.main(native_handoffs=True), 2)
+                git.assert_called_once()
+            git.side_effect = [line, "e" * 40]
+            self.assertEqual(clone.main(native_handoffs=True), 2)
+            git.side_effect = [line, base, " M tracked"]
+            self.assertEqual(clone.main(native_handoffs=True), 2)
+            git.reset_mock()
+            (clone.NATIVE_HANDOFF_STATE / "clone" / ".git/config").write_bytes(b"bad")
+            self.assertEqual(clone.main(native_handoffs=True), 2)
+            git.assert_not_called()
+            rest.assert_not_called()
+            refresh.assert_not_called()
+
     def test_linux_sync_requires_exact_selected_state_and_ref(self):
         from getzilla_factory import intake_clone
         from getzilla_factory.github_intake_context import LINUX_ONLY_BRANCH

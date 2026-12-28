@@ -1,7 +1,7 @@
 """After a real merged effect, consume fresh independent handoffs and T10's existing transaction."""
 from datetime import datetime, timedelta, timezone
 
-from .contracts import HEX64, canonical_digest
+from .contracts import ContractError, HEX64, M0AuthorityV1, canonical_digest
 from .github_delivery import DeliveryError
 from .github_delivery_merge import GhMergeObserver, MergeExpectation, MergedEffectObservation
 from .workflow import (
@@ -163,10 +163,19 @@ class NativeContinuation:
                 raise DeliveryError('continuation_merge_observation_changed')
             if not live_authority(expectation,digest):
                 raise DeliveryError('continuation_authority_refused')
-            self.service.store._preflight_workflow_after_integration(cursor,self.root_id,expectation,
-                expected_intent_digest=root.intent_digest,observation=effect,handoffs=handoffs,actor=self.actor,now=now)
-            if not live_authority(expectation,digest):
-                raise DeliveryError('continuation_authority_refused')
+            try:
+                self.service.store._preflight_workflow_after_integration(cursor,self.root_id,expectation,
+                    expected_intent_digest=root.intent_digest,observation=effect,handoffs=handoffs,
+                    actor=self.actor,now=datetime.now(timezone.utc))
+                if not live_authority(expectation,digest):
+                    raise DeliveryError('continuation_authority_refused')
+                # The preflight can wait for locks. Recheck the same observation
+                # immediately before the checkout, without changing its digest.
+                M0AuthorityV1.from_dict(observed,datetime.now(timezone.utc))
+            except ContractError as exc:
+                if exc.code!='stale_m0':
+                    raise
+                return 'continuation_waiting_m0',None
             self.transport.advance_workflow_root(expectation.subject,expectation.merge_sha)
         # Author the new-head grant outside the native transition lock. The
         # store callback only rechecks it in-process (the authoring CLI needs
@@ -175,9 +184,15 @@ class NativeContinuation:
             raise DeliveryError('continuation_authority_refused')
         # Store owns independent repeated merge observation, native lock,
         # original intent and successor-spent checks, M0 validation and CAS.
-        response=self.service.store.refresh_workflow_after_integration(self.root_id,expectation,
-            expected_intent_digest=root.intent_digest,observer=observer,
-            authority=live_authority, handoffs=handoffs,actor=self.actor,now=now)
+        try:
+            response=self.service.store.refresh_workflow_after_integration(self.root_id,expectation,
+                expected_intent_digest=root.intent_digest,observer=observer,
+                authority=live_authority,handoffs=handoffs,actor=self.actor,now=datetime.now(timezone.utc))
+        except ContractError as exc:
+            if exc.code!='stale_m0':
+                raise
+            # The next attempt revalidates the existing checkout at the merge.
+            return 'continuation_waiting_m0',None
         if response['operation_key']!=expectation.operation_key or response['root_task_id']!=self.root_id:
             raise DeliveryError('continuation_response_invalid')
         remaining=[v for v in response['nodes'].values() if v!=expectation.subject.task_id]
