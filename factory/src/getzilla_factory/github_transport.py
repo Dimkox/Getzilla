@@ -59,7 +59,9 @@ def read_public(path: str) -> bytes:
     reader = str(Path(github_reader.__file__).resolve())
     argv = [
         "/usr/bin/bwrap", "--unshare-all", "--unshare-user", "--share-net", "--disable-userns",
-        "--die-with-parent", "--new-session", "--cap-drop", "ALL", "--clearenv", "--chdir", "/",
+        "--die-with-parent", "--new-session", "--cap-drop", "ALL", "--clearenv",
+        # Resolver failover can otherwise consume the entire reader deadline before TLS.
+        "--setenv", "RES_OPTIONS", "timeout:1 attempts:2", "--chdir", "/",
         "--ro-bind", "/usr", "/usr", "--ro-bind", "/lib", "/lib", "--ro-bind-try", "/lib64", "/lib64",
         "--ro-bind", "/etc/resolv.conf", "/etc/resolv.conf", "--dev", "/dev",
         "--ro-bind", "/etc/ssl/certs/ca-certificates.crt", "/etc/ssl/certs/ca-certificates.crt",
@@ -72,6 +74,8 @@ def read_public(path: str) -> bytes:
         limit = 65536 if path in (github_reader._MAIN, github_reader._LINUX) else _MAX_PAGE_BYTES
         if len(body) > limit:
             raise ValueError("invalid GitHub reader response size")
+    except subprocess.TimeoutExpired:
+        raise GitHubReaderTimeout() from None
     except (OSError, subprocess.SubprocessError, ValueError, RecursionError):
         raise httpx.TransportError("public GitHub read unavailable") from None
     _public_retry_at = retry_at(metadata, int(time.time()))
@@ -96,6 +100,15 @@ _READ_CHUNK_BYTES = 64 * 1024
 
 class GitHubPollError(RuntimeError):
     """The poll could not complete its bounded GitHub read."""
+
+
+class GitHubReaderTimeout(GitHubPollError):
+    """Only the outer reader deadline. Never expose the command or its output."""
+
+    code = "github_reader_timeout"
+
+    def __init__(self):
+        super().__init__(self.code)
 
 
 class GitHubRateLimited(GitHubPollError):

@@ -16,7 +16,7 @@ from threading import Event
 from typing import Any
 
 from .contracts import ACCEPTANCE_ID, TaskIntakeV1, canonical_digest
-from .github_transport import GitHubPollError, GitHubRateLimited, IssueReader
+from .github_transport import GitHubPollError, GitHubRateLimited, GitHubReaderTimeout, IssueReader
 from .models import Actor
 from .planner import PlanNode, PlannerError, build_dag
 from .service import FactoryService, _GITHUB_ADMISSION_CONTEXT
@@ -135,6 +135,8 @@ class GitHubIssueRejection:
 
 
 def _rejection_reason(exc):
+    if type(exc) is GitHubReaderTimeout:
+        return GitHubReaderTimeout.code
     if len(exc.args) != 1 or type(exc.args[0]) is not str:
         return "other"
     message = exc.args[0]
@@ -599,6 +601,11 @@ class GitHubIssuePoller:
                 self.progress = replace(self.progress, deferred_until=exc.retry_at)
                 observe(self.progress)
                 delay = max(delay, exc.retry_at - int(time.time()))
+            except GitHubReaderTimeout:
+                if self.issue_number is None:
+                    observe(GitHubReaderTimeout.code)
+                else:
+                    observe(GitHubIssueRejection(self.issue_number, "scan", GitHubReaderTimeout.code))
             except GitHubPollError as exc:
                 observe(str(exc))
             else:

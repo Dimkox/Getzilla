@@ -580,15 +580,43 @@ class IntakeTimerTests(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     intake_clone.check_state(root)
 
-    def sync_refused(self):
+    def sync_refused(self, *, native_handoffs=False):
         from contextlib import redirect_stderr
         import io
         from getzilla_factory import intake_clone
         output = io.StringIO()
         with redirect_stderr(output):
-            status = intake_clone.main()
+            status = intake_clone.main(native_handoffs=native_handoffs)
         self.assertEqual(status, 2, output.getvalue())
         return json.loads(output.getvalue())
+
+    def test_fetch_distinguishes_changed_commit_from_invalid_output_before_checkout(self):
+        from factory.tests.test_github_intake_context import answer
+        from getzilla_factory import intake_clone
+
+        self.addCleanup(os.umask, os.umask(0o022))
+        base = "b" * 40
+        release = self.root / base
+        release.mkdir()
+        (release / "RELEASE_SHA").write_text(base)
+        root = self.root / "clone"
+        meta = root / ".git"
+        meta.mkdir(parents=True)
+        (meta / "config").write_bytes(intake_clone._CONFIG)
+        (meta / "HEAD").write_text(base + "\n")
+        with (patch.dict(os.environ, STATE_DIRECTORY=str(self.root), clear=True),
+              patch.object(sys, "prefix", str(release / "venv")),
+              patch.object(intake_clone, "STATE", self.root),
+              patch.object(intake_clone, "sync_uid", return_value=os.geteuid()),
+              patch.object(intake_clone, "check_state"),
+              patch.object(intake_clone, "read_public", return_value=answer(base)),
+              patch.object(intake_clone, "_git") as git):
+            for value, stage in (("bad", "clone_unavailable"), ("c" * 40, "main_changed")):
+                git.reset_mock()
+                git.side_effect = ["", value]
+                self.assertEqual(self.sync_refused(), dict(error="checkout_unavailable", stage=stage))
+                self.assertEqual([c.args[1] for c in git.call_args_list], ["fetch", "rev-parse"])
+                self.assertEqual((meta / "HEAD").read_text(), base + "\n")
 
     def test_prepare_requires_exact_release_and_exclusive_access(self):
         from getzilla_factory import intake_clone
@@ -610,6 +638,12 @@ class IntakeTimerTests(unittest.TestCase):
             with patch.object(intake_clone, "check_state", side_effect=ValueError("test-only-operator-token")):
                 self.assertEqual(self.sync_refused(), dict(refused, stage="state_invalid"))
             self.assertEqual(self.sync_refused(), dict(refused, stage="main_changed"))
+            ref.return_value = b"{}"
+            self.assertEqual(self.sync_refused(), dict(refused, stage="trusted_base_unavailable"))
+            from getzilla_factory.github_transport import GitHubReaderTimeout
+            ref.side_effect = GitHubReaderTimeout()
+            self.assertEqual(self.sync_refused(), dict(refused, stage="github_reader_timeout"))
+            ref.side_effect = None
             refresh.assert_not_called()
             ref.return_value = answer(base)
             with patch.object(sys, "prefix", str(self.root / ("c" * 40) / "venv")):
@@ -722,9 +756,14 @@ class IntakeTimerTests(unittest.TestCase):
         ref = "refs/heads/" + LINUX_ONLY_BRANCH
         with self.native_sync("c" * 40) as (clone, rest, refresh), patch.object(clone, "_git") as git:
             git.return_value = f"{changed}\t{ref}"
-            for remote, sha in ((ref, "e" * 40), ("refs/heads/main", changed)):
+            from getzilla_factory.github_transport import GitHubReaderTimeout
+            rest.side_effect = GitHubReaderTimeout()
+            self.assertEqual(self.sync_refused(native_handoffs=True)["stage"], "github_reader_timeout")
+            rest.side_effect = None
+            for remote, sha, stage in ((ref, "e" * 40, "main_changed"),
+                                       ("refs/heads/main", changed, "trusted_base_unavailable")):
                 rest.return_value = json.dumps({"ref": remote, "object": {"type": "commit", "sha": sha}}).encode()
-                self.assertEqual(clone.main(native_handoffs=True), 2)
+                self.assertEqual(self.sync_refused(native_handoffs=True)["stage"], stage)
                 refresh.assert_not_called()
             rest.return_value = json.dumps({"ref": ref, "object": {"type": "commit", "sha": changed}}).encode()
             self.assertEqual(clone.main(native_handoffs=True), 0)
@@ -918,8 +957,10 @@ class IntakeTimerTests(unittest.TestCase):
                     {"ref": "refs/heads/main", "object": {"type": "commit", "sha": "c" * 40}}).encode()):
                 expect("main_changed")
             with patch.object(runner, "read_main", return_value=b"{}"):
-                expect("main_changed")
-            from getzilla_factory.github_transport import GitHubRateLimited
+                expect("trusted_base_unavailable")
+            from getzilla_factory.github_transport import GitHubRateLimited, GitHubReaderTimeout
+            with patch.object(runner, "read_main", side_effect=GitHubReaderTimeout()):
+                expect("github_reader_timeout")
             with patch.object(runner, "read_main", side_effect=GitHubRateLimited(1999999999)):
                 output = io.StringIO()
                 with redirect_stdout(output):
