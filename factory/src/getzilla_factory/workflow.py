@@ -472,6 +472,44 @@ class NativeWorkflowBoundary(WorkflowBoundary):
                 and record.get('graph_digest') == state['graph_digest']
                 and integration['current_head_sha'] == state['context']['head_sha'])
 
+    def _ready(self, state, nodes):
+        result = super()._ready(state, nodes)
+        # The installed Getzilla native product-root delivery profile supports
+        # precisely one two-node chain followed by an exact merge/rebind.
+        # Generic graphs (including non-product-root workflows) still use
+        # semantic prerequisite readiness without this delivery fence.
+        if self.product_root is None or self.repository_id != 'Dimkox/Getzilla' or len(nodes) != 2:
+            return result
+        first = [key for key, node in nodes.items() if not node['depends_on']]
+        if len(first) != 1:
+            return result
+        first = first[0]
+        successor = next(key for key in nodes if key != first)
+        if nodes[successor]['depends_on'] != [first]:
+            return result
+        context = state['context']
+        integration = context.get('observed_integration')
+        record = state['accepted'].get(first)
+        operation = integration.get('operation_key') if isinstance(integration, dict) else None
+        historical = (isinstance(operation, str) and HEX64.fullmatch(operation) is not None
+                      and isinstance(record, dict) and record.get('historical_integration') == operation
+                      and not self._accepted_current(state, first)
+                      and integration.get('merged_node') == first
+                      and integration.get('current_head_sha') == context['head_sha']
+                      and self._satisfied_dependency(state, first))
+        if historical and context['base_sha'].get(successor) == context['head_sha']:
+            return result
+        # A current semantic PASS is sufficient to stop rescheduling A,
+        # but cannot authorize a lease on the old B. On an inconsistent
+        # integration readback, never redispatch the already merged first node.
+        blocked = {successor: 'integration-required:' + first}
+        if integration is not None and not historical:
+            blocked[first] = 'integration-evidence-unavailable'
+        result['ready'] = [key for key in result['ready'] if key not in blocked]
+        for key, reason in blocked.items():
+            result['blocked'][key] = sorted(set(result['blocked'].get(key, []) + [reason]))
+        return result
+
     def _continuation_publication(self, cursor, initial, current):
         """Read the durable first-merge relation; it cannot mint a current PASS."""
         cursor.execute("""SELECT result FROM factory.command_results

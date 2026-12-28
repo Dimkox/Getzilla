@@ -3842,6 +3842,7 @@
         "factory/src/getzilla_factory/native_review_request.py",
         "factory/src/getzilla_factory/native_owner_gate.py",
         "factory/src/getzilla_factory/native_merge_consumer.py",
+        "factory/src/getzilla_factory/native_continuation.py",
         "factory/src/getzilla_factory/github_delivery_transport.py",
         "factory/src/getzilla_factory/github_delivery_ci.py",
         "factory/src/getzilla_factory/github_delivery_merge.py",

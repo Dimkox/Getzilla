@@ -1,0 +1,16 @@
+[Unit]
+Description=Refresh isolated public source for native DAG continuation
+
+[Service]
+Type=oneshot
+User=getzilla-intake-sync
+UMask=0022
+StateDirectory=getzilla-native-handoff-sync-linux-only-20261225
+StateDirectoryMode=0755
+ExecStart=/opt/getzilla-factory/current/venv/bin/python -IB -m getzilla_factory.intake_clone --native-handoffs
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=yes
+TimeoutStartSec=6min
+KillMode=control-group

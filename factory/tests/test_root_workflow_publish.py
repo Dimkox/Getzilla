@@ -394,6 +394,19 @@ class FirstMergeTransactionTests(unittest.TestCase):
         self.assertIsNone(self.publication)
         self.assertEqual(self.fixture.run("rev-parse", "HEAD"), self.fixture.value.base_sha)
 
+    def test_compiled_product_graph_waits_for_merge_before_successor_claim(self):
+        from unittest.mock import patch
+
+        self.fixture.run('checkout', '-q', '--detach', self.fixture.value.base_sha)
+        with patch.object(self.boundary, 'verify_authority', return_value=True):
+            readiness = self.boundary.ready(self.cursor)
+            self.assertEqual(readiness['ready'], [])
+            self.assertIn('integration-required:a', readiness['blocked']['b'])
+            with self.assertRaisesRegex(WorkflowRejected, 'integration-required:a'):
+                self.boundary.candidate(self.cursor, 'b')
+        self.assertEqual(self.intakes, [])
+        self.assertIsNone(self.publication)
+
     def test_exact_merge_rebinds_unspent_successor_and_unlocks_same_workflow(self):
         result = self.refresh()
         self.assertEqual(result["predecessor"], self.initial)
@@ -620,6 +633,13 @@ class FirstMergePostgresTests(unittest.TestCase):
             cur.execute("UPDATE factory.tasks SET state='ready_for_human' WHERE task_id=%s", (a,))
             cur.execute("SELECT deadline_at, cost_limit_micros, token_limit FROM factory.tasks WHERE task_id=%s", (b,))
             old_budget = cur.fetchone()
+        # The real SQL reader observes A's terminal PASS, but must never spend
+        # the original B allocation before the merged authority replaces it.
+        ready_before_merge = store.workflow_ready(owner="worker")
+        self.assertEqual(ready_before_merge["ready"], [])
+        self.assertIn("integration-required:a", ready_before_merge["blocked"]["b"])
+        with self.assertRaisesRegex(WorkflowRejected, "integration-required:a"):
+            store.workflow_ready(owner="worker", node_key="b")
         journal = PostgresDeliveryJournal(store, sample.actor)
         self.assertTrue(journal.prepare(value.operation_key, value.request()))
         journal.complete(value.operation_key, value.request(), ProposalObservation(
@@ -883,3 +903,73 @@ class NativeContinuationAuthorityInventoryTests(unittest.TestCase):
                         git('add', '--all')
                         git('commit', '-qm', 'change contract target')
                         self.assertFalse(port.verify_continuation_sources(current, git('rev-parse', 'HEAD')))
+class NativeProductReadinessTests(unittest.TestCase):
+    """The selected two-node product profile may spend B only after rebind."""
+
+    def setUp(self):
+        from pathlib import Path
+        from tempfile import TemporaryDirectory
+        from unittest.mock import Mock
+
+        tmp = TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        root = Path(tmp.name).resolve()
+        port = Mock(root=root)
+        port.owner.return_value = 'worker'
+        self.boundary = NativeWorkflowBoundary(root, 'Dimkox/Getzilla', product_root=str(uuid4()),
+            verify_authority=lambda *_: True, native_port=port)
+        nodes = [dict(key=key, depends_on=deps, source_sha256=str(index) * 64,
+                      covers=[f'AC-00{index}'], files=[key], interfaces=['api'], red=['red'], green=['green'])
+                 for index, (key, deps) in enumerate((('a', []), ('b', ['a'])), 1)]
+        self.initial = dict(graph_digest='a' * 64, authority_digest='b' * 64, owner='worker',
+            permission='allow', source_current=True, convergence='pass', nodes=nodes,
+            bindings={'a': 'first-task', 'b': 'old-successor'}, accepted={},
+            context=dict(goal='product', specification={'id': 'spec'}, decisions=[],
+                requirements={'AC-001': {}, 'AC-002': {}}, base_sha={'a': 'c' * 40, 'b': 'c' * 40},
+                head_sha='c' * 40, verification={'a': 'red-green'}, limits={'a': 1}))
+        self.initial['accepted']['a'] = self.boundary.acceptance_binding(self.initial, 'a')
+        self.boundary._load_current = lambda _: self.initial
+        self.cursor = Mock()
+
+    def test_consumed_first_result_waits_for_exact_durable_integration(self):
+        from getzilla_factory.workflow import WorkflowCandidate
+
+        readiness = self.boundary.ready(self.cursor)
+        self.assertEqual(readiness['ready'], [])
+        self.assertIn('integration-required:a', readiness['blocked']['b'])
+        with self.assertRaisesRegex(WorkflowRejected, 'integration-required:a'):
+            self.boundary.candidate(self.cursor, 'b')
+        with self.assertRaises(WorkflowRejected):
+            self.boundary.validate(self.cursor, WorkflowCandidate('b', 'old-successor', readiness['snapshot_digest']),
+                                   'worker', 'old-successor')
+
+    def rebound(self):
+        self.initial['authority_digest'] = 'e' * 64
+        self.initial['bindings']['b'] = 'new-successor'
+        self.initial['context']['head_sha'] = 'd' * 40
+        self.initial['context']['base_sha']['b'] = 'd' * 40
+        self.initial['context']['observed_integration'] = dict(merged_node='a', operation_key='f' * 64,
+            current_head_sha='d' * 40, old_base_sha='c' * 40, parent_head_sha='9' * 40, merge_tree='8' * 40)
+        self.initial['accepted']['a']['historical_integration'] = 'f' * 64
+
+    def test_only_exact_rebound_successor_is_ready(self):
+        self.rebound()
+        self.assertEqual(self.boundary.ready(self.cursor)['ready'], ['b'])
+        candidate = self.boundary.candidate(self.cursor, 'b')
+        self.assertEqual(candidate.factory_task_id, 'new-successor')
+        self.boundary.validate(self.cursor, candidate, 'worker', 'new-successor')
+
+    def test_same_content_with_wrong_history_or_stale_successor_base_is_not_ready(self):
+        self.rebound()
+        self.initial['accepted']['a']['historical_integration'] = '0' * 64
+        self.assertEqual(self.boundary.ready(self.cursor)['ready'], [])
+        self.initial['accepted']['a']['historical_integration'] = 'f' * 64
+        self.initial['context']['base_sha']['b'] = 'c' * 40
+        self.assertEqual(self.boundary.ready(self.cursor)['ready'], [])
+
+    def test_generic_profiles_keep_semantic_dependency_readiness(self):
+        self.boundary.product_root = None
+        self.assertEqual(self.boundary.ready(self.cursor)['ready'], ['b'])
+        self.boundary.product_root = str(uuid4())
+        self.boundary.repository_id = 'owner/repo'
+        self.assertEqual(self.boundary.ready(self.cursor)['ready'], ['b'])
