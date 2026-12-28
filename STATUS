@@ -2407,3 +2407,8 @@
 2026-12-28T16:02:32Z fix 0 PR#1281 #1295 old app rejected #1263, 9903ae4b checked bot and merge, 76 passed
 2026-12-28T16:02:32Z fix 0 PR#1281 #799 full inventory 720s inside 900s, 14 scoped checks passed
 2026-12-28T16:02:32Z build 0 PR#1281 132d94ad exact base c14716a2, tree 96a84fb8, verification in progress
+2026-12-28T16:14:14Z fit 1 PR#1281 132d94ad nodes 601852 and bytes 1304595 exceeded limits, split #799
+2026-12-28T16:14:14Z test 0 PR#1281 48a06544 417 passed, one Windows skip, 32 PG, real #1263 readback OK
+2026-12-28T16:14:14Z fit 0 PR#1281 48a06544 on c14716a2 6ad66794, no limits changed
+2026-12-28T16:14:14Z review 0 PR#1281 48a06544055c236f1f7013c4eacb090c028288a0
+2026-12-28T16:14:14Z fit 1 PR#1281 separate #799 d02dce4e exceeded AST, local only, no push
