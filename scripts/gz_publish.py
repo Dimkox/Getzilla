@@ -474,6 +474,36 @@ class NativeOwnerGateTransport:
             return None
         return {'merge_sha':merge,'merge_tree':commit['tree']['sha']}
 
+    def handoffs(self,merge_sha):
+        """Independently read the existing sync account's exact non-writable clone.
+
+        This is the operator-only read boundary, never the intake or model
+        worker and never a clone update. The existing source adapter performs
+        its own whole-checkout custody and exact remote head verification.
+        """
+        import fcntl
+        from scripts.getzilla_factory_intake import read_git, read_linux, trusted
+        from getzilla_factory.github_intake_context import RepositoryIntakeContextSource
+        from getzilla_factory.intake_clone import NATIVE_HANDOFF_STATE,sync_uid
+        state=NATIVE_HANDOFF_STATE
+        owner=sync_uid()
+        info=state.lstat()
+        require(state.resolve()==state and owner!=os.geteuid() and stat.S_ISDIR(info.st_mode)
+                and info.st_uid==owner and stat.S_IMODE(info.st_mode)==0o755
+                and not os.access(state,os.W_OK),'untrusted continuation clone custody')
+        descriptor=os.open(state,os.O_DIRECTORY|os.O_NOFOLLOW)
+        try:
+            fresh=os.fstat(descriptor)
+            require((fresh.st_dev,fresh.st_ino)==(info.st_dev,info.st_ino),'continuation clone changed')
+            fcntl.flock(descriptor,fcntl.LOCK_SH|fcntl.LOCK_NB)
+            source=RepositoryIntakeContextSource(state/'clone',owner_uid=owner,fetch=read_linux,
+                trusted=trusted,read_git=read_git,base_ref=api.LINUX_ONLY_BRANCH)
+            architecture,governance=source.build_native_handoffs(merge_sha)
+            from dataclasses import asdict
+            return {'architecture':asdict(architecture),'governance':asdict(governance)}
+        finally:
+            os.close(descriptor)
+
     def for_confirmation(self,after):
         return NativeOwnerComments(after)
 

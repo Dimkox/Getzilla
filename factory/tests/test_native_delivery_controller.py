@@ -58,6 +58,20 @@ class ControllerTests(unittest.TestCase):
         self.assertEqual((self.transport.pushed,self.transport.created,self.transport.promoted),(1,1,1))
         self.assertEqual(self.ci.observe_ci.call_count,2)
 
+    def test_resume_closed_only_never_reenters_publication_or_merge(self):
+        self.controller.advance_verified(self.value.task_id,self.value.workspace_result_digest,self.value.subject_digest)
+        self.controller.merge_consumer=Mock()
+        self.assertIsNone(self.controller.observe_closed_verified(self.value.task_id,self.value.workspace_result_digest,
+            self.value.subject_digest))
+        self.controller.merge_consumer.observe.assert_not_called()
+        current=self.transport.snapshot
+        self.transport.snapshot=replace(current,proposals=(replace(current.proposals[0],state='CLOSED'),))
+        self.controller.merge_consumer.observe.return_value='observed-merge'
+        self.assertEqual(self.controller.observe_closed_verified(self.value.task_id,self.value.workspace_result_digest,
+            self.value.subject_digest),'observed-merge')
+        self.controller.merge_consumer.observe.assert_called_once_with(self.value,42)
+        self.assertEqual((self.transport.pushed,self.transport.created,self.transport.promoted),(1,1,1))
+
     def test_confirmed_owner_invokes_existing_merge_consumer_with_exact_grant(self):
         owner=Mock()
         owner.advance.return_value='awaiting_merge'
@@ -141,6 +155,7 @@ class ControllerTests(unittest.TestCase):
         f.service.semantic_adjudicator_store=Mock()
         f.service.semantic_adjudicator_store.adjudication_material.return_value=material
         qualified=SimpleNamespace(document=SimpleNamespace(document_digest='f'*64,task_id=f.result.task_id,
+            repository_id=record.binding.repository_id,input_head_sha=record.binding.exact_base_sha,
             risk_level=root.risk_level,diff_limit=root.diff_limit,bindings=bindings))
         with patch('getzilla_factory.native_holdout_document.read_native_holdout_source',return_value=qualified) as source, \
                 patch('getzilla_factory.native_holdout_document.verify_pinned_native_holdout',return_value=verdict) as verify:

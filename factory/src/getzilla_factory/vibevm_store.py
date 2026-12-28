@@ -553,10 +553,11 @@ class VibeVMStore:
         if (after.st_dev, after.st_ino) != (metadata.st_dev, metadata.st_ino):
             raise VibeVMStoreError("generation_manifest_mismatch")
 
-    def _locked_root(self):
+    def _locked_root(self, *, read_only=False):
         descriptor = None
         try:
-            descriptor = os.open(".generation.lock", os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600,
+            access = os.O_RDONLY | os.O_NONBLOCK if read_only else os.O_RDWR
+            descriptor = os.open(".generation.lock", os.O_CREAT | access | os.O_NOFOLLOW, 0o600,
                                  dir_fd=self._fds[self.root])
             value = os.fstat(descriptor)
         except OSError as error:
@@ -566,7 +567,7 @@ class VibeVMStore:
         if not stat.S_ISREG(value.st_mode) or value.st_uid != os.geteuid() or value.st_nlink != 1:
             os.close(descriptor)
             raise VibeVMStoreError("generation_lock_unsafe")
-        return os.fdopen(descriptor, "a+b")
+        return os.fdopen(descriptor, "rb" if read_only else "a+b")
 
     def materialize(self, lock, owner_text: str, managed_text: str, *, crash_before_switch=False) -> str:
         self._check_paths()
@@ -630,22 +631,37 @@ class VibeVMStore:
             if staging.exists():
                 shutil.rmtree(staging)
 
+    def _read_active_pointer(self):
+        descriptor = os.open("active", os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=self._fds[self.root])
+        try:
+            metadata = os.fstat(descriptor)
+            if not stat.S_ISREG(metadata.st_mode) or metadata.st_uid != os.geteuid() or metadata.st_nlink != 1:
+                raise VibeVMStoreError("active_generation_corrupt")
+            with os.fdopen(descriptor, "rb", closefd=False) as source:
+                return source.read().decode("utf-8").strip()
+        except UnicodeDecodeError:
+            raise VibeVMStoreError("active_generation_corrupt") from None
+        finally:
+            os.close(descriptor)
+
     def active_generation(self):
         self._check_paths()
         try:
-            descriptor = os.open("active", os.O_RDONLY | os.O_NOFOLLOW, dir_fd=self._fds[self.root])
+            # An empty store needs no lock file. Open the pointer only under the
+            # publication lock so replacement cannot unlink it before fstat.
+            visible = os.stat("active", dir_fd=self._fds[self.root], follow_symlinks=False)
         except FileNotFoundError:
             return None
         except OSError as error:
             raise VibeVMStoreError("active_generation_corrupt") from error
-        with os.fdopen(descriptor, "rb") as source:
-            metadata = os.fstat(source.fileno())
-            if not stat.S_ISREG(metadata.st_mode) or metadata.st_uid != os.geteuid() or metadata.st_nlink != 1:
-                raise VibeVMStoreError("active_generation_corrupt")
-            try:
-                value = source.read().decode("utf-8").strip()
-            except UnicodeDecodeError:
-                raise VibeVMStoreError("active_generation_corrupt") from None
+        if not stat.S_ISREG(visible.st_mode):
+            raise VibeVMStoreError("active_generation_corrupt")
+        try:
+            with self._locked_root(read_only=True) as read_lock:
+                fcntl.flock(read_lock, fcntl.LOCK_SH)
+                value = self._read_active_pointer()
+        except OSError as error:
+            raise VibeVMStoreError("active_generation_corrupt") from error
         if not _valid_digest(value):
             raise VibeVMStoreError("active_generation_corrupt")
         try:

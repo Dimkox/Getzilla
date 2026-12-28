@@ -139,6 +139,19 @@ class MergedEffectTests(unittest.TestCase):
         self.assertEqual(proof.observed_base_tip,self.tip)
         self.assertEqual(self.run('rev-parse','HEAD'),self.expectation.merge_sha)
 
+    def test_workflow_root_fast_forward_only_from_clean_exact_base(self):
+        self.run('checkout','-q','--detach',self.value.base_sha)
+        root=self.observer.transport.repository_root
+        (root/'payload.txt').write_text('uncommitted user change')
+        with self.assertRaisesRegex(DeliveryError,'continuation_root_not_clean'):
+            self.observer.transport.advance_workflow_root(self.value,self.expectation.merge_sha)
+        self.assertEqual(self.run('rev-parse','HEAD'),self.value.base_sha)
+        self.assertEqual((root/'payload.txt').read_text(),'uncommitted user change')
+        self.run('restore','--','payload.txt')
+        self.observer.transport.advance_workflow_root(self.value,self.expectation.merge_sha)
+        self.assertEqual(self.run('rev-parse','HEAD'),self.expectation.merge_sha)
+        self.assertEqual(self.run('status','--porcelain'),'')
+
     def test_unmerged_and_ambiguous_proposal_refused(self):
         self.pr["merged"] = False
         with self.assertRaises(DeliveryError):

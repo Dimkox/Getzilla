@@ -80,6 +80,24 @@ class NativeDeliveryController:
         self.codex_receipt_grant=codex_receipt_grant
         self.merge_consumer,self.merge_external_grant=merge_consumer,merge_external_grant
 
+    def observe_closed_verified(self,task_id,workspace_result_digest,subject_digest):
+        """Resume only an independently observed closed effect; never publish or merge here."""
+        if self.merge_consumer is None:
+            return None
+        material=self.service.get_workspace_result(task_id,workspace_result_digest,actor=self.actor)
+        subject=DeliverySubject.from_verified(self.service,material['result'],subject_digest,
+            base_ref=self.transport.base_ref,actor=self.actor)
+        current=self.transport.observe(subject)
+        if (not isinstance(current,PublicationSnapshot) or len(current.proposals)!=1
+                or (current.repository_id,current.base_ref,current.head_ref)!=(subject.repository_id,subject.base_ref,subject.head_ref)):
+            return None
+        proposal=current.proposals[0]
+        if (proposal.state!='CLOSED' or (proposal.repository_id,proposal.base_ref,proposal.base_sha,
+                proposal.head_ref,proposal.head_sha,proposal.operation_key)!=(subject.repository_id,subject.base_ref,
+                subject.base_sha,subject.head_ref,subject.head_sha,subject.operation_key)):
+            return None
+        return self.merge_consumer.observe(subject,proposal.number)
+
     def advance_verified(self, task_id, workspace_result_digest, subject_digest):
         material = self.service.get_workspace_result(task_id, workspace_result_digest, actor=self.actor)
         execution = material['result']
@@ -209,36 +227,46 @@ def verify_pinned_verdict_readback(service, subject, stored, document, verifier)
         raise ContractError('native_holdout_replay_authority_mismatch')
 
 
+def _pinned_request(result,document,verifier,validator_actor,adjudicator_actor):
+    return {'contract': 'factory.native.delivery-verification/v1', 'task_id': result.task_id,
+        'workspace_result_digest': result.workspace_result_digest, 'head_sha': result.exact_head_sha,
+        'holdout_digest': document.document_digest, 'verifier': verifier.to_dict(),
+        'validator': validator_actor.actor_id, 'adjudicator': adjudicator_actor.actor_id}
+
+
+def _pinned_receipt_readback(service,result,document,verifier,actor,receipt):
+    from .semantic_contracts import SemanticVerdictV1
+    if (type(receipt) is not dict or set(receipt) != {'subject_digest', 'verdict_digest', 'decision'}):
+        raise DeliveryError('native_verification_receipt_invalid')
+    stored = service.get_semantic_verdict(result.task_id, receipt['subject_digest'], actor=actor)
+    verdict = SemanticVerdictV1.from_dict(stored['verdict'])
+    record = service.get_semantic_subject(result.task_id, receipt['subject_digest'], actor=actor)
+    verdict.validate_for(record.subject)
+    if (record.binding.task_id != result.task_id or record.binding.run_id != result.run_id
+            or record.binding.workspace_result_digest != result.workspace_result_digest
+            or record.binding.exact_head_sha != result.exact_head_sha
+            or record.binding.repository_id != document.repository_id
+            or record.binding.exact_base_sha != document.input_head_sha
+            or verdict.subject_digest != receipt['subject_digest']
+            or verdict.digest != receipt['verdict_digest'] or verdict.digest != stored['verdict_digest']
+            or verdict.decision != receipt['decision']):
+        raise DeliveryError('native_verification_receipt_invalid')
+    verify_pinned_verdict_readback(service,record.subject,stored,document,verifier)
+    return verdict
+
+
+
 def verify_or_reuse_pinned(service, result, path, digest, scratch, *, verifier, validator_actor,
                            adjudicator_actor, actor):
     """Use the existing immutable command journal; never reuse unbound evidence."""
     from .contracts import canonical_digest
     from .native_holdout_document import read_native_holdout_source, verify_pinned_native_holdout
-    from .semantic_contracts import SemanticVerdictV1
 
     qualified = read_native_holdout_source(service, result, path, digest, actor=actor, enabled=True)
-    request = {'contract': 'factory.native.delivery-verification/v1', 'task_id': result.task_id,
-        'workspace_result_digest': result.workspace_result_digest, 'head_sha': result.exact_head_sha,
-        'holdout_digest': qualified.document.document_digest, 'verifier': verifier.to_dict(),
-        'validator': validator_actor.actor_id, 'adjudicator': adjudicator_actor.actor_id}
+    request = _pinned_request(result,qualified.document,verifier,validator_actor,adjudicator_actor)
     key, action = canonical_digest(request), 'native.delivery.verification/v1'
-
     def readback(receipt):
-        if (type(receipt) is not dict or set(receipt) != {'subject_digest', 'verdict_digest', 'decision'}):
-            raise DeliveryError('native_verification_receipt_invalid')
-        stored = service.get_semantic_verdict(result.task_id, receipt['subject_digest'], actor=actor)
-        verdict = SemanticVerdictV1.from_dict(stored['verdict'])
-        record = service.get_semantic_subject(result.task_id, receipt['subject_digest'], actor=actor)
-        verdict.validate_for(record.subject)
-        if (record.binding.task_id != result.task_id or record.binding.run_id != result.run_id
-                or record.binding.workspace_result_digest != result.workspace_result_digest
-                or record.binding.exact_head_sha != result.exact_head_sha
-                or verdict.subject_digest != receipt['subject_digest']
-                or verdict.digest != receipt['verdict_digest'] or verdict.digest != stored['verdict_digest']
-                or verdict.decision != receipt['decision']):
-            raise DeliveryError('native_verification_receipt_invalid')
-        verify_pinned_verdict_readback(service,record.subject,stored,qualified.document,verifier)
-        return verdict
+        return _pinned_receipt_readback(service,result,qualified.document,verifier,actor,receipt)
 
     with service.store._transaction() as cursor:
         replay, receipt, _ = service.store._command_replay(cursor, key, actor, action, request)
@@ -278,6 +306,25 @@ def tick_native_candidate(service, controller, holdout_path, holdout_digest, scr
     if len(candidates) != 1:
         return {'state': 'ambiguous_result' if candidates else 'waiting_result', 'task_id': document.task_id}
     result = service.get_workspace_result(document.task_id, candidates[0]['workspace_result_digest'], actor=actor)['result']
+    # A prior protected merge may already have advanced the dedicated root
+    # before the successor transaction committed. Resume only the exact closed
+    # effect from independently stored, pinned semantic evidence. Open proposals
+    # still require the current original-source verification below.
+    if isinstance(controller,NativeDeliveryController) and controller.merge_consumer is not None:
+        from .contracts import canonical_digest
+        if task.intent_digest!=document.intent_digest:
+            raise DeliveryError('native_delivery_task_binding')
+        request=_pinned_request(result,document,verifier,validator_actor,adjudicator_actor)
+        with service.store._transaction() as cursor:
+            replay,receipt,_=service.store._command_replay(cursor,canonical_digest(request),actor,
+                'native.delivery.verification/v1',request)
+        if replay:
+            pinned=_pinned_receipt_readback(service,result,document,verifier,actor,receipt)
+            if pinned.decision=='pass':
+                observed=controller.observe_closed_verified(document.task_id,result.workspace_result_digest,pinned.subject_digest)
+                if observed is not None:
+                    return {'task_id':document.task_id,'workspace_result_digest':result.workspace_result_digest,
+                            'subject_digest':pinned.subject_digest,**asdict(observed)}
     verdict = verify_or_reuse_pinned(service, result, holdout_path, holdout_digest, scratch, verifier=verifier,
         validator_actor=validator_actor, adjudicator_actor=adjudicator_actor, actor=actor)
     if verdict.decision != 'pass':

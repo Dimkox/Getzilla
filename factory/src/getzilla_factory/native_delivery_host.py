@@ -103,6 +103,7 @@ def _grant(authority_port, root, policy_id, subject, key):
 def run_host_tick(profile, settings, *, authority_port, review_transport, owner_gate_transport):
     from .native_owner_gate import NativeOwnerGate
     from .native_merge_consumer import NativeMergeConsumer
+    from .native_continuation import NativeContinuation
     from .native_review_request import NativeReviewRequester
     from .server import load_actors, _runtime_readiness
 
@@ -124,7 +125,7 @@ def run_host_tick(profile, settings, *, authority_port, review_transport, owner_
     actors=load_actors(settings.actors_file)
     identity=ValidatorIdentityV1.from_dict(profile['validator'])
     actor=_actor(actors,profile['operator_id'],'operator',repo,
-                 {'task:read','semantic:read','semantic:publish','semantic:assign'})
+                 {'task:read','task:submit','semantic:read','semantic:publish','semantic:assign'})
     validator_actor=_actor(actors,identity.validator_id,'validator',repo,{'semantic:validate'})
     adjudicator_actor=_actor(actors,profile['adjudicator_id'],'adjudicator',repo,{'semantic:adjudicate'})
     if len({actor.actor_id,validator_actor.actor_id,adjudicator_actor.actor_id})!=3:
@@ -146,7 +147,10 @@ def run_host_tick(profile, settings, *, authority_port, review_transport, owner_
             reviewer=profile['reviewer_account'] if profile['review_mode']=='native_app' else None),
         owner_external_grant=lambda subject,key:authority_port.grant(root,profile['policy_id'],'mcp__jira__native_owner_merge_confirmation',key),
         codex_receipt_grant=lambda subject,key:authority_port.grant(root,profile['policy_id'],'mcp__jira__native_codex_review_receipt',key),
-        merge_consumer=NativeMergeConsumer(service,actor,transport,owner_gate_transport,profile['owner_account']),
+        merge_consumer=NativeMergeConsumer(service,actor,transport,owner_gate_transport,profile['owner_account'],
+            continuation=NativeContinuation(service,actor,transport,owner_gate_transport,profile['product_root'],
+                profile['session_id'],lambda subject,key:authority_port.grant(root,profile['policy_id'],'mcp__factory__native_continuation',key),
+                recheck_grant=lambda subject,key:authority_port.recheck(root,profile['policy_id'],'mcp__factory__native_continuation',key))),
         merge_external_grant=lambda subject,key:authority_port.grant(root,profile['policy_id'],'mcp__github__native_merge',key))
     return tick_native_candidate(service,controller,Path(profile['holdout_path']),profile['holdout_digest'],
         Path(profile['scratch']),verifier=identity,validator_actor=validator_actor,adjudicator_actor=adjudicator_actor,actor=actor)

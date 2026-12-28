@@ -11,7 +11,7 @@ import math
 import time
 import uuid
 
-from .contracts import HEX64, ContractError, TaskIntakeV1, canonical_digest, canonical_json
+from .contracts import HEX64, ContractError, M0AuthorityV1, TaskIntakeV1, canonical_digest, canonical_json
 from .decision_contracts import DecisionRecordV1
 from .result_contracts import ResultEnvelopeV2, ordinary_result_wire
 from .result_dispatch import DispatchClaim, DispatchOutcome
@@ -3541,6 +3541,13 @@ class PostgresFactoryStore:
             replacement, root, publication, bindings, a, b, proof = prepared
             if bound_authority(expectation) is not True:
                 raise WorkflowRejected('continuation-authority-required')
+            # Readers validate against tasks.created_at (transaction start).
+            # The observation must also still be fresh after acquiring the locks.
+            m0 = request_handoffs['m0_authority']
+            cursor.execute("SELECT transaction_timestamp(), clock_timestamp()")
+            created_at, checked_at = cursor.fetchone()
+            M0AuthorityV1.from_dict(m0, now=created_at)
+            M0AuthorityV1.from_dict(m0, now=checked_at)
             result = self._intake_transaction(replacement, actor, correlation_id=key, shared_cursor=cursor)
             if not result.created or result.task.task_id == bindings[b]:
                 raise WorkflowRejected('continuation-successor-not-rebound')
@@ -3550,6 +3557,9 @@ class PostgresFactoryStore:
                 merged_evidence=proof, operation_key=observation.operation_key, observation=observation.to_dict())
             if bound_authority(expectation) is not True:
                 raise WorkflowRejected('continuation-authority-required')
+            # If intake waited, reject inside the shared transaction so it rolls back.
+            cursor.execute("SELECT clock_timestamp()")
+            M0AuthorityV1.from_dict(m0, now=cursor.fetchone()[0])
             self._record_command(cursor, key, actor, action, digest, key, response)
             return response
 
