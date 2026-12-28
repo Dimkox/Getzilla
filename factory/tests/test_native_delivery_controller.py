@@ -191,6 +191,57 @@ class BoundedRunnerTests(unittest.TestCase):
 
 
 class HostCompositionTests(unittest.TestCase):
+    def test_native_publisher_requires_the_installed_packet_off_state(self):
+        import os
+        import tempfile
+        from types import SimpleNamespace
+        from unittest.mock import patch
+        from getzilla_factory import native_delivery_host as host
+
+        marker = b'FACTORY_PACKET_BASE_REF=main\n'
+        env = {'FACTORY_NATIVE_DELIVERY_ENABLED': 'true', 'FACTORY_NATIVE_PACKET_SELECTOR': 'off',
+               'FACTORY_PACKET_BASE_REF': 'main', 'GZ_AUTOMERGE_BASE_REF': 'l5/linux-only-20261225'}
+        with (tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ, env, clear=True),
+              patch.object(host, 'PACKET_SELECTOR', Path(tmp) / 'getzilla-packet.conf', create=True),
+              patch.object(host, '_verify_directory') as directory, patch.object(host, '_read') as read,
+              patch.object(host, 'read_profile') as profile, patch.object(host.FactorySettings, 'from_environment') as settings,
+              patch.object(host, 'run_host_tick', return_value={'state': 'waiting_result'}) as tick):
+            def invoke():
+                return host.main(authority_port=object(), review_transport=object(), owner_gate_transport=object())
+
+            info = SimpleNamespace(st_uid=0, st_mode=0o100644)
+            read.return_value = (marker, info)
+            self.assertEqual(invoke(), 0)
+            tick.assert_called_once()
+            directory.assert_any_call(Path(tmp))
+            profile.reset_mock()
+            settings.reset_mock()
+            for name in ('FACTORY_PACKET_BASE', 'FACTORY_LINUX_ONLY_ISSUE', 'FACTORY_WORKER_PROFILE_FILE',
+                         'FACTORY_WORKER_REPOSITORY', 'FACTORY_PACKET_BASE_REF', 'FACTORY_NATIVE_PACKET_SELECTOR',
+                         'GZ_AUTOMERGE_BASE_REF'):
+                with self.subTest(name=name), patch.dict(os.environ, {name: 'other'}):
+                    self.assertEqual(invoke(), 1)
+            for name in ('FACTORY_PACKET_BASE_REF', 'FACTORY_NATIVE_PACKET_SELECTOR'):
+                with patch.dict(os.environ):
+                    del os.environ[name]
+                    self.assertEqual(invoke(), 1)
+            for raw, uid, mode in ((marker + b'FACTORY_PACKET_BASE=old\n', 0, 0o644),
+                                   (marker, 123, 0o644), (marker, 0, 0o664)):
+                read.return_value = raw, SimpleNamespace(st_uid=uid, st_mode=mode)
+                self.assertEqual(invoke(), 1)
+            read.return_value = marker, info
+            for unit in ('getzilla-factory.service', 'getzilla-factory-worker.service'):
+                packet = Path(tmp) / (unit + '.d') / '99-packet-worker.conf'
+                packet.parent.mkdir()
+                packet.touch()
+                self.assertEqual(invoke(), 1)
+                packet.unlink()
+            read.side_effect = ValueError('missing selector')
+            self.assertEqual(invoke(), 1)
+            profile.assert_not_called()
+            settings.assert_not_called()
+            tick.assert_called_once()
+
     def test_native_host_refuses_simultaneous_packet_scope_before_reading_secrets(self):
         from unittest.mock import patch
         import os

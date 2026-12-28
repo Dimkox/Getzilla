@@ -703,7 +703,7 @@ def main():
         return native_main(authority_port=NativeDeliveryAuthority(BoundedGitHubRunner()),
                            review_transport=NativeReviewTransport(), owner_gate_transport=NativeOwnerGateTransport(),
                            release_factory=compose_native_release)
-    if native != "false":
+    if native != "false" or "FACTORY_NATIVE_PACKET_SELECTOR" in os.environ:
         print("Factory publication failed invalid native profile", file=sys.stderr)
         return 1
     try:

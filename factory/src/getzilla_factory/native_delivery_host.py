@@ -12,6 +12,7 @@ import os
 from uuid import UUID
 
 from .contracts import HEX64
+from .github_intake_context import LINUX_ONLY_BRANCH
 from .github_delivery import DeliveryError, PostgresDeliveryJournal, selected_linux_delivery_base
 from .github_delivery_ci import CheckRequirement, GhCIObserver
 from .github_delivery_transport import GhBranchTransport
@@ -26,6 +27,7 @@ from .store import (PostgresFactoryStore, PostgresSemanticCoordinatorStore,
 
 
 PROFILE = Path('/etc/getzilla/native-delivery.json')
+PACKET_SELECTOR = Path('/etc/systemd/system/getzilla-packet.conf')
 _FIELDS = {'version', 'repository', 'base_ref', 'workflow_root', 'product_root', 'holdout_path',
     'holdout_digest', 'scratch', 'operator_id', 'validator', 'adjudicator_id', 'gh_path', 'gh_sha256',
     'git_path', 'git_sha256', 'auth_environment', 'policy_id', 'session_id','review_request_author','owner_account','reviewer_account','review_mode'}
@@ -163,10 +165,42 @@ def run_host_tick(profile, settings, *, authority_port, review_transport, owner_
         holdout_version=profile['version'])
 
 
+def _packet_inactive():
+    """Distinguish the installed packet-worker-off marker from an active packet."""
+    if 'FACTORY_PACKET_BASE' in os.environ or 'FACTORY_LINUX_ONLY_ISSUE' in os.environ:
+        return False
+    if 'FACTORY_NATIVE_PACKET_SELECTOR' not in os.environ:
+        return 'FACTORY_PACKET_BASE_REF' not in os.environ
+    if (os.environ['FACTORY_NATIVE_PACKET_SELECTOR'] != 'off'
+            or 'FACTORY_WORKER_PROFILE_FILE' in os.environ or 'FACTORY_WORKER_REPOSITORY' in os.environ
+            or os.environ.get('FACTORY_PACKET_BASE_REF') != 'main'
+            or os.environ.get('GZ_AUTOMERGE_BASE_REF') != LINUX_ONLY_BRANCH):
+        return False
+    # gf_deploy.sh retains this one line only after removing both packet drop-ins.
+    system = PACKET_SELECTOR.parent
+    _verify_directory(system)
+    raw, info = _read(PACKET_SELECTOR, 'native_packet_selector_unavailable')
+    if (info.st_uid != 0 or stat.S_IMODE(info.st_mode) != 0o644
+            or raw != b'FACTORY_PACKET_BASE_REF=main\n'):
+        return False
+    for service in ('getzilla-factory.service', 'getzilla-factory-worker.service'):
+        directory = system / (service + '.d')
+        try:
+            directory.lstat()
+        except FileNotFoundError:
+            continue
+        _verify_directory(directory)
+        try:
+            (directory / '99-packet-worker.conf').lstat()
+        except FileNotFoundError:
+            continue
+        return False
+    return True
+
+
 def main(*,authority_port=None,review_transport=None,owner_gate_transport=None,release_factory=None):
     try:
-        if os.environ.get('FACTORY_NATIVE_DELIVERY_ENABLED')!='true' or any(os.environ.get(key) for key in
-            ('FACTORY_PACKET_BASE','FACTORY_PACKET_BASE_REF','FACTORY_LINUX_ONLY_ISSUE')):
+        if os.environ.get('FACTORY_NATIVE_DELIVERY_ENABLED')!='true' or not _packet_inactive():
             raise DeliveryError('native_delivery_profile_not_enabled_or_packet_conflict')
         if authority_port is None or review_transport is None or owner_gate_transport is None:
             raise DeliveryError('native_delivery_authority_port_required')

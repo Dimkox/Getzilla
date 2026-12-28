@@ -1,0 +1,10 @@
+[Unit]
+Description=Check the selected native Factory graph for delivery
+
+[Timer]
+# Replace the packet intervals on this timer. Keep the same oneshot service.
+OnActiveSec=
+OnUnitInactiveSec=
+OnActiveSec=1s
+OnUnitInactiveSec=180s
+AccuracySec=5s
