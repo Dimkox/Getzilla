@@ -2328,3 +2328,6 @@
 2026-12-28T13:14:04Z review_result 1 PR#1277 28683bbe M0 stale at transaction plus API budget
 2026-12-28T13:14:04Z review_result 1 PR#1279 e8d5b6a5 SQLite NUL and row identity comparison
 2026-12-28T13:14:04Z fit 1 #1285 8b4a454e sync new base ad8a6c20 for separated Trust CI diff
+2026-12-28T13:17:37Z push 0 #1285 22d24f19 tests 53+3 and FIT pass on ad8a6c20
+2026-12-28T13:17:37Z review 0 PR#1286 22d24f19eecbdea7a5686f7dced63414f211d072
+2026-12-28T13:17:37Z claw 1 ad8a6c20 Trust CI api doctor ApprovalError, unchanged services
