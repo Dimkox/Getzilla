@@ -198,6 +198,10 @@ class WorkerProcess:
                     noticed = (reason, now)
                 delay = max(0.0, (steps[-1].next_due_at - now).total_seconds())
                 stop_event.wait(delay)
+            elif steps and all(step.transition == 'claim-lost' for step in steps):
+                # A cycle that lost every claim before handoff delivered no lease. Back off for the
+                # configured idle delay instead of looping immediately or logging a false resume.
+                stop_event.wait(self.worker.idle_delay.total_seconds())
             elif noticed is not None:
                 print(f"factory worker: work resumed after {noticed[0]}", file=sys.stderr)
                 noticed = None
