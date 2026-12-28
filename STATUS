@@ -2493,3 +2493,7 @@
 2026-12-28T19:25:23Z ci 1 PR#1300 merge 273e2068 shard 1 #799 at 308.93s job 161967230139
 2026-12-28T19:25:23Z deploy 1 PR#1300 hold on 405a9f2b pending green protected merge, no retry #799/8161689424
 2026-12-28T19:25:23Z observer 0 PR#1298 old answer belongs to 83e9121b, new reply is INCONCLUSIVE on 90331609
+2026-12-28T19:32:40Z ci 0 PR#1298 Linux 161979194711, GitGuardian 161971814276 on 90331609
+2026-12-28T19:32:40Z merged 0 PR#1298 00d2ca53, exact tree and parents, GZDEV-258/14096-14097
+2026-12-28T19:32:40Z test 1 #799 reproduced report-unavailable at 311.793s on 273e2068, 3 delayed joins
+2026-12-28T19:32:40Z test 0 #799 09729096 signals before join, 3/3 threads stopped, same 5s deadline
