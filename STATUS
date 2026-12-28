@@ -2358,3 +2358,9 @@
 2026-12-28T14:11:22Z review 0 PR#1291 cd39c6da26e292d718bf6b3eefa56f830e61b3ea
 2026-12-28T14:11:22Z stage 0 PR#1281 standby 0acb8f0a installed, separate PG17 restore and 036 passed
 2026-12-28T14:14:48Z verdict APPROVE PR#1291 cd39c6da26e292d718bf6b3eefa56f830e61b3ea Grok; Jira265/13895
+2026-12-28T14:26:10Z review_result 0 PR#1291 cd39c6da four CLI approvals Jira265/13894, Grok 13895
+2026-12-28T14:26:10Z journal 0 PR#1281 88 prior PRs verified, 87 merged and one closed, none pending
+2026-12-28T14:26:10Z pause 0 PR#1281 saved timers and journals, stopped server and worker, zero leases
+2026-12-28T14:26:10Z backup 0 PR#1281 final01 15fac576 restored on PG17, 48 tables roles and ACL checked
+2026-12-28T14:26:10Z migrate 0 PR#1281 factory_lab 036 only, 36 checksums, identity verified, no pending
+2026-12-28T14:26:10Z claw 0 PR#1281 0acb8f0a ready HTTP200 worker #1290 restarts=0, intake not started
