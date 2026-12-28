@@ -2402,3 +2402,8 @@
 2026-12-28T15:42:46Z review 0 PR#1279 d9bb3ac7564135894321f13ca9bb0576ffe3e1d3
 2026-12-28T15:46:19Z review_result INCONCLUSIVE PR#1279 d9bb3ac7564135894321f13ca9bb0576ffe3e1d3
 2026-12-28T15:49:42Z review_cli 0 PR#1279 d9bb3ac7 approved 4/4 GZDEV-265/13945 after repair, App quota still separate
+2026-12-28T16:02:32Z merge 0 PR#1279 c14716a22eac004392a79e4209a54bc4ded90870 Linux 161850904481 GG passed
+2026-12-28T16:02:32Z test 1 PR#1280 push 949c5db9 installer report unavailable #799, no workflow rerun
+2026-12-28T16:02:32Z fix 0 PR#1281 #1295 old app rejected #1263, 9903ae4b checked bot and merge, 76 passed
+2026-12-28T16:02:32Z fix 0 PR#1281 #799 full inventory 720s inside 900s, 14 scoped checks passed
+2026-12-28T16:02:32Z build 0 PR#1281 132d94ad exact base c14716a2, tree 96a84fb8, verification in progress
