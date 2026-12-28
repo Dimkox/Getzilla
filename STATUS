@@ -2427,3 +2427,6 @@
 2026-12-28T16:45:49Z ops 0 PR#1281 queue idle, copies checked, standby installed GZDEV-258/13972
 2026-12-28T16:45:49Z deploy 0 PR#1281 405a9f2be48b42d129242b8b7a9df1d8f38422e8 Claw Factory HTTP 200 schema 036 #1290
 2026-12-28T16:45:49Z worker 0 #1290 099ec3e7472e4e899f7ce6288c4d9693 zero restarts; report and reconcile on
+2026-12-28T16:50:34Z test 0 #1290 installed 405a9f2b planner AC-004/005; 2 files, GitHub reader HTTP 200 58 left
+2026-12-28T16:50:34Z issue 0 PR#1281 #1292 #1293 #1294 closed after verified Linux and Claw readback
+2026-12-28T16:50:34Z check 0 PR#1281 #1263 terminal on live publisher, Entire Bot and both parents verified
