@@ -379,6 +379,15 @@ class FactoryIntakeRunnerTests(unittest.TestCase):
         self.assertEqual(argv.count("--setenv"), 1)
         self.assertEqual(run.call_args.kwargs["timeout"], 15)
 
+    def test_failed_process_or_invalid_wire_is_not_a_reader_deadline(self):
+        for outcome in (subprocess.CalledProcessError(1, ["private"], stderr=b"test-only-operator-token"),
+                        subprocess.CompletedProcess([], 0, stdout=b"test-only-operator-token")):
+            with self.subTest(kind=type(outcome).__name__):
+                self.respond = Mock(side_effect=[outcome])
+                self.assertEqual(self.invoke(1)[1], dict(submitted=0, skipped=0, rejected=1))
+                self.respond.assert_called_once()
+                self.store.intake.assert_not_called()
+
     def test_initial_page_reader_timeout_hides_process_output(self):
         self.respond = Mock(side_effect=subprocess.TimeoutExpired("private", 15, stderr=b"test-only-operator-token"))
         self.assertEqual(self.invoke(1)[1], dict(submitted=0, skipped=0, rejected=1,

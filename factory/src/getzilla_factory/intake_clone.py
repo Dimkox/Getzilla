@@ -139,8 +139,11 @@ def _update(root, base, *, base_ref="main"):
     remote_ref = "refs/remotes/origin/" + base_ref
     fetch = _FETCH if base_ref == "main" else _LINUX_FETCH
     _git(root, *fetch)
-    if _git(root, "rev-parse", "--verify", remote_ref + "^{commit}") != base:
-        raise ValueError("public main changed")
+    fetched = _git(root, "rev-parse", "--verify", remote_ref + "^{commit}")
+    if not HEX40.fullmatch(fetched):
+        raise ValueError("invalid fetched commit")
+    if fetched != base:
+        raise _BranchChanged("public branch changed during fetch")
     _git(root, "checkout", "--detach", "--no-recurse-submodules", base)
     _validate(root)
     if ((root / ".git/HEAD").read_text() != base + "\n"

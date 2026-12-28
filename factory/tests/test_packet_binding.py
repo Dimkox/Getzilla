@@ -211,7 +211,8 @@ class PacketBindingTests(unittest.TestCase):
                 raise subprocess.TimeoutExpired(argv, 15, stderr=b"test-only-operator-token")
             return respond(argv, **kwargs)
 
-        with closing(sqlite3.connect(ledger)) as db:
+        with (closing(sqlite3.connect(ledger)) as db,
+              patch.object(self.store, "intake", wraps=self.store.intake) as submit):
             self.runner.respond = interrupt
             for stage in ("scan", "current", "pin", "delivery"):
                 self.runner.requests.clear()
@@ -220,16 +221,20 @@ class PacketBindingTests(unittest.TestCase):
                     rejections=[dict(issue_number=857, stage=stage, reason_code="github_reader_timeout")]))
                 self.assertEqual(len(pins()), int(stage == "delivery"))
                 self.assertFalse(self.sql.rows)
+                submit.assert_not_called()
             pinned = pins()
             self.runner.respond = respond
-            for _ in range(2):
+            for count in (1, 2):
                 self.runner.requests.clear()
                 self.assertEqual(self.runner.invoke(0, scheduled=True)[1], dict(submitted=1, skipped=0, rejected=0))
+                self.assertEqual(submit.call_count, count)
                 self.assertEqual(pins(), pinned)
                 self.assertEqual(sum(p.endswith("/events") for p in self.runner.requests), 2)
                 self.assertEqual(self.runner.requests[-1], github_reader._LINUX)
                 self.assertEqual(len(self.sql.rows), 1)
             self.assertEqual(sum("INSERT INTO factory.tasks" in q for q, _ in self.sql.calls), 1)
+            first, replay = (c.args[0] for c in submit.call_args_list)
+            self.assertEqual((first.request_id, first.idempotency_key), (replay.request_id, replay.idempotency_key))
 
     def test_same_commit_main_and_linux_admit_distinct_tasks_and_worker_claims(self):
         from getzilla_factory.github_intake_context import LINUX_ONLY_BRANCH

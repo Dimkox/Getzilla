@@ -590,6 +590,34 @@ class IntakeTimerTests(unittest.TestCase):
         self.assertEqual(status, 2, output.getvalue())
         return json.loads(output.getvalue())
 
+    def test_fetch_distinguishes_changed_commit_from_invalid_output_before_checkout(self):
+        from factory.tests.test_github_intake_context import answer
+        from getzilla_factory import intake_clone
+
+        self.addCleanup(os.umask, os.umask(0o022))
+        base = "b" * 40
+        release = self.root / base
+        release.mkdir()
+        (release / "RELEASE_SHA").write_text(base)
+        root = self.root / "clone"
+        meta = root / ".git"
+        meta.mkdir(parents=True)
+        (meta / "config").write_bytes(intake_clone._CONFIG)
+        (meta / "HEAD").write_text(base + "\n")
+        with (patch.dict(os.environ, STATE_DIRECTORY=str(self.root), clear=True),
+              patch.object(sys, "prefix", str(release / "venv")),
+              patch.object(intake_clone, "STATE", self.root),
+              patch.object(intake_clone, "sync_uid", return_value=os.geteuid()),
+              patch.object(intake_clone, "check_state"),
+              patch.object(intake_clone, "read_public", return_value=answer(base)),
+              patch.object(intake_clone, "_git") as git):
+            for value, stage in (("bad", "clone_unavailable"), ("c" * 40, "main_changed")):
+                git.reset_mock()
+                git.side_effect = ["", value]
+                self.assertEqual(self.sync_refused(), dict(error="checkout_unavailable", stage=stage))
+                self.assertEqual([c.args[1] for c in git.call_args_list], ["fetch", "rev-parse"])
+                self.assertEqual((meta / "HEAD").read_text(), base + "\n")
+
     def test_prepare_requires_exact_release_and_exclusive_access(self):
         from getzilla_factory import intake_clone
         from factory.tests.test_github_intake_context import answer
