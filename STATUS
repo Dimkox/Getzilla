@@ -2446,3 +2446,7 @@
 2026-12-28T17:45:42Z refused 1297 #1297 response_http_504 after 543s, usage unavailable, quarantine retained
 2026-12-28T17:45:42Z check 0 #1297 release 405a9f2b unchanged, no branch or PR, GZDEV-258/14036
 2026-12-28T17:45:42Z test 0 #1296 59c8daee 57 tests, isolated PG17, FIT pass and four CLI approvals
+2026-12-28T17:55:46Z issue 1163 #1163 independent queue idle defect after two AC4 failures, #1162 active
+2026-12-28T17:55:46Z test 0 #1163 both refs 15 passed; idle then claim-lost missed wait, false resume
+2026-12-28T17:55:46Z ops 0 #1163 rollback-1297 verified, no prior entry, selected via 14043-14058
+2026-12-28T17:55:46Z worker 0 #1163 405a9f2b 34bc8d92563742749dccea664875f379 HTTP 200
