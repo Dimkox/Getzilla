@@ -2379,3 +2379,5 @@
 2026-12-28T15:02:46Z test 0 PR#1281 #1292 real source ZIP refused before tag authority, no release
 2026-12-28T15:02:46Z ci 1 PR#1289 b6793303 protected push Factory failed, evidence 18060372580 issue 1293
 2026-12-28T15:02:46Z ask 1 PR#1289 #1293 test_external_stop_stops_the_group_of_a_running_writer_and_records_the_reason
+2026-12-28T15:06:09Z fix 0 PR#1281 #1293 a5aac241 two ESRCH errors reproduced, 2 probes + 35 tests pass
+2026-12-28T15:06:09Z ci 0 PR#1277 Factory 161811550056 passed, Linux aggregate pending
