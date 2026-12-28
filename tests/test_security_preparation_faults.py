@@ -53,6 +53,26 @@ class PreparationFaultControls(unittest.TestCase):
         self.assertEqual(cli._preparation_fault(error), detail)
         self.assertNotIn('PRIVATE_MARKER', json.dumps(detail))
 
+    def test_existing_image_component_codes_survive_closed_diagnostic_boundary(self):
+        for code in ('license-text-unrecognized', 'license-term-unproved',
+                     'unsupported-postgres-components', 'dpkg-file-list-unproved',
+                     'dpkg-copyright-missing', 'dpkg-legacy-license-scope',
+                     'dpkg-binary-license-scope', 'license-common-text-missing',
+                     'python-record-missing', 'python-record-mismatch', 'python-record-unhashed',
+                     'python-license-file-missing', 'pip-vendor-declaration-unsupported',
+                     'pip-vendor-files-missing', 'cpython-bundled-terms-unproved',
+                     'unsupported-apk-components', 'unsupported-tool-bundle-components',
+                     'unsupported-go-components', 'unattributed-software', 'software-catalog-empty'):
+            with self.subTest(code=code):
+                error = self.marked(ArtifactError(code, 'PRIVATE_MARKER'))
+                detail = cli._preparation_fault(error)
+                self.assertEqual(detail['error_code'], code)
+                self.assertEqual(cli._preparation_detail(detail), detail)
+                self.assertNotIn('PRIVATE_MARKER', json.dumps(detail))
+                with mock.patch.object(producer.os, 'write') as write:
+                    producer._fault(error)
+                self.assertEqual(json.loads(write.call_args.args[1])['fault']['preparation'], detail)
+
     def test_unsealed_unknown_or_malformed_facts_never_enter_fault(self):
         self.marked()
         forged = ArtifactError('artifact-size', 'PRIVATE_MARKER')
