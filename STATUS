@@ -2439,3 +2439,7 @@
 2026-12-28T17:15:25Z issue 0 PR#1281 #1285 #1287 #1288 Linux code fixes closed, live M0 deferred
 2026-12-28T17:18:09Z ops 0 #1297 rollback-1290 verified; selector changed only GZDEV-258/14013
 2026-12-28T17:18:09Z worker 0 #1297 405a9f2b 61f7d9f5d0ce4410a41ff8ff79246a17 HTTP 200 no pending task
+2026-12-28T17:28:59Z label 0 #1297 factory once event 41014032044 after 614s on 405a9f2b
+2026-12-28T17:28:59Z intake 0 #1297 submitted=1 skipped=0 rejected=0 GZDEV-258/14025
+2026-12-28T17:28:59Z worker 0 #1297 run 8b576119-da17-421d-8dd1-4cb24c183753 leased, no replay
+2026-12-28T17:28:59Z issue 0 #1296 Linux operator report and missing retry status, comment 8158486438
