@@ -2318,3 +2318,6 @@
 2026-12-28T12:59:51Z review 0 PR#1284 23a32120f6ae90ace79b5573d496d97d4d929f5a
 2026-12-28T12:59:51Z fit 0 PR#1284 a759250b 23a32120 11 tests pass, current merge branch verified
 2026-12-28T12:59:51Z fix 0 #1285 8b4a454e accept verified worker response and bind observations, FIT
+2026-12-28T13:05:31Z review_result 1 PR#1284 23a32120 App usage limit 8151032909, no external approval
+2026-12-28T13:05:31Z review 0local PR#1284 23a32120 four CLI reviewers approved, App pending
+2026-12-28T13:05:31Z claw 1 a759250b Trust CI backend :18080 unavailable, no M0 check observed
