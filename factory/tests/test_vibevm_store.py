@@ -1,3 +1,4 @@
+import fcntl
 import hashlib
 import io
 import json
@@ -324,6 +325,8 @@ class VibeVMStoreTests(unittest.TestCase):
         external.unlink()
         os.link(self.store.active_path, external)
         self.assert_code("active_generation_corrupt", self.store.active_generation)
+        with self.store._locked_root() as writer:
+            fcntl.flock(writer, fcntl.LOCK_EX | fcntl.LOCK_NB)
 
     @unittest.skipUnless(_PROCFS_AVAILABLE, "requires Linux procfs descriptor reopening")
     def test_registry_callback_cannot_redirect_object_writes_or_reads(self):
@@ -447,6 +450,15 @@ class VibeVMStoreTests(unittest.TestCase):
         self.assertEqual(bounded.active_generation(), None)
         self.assertEqual(bounded.materialize(lock, "owner\n", "managed"), bounded.active_generation())
 
+    def test_empty_and_non_regular_active_pointers_do_not_create_locks(self):
+        self.assertIsNone(self.store.active_generation())
+        self.store.active_path.symlink_to(self.base / "missing")
+        self.assert_code("active_generation_corrupt", self.store.active_generation)
+        self.store.active_path.unlink()
+        self.store.active_path.mkdir()
+        self.assert_code("active_generation_corrupt", self.store.active_generation)
+        self.assertFalse((self.store.root / ".generation.lock").exists())
+
     @unittest.skipUnless(_PROCFS_AVAILABLE, "requires Linux procfs descriptor reopening")
     def test_thread_and_process_competitors_converge_and_reconcile(self):
         payload = archive([("rule.md", "ok")])
@@ -504,6 +516,34 @@ class VibeVMStoreTests(unittest.TestCase):
         stale = self.store.generations / ".generation-stale"
         stale.mkdir()
         self.assertEqual(self.store.reconcile(), 1)
+        self.assert_pointer_read_excludes_replacement(outcomes[0])
+
+    def assert_pointer_read_excludes_replacement(self, generation):
+        # A writer replacing active between open and fstat unlinks the reader's inode.
+        replacement = self.store.root / ".active-next"
+        replacement.write_text(generation + "\n", encoding="utf-8")
+        original_open = os.open
+        blocked = False
+
+        def compete_after_open(name, *args, **kwargs):
+            nonlocal blocked
+            descriptor = original_open(name, *args, **kwargs)
+            if name == "active":
+                try:
+                    fcntl.flock(writer, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                except BlockingIOError:
+                    blocked = True
+                else:
+                    os.replace(replacement, self.store.active_path)
+            return descriptor
+
+        with self.store._locked_root() as writer:
+            with mock.patch.object(os, "open", side_effect=compete_after_open):
+                self.assertEqual(self.store.active_generation(), generation)
+            self.assertTrue(blocked)
+            fcntl.flock(writer, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            os.replace(replacement, self.store.active_path)
+        self.assertEqual(self.store.active_generation(), generation)
 
 
 class StoreRootPathTests(unittest.TestCase):

@@ -630,22 +630,32 @@ class VibeVMStore:
             if staging.exists():
                 shutil.rmtree(staging)
 
-    def active_generation(self):
-        self._check_paths()
-        try:
-            descriptor = os.open("active", os.O_RDONLY | os.O_NOFOLLOW, dir_fd=self._fds[self.root])
-        except FileNotFoundError:
-            return None
-        except OSError as error:
-            raise VibeVMStoreError("active_generation_corrupt") from error
+    def _read_active_pointer(self):
+        descriptor = os.open("active", os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=self._fds[self.root])
         with os.fdopen(descriptor, "rb") as source:
             metadata = os.fstat(source.fileno())
             if not stat.S_ISREG(metadata.st_mode) or metadata.st_uid != os.geteuid() or metadata.st_nlink != 1:
                 raise VibeVMStoreError("active_generation_corrupt")
             try:
-                value = source.read().decode("utf-8").strip()
+                return source.read().decode("utf-8").strip()
             except UnicodeDecodeError:
                 raise VibeVMStoreError("active_generation_corrupt") from None
+
+    def active_generation(self):
+        self._check_paths()
+        try:
+            # An empty store needs no lock file. Open the pointer only under the
+            # publication lock so replacement cannot unlink it before fstat.
+            visible = os.stat("active", dir_fd=self._fds[self.root], follow_symlinks=False)
+            if not stat.S_ISREG(visible.st_mode):
+                raise VibeVMStoreError("active_generation_corrupt")
+            with self._locked_root() as read_lock:
+                fcntl.flock(read_lock, fcntl.LOCK_SH)
+                value = self._read_active_pointer()
+        except FileNotFoundError:
+            return None
+        except OSError as error:
+            raise VibeVMStoreError("active_generation_corrupt") from error
         if not _valid_digest(value):
             raise VibeVMStoreError("active_generation_corrupt")
         try:
