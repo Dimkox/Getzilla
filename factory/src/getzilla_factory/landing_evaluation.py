@@ -16,6 +16,8 @@ from .landing_contracts import (
 )
 from .landing_renderer import (
     LANDING_WRITE_PATHS,
+    STAGING_CURRENT_SHA,
+    STAGING_CURRENT_TREE,
     LandingCandidateSnapshot,
     LandingRenderError,
     approved_source_scripts,
@@ -77,8 +79,16 @@ class DeterministicLandingEvaluator:
     policy_digest = POLICY_DIGEST
     rubric_digest = RUBRIC_DIGEST
 
-    def __init__(self, *, clock: Callable[[], datetime] | None = None) -> None:
+    def __init__(self, *, clock: Callable[[], datetime] | None = None, staged_current: bool = False) -> None:
+        if type(staged_current) is not bool:
+            raise LandingEvaluationError("staging_profile")
         self._clock = clock or (lambda: datetime.now(timezone.utc))
+        self._staged_current = staged_current
+        if staged_current:
+            stage = {"source_sha": STAGING_CURRENT_SHA, "source_tree": STAGING_CURRENT_TREE}
+            self.identity_digest = landing_digest("staging-evaluator-identity", stage)
+            self.policy_digest = landing_digest("staging-evaluation-policy", stage)
+            self.rubric_digest = landing_digest("staging-evaluation-rubric", stage)
 
     def evaluate(
         self,
@@ -142,13 +152,16 @@ class DeterministicLandingEvaluator:
             }
         )
 
-    @staticmethod
     def _inspect(
+        self,
         attempt: LandingAttemptV1,
         spec: StaticLandingSpecV1,
         candidate: LandingCandidateSnapshot,
     ) -> set[str]:
         reasons: set[str] = set()
+        if self._staged_current != ((candidate.source_sha, candidate.source_tree) ==
+                                    (STAGING_CURRENT_SHA, STAGING_CURRENT_TREE)):
+            reasons.add("identity_mismatch")
         if (
             attempt.exact_head_sha != candidate.candidate_sha
             or attempt.exact_base_sha != candidate.source_sha
@@ -177,7 +190,9 @@ class DeterministicLandingEvaluator:
             source_html = candidate.source_index_html.decode("utf-8")
             rendered_html = candidate.index_html.decode("utf-8")
             rendered_css = candidate.content_css.decode("utf-8")
-            if source_surface_facts(source_html) != source_surface_facts(rendered_html):
+            if source_surface_facts(source_html, staged_current=self._staged_current) != source_surface_facts(
+                rendered_html, staged_current=self._staged_current
+            ):
                 reasons.add("source_fact_drift")
         except (UnicodeDecodeError, LandingRenderError):
             reasons.add("source_fact_drift")

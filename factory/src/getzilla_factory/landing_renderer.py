@@ -24,6 +24,10 @@ from .landing_contracts import (
 TARGET_REPOSITORY_ID = "github.com/Dimkox/ai-dark-factory-landing"
 TARGET_BASE_SHA = "fde60e040167c10975b00d11f578c4da6763069a"
 TARGET_BASE_TREE = "21817e70e079b772e1f3114a80dfc0320d1ada91"
+# Exact next Git epoch for local staging qualification only. Service and
+# runtime live bindings still use TARGET_BASE_SHA/TARGET_BASE_TREE.
+STAGING_CURRENT_SHA = "6226aa0b86e1fe08c63724cc3761b3f788146b91"
+STAGING_CURRENT_TREE = "788a40489683d627457e3780503d6127e44bdabf"
 TARGET_DEFAULT_BRANCH = "main"
 LANDING_WRITE_PATHS = frozenset({"index.html", "content.css"})
 MAX_LANDING_FILE_BYTES = 2 * 1_048_576
@@ -102,9 +106,16 @@ class LandingRenderer(Protocol):
     ) -> RenderedLandingFiles: ...
 
 
-def source_surface_facts(html_text: str) -> LandingSourceSurfaceFacts:
+_OLD_LOCALES = (("en", "/"), ("zh-Hans", "/zh-cn/"), ("ko-KR", "/ko/"),
+                ("nl-NL", "/nl/"), ("lv-LV", "/lv/"), ("km-KH", "/km/"), ("x-default", "/"))
+_STAGING_LOCALES = (*_OLD_LOCALES[:-1], ("ru", "/ru/"), _OLD_LOCALES[-1])
+
+
+def source_surface_facts(html_text: str, *, staged_current: bool = False) -> LandingSourceSurfaceFacts:
     if not isinstance(html_text, str):
         raise LandingRenderError("source_html")
+    if type(staged_current) is not bool:
+        raise LandingRenderError("staging_profile")
 
     def exactly_one(pattern: str, code: str, *, flags: int = 0) -> str:
         matches = re.findall(pattern, html_text, flags)
@@ -121,12 +132,16 @@ def source_surface_facts(html_text: str) -> LandingSourceSurfaceFacts:
         r'<link\s+rel="canonical"\s+href="https://therealaidarkfactory\.online/">',
         "source_canonical",
     )
-    alternates = tuple(
-        re.findall(r'<link\s+rel="alternate"\s+hreflang="[^"]+"\s+href="[^"]+">', html_text)
-    )
-    if len(alternates) != 7 or len(set(alternates)) != len(alternates):
-        raise LandingRenderError("source_hreflang")
     link_tags = re.findall(r"<link\b[^>]*>", html_text, re.IGNORECASE)
+    alternates = tuple(tag for tag in link_tags if re.search(
+        r"""\srel\s*=\s*(?:"[^"]*\balternate\b[^"]*"|'[^']*\balternate\b[^']*'|alternate\b)""",
+        tag, re.IGNORECASE))
+    expected = tuple(
+        f'<link rel="alternate" hreflang="{locale}" href="https://therealaidarkfactory.online{path}">'
+        for locale, path in (_STAGING_LOCALES if staged_current else _OLD_LOCALES)
+    )
+    if alternates != expected:
+        raise LandingRenderError("source_hreflang")
     stylesheet_tags = tuple(
         tag
         for tag in link_tags
@@ -183,6 +198,11 @@ def approved_source_scripts(html_text: str) -> tuple[str, str]:
 
 
 class DeterministicLandingRenderer:
+    def __init__(self, *, staged_current: bool = False) -> None:
+        if type(staged_current) is not bool:
+            raise LandingRenderError("staging_profile")
+        self._staged_current = staged_current
+
     def render(
         self,
         source_index_html: bytes,
@@ -198,7 +218,7 @@ class DeterministicLandingRenderer:
         repairs = _validated_repairs(repair_codes)
         source_html = _decode_file(source_index_html, "source_index")
         source_css = _decode_file(source_content_css, "source_css")
-        facts = source_surface_facts(source_html)
+        facts = source_surface_facts(source_html, staged_current=self._staged_current)
         if "@import" in source_css.lower() or "url(http" in source_css.lower():
             raise LandingRenderError("source_remote_dependency")
 
@@ -225,7 +245,7 @@ class DeterministicLandingRenderer:
             "Analytics may run on page load; use Analytics settings to turn it off.",
         )
         rendered_css = source_css.rstrip("\n") + "\n\n" + _render_css(spec, repairs)
-        if source_surface_facts(rendered_html) != facts:
+        if source_surface_facts(rendered_html, staged_current=self._staged_current) != facts:
             raise LandingRenderError("source_fact_drift")
         _validate_generated_surface(rendered_html, rendered_css)
         index_bytes = rendered_html.encode("utf-8")
@@ -241,6 +261,8 @@ class DeterministicLandingRenderer:
             "index_sha256": hashlib.sha256(index_bytes).hexdigest(),
             "css_sha256": hashlib.sha256(css_bytes).hexdigest(),
         }
+        if self._staged_current:
+            values["staged_current_source"] = STAGING_CURRENT_SHA
         return RenderedLandingFiles(
             index_bytes,
             css_bytes,
@@ -359,7 +381,14 @@ class ExactGitLandingWorkspace:
         *,
         scratch_root: Path | None = None,
         workspace_observer: Callable[[Path], None] | None = None,
+        staged_current: bool = False,
     ) -> None:
+        if type(staged_current) is not bool:
+            raise LandingRenderError("staging_profile")
+        self._source_sha, self._source_tree = (
+            (STAGING_CURRENT_SHA, STAGING_CURRENT_TREE) if staged_current
+            else (TARGET_BASE_SHA, TARGET_BASE_TREE)
+        )
         source = Path(source_repository)
         if not source.is_absolute() or "\x00" in str(source):
             raise LandingRenderError("source_path")
@@ -410,7 +439,7 @@ class ExactGitLandingWorkspace:
             self._checkout_exact(repository, environment)
             if self._observer is not None:
                 self._observer(workspace_root)
-            source_members = self._tree_members(repository, TARGET_BASE_SHA, environment)
+            source_members = self._tree_members(repository, self._source_sha, environment)
             source_index = _read_regular(repository / "index.html")
             source_css = _read_regular(repository / "content.css")
             rendered = renderer.render(
@@ -424,7 +453,7 @@ class ExactGitLandingWorkspace:
             candidate_sha, candidate_tree = self._seal_commit(repository, environment)
             candidate_members = self._tree_members(repository, candidate_sha, environment)
             changed_paths = self._changed_paths(
-                repository, TARGET_BASE_SHA, candidate_sha, environment
+                repository, self._source_sha, candidate_sha, environment
             )
             self._validate_candidate(source_members, candidate_members, changed_paths)
             independent = self._independent_objects(repository)
@@ -432,8 +461,8 @@ class ExactGitLandingWorkspace:
                 raise LandingRenderError("hardlinked_objects")
             values = {
                 "repository_id": TARGET_REPOSITORY_ID,
-                "source_sha": TARGET_BASE_SHA,
-                "source_tree": TARGET_BASE_TREE,
+                "source_sha": self._source_sha,
+                "source_tree": self._source_tree,
                 "candidate_sha": candidate_sha,
                 "candidate_tree": candidate_tree,
                 "ordinal": ordinal,
@@ -446,8 +475,8 @@ class ExactGitLandingWorkspace:
             }
             return LandingCandidateSnapshot(
                 TARGET_REPOSITORY_ID,
-                TARGET_BASE_SHA,
-                TARGET_BASE_TREE,
+                self._source_sha,
+                self._source_tree,
                 candidate_sha,
                 candidate_tree,
                 ordinal,
@@ -492,7 +521,7 @@ class ExactGitLandingWorkspace:
         environment = self._environment(self._source)
         head = self._git(("rev-parse", "HEAD"), cwd=self._source, env=environment).strip()
         tree = self._git(("rev-parse", "HEAD^{tree}"), cwd=self._source, env=environment).strip()
-        if head != TARGET_BASE_SHA.encode() or tree != TARGET_BASE_TREE.encode():
+        if head != self._source_sha.encode() or tree != self._source_tree.encode():
             raise LandingRenderError("source_identity")
         refs = self._git(
             ("for-each-ref", "--format=%(refname)%00%(objectname)"),
@@ -552,14 +581,14 @@ class ExactGitLandingWorkspace:
 
     def _checkout_exact(self, repository: Path, environment: Mapping[str, str]) -> None:
         self._git(
-            ("-c", "advice.detachedHead=false", "checkout", "--detach", "--force", TARGET_BASE_SHA),
+            ("-c", "advice.detachedHead=false", "checkout", "--detach", "--force", self._source_sha),
             cwd=repository,
             env=environment,
         )
         tree = self._git(
             ("rev-parse", "HEAD^{tree}"), cwd=repository, env=environment
         ).strip()
-        if tree != TARGET_BASE_TREE.encode():
+        if tree != self._source_tree.encode():
             raise LandingRenderError("checkout_identity")
         self._git(("remote", "remove", "origin"), cwd=repository, env=environment)
 
@@ -597,7 +626,7 @@ class ExactGitLandingWorkspace:
             "GIT_COMMITTER_DATE": FIXED_COMMIT_TIME,
         }
         commit = self._git(
-            ("-c", "commit.gpgSign=false", "commit-tree", tree, "-p", TARGET_BASE_SHA),
+            ("-c", "commit.gpgSign=false", "commit-tree", tree, "-p", self._source_sha),
             cwd=repository,
             env=commit_environment,
             input_bytes=b"L5 landing candidate\n",
