@@ -2455,3 +2455,6 @@
 2026-12-28T18:14:37Z check 0 #1163 same installed reader GET 200, 53 remaining, same event 14065
 2026-12-28T18:14:37Z test 0 #1296 83e9121b 58 tests, PG17 and FIT 7e0e8459 on 405a9f2b
 2026-12-28T18:14:37Z review 0 PR#1298 83e9121bf3e3f620a2268c8d65795f4dae30aeb9
+2026-12-28T18:22:00Z intake 1 #1163 trusted_base_unavailable, pin 8cfbdbf6, no PG task GZDEV-258/14069
+2026-12-28T18:22:00Z sync 2 #1163 main_changed before intake, Git and API still 405a9f2b GZDEV-258/14073
+2026-12-28T18:22:00Z issue 0 #1299 DNS 15.013s exceeds 15s outer read bound, unchanged resolvers trial 200
