@@ -1,4 +1,5 @@
 """Security regression tests for the Linux application runtime's host boundary."""
+import subprocess
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
@@ -45,6 +46,32 @@ class ApplicationRuntimeSecurityTests(TestCase):
         self.assertNotIn(('--bind', str(self.root), str(self.root)), mounts)
         self.assertNotIn(('--ro-bind', '/', '/'), mounts)
         self.assertIn('/app/app.py', argv)
+
+    def test_isolated_python_imports_release_sibling_without_ambient_paths(self):
+        release = self.root / 'releases' / self.release
+        (release / 'helper.py').write_text('VALUE = "release"\n')
+        (release / 'app.py').write_text(
+            'import os, sys, helper\n'
+            'assert sys.flags.isolated and sys.flags.dont_write_bytecode\n'
+            'assert os.getcwd() not in sys.path and "" not in sys.path\n'
+            'assert os.environ["PYTHONPATH"] not in sys.path\n'
+            'assert __name__ == "__main__" and sys.argv == [__file__]\n'
+            'print(helper.VALUE)\n'
+        )
+        (self.root / 'helper.py').write_text('VALUE = "cwd"\n')
+        (self.root / 'data/helper.py').write_text('VALUE = "environment"\n')
+        with (patch.object(self.runtime, 'stop'), patch.object(self.runtime, 'observe', return_value=True),
+              patch.object(self.runtime, '_command', return_value=SimpleNamespace(returncode=0)) as command):
+            self.runtime.start(self.root, self.target, self.request)
+        argv = command.call_args.args[0]
+        # Exercise the actual interpreter command, relocating the read-only mount for this fixture.
+        python = argv[argv.index('/usr/bin/python3'):]
+        self.assertEqual(python[-1], '/app/app.py')
+        python[-1] = str(release / 'app.py')
+        result = subprocess.run(python, cwd=self.root, env={'PYTHONPATH': str(self.root / 'data')},
+                                timeout=10, capture_output=True, text=True, check=False)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout.strip(), 'release')
 
     def test_matching_unrelated_host_port_cannot_prove_unit_health(self):
         facts = {'ActiveState': 'active', 'SubState': 'running', 'MainPID': '123',

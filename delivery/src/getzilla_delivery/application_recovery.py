@@ -1,5 +1,4 @@
 """Bounded SQLite evidence for the first application target; never restores a live DB file."""
-from contextlib import contextmanager
 import ctypes
 import errno
 import hashlib
@@ -8,6 +7,7 @@ import sqlite3
 import stat
 import tempfile
 import time
+from contextlib import contextmanager
 from pathlib import Path
 
 from .landing_publication_contracts import (
@@ -136,7 +136,10 @@ class SQLiteApplicationGuard:
             page_size = connection.execute('PRAGMA page_size').fetchone()[0]
             if pages * page_size > _MAX_BYTES:
                 raise PublicationError('application_database_limit')
-            schema = connection.execute("SELECT type,name,tbl_name,sql FROM sqlite_schema WHERE name NOT LIKE 'sqlite_%' ORDER BY type,name").fetchall()
+            schema = connection.execute(
+                "SELECT type,name,tbl_name,sql FROM sqlite_schema "
+                "WHERE name NOT LIKE 'sqlite!_%' ESCAPE '!' ORDER BY type,name"
+            ).fetchall()
             if (len(schema) > 1024 or any(row[0] == 'table' and 'VIRTUAL TABLE' in (row[3] or '').upper() for row in schema)):
                 raise PublicationError('application_database_schema')
             schema_digest = hashlib.sha256(canonical({'schema': schema, 'user_version': connection.execute('PRAGMA user_version').fetchone()[0]})).hexdigest()
@@ -194,6 +197,11 @@ class SQLiteApplicationGuard:
         finally:
             os.close(fd)
 
+    def _sync_backup_directories(self, destination):
+        # A retry cannot tell whether the first mkdir reached durable storage.
+        self._sync_directory(destination.parent)
+        self._sync_directory(destination.parent.parent)
+
     def capture(self, root, operation_key):
         source = Path(root) / 'data' / self.database
         destination = self._backup_path(root, operation_key)
@@ -201,7 +209,7 @@ class SQLiteApplicationGuard:
             # A crash after promotion but before the directory sync must not
             # return a durable receipt until the directory is synced on retry.
             result = self._evidence(destination)
-            self._sync_directory(destination.parent)
+            self._sync_backup_directories(destination)
             return result
         with tempfile.TemporaryDirectory(prefix='.backup-', dir=destination.parent) as stage:
             staged = Path(stage) / 'backup.sqlite'
@@ -234,7 +242,7 @@ class SQLiteApplicationGuard:
                 os.close(fd)
             self._sync_directory(staged.parent)
             self._promote(staged, destination)
-            self._sync_directory(destination.parent)
+            self._sync_backup_directories(destination)
             actual = self._evidence(destination)
             if actual != expected:
                 raise PublicationError('application_backup_conflict')

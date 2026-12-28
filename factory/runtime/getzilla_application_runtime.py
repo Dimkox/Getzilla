@@ -12,6 +12,15 @@ import time
 from getzilla_delivery.landing_publication_contracts import PublicationError, digest, member_path, require_digest
 
 
+# -I omits the script directory. Add only the authenticated entrypoint's
+# directory inside the read-only mount, keeping the ambient import paths out.
+_RUN_APPLICATION = """import os, runpy, sys
+sys.argv.pop(0)
+sys.path.append(os.path.dirname(sys.argv[0]))
+runpy.run_path(sys.argv[0], run_name="__main__")
+"""
+
+
 class LoopbackApplicationProbe:
     """Independent, bounded HTTP readback of the running process, never follows redirects."""
 
@@ -165,7 +174,7 @@ class SystemdApplicationRuntime:
                      '--setenv', 'HOME', '/data', '--setenv', 'APP_DATA', '/data',
                      '--setenv', 'APP_CONFIG', '/config', '--setenv', 'APP_RELEASE', request.release['artifact_sha256'],
                      '--setenv', 'APP_MANIFEST', request.manifest_digest, '--setenv', 'APP_PORT', str(self.probe.port),
-                     '--', '/usr/bin/python3', '-IB', '/app/' + self.entrypoint]
+                     '--', '/usr/bin/python3', '-IB', '-c', _RUN_APPLICATION, '/app/' + self.entrypoint]
         result = self._command(arguments, 20)
         if result.returncode != 0:
             raise PublicationError('application_runtime_start')

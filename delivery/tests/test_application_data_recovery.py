@@ -156,6 +156,20 @@ class ApplicationDataRecoveryTests(unittest.TestCase):
             start.assert_not_called()
         self.assertEqual(self.target.observe()['release_id'], self.second_artifact)
 
+    def test_sqlitecache_is_an_application_table_when_checking_rollback(self):
+        with sqlite3.connect(self.db) as connection:
+            connection.execute('CREATE TABLE sqlitecache (value TEXT)')
+        failed = self.fail_upgrade()
+        with sqlite3.connect(self.db) as connection:
+            connection.execute('ALTER TABLE sqlitecache RENAME COLUMN value TO renamed')
+        with (patch.object(self.runtime, 'stop') as stop, patch.object(self.runtime, 'start') as start,
+              patch.object(self.runtime, 'observe', return_value=False)):
+            result = self.target.recover(self.first, failed, authority=self.grant)
+            self.assertEqual(result['state'], 'forward_required')
+            stop.assert_not_called()
+            start.assert_not_called()
+        self.assertEqual(self.target.observe()['release_id'], self.second_artifact)
+
     def test_historical_activation_replay_does_not_claim_stopped_or_replaced_process(self):
         with patch.object(self.runtime, 'observe', return_value=False), patch.object(self.runtime, 'start') as start:
             result=self.target.activate_with_recovery(self.first, authority=self.grant)
@@ -307,6 +321,24 @@ class SQLiteBackupAtomicityTests(unittest.TestCase):
         self.assertNotEqual(captured['data_digest'], self.guard.observe(self.root)['data_digest'])
         self.assertEqual(self.guard.capture(self.root, 'committed'), captured)
         self.assertTrue(self.guard.verify_backup(self.root, 'committed', captured))
+
+    def test_state_directory_sync_required_on_first_capture_and_retry(self):
+        state = self.root / 'state'
+        sync = os.fsync
+
+        def fail_state_sync(fd):
+            if os.path.samestat(os.fstat(fd), state.stat()):
+                self.assertTrue((state / 'recovery-backups').is_dir())
+                raise OSError('state directory sync failed')
+            return sync(fd)
+
+        for attempt in ('new', 'existing'):
+            with (self.subTest(attempt=attempt),
+                  patch('getzilla_delivery.application_recovery.os.fsync', side_effect=fail_state_sync),
+                  self.assertRaisesRegex(OSError, 'state directory sync failed')):
+                self.guard.capture(self.root, 'durable')
+        captured = self.guard.capture(self.root, 'durable')
+        self.assertTrue(self.guard.verify_backup(self.root, 'durable', captured))
 
     def test_interruption_after_promotion_reconciles_exact_backup(self):
         sync = os.fsync
