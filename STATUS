@@ -2309,3 +2309,9 @@
 2026-12-28T12:43:52Z review 0 PR#1280 c37bc5711496be835295a59b31e18fe43fe2a482
 2026-12-28T12:54:47Z review_result INCONCLUSIVE PR#1279 ff305537bec940460998f42fb5bf8e183434676c
 2026-12-28T12:56:30Z review_result INCONCLUSIVE PR#1280 c37bc5711496be835295a59b31e18fe43fe2a482
+2026-12-28T12:57:43Z merged 0 PR#1278 a759250b45ff4456c6d32337403e5e945ba72ce9 FIT Linux GG App passed
+2026-12-28T12:57:43Z fix 0 PR#1277 28683bbe M0 policy binding, 15 tests, FIT pass on a759250b
+2026-12-28T12:57:43Z fix 0 PR#1279 64c607d5 SQLite metadata, import path, fsync, 45 tests
+2026-12-28T12:57:43Z fix 0 PR#1280 5b719d43 reject invalid requests pre-egress, 68 tests
+2026-12-28T12:57:43Z fix 0 PR#1281 fa5e0cc9 install delivery before activation, 17 tests
+2026-12-28T12:57:43Z fit 0 PR#1284 baeecb68 FIT a759250b, Linux GG App passed, checking live base
