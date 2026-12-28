@@ -316,7 +316,28 @@ _PREPARATION_CODES = frozenset(('artifact-acquisition', 'artifact-origin', 'arti
     'artifact-action-selector','artifact-action-source-count','artifact-action-source-provider','artifact-action-stale','artifact-action-transport',
     'artifact-npm-integrity','artifact-npm-metadata','artifact-npm-origin','artifact-npm-stale','artifact-npm-budget',
     'artifact-npm-cache','artifact-npm-transport','artifact-archive','artifact-family-preparation','artifact-context',
-    'license-conflict','license-metadata-missing','license-text-review','license-obligation-missing','license-transitive-coverage','other'))
+    'license-conflict','license-metadata-missing','license-text-review','license-obligation-missing','license-transitive-coverage',
+    'license-text-unrecognized',
+    'license-term-unproved',
+    'unsupported-postgres-components',
+    'dpkg-file-list-unproved',
+    'dpkg-copyright-missing',
+    'dpkg-legacy-license-scope',
+    'dpkg-binary-license-scope',
+    'license-common-text-missing',
+    'python-record-missing',
+    'python-record-mismatch',
+    'python-record-unhashed',
+    'python-license-file-missing',
+    'pip-vendor-declaration-unsupported',
+    'pip-vendor-files-missing',
+    'cpython-bundled-terms-unproved',
+    'unsupported-apk-components',
+    'unsupported-tool-bundle-components',
+    'unsupported-go-components',
+    'unattributed-software',
+    'software-catalog-empty',
+    'other'))
 
 
 def _preparation_detail(value):
