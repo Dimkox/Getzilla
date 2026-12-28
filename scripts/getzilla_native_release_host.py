@@ -11,7 +11,7 @@ from uuid import UUID
 from getzilla_factory.github_delivery import DeliveryError
 from getzilla_factory.github_release_observer import GhReleaseObserver
 from getzilla_factory.native_install import _read,_verify_directory
-from getzilla_factory.native_release_cycle import GhReleaseAssetReader,GhReleaseWriter,NativeReleaseCycle
+from getzilla_factory.native_release_cycle import GhReleaseAssetReader,GhReleaseWriter,NativeReleaseCycle,verify_package
 from getzilla_factory.native_terminal import NativeTerminal
 from getzilla_factory.native_verification import _strict_json
 from getzilla_factory.release_dispatch import ReleaseDispatchJournal,ReleaseIntent
@@ -87,6 +87,11 @@ class NativeReleaseHost:
             gh_sha256=self.transport.gh_sha256,auth_environment=self.transport.auth_environment)
         with prepare_native_release(self.root,merge_sha=expectation.merge_sha,merge_tree=expectation.merge_tree,
                  scratch=Path(self.profile['scratch']),expected_version=self.release['expected_version']) as (intent,path):
+            # A tag consumes the version. Reject an unusable application before any release grant.
+            release=ApplicationRelease(**asdict(intent))
+            release.require_entrypoint(verify_package(intent,path,load_bytes=True),
+                application_prefix=self.release['application_prefix'],entrypoint=self.release['entrypoint'])
+
             def permitted(value,stage):
                 return (value==intent and stage in ('tag','release') and exact()
                         and self.authority_port.recheck(self.root,self.policy_id,RESOURCES[stage],intent.key(stage)) is True)
@@ -100,9 +105,7 @@ class NativeReleaseHost:
             state,raw=cycle.advance(intent,path)
             if state!='release_observed':
                 return {'state':state,'source_commit':intent.source_commit}
-            # Reconstruct the existing application contract; the full archive
-            # digest is independently observed and only the profile prefix installs.
-            release=ApplicationRelease(**asdict(intent))
+            # Installation still requires the independently observed and downloaded asset.
             exact_release=journal.verified_observation(intent)
             def verify_release(value):
                 checked=ReleaseIntent(**asdict(value))

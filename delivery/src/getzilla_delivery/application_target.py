@@ -58,6 +58,12 @@ class ApplicationRelease:
             raise PublicationError('application_release_identity')
         require_digest(self.artifact_sha256)
 
+    def require_entrypoint(self, raw, *, application_prefix, entrypoint):
+        """Check the same archive and member selection as prepare, without installing."""
+        members, _ = _members(self, raw, application_prefix)
+        if not members.get(entrypoint):
+            raise PublicationError('application_entrypoint_missing')
+
 
 @dataclass(frozen=True)
 class ApplicationActivation:

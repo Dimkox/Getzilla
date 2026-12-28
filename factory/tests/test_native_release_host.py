@@ -23,6 +23,63 @@ class NativeReleaseHostProfileTests(TestCase):
             with self.assertRaises(DeliveryError):
                 parse_release_profile(json.dumps(value).encode(),product_root=self.profile()['product_root'])
 
+    def test_application_archive_is_checked_before_release_grants(self):
+        from contextlib import nullcontext
+        from hashlib import sha256
+        from io import BytesIO
+        from tempfile import TemporaryDirectory
+        from zipfile import ZipFile
+
+        from getzilla_delivery.landing_publication_contracts import PublicationError
+        from getzilla_factory.release_dispatch import ReleaseIntent
+        from scripts import getzilla_native_release_host as module
+
+        release = self.profile()
+        profile = dict(policy_id='policy', session_id='session', product_root=release['product_root'],
+                       scratch='/scratch')
+        transport = Mock(repository_root=Path('/workflow'))
+        authority = Mock()
+        authority.grant.return_value = False
+        merge = Mock(merge_sha='a'*40, merge_tree='b'*40)
+        transport._git.side_effect = lambda *args: (merge.merge_tree if args[-1] == 'HEAD^{tree}'
+                                                   else merge.merge_sha).encode()
+        with patch.object(module, 'NativeTerminal'):
+            host = module.NativeReleaseHost(profile, release, Mock(), Mock(), transport, authority, Mock())
+        prefix = release['application_prefix']
+        for name, body, valid in (
+            ('getzilla/README.md', b'source only', False),
+            (prefix + '/config.json', b'{}', False),
+            (prefix + '/nested/app.py', b'pass', False),
+            (prefix + '/app.py', b'', False),
+            (prefix + '/app.py', b'pass', True),
+        ):
+            with self.subTest(name=name, valid=valid), TemporaryDirectory() as directory:
+                buffer = BytesIO()
+                with ZipFile(buffer, 'w') as archive:
+                    archive.writestr(name, body)
+                raw = buffer.getvalue()
+                path = Path(directory) / 'getzilla-v9.9.9.zip'
+                path.write_bytes(raw)
+                path.chmod(0o400)
+                intent = ReleaseIntent('9.9.9', merge.merge_sha, merge.merge_tree, path.name,
+                                       sha256(raw).hexdigest(), len(raw))
+                authority.reset_mock()
+                with (patch.object(module.GhReleaseObserver, 'for_operator'),
+                      patch.object(module, 'prepare_native_release', return_value=nullcontext((intent, path))),
+                      patch.object(module, 'ReleaseDispatchJournal') as journal,
+                      patch.object(module, 'NativeReleaseCycle') as cycle):
+                    if valid:
+                        with self.assertRaisesRegex(DeliveryError, 'native_release_authority_refused'):
+                            host.advance(merge, Mock(), Mock(), lambda _: True)
+                        authority.grant.assert_called_once_with(transport.repository_root, profile['policy_id'],
+                                                                module.RESOURCES['tag'], intent.key('tag'))
+                    else:
+                        with self.assertRaises(PublicationError):
+                            host.advance(merge, Mock(), Mock(), lambda _: True)
+                        authority.grant.assert_not_called()
+                    journal.assert_not_called()
+                    cycle.assert_not_called()
+
     def test_application_grant_proof_is_actual_persisted_record_digest(self):
         from getzilla.native_delivery_authority import NativeDeliveryAuthority
         from unittest.mock import patch

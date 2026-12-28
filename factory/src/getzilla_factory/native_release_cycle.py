@@ -17,7 +17,8 @@ from .release_dispatch import ReleaseDispatchError, ReleaseIntent, ReleaseTagObs
 MAX_ARTIFACT=128*1024*1024
 
 
-def verify_package(intent,path):
+def verify_package(intent,path,*,load_bytes=False):
+    """Optionally retain the exact bounded bytes checked on the same descriptor."""
     if (type(intent) is not ReleaseIntent or not isinstance(path,Path) or not path.is_absolute()
             or path.name!=intent.artifact_name or intent.artifact_size>MAX_ARTIFACT):
         raise ReleaseDispatchError('release_local_package_invalid')
@@ -34,12 +35,15 @@ def verify_package(intent,path):
                     or stat.S_IMODE(before.st_mode)!=0o400 or before.st_size!=intent.artifact_size):
                 raise ValueError()
             digest=sha256()
+            chunks=[] if load_bytes else None
             remaining=intent.artifact_size
             while remaining:
                 chunk=stream.read(min(remaining,1048576))
                 if not chunk:
                     raise ValueError()
                 digest.update(chunk)
+                if chunks is not None:
+                    chunks.append(chunk)
                 remaining-=len(chunk)
             if stream.read(1) or digest.hexdigest()!=intent.artifact_sha256:
                 raise ValueError()
@@ -49,6 +53,8 @@ def verify_package(intent,path):
                 return (info.st_dev,info.st_ino,info.st_size,info.st_ctime_ns,info.st_mode)
             if identity(before)!=identity(after) or identity(after)!=identity(named):
                 raise ValueError()
+            if chunks is not None:
+                return b''.join(chunks)
     except (OSError,ValueError) as exc:
         raise ReleaseDispatchError('release_local_package_invalid') from exc
 
