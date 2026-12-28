@@ -2497,3 +2497,8 @@
 2026-12-28T19:32:40Z merged 0 PR#1298 00d2ca53, exact tree and parents, GZDEV-258/14096-14097
 2026-12-28T19:32:40Z test 1 #799 reproduced report-unavailable at 311.793s on 273e2068, 3 delayed joins
 2026-12-28T19:32:40Z test 0 #799 09729096 signals before join, 3/3 threads stopped, same 5s deadline
+2026-12-28T19:39:03Z test 0 #799 95 tests from 154.586s to 47.052s plus text checks, FIT 1526780b
+2026-12-28T19:39:03Z test 0 #799 archive 260.226s, 2165 required executed, 292 allowed skips
+2026-12-28T19:39:03Z push 0 PR#1301 09729096 isolated fix for #799 after #1300
+2026-12-28T19:39:03Z observer 0 PR#1301 no prior request for 09729096 on addbbfbf, no Jira duplicate
+2026-12-28T19:39:03Z review 0 PR#1301 097290960ba2c6e0718bb91cc13ac79be0fe4357
