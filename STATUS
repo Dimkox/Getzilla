@@ -2421,3 +2421,6 @@
 2026-12-28T16:33:41Z stage 0 PR#1281 405a9f2b standby verified 161 files, 036 matches GZDEV-258/13958
 2026-12-28T16:33:41Z ops 0 PR#1281 last PR #1263 readback passed, 87 merged 1 closed, queue idle
 2026-12-28T16:33:41Z test 0 PR#1281 switch precheck GZDEV-258/13964, active 0acb8f0a, no intake
+2026-12-28T16:44:13Z ci 0 PR#1281 405a9f2b Linux 161879017572 SUCCESS including Factory and installer
+2026-12-28T16:44:13Z check 1 PR#1281 405a9f2b security-expanded UNVERIFIED APK 18066134966 SHA verified
+2026-12-28T16:44:13Z ops 0 PR#1281 405a9f2b backup complete and standby paused GZDEV-258/13965
