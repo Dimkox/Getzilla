@@ -2323,3 +2323,8 @@
 2026-12-28T13:05:31Z claw 1 a759250b Trust CI backend :18080 unavailable, no M0 check observed
 2026-12-28T13:05:52Z review_result INCONCLUSIVE PR#1280 c37bc5711496be835295a59b31e18fe43fe2a482
 2026-12-28T13:07:21Z review_result INCONCLUSIVE PR#1284 23a32120f6ae90ace79b5573d496d97d4d929f5a
+2026-12-28T13:14:04Z merged 0 PR#1284 ad8a6c20443c802834d989e56ea5fe2c3b0c65f1 four CLI reviews, FIT, Linux GG
+2026-12-28T13:14:04Z checker 0 PR#1284 ad8a6c20 pin read back, prior 8696466e, Jira346/13842
+2026-12-28T13:14:04Z review_result 1 PR#1277 28683bbe M0 stale at transaction plus API budget
+2026-12-28T13:14:04Z review_result 1 PR#1279 e8d5b6a5 SQLite NUL and row identity comparison
+2026-12-28T13:14:04Z fit 1 #1285 8b4a454e sync new base ad8a6c20 for separated Trust CI diff
