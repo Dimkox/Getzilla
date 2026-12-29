@@ -78,6 +78,18 @@ def _input_fault_detail(value):
 
 
 
+def catalog_acquisition(bundle: dict) -> dict:
+    """The artifact catalog is license evidence for tools and dependencies.
+
+    Its gaps (unsupported ecosystems, unproved component closures, license texts)
+    are kept as diagnostics. They refuse the preparation only while a license
+    review is required; a failed or falsified download raises before this point.
+    """
+    gaps = bundle.get('gaps') if isinstance(bundle, dict) else None
+    gaps = list(gaps) if isinstance(gaps, list) else []
+    return {'kind': 'artifact-acquisition', 'status': 'fail' if gaps and LICENSE_REVIEW_REQUIRED else 'pass', 'gaps': gaps}
+
+
 def preparation_result(profile: dict, before: dict, after: dict, obligations: list[dict],
                        acquisitions: list[dict], license_result: dict, *, now=None) -> dict:
     """Preparation is not a scan verdict, receipt, or independent authority."""
@@ -265,7 +277,7 @@ def prepare_inputs(root: Path, database: Path, artifacts: Path, tools: Path, *, 
                         family_options={'family_preparation':preparation}
                     bundle = acquire_pypi(required_dependencies, artifacts, inventory_digest=inventory['digest'], now=now, families=families,
                                           **python_options,**family_options)
-                    acquisitions.append({'kind': 'artifact-acquisition', 'status': 'fail' if bundle['gaps'] else 'pass', 'gaps': bundle['gaps']})
+                    acquisitions.append(catalog_acquisition(bundle))
                     if python_binding is not None and 'factory_inputs' in python_binding:
                         from .security_factory_inputs import prepare
                         prepare(root,artifacts,tools,python_binding,TRUSTED_ROOT,now=now)

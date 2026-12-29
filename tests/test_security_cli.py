@@ -363,6 +363,17 @@ class SecurityCliTests(unittest.TestCase):
             applicability_evidence={'complete': True, 'inventory_sha256': 'e' * 64,
                                     'reason': 'license-review-not-required'})]
 
+    def test_artifact_catalog_gaps_refuse_only_a_required_license_review(self):
+        from getzilla import security_cli as cli
+        bundle = {'gaps': [{'code': 'go-cgo-native-unresolved'}, {'code': 'artifact-acquisition-ecosystem'}]}
+        waived = cli.catalog_acquisition(bundle)
+        self.assertEqual((waived['kind'], waived['status']), ('artifact-acquisition', 'pass'))
+        self.assertEqual(waived['gaps'], bundle['gaps'])
+        self.assertEqual(cli.catalog_acquisition({'gaps': []})['status'], 'pass')
+        with mock.patch.object(cli, 'LICENSE_REVIEW_REQUIRED', True):
+            self.assertEqual(cli.catalog_acquisition(bundle)['status'], 'fail')
+            self.assertEqual(cli.catalog_acquisition({'gaps': []})['status'], 'pass')
+
     def test_license_review_waiver_names_only_its_check_and_only_while_required_is_off(self):
         from getzilla import security_cli as cli
         source, checks = self.report()
