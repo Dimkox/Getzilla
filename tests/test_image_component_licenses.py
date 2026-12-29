@@ -194,6 +194,28 @@ class ImageComponentTests(unittest.TestCase):
             {"unsupported-apk-components", "unattributed-software"}, {x["code"] for x in value["unresolved"]}
         )
 
+    def test_apk_declarations_observed_without_granting_coverage(self):
+        raw = b"P:tiny\nV:1-r0\nA:x86_64\nL:MIT\nF:usr/bin\nR:tiny\n\n"
+        rows = [("lib/apk/db/installed", raw), ("usr/bin/tiny", b"\x7fELFtiny")]
+        value = self.observe([rows])
+        gaps = {row["code"]: row for row in value["unresolved"]}
+        self.assertFalse(value["complete"])
+        self.assertEqual(value["components"], [])
+        self.assertIn("unattributed-software", gaps)
+        self.assertEqual(gaps["unsupported-apk-components"]["declarations"], {
+            "status": "observed", "package_count": 1, "declared_path_count": 1,
+            "database_sha256": hashlib.sha256(raw).hexdigest(),
+        })
+
+    def test_malformed_apk_database_remains_unqualified(self):
+        raw = b"P:tiny\nV:1-r0\n"
+        value = self.observe([[("lib/apk/db/installed", raw)]])
+        self.assertFalse(value["complete"])
+        self.assertEqual(value["components"], [])
+        self.assertEqual(value["unresolved"][0]["declarations"], {
+            "status": "invalid", "database_sha256": hashlib.sha256(raw).hexdigest(),
+        })
+
     def test_python_metadata_record_actual_license(self):
         body = b"print(1)\n"
         import base64

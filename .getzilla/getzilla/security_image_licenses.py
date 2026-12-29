@@ -388,8 +388,25 @@ def observe_components(image):
             condition = retained_conditions(image_sha, component["id"], original)
             if condition is not None:
                 component["source_conditions"] = condition
-    if files.data("lib/apk/db/installed"):
-        gap("unsupported-apk-components", "apk")
+    apk_database = files.data("lib/apk/db/installed")
+    if apk_database:
+        from .apk_package_inventory import InventoryError, read_installed_packages
+
+        raw, proof = apk_database
+        declarations = {"status": "invalid", "database_sha256": proof["sha256"]}
+        try:
+            packages = read_installed_packages(raw)
+        except InventoryError:
+            pass
+        else:
+            declarations.update(
+                status="observed",
+                package_count=len(packages),
+                declared_path_count=sum(len(package.paths) for package in packages),
+            )
+        # Database declarations alone cannot establish file custody or terms.
+        # Keep coverage unresolved and do not attribute any installed files.
+        gap("unsupported-apk-components", "apk", declarations=declarations)
     unknown = []
     go_files = []
     for path, row in files.rows.items():
