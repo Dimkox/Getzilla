@@ -404,6 +404,37 @@ def _reobserve_scope(root,directory,record,run_id,attempt):
     return _ScopeExpectation(observed,_SCOPE_SEAL)
 
 
+
+def _oversized_phase_sizes(phase, raw):
+    """Temporary diagnostic for PR #1308: print where the bytes of an oversized
+    phase file are; sizes of JSON keys only, no content."""
+    import json as _json
+    import sys as _sys
+    line = chr(10)
+
+    def size(value):
+        return len(_json.dumps(value, sort_keys=True, ensure_ascii=False))
+
+    def show(label, value, depth):
+        _sys.stdout.write('SIZE %s bytes=%d' % (label, size(value)) + line)
+        if depth == 0:
+            return
+        items = []
+        if isinstance(value, dict):
+            items = [(label + '.' + str(key), value[key]) for key in sorted(value, key=lambda key: -size(value[key]))[:8]]
+        elif isinstance(value, list):
+            top = sorted(range(len(value)), key=lambda index: -size(value[index]))[:8]
+            items = [(label + '[%d]' % index, value[index]) for index in top]
+        for name, item in items:
+            if size(item) > 20000:
+                show(name, item, depth - 1)
+
+    try:
+        show('phase.' + phase, _json.loads(raw), 3)
+    except ValueError:
+        _sys.stdout.write('SIZE phase.%s is not JSON' % phase + line)
+    _sys.stdout.flush()
+
 def security_envelope(root, checker, selected_ref, selection, report_path, output):
     output.mkdir(parents=True, exist_ok=False)
     from .ci_security_context import closed_phase_report, primary_report, selected_run_environment
@@ -417,6 +448,7 @@ def security_envelope(root, checker, selected_ref, selection, report_path, outpu
         if path.is_file():
             raw = _bytes(path)
             if len(raw) > 2 * 1024 * 1024:
+                _oversized_phase_sizes(phase, raw)
                 raise ValueError('Primary security phase exceeds existing bounded evidence budget')
             observed = _read(path)
             if phase == 'event':
