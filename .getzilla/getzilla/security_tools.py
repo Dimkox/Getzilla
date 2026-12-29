@@ -36,6 +36,10 @@ TRIVY_DB_URL = 'ghcr.io/aquasecurity/trivy-db:2'
 MAX_REPORT = 64 * 1024 * 1024
 MAX_SOURCE_FILE = 16 * 1024 * 1024
 MAX_SOURCE_TOTAL = 256 * 1024 * 1024
+# Upper bound for one image handed to the pinned scanner. The corpus PostgreSQL
+# images are about 290-310 MiB as uncompressed layers; the admitted profile stays the
+# second bound.
+MAX_SCAN_IMAGE_BYTES = 1024 * 1024 * 1024
 _REVIEWED_BENCHMARK_PATH = 'engineering/benchmarks/issue162/results/large-results.json'
 _REVIEWED_BENCHMARK_SIZE = 3_244_376
 _REVIEWED_BENCHMARK_SHA256 = '4f64f31130d92b5477168a0aa97749273e2a46e2043176884d32b28c00067838'
@@ -169,6 +173,22 @@ def _environment(scratch: Path) -> dict:
                   SEMGREP_SEND_METRICS='off', OPENGREP_SEND_METRICS='off', NO_COLOR='1')
     return result
 
+
+def _trivy_neutral(scratch: Path) -> tuple[Path, Path]:
+    """Explicit empty Trivy config and ignore files inside the private scratch.
+
+    Trivy 0.74.0 refuses an empty ``--config`` value as a missing file, and an
+    omitted value lets default discovery look for a config near the scanned tree.
+    Existing empty files close both inputs for the pinned tool.
+    """
+    config, ignore = scratch / 'trivy-neutral.yaml', scratch / 'trivyignore-neutral.yaml'
+    for path in (config, ignore):
+        try:
+            descriptor = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+        except FileExistsError:
+            continue
+        os.close(descriptor)
+    return config, ignore
 
 def _process_detail(result, failure: str) -> str:
     """Emit closed diagnostic classes, never command/output/cleanup values.
@@ -349,8 +369,9 @@ def refresh_image_database(tools: Path, *, now=None) -> list[dict]:
     with tempfile.TemporaryDirectory(prefix='refresh-', dir=tools) as directory:
         scratch = Path(directory)
         try:
+            neutral_config, neutral_ignore = _trivy_neutral(scratch)
             command = [str(trivy), 'image', '--download-db-only', '--db-repository', TRIVY_DB_URL,
-                       '--cache-dir', str(tools / 'cache'), '--config', '', '--quiet', '--skip-version-check']
+                       '--cache-dir', str(tools / 'cache'), '--config', str(neutral_config), '--quiet', '--skip-version-check']
             result = _process(command, scratch, scratch)
             if result.returncode != 0:
                 raise SecurityDataError('Trivy database acquisition failed')
@@ -429,11 +450,12 @@ def scan_layouts(inventory: dict, tools: Path, *, binding: dict, now=None, proce
                 output = scratch / ('report-' + str(index) + '.json')
                 # Reserve the largest accepted report before the isolated port writes it.
                 budget.charge('storage', MAX_REPORT)
+                neutral_config, neutral_ignore = _trivy_neutral(scratch)
                 command = [str(trivy), 'image', '--input', input_name, '--scanners', 'vuln',
-                    '--cache-dir', str(tools / 'cache'), '--config', '', '--ignorefile', '',
+                    '--cache-dir', str(tools / 'cache'), '--config', str(neutral_config), '--ignorefile', str(neutral_ignore),
                     '--offline-scan', '--skip-db-update', '--skip-java-db-update', '--skip-check-update',
                     '--skip-version-check', '--show-suppressed', '--list-all-pkgs', '--parallel', '1',
-                    '--max-image-size', str(min(retained['profile']['max_unpacked_bytes'], 256 * 1024 * 1024)),
+                    '--max-image-size', str(min(retained['profile']['max_unpacked_bytes'], MAX_SCAN_IMAGE_BYTES)),
                     '--format', 'json', '--output', str(output)]
                 result = process(command, scratch, scratch, timeout=max(0.001, deadline - time.monotonic()))
                 if result.returncode != 0 or result.terminal_state != 'completed' or result.cleanup_error:
@@ -509,8 +531,9 @@ def scan_images(inventory: dict, *, environ=None, now=None) -> dict:
                         raise SecurityDataError('Selected offline OCI identity is unavailable; no daemon fallback')
                     input_args = (['--input', str(image.layout) + '@' + image.manifest_digest] if image is not None
                                   else ['--image-src', 'docker'])
+                    neutral_config, neutral_ignore = _trivy_neutral(scratch)
                     command = [str(trivy), 'image', '--scanners', 'vuln', *input_args,
-                               '--cache-dir', str(tools / 'cache'), '--config', '', '--ignorefile', '',
+                               '--cache-dir', str(tools / 'cache'), '--config', str(neutral_config), '--ignorefile', str(neutral_ignore),
                                '--offline-scan', '--skip-db-update', '--skip-java-db-update', '--skip-check-update',
                                '--skip-version-check', '--show-suppressed', '--list-all-pkgs', '--parallel', '1',
                                '--max-image-size', '2GB', '--format', 'json', '--output', str(report_path),
@@ -798,7 +821,8 @@ def scan_source(root: Path, inventory: dict, *, environ=None, trusted_root: Path
                     command = [sys.executable, '-I', '-m', 'bandit', '-c', str(bandit_config),
                                '--ignore-nosec', '-q', '-f', 'json', '-o', str(output), '--', *files]
                 else:
-                    command = [str(pinned_tool('trivy', tools)), 'config', '--config', '', '--ignorefile', '',
+                    neutral_config, neutral_ignore = _trivy_neutral(scratch)
+                    command = [str(pinned_tool('trivy', tools)), 'config', '--config', str(neutral_config), '--ignorefile', str(neutral_ignore),
                                '--skip-check-update', '--skip-version-check', '--include-non-failures',
                                '--format', 'json', '--output', str(output), '.']
                 # Only these tools define exit 1 as findings. Trivy config has
