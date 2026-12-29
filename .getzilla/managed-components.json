@@ -2702,7 +2702,7 @@
         },
         ".getzilla/getzilla/security_tools.py": {
           "mode": 420,
-          "sha256": "3e83eb4731f1dcd56d5f08ec45949da11f2ea9349bd2547b2c94cb9b93339ca3"
+          "sha256": "d50c129dc1d2db8cd43062351dd7119682c198c686de7ef4ec0436634b4127f1"
         },
         ".getzilla/getzilla/session_progress.py": {
           "mode": 420,

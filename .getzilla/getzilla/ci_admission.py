@@ -474,7 +474,16 @@ def _phase_refusal_details(directory, phase, raw):
         gaps("license_inputs.gaps", licenses.get("gaps"), 300)
         selected = licenses.get("selected_run")
         if isinstance(selected, dict):
-            out("selected_run status", selected.get("status"), "keys", sorted(selected)[:20])
+            out("selected_run status", selected.get("status"), "summary", str(selected.get("summary"))[:200])
+            conditions = selected.get("conditions")
+            if isinstance(conditions, list):
+                out("selected_run conditions count", len(conditions))
+                for item in conditions:
+                    if isinstance(item, dict):
+                        out("COND", item.get("status"), str(item.get("id"))[:80])
+            details = selected.get("details")
+            if isinstance(details, list):
+                out("selected_run details count", len(details), "kinds", sorted({str(row.get("kind")) for row in details if isinstance(row, dict)}))
             gaps("selected_run.gaps", selected.get("gaps"), 300)
     acquisitions = doc.get("acquisitions")
     if isinstance(acquisitions, list):
