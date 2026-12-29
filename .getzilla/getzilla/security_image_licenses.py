@@ -494,7 +494,9 @@ def observe_components(image):
     unknown = []
     go_files = []
     for path, row in files.rows.items():
-        if row.get("elf") and row.get("go_binary"):
+        # A Go binary inside a fully custody-proved package is accounted by
+        # that package; only unowned Go builds stay an explicit gap.
+        if row.get("elf") and row.get("go_binary") and not owners.get(path):
             go_files.append(_evidence(row))
         if row["kind"] == "file" and path.endswith(".jar"):
             gap("unsupported-tool-bundle-components", "java-bundles", file=_evidence(row))

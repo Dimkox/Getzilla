@@ -341,10 +341,16 @@ class ImageComponentTests(unittest.TestCase):
         value = self.observe([[("app/main.py", b"print(1)\n")]])
         self.assertIn("unattributed-software", {x["code"] for x in value["unresolved"]})
 
-    def test_owned_go_binary_still_requires_bundled_component_data(self):
+    def test_custody_owned_go_binary_is_accounted_by_its_package(self):
         rows = self.debian()
         rows[2] = (rows[2][0], b"\x7fELF\xff Go buildinf:some actual data")
         value = self.observe([rows])
+        # The binary belongs to the qualified dpkg component, so the separate
+        # unowned Go bundle gap does not apply to it.
+        self.assertNotIn("unsupported-go-components", {x["code"] for x in value["unresolved"]})
+
+    def test_unowned_go_binary_stays_explicit(self):
+        value = self.observe([[(("usr/bin/goapp"), b"\x7fELF\xff Go buildinf:some actual data")]])
         self.assertIn("unsupported-go-components", {x["code"] for x in value["unresolved"]})
 
     def test_live_observation_cannot_survive_blob_tamper(self):

@@ -1,6 +1,6 @@
 services:
   postgres:
-    image: postgres:17-alpine
+    image: ghcr.io/dimkox/getzilla-postgres17@sha256:a8138ab191cce4941155c3ce61c802d77ac1c6aad171963e301f3662006d953a
     environment:
       POSTGRES_DB: ${FACTORY_POSTGRES_DB:?set FACTORY_POSTGRES_DB}
       POSTGRES_USER: ${FACTORY_POSTGRES_USER:?set FACTORY_POSTGRES_USER}

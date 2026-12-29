@@ -1073,9 +1073,9 @@
         ".getzilla/agents/task_analyst.toml",
         ".getzilla/agents/test_reviewer.toml",
         ".getzilla/config/ci-image-blobs/70bda1e795ded2a684ef9815955e05829b14ee5bb5c3eb2a940648e88f10fce9.json",
-        ".getzilla/config/ci-image-blobs/ab20e934b27ba3ff927c1b4c9ff8cf6c32f315f743efe68dd3441182a87fb085.json",
+        ".getzilla/config/ci-image-blobs/0dc1f9585b5ea11f389d6164f297e3b102bb02ed95a93b58cda11bc3813d764b.json",
         ".getzilla/config/ci-image-blobs/b7ddb46f14cdb6312b0ac3816e0513fe55904bd66e4525b8845058d3c1aa0f79.json",
-        ".getzilla/config/ci-image-blobs/e4cb93687b062cd25a0e8f672d85a7708235009d70d31f8a7698d9370092a9c4.json",
+        ".getzilla/config/ci-image-blobs/a8138ab191cce4941155c3ce61c802d77ac1c6aad171963e301f3662006d953a.json",
         ".getzilla/config/ci-images.json",
         ".getzilla/config/codex-hooks.json",
         ".getzilla/config/cost-providers.json",
@@ -2064,25 +2064,25 @@
           "mode": 420,
           "sha256": "5bffb99e398b3ece6eabd70d4ae8d1ec135de70996c0e874e7c6268488689496"
         },
+        ".getzilla/config/ci-image-blobs/0dc1f9585b5ea11f389d6164f297e3b102bb02ed95a93b58cda11bc3813d764b.json": {
+          "mode": 420,
+          "sha256": "0dc1f9585b5ea11f389d6164f297e3b102bb02ed95a93b58cda11bc3813d764b"
+        },
         ".getzilla/config/ci-image-blobs/70bda1e795ded2a684ef9815955e05829b14ee5bb5c3eb2a940648e88f10fce9.json": {
           "mode": 420,
           "sha256": "70bda1e795ded2a684ef9815955e05829b14ee5bb5c3eb2a940648e88f10fce9"
         },
-        ".getzilla/config/ci-image-blobs/ab20e934b27ba3ff927c1b4c9ff8cf6c32f315f743efe68dd3441182a87fb085.json": {
+        ".getzilla/config/ci-image-blobs/a8138ab191cce4941155c3ce61c802d77ac1c6aad171963e301f3662006d953a.json": {
           "mode": 420,
-          "sha256": "ab20e934b27ba3ff927c1b4c9ff8cf6c32f315f743efe68dd3441182a87fb085"
+          "sha256": "a8138ab191cce4941155c3ce61c802d77ac1c6aad171963e301f3662006d953a"
         },
         ".getzilla/config/ci-image-blobs/b7ddb46f14cdb6312b0ac3816e0513fe55904bd66e4525b8845058d3c1aa0f79.json": {
           "mode": 420,
           "sha256": "b7ddb46f14cdb6312b0ac3816e0513fe55904bd66e4525b8845058d3c1aa0f79"
         },
-        ".getzilla/config/ci-image-blobs/e4cb93687b062cd25a0e8f672d85a7708235009d70d31f8a7698d9370092a9c4.json": {
-          "mode": 420,
-          "sha256": "e4cb93687b062cd25a0e8f672d85a7708235009d70d31f8a7698d9370092a9c4"
-        },
         ".getzilla/config/ci-images.json": {
           "mode": 420,
-          "sha256": "27e95f49ec3d1d0a984d387d861c7c47fe05a979941737294b37bbc44a1be8b9"
+          "sha256": "27c3007979d222de1076c04f112873f63473ada54ed6e1fa8e9c6c2c7ccbf3b3"
         },
         ".getzilla/config/codex-hooks.json": {
           "mode": 420,
