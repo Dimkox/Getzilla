@@ -1186,6 +1186,7 @@ class ApiTests(unittest.TestCase):
             "runs",
             "events",
             "transition",
+            "product-status",
         ):
             self.assertIn(command, output.getvalue())
 
