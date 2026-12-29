@@ -1291,6 +1291,25 @@ def validate_selection(catalog, inventory, profile):
         raise OCIError('Malformed OCI inventory/profile/catalog') from None
 
 
+def _swallowed_fault(error):
+    """Temporary diagnostic for PR #1308: name the swallowed exception class and
+    code location on stderr; no candidate content, token or raw path."""
+    import traceback
+    frames = traceback.extract_tb(error.__traceback__)[-4:]
+    if type(error) is KeyError:
+        detail = repr(error.args[0])[:120]
+    elif isinstance(error, OSError):
+        tail = '.'.join(str(error.filename or '').rsplit('/', 2)[-2:])[:60]
+        detail = 'errno=%s %s %s' % (error.errno, error.strerror, tail)
+    else:
+        detail = str(error)[:120]
+    where = ';'.join('%s.%s:%s' % (frame.filename.rsplit('/', 1)[-1].rsplit('.', 1)[0], frame.name, frame.lineno)
+                     for frame in frames)
+    line = canonical(dict(swallowed=type(error).__name__, detail=detail, where=where))
+    if len(line) <= 470:
+        os.write(2, line + bytes([10]))
+
+
 @contextmanager
 def import_layouts(catalog, inventory, profile, workspace, *, _budget=None, measure_entries=False, _stage='reimport'):
     """Import every selected image under ONE shared aggregate ledger.
@@ -1348,7 +1367,8 @@ def import_layouts(catalog, inventory, profile, workspace, *, _budget=None, meas
             finally:
                 for image in images:
                     image._proof = None
-    except (OSError, KeyError, TypeError, AttributeError, EOFError, tarfile.TarError):
+    except (OSError, KeyError, TypeError, AttributeError, EOFError, tarfile.TarError) as error:
+        _swallowed_fault(error)
         raise OCIError('Local OCI input unavailable, malformed or unsafe') from None
     finally:
         if job is not None and not imported and job.refusal is None:
