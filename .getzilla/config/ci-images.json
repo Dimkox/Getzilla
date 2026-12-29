@@ -2,7 +2,7 @@
   "schema_version": 1,
   "platform": "linux/amd64",
   "postgres": {
-    "reference": "ghcr.io/dimkox/getzilla-postgres17@sha256:a8138ab191cce4941155c3ce61c802d77ac1c6aad171963e301f3662006d953a",
+    "reference": "ghcr.io/dimkox/getzilla-postgres17@sha256:753c3faa9efbc4a4cf5c0eacd91ca4db7ffea3b65e876d1ad9728532bb186e4d",
     "image_id": "sha256:0dc1f9585b5ea11f389d6164f297e3b102bb02ed95a93b58cda11bc3813d764b",
     "source": "https://github.com/Dimkox/Getzilla/pull/1308 (own hardened PostgreSQL 17.12 Alpine 3.25.1 build; Trivy snapshot 0 findings 2026-12-29)"
   },

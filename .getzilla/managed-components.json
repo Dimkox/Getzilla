@@ -1075,7 +1075,7 @@
         ".getzilla/config/ci-image-blobs/70bda1e795ded2a684ef9815955e05829b14ee5bb5c3eb2a940648e88f10fce9.json",
         ".getzilla/config/ci-image-blobs/0dc1f9585b5ea11f389d6164f297e3b102bb02ed95a93b58cda11bc3813d764b.json",
         ".getzilla/config/ci-image-blobs/b7ddb46f14cdb6312b0ac3816e0513fe55904bd66e4525b8845058d3c1aa0f79.json",
-        ".getzilla/config/ci-image-blobs/a8138ab191cce4941155c3ce61c802d77ac1c6aad171963e301f3662006d953a.json",
+        ".getzilla/config/ci-image-blobs/753c3faa9efbc4a4cf5c0eacd91ca4db7ffea3b65e876d1ad9728532bb186e4d.json",
         ".getzilla/config/ci-images.json",
         ".getzilla/config/codex-hooks.json",
         ".getzilla/config/cost-providers.json",
@@ -2072,9 +2072,9 @@
           "mode": 420,
           "sha256": "70bda1e795ded2a684ef9815955e05829b14ee5bb5c3eb2a940648e88f10fce9"
         },
-        ".getzilla/config/ci-image-blobs/a8138ab191cce4941155c3ce61c802d77ac1c6aad171963e301f3662006d953a.json": {
+        ".getzilla/config/ci-image-blobs/753c3faa9efbc4a4cf5c0eacd91ca4db7ffea3b65e876d1ad9728532bb186e4d.json": {
           "mode": 420,
-          "sha256": "a8138ab191cce4941155c3ce61c802d77ac1c6aad171963e301f3662006d953a"
+          "sha256": "753c3faa9efbc4a4cf5c0eacd91ca4db7ffea3b65e876d1ad9728532bb186e4d"
         },
         ".getzilla/config/ci-image-blobs/b7ddb46f14cdb6312b0ac3816e0513fe55904bd66e4525b8845058d3c1aa0f79.json": {
           "mode": 420,
@@ -2082,7 +2082,7 @@
         },
         ".getzilla/config/ci-images.json": {
           "mode": 420,
-          "sha256": "27c3007979d222de1076c04f112873f63473ada54ed6e1fa8e9c6c2c7ccbf3b3"
+          "sha256": "dc653ed470bab5a84c1ea1e11bba02a63c79301ebc11e820a78824aeb6c6bb32"
         },
         ".getzilla/config/codex-hooks.json": {
           "mode": 420,
@@ -6365,7 +6365,7 @@
         },
         "factory/compose.yaml": {
           "mode": 420,
-          "sha256": "e762f335c9aec06fb5f65b040af3822a8b4b2922f5b52db04cf97b510efef704"
+          "sha256": "38dfc8bf760633621d84ec4c0b69ec02296cca0ba32c719cadf2ce60f1885402"
         },
         "factory/contracts/jsonschema/bb-backend-profile.v1.schema.json": {
           "mode": 420,
