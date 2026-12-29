@@ -435,6 +435,60 @@ def _oversized_phase_sizes(phase, raw):
         _sys.stdout.write('SIZE phase.%s is not JSON' % phase + line)
     _sys.stdout.flush()
 
+
+def _phase_refusal_details(directory, phase, raw):
+    """Temporary diagnostic for PR #1308: print why a phase file refused;
+    codes, statuses and bounded messages only."""
+    import json as _json
+    import sys as _sys
+    line = chr(10)
+
+    def out(*words):
+        _sys.stdout.write("DETAIL " + " ".join(str(word) for word in words)[:400] + line)
+
+    def gaps(label, rows, limit):
+        if not isinstance(rows, list):
+            out(label, "not-a-list", type(rows).__name__)
+            return
+        out(label, "count", len(rows))
+        for row in rows[:limit]:
+            out(label, "GAP", _json.dumps(row, sort_keys=True, ensure_ascii=False))
+
+    try:
+        doc = _json.loads(raw)
+    except ValueError:
+        out(phase, "is not JSON")
+        return
+    out(phase, "status", doc.get("status"), "keys", sorted(doc)[:30])
+    gaps(phase + ".gaps", doc.get("gaps"), 40)
+    licenses = doc.get("license_inputs")
+    if isinstance(licenses, dict):
+        out("license_inputs status", licenses.get("status"), "summary", str(licenses.get("summary"))[:200])
+        gaps("license_inputs.gaps", licenses.get("gaps"), 60)
+        selected = licenses.get("selected_run")
+        if isinstance(selected, dict):
+            out("selected_run status", selected.get("status"), "keys", sorted(selected)[:20])
+            gaps("selected_run.gaps", selected.get("gaps"), 30)
+    acquisitions = doc.get("acquisitions")
+    if isinstance(acquisitions, list):
+        out("acquisitions count", len(acquisitions))
+        for item in acquisitions:
+            if isinstance(item, dict) and item.get("status") != "pass":
+                out("ACQ", _json.dumps(item, sort_keys=True, ensure_ascii=False))
+    path = directory / "security-expanded.json"
+    if path.is_file():
+        report_raw = path.read_bytes()
+        out("main report bytes", len(report_raw))
+        try:
+            report = _json.loads(report_raw)
+        except ValueError:
+            report = None
+        if isinstance(report, dict):
+            out("main report status", report.get("status"), "reason", str(report.get("reason"))[:200],
+                "qualification", report.get("qualification"), "keys", sorted(report)[:40])
+            gaps("main report.gaps", report.get("gaps"), 60)
+    _sys.stdout.flush()
+
 def security_envelope(root, checker, selected_ref, selection, report_path, output):
     output.mkdir(parents=True, exist_ok=False)
     from .ci_security_context import closed_phase_report, primary_report, selected_run_environment
@@ -449,6 +503,7 @@ def security_envelope(root, checker, selected_ref, selection, report_path, outpu
             raw = _bytes(path)
             if len(raw) > 2 * 1024 * 1024:
                 _oversized_phase_sizes(phase, raw)
+                _phase_refusal_details(report_path.parent, phase, raw)
                 raise ValueError('Primary security phase exceeds existing bounded evidence budget')
             observed = _read(path)
             if phase == 'event':
