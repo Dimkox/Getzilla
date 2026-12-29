@@ -12,6 +12,12 @@ In Russian, apply the same rules to Russian text.
 - Use the active voice and give instructions in the imperative.
 - Give the result first. Do not add filler, apologies or recaps.
 
+## Shell discipline: no heredocs
+
+- Never use shell heredocs (`<<`, `<<-`) in agent-generated commands, including interpreter input, file writes, SSH payloads and multi-command scripts. Do not use PowerShell here-strings as an equivalent command payload.
+- Use a structured file-edit tool for file changes. For a multi-line program or script, write an ordinary file in the permitted workspace or `.getzilla/runtime/scratch/`, then execute it by path under the normal route and grants. Use explicit arguments for short commands.
+- Do not replace a denied heredoc with inline interpreter code, encoded commands or another shell to bypass the hook. Include this rule in every delegated agent brief. Existing reviewed scripts and workflows are not changed by this instruction alone.
+
 ## L5 autonomy
 
 The owner wants full automation at level L5.
