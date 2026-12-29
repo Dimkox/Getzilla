@@ -5,6 +5,7 @@ import hashlib
 import sys
 from pathlib import Path
 import unittest
+from unittest import mock
 
 from tests.test_ci_image_license_inputs import RequestedImageMembersTests
 
@@ -53,6 +54,12 @@ class ImageComponentTests(unittest.TestCase):
             ("usr/share/doc/tiny/copyright", copyright_body),
         ]
 
+    def required_terms(self):
+        """Opt in to the strict policy where license terms refuse an image."""
+        from getzilla import security_image_licenses as license_api
+
+        return self.enterContext(mock.patch.object(license_api, "IMAGE_LICENSE_TERMS_REQUIRED", True))
+
     def test_job_preserves_streamed_components_and_proof_limits_without_redecode(self):
         from unittest.mock import patch
         from getzilla import security_image_licenses as licenses
@@ -87,6 +94,7 @@ class ImageComponentTests(unittest.TestCase):
         self.assertTrue(c["license_paths"])
 
     def test_declared_mit_without_fulltext_is_unknown(self):
+        self.required_terms()
         rows = self.debian()
         rows[-1] = (rows[-1][0], COPY.split(b"Permission")[0])
         value = self.observe([rows])
@@ -94,6 +102,7 @@ class ImageComponentTests(unittest.TestCase):
         self.assertIn("license-term-unproved", {x["code"] for x in value["unresolved"]})
 
     def test_libpq5_dep5_heading_keeps_postgresql_declaration_unproved(self):
+        self.required_terms()
         # First ten lines of Debian libpq5 15.20-0+deb12u1 copyright.
         raw = (
             b"Format: https://www.debian.org/doc/packaging-manuals/copyright-format/1.0/\n"
@@ -147,6 +156,7 @@ class ImageComponentTests(unittest.TestCase):
                     self.observe([self.debian(raw + b"broken field\n")])
 
     def test_unstructured_copyright_keeps_exact_bytes_without_license_credit(self):
+        self.required_terms()
         for prefix in (
             b"Comment: prose about Format: copyright-format\n\n",
             b"# Format: copyright-format\n\n",
@@ -188,6 +198,7 @@ class ImageComponentTests(unittest.TestCase):
         self.assertNotIn("usr/bin/tiny", [v["path"] for v in value["components"][0]["files"]])
 
     def test_unknown_installed_elf_and_apk_explicit(self):
+        self.required_terms()
         value = self.observe([[("usr/bin/alien", b"\x7fELFalien"), ("lib/apk/db/installed", b"P:alpine\nV:1\n")]])
         self.assertFalse(value["complete"])
         self.assertEqual(
@@ -217,8 +228,10 @@ class ImageComponentTests(unittest.TestCase):
         raw = b"P:tiny\nV:1-r0\nA:x86_64\nL:MIT\nf:S\nF:usr/bin\nR:tiny\nZ:Q1" + checksum + b"\n\n"
         changed = b"\x7fELFchanged"
         value = self.observe([[('lib/apk/db/installed', raw), ('usr/bin/tiny', changed)]])
-        # The changed file is unowned executable data as well.
-        self.assertEqual([v['code'] for v in value['unresolved']], ['apk-file-custody-unproved', 'unattributed-software'])
+        # The changed file is unowned executable data as well; that attribution
+        # is a note, only the custody gap refuses.
+        self.assertEqual([v['code'] for v in value['unresolved']], ['apk-file-custody-unproved'])
+        self.assertEqual([v['code'] for v in value['license_term_notes']], ['unattributed-software'])
         self.assertEqual(value['components'], [])
         gap = value['unresolved'][0]
         self.assertEqual(gap['declarations']['database_sha256'], hashlib.sha256(raw).hexdigest())
@@ -274,6 +287,45 @@ class ImageComponentTests(unittest.TestCase):
             "status": "invalid", "database_sha256": hashlib.sha256(raw).hexdigest(),
         })
 
+    def test_term_attribution_is_a_note_and_package_custody_qualifies(self):
+        from getzilla import security_image_licenses as license_api
+
+        rows = self.debian()
+        rows[-1] = (rows[-1][0], COPY.split(b"Permission")[0])
+        with self.held_observation([rows]) as result:
+            value = result.document()
+            self.assertTrue(value["complete"])
+            self.assertEqual(value["unresolved"], [])
+            self.assertEqual([note["code"] for note in value["license_term_notes"]],
+                             ["license-text-unrecognized", "license-term-unproved"])
+            self.assertEqual(value["license_terms"], "not required; owner decision 2026-12-29 (issue #1304)")
+            self.assertIsNone(value["components"][0]["expression"])
+            # The family projection keeps the custody-qualified component without terms.
+            _document, _proofs, projected, material = license_api._family_projection(result)
+            self.assertEqual([(c["id"], c["expression"], c["license_paths"]) for c in projected["components"]],
+                             [("deb:tiny:amd64@1", None, [])])
+            self.assertEqual(material, {})
+
+    def test_required_terms_policy_still_refuses_without_retained_terms(self):
+        from getzilla import security_image_licenses as license_api
+        from getzilla.security_artifacts import ArtifactError
+
+        self.required_terms()
+        rows = self.debian()
+        rows[-1] = (rows[-1][0], COPY.split(b"Permission")[0])
+        with self.held_observation([rows]) as result:
+            self.assertFalse(result.document()["complete"])
+            self.assertEqual(result.document()["license_term_notes"], [])
+            with self.assertRaises(ArtifactError) as caught:
+                license_api._family_projection(result)
+            self.assertEqual(caught.exception.code, result.document()["unresolved"][0]["code"])
+
+    def test_unattributed_software_is_a_note_and_invalid_apk_still_refuses(self):
+        value = self.observe([[("usr/bin/alien", b"\x7fELFalien"), ("lib/apk/db/installed", b"P:alpine\nV:1\n")]])
+        self.assertFalse(value["complete"])
+        self.assertEqual([x["code"] for x in value["unresolved"]], ["unsupported-apk-components"])
+        self.assertEqual([x["code"] for x in value["license_term_notes"]], ["unattributed-software"])
+
     def test_python_metadata_record_actual_license(self):
         body = b"print(1)\n"
         import base64
@@ -324,6 +376,7 @@ class ImageComponentTests(unittest.TestCase):
             license_api.observe_components({"complete": True})
 
     def test_unrecognized_additional_terms_cannot_hide_behind_mit(self):
+        self.required_terms()
         prefix = "opt/site-packages/"
         rows = [
             (
@@ -338,6 +391,7 @@ class ImageComponentTests(unittest.TestCase):
         self.assertFalse(value["complete"])
 
     def test_nonexecutable_unowned_source_is_a_finite_software_gap(self):
+        self.required_terms()
         value = self.observe([[("app/main.py", b"print(1)\n")]])
         self.assertIn("unattributed-software", {x["code"] for x in value["unresolved"]})
 
@@ -349,9 +403,11 @@ class ImageComponentTests(unittest.TestCase):
         # unowned Go bundle gap does not apply to it.
         self.assertNotIn("unsupported-go-components", {x["code"] for x in value["unresolved"]})
 
-    def test_unowned_go_binary_stays_explicit(self):
-        value = self.observe([[(("usr/bin/goapp"), b"\x7fELF\xff Go buildinf:some actual data")]])
-        self.assertIn("unsupported-go-components", {x["code"] for x in value["unresolved"]})
+    def test_unowned_go_binary_is_a_note_and_empty_catalog_still_refuses(self):
+        value = self.observe([[("usr/bin/goapp", b"\x7fELF\xff Go buildinf:some actual data")]])
+        self.assertEqual([x["code"] for x in value["unresolved"]], ["software-catalog-empty"])
+        self.assertEqual([x["code"] for x in value["license_term_notes"]],
+                         ["unsupported-go-components", "unattributed-software"])
 
     def test_live_observation_cannot_survive_blob_tamper(self):
         from getzilla import security_image_licenses as license_api
@@ -484,12 +540,14 @@ class ImageComponentTests(unittest.TestCase):
             self.assertTrue(license_api.observe_components(images[0]).document()["complete"])
 
     def test_source_only_copyright_globs_do_not_choose_binary_license(self):
+        self.required_terms()
         rows = self.debian()
         rows[-1] = (rows[-1][0], COPY + b"\nFiles: docs/*\nCopyright: Other\nLicense: custom\n Full custom terms.\n")
         value = self.observe([rows])
         self.assertIn("dpkg-binary-license-scope", {v["code"] for v in value["unresolved"]})
 
     def test_cpython_umbrella_does_not_close_bundled_extensions(self):
+        self.required_terms()
         value = self.observe(
             [
                 [
@@ -526,6 +584,7 @@ class ImageComponentTests(unittest.TestCase):
         self.assertEqual(len([c for c in value["components"] if c["kind"] == "python-vendored"]), 1)
 
     def test_postgres_group_does_not_receive_global_root_license(self):
+        self.required_terms()
         rows = self.debian()
         rows[0] = (rows[0][0], rows[0][1].replace(b"tiny", b"postgresql-17"))
         rows[1] = ("var/lib/dpkg/info/postgresql-17.list", b"/usr/bin/tiny\n")

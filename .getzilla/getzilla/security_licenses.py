@@ -192,7 +192,12 @@ def evaluate_artifacts(inventory: dict, artifacts: Path, policy: dict, *, now: d
                 elif distribution != 'internal':
                     raise ArtifactError('license-obligation-missing', 'family needs explicit internal use or a qualified final-output adapter')
                 selected, licenses, notices = [], [], []
+                from .security_image_licenses import IMAGE_LICENSE_TERMS_REQUIRED
                 for component in evidence['components']:
+                    if kind == 'image' and component['expression'] is None and not IMAGE_LICENSE_TERMS_REQUIRED:
+                        # Held image components without retained terms are qualified by
+                        # file custody only; there is no expression or text to evaluate.
+                        continue
                     from .security_license_family_conditions import allowed_for
                     component_allowed = allowed_for(record, component, policy['auto_allow'],
                         selected_internal=distribution == 'internal' and (selected_required or

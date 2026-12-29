@@ -22,6 +22,24 @@ from .security_license_texts import recognized_license
 
 _PROOF = object()
 
+# Owner decision 2026-12-29 (issue #1304, PR #1308): license texts and license
+# terms of installed image components do not qualify or refuse an image. An
+# image component is qualified by the custody of its package and files. Its
+# term attribution is kept in the observation as notes and gets no expression.
+# Every stage that recomputes terms reads this constant.
+IMAGE_LICENSE_TERMS_REQUIRED = False
+
+# Gaps that only state an unknown license term or an unknown term attribution
+# of observed software. Package and file custody gaps are not in this set and
+# keep refusing an image.
+_TERM_GAP_CODES = frozenset({
+    "license-text-unrecognized", "license-term-unproved", "unsupported-postgres-components",
+    "dpkg-copyright-missing", "dpkg-legacy-license-scope", "dpkg-binary-license-scope",
+    "license-common-text-missing", "python-license-file-missing", "pip-vendor-declaration-unsupported",
+    "cpython-bundled-terms-unproved", "unsupported-tool-bundle-components",
+    "unsupported-go-components", "unattributed-software",
+})
+
 
 _retain = oci._component_path
 
@@ -140,11 +158,15 @@ class ImageComponentObservation:
 def observe_components(image):
     """Build a component SBOM observation, never trust caller JSON as custody."""
     files = _Files(oci.observe_final_files(image, _retain))
-    components, unresolved, owners = [], [], defaultdict(set)
+    components, unresolved, owners, notes = [], [], defaultdict(set), []
     identities, owned_paths = set(), defaultdict(set)
 
     def gap(code, group, **detail):
-        unresolved.append(dict(code=code, group=group, **detail))
+        entry = dict(code=code, group=group, **detail)
+        if not IMAGE_LICENSE_TERMS_REQUIRED and code in _TERM_GAP_CODES:
+            notes.append(entry)
+        else:
+            unresolved.append(entry)
 
     def add(identity, kind):
         if identity in identities:
@@ -524,6 +546,10 @@ def observe_components(image):
         components=components,
         unresolved=unresolved,
         complete=not unresolved,
+        # Term attribution that a required-terms policy would have refused.
+        license_term_notes=notes,
+        license_terms=("required" if IMAGE_LICENSE_TERMS_REQUIRED
+                       else "not required; owner decision 2026-12-29 (issue #1304)"),
         qualification="observation-only; source/run/native guard and policy join required",
     )
     proofs = {path: row["body"] for path, row in files.rows.items() if "body" in row}
@@ -645,7 +671,9 @@ def _family_projection(observation):
             path = term(proofs[proof["path"]], proof, dict(kind="identity"))
             c["notice_paths"].append(path)
         c["license_paths"] = sorted(set(c["license_paths"]))
-        if not c["license_paths"]:
+        # Without required terms a component keeps no expression and no term
+        # paths; its custody-qualified ownership is still projected in full.
+        if not c["license_paths"] and IMAGE_LICENSE_TERMS_REQUIRED:
             from .security_artifacts import ArtifactError
 
             raise ArtifactError(
@@ -920,6 +948,8 @@ def finding_consistent(finding, allowed, select_expression):
         evidence = verify_family(held.root, record)
         selected, licenses, notices = [], [], []
         for component in evidence["components"]:
+            if component["expression"] is None and not IMAGE_LICENSE_TERMS_REQUIRED:
+                continue
             chosen, identifiers = select_expression(component["expression"], allowed)
             owned = {item["path"] for item in component["files"]}
             paths = owned | set(component["license_paths"] + component["notice_paths"])

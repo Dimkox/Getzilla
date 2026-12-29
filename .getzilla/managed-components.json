@@ -2694,7 +2694,7 @@
         },
         ".getzilla/getzilla/security_licenses.py": {
           "mode": 420,
-          "sha256": "bb7125bcc84332f8b0d827b041d08a9962a4ba1ba130c4499d231212e285003c"
+          "sha256": "c142224da1bd3e123a0d86ba2c1318dc545a635a97620d9d1fc968ce4f9290eb"
         },
         ".getzilla/getzilla/security_osv_snapshot.py": {
           "mode": 420,
