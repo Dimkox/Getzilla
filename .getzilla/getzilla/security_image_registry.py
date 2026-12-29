@@ -19,9 +19,14 @@ import urllib.request
 
 from .security_oci import INDEX_MEDIA, MANIFEST_MEDIA, LIMITS, active_limits, _descriptor, _index_children, OPAQUE_ATTESTATION, canonical, document
 
-_ORIGINS = {'registry-1.docker.io', 'auth.docker.io', 'github.com'}
+_ORIGINS = {'registry-1.docker.io', 'auth.docker.io', 'github.com', 'ghcr.io'}
 # Docker's published pull CDN, not arbitrary redirects or authentication realms.
 _BLOB_CDN = {'production.cloudfront.docker.com'}
+# GitHub's published blob store behind ghcr.io; only a ghcr blob request may redirect there.
+_GHCR_BLOB_CDN = {'pkg-containers.githubusercontent.com'}
+# Fixed registries: pull host, anonymous token host, token service name. Nothing else is resolved.
+_REGISTRIES = {'docker.io': ('registry-1.docker.io', 'auth.docker.io', 'registry.docker.io'),
+               'ghcr.io': ('ghcr.io', 'ghcr.io', 'ghcr.io')}
 _BOOTSTRAP = ('import sys;sys.path.insert(0,sys.argv.pop(1));'
               'from getzilla.security_image_registry import _worker;raise SystemExit(_worker())')
 
@@ -34,7 +39,8 @@ class RegistryError(ValueError):
 
 
 _FAULT_KEYS = {'version', 'category', 'phase', 'request_kind', 'origin', 'errno', 'http_status', 'command_id'}
-_FAULT_HOSTS = _ORIGINS | _BLOB_CDN | {'release-assets.githubusercontent.com', 'objects.githubusercontent.com', 'unknown'}
+_FAULT_HOSTS = (_ORIGINS | _BLOB_CDN | _GHCR_BLOB_CDN
+                | {'release-assets.githubusercontent.com', 'objects.githubusercontent.com', 'unknown'})
 _FAULT_CATEGORIES = {'request', 'dns', 'tls', 'http', 'timeout', 'os', 'protocol', 'bound', 'worker'}
 _FAULT_PHASES = {'registry-request', 'registry-connect', 'registry-headers', 'registry-body', 'registry-worker', 'registry-reply'}
 
@@ -45,7 +51,8 @@ def _request_fault(url, category, phase, *, errno=None, status=None):
     try:
         parsed = urllib.parse.urlsplit(url)
         origin = parsed.hostname if parsed.hostname in _FAULT_HOSTS else 'unknown'
-        kind = ('auth' if origin == 'auth.docker.io' else 'tool' if origin == 'github.com' else
+        kind = ('auth' if origin == 'auth.docker.io' or origin == 'ghcr.io' and parsed.path == '/token'
+                else 'tool' if origin == 'github.com' else
                 'manifest' if '/manifests/' in parsed.path else 'blob' if '/blobs/' in parsed.path else 'unknown')
     except (ValueError, TypeError, AttributeError):
         origin, kind = 'unknown', 'unknown'
@@ -105,6 +112,8 @@ class _Redirect(urllib.request.HTTPRedirectHandler):
         hosts = {source.hostname}
         if source.hostname == 'registry-1.docker.io' and '/blobs/sha256:' in source.path:
             hosts |= _BLOB_CDN
+        if source.hostname == 'ghcr.io' and '/blobs/sha256:' in source.path:
+            hosts |= _GHCR_BLOB_CDN
         if source.hostname == 'github.com':
             hosts |= {'release-assets.githubusercontent.com', 'objects.githubusercontent.com'}
         if not _url(url, hosts):
@@ -251,11 +260,17 @@ def split_reference(reference):
         if not re.fullmatch(r'[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}', tag):
             raise RegistryError('invalid source image tag')
     selector = digest if pinned else tag
-    for prefix in ('docker.io/', 'registry-1.docker.io/'):
-        name = name.removeprefix(prefix)
-    if '.' in name.split('/')[0] or ':' in name or not re.fullmatch(r'[a-z0-9][a-z0-9_/-]{0,199}', name):
-        raise RegistryError('image registry/repository is outside current Docker Hub adapter')
-    return name if '/' in name else 'library/' + name, selector
+    # A fixed registry is the first path component only; docker.io is also the default.
+    first, slash, rest = name.partition('/')
+    if slash and first in ('docker.io', 'registry-1.docker.io', 'ghcr.io'):
+        host, name = ('ghcr.io' if first == 'ghcr.io' else 'docker.io'), rest
+    else:
+        host = 'docker.io'
+    # ghcr.io has no implicit library namespace: an owner is always required.
+    if ('.' in name.split('/')[0] or ':' in name or not re.fullmatch(r'[a-z0-9][a-z0-9_/-]{0,199}', name)
+            or host == 'ghcr.io' and '/' not in name):
+        raise RegistryError('image registry/repository is outside the fixed Docker Hub and ghcr.io adapter')
+    return host, name if '/' in name else 'library/' + name, selector
 
 
 class Registry:
@@ -267,24 +282,25 @@ class Registry:
         self.tokens, self.blobs, self.descriptors, self.roles = {}, {}, {}, {}
         self.downloaded = 0
 
-    def _get(self, repository, kind, selector, maximum):
+    def _get(self, host, repository, kind, selector, maximum):
         if active_limits() != self.limits:
             raise RegistryError('registry live aggregate profile changed')
         if time.monotonic() >= self.deadline:
             raise RegistryError('registry aggregate deadline exceeded')
-        if repository not in self.tokens:
-            token_url = ('https://auth.docker.io/token?service=registry.docker.io&scope=repository:'
+        registry, auth, service = _REGISTRIES[host]
+        if (host, repository) not in self.tokens:
+            token_url = (f'https://{auth}/token?service={service}&scope=repository:'
                          + urllib.parse.quote(repository, safe='/') + ':pull')
             _, raw = self.http.get(token_url, {}, 65536)
             token = document(raw).get('token')
             if not isinstance(token, str) or not 0 < len(token) < 32768 or '\n' in token or '\r' in token:
                 raise RegistryError('anonymous registry token unavailable')
-            self.tokens[repository] = token
+            self.tokens[host, repository] = token
         maximum = min(maximum, LIMITS['max_storage_bytes'], self.limits['max_storage_bytes'] - self.downloaded)
         if maximum <= 0:
             raise RegistryError('registry aggregate byte budget exceeded')
-        header, body = self.http.get(f'https://registry-1.docker.io/v2/{repository}/{kind}/{selector}',
-            {'Authorization': 'Bearer ' + self.tokens[repository], 'Accept': ', '.join(sorted(INDEX_MEDIA | MANIFEST_MEDIA))}, maximum)
+        header, body = self.http.get(f'https://{registry}/v2/{repository}/{kind}/{selector}',
+            {'Authorization': 'Bearer ' + self.tokens[host, repository], 'Accept': ', '.join(sorted(INDEX_MEDIA | MANIFEST_MEDIA))}, maximum)
         if not isinstance(body, bytes) or not body or len(body) > maximum:
             raise RegistryError('registry returned invalid bounded bytes')
         self.downloaded += len(body)
@@ -294,8 +310,8 @@ class Registry:
         return header, body, digest
 
     def resolve(self, reference, platform):
-        repository, selector = split_reference(reference)
-        header, raw, digest = self._get(repository, 'manifests', selector, LIMITS['max_manifest_bytes'])
+        host, repository, selector = split_reference(reference)
+        header, raw, digest = self._get(host, repository, 'manifests', selector, LIMITS['max_manifest_bytes'])
         value = document(raw)
         media = value.get('mediaType')
         if media not in INDEX_MEDIA | MANIFEST_MEDIA or header.get('type') != media:
@@ -303,13 +319,13 @@ class Registry:
         # Resolve the actual tag root. Keep its complete graph, including sibling
         # platforms; never flatten an index to evade the shared byte limits.
         root = {'mediaType': media, 'digest': digest, 'size': len(raw)}
-        self._graph(repository, root, raw, 0)
+        self._graph(host, repository, root, raw, 0)
         display = reference.split('@', 1)[0]
         if not selector.startswith('sha256:'):
             display = display.rsplit(':', 1)[0] if ':' in display else display
         return display + '@' + digest, root
 
-    def _graph(self, repository, descriptor, raw=None, depth=0, *, attestation=False, opaque=False):
+    def _graph(self, host, repository, descriptor, raw=None, depth=0, *, attestation=False, opaque=False):
         if time.monotonic() >= self.deadline:
             raise RegistryError('registry aggregate deadline exceeded')
         media, digest, size = _descriptor(descriptor, opaque_attestation=opaque)
@@ -326,7 +342,7 @@ class Registry:
                 raise RegistryError('conflicting registry descriptors')
             return
         if raw is None:
-            _, raw, _ = self._get(repository, 'manifests' if media in INDEX_MEDIA | MANIFEST_MEDIA else 'blobs', digest,
+            _, raw, _ = self._get(host, repository, 'manifests' if media in INDEX_MEDIA | MANIFEST_MEDIA else 'blobs', digest,
                                   min(size, self.limits['max_storage_bytes']))
         if len(raw) != size or 'sha256:' + hashlib.sha256(raw).hexdigest() != digest:
             raise RegistryError('registry graph bytes differ from descriptor')
@@ -340,8 +356,8 @@ class Registry:
                 raise RegistryError('registry graph children exceed bound')
             if media in INDEX_MEDIA:
                 for child, child_attestation in _index_children(children):
-                    self._graph(repository, child, depth=depth + 1, attestation=child['annotations']['vnd.docker.reference.digest'] if child_attestation else False)
+                    self._graph(host, repository, child, depth=depth + 1, attestation=child['annotations']['vnd.docker.reference.digest'] if child_attestation else False)
             else:
                 for child in children:
                     child_opaque = attestation and type(child) is dict and child.get('mediaType') == OPAQUE_ATTESTATION
-                    self._graph(repository, child, depth=depth + 1, opaque=child_opaque)
+                    self._graph(host, repository, child, depth=depth + 1, opaque=child_opaque)

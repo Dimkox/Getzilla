@@ -109,6 +109,29 @@ class RegistryReaderTests(GuardedFixture):
         with self.assertRaises(registry.RegistryError):
             registry.Registry(transport=port).resolve('owned:fixture', 'linux/amd64')
 
+    def test_ghcr_reference_uses_its_own_token_and_manifest_hosts(self):
+        config = canonical(dict(architecture='amd64', os='linux', rootfs=dict(type='layers', diff_ids=[])))
+        descriptor = dict(mediaType=CONFIG, digest='sha256:' + hashlib.sha256(config).hexdigest(), size=len(config))
+        body = canonical(dict(schemaVersion=2, mediaType=MANIFEST, config=descriptor, layers=[]))
+        digest = 'sha256:' + hashlib.sha256(body).hexdigest()
+        seen = []
+        class Port:
+            def get(self, url, _headers, _maximum):
+                seen.append(url)
+                if urlsplit(url).path == '/token':
+                    return {}, b'{"token":"owned-anonymous-fixture"}'
+                if '/blobs/' in url:
+                    return {'digest': ''}, config
+                return {'type': MANIFEST, 'digest': digest}, body
+        resolved = registry.Registry(transport=Port())
+        reference, root = resolved.resolve('ghcr.io/dimkox/owned:fixture', 'linux/amd64')
+        self.assertEqual(reference, 'ghcr.io/dimkox/owned@' + digest)
+        self.assertEqual(root['digest'], digest)
+        self.assertEqual(seen[0], 'https://ghcr.io/token?service=ghcr.io&scope=repository:dimkox/owned:pull')
+        self.assertEqual([urlsplit(url).hostname for url in seen], ['ghcr.io'] * 3)
+        self.assertTrue(seen[1].startswith('https://ghcr.io/v2/dimkox/owned/manifests/'))
+        self.assertTrue(seen[2].startswith('https://ghcr.io/v2/dimkox/owned/blobs/'))
+
 
 class ProducerBoundaryTests(GuardedFixture):
     def test_json_build_claim_cannot_restore_actual_completion(self):
