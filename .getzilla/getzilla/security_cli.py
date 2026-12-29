@@ -26,7 +26,7 @@ from .security_data import MAX_AGE_SECONDS, SOURCE_URLS, SecurityDataError, _cov
 from .security_inventory import collect_inventory, declared_inventory, read_image_selection, canonical_digest
 from .security_license_acquisition import acquire_pypi
 from .security_licenses import evaluate_artifacts
-from .security_license_contracts import ALLOWED, _select_expression, load_policy
+from .security_license_contracts import ALLOWED, LICENSE_REVIEW_REASON, LICENSE_REVIEW_REQUIRED, _select_expression, load_policy
 from .security_artifacts import MAX_INDEX_BYTES, read_file, ArtifactError as ArtifactError
 from .security_osv_snapshot import VulnerabilityError as VulnerabilityError
 from .security_oci import source_bindings, bound_fault, _bound_detail, _BOUND_KEYS
@@ -122,7 +122,8 @@ def preparation_result(profile: dict, before: dict, after: dict, obligations: li
             and validate_result(selected,profile=profile,inventory_sha256=profile.get('inventory_sha256'),now=_clock(now),
                 diagnostics=license_result['gaps'],raw_coverage=license_result['raw_coverage'])
             and selected.get('status')=='pass-for-selected-run' and not selected.get('gaps'))
-    if not scoped_ok and (selected is not None or license_result.get('status') != ('pass' if count else 'skip')):
+    # License diagnostics refuse a preparation only while a license review is required.
+    if LICENSE_REVIEW_REQUIRED and not scoped_ok and (selected is not None or license_result.get('status') != ('pass' if count else 'skip')):
         gaps.append('artifact-license-input-unverified')
     return {'schema_version': 1, 'kind': 'public-security-input-preparation',
             'status': 'unavailable' if gaps else 'prepared', 'qualification': 'UNVERIFIED',
@@ -600,7 +601,9 @@ def finalize_report(before: dict, after: dict, checks: list[dict], inventory_dig
                                                 datetime.min.time(), tzinfo=timezone.utc)
                     expiry = min(expiry, boundary)
         if check.get('status') == 'skip':
-            expected = {'complete': True, 'inventory_sha256': inventory_digest, 'reason': 'complete-inventory-no-objects'}
+            reason = (LICENSE_REVIEW_REASON if check.get('name') == 'security-licenses' and not LICENSE_REVIEW_REQUIRED
+                      else 'complete-inventory-no-objects')
+            expected = {'complete': True, 'inventory_sha256': inventory_digest, 'reason': reason}
             if detail.get('outcome') != 'not_applicable' or detail.get('applicability_evidence') != expected:
                 gaps.append(f'{check.get("name")}: no applicable-object proof')
         elif check.get('status') != 'pass' or detail.get('outcome') != 'pass':

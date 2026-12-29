@@ -220,11 +220,23 @@ class StructuralYamlInventoryTests(unittest.TestCase):
             self.assertEqual(checked[name]['status'], 'fail', (name, checked))
             self.assertEqual(checked[name]['details'][0]['outcome'], 'blocked', (name, checked))
 
+    def assert_license_waived(self):
+        """License review is a product decision; the check keeps its structure and proves the reason."""
+        planned, checked = self.consumers()
+        waived = planned['security-licenses']
+        self.assertEqual((waived['applicability'], waived['reason'], waived['data_sources']),
+                         ('not_applicable', 'license-review-not-required', []))
+        self.assertEqual(checked['security-licenses']['status'], 'skip')
+        self.assertEqual(checked['security-licenses']['details'][0]['applicability_evidence']['reason'],
+                         'license-review-not-required')
+
     def assert_incomplete(self, inventory):
         self.assertFalse(inventory['complete'], inventory)
         self.assertTrue(inventory['gaps'])
-        self.assert_required_blocked('security-inventory', 'security-container-images', 'security-licenses',
+        self.assert_required_blocked('security-inventory', 'security-container-images',
                                      'security-kev', 'security-epss', 'security-malicious-packages')
+        # License review is waived by the product policy; custody and coverage checks stay required.
+        self.assert_license_waived()
 
     def test_compose_block_flow_and_decoded_quoted_keys_have_the_same_image_obligations(self):
         variants = [f'services:\n  db:\n    image: {IMAGE}\n',
@@ -238,7 +250,8 @@ class StructuralYamlInventoryTests(unittest.TestCase):
                 self.assertTrue(inventory['complete'], inventory)
                 self.assertEqual([item['reference'] for item in inventory['images']], [IMAGE])
                 self.assertGreater(inventory['images'][0]['line'], 0)
-                self.assert_required_blocked('security-container-images', 'security-kev', 'security-epss', 'security-licenses')
+                self.assert_required_blocked('security-container-images', 'security-kev', 'security-epss')
+                self.assert_license_waived()
 
     def test_compose_override_names_do_not_hide_the_same_structural_model(self):
         for path in ('docker-compose.override.yml', 'docker-compose.production.yaml', 'compose.override.yml'):
@@ -246,7 +259,8 @@ class StructuralYamlInventoryTests(unittest.TestCase):
                 inventory = self.fixture(path, f'services: {{db: {{image: "{IMAGE}"}}}}\n')
                 self.assertTrue(inventory['complete'], inventory)
                 self.assertEqual([item['reference'] for item in inventory['images']], [IMAGE])
-                self.assert_required_blocked('security-container-images', 'security-licenses')
+                self.assert_required_blocked('security-container-images')
+                self.assert_license_waived()
 
     def test_actions_step_block_flow_and_quoted_keys_retain_tools(self):
         variants = [f'jobs:\n  scan:\n    steps:\n      - uses: {ACTION}\n',
@@ -258,7 +272,7 @@ class StructuralYamlInventoryTests(unittest.TestCase):
                 inventory = self.fixture('.github/workflows/check.yml', text)
                 self.assertTrue(inventory['complete'], inventory)
                 self.assertEqual([item['reference'] for item in inventory['tools']], [ACTION])
-                self.assert_required_blocked('security-licenses')
+                self.assert_license_waived()
 
     def test_actions_job_container_string_object_and_service_images_are_inventoried(self):
         variants = [f'jobs:\n  scan:\n    container: {IMAGE}\n    steps: [{{run: echo ok}}]\n',
@@ -272,14 +286,16 @@ class StructuralYamlInventoryTests(unittest.TestCase):
                 inventory = self.fixture('.github/workflows/check.yml', text)
                 self.assertTrue(inventory['complete'], inventory)
                 self.assertEqual([item['reference'] for item in inventory['images']], [IMAGE])
-                self.assert_required_blocked('security-container-images', 'security-kev', 'security-epss', 'security-licenses')
+                self.assert_required_blocked('security-container-images', 'security-kev', 'security-epss')
+                self.assert_license_waived()
 
     def test_docker_action_is_an_image(self):
         for reference in ('docker://' + IMAGE, 'docker://postgres:latest'):
             inventory = self.fixture('.github/workflows/check.yml', f'jobs: {{scan: {{steps: [{{uses: "{reference}"}}]}}}}\n')
             self.assertEqual([item['reference'] for item in inventory['images']], [reference.removeprefix('docker://')])
             self.assertEqual(inventory['complete'], reference.endswith('a' * 64))
-            self.assert_required_blocked('security-container-images', 'security-licenses')
+            self.assert_required_blocked('security-container-images')
+            self.assert_license_waived()
 
     def test_reusable_or_local_actions_are_unresolved_composition(self):
         for reference in ('./.github/actions/local', './.github/workflows/reusable.yml',

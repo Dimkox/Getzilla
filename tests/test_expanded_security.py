@@ -61,8 +61,31 @@ class ExpandedSecurityTests(unittest.TestCase):
         self.assertEqual(checks['security-inventory']['status'], 'pass')
         self.assertEqual(checks['security-licenses']['details'][0]['outcome'], 'not_applicable')
         (self.root / 'requirements.txt').write_text('unresolved>=1\n')
-        obligations = security_obligations(self.root, now=NOW)
-        self.assertTrue(all(item['applicability'] == 'required' for item in obligations))
+        obligations = {item['check_id']: item for item in security_obligations(self.root, now=NOW)}
+        # License review is a product decision; an unknown inventory keeps every data check required.
+        self.assertTrue(all(item['applicability'] == 'required' for name, item in obligations.items()
+                            if name != 'security-licenses'))
+        self.assertEqual((obligations['security-licenses']['applicability'], obligations['security-licenses']['reason']),
+                         ('not_applicable', 'license-review-not-required'))
+
+    def test_license_review_waiver_is_one_policy_switch_and_keeps_other_gates(self):
+        from unittest import mock
+        from getzilla import security_license_contracts as contracts
+        (self.root / 'requirements.txt').write_text('unresolved>=1' + chr(10))
+        waived = {item['check_id']: item for item in security_obligations(self.root, now=NOW)}['security-licenses']
+        self.assertEqual((waived['applicability'], waived['reason'], waived['data_sources']),
+                         ('not_applicable', 'license-review-not-required', []))
+        checks = {item['name']: item for item in run_checks(self.root, now=NOW)}
+        waived = checks['security-licenses']
+        self.assertEqual(waived['status'], 'skip')
+        self.assertEqual(waived['details'][0]['applicability_evidence']['reason'], 'license-review-not-required')
+        self.assertIn('not required by the product policy', waived['summary'])
+        self.assertEqual(checks['security-inventory']['status'], 'fail')
+        with mock.patch.object(contracts, 'LICENSE_REVIEW_REQUIRED', True):
+            required = {item['check_id']: item for item in security_obligations(self.root, now=NOW)}['security-licenses']
+            self.assertEqual(required['applicability'], 'required')
+            strict = {item['name']: item for item in run_checks(self.root, now=NOW)}['security-licenses']
+            self.assertEqual((strict['status'], strict['details'][0]['outcome']), ('fail', 'blocked'))
 
     def test_standalone_pr_osv_requires_lockfile_evidence_independently_of_images(self):
         from getzilla.expanded_security import lockfile_check, lockfile_obligation

@@ -103,9 +103,13 @@ def _security(record, head, tree, now):
         if check.get("status") == "pass" and marker.get("outcome") == "pass":
             continue
         evidence = marker.get("applicability_evidence") or {}
+        from .security_license_contracts import LICENSE_REVIEW_REASON, LICENSE_REVIEW_REQUIRED
+        reasons = {"complete-inventory-no-objects"}
+        if check["name"] == "security-licenses" and not LICENSE_REVIEW_REQUIRED:
+            reasons.add(LICENSE_REVIEW_REASON)
         if not (check.get("status") == "skip" and marker.get("outcome") == "not_applicable"
                 and evidence.get("complete") is True and evidence.get("inventory_sha256") == inventory
-                and evidence.get("reason") == "complete-inventory-no-objects"):
+                and evidence.get("reason") in reasons):
             problems.append(f"{check['name']}: required check unavailable or failed")
     return problems
 

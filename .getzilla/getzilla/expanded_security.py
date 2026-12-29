@@ -282,8 +282,9 @@ def security_obligations(root: Path, inventory: dict[str, Any] | None = None, *,
         except (OSError, ValueError, RuntimeError):
             descriptors['trivy-db'] = {'database': str(tools_path / 'cache/db/trivy.db'),
                                        'source_id': 'trivy-db', 'unavailable': True}
-    if dependencies or images or tools or unknown:
-        from .security_license_contracts import load_policy
+    from .security_license_contracts import LICENSE_REVIEW_REASON, LICENSE_REVIEW_REQUIRED, load_policy
+    licenses_applicable = (bool(dependencies or images or tools) or unknown) and LICENSE_REVIEW_REQUIRED
+    if licenses_applicable:
         env = os.environ if environ is None else environ
         artifacts = Path(env.get('GETZILLA_SECURITY_ARTIFACTS') or root / '.getzilla/runtime/security-artifacts')
         try:
@@ -297,7 +298,7 @@ def security_obligations(root: Path, inventory: dict[str, Any] | None = None, *,
         'security-kev': bool(dependencies or images) or unknown,
         'security-epss': bool(dependencies or images) or unknown,
         'security-malicious-packages': bool(dependencies) or unknown,
-        'security-licenses': bool(dependencies or images or tools) or unknown,
+        'security-licenses': licenses_applicable,
         'security-container-images': bool(images) or unknown,
     }
     image_sources = ['trivy-db'] if images else []
@@ -312,7 +313,8 @@ def security_obligations(root: Path, inventory: dict[str, Any] | None = None, *,
     return [
         {'id': name, 'check_id': name, 'requirement_ids': [],
          'applicability': 'required' if applicability[name] else 'not_applicable',
-         'reason': 'applicable-or-unresolved-objects' if applicability[name] else 'complete-inventory-no-objects',
+         'reason': ('applicable-or-unresolved-objects' if applicability[name] else
+                    LICENSE_REVIEW_REASON if name == 'security-licenses' else 'complete-inventory-no-objects'),
          'evidence': evidence, 'expected_tests': [],
          'data_sources': [descriptors[source] for source in feeds.get(name, [])] if applicability[name] else []}
         for name in CHECK_FAMILIES
@@ -364,7 +366,7 @@ def known_vulnerability_report(root: Path, *, environ: dict[str, str] | None = N
 
 
 def _result(name: str, outcome: str, summary: str, inventory: dict[str, Any], policy: str,
-            *, sources=(), findings=(), gaps=()) -> dict[str, Any]:
+            *, sources=(), findings=(), gaps=(), reason=None) -> dict[str, Any]:
     status = 'skip' if outcome == 'not_applicable' else 'pass' if outcome == 'pass' else 'fail'
     detail = {'schema_version': 1, 'kind': 'security-result', 'family': CHECK_FAMILIES[name],
               'outcome': outcome, 'reason_code': outcome.replace('_', '-'),
@@ -373,7 +375,7 @@ def _result(name: str, outcome: str, summary: str, inventory: dict[str, Any], po
               'assurance': 'local-input-integrity-only'}
     if outcome == 'not_applicable':
         detail['applicability_evidence'] = {'complete': inventory['complete'], 'inventory_sha256': inventory['digest'],
-                                          'reason': 'complete-inventory-no-objects'}
+                                          'reason': reason or 'complete-inventory-no-objects'}
     return {'name': name, 'status': status, 'summary': summary, 'details': [detail]}
 
 
@@ -400,6 +402,7 @@ def run_checks(root: Path, *, environ: dict[str, str] | None = None, now: dateti
     env = os.environ if environ is None else environ
     inventory = selected_inventory(root, environ=env, now=now) if inventory is None else inventory
     policy = _policy_digest(policy_root or root)
+    from .security_license_contracts import LICENSE_REVIEW_REASON, LICENSE_REVIEW_REQUIRED
     obligations = {item['check_id']: item for item in security_obligations(root, inventory, environ=env, now=current,
                                                                         policy_root=policy_root)}
     results = [_result('security-inventory', 'pass' if inventory['complete'] else 'blocked',
@@ -423,7 +426,11 @@ def run_checks(root: Path, *, environ: dict[str, str] | None = None, now: dateti
     for name in ('security-kev', 'security-epss', 'security-malicious-packages', 'security-licenses', 'security-container-images'):
         obligation = obligations[name]
         if obligation['applicability'] == 'not_applicable':
-            results.append(_result(name, 'not_applicable', 'complete source inventory proves no applicable objects', inventory, policy))
+            waived = name == 'security-licenses' and not LICENSE_REVIEW_REQUIRED
+            results.append(_result(name, 'not_applicable',
+                                   'license review is not required by the product policy; artifact custody and coverage stay gated'
+                                   if waived else 'complete source inventory proves no applicable objects',
+                                   inventory, policy, reason=LICENSE_REVIEW_REASON if waived else None))
             continue
         if not inventory['complete']:
             results.append(_result(name, 'blocked', 'inventory incomplete; applicability cannot be waived', inventory, policy, gaps=inventory['gaps']))

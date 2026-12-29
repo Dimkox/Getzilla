@@ -18,16 +18,17 @@ import posixpath
 import re
 
 from . import security_oci as oci
+from .security_license_contracts import LICENSE_REVIEW_REQUIRED
 from .security_license_texts import recognized_license
 
 _PROOF = object()
 
-# Owner decision 2026-12-29 (issue #1304, PR #1308): license texts and license
-# terms of installed image components do not qualify or refuse an image. An
-# image component is qualified by the custody of its package and files. Its
-# term attribution is kept in the observation as notes and gets no expression.
-# Every stage that recomputes terms reads this constant.
-IMAGE_LICENSE_TERMS_REQUIRED = False
+# License texts and license terms of installed image components do not qualify or
+# refuse an image (owner decision 2026-12-29, issue #1304, PR #1308; extended to
+# tools and dependencies on 2026-12-30). An image component is qualified by the
+# custody of its package and files. Its term attribution is kept in the observation
+# as notes and gets no expression. Every stage that recomputes terms reads this name.
+IMAGE_LICENSE_TERMS_REQUIRED = LICENSE_REVIEW_REQUIRED
 
 # Gaps that only state an unknown license term or an unknown term attribution
 # of observed software. Package and file custody gaps are not in this set and
