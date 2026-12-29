@@ -444,15 +444,22 @@ def _phase_refusal_details(directory, phase, raw):
     line = chr(10)
 
     def out(*words):
-        _sys.stdout.write("DETAIL " + " ".join(str(word) for word in words)[:400] + line)
+        _sys.stdout.write("DETAIL " + " ".join(str(word) for word in words)[:1500] + line)
 
     def gaps(label, rows, limit):
         if not isinstance(rows, list):
             out(label, "not-a-list", type(rows).__name__)
             return
         out(label, "count", len(rows))
-        for row in rows[:limit]:
-            out(label, "GAP", _json.dumps(row, sort_keys=True, ensure_ascii=False))
+        seen = set()
+        for row in rows:
+            body = _json.dumps(row, sort_keys=True, ensure_ascii=False)
+            if body in seen:
+                continue
+            seen.add(body)
+            out(label, 'GAP', body)
+            if len(seen) >= limit:
+                break
 
     try:
         doc = _json.loads(raw)
@@ -464,11 +471,11 @@ def _phase_refusal_details(directory, phase, raw):
     licenses = doc.get("license_inputs")
     if isinstance(licenses, dict):
         out("license_inputs status", licenses.get("status"), "summary", str(licenses.get("summary"))[:200])
-        gaps("license_inputs.gaps", licenses.get("gaps"), 60)
+        gaps("license_inputs.gaps", licenses.get("gaps"), 300)
         selected = licenses.get("selected_run")
         if isinstance(selected, dict):
             out("selected_run status", selected.get("status"), "keys", sorted(selected)[:20])
-            gaps("selected_run.gaps", selected.get("gaps"), 30)
+            gaps("selected_run.gaps", selected.get("gaps"), 300)
     acquisitions = doc.get("acquisitions")
     if isinstance(acquisitions, list):
         out("acquisitions count", len(acquisitions))
@@ -501,9 +508,12 @@ def security_envelope(root, checker, selected_ref, selection, report_path, outpu
         path = report_path.parent / filename
         if path.is_file():
             raw = _bytes(path)
-            if len(raw) > 2 * 1024 * 1024:
+            if phase != 'event':
                 _oversized_phase_sizes(phase, raw)
                 _phase_refusal_details(report_path.parent, phase, raw)
+            # A refused phase must keep its evidence. The preparation report embeds the
+            # declared profile and the selected-run license result (about 5.6 MB today).
+            if len(raw) > MAX_FILE:
                 raise ValueError('Primary security phase exceeds existing bounded evidence budget')
             observed = _read(path)
             if phase == 'event':
