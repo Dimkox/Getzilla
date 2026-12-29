@@ -228,6 +228,7 @@ class ImageComponentTests(unittest.TestCase):
             "id": "apk:tiny:x86_64@1-r0", "declared_license": "MIT", "declared_path_count": 1,
             "virtual": False, "matched_regular_count": 0, "matched_symlink_count": 0,
             "mismatch_count": 1, "missing_count": 0, "unchecked_count": 0,
+            "modified_config_count": 0,
         })
         self.assertEqual(gap['unmatched_paths'], [{'path': 'usr/bin/tiny', 'reason': 'checksum-mismatch'}])
 
@@ -243,7 +244,18 @@ class ImageComponentTests(unittest.TestCase):
         self.assertEqual(value["unresolved"], [])
         self.assertEqual([x["id"] for x in value["components"]], ["apk:tiny:x86_64@1-r0"])
 
-    def test_apk_config_mismatch_stays_explicit(self):
+    def test_apk_modified_protected_config_is_expected_not_custody_failure(self):
+        import base64
+        body = b"original\n"
+        checksum = base64.b64encode(hashlib.sha256(body).digest()[:20])
+        raw = b"P:tiny\nV:1-r0\nA:x86_64\nL:MIT\nf:S\nF:etc\nR:tiny\nZ:Q1" + checksum + b"\n\n"
+        rows = [("lib/apk/db/installed", raw), ("etc/tiny", b"edited by operator\n")]
+        value = self.observe([rows])
+        self.assertTrue(value["complete"])
+        self.assertEqual(value["unresolved"], [])
+        self.assertEqual([x["id"] for x in value["components"]], ["apk:tiny:x86_64@1-r0"])
+
+    def test_apk_config_without_checksum_stays_unproved(self):
         raw = b"P:tiny\nV:1-r0\nA:x86_64\nL:MIT\nF:etc\nR:tiny\n\n"
         rows = [("lib/apk/db/installed", raw), ("etc/tiny", b"configured\n")]
         value = self.observe([rows])

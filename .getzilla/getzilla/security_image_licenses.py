@@ -419,6 +419,7 @@ def observe_components(image):
                     virtual=package.is_virtual,
                     matched_regular_count=0, matched_symlink_count=0,
                     mismatch_count=0, missing_count=0, unchecked_count=0,
+                    modified_config_count=0,
                     files=[], unmatched_paths=[],
                 )
                 declared = {path: (algorithm, digest) for path, algorithm, digest in package.file_checksums}
@@ -444,8 +445,15 @@ def observe_components(image):
                         if algorithm == "sha256-160":
                             actual = actual[:40]
                         if actual != expected:
-                            observed["mismatch_count"] += 1
-                            observed["unmatched_paths"].append(dict(path=path, reason="checksum-mismatch"))
+                            # APK protects /etc: post-install edits by the
+                            # operator are expected and recorded separately,
+                            # never as unproved custody.
+                            if path == "etc" or path.startswith("etc/"):
+                                observed["modified_config_count"] += 1
+                                observed["unmatched_paths"].append(dict(path=path, reason="protected-config-modified"))
+                            else:
+                                observed["mismatch_count"] += 1
+                                observed["unmatched_paths"].append(dict(path=path, reason="checksum-mismatch"))
                         elif row["kind"] == "file":
                             observed["matched_regular_count"] += 1
                             observed["files"].append(_evidence(row))
