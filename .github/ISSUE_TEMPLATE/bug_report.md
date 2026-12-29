@@ -23,4 +23,4 @@ Paste a short sanitized error or test result. Include the relevant command and e
 ## Acceptance criteria
 How will we know the bug is fixed?
 
-**Security:** do not include credentials, private source, personal data, or sensitive vulnerability details. Follow [SECURITY.md](../../SECURITY.md) for private reporting.
+**Security:** do not include credentials, private source, personal data, or sensitive vulnerability details. Follow [SECURITY.md](https://github.com/Dimkox/Getzilla/blob/main/SECURITY.md) for private reporting.
