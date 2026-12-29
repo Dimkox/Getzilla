@@ -222,21 +222,8 @@ def _process_error(result, failure):
     return error
 
 
-_LAST_PROCESS_RESULT = None
-
-
-def _scanner_tail(text):
-    """Temporary diagnostic for PR #1308: bounded scanner stderr with masked paths,
-    URLs and opaque tokens; the ordinary fault keeps its closed diagnostic class."""
-    words = ['<masked>' if '://' in word or word.startswith('/') or len(word) >= 40 else word[:60]
-             for word in text[-4000:].split()]
-    return ' '.join(words)[-900:]
-
-
 def _process(command: list[str], cwd: Path, scratch: Path, *, timeout=900, finding_exit=False):
-    global _LAST_PROCESS_RESULT
     result = execute(command, cwd, _environment(scratch), timeout=timeout)
-    _LAST_PROCESS_RESULT = result
     allowed = {0, 1} if finding_exit else {0}
     if result.returncode not in allowed or result.terminal_state != 'completed' or result.cleanup_error:
         raise _process_error(result, 'process-failed')
@@ -390,9 +377,7 @@ def refresh_image_database(tools: Path, *, now=None) -> list[dict]:
                 raise SecurityDataError('Trivy database acquisition failed')
             results.append({'source_id': 'trivy-db', 'status': 'pass', 'snapshot': trivy_database_source(tools, now=now)})
         except (OSError, ValueError, RuntimeError) as exc:
-            tail = _scanner_tail(getattr(_LAST_PROCESS_RESULT, 'stderr', '') or '') if _LAST_PROCESS_RESULT is not None else ''
-            results.append({'source_id': 'trivy-db', 'status': 'fail', 'reason': str(exc),
-                            **({'scanner_stderr': tail} if tail else {})})
+            results.append({'source_id': 'trivy-db', 'status': 'fail', 'reason': str(exc)})
     return results
 
 
