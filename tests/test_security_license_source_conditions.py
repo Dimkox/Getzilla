@@ -61,15 +61,19 @@ class SourceConditionsTests(unittest.TestCase):
    changed['source_artifact_sha256']='0'*64
    self.assertNotIn('BlueOak-1.0.0',family.allowed_for(record,changed,list(licenses.ALLOWED),selected_internal=True))
 
- def test_opengrep_root_source_condition_keeps_unknown_binary_frontier(self):
+ def test_opengrep_root_source_condition_stays_unqualified_in_the_dynamic_list(self):
   from getzilla import security_release_tool_inputs as release
   fixture=json.loads((ROOT/'tests/fixtures/security-license-source-conditions.json').read_text())
   profile=next(r for r in conditions.PROFILES if r['component_id'].startswith('release-source:'))
   raw=fixture['files'][profile['files']['source/LICENSE']]['text'].encode()
-  result=release.component_frontier({'opengrep.bin':dict(sha256='a'*64,size=4)},{},dict(license=raw,opam=b'license: "LGPL-2.1-only"'))
-  self.assertFalse(result['complete'])
+  nl=chr(10).encode()
+  source=dict(license=raw,opam=b'license: "LGPL-2.1-only"'+nl+b'depends: ['+nl+b'  "ocaml" {>= "5.2.1"}'+nl+b']',
+   setup=b'install_requires = ['+nl+b'  "attrs>=21.3",'+nl+b']')
+  result=release.component_frontier({'opengrep.bin':dict(sha256='a'*64,size=4)},{},source)
+  self.assertTrue(result['complete'])
+  self.assertEqual(result['gaps'],[])
   self.assertEqual(result['components'][0]['id'],profile['component_id'])
   self.assertFalse(result['components'][0]['source_conditions']['qualifies_complete_component'])
-  self.assertEqual(len(result['gaps']),3)
-  changed=release.component_frontier({}, {},dict(license=raw+b' changed',opam=b'license: "LGPL-2.1-only"'))
-  self.assertEqual(changed['components'],[])
+  self.assertEqual([c['id'] for c in result['components'][1:]],['container:opengrep.bin','opam:ocaml','pypi:attrs'])
+  changed=release.component_frontier({}, {},dict(source,license=raw+b' changed'))
+  self.assertEqual([c['id'] for c in changed['components']],['opam:ocaml','pypi:attrs'])

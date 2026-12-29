@@ -12,6 +12,8 @@ sys.path.insert(0, str(ROOT / ".getzilla"))
 from getzilla import security_release_tool_inputs as release
 from getzilla.security_artifacts import ArtifactError
 
+NL = chr(10)
+
 
 def member(name, body, flags=0):
     return name.encode() + b"\0" + bytes([flags]) + struct.pack("<QI", len(body), zlib.crc32(body)) + body
@@ -44,15 +46,74 @@ class NuitkaTests(unittest.TestCase):
             with self.assertRaises(ArtifactError):
                 release.elf_sections(raw)
 
-    def test_unresolved_native_components_never_become_root_license_record(self):
-        result = release.component_frontier(
-            {"opengrep.bin": {"sha256": "a" * 64, "size": 4}},
-            {},
-            {"license": b"LGPL terms", "workflow": b"nuitka[onefile]==4.1.3", "opam": b'license: "LGPL-2.1-only"'},
+    def test_component_list_is_derived_from_actual_members_and_declarations(self):
+        members = {
+            "opengrep.bin": {"sha256": "a" * 64, "size": 4},
+            "libssl.so.1.1": {"sha256": "b" * 64, "size": 5},
+            "_ssl.so": {"sha256": "c" * 64, "size": 6},
+            "7cf47097c39cf1afcee8__mypyc.so": {"sha256": "d" * 64, "size": 7},
+            "certifi/cacert.pem": {"sha256": "e" * 64, "size": 8},
+            "semgrep/bin/opengrep-core": {"sha256": "f" * 64, "size": 9},
+            "semgrep/templates/rule.yml": {"sha256": "0" * 64, "size": 10},
+        }
+        source = {
+            "license": b"LGPL terms",
+            "opam": NL.join(
+                ['license: "LGPL-2.1-only"', "depends: [", '  "ocaml" {>= "5.2.1"}', '  "fpath"', "]", "build: [", "]"]
+            ).encode(),
+            "setup": NL.join(
+                ["install_requires = [", '    "attrs>=21.3",', "    'boltons~=21.0',", "]", "setuptools.setup()"]
+            ).encode(),
+        }
+        result = release.component_frontier(members, {}, source)
+        self.assertTrue(result["complete"])
+        self.assertEqual(result["gaps"], [])
+        self.assertEqual(result["member_inventory"], members)
+        rows = {row["id"]: row for row in result["components"]}
+        self.assertEqual(rows["container:opengrep.bin"]["kind"], "native-executable")
+        self.assertEqual(rows["container:libssl.so.1.1"]["kind"], "native-library")
+        self.assertEqual(rows["container:_ssl.so"]["kind"], "python-extension")
+        self.assertEqual(rows["container:7cf47097c39cf1afcee8__mypyc.so"]["kind"], "python-extension")
+        self.assertEqual(rows["container:certifi"]["kind"], "package-data")
+        self.assertEqual(rows["container:certifi"]["members"], {"certifi/cacert.pem": members["certifi/cacert.pem"]})
+        self.assertEqual(
+            sorted(rows["container:semgrep"]["members"]),
+            ["semgrep/bin/opengrep-core", "semgrep/templates/rule.yml"],
         )
-        self.assertFalse(result["complete"])
-        self.assertIn("release-component-sbom-missing", [g["code"] for g in result["gaps"]])
-        self.assertEqual(result["components"], [])
+        self.assertEqual(
+            [(row["id"], row["constraint"]) for row in result["components"] if row["kind"] == "ocaml-dependency"],
+            [("opam:ocaml", '>= "5.2.1"'), ("opam:fpath", None)],
+        )
+        self.assertEqual(
+            [(row["id"], row["specifier"]) for row in result["components"] if row["kind"] == "python-requirement"],
+            [("pypi:attrs", ">=21.3"), ("pypi:boltons", "~=21.0")],
+        )
+        # Only the retained root source carries an expression; nothing is guessed from a name.
+        self.assertTrue(
+            all(row["id"].startswith("release-source:") for row in result["components"] if "expression" in row)
+        )
+        covered = sorted(name for row in result["components"] for name in row.get("members", {}))
+        self.assertEqual(covered, sorted(members))
+
+    def test_unreadable_pinned_declarations_refuse_the_release(self):
+        opam = NL.join(['license: "LGPL-2.1-only"', "depends: [", '  "ocaml" {>= "5.2.1"}', "]"]).encode()
+        setup = NL.join(["install_requires = [", '    "attrs>=21.3",', "]"]).encode()
+        cases = [
+            (b'license: "LGPL-2.1-only"', setup),
+            (opam + b"depends: [" + NL.encode(), setup),
+            (NL.join(["depends: [", '  "ocaml" extra', "]"]).encode(), setup),
+            (opam, b"setuptools.setup()"),
+            (opam, b"install_requires = [" + NL.encode() + b"    attrs>=21.3," + NL.encode() + b"]"),
+            (opam, b"install_requires = [" + NL.encode() + '    "attrs>=21.3",'.encode()),
+        ]
+        for opam_case, setup_case in cases:
+            with self.subTest(opam=opam_case, setup=setup_case), self.assertRaises(ArtifactError) as error:
+                release.component_frontier(
+                    {"opengrep.bin": {"sha256": "a" * 64, "size": 4}},
+                    {},
+                    {"license": b"LGPL terms", "opam": opam_case, "setup": setup_case},
+                )
+            self.assertEqual(error.exception.code, "release-format")
 
 
 if __name__ == "__main__":
@@ -183,8 +244,12 @@ def source_fixture():
     sources = {}
     rows = {}
     blobs = {}
+    bodies = {
+        "opam": NL.join(['license: "LGPL-2.1-only"', "depends: [", '  "ocaml" {>= "5.2.1"}', '  "fpath"', "]"]).encode(),
+        "setup": NL.join(["install_requires = [", '    "attrs>=21.3",', "]"]).encode(),
+    }
     for alias, (name, _) in release.SOURCES.items():
-        body = ("inert " + alias).encode()
+        body = bodies.get(alias, ("inert " + alias).encode())
         sha = hashlib.sha1(b"blob " + str(len(body)).encode() + b"\0" + body).hexdigest()
         sources[alias] = (name, sha)
         rows[name] = {"path": name, "mode": "100644", "type": "blob", "sha": sha, "size": len(body)}
@@ -224,7 +289,8 @@ def source_fixture():
 
 @unittest.skipUnless(Path("/usr/bin/zstd").is_file(), "qualified fixed system zstd decoder unavailable")
 class ActualPublicationTests(unittest.TestCase):
-    def test_source_producer_retains_distinct_uses_and_publishes_rederived_gaps(self):
+    def test_source_producer_retains_distinct_uses_and_publishes_rederived_components(self):
+        import json
         import tempfile
         from unittest.mock import patch
         from datetime import datetime, timezone
@@ -256,14 +322,19 @@ class ActualPublicationTests(unittest.TestCase):
                 {"tools": [subject, subject, other]}, artifacts, root / "tools", now=now, fetch=fetch
             )
             self.assertEqual(len(prepared["frontiers"]), 2)
-            self.assertEqual(len(calls), 8)
-            prepared["gaps"] = []
+            self.assertEqual(len(calls), 9)
+            self.assertEqual(prepared["gaps"], [])
             prepared["bound_bytes"] = 0
             bundle = acquire_pypi([], artifacts, inventory_digest="b" * 64, now=now, family_preparation=prepared)
             self.assertEqual(bundle["records"], [])
             self.assertEqual(len(bundle["family_frontiers"]), 2)
-            self.assertEqual(len(bundle["gaps"]), 6)
-            self.assertEqual({g["subject"]["line"] for g in bundle["gaps"]}, {10, 30})
+            self.assertEqual(bundle["gaps"], [])
+            front = json.loads((artifacts / prepared["frontiers"][0]["path"]).read_bytes())
+            self.assertEqual((front["schema_version"], front["complete"], front["gaps"]), (2, True, []))
+            self.assertEqual(
+                [row["id"] for row in front["components"] if row["kind"] != "native-executable" and "expression" not in row],
+                ["container:pkg", "opam:ocaml", "opam:fpath", "pypi:attrs"],
+            )
             with self.assertRaises(ArtifactError) as error:
                 acquire_pypi(
                     [], artifacts, inventory_digest="b" * 64, now=now, family_preparation=prepared, byte_budget=1
@@ -372,7 +443,7 @@ class BuildLogTests(unittest.TestCase):
 
 @unittest.skipUnless(Path("/usr/bin/zstd").is_file(), "qualified fixed system zstd decoder unavailable")
 class FrontierClaimTests(unittest.TestCase):
-    def test_complete_flag_or_missing_source_terms_cannot_publish_a_complete_catalog(self):
+    def test_changed_component_list_or_missing_source_terms_cannot_publish_a_catalog(self):
         import tempfile
         import json
         from unittest.mock import patch
@@ -405,7 +476,7 @@ class FrontierClaimTests(unittest.TestCase):
             before = (artifacts / "manifest.json").read_bytes()
             descriptor = prepared["frontiers"][0]
             front = json.loads((artifacts / descriptor["path"]).read_bytes())
-            front["complete"] = True
+            front["components"] = front["components"][1:]
             body = json.dumps(front).encode()
             digest = hashlib.sha256(body).hexdigest()
             path = "proofs/" + digest
