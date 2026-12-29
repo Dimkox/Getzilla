@@ -25,6 +25,7 @@ class PackageDeclaration:
     declared_license: str
     paths: tuple[str, ...]
     file_checksums: tuple[tuple[str, str, str], ...] = ()
+    is_virtual: bool = False
 
 
 def _relative_path(value: str, *, root=False, leaf=False) -> str:
@@ -122,7 +123,8 @@ def read_installed_packages(data: bytes) -> tuple[PackageDeclaration, ...]:
             raise InventoryError("Repeated APK package identity")
         seen.add(identity)
         rows.append(PackageDeclaration(*identity, fields["L"], tuple(paths),
-                                       tuple((path, *checksums[path]) for path in paths if path in checksums)))
+                                       tuple((path, *checksums[path]) for path in paths if path in checksums),
+                                       virtual))
     if not rows:
         raise InventoryError("APK declaration database has no records")
     return tuple(rows)

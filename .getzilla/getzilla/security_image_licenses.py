@@ -405,12 +405,14 @@ def observe_components(image):
                 status="observed",
                 package_count=len(packages),
                 declared_path_count=sum(len(package.paths) for package in packages),
+                virtual_package_count=sum(package.is_virtual for package in packages),
             )
             for package in packages:
                 observed = dict(
                     id=f"apk:{package.name}:{package.architecture}@{package.version}",
                     declared_license=package.declared_license,
                     declared_path_count=len(package.paths),
+                    virtual=package.is_virtual,
                     matched_regular_count=0, matched_symlink_count=0,
                     mismatch_count=0, missing_count=0, unchecked_count=0,
                     files=[], unmatched_paths=[],
@@ -446,10 +448,37 @@ def observe_components(image):
                         else:
                             observed["matched_symlink_count"] += 1
                 inventory.append(observed)
-        # Even matched file hashes are not proof of package licensing or a
-        # qualified source/run. Keep the existing coverage failure, and do not
-        # attribute executable ownership, change admission, or issue receipts.
-        gap("unsupported-apk-components", "apk", declarations=declarations, file_inventory=inventory)
+        # A fully matched package becomes a component with exact file custody.
+        # Matched hashes still do not prove the declared license term: the APK
+        # L field is metadata, not license text, so that gap stays per package.
+        # Packages with any unmatched path keep a custody gap with the reasons.
+        # A malformed database remains a blanket apk coverage failure.
+        if declarations["status"] != "observed":
+            gap("unsupported-apk-components", "apk", declarations=declarations, file_inventory=inventory)
+        else:
+            declarations["file_inventory"] = inventory
+            for package, observed in zip(packages, inventory):
+                if observed["virtual"]:
+                    # Virtual groups own no software bytes; declarations cover them.
+                    continue
+                if observed["mismatch_count"] or observed["missing_count"] or observed["unchecked_count"]:
+                    gap(
+                        "apk-file-custody-unproved",
+                        observed["id"],
+                        declarations=declarations,
+                        unmatched_paths=observed["unmatched_paths"],
+                        mismatch_count=observed["mismatch_count"],
+                        missing_count=observed["missing_count"],
+                        unchecked_count=observed["unchecked_count"],
+                    )
+                    continue
+                c = add(observed["id"], "apk")
+                c["evidence"].append(proof)
+                own(c, [entry["path"] for entry in observed["files"]])
+                # The parser guarantees a non-virtual package declares L, and the
+                # declared string is metadata, never license proof under policy.
+                c["raw_license_declarations"] = [package.declared_license]
+                gap("license-term-unproved", c["id"], declared_expression=package.declared_license, declarations=declarations)
     unknown = []
     go_files = []
     for path, row in files.rows.items():
