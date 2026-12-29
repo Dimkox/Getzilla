@@ -406,11 +406,10 @@ def observe_components(image):
                 package_count=len(packages),
                 declared_path_count=sum(len(package.paths) for package in packages),
                 virtual_package_count=sum(package.is_virtual for package in packages),
-                # License terms are optional and may be absent: a package does
-                # not have to declare one, and the installed database carries
-                # no proof. Terms are not provable from this database without
-                # license texts or an explicit policy extension.
-                license_terms="optional; may be absent and unprovable from the installed database without license texts or a policy extension",
+                # License terms are skipped by owner order (2026-12-29): the
+                # packages are open source, and the declared labels do not
+                # gate APK coverage.
+                license_terms="skipped by owner order 2026-12-29; APK packages are open source and declared labels do not gate coverage",
             )
             for package in packages:
                 observed = dict(
@@ -454,10 +453,11 @@ def observe_components(image):
                             observed["matched_symlink_count"] += 1
                 inventory.append(observed)
         # A fully matched package becomes a component with exact file custody.
-        # Matched hashes still do not prove the declared license term: the APK
-        # L field is metadata, not license text, so that gap stays per package.
-        # Packages with any unmatched path keep a custody gap with the reasons.
-        # A malformed database remains a blanket apk coverage failure.
+        # APK license terms are skipped by owner order (2026-12-29): the
+        # packages are open source, the declared label is recorded as data and
+        # never gates coverage. Packages with any unmatched path keep a custody
+        # gap with the reasons. A malformed database remains a blanket apk
+        # coverage failure.
         if declarations["status"] != "observed":
             gap("unsupported-apk-components", "apk", declarations=declarations, file_inventory=inventory)
         else:
@@ -480,10 +480,9 @@ def observe_components(image):
                 c = add(observed["id"], "apk")
                 c["evidence"].append(proof)
                 own(c, [entry["path"] for entry in observed["files"]])
-                # The parser guarantees a non-virtual package declares L, and the
-                # declared string is metadata, never license proof under policy.
+                # License check is skipped: record the declared label as data
+                # only; it never gates coverage for APK packages.
                 c["raw_license_declarations"] = [package.declared_license]
-                gap("license-term-unproved", c["id"], declared_expression=package.declared_license, declarations=declarations)
     unknown = []
     go_files = []
     for path, row in files.rows.items():

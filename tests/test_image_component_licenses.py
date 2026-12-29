@@ -194,60 +194,42 @@ class ImageComponentTests(unittest.TestCase):
             {"unsupported-apk-components", "unattributed-software"}, {x["code"] for x in value["unresolved"]}
         )
 
-    def test_apk_declarations_observed_without_granting_coverage(self):
+    def test_apk_full_custody_qualifies_package_without_license_gate(self):
         import base64
         body = b"\x7fELFtiny"
         checksum = base64.b64encode(hashlib.sha256(body).digest()[:20])
         raw = b"P:tiny\nV:1-r0\nA:x86_64\nL:MIT\nf:S\nF:usr/bin\nR:tiny\nZ:Q1" + checksum + b"\n\n"
         rows = [("lib/apk/db/installed", raw), ("usr/bin/tiny", body)]
         value = self.observe([rows])
-        gaps = {row["code"]: row for row in value["unresolved"]}
-        self.assertFalse(value["complete"])
-        self.assertEqual([x["code"] for x in value["unresolved"]], ["license-term-unproved"])
+        self.assertTrue(value["complete"])
+        self.assertEqual(value["unresolved"], [])
         component = value["components"][0]
         self.assertEqual(component["id"], "apk:tiny:x86_64@1-r0")
         self.assertIsNone(component["expression"])
         self.assertEqual(component["raw_license_declarations"], ["MIT"])
         self.assertEqual([x["path"] for x in component["files"]], ["usr/bin/tiny"])
         self.assertEqual([x["sha256"] for x in component["evidence"]], [hashlib.sha256(raw).hexdigest()])
-        decl = gaps["license-term-unproved"]["declarations"]
-        self.assertEqual({k: v for k, v in decl.items() if k != "file_inventory"}, {
-            "status": "observed", "package_count": 1, "declared_path_count": 1,
-            "virtual_package_count": 0, "database_sha256": hashlib.sha256(raw).hexdigest(),
-            "license_terms": "optional; may be absent and unprovable from the installed database without license texts or a policy extension",
-        })
-        observed = decl["file_inventory"][0]
-        self.assertEqual({k: v for k, v in observed.items() if k not in {"files", "unmatched_paths"}}, {
-            "id": "apk:tiny:x86_64@1-r0", "declared_license": "MIT", "declared_path_count": 1,
-            "virtual": False, "matched_regular_count": 1, "matched_symlink_count": 0,
-            "mismatch_count": 0, "missing_count": 0, "unchecked_count": 0,
-        })
-        self.assertEqual(observed["unmatched_paths"], [])
-        self.assertEqual(
-            [(f["path"], f["sha256"], f["bytes"]) for f in observed["files"]],
-            [("usr/bin/tiny", hashlib.sha256(body).hexdigest(), 8)],
-        )
 
-    def test_apk3_file_custody_is_observed_but_not_license_qualified(self):
+    def test_apk_declarations_report_custody_and_license_skip(self):
         import base64
         body = b"\x7fELFtiny"
         checksum = base64.b64encode(hashlib.sha256(body).digest()[:20])
         raw = b"P:tiny\nV:1-r0\nA:x86_64\nL:MIT\nf:S\nF:usr/bin\nR:tiny\nZ:Q1" + checksum + b"\n\n"
-        for data, matched in ((body, 1), (b"\x7fELFchanged", 0)):
-            with self.subTest(matched=matched):
-                value = self.observe([[('lib/apk/db/installed', raw), ('usr/bin/tiny', data)]])
-                codes = [v['code'] for v in value['unresolved']]
-                self.assertFalse(value['complete'])
-                if matched:
-                    self.assertEqual(codes, ['license-term-unproved'])
-                    self.assertEqual(value['components'][0]['id'], 'apk:tiny:x86_64@1-r0')
-                else:
-                    # The changed file is unowned executable data as well.
-                    self.assertEqual(codes, ['apk-file-custody-unproved', 'unattributed-software'])
-                    self.assertEqual(value['components'], [])
-                    gap = value['unresolved'][0]
-                    self.assertEqual(gap['declarations']['file_inventory'][0]['mismatch_count'], 1)
-                    self.assertEqual(gap['unmatched_paths'], [{'path': 'usr/bin/tiny', 'reason': 'checksum-mismatch'}])
+        changed = b"\x7fELFchanged"
+        value = self.observe([[('lib/apk/db/installed', raw), ('usr/bin/tiny', changed)]])
+        # The changed file is unowned executable data as well.
+        self.assertEqual([v['code'] for v in value['unresolved']], ['apk-file-custody-unproved', 'unattributed-software'])
+        self.assertEqual(value['components'], [])
+        gap = value['unresolved'][0]
+        self.assertEqual(gap['declarations']['database_sha256'], hashlib.sha256(raw).hexdigest())
+        self.assertEqual(gap['declarations']['license_terms'], 'skipped by owner order 2026-12-29; APK packages are open source and declared labels do not gate coverage')
+        observed = gap['declarations']['file_inventory'][0]
+        self.assertEqual({k: v for k, v in observed.items() if k not in {"files", "unmatched_paths"}}, {
+            "id": "apk:tiny:x86_64@1-r0", "declared_license": "MIT", "declared_path_count": 1,
+            "virtual": False, "matched_regular_count": 0, "matched_symlink_count": 0,
+            "mismatch_count": 1, "missing_count": 0, "unchecked_count": 0,
+        })
+        self.assertEqual(gap['unmatched_paths'], [{'path': 'usr/bin/tiny', 'reason': 'checksum-mismatch'}])
 
     def test_apk_virtual_package_is_declared_without_component_or_gap(self):
         import base64
@@ -257,10 +239,9 @@ class ImageComponentTests(unittest.TestCase):
               b"P:.run\nV:1-r0\nA:noarch\nL:\nI:0\n\n"
         rows = [("lib/apk/db/installed", raw), ("usr/bin/tiny", body)]
         value = self.observe([rows])
-        self.assertEqual([x["code"] for x in value["unresolved"]], ["license-term-unproved"])
+        self.assertTrue(value["complete"])
+        self.assertEqual(value["unresolved"], [])
         self.assertEqual([x["id"] for x in value["components"]], ["apk:tiny:x86_64@1-r0"])
-        self.assertEqual(value["unresolved"][0]["declarations"]["virtual_package_count"], 1)
-        self.assertIn("license_terms", value["unresolved"][0]["declarations"])
 
     def test_apk_config_mismatch_stays_explicit(self):
         raw = b"P:tiny\nV:1-r0\nA:x86_64\nL:MIT\nF:etc\nR:tiny\n\n"
