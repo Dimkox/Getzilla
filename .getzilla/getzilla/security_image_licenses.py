@@ -13,6 +13,7 @@ import copy
 import csv
 from email.parser import BytesParser
 import io
+import hashlib
 import posixpath
 import re
 
@@ -394,6 +395,7 @@ def observe_components(image):
 
         raw, proof = apk_database
         declarations = {"status": "invalid", "database_sha256": proof["sha256"]}
+        inventory = []
         try:
             packages = read_installed_packages(raw)
         except InventoryError:
@@ -404,9 +406,50 @@ def observe_components(image):
                 package_count=len(packages),
                 declared_path_count=sum(len(package.paths) for package in packages),
             )
-        # Database declarations alone cannot establish file custody or terms.
-        # Keep coverage unresolved and do not attribute any installed files.
-        gap("unsupported-apk-components", "apk", declarations=declarations)
+            for package in packages:
+                observed = dict(
+                    id=f"apk:{package.name}:{package.architecture}@{package.version}",
+                    declared_license=package.declared_license,
+                    declared_path_count=len(package.paths),
+                    matched_regular_count=0, matched_symlink_count=0,
+                    mismatch_count=0, missing_count=0, unchecked_count=0,
+                    files=[], unmatched_paths=[],
+                )
+                declared = {path: (algorithm, digest) for path, algorithm, digest in package.file_checksums}
+                for path in package.paths:
+                    image._budget.tick()
+                    row = files.rows.get(path)
+                    checksum = declared.get(path)
+                    if row is None:
+                        observed["missing_count"] += 1
+                        observed["unmatched_paths"].append(dict(path=path, reason="missing"))
+                    elif checksum is None or row["kind"] not in {"file", "symlink"}:
+                        observed["unchecked_count"] += 1
+                        observed["unmatched_paths"].append(dict(path=path, reason="unproved-checksum-or-kind"))
+                    else:
+                        algorithm, expected = checksum
+                        if row["kind"] == "symlink":
+                            # APK records the literal link target; never assign ownership of its destination.
+                            target = row["target"].encode("utf-8")
+                            actual = (hashlib.sha1(target, usedforsecurity=False).hexdigest()
+                                      if algorithm == "sha1" else hashlib.sha256(target).hexdigest())
+                        else:
+                            actual = row["apk_legacy_sha1"] if algorithm == "sha1" else row["sha256"]
+                        if algorithm == "sha256-160":
+                            actual = actual[:40]
+                        if actual != expected:
+                            observed["mismatch_count"] += 1
+                            observed["unmatched_paths"].append(dict(path=path, reason="checksum-mismatch"))
+                        elif row["kind"] == "file":
+                            observed["matched_regular_count"] += 1
+                            observed["files"].append(_evidence(row))
+                        else:
+                            observed["matched_symlink_count"] += 1
+                inventory.append(observed)
+        # Even matched file hashes are not proof of package licensing or a
+        # qualified source/run. Keep the existing coverage failure, and do not
+        # attribute executable ownership, change admission, or issue receipts.
+        gap("unsupported-apk-components", "apk", declarations=declarations, file_inventory=inventory)
     unknown = []
     go_files = []
     for path, row in files.rows.items():

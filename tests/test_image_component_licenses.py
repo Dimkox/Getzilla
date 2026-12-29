@@ -207,6 +207,24 @@ class ImageComponentTests(unittest.TestCase):
             "database_sha256": hashlib.sha256(raw).hexdigest(),
         })
 
+    def test_apk3_file_custody_is_observed_but_not_license_qualified(self):
+        import base64
+        body = b"\x7fELFtiny"
+        checksum = base64.b64encode(hashlib.sha256(body).digest()[:20])
+        raw = b"P:tiny\nV:1-r0\nA:x86_64\nL:MIT\nf:S\nF:usr/bin\nR:tiny\nZ:Q1" + checksum + b"\n\n"
+        for data, matched in ((body, 1), (b"\x7fELFchanged", 0)):
+            with self.subTest(matched=matched):
+                value = self.observe([[('lib/apk/db/installed', raw), ('usr/bin/tiny', data)]])
+                gap = next(v for v in value['unresolved'] if v['code'] == 'unsupported-apk-components')
+                self.assertEqual(gap['declarations']['status'], 'observed')
+                observed = gap['file_inventory'][0]
+                self.assertEqual(observed['id'], 'apk:tiny:x86_64@1-r0')
+                self.assertEqual(observed['matched_regular_count'], matched)
+                self.assertEqual(observed['mismatch_count'], 1 - matched)
+                self.assertEqual(observed['unmatched_paths'], [] if matched else [{'path': 'usr/bin/tiny', 'reason': 'checksum-mismatch'}])
+                self.assertFalse(value['complete'])
+                self.assertEqual(value['components'], [])
+
     def test_malformed_apk_database_remains_unqualified(self):
         raw = b"P:tiny\nV:1-r0\n"
         value = self.observe([[("lib/apk/db/installed", raw)]])
