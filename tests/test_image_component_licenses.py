@@ -214,6 +214,7 @@ class ImageComponentTests(unittest.TestCase):
         self.assertEqual({k: v for k, v in decl.items() if k != "file_inventory"}, {
             "status": "observed", "package_count": 1, "declared_path_count": 1,
             "virtual_package_count": 0, "database_sha256": hashlib.sha256(raw).hexdigest(),
+            "license_terms": "optional; may be absent and unprovable from the installed database without license texts or a policy extension",
         })
         observed = decl["file_inventory"][0]
         self.assertEqual({k: v for k, v in observed.items() if k not in {"files", "unmatched_paths"}}, {
@@ -259,6 +260,7 @@ class ImageComponentTests(unittest.TestCase):
         self.assertEqual([x["code"] for x in value["unresolved"]], ["license-term-unproved"])
         self.assertEqual([x["id"] for x in value["components"]], ["apk:tiny:x86_64@1-r0"])
         self.assertEqual(value["unresolved"][0]["declarations"]["virtual_package_count"], 1)
+        self.assertIn("license_terms", value["unresolved"][0]["declarations"])
 
     def test_apk_config_mismatch_stays_explicit(self):
         raw = b"P:tiny\nV:1-r0\nA:x86_64\nL:MIT\nF:etc\nR:tiny\n\n"

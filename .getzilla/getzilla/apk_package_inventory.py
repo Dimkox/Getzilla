@@ -22,6 +22,8 @@ class PackageDeclaration:
     name: str
     version: str
     architecture: str
+    # Optional declared label; may be absent (empty) and is metadata, never
+    # license proof.
     declared_license: str
     paths: tuple[str, ...]
     file_checksums: tuple[tuple[str, str, str], ...] = ()

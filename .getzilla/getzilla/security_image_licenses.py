@@ -406,6 +406,11 @@ def observe_components(image):
                 package_count=len(packages),
                 declared_path_count=sum(len(package.paths) for package in packages),
                 virtual_package_count=sum(package.is_virtual for package in packages),
+                # License terms are optional and may be absent: a package does
+                # not have to declare one, and the installed database carries
+                # no proof. Terms are not provable from this database without
+                # license texts or an explicit policy extension.
+                license_terms="optional; may be absent and unprovable from the installed database without license texts or a policy extension",
             )
             for package in packages:
                 observed = dict(
