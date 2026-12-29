@@ -2126,7 +2126,7 @@
         },
         ".getzilla/config/platform-support.json": {
           "mode": 420,
-          "sha256": "12ab45f7f32f83faaed486d96c596bf4582563a22c2d87a6ccf40f91f9ed9cd1"
+          "sha256": "87635772c8afa0d1bbb8963cbed685bb349809f33ad6ef3d054403912b44a756"
         },
         ".getzilla/config/policy.json": {
           "mode": 420,
@@ -5430,7 +5430,7 @@
         },
         "scripts/getzilla_platform_install.py": {
           "mode": 420,
-          "sha256": "03a89e6227b1f257f5a7ecec878b11f4867423ef4799dd9ba0d75cea05c748aa"
+          "sha256": "e1c411b397848345d1006a4a388bcb35fa37e8d997234707011f41f47c418c61"
         },
         "scripts/getzilla_review.py": {
           "mode": 420,

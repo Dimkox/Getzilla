@@ -20,14 +20,15 @@ from getzilla import platform_install as acceptance  # noqa: E402
 
 
 class PlatformContractTests(unittest.TestCase):
-    def test_supported_matrix_requires_five_native_pairs_and_explicit_windows_arm_gap(self):
+    def test_supported_matrix_requires_four_native_pairs_and_explicit_arm_gaps(self):
         cells = acceptance.load_matrix(ROOT)
         self.assertEqual({c['id'] for c in cells if c['required']},
-                         {'linux-x64', 'linux-arm64', 'macos-x64', 'macos-arm64', 'windows-x64'})
-        arm = next(c for c in cells if c['id'] == 'windows-arm64')
-        self.assertFalse(arm['supported'])
-        self.assertFalse(arm['required'])
-        self.assertIn('OpenGrep', arm['reason'])
+                         {'linux-x64', 'macos-x64', 'macos-arm64', 'windows-x64'})
+        for cell_id, note in (('windows-arm64', 'OpenGrep'), ('linux-arm64', 'Owner decision')):
+            arm = next(c for c in cells if c['id'] == cell_id)
+            self.assertFalse(arm['supported'])
+            self.assertFalse(arm['required'])
+            self.assertIn(note, arm['reason'])
 
     def test_architecture_must_be_observed_not_inferred_from_requested_runner(self):
         self.assertEqual(acceptance.native_platform('Darwin', 'arm64'), ('macos', 'arm64'))
@@ -136,7 +137,7 @@ class ActualCommandTests(unittest.TestCase):
         matrix = subprocess.run([sys.executable, str(script), '--matrix'], capture_output=True,
                                 text=True, timeout=5)
         self.assertEqual(matrix.returncode, 0, matrix.stderr)
-        self.assertEqual(len(json.loads(matrix.stdout)['include']), 5)
+        self.assertEqual(len(json.loads(matrix.stdout)['include']), 4)
         unknown = subprocess.run([sys.executable, str(script), '--check-platform', 'unknown'],
                                  capture_output=True, text=True, timeout=5)
         self.assertEqual(unknown.returncode, 1)
@@ -291,7 +292,7 @@ class CollectedArtifactTests(unittest.TestCase):
                 self.assertEqual(witness['uses'], installer['uses'])
                 self.assertEqual(witness['with']['retention-days'], 30)
                 self.assertEqual(witness['with']['if-no-files-found'], 'error')
-                self.assertEqual(len(list(collected.iterdir())), 2)
+                self.assertEqual(len(list(collected.iterdir())), 1)
                 for cell in ('macos-x64', 'macos-arm64'):
                     name = expand(witness['with']['name'], cell)
                     self.assertFalse(fnmatch.fnmatchcase(name, pattern))
@@ -434,11 +435,11 @@ class LinuxProfileTests(unittest.TestCase):
         default = self.invoke('--matrix')
         self.assertEqual(default.returncode, 0)
         self.assertEqual({c['id'] for c in json.loads(default.stdout)['include']},
-                         {'linux-x64', 'linux-arm64', 'macos-x64', 'macos-arm64', 'windows-x64'})
+                         {'linux-x64', 'macos-x64', 'macos-arm64', 'windows-x64'})
         linux = self.invoke('--matrix', '--profile', 'linux')
         self.assertEqual(linux.returncode, 0)
         self.assertEqual({c['id'] for c in json.loads(linux.stdout)['include']},
-                         {'linux-x64', 'linux-arm64'})
+                         {'linux-x64'})
         for arguments in (('--matrix','--profile',''), ('--matrix','--profile','unknown'),
                           ('--check-platform','linux-x64','--profile','all'),
                           ('--cell','linux-x64','--profile','linux'),
@@ -454,8 +455,8 @@ class LinuxProfileTests(unittest.TestCase):
         self.assertEqual(good.returncode, 0)
         report = json.loads(good.stdout)
         self.assertEqual(report['profile'], 'linux')
-        self.assertEqual(report['required_cells'], 2)
-        self.assertEqual(set(report['required_platforms']), {'linux-x64','linux-arm64'})
+        self.assertEqual(report['required_cells'], 1)
+        self.assertEqual(set(report['required_platforms']), {'linux-x64'})
         self.assertNotEqual(self.invoke('--aggregate',str(self.root),'--head',self.head,
                                         '--job-result','success').returncode, 0)
         for state in ('failure','skipped','cancelled','missing'):
@@ -513,10 +514,10 @@ class LinuxProfileTests(unittest.TestCase):
         argv = contract((ROOT/'.github/workflows/getzilla.yml').read_bytes())
         produced = self.invoke(*argv[2:])
         self.assertEqual(produced.returncode,0)
-        self.assertEqual({item['id'] for item in json.loads(produced.stdout)['include']}, {'linux-x64','linux-arm64'})
+        self.assertEqual({item['id'] for item in json.loads(produced.stdout)['include']}, {'linux-x64'})
 
     def test_select_latest_by_platform_and_fail_closed_on_lost_or_invalid_evidence(self):
-        for cell, attempt in (('linux-x64', '1'), ('linux-arm64', '2')):
+        for cell, attempt in (('linux-x64', '1'),):
             folder = self.root / f'getzilla-platform-{cell}-123-{attempt}'
             shutil.copytree(self.root / cell, folder)
             result = folder / 'result.json'

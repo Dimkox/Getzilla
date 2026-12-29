@@ -42,7 +42,7 @@ def main(argv=None):
         contract = load_contract(ROOT)
         required = [c for c in contract['cells'] if c['required']]
         if args.profile == 'linux':
-            required = select_platforms(required, ['linux-x64', 'linux-arm64'])
+            required = select_platforms(required, ['linux-x64'])
         if args.restore_stable_payload is not None:
             if args.project is None:
                 raise ValueError('--restore-stable-payload requires an absent --project target')
