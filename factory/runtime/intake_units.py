@@ -61,7 +61,7 @@ def selected_ref(units):
 def _targets(units, sync_uid):
     _directory(units)
     pending = {}
-    for suffix in ("-sync.service", ".service", ".timer"):
+    for suffix in ("-sync.service", ".service", ".timer", ".path"):
         path = units / ("getzilla-factory-intake" + suffix)
         if (any(units.glob("*.wants/" + path.name)) or any(units.glob("*.requires/" + path.name))
                 or os.path.lexists(path.with_name(path.name + ".d"))):

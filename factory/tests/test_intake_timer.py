@@ -170,7 +170,10 @@ class IntakeTimerTests(unittest.TestCase):
         service = self.units / "getzilla-factory-intake.service"
         timer = service.with_suffix(".timer")
         fetch = self.units / "getzilla-factory-intake-sync.service"
-        self.assertEqual(set(self.units.iterdir()), {service, timer, fetch})
+        path = service.with_suffix(".path")
+        self.assertEqual(set(self.units.iterdir()), {service, timer, fetch, path})
+        self.assertIn("PathModified=/etc/systemd/system/getzilla-packet.conf\n", path.read_text())
+        self.assertIn("Unit=getzilla-factory-intake.service\n", path.read_text())
         self.assertIn("ExecStartPost=+/usr/bin/python3 -ISB ", fetch.read_text())
         self.assertIn("intake_credentials.py", fetch.read_text())
         self.assertIn("StateDirectory=getzilla-factory-intake", service.read_text())
@@ -861,7 +864,7 @@ class IntakeTimerTests(unittest.TestCase):
                     patch("getzilla_factory.github_intake_context._checkout") as verify:
                 self.assertEqual(runner.scheduled(check=True), 0)
                 verify.assert_called_once_with(checkout, base, os.geteuid()+1, runner.read_git)
-                guard.assert_called_once_with("a" * 64)
+                guard.assert_called_once_with("a" * 64, wait=True)
                 main.assert_not_called()
             self.assertEqual(runner.scheduled(), 0)
             source = main.call_args.kwargs["source"]

@@ -1,0 +1,9 @@
+[Unit]
+Description=Publish a completed Factory issue result as soon as its export arrives
+
+[Path]
+PathModified=/var/lib/getzilla-factory-publish-linux-only/outbox
+Unit=gz-publish.service
+
+[Install]
+WantedBy=timers.target

@@ -249,6 +249,12 @@ def main(args, *, base_ref=None, issue_number=None):
     scope = profile_args(base_ref)
     mission = mission_args(base_ref, issue_number)
     mission_kwargs = {"issue_number": issue_number} if mission else {}
+    from getzilla_factory import continuation
+    hold = continuation.hold(continuation.STATE_PATH)
+    if hold is not None:
+        # A release transition holds the publication; the path unit or the timer starts the next attempt.
+        print("factory publish held: " + hold, file=sys.stderr)
+        return 1
     ready, outbox = paths_for(base_ref)
     if args == ["select"]:
         from scripts.getzilla_factory_intake import lab_transaction

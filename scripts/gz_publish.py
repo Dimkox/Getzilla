@@ -686,11 +686,17 @@ def publish(outbox, state, remote, *, base_ref="main", issue_number=None):
                     continue
                 export.identity(meta, **export.profile_args(base_ref))
                 if mission and meta["issue"] != issue_number:
+                    keys = {"stage", "manifest", "number", "base_ref"}
+                    retired = entry.get("retired") is True and set(entry) == keys | {"retired"}
                     require(started and entry["stage"] == "reviewed"
-                            and set(entry) == {"stage", "manifest", "number", "base_ref"}
+                            and (set(entry) == keys or retired)
                             and type(entry["number"]) is int and entry["number"] > 0
                             and "files" in meta, "wrong mission issue")
-                    remote.completed_pr(entry["number"], meta)
+                    if not retired:
+                        # One remote proof per finished mission: the next ticks do not read GitHub again.
+                        remote.completed_pr(entry["number"], meta)
+                        entry["retired"] = True
+                        export.save(journal, entry)
                     continue
                 if entry["stage"] == "reviewed":
                     continue
@@ -756,6 +762,12 @@ def main():
         print("Factory publication failed invalid native profile", file=sys.stderr)
         return 1
     try:
+        from getzilla_factory import continuation
+        hold = continuation.hold(continuation.STATE_PATH)
+        if hold is not None:
+            # A release transition holds the publication; the path unit or the timer starts the next attempt.
+            print("Factory publication held: " + hold, file=sys.stderr)
+            return 1
         base = export.packet_scope.configured_base_ref()
         _, outbox = export.paths_for(base)
         publish(outbox, export.journal_for(base), Operator(base), base_ref=base,

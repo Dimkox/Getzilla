@@ -1,10 +1,10 @@
 [Unit]
-Description=Check for completed Factory issue results every ten minutes
+Description=Export completed Factory issue results every sixty seconds when the path unit missed one
 
 [Timer]
-OnActiveSec=10min
-OnUnitInactiveSec=10min
-AccuracySec=30s
+OnActiveSec=60s
+OnUnitInactiveSec=60s
+AccuracySec=5s
 Unit=getzilla-factory-publish-export.service
 
 [Install]

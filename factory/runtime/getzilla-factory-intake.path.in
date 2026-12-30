@@ -1,0 +1,9 @@
+[Unit]
+Description=Start the Factory intake when the packet selector changes
+
+[Path]
+PathModified=/etc/systemd/system/getzilla-packet.conf
+Unit=getzilla-factory-intake.service
+
+[Install]
+WantedBy=multi-user.target
