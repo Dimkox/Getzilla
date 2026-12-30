@@ -1,5 +1,5 @@
 from dataclasses import FrozenInstanceError, replace
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timedelta, tzinfo, timezone
 from pathlib import Path
 import tempfile
 import unittest
@@ -10,7 +10,7 @@ from getzilla_factory.landing_coordinator import (
     MAX_LANDING_ATTEMPTS,
     LandingCoordinator,
 )
-from getzilla_factory.landing_evaluation import DeterministicLandingEvaluator
+from getzilla_factory.landing_evaluation import DeterministicLandingEvaluator, LandingEvaluationError
 from getzilla_factory.landing_renderer import (
     DeterministicLandingRenderer,
     ExactGitLandingWorkspace,
@@ -109,6 +109,25 @@ class LandingCoordinatorTests(unittest.TestCase):
         self.assertTrue(all(not path.exists() for path in observed))
         with self.assertRaises(FrozenInstanceError):
             result.disposition = "needs_human"
+
+        class NaiveZone(tzinfo):
+            def utcoffset(self, dt):
+                return None
+
+        with sealed_target() as (target, _sha, _tree), tempfile.TemporaryDirectory() as scratch:
+            try:
+                coordinator(
+                    target,
+                    scratch,
+                    DeterministicLandingEvaluator(clock=lambda: datetime(2026, 9, 4, tzinfo=NaiveZone())),
+                    observed,
+                ).run(landing_spec(), profile_digest="7" * 64)
+            except LandingEvaluationError as error:
+                self.assertEqual(str(error), "evaluator_clock")
+            except Exception:
+                raise AssertionError("logically naive evaluator clock was not refused with a domain error") from None
+            else:
+                raise AssertionError("logically naive evaluator clock was accepted")
 
     def test_evaluator_rejects_tampered_generated_cta(self):
         observed = []

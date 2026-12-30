@@ -113,7 +113,7 @@ class DeterministicLandingEvaluator:
             )
         )
         created = self._clock()
-        if not isinstance(created, datetime) or created.tzinfo is None:
+        if not isinstance(created, datetime) or created.tzinfo is None or created.utcoffset() is None:
             raise LandingEvaluationError("evaluator_clock")
         return LandingEvaluationV1.from_facts(
             {
