@@ -409,7 +409,8 @@ def publish_snapshots(request, database, tools, run, source):
 
     The pipeline runs as the user of the job, and its tools directory lies in the held volume
     that ends with the job. So the bundle is collected here, and the save step of the workflow
-    stores it. Any other run writes a record and no bundle.
+    stores it. Any other run writes a record and no bundle. The worker gets a cleared
+    environment: the event and the ref of the run travel in the request.
     """
     destination = request.get('snapshot_publish')
     if destination is None:
@@ -417,7 +418,7 @@ def publish_snapshots(request, database, tools, run, source):
     from . import security_cli as cli
     from .security_snapshot_cache import RUN_IDENTITY, build_bundle
     destination = Path(destination)
-    job = {'event': os.environ.get('GITHUB_EVENT_NAME'), 'ref': os.environ.get('GITHUB_REF'),
+    job = {'event': request.get('event'), 'ref': request.get('ref'),
            'run_id': run.get('run_id'), 'run_attempt': run.get('run_attempt'),
            'head_sha': source.get('head_sha'), 'checker_commit': source.get('checker_sha')}
     record = {'kind': 'trusted-snapshot-cache-publish', 'status': 'fail'}
@@ -518,11 +519,12 @@ def _worker():
                 cgroup_root_identity=authority._GUARD[3],
                 ordinary_file_verified=read_file(volume, 'owned-control', 4096) == b'owned kernel control\n'))
         keys = {'kind', 'root', 'database', 'artifacts', 'tools', 'profile', 'preparation', 'report', 'pins', 'run', 'uid', 'gid',
-                'snapshot_cache', 'snapshot_publish'}
+                'snapshot_cache', 'snapshot_publish', 'event', 'ref'}
         if (set(request) != keys or request['kind'] != 'pipeline' or type(request['uid']) is not int
                 or type(request['gid']) is not int or request['uid'] <= 0 or request['gid'] <= 0
                 or not (request['snapshot_cache'] is None or type(request['snapshot_cache']) is str)
-                or not (request['snapshot_publish'] is None or type(request['snapshot_publish']) is str)):
+                or not (request['snapshot_publish'] is None or type(request['snapshot_publish']) is str)
+                or any(not (request[name] is None or type(request[name]) is str) for name in ('event', 'ref'))):
             raise BackendUnavailable('invalid fixed image pipeline request')
         uid, gid = request['uid'], request['gid']
         os.chown(volume, uid, gid)
@@ -724,9 +726,11 @@ def run_pipeline(args, run):
                    preparation=str(args.json_out.absolute().with_name('security-input-preparation.json')))
     cache = args.snapshot_cache.absolute() if getattr(args, 'snapshot_cache', None) is not None else None
     publish = args.snapshot_publish.absolute() if getattr(args, 'snapshot_publish', None) is not None else None
+    identity = {name: os.environ.get(name) for name in ('GITHUB_EVENT_NAME', 'GITHUB_REF')}
     request = dict(kind='pipeline', **paths, **outputs, pins={'archive': pins['archive']}, run=run, uid=int(uid), gid=int(gid),
                    snapshot_cache=None if cache is None else str(cache),
-                   snapshot_publish=None if publish is None else str(publish))
+                   snapshot_publish=None if publish is None else str(publish),
+                   event=identity['GITHUB_EVENT_NAME'], ref=identity['GITHUB_REF'])
     payload = canonical(request)
     if len(payload) > 65536:
         raise BackendUnavailable('image producer request exceeds finite metadata bound')

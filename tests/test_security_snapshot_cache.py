@@ -521,22 +521,24 @@ class ReuseWindowTests(unittest.TestCase):
         self.assertIn('publish_snapshots(request, database, tools, request[\'run\'], source)', inspect.getsource(producer._pipeline))
         real_clock = cache._clock
         clock = mock.patch.object(cache, '_clock', lambda value=None: NOW if value is None else real_clock(value))
-        pull = mock.patch.dict(os.environ, {'GITHUB_EVENT_NAME': 'pull_request', 'GITHUB_REF': 'refs/pull/7/merge'}, clear=True)
-        push = mock.patch.dict(os.environ, {'GITHUB_EVENT_NAME': 'push', 'GITHUB_REF': 'refs/heads/' + BRANCH}, clear=True)
+        # The worker of the pipeline runs with a cleared environment: the identity of the run is in the request.
+        cleared = mock.patch.dict(os.environ, {'PATH': os.defpath}, clear=True)
         run = {'run_id': JOB['run_id'], 'run_attempt': JOB['run_attempt']}
         source = {'head_sha': JOB['head_sha'], 'checker_sha': JOB['checker_commit']}
-        with tempfile.TemporaryDirectory() as name:
+        with tempfile.TemporaryDirectory() as name, cleared:
             root = Path(name)
             os.chmod(root, 0o700)
             store = Producer(root)
             bundle, report = root / 'bundle-out', root / 'security-expanded.json'
-            request = {'report': str(report), 'snapshot_publish': str(bundle)}
-            with clock, pull:
+            request = {'report': str(report), 'snapshot_publish': str(bundle), 'run': run,
+                       'event': 'pull_request', 'ref': 'refs/pull/7/merge'}
+            with clock:
                 record = producer.publish_snapshots(request, store.store, store.tools, run, source)
             self.assertEqual((record['status'], bundle.exists(), record['reason']),
                              ('fail', False, 'only a push run of the base branch publishes trusted snapshots'))
             self.assertEqual(json.loads((root / 'security-snapshot-publish.json').read_bytes()), record)
-            with clock, push:
+            request.update(event='push', ref='refs/heads/' + BRANCH)
+            with clock:
                 record = producer.publish_snapshots(request, store.store, store.tools, run, source)
             self.assertEqual((record['kind'], record['status'], record['cache'], record['sources'], record['trivy_db'],
                               record['run_id'], record['head_sha'], record['checker_commit']),
@@ -549,17 +551,42 @@ class ReuseWindowTests(unittest.TestCase):
             self.assertIsNotNone(proof.trivy)
             # A store that cannot be read leaves nothing behind and names the cause; nothing is raised at the run.
             other = root / 'other'
-            with clock, push, mock.patch.object(cache, 'read_snapshot', side_effect=SecurityDataError('store unreadable')), \
+            with clock, mock.patch.object(cache, 'read_snapshot', side_effect=SecurityDataError('store unreadable')), \
                     mock.patch('getzilla.security_tools.trivy_database_source', side_effect=SecurityDataError('database unreadable')):
-                record = producer.publish_snapshots({'report': str(report), 'snapshot_publish': str(other)},
+                record = producer.publish_snapshots(dict(request, snapshot_publish=str(other)),
                                                     store.store, store.tools, run, source)
             self.assertEqual((record['status'], other.exists(), record['reason']),
                              ('fail', False, 'the refreshed store holds no valid snapshot'))
             # Without a destination nothing is written.
             (root / 'security-snapshot-publish.json').unlink()
-            with clock, push:
+            with clock:
                 self.assertIsNone(producer.publish_snapshots({'report': str(report)}, store.store, store.tools, run, source))
             self.assertFalse((root / 'security-snapshot-publish.json').exists())
+
+    def test_run_pipeline_carries_the_run_identity_and_the_bundle_directory_to_the_worker(self):
+        from types import SimpleNamespace
+        from getzilla import security_image_producer as producer
+        from getzilla.security_image_provision import ARCHIVE_SHA256, ARCHIVE_SIZE, VERSION
+        with tempfile.TemporaryDirectory() as name:
+            root = Path(name)
+            os.chmod(root, 0o700)
+            pins = root / 'toolchain.json'
+            pins.write_bytes(json.dumps({'schema_version': 1, 'version': VERSION, 'archive': 'pinned', 'sha256': ARCHIVE_SHA256,
+                                         'bytes': ARCHIVE_SIZE}).encode())
+            out = root / 'out'
+            out.mkdir()
+            args = SimpleNamespace(backend_tool_pins=pins, root=root, database=root / 'db', artifacts=root / 'art',
+                                   tools=root / 'tools', input_profile=root / 'profile.json', json_out=out / 'security-expanded.json',
+                                   snapshot_cache=root / 'cache-in', snapshot_publish=out / 'bundle', ci_image_corpus=True)
+            environment = {'SUDO_UID': '1001', 'SUDO_GID': '1001', 'GITHUB_EVENT_NAME': 'push',
+                           'GITHUB_REF': 'refs/heads/' + BRANCH}
+            with mock.patch.dict(os.environ, environment, clear=True), \
+                    mock.patch('getzilla.security_image_job.run_job', return_value={}) as job:
+                producer.run_pipeline(args, {'run_id': JOB['run_id'], 'run_attempt': JOB['run_attempt']})
+            request = json.loads(job.call_args.args[0])
+            self.assertEqual((request['event'], request['ref']), ('push', 'refs/heads/' + BRANCH))
+            self.assertEqual((request['snapshot_publish'], request['snapshot_cache']),
+                             (str(out / 'bundle'), str(root / 'cache-in')))
 
 
 if __name__ == '__main__':
