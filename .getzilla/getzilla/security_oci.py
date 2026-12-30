@@ -227,6 +227,17 @@ def _bound_detail(value):
     return dict(value)
 
 
+def _cause(error):
+    """Class name of a fault with its errno and, for an HTTP error, its status; no text of the cause."""
+    cause = type(error).__name__
+    if isinstance(error, OSError) and error.errno is not None:
+        cause += ' errno ' + str(error.errno)
+    status = getattr(error, 'code', None)
+    if type(status) is int and 100 <= status <= 599:
+        cause += ' code ' + str(status)
+    return cause
+
+
 def bound_fault(error):
     if type(error) is not OCIError:
         return {}
@@ -1312,6 +1323,7 @@ def import_layouts(catalog, inventory, profile, workspace, *, _budget=None, meas
         job.register_stage(_stage)
     budget = _budget
     imported = False
+    consumer = False
     try:
         if budget is None:
             budget = _Budget(profile)
@@ -1345,16 +1357,20 @@ def import_layouts(catalog, inventory, profile, workspace, *, _budget=None, meas
             try:
                 yield images
                 budget.tick()
+            except BaseException:
+                # The consumer of the verified images failed, not the local input: its own class and
+                # its preparation step reach the evidence unchanged.
+                consumer = True
+                raise
             finally:
                 for image in images:
                     image._proof = None
     except (OSError, KeyError, TypeError, AttributeError, EOFError, tarfile.TarError) as error:
+        if consumer:
+            raise
         # The class of the cause and its errno separate a full volume or a dropped connection from a
         # malformed input; no path, no content and no source text leaves with the fault.
-        cause = type(error).__name__
-        if isinstance(error, OSError) and error.errno is not None:
-            cause += ' errno ' + str(error.errno)
-        raise OCIError('Local OCI input unavailable, malformed or unsafe: ' + cause) from None
+        raise OCIError('Local OCI input unavailable, malformed or unsafe: ' + _cause(error)) from None
     finally:
         if job is not None and not imported and job.refusal is None:
             job.status = 'partial'

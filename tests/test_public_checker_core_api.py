@@ -21,6 +21,7 @@ import tarfile
 import tempfile
 from types import SimpleNamespace
 import unittest
+from urllib.error import HTTPError
 
 from tests._support import fixture_descriptor_path
 from unittest.mock import patch
@@ -411,6 +412,17 @@ class CoreApiTests(unittest.TestCase):
                 with oci.import_layouts(catalog, current, profile, self.roots[2]):
                     self.fail('wrapped fault lost')
             self.assertEqual(str(caught.exception), 'Local OCI input unavailable, malformed or unsafe: ' + named)
+        # The status of an HTTP error joins its class name; the URL does not.
+        refused = HTTPError('owned', 503, 'owned', {}, None)
+        with patch.object(oci, '_import_one', side_effect=refused), self.assertRaises(ValueError) as caught:
+            with oci.import_layouts(catalog, current, profile, self.roots[2]):
+                self.fail('wrapped fault lost')
+        self.assertEqual(str(caught.exception), 'Local OCI input unavailable, malformed or unsafe: HTTPError code 503')
+        # A fault of the consumer of the verified images is not a fault of the local input.
+        with self.assertRaises(OSError) as caught:
+            with oci.import_layouts(catalog, current, profile, self.roots[2]):
+                raise OSError(28, '/owned/secret/path')
+        self.assertEqual(caught.exception.errno, 28)
         for desc in (config, layer):
             path = blobs / desc['digest'][7:]
             body = path.read_bytes()

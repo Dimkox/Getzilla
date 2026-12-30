@@ -676,7 +676,7 @@ def _offline_tool_control(request, volume):
 
 def _fault(error):
     kind = type(error)
-    from .security_oci import bound_fault
+    from .security_oci import bound_fault, _cause
     from .public_security_context import _preparation_fault
     detail = dict(error.detail) if kind in (BackendUnavailable, RegistryError) else bound_fault(error)
     detail.pop('preparation', None)
@@ -694,6 +694,10 @@ def _fault(error):
         raw = error.args[0].encode('utf-8', errors='replace')
         if len(raw) <= 4096:
             detail['reason'] = _diagnostic(raw)['first'][:128]
+    else:
+        # A fault of another class keeps its class name, errno and HTTP status in the evidence;
+        # the text of the cause stays in the process.
+        detail['cause'] = _cause(error)
     os.write(2, canonical({'fault': detail}) + b'\n')
 
 
