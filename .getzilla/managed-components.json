@@ -2698,11 +2698,11 @@
         },
         ".getzilla/getzilla/security_osv_snapshot.py": {
           "mode": 420,
-          "sha256": "57582aac5a0d9c02672a4ef8b1eef439135aa2369c960bfd49ef401b792c325f"
+          "sha256": "f66700fbbc8d313d3ae1cb96e685a127394949a18dcd6470a8f2fc7b63d7cf4e"
         },
         ".getzilla/getzilla/security_tools.py": {
           "mode": 420,
-          "sha256": "1f7adb7c35076832f62b2aadc772ceb6d1edda04e08b82deaa3eedf5a355e711"
+          "sha256": "9d43cd837b2fc042ce7b0e7187ffccd9bfa25a77a10278f090031dfb834d1a08"
         },
         ".getzilla/getzilla/session_progress.py": {
           "mode": 420,

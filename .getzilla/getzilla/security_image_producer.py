@@ -330,6 +330,20 @@ def _pipeline_tools(request, volume):
     return Path(request['tools'])
 
 
+def _restore_dumpable():
+    """Restore the normal process state of the dropped uid after the fork from root.
+
+    A process that dropped from root is not dumpable: /proc/<pid>/fd stays owned
+    by root, so no child can resolve the run paths that the source scanner passes
+    as /proc/<pid>/fd/<fd>. The dropped controller is an ordinary process of its
+    uid again and gets the state such a process has.
+    """
+    import ctypes
+    library = ctypes.CDLL(None, use_errno=True)
+    if library.prctl(36, 1, 0, 0, 0):  # PR_SET_DUMPABLE
+        raise BackendUnavailable('owned dropped controller cannot restore its process state')
+
+
 def _postdrop_preflight(request, volume, builder):
     """Check fixed prerequisite roles as the actual controller UID, not root."""
     import ssl
@@ -495,6 +509,7 @@ def _worker():
                     os.setgroups([])
                     os.setgid(gid)
                     os.setuid(uid)
+                    _restore_dumpable()
                     os.environ.clear()
                     os.environ.update(PATH=os.defpath, LANG='C.UTF-8', PYTHONDONTWRITEBYTECODE='1')
                     _postdrop_preflight(request, volume, builder)
