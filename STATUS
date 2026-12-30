@@ -2550,3 +2550,6 @@
 2026-12-30T17:33:00Z pr 0 PR#1319 24a5f78862389fa92cca59d9aaa8dc19574fa910 third head passed every security check but secret-scan: a reviewed finding binds the whole-file digest; fault-line tests moved out of that module; pin set before the push; CI running
 2026-12-30T17:39:00Z review 0 PR#1320 151cbbeaf711bc4ac4e53e3b6996eecc92bfc961 code PASS (flint); security FAIL names only the defect the change removes; second security round started; linux green, security-expanded to rerun with the pin
 2026-12-30T18:01:28Z merge 0 PR#1319 2dfd398f OCI import fault names class, errno and HTTP status; a consumer fault is no longer wrapped; linux green on 24a5f788 attempt 1, security pass with pin = head, cache imported
+2026-12-30T18:34:48Z merge 0 PR#1320 1d53cc4c Factory issue 1080: naive datetime zone refused as a domain error; linux success and security pass with pin = head 151cbbeaf; issue 1080 closed
+2026-12-30T18:33:23Z label 0 #1058 unhashable repair code of the landing renderer: body and owner label applied (RED/GREEN proved on a copy)
+2026-12-30T18:38:21Z claw 0 bd97d5ce cutover packet-worker issue 1058 (same release), intake after the 600 s guard
