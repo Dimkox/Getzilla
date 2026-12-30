@@ -508,36 +508,3 @@ def build_bundle(database: Path, tools: Path, root: Path, destination: Path, *, 
     return manifest
 
 
-def read_bundle(directory: Path) -> dict:
-    """Read the manifest of a bundle directory."""
-    return _json((Path(directory) / MANIFEST_NAME).read_bytes(), 'publisher manifest')
-
-
-def release_bundle(directory: Path, uid: int, gid: int) -> int:
-    """Hand a built bundle to the user of the job: every directory and file owned by uid and gid.
-
-    The save step of the workflow reads the bundle as that user; the checker that built it ran
-    as root. The modes stay as the builder made them: an owner reads its own files. Returns the
-    size of the bundle in bytes.
-    """
-    if type(uid) is not int or type(gid) is not int or uid <= 0 or gid <= 0:
-        raise SnapshotCacheError('the user of the job is unknown')
-    directory = Path(directory)
-    expected = {row['path'] for row in read_bundle(directory)['files']} | {MANIFEST_NAME}
-    total = 0
-    for parent, directories, names in os.walk(directory, followlinks=False):
-        for name in directories:
-            path = Path(parent) / name
-            if path.is_symlink():
-                raise SnapshotCacheError('bundle directory holds a link')
-            os.chown(path, uid, gid)
-        for name in names:
-            path = Path(parent) / name
-            if path.is_symlink() or path.relative_to(directory).as_posix() not in expected:
-                raise SnapshotCacheError('bundle directory differs from the publisher manifest')
-            os.chown(path, uid, gid)
-            total += path.stat().st_size
-    os.chown(directory, uid, gid)
-    return total
-
-

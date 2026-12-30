@@ -946,6 +946,7 @@ def main(argv=None) -> int:
                         help='explicit fixed-host global numeric peer map for profile declaration; automatic DNS unavailable')
     parser.add_argument('--family-records', type=Path, help='selected retained family record descriptors whose proof bytes already exist in --artifacts')
     parser.add_argument('--snapshot-cache', type=Path, help='restored trusted security snapshot bundle; the pinned publisher verifies it before any reuse')
+    parser.add_argument('--snapshot-publish', type=Path, help='image producer only: the new directory of the refreshed snapshot bundle for the save step of the workflow')
     parser.add_argument('--image-selection', type=Path, help='bounded source/run/currentness declarations; never image execution credit')
     parser.add_argument('--image-artifacts', type=Path, help='explicit local OCI layout catalog bound to complete inventory/profile; no daemon or registry acquisition')
     parser.add_argument('--input-worker', help=argparse.SUPPRESS)
@@ -993,6 +994,10 @@ def main(argv=None) -> int:
         parser.error('--snapshot-cache requires explicit input preparation with refresh')
     if args.snapshot_cache is not None:
         args.snapshot_cache = args.snapshot_cache.absolute()
+    if args.snapshot_publish is not None and not args.produce_images:
+        parser.error('--snapshot-publish requires the image producer')
+    if args.snapshot_publish is not None:
+        args.snapshot_publish = args.snapshot_publish.absolute()
     if args.write_input_profile is not None and args.input_profile is not None:
         parser.error('profile declaration and profile consumption are separate operations')
     if args.input_worker is not None and (not args.prepare_inputs or not re.fullmatch('[0-9a-f]{32}', args.input_worker)

@@ -13,6 +13,7 @@ import json
 import os
 from pathlib import Path, PurePosixPath
 import re
+import shutil
 import stat
 import sys
 import tarfile
@@ -20,6 +21,7 @@ import tempfile
 import time
 
 from .security_artifacts import read_file
+from .security_data import SecurityDataError
 from . import security_image_authority as authority
 from .security_image_authority import (  # noqa: F401 compatibility function/seal aliases
     _LICENSE_ENTRY,
@@ -402,6 +404,38 @@ def _postdrop_preflight(request, volume, builder):
             'errno': getattr(error, 'errno', None)}) from None
 
 
+def publish_snapshots(request, database, tools, run, source):
+    """Collect the refreshed snapshots of a push run of the base branch; never changes the verdict.
+
+    The pipeline runs as the user of the job, and its tools directory lies in the held volume
+    that ends with the job. So the bundle is collected here, and the save step of the workflow
+    stores it. Any other run writes a record and no bundle.
+    """
+    destination = request.get('snapshot_publish')
+    if destination is None:
+        return None
+    from . import security_cli as cli
+    from .security_snapshot_cache import RUN_IDENTITY, build_bundle
+    destination = Path(destination)
+    job = {'event': os.environ.get('GITHUB_EVENT_NAME'), 'ref': os.environ.get('GITHUB_REF'),
+           'run_id': run.get('run_id'), 'run_attempt': run.get('run_attempt'),
+           'head_sha': source.get('head_sha'), 'checker_commit': source.get('checker_sha')}
+    record = {'kind': 'trusted-snapshot-cache-publish', 'status': 'fail'}
+    existed = destination.exists()
+    try:
+        manifest = build_bundle(database, tools, cli.TRUSTED_ROOT, destination, job=job)
+        record = {'kind': 'trusted-snapshot-cache-publish', 'status': 'pass', 'cache': 'built',
+                  'sources': sorted(manifest['snapshots']), 'trivy_db': manifest['trivy_db'] is not None,
+                  **{name: manifest[name] for name in RUN_IDENTITY}}
+    except (SecurityDataError, OSError, ValueError, TypeError) as exc:
+        # Nothing half-made stays behind: the save step must not upload a partial bundle.
+        if not existed:
+            shutil.rmtree(destination, ignore_errors=True)
+        record['reason'] = (str(exc) or type(exc).__name__)[:160]
+    cli._atomic(Path(request['report']).parent / 'security-snapshot-publish.json', canonical(record))
+    return record
+
+
 def _pipeline(request, volume, builder):
     global _PHASE
     _PHASE = 'producer'
@@ -445,6 +479,8 @@ def _pipeline(request, volume, builder):
         # Build completion never changes scanner/finalizer outcome.
         report = _with_entry_measurement(report, entry_budget.entry_report)
         cli._atomic(Path(request['report']), canonical(report))
+        # The refreshed store still exists only here, inside the held volume of this run.
+        publish_snapshots(request, database, tools, request['run'], source)
         return report
 
 
@@ -482,10 +518,11 @@ def _worker():
                 cgroup_root_identity=authority._GUARD[3],
                 ordinary_file_verified=read_file(volume, 'owned-control', 4096) == b'owned kernel control\n'))
         keys = {'kind', 'root', 'database', 'artifacts', 'tools', 'profile', 'preparation', 'report', 'pins', 'run', 'uid', 'gid',
-                'snapshot_cache'}
+                'snapshot_cache', 'snapshot_publish'}
         if (set(request) != keys or request['kind'] != 'pipeline' or type(request['uid']) is not int
                 or type(request['gid']) is not int or request['uid'] <= 0 or request['gid'] <= 0
-                or not (request['snapshot_cache'] is None or type(request['snapshot_cache']) is str)):
+                or not (request['snapshot_cache'] is None or type(request['snapshot_cache']) is str)
+                or not (request['snapshot_publish'] is None or type(request['snapshot_publish']) is str)):
             raise BackendUnavailable('invalid fixed image pipeline request')
         uid, gid = request['uid'], request['gid']
         os.chown(volume, uid, gid)
@@ -686,8 +723,10 @@ def run_pipeline(args, run):
     outputs = dict(profile=str(args.input_profile.absolute()), report=str(args.json_out.absolute()),
                    preparation=str(args.json_out.absolute().with_name('security-input-preparation.json')))
     cache = args.snapshot_cache.absolute() if getattr(args, 'snapshot_cache', None) is not None else None
+    publish = args.snapshot_publish.absolute() if getattr(args, 'snapshot_publish', None) is not None else None
     request = dict(kind='pipeline', **paths, **outputs, pins={'archive': pins['archive']}, run=run, uid=int(uid), gid=int(gid),
-                   snapshot_cache=None if cache is None else str(cache))
+                   snapshot_cache=None if cache is None else str(cache),
+                   snapshot_publish=None if publish is None else str(publish))
     payload = canonical(request)
     if len(payload) > 65536:
         raise BackendUnavailable('image producer request exceeds finite metadata bound')

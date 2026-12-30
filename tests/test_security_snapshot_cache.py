@@ -20,8 +20,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / '.getzilla'))
 from getzilla import security_snapshot_cache as cache
 from getzilla.security_acquisition import FetchResult, refresh_feeds
 from getzilla.security_data import SOURCE_URLS, SecurityDataError, read_snapshot
-from getzilla.security_snapshot_cache import (SnapshotCacheError, Trusted, build_bundle, import_bundle, release_bundle,
-                                              verify_manifest)
+from getzilla.security_snapshot_cache import (SnapshotCacheError, Trusted, build_bundle, import_bundle, verify_manifest)
 from getzilla.security_tools import refresh_image_database
 from tests.test_security_data import archive, record
 from tests.test_security_intelligence import epss_payload, kev_payload
@@ -339,60 +338,16 @@ class WiringTests(unittest.TestCase):
         self.assertIn("github.event_name != 'push'", restore['if'])
         # The cache action reports a failed save as a warning; no step of the gate is ignored.
         self.assertNotIn('continue-on-error', save)
-        build = steps['Collect the refreshed snapshots for the pull requests of this base']['run']
-        self.assertIn('getzilla_security_snapshots.py build --database "$RUNNER_TEMP/security-data" --tools "$RUNNER_TEMP/security-tools"'
-                      ' --out "$RUNNER_TEMP/security-snapshot-bundle"', build)
-        self.assertIn('--uid "$(id -u)" --gid "$(id -g)"', build)
-        main = steps['Run all expanded checks with trusted tools and fresh security data']['run']
-        self.assertIn('--snapshot-cache "$RUNNER_TEMP/security-snapshot-cache"', main)
+        main = steps['Run all expanded checks with trusted tools and fresh security data']
+        self.assertIn('--snapshot-cache "$RUNNER_TEMP/security-snapshot-cache" --snapshot-publish "$RUNNER_TEMP/security-snapshot-bundle"', main['run'])
+        self.assertIn('GITHUB_EVENT_NAME="$GITHUB_EVENT_NAME" GITHUB_REF="$GITHUB_REF"', main['run'])
+        self.assertEqual((main['env']['GITHUB_EVENT_NAME'], main['env']['GITHUB_REF']), ('${{ github.event_name }}', '${{ github.ref }}'))
+        # The bundle leaves the held volume inside the producer run; no second command reads the store afterwards.
+        self.assertNotIn('Collect the refreshed snapshots for the pull requests of this base', steps)
+        self.assertEqual(save['if'], "github.event_name == 'push' && github.ref == 'refs/heads/l5/linux-only-20261225'")
         self.assertIn('test -f trusted-checker/.getzilla/getzilla/security_snapshot_cache.py',
                       steps['Select a checker that reads trusted snapshots']['run'])
 
-    def test_the_script_builds_only_from_a_push_run_of_the_pinned_branch_and_never_gives_a_verdict(self):
-        scripts = Path(__file__).resolve().parents[1] / 'scripts'
-        sys.path.insert(0, str(scripts))
-        try:
-            import getzilla_security_snapshots as tool
-        finally:
-            sys.path.pop(0)
-        push = {'GITHUB_EVENT_NAME': 'push', 'GITHUB_REF': 'refs/heads/' + BRANCH, 'GITHUB_RUN_ID': JOB['run_id'],
-                'GITHUB_RUN_ATTEMPT': JOB['run_attempt'], 'GITHUB_SHA': JOB['head_sha'],
-                'GETZILLA_CHECKER_SHA': JOB['checker_commit']}
-        # The store of the fixture was refreshed at a fixed time; the builder reads that clock, not the wall clock.
-        real_clock = cache._clock
-        clock = mock.patch.object(cache, '_clock', lambda value=None: NOW if value is None else real_clock(value))
-        with clock, tempfile.TemporaryDirectory() as name, contextlib.redirect_stdout(io.StringIO()) as out:
-            root = Path(name)
-            os.chmod(root, 0o700)
-            producer = Producer(root)
-            bundle = root / 'handover'
-            command = ['build', '--database', str(producer.store), '--tools', str(producer.tools), '--out', str(bundle),
-                       '--uid', str(os.getuid()), '--gid', str(os.getgid())]
-            foreign = ['build', '--database', str(producer.store), '--tools', str(producer.tools), '--out', str(root / 'foreign'),
-                       '--uid', str(os.getuid()), '--gid', str(os.getgid())]
-            with mock.patch.dict(os.environ, {**push, 'GITHUB_EVENT_NAME': 'pull_request'}, clear=True):
-                self.assertEqual(tool.main(foreign), 1)
-            self.assertEqual((json.loads(out.getvalue())['status'], (root / 'foreign').exists()), ('fail', False))
-            with mock.patch.dict(os.environ, push, clear=True):
-                self.assertEqual(tool.main(command), 0)
-            built = json.loads(out.getvalue().splitlines()[-1])
-            self.assertEqual((built['kind'], built['status'], built['cache'], built['sources'], built['run_id'], built['trivy_db']),
-                             ('trusted-snapshot-cache-build', 'pass', 'built', ['epss', 'kev', 'osv:PyPI'], JOB['run_id'], True))
-            self.assertEqual(built['bytes'], sum(path.stat().st_size for path in bundle.rglob('*') if path.is_file()))
-            # The same command twice refuses the existing bundle and leaves it as it was.
-            with mock.patch.dict(os.environ, push, clear=True):
-                self.assertEqual(tool.main(command), 1)
-            self.assertEqual(cache.read_bundle(bundle)['run_id'], JOB['run_id'])
-            # A bundle that cannot be handed over to its user leaves nothing behind.
-            wrong = list(foreign)
-            wrong[wrong.index('--uid') + 1] = '0'
-            with mock.patch.dict(os.environ, push, clear=True):
-                self.assertEqual(tool.main(wrong), 1)
-            self.assertFalse((root / 'foreign').exists())
-            self.assertEqual(tool.job_identity({'GITHUB_EVENT_NAME': 'push', 'GITHUB_REF': 'refs/heads/x', 'GITHUB_RUN_ID': '1',
-                                                'GITHUB_RUN_ATTEMPT': '2', 'GITHUB_SHA': 'a' * 40, 'GETZILLA_CHECKER_SHA': 'b' * 40}),
-                             {'event': 'push', 'ref': 'refs/heads/x', 'run_id': '1', 'run_attempt': '2',
-                              'head_sha': 'a' * 40, 'checker_commit': 'b' * 40})
 
     def prepared(self, producer, root, *, inventory, profile, members, stop_at):
         """Run prepare_inputs over a real store with a verified bundle; the patched members record the proof they received."""
@@ -560,32 +515,51 @@ class ReuseWindowTests(unittest.TestCase):
         self.assertEqual((record['sources'], 'skipped' in record), (['epss', 'kev', 'osv:PyPI'], False))
         self.assertEqual([row.get('reused') for row in reports], ['trusted-snapshot-cache'] * 3)
 
-
-class ReleaseTests(unittest.TestCase):
-    def test_release_hands_every_path_to_the_job_user_and_refuses_a_foreign_file(self):
-        uid, gid = os.getuid(), os.getgid()
+    def test_publish_snapshots_builds_only_from_a_push_run_of_the_base_and_never_raises(self):
+        import inspect
+        from getzilla import security_image_producer as producer
+        self.assertIn('publish_snapshots(request, database, tools, request[\'run\'], source)', inspect.getsource(producer._pipeline))
+        real_clock = cache._clock
+        clock = mock.patch.object(cache, '_clock', lambda value=None: NOW if value is None else real_clock(value))
+        pull = mock.patch.dict(os.environ, {'GITHUB_EVENT_NAME': 'pull_request', 'GITHUB_REF': 'refs/pull/7/merge'}, clear=True)
+        push = mock.patch.dict(os.environ, {'GITHUB_EVENT_NAME': 'push', 'GITHUB_REF': 'refs/heads/' + BRANCH}, clear=True)
+        run = {'run_id': JOB['run_id'], 'run_attempt': JOB['run_attempt']}
+        source = {'head_sha': JOB['head_sha'], 'checker_sha': JOB['checker_commit']}
         with tempfile.TemporaryDirectory() as name:
             root = Path(name)
-            producer = Producer(root)
-            out = root / 'handover'
-            manifest = build_bundle(producer.store, producer.tools, producer.checker, out, job=JOB, now=NOW)
-            # The modes are those of the builder: the release changes the owner only and widens nothing.
-            modes = {path: path.stat().st_mode & 0o777 for path in out.rglob('*')}
-            handed = []
-            with mock.patch.object(cache.os, 'chown', side_effect=lambda path, *owner: handed.append((Path(path), owner))):
-                total = release_bundle(out, uid, gid)
-            self.assertEqual({path: path.stat().st_mode & 0o777 for path in out.rglob('*')}, modes)
-            expected = {out, *(path for path in out.rglob('*'))}
-            self.assertEqual({path for path, _ in handed}, expected)
-            self.assertEqual(len(handed), len(expected))
-            self.assertEqual({owner for _, owner in handed}, {(uid, gid)})
-            self.assertEqual(total, sum(row['size'] for row in manifest['files']) + len((out / cache.MANIFEST_NAME).read_bytes()))
-            for other in ((0, gid), (uid, 0), ('1', gid), (uid, None)):
-                with self.subTest(other=other), self.assertRaises(SnapshotCacheError):
-                    release_bundle(out, *other)
-            (out / 'extra').write_bytes(b'x')
-            with self.assertRaises(SnapshotCacheError):
-                release_bundle(out, uid, gid)
+            os.chmod(root, 0o700)
+            store = Producer(root)
+            bundle, report = root / 'bundle-out', root / 'security-expanded.json'
+            request = {'report': str(report), 'snapshot_publish': str(bundle)}
+            with clock, pull:
+                record = producer.publish_snapshots(request, store.store, store.tools, run, source)
+            self.assertEqual((record['status'], bundle.exists(), record['reason']),
+                             ('fail', False, 'only a push run of the base branch publishes trusted snapshots'))
+            self.assertEqual(json.loads((root / 'security-snapshot-publish.json').read_bytes()), record)
+            with clock, push:
+                record = producer.publish_snapshots(request, store.store, store.tools, run, source)
+            self.assertEqual((record['kind'], record['status'], record['cache'], record['sources'], record['trivy_db'],
+                              record['run_id'], record['head_sha'], record['checker_commit']),
+                             ('trusted-snapshot-cache-publish', 'pass', 'built', ['epss', 'kev', 'osv:PyPI'], True,
+                              JOB['run_id'], JOB['head_sha'], JOB['checker_commit']))
+            self.assertEqual(json.loads((root / 'security-snapshot-publish.json').read_bytes()), record)
+            # A consumer verifies and imports what the producer collected.
+            proof, imported = cache.import_bundle(store.checker, root / 'run-db', root / 'run-tools', bundle, now=NOW)
+            self.assertEqual((imported['cache'], imported['sources'], imported['trivy_db']), ('imported', ['epss', 'kev', 'osv:PyPI'], True))
+            self.assertIsNotNone(proof.trivy)
+            # A store that cannot be read leaves nothing behind and names the cause; nothing is raised at the run.
+            other = root / 'other'
+            with clock, push, mock.patch.object(cache, 'read_snapshot', side_effect=SecurityDataError('store unreadable')), \
+                    mock.patch('getzilla.security_tools.trivy_database_source', side_effect=SecurityDataError('database unreadable')):
+                record = producer.publish_snapshots({'report': str(report), 'snapshot_publish': str(other)},
+                                                    store.store, store.tools, run, source)
+            self.assertEqual((record['status'], other.exists(), record['reason']),
+                             ('fail', False, 'the refreshed store holds no valid snapshot'))
+            # Without a destination nothing is written.
+            (root / 'security-snapshot-publish.json').unlink()
+            with clock, push:
+                self.assertIsNone(producer.publish_snapshots({'report': str(report)}, store.store, store.tools, run, source))
+            self.assertFalse((root / 'security-snapshot-publish.json').exists())
 
 
 if __name__ == '__main__':
