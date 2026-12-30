@@ -404,10 +404,10 @@ class CoreApiTests(unittest.TestCase):
             with oci.import_layouts(catalog, current, profile, self.roots[2]):
                 self.fail('deadline ignored')
         # The wrapped fault names the class and the errno of its cause, and nothing else.
+        # No subTest here: its report makes the run journal write outside the guarded fixture.
         for failure, named in ((OSError(28, '/owned/secret/path'), 'OSError errno 28'), (KeyError('owned'), 'KeyError'),
                                (OSError('owned'), 'OSError'), (AttributeError('owned'), 'AttributeError')):
-            with self.subTest(named=named), patch.object(oci, '_import_one', side_effect=failure), \
-                    self.assertRaises(ValueError) as caught:
+            with patch.object(oci, '_import_one', side_effect=failure), self.assertRaises(ValueError) as caught:
                 with oci.import_layouts(catalog, current, profile, self.roots[2]):
                     self.fail('wrapped fault lost')
             self.assertEqual(str(caught.exception), 'Local OCI input unavailable, malformed or unsafe: ' + named)
