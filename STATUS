@@ -2542,3 +2542,4 @@
 2026-12-30T15:46:00Z runner 1 zai-coding-plan 429 code 1113 insufficient balance or no resource package; every cycle since 05:31 UTC fails; 60 kept logs red
 2026-12-30T15:50:00Z pr 0 PR#1319 3f97f2e39f2bcc85d47a5f130e556b3cb766914f OCI import fault names class and errno of the cause; issue 1318; CI running
 2026-12-30T16:10:00Z pr 0 PR#1319 acc35ef7ee6dacf026a86b54ceaade1cddd3510c subTest report writes the run journal outside the guarded fixture (shard 1 of 52784683565); plain loop; CI running
+2026-12-30T16:42:00Z pr 0 PR#1319 1a2d763c1be575ef1295e716814ba836a9025c2b second head read the cause: HTTPError of the preparation wrapped as OCI input fault; consumer fault now passes unchanged, fault line carries cause; CI running
