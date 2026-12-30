@@ -187,7 +187,7 @@ def _prepare_families(inventory,artifacts,tools,families,*,now=None,run_context=
 
 def prepare_inputs(root: Path, database: Path, artifacts: Path, tools: Path, *, profile=None,
                    run=None, write_profile=False, refresh=False, provision=False, families=None, now=None, image_artifacts=None, image_selection=None,
-                   package_target=None, network_selection=None) -> dict:
+                   package_target=None, network_selection=None, snapshot_cache=None) -> dict:
     """Reuse existing producers for explicit inputs; never run vulnerability/scanner callbacks."""
     if not write_profile and not isinstance(profile, dict):
         raise SecurityDataError('explicit current public input profile required before preparation')
@@ -266,9 +266,14 @@ def prepare_inputs(root: Path, database: Path, artifacts: Path, tools: Path, *, 
             with _preparation_step('tool-provision'):
                 acquisitions.extend(provision_tools(tools))
         if refresh:
+            with _preparation_step('snapshot-cache'):
+                from .security_snapshot_cache import import_bundle
+                trusted, cache_record = import_bundle(TRUSTED_ROOT, database, tools, snapshot_cache, now=now)
+            acquisitions.append(cache_record)
             if inventory['dependencies'] or inventory['images']:
                 with _preparation_step('feeds'):
-                    acquisitions.extend(refresh_feeds(database, sorted({item['ecosystem'] for item in inventory['dependencies']}), now=now))
+                    acquisitions.extend(refresh_feeds(database, sorted({item['ecosystem'] for item in inventory['dependencies']}), now=now,
+                                                      trusted=trusted))
             if inventory['dependencies'] or inventory['tools'] or inventory['images']:
                 with _preparation_step('package-artifacts'):
                     family_options={}
@@ -289,7 +294,7 @@ def prepare_inputs(root: Path, database: Path, artifacts: Path, tools: Path, *, 
                 with _preparation_step('image-artifacts'):
                     acquisitions.extend(refresh_images(inventory, tools, now=now, profile=profile['image_profile'], image_artifacts=image_artifacts,
                         binding={'source': before, 'inventory_sha256': inventory['digest'], 'policy_sha256': policy, 'run': run},
-                        deadline=action_deadline, network_selection=profile.get('image_network_selection')))
+                        deadline=action_deadline, network_selection=profile.get('image_network_selection'), trusted=trusted))
                 if image_artifacts is not None:
                     with _preparation_step('image-database'):
                         acquisitions.extend(refresh_image_database(tools, now=now))
@@ -363,6 +368,8 @@ def _supervised_preparation(args, profile):
             command.extend(['--image-selection', str(args.image_selection)])
         if args.family_records is not None:
             command.extend(['--family-records', str(args.family_records)])
+        if getattr(args, 'snapshot_cache', None) is not None:
+            command.extend(['--snapshot-cache', str(args.snapshot_cache)])
         previous = _output_identity(args.json_out)
         process = execute(command, args.root, environment, timeout=600)
         if process.returncode == 0 and process.terminal_state == 'completed' and not process.cleanup_error:
@@ -938,6 +945,7 @@ def main(argv=None) -> int:
     parser.add_argument('--oci-network-selection', type=Path,
                         help='explicit fixed-host global numeric peer map for profile declaration; automatic DNS unavailable')
     parser.add_argument('--family-records', type=Path, help='selected retained family record descriptors whose proof bytes already exist in --artifacts')
+    parser.add_argument('--snapshot-cache', type=Path, help='restored trusted security snapshot bundle; the pinned publisher verifies it before any reuse')
     parser.add_argument('--image-selection', type=Path, help='bounded source/run/currentness declarations; never image execution credit')
     parser.add_argument('--image-artifacts', type=Path, help='explicit local OCI layout catalog bound to complete inventory/profile; no daemon or registry acquisition')
     parser.add_argument('--input-worker', help=argparse.SUPPRESS)
@@ -981,6 +989,10 @@ def main(argv=None) -> int:
         args.image_selection = args.image_selection.absolute()
     if args.family_records is not None and not (args.prepare_inputs and args.refresh):
         parser.error('--family-records requires explicit input preparation and refresh')
+    if args.snapshot_cache is not None and not ((args.prepare_inputs and args.refresh) or args.produce_images):
+        parser.error('--snapshot-cache requires explicit input preparation with refresh')
+    if args.snapshot_cache is not None:
+        args.snapshot_cache = args.snapshot_cache.absolute()
     if args.write_input_profile is not None and args.input_profile is not None:
         parser.error('profile declaration and profile consumption are separate operations')
     if args.input_worker is not None and (not args.prepare_inputs or not re.fullmatch('[0-9a-f]{32}', args.input_worker)
@@ -1001,7 +1013,8 @@ def main(argv=None) -> int:
         elif args.prepare_inputs or args.write_input_profile is not None:
             report = prepare_inputs(args.root, args.database, args.artifacts, args.tools,
                 profile=profile, run=run, write_profile=args.write_input_profile is not None,
-                refresh=args.refresh, provision=args.provision_tools, families=families, image_artifacts=args.image_artifacts, image_selection=args.image_selection, network_selection=network_selection)
+                refresh=args.refresh, provision=args.provision_tools, families=families, image_artifacts=args.image_artifacts, image_selection=args.image_selection, network_selection=network_selection,
+                snapshot_cache=args.snapshot_cache)
             if args.write_input_profile is not None:
                 _atomic(args.write_input_profile, (json.dumps(report, sort_keys=True) + '\n').encode())
         else:

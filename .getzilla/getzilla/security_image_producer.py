@@ -433,7 +433,7 @@ def _pipeline(request, volume, builder):
             _event('prepare')
             with cli._preparation_step('prepare-inputs'):
                 preparation = cli.prepare_inputs(root, database, artifacts, tools, profile=profile,
-                                                 refresh=True, provision=True, **options)
+                                                 refresh=True, provision=True, snapshot_cache=request['snapshot_cache'], **options)
             with cli._preparation_step('prepare-result'):
                 cli._atomic(Path(request['preparation']), canonical(preparation))
                 if preparation.get('status') != 'prepared':
@@ -481,9 +481,11 @@ def _worker():
                 owned_child_created=child > 1,
                 cgroup_root_identity=authority._GUARD[3],
                 ordinary_file_verified=read_file(volume, 'owned-control', 4096) == b'owned kernel control\n'))
-        keys = {'kind', 'root', 'database', 'artifacts', 'tools', 'profile', 'preparation', 'report', 'pins', 'run', 'uid', 'gid'}
+        keys = {'kind', 'root', 'database', 'artifacts', 'tools', 'profile', 'preparation', 'report', 'pins', 'run', 'uid', 'gid',
+                'snapshot_cache'}
         if (set(request) != keys or request['kind'] != 'pipeline' or type(request['uid']) is not int
-                or type(request['gid']) is not int or request['uid'] <= 0 or request['gid'] <= 0):
+                or type(request['gid']) is not int or request['uid'] <= 0 or request['gid'] <= 0
+                or not (request['snapshot_cache'] is None or type(request['snapshot_cache']) is str)):
             raise BackendUnavailable('invalid fixed image pipeline request')
         uid, gid = request['uid'], request['gid']
         os.chown(volume, uid, gid)
@@ -683,7 +685,9 @@ def run_pipeline(args, run):
     paths = {key: str(getattr(args, key).absolute()) for key in ('root', 'database', 'artifacts', 'tools')}
     outputs = dict(profile=str(args.input_profile.absolute()), report=str(args.json_out.absolute()),
                    preparation=str(args.json_out.absolute().with_name('security-input-preparation.json')))
-    request = dict(kind='pipeline', **paths, **outputs, pins={'archive': pins['archive']}, run=run, uid=int(uid), gid=int(gid))
+    cache = args.snapshot_cache.absolute() if getattr(args, 'snapshot_cache', None) is not None else None
+    request = dict(kind='pipeline', **paths, **outputs, pins={'archive': pins['archive']}, run=run, uid=int(uid), gid=int(gid),
+                   snapshot_cache=None if cache is None else str(cache))
     payload = canonical(request)
     if len(payload) > 65536:
         raise BackendUnavailable('image producer request exceeds finite metadata bound')

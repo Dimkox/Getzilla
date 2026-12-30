@@ -343,7 +343,7 @@ def image_acquisition_profile(inventory: dict, profile: dict | None) -> dict:
 
 
 def refresh_images(inventory: dict, tools: Path, *, now=None, profile=None, image_artifacts=None, binding=None,
-                   deadline=None, image_opener=None, network_selection=None) -> list[dict]:
+                   deadline=None, image_opener=None, network_selection=None, trusted=None) -> list[dict]:
     """Explicit acquisition for the isolated runner; never starts an image."""
     if not isinstance(inventory.get('images'), list):
         raise SecurityDataError('image acquisition requires a complete declared image list')
@@ -373,11 +373,22 @@ def refresh_images(inventory: dict, tools: Path, *, now=None, profile=None, imag
                 'records': body['records'], 'profile': profile, 'binding': binding, 'network_selection': selected_network})
         except OCIError as exc:
             raise SecurityDataError('bounded OCI acquisition refused: ' + str(exc)) from exc
-    return results + refresh_image_database(tools, now=now)
+    return results + refresh_image_database(tools, now=now, trusted=trusted)
 
 
-def refresh_image_database(tools: Path, *, now=None) -> list[dict]:
-    """Explicit DB-only refresh; separate from local OCI import and image pulls."""
+def refresh_image_database(tools: Path, *, now=None, trusted=None) -> list[dict]:
+    """Explicit DB-only refresh; separate from local OCI import and image pulls.
+
+    A Trivy database imported from the verified cache of this run is reused inside
+    the reuse window and kept after a failed download while it stays valid.
+    """
+    from .security_snapshot_cache import Trusted
+    imported = trusted if isinstance(trusted, Trusted) else None
+    current = _current(now)
+    held = imported.current_trivy(tools, current) if imported is not None else None
+    if (held is not None and imported.trivy is not None
+            and imported.window({'last_verified_sync_utc': imported.trivy['downloaded_at']}, current)):
+        return [{'source_id': 'trivy-db', 'status': 'pass', 'snapshot': held, 'reused': 'trusted-snapshot-cache'}]
     results = []
     trivy = pinned_tool('trivy', tools)
     tools.mkdir(parents=True, exist_ok=True)
@@ -392,7 +403,11 @@ def refresh_image_database(tools: Path, *, now=None) -> list[dict]:
                 raise SecurityDataError('Trivy database acquisition failed')
             results.append({'source_id': 'trivy-db', 'status': 'pass', 'snapshot': trivy_database_source(tools, now=now)})
         except (OSError, ValueError, RuntimeError) as exc:
-            results.append({'source_id': 'trivy-db', 'status': 'fail', 'reason': str(exc)})
+            if held is not None:
+                results.append({'source_id': 'trivy-db', 'status': 'pass', 'snapshot': held,
+                                'reused': 'kept-after-failed-refresh', 'refresh_error': str(exc)[:512]})
+            else:
+                results.append({'source_id': 'trivy-db', 'status': 'fail', 'reason': str(exc)})
     return results
 
 
