@@ -2554,3 +2554,5 @@
 2026-12-30T18:33:23Z label 0 #1058 unhashable repair code of the landing renderer: body and owner label applied (RED/GREEN proved on a copy)
 2026-12-30T18:38:21Z claw 0 bd97d5ce cutover packet-worker issue 1058 (same release), intake after the 600 s guard
 2026-12-30T19:33:00Z pr 0 PR#1321 2165c00670d98dba2d41f307065b7cc4ac25bea8 Factory by issue #1058 on l5/linux-only-20261225; fitness and two internal reviews started
+2026-12-30T20:14:00Z merge 0 PR#1322 9d267ca7 publisher retires a mission whose pull request merged after the base moved (issue 1323): first parent may contain the recorded base; linux success and security pass with pin = head 71d3d1cf; code and security reviews pass
+2026-12-30T20:22:00Z merge 0 PR#1321 97fb65d4 Factory issue 1058: unhashable repair code refused as a domain error by the landing renderer; linux success and security pass with pin = head 2165c006; reviews pass
