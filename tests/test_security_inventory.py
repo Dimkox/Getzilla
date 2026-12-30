@@ -433,6 +433,18 @@ class StructuralYamlInventoryTests(unittest.TestCase):
         image_obligation = next(item for item in plan['obligations'] if item['check_id'] == 'security-container-images')
         self.assertEqual(image_obligation['applicability'], 'required')
         self.assertEqual(image_obligation['evidence']['inventory_sha256'], inventory['digest'])
+    def test_stopped_image_scan_names_its_own_gap_in_the_refusal(self):
+        from getzilla.expanded_security import run_checks
+        inventory = self.fixture('compose.yaml', f'services: {{db: {{image: "{IMAGE}"}}}}\n')
+        stopped = {'outcome': 'blocked', 'summary': '0 image scans; 0 findings; 1 gaps', 'findings': [], 'images': [],
+                   'gaps': [{'code': 'image-scan-unavailable', 'message': 'Trivy image process did not complete successfully'}],
+                   'data_sources': []}
+        with mock.patch('getzilla.security_tools.scan_images', return_value=stopped):
+            checks = run_checks(self.root, environ={}, now=NOW, inventory=inventory)
+        image = next(item for item in checks if item['name'] == 'security-container-images')
+        self.assertEqual(image['status'], 'fail')
+        self.assertIn('image database changed since the required plan was derived', image['summary'])
+        self.assertIn('image-scan-unavailable: Trivy image process did not complete successfully', image['summary'])
 
 
 if __name__ == '__main__':

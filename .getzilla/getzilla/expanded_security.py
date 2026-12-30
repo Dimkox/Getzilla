@@ -494,7 +494,11 @@ def run_checks(root: Path, *, environ: dict[str, str] | None = None, now: dateti
                     raise SecurityDataError('no image scan covered the required image inventory')
                 report = image_scan
                 if report.get('data_sources', []) != obligation['data_sources']:
-                    raise SecurityDataError('image database changed since the required plan was derived')
+                    # A scan that stopped early keeps no database source; name its own gaps.
+                    causes = [f"{item.get('code')}: {str(item.get('message') or item.get('reference') or '')[:240]}"
+                              for item in (report.get('gaps') or [])[:4]]
+                    raise SecurityDataError('image database changed since the required plan was derived'
+                                            + (': ' + '; '.join(causes) if causes else ''))
                 results.append(_result(name, report['outcome'], report['summary'], inventory, policy,
                                        sources=report.get('data_sources', []), findings=report.get('findings', []), gaps=report.get('gaps', [])))
         except (ImportError, OSError, ValueError, RuntimeError) as exc:

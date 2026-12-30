@@ -20,7 +20,7 @@ import sys
 import tempfile
 import tokenize
 from datetime import datetime, timezone
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 
 from . import verification_dispositions as dispositions
 from .python_test_runner import execute
@@ -43,6 +43,13 @@ MAX_SCAN_IMAGE_BYTES = 1024 * 1024 * 1024
 _REVIEWED_BENCHMARK_PATH = 'engineering/benchmarks/issue162/results/large-results.json'
 _REVIEWED_BENCHMARK_SIZE = 3_244_376
 _REVIEWED_BENCHMARK_SHA256 = '4f64f31130d92b5477168a0aa97749273e2a46e2043176884d32b28c00067838'
+# Producer manifests whose bytes are accepted here. A binary input is covered
+# when an accepted manifest binds its exact digest; the manifest is not edited
+# by a candidate acceptance, because the pin lives in this checker.
+_ACCEPTED_BINARY_MANIFESTS = {
+    'engineering/benchmarks/issue170/SHA256SUMS.json': '7eceb5f6d3a5119b87bcc5f1eb0807ceeb9b5e1dc3981c4367791dac8c2faefa',
+}
+MAX_MANIFEST_BYTES = 131072
 _DIGEST_IMAGE = re.compile(r'[A-Za-z0-9][A-Za-z0-9._:/-]*@sha256:[a-f0-9]{64}\Z')
 _SAST_SUFFIXES = {'.py', '.php', '.js', '.jsx', '.ts', '.tsx', '.java', '.go', '.rb', '.rs', '.c', '.cc', '.cpp', '.cs'}
 _SAST_EXCLUDED = {'tests', 'fixtures', 'engineering', 'examples', 'dist', 'packages', 'vendor', 'node_modules'}
@@ -623,6 +630,31 @@ def _opaque_asset(path: Path, raw: bytes) -> bool:
             or (suffix == '.woff2' and raw.startswith(b'wOF2')))
 
 
+def _accepted_binaries(trusted_root: Path) -> dict[str, str]:
+    """Digests of binaries bound by a producer manifest accepted in this checker.
+
+    Acceptance is the pinned manifest digest. A candidate cannot accept its own
+    binaries: a missing or changed manifest binds nothing and the input stays a gap.
+    """
+    accepted = {}
+    for manifest, pin in _ACCEPTED_BINARY_MANIFESTS.items():
+        try:
+            raw = _regular(trusted_root / manifest, limit=MAX_MANIFEST_BYTES)
+            rows = json.loads(raw)
+            if hashlib.sha256(raw).hexdigest() != pin or not isinstance(rows, dict):
+                continue
+            for key, value in rows.items():
+                try:
+                    relative = dispositions.canonical_path(str(PurePosixPath(manifest).parent / str(key)))
+                except dispositions.DispositionError:
+                    continue
+                if isinstance(value, str) and re.fullmatch(r'[0-9a-f]{64}', value):
+                    accepted[relative] = value
+        except (OSError, ValueError, RuntimeError, TypeError):
+            continue
+    return accepted
+
+
 def _secret_text(relative: str, raw: bytes) -> str:
     path = Path(relative)
     first = raw[:512].split(b'\n', 1)[0]
@@ -680,6 +712,7 @@ def _secret_input_core(root: Path, files: list[str], trusted_root: Path, *, file
             # An invalid policy never authorizes any disposition.
             findings.append(dispositions.invalid_finding())
             gaps.append({'code': 'disposition-config-invalid', 'message': 'reviewed disposition binding unavailable'})
+        accepted = _accepted_binaries(trusted_root)
         stage = 'input'
         for relative in files:
             reviewed_report = native and relative == _REVIEWED_BENCHMARK_PATH
@@ -694,8 +727,13 @@ def _secret_input_core(root: Path, files: list[str], trusted_root: Path, *, file
             except (ValueError, SyntaxError, LookupError):
                 views = []
                 if _opaque_asset(Path(relative), raw):
-                    binary.append({'path': relative, 'sha256': digest,
-                                   'reason': 'recognized asset; visible bytes checked, opaque contents not decoded'})
+                    reason = 'recognized asset; visible bytes checked, opaque contents not decoded'
+                elif accepted.get(relative) == digest:
+                    reason = 'accepted producer digest; visible bytes checked, opaque contents not decoded'
+                else:
+                    reason = None
+                if reason:
+                    binary.append({'path': relative, 'sha256': digest, 'reason': reason})
                     if native:
                         findings.append({'severity': 'info', 'effective_severity': 'info',
                                          'code': 'secret-binary-input', 'path': relative,
@@ -818,7 +856,10 @@ def scan_source(root: Path, inventory: dict, *, environ=None, trusted_root: Path
                     settings.pop('exclude_dirs', None)
                     bandit_config = scratch / 'bandit.yaml'
                     bandit_config.write_text(safe_dump(settings), encoding='utf-8', newline='\n')
-                    command = [sys.executable, '-I', '-m', 'bandit', '-c', str(bandit_config),
+                    # Bandit's implicit -x default (`.git`, `.tox`, ...) matches by
+                    # substring, so it silently drops a named `.github/...` target.
+                    # An empty list keeps every named target; scope is selected above.
+                    command = [sys.executable, '-I', '-m', 'bandit', '-c', str(bandit_config), '-x', '',
                                '--ignore-nosec', '-q', '-f', 'json', '-o', str(output), '--', *files]
                 else:
                     neutral_config, neutral_ignore = _trivy_neutral(scratch)

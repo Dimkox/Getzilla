@@ -2442,7 +2442,7 @@
         },
         ".getzilla/getzilla/expanded_security.py": {
           "mode": 420,
-          "sha256": "26ae14a4cb0e59c7c14be20495244b0ca1e7a64ef0e81579e4d93ec134c3a25d"
+          "sha256": "d98990dcab23e5a004b30892d8f87d2a177f939c0530d8e1750bbc7ec3016696"
         },
         ".getzilla/getzilla/factory_tests.py": {
           "mode": 420,
@@ -2662,7 +2662,7 @@
         },
         ".getzilla/getzilla/security_artifacts.py": {
           "mode": 420,
-          "sha256": "fa611821eca2332fb2692c294af8af6d05456606e9db2d4ea8752eda928dda98"
+          "sha256": "4c63aa37ec919e528e7b28c3ae927a8f453b5067f8ba21ef95061620d403c730"
         },
         ".getzilla/getzilla/security_cli.py": {
           "mode": 420,
@@ -2702,7 +2702,7 @@
         },
         ".getzilla/getzilla/security_tools.py": {
           "mode": 420,
-          "sha256": "3e83eb4731f1dcd56d5f08ec45949da11f2ea9349bd2547b2c94cb9b93339ca3"
+          "sha256": "1f7adb7c35076832f62b2aadc772ceb6d1edda04e08b82deaa3eedf5a355e711"
         },
         ".getzilla/getzilla/session_progress.py": {
           "mode": 420,
@@ -2838,7 +2838,7 @@
         },
         ".getzilla/getzilla/verification_dispositions.py": {
           "mode": 420,
-          "sha256": "5e3fb1a5335b14b61d5a8eae37f6baf32f3b610a4a1d85e0d9acf9bcfa3f76be"
+          "sha256": "7e02ce4d618409036314f7fc27cf6a4412c7764538a9681b3c366a600b314c75"
         },
         ".getzilla/getzilla/verification_journal.py": {
           "mode": 420,

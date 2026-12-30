@@ -175,5 +175,18 @@ class ProducerBoundaryTests(GuardedFixture):
                     child.stderr.close()
 
 
+class InstructionGrammarTests(unittest.TestCase):
+    def test_healthcheck_is_read_as_data_and_other_instructions_stay_outside(self):
+        from getzilla.security_build_inputs import BuildInputError, _instructions
+        text = 'FROM x\nHEALTHCHECK --interval=30s --timeout=10s --retries=3 CMD ["python3", "--version"]\nCMD ["a"]\n'
+        statements = [value for _, value in _instructions(text)]
+        self.assertEqual(statements, ['FROM x',
+                                      'HEALTHCHECK --interval=30s --timeout=10s --retries=3 CMD ["python3", "--version"]',
+                                      'CMD ["a"]'])
+        for outside in ('VOLUME /data', 'ADD a b', 'LABEL a=b', 'SHELL ["/bin/sh"]'):
+            with self.subTest(outside=outside), self.assertRaises(BuildInputError):
+                _instructions('FROM x\n' + outside + '\n')
+
+
 if __name__ == '__main__':
     unittest.main()

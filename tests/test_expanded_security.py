@@ -252,6 +252,19 @@ class ExpandedSecurityTests(unittest.TestCase):
         self.assertEqual(structured['data_sources'], planned['data_sources'])
         self.assertTrue(validate_data_source(structured['data_sources'][0], root=self.root, now=NOW))
 
+    def test_artifact_version_key_reads_the_legacy_rc_spelling_like_the_range_reader(self):
+        from getzilla import known_vulns, security_artifacts
+        for spelling in ('0.6c1', '0.6C02', '1!1.2.0c02.post3.dev4', '0.6rc1+local.c1'):
+            with self.subTest(spelling=spelling):
+                self.assertEqual(security_artifacts._pypi_key(spelling), known_vulns._pypi_key(spelling))
+        key = security_artifacts._pypi_key
+        self.assertLess(key('0.6b1'), key('0.6c1'))
+        self.assertLess(key('0.6c1'), key('0.6'))
+        self.assertEqual(key('0.6c1'), key('0.6rc1'))
+        for unsupported in ('0.6q1', '0.6cc1', 'v0.6c1', '0.6c1extra'):
+            with self.subTest(unsupported=unsupported), self.assertRaises(security_artifacts.VulnerabilityError):
+                key(unsupported)
+
 
 class ExpandedSecurityEnvironmentTests(unittest.TestCase):
     def test_fixture_setup_isolates_selector_paths_and_restores_environment(self):
