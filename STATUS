@@ -2523,3 +2523,6 @@
 2026-12-28T20:10:27Z merge 0 PR#1303 70e3b34a GZDEV-265/14105 GZDEV-258/14107 after quota 8162554289
 2026-12-28T20:10:27Z test 0 #1302 planning passed on 70e3b34a, baseline 16 pass, probe false resume x1
 2026-12-28T20:10:27Z test 0 #1282 14 queue, 72 automerge, 3 text checks, replay 1298 and live 1301 1303
+2026-12-30T05:04:40Z merge 0 PR#1308 8a4407a7 security-expanded pass 12 checks no gaps, linux green on 82641731
+2026-12-30T05:49:10Z merge 0 PR#1310 500e13ca linux green on 0d55999d after one rerun of a timing flake in shard 0
+2026-12-30T06:17:07Z deploy 0 500e13ca release clone units packet-worker l5/linux-only-20261225 1163 restart; ready; worker idle; previous 405a9f2b
