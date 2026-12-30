@@ -144,7 +144,10 @@ class Applicability:
     ) -> "Applicability":
         snapshot.revalidate()
         identity(task_size)
-        rules = tuple(sorted(set(mandatory_rule_ids)))
+        rule_ids = tuple(mandatory_rule_ids)
+        for rule_id in rule_ids:
+            identity(rule_id)
+        rules = tuple(sorted(set(rule_ids)))
         for rule_id in rules:
             identity(rule_id)
         if unresolved_question is None:
@@ -307,7 +310,10 @@ def _snapshot_values(
         identity(tenant_id)
         identity(repository_id)
         safe_text(modifications, "modifications", 2048)
-        selected = tuple(sorted(set(selected_pattern_ids)))
+        pattern_ids = tuple(selected_pattern_ids)
+        for pattern_id in pattern_ids:
+            identity(pattern_id)
+        selected = tuple(sorted(set(pattern_ids)))
         if not selected:
             raise ContractError("empty_fpf_selection")
         fragments = {}
@@ -737,7 +743,10 @@ def _applicability_selector(snapshot_type, snapshot_validator):
             raise ContractError("invalid_snapshot")
         snapshot_validator(snapshot)
         identity(task_size)
-        rules = tuple(sorted(set(mandatory_rule_ids)))
+        rule_ids = tuple(mandatory_rule_ids)
+        for rule_id in rule_ids:
+            identity(rule_id)
+        rules = tuple(sorted(set(rule_ids)))
         for rule_id in rules:
             identity(rule_id)
         if unresolved_question is None:

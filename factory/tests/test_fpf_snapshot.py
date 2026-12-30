@@ -458,5 +458,46 @@ class FpfSnapshotTests(unittest.TestCase):
             second.revalidate()
 
 
+class FpfSelectionValueTests(unittest.TestCase):
+    def test_unhashable_mandatory_rule_id_yields_contract_refusal(self):
+        snapshot = FrozenFpfSnapshot.load(
+            tenant_id="tenant-1",
+            repository_id="owner/project",
+            selected_pattern_ids=("A.2.4", "A.3.1"),
+            modifications="Exact excerpts selected without textual modification.",
+        )
+        # A list element cannot be hashed: the gate must answer with its contract refusal, not a TypeError.
+        try:
+            Applicability.select(
+                task_size="micro",
+                unresolved_question=None,
+                triggers=(),
+                trigger_patterns={},
+                snapshot=snapshot,
+                mandatory_rule_ids=(["RULE-1"],),
+            )
+        except ContractError as error:
+            self.assertEqual(str(error), "invalid_text: identity")
+        except Exception:
+            raise AssertionError("an unhashable rule identifier escaped as a built-in error") from None
+        else:
+            raise AssertionError("an unhashable rule identifier was accepted")
+
+    def test_unhashable_selected_pattern_id_yields_contract_refusal(self):
+        # A list element cannot be hashed: the gate must answer with its contract refusal, not a TypeError.
+        try:
+            FrozenFpfSnapshot.load(
+                tenant_id="tenant-1",
+                repository_id="owner/project",
+                selected_pattern_ids=(["A.2.4"],),
+                modifications="Exact excerpts selected without textual modification.",
+            )
+        except ContractError as error:
+            self.assertEqual(str(error), "invalid_text: identity")
+        except Exception:
+            raise AssertionError("an unhashable pattern identifier escaped as a built-in error") from None
+        else:
+            raise AssertionError("an unhashable pattern identifier was accepted")
+
 if __name__ == "__main__":
     unittest.main()
