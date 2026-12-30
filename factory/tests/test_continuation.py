@@ -90,7 +90,8 @@ class HoldTests(unittest.TestCase):
             path.unlink()
             path.mkdir()
             self.assertEqual(continuation.hold(path, now=NOW), "continuation_unreadable")
-            self.assertEqual(continuation.hold(Path(directory) / "missing" / "continuation.json", now=NOW), "continuation_unreadable")
+            # A stand without the coordinator has no document at all: nothing holds there.
+            self.assertIsNone(continuation.hold(Path(directory) / "missing" / "continuation.json", now=NOW))
 
 
 class WriteTests(unittest.TestCase):

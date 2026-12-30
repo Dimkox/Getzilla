@@ -100,8 +100,6 @@ def read_state(path, *, now):
 def hold(path=STATE_PATH, *, now=None):
     """None when nothing holds the cycle, else a fixed code of the hold. Never raises."""
     path = Path(path)
-    if not path.parent.exists():
-        return "continuation_unreadable"
     try:
         raw = path.read_bytes()
     except FileNotFoundError:
