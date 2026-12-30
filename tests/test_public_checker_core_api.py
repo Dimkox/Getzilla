@@ -21,6 +21,7 @@ import tarfile
 import tempfile
 from types import SimpleNamespace
 import unittest
+from urllib.error import HTTPError
 
 from tests._support import fixture_descriptor_path
 from unittest.mock import patch
@@ -30,6 +31,7 @@ from getzilla import expanded_security as expanded
 from getzilla import pytest_progress
 from getzilla import public_security_context
 from getzilla import security_cli as cli
+from getzilla import security_image_producer as producer
 from getzilla import security_inventory as inventory
 from getzilla import security_oci as oci
 from getzilla import security_tools as tools
@@ -403,6 +405,25 @@ class CoreApiTests(unittest.TestCase):
         with patch.object(oci.time, 'monotonic', side_effect=[0, oci.LIMITS['deadline_seconds'] + 1]), self.assertRaisesRegex(ValueError, 'deadline'):
             with oci.import_layouts(catalog, current, profile, self.roots[2]):
                 self.fail('deadline ignored')
+        # The wrapped fault names the class and the errno of its cause, and nothing else.
+        # No subTest here: its report makes the run journal write outside the guarded fixture.
+        for failure, named in ((OSError(28, '/owned/secret/path'), 'OSError errno 28'), (KeyError('owned'), 'KeyError'),
+                               (OSError('owned'), 'OSError'), (AttributeError('owned'), 'AttributeError')):
+            with patch.object(oci, '_import_one', side_effect=failure), self.assertRaises(ValueError) as caught:
+                with oci.import_layouts(catalog, current, profile, self.roots[2]):
+                    self.fail('wrapped fault lost')
+            self.assertEqual(str(caught.exception), 'Local OCI input unavailable, malformed or unsafe: ' + named)
+        # The status of an HTTP error joins its class name; the URL does not.
+        refused = HTTPError('owned', 503, 'owned', {}, None)
+        with patch.object(oci, '_import_one', side_effect=refused), self.assertRaises(ValueError) as caught:
+            with oci.import_layouts(catalog, current, profile, self.roots[2]):
+                self.fail('wrapped fault lost')
+        self.assertEqual(str(caught.exception), 'Local OCI input unavailable, malformed or unsafe: HTTPError code 503')
+        # A fault of the consumer of the verified images is not a fault of the local input.
+        with self.assertRaises(OSError) as caught:
+            with oci.import_layouts(catalog, current, profile, self.roots[2]):
+                raise OSError(28, '/owned/secret/path')
+        self.assertEqual(caught.exception.errno, 28)
         for desc in (config, layer):
             path = blobs / desc['digest'][7:]
             body = path.read_bytes()
@@ -700,3 +721,25 @@ class CoreApiFixtureIntegrationTests(unittest.TestCase):
 
 if __name__ == '__main__':
     unittest.main()
+
+
+class WorkerFaultLineTests(unittest.TestCase):
+    """The worker fault line names the class of a fault that is not a closed fault."""
+
+    def _line(self, error):
+        written = []
+        with patch.object(producer.os, 'write', side_effect=lambda fd, data: written.append(data)):
+            producer._fault(error)
+        self.assertEqual(len(written), 1)
+        return json.loads(written[0])
+
+    def test_class_errno_and_http_status_are_named_without_text(self):
+        for error, named in ((KeyError('owned detail'), 'KeyError'), (OSError(28, '/owned/detail/path'), 'OSError errno 28'),
+                             (HTTPError('owned', 503, 'owned detail', {}, None), 'HTTPError code 503')):
+            self.assertEqual((self._line(error)['fault']['cause'], self._line(error)['fault']['reason']),
+                             (named, 'worker operation refused'))
+            self.assertNotIn('owned', json.dumps(self._line(error)))
+
+    def test_closed_fault_keeps_its_reason(self):
+        fault = self._line(oci.OCIError('Aggregate OCI resource bound exceeded'))['fault']
+        self.assertEqual((fault['reason'], 'cause' in fault), ('Aggregate OCI resource bound exceeded', False))
