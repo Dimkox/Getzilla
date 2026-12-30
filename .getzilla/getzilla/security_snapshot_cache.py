@@ -41,8 +41,9 @@ CACHE_KEY_PREFIX = 'getzilla-security-snapshots-v1-'
 # Bounds of one bundle and of the bytes that its manifest may list.
 MAX_MANIFEST_BYTES = 1024 * 1024
 MAX_FILES = 64
-MAX_TOTAL_BYTES = 512 * 1024 * 1024
-# The service accepts at most this many bytes in one upload request.
+# The Trivy database of 2026-12-30 has 2,000,818,176 bytes: one member, and the bound leaves room for growth.
+# A member of the bundle moves in chunks of one MiB and never becomes one bytes object.
+MAX_TOTAL_BYTES = 4 * 1024 ** 3
 # A verified snapshot inside this window is reused without a new download.
 REUSE_WINDOW_SECONDS = 24 * 3600
 CLOCK_SKEW_SECONDS = 300
@@ -189,42 +190,51 @@ def verify_manifest(raw: bytes, publisher: dict, *, now: datetime) -> dict:
     return manifest
 
 
-def _read_member(directory: Path, row: dict) -> bytes:
-    """Read one listed file without links; size and digest must match the manifest."""
-    path = directory / row['path']
-    descriptor = None
+_CHUNK = 1024 * 1024
+
+
+def _stream(source, target, limit):
+    """Copy one open file into a new private file in chunks; return (size, digest), size capped at limit + 1.
+
+    The copy stops one byte above the limit, so the caller sees a file that is longer than its entry.
+    """
+    digest, size = hashlib.sha256(), 0
+    descriptor = os.open(target, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
     try:
-        descriptor = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC)
-        opened = os.fstat(descriptor)
-        if not stat.S_ISREG(opened.st_mode) or opened.st_size != row['size'] or opened.st_nlink != 1:
-            raise SnapshotCacheError('bundle file is not the listed regular file')
-        chunks, remaining = [], row['size'] + 1
-        while remaining:
-            chunk = os.read(descriptor, min(1024 * 1024, remaining))
-            if not chunk:
-                break
-            chunks.append(chunk)
-            remaining -= len(chunk)
-        body = b''.join(chunks)
-    except OSError:
-        raise SnapshotCacheError('bundle file is missing or unreadable') from None
-    finally:
-        if descriptor is not None:
-            os.close(descriptor)
-    if len(body) != row['size'] or hashlib.sha256(body).hexdigest() != row['sha256']:
-        raise SnapshotCacheError('bundle file differs from the publisher manifest')
-    return body
+        with os.fdopen(descriptor, 'wb') as stream:
+            while size <= limit:
+                chunk = os.read(source, min(_CHUNK, limit + 1 - size))
+                if not chunk:
+                    break
+                size += len(chunk)
+                digest.update(chunk)
+                stream.write(chunk)
+    except BaseException:
+        Path(target).unlink(missing_ok=True)
+        raise
+    return size, digest.hexdigest()
 
 
 def _rebuild(directory: Path, manifest: dict, scratch: Path) -> None:
     """Write the verified bytes as a private store: directories 0700, files 0600, no links."""
     for row in manifest['files']:
-        body = _read_member(directory, row)
         target = scratch / row['path']
         _private_directory(target.parent)
-        descriptor = os.open(target, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
-        with os.fdopen(descriptor, 'wb') as stream:
-            stream.write(body)
+        descriptor = None
+        try:
+            descriptor = os.open(directory / row['path'], os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC)
+            opened = os.fstat(descriptor)
+            if not stat.S_ISREG(opened.st_mode) or opened.st_size != row['size'] or opened.st_nlink != 1:
+                raise SnapshotCacheError('bundle file is not the listed regular file')
+            size, digest = _stream(descriptor, target, row['size'])
+        except OSError:
+            raise SnapshotCacheError('bundle file is missing or unreadable') from None
+        finally:
+            if descriptor is not None:
+                os.close(descriptor)
+        if size != row['size'] or digest != row['sha256']:
+            target.unlink(missing_ok=True)
+            raise SnapshotCacheError('bundle file differs from the publisher manifest')
 
 
 def _private_directory(path: Path) -> None:
@@ -414,6 +424,8 @@ def _install_trivy(scratch: Path, tools: Path) -> None:
     """Place the verified Trivy database and its metadata into the tools store: both or neither.
 
     The files get the modes of an ordinary download, so the scanner reads them under its own user.
+    The scratch lies on the same held volume: a file moves by one hard link where the volume allows
+    it, and in chunks otherwise. A second copy of the database would double the memory of the volume.
     """
     destination = tools / 'cache' / 'db'
     destination.mkdir(mode=0o755, parents=True, exist_ok=True)
@@ -421,10 +433,18 @@ def _install_trivy(scratch: Path, tools: Path) -> None:
     try:
         for name in TRIVY_FILES:
             temporary = destination / ('.' + Path(name).name + '.import')
-            descriptor = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC, 0o644)
+            try:
+                os.link(scratch / name, temporary)
+            except OSError:
+                if temporary.exists():
+                    raise
+                descriptor = os.open(scratch / name, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
+                try:
+                    _stream(descriptor, temporary, MAX_TOTAL_BYTES)
+                finally:
+                    os.close(descriptor)
+            os.chmod(temporary, 0o644)
             staged.append(temporary)
-            with os.fdopen(descriptor, 'wb') as stream:
-                stream.write((scratch / name).read_bytes())
         for temporary in staged:
             # A failed second move leaves a database and a metadata that disagree; the next refresh downloads again.
             os.replace(temporary, destination / temporary.name.removeprefix('.').removesuffix('.import'))
@@ -437,15 +457,20 @@ def _install_trivy(scratch: Path, tools: Path) -> None:
         raise
 
 
-def _copy(source: Path, relative: str, destination: Path, files: dict) -> bytes:
-    """Copy one store file into the bundle and record its size and digest."""
-    body = source.read_bytes()
+def _copy(source: Path, relative: str, destination: Path, files: dict) -> None:
+    """Copy one store file into the bundle in chunks and record its size and digest."""
     target = destination / relative
     target.parent.mkdir(mode=0o755, parents=True, exist_ok=True)
-    target.write_bytes(body)
+    descriptor = os.open(source, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
+    try:
+        size, digest = _stream(descriptor, target, MAX_TOTAL_BYTES)
+    finally:
+        os.close(descriptor)
+    if size > MAX_TOTAL_BYTES:
+        target.unlink(missing_ok=True)
+        raise SnapshotCacheError('store file exceeds the bundle byte bound')
     os.chmod(target, 0o644)
-    files[relative] = {'path': relative, 'size': len(body), 'sha256': hashlib.sha256(body).hexdigest()}
-    return body
+    files[relative] = {'path': relative, 'size': size, 'sha256': digest}
 
 
 def build_bundle(database: Path, tools: Path, root: Path, destination: Path, *, job: dict, now: datetime | None = None) -> dict:
