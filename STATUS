@@ -2558,3 +2558,4 @@
 2026-12-30T20:22:00Z merge 0 PR#1321 97fb65d4 Factory issue 1058: unhashable repair code refused as a domain error by the landing renderer; linux success and security pass with pin = head 2165c006; reviews pass
 2026-12-30T20:41:00Z deploy 0 97fb65d4 claw release of l5/linux-only-20261225 head 97fb65d4 (PR 1322 publisher fix, PR 1321 issue 1058); push run 52832709296 green, security pass; security job rerun with pin 97fb65d4 for the checker identity
 2026-12-30T20:46:58Z claw 0 97fb65d4 cutover packet-worker issue 1057; fixed publisher ran once with exit 0 and passed folder daf9f429 (issue 1080) through completed_pr; issue 1323 closed
+2026-12-30T21:53:00Z pr 0 PR#1328 b094bbb1e5fc57057a9bdcac5f4998570e0bde7c Factory by issue #1326 on l5/linux-only-20261225; fitness and two internal reviews started
