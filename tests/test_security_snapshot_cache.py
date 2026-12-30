@@ -332,14 +332,17 @@ class WiringTests(unittest.TestCase):
         self.assertEqual(pin.fullmatch(restore['uses']).group(2), pin.fullmatch(save['uses']).group(2))
         key = cache.CACHE_KEY_PREFIX + '${{ github.run_id }}'
         self.assertEqual(restore['with'], {'key': key, 'restore-keys': cache.CACHE_KEY_PREFIX,
-                                           'path': '${{ runner.temp }}/security-snapshot-cache'})
+                                           'path': '${{ runner.temp }}/security-snapshot-bundle'})
         self.assertEqual(save['with'], {'key': key, 'path': '${{ runner.temp }}/security-snapshot-bundle'})
+        # The cache service derives the version of a cache from its path: a restore through another
+        # path does not see the saved bundle (run 52732751883 found nothing after run 52725113945 saved it).
+        self.assertEqual(restore['with']['path'], save['with']['path'])
         # The producer never restores: the base branch keeps its own refresh from the sources.
         self.assertIn("github.event_name != 'push'", restore['if'])
         # The cache action reports a failed save as a warning; no step of the gate is ignored.
         self.assertNotIn('continue-on-error', save)
         main = steps['Run all expanded checks with trusted tools and fresh security data']
-        self.assertIn('--snapshot-cache "$RUNNER_TEMP/security-snapshot-cache" --snapshot-publish "$RUNNER_TEMP/security-snapshot-bundle"', main['run'])
+        self.assertIn('--snapshot-cache "$RUNNER_TEMP/security-snapshot-bundle" --snapshot-publish "$RUNNER_TEMP/security-snapshot-bundle"', main['run'])
         self.assertIn('GITHUB_EVENT_NAME="$GITHUB_EVENT_NAME" GITHUB_REF="$GITHUB_REF"', main['run'])
         self.assertEqual((main['env']['GITHUB_EVENT_NAME'], main['env']['GITHUB_REF']), ('${{ github.event_name }}', '${{ github.ref }}'))
         # The bundle leaves the held volume inside the producer run; no second command reads the store afterwards.
