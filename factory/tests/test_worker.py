@@ -270,6 +270,31 @@ class FactoryWorkerTests(unittest.TestCase):
         self.assertNotIn('work resumed', stderr.getvalue())
         self.assertIn('no work: no-ready-task', stderr.getvalue())
 
+    def test_mixed_idle_claim_lost_preserves_idle_notice(self):
+        service = Mock(spec=FactoryService)
+        candidate = WorkflowCandidate('a', GRANT.task_id, SNAPSHOT)
+        idle = dict(ready=[], blocked={}, snapshot_digest=SNAPSHOT)
+        ready = dict(ready=['a'], blocked={}, snapshot_digest=SNAPSHOT)
+        service.workflow_ready.side_effect = [idle, idle, idle, ready, candidate, idle, idle]
+        service.claim_execution.return_value = Mock(lease=GRANT)
+        service.execution_packet.side_effect = FenceError('expired')
+        dispatch = Mock()
+        stop = Mock(spec=Event)
+        stop.is_set.side_effect = lambda: stop.wait.call_count >= 5
+        stop.wait.side_effect = [False, False, False, False, True]
+
+        with patch('sys.stderr', new_callable=StringIO) as stderr:
+            WorkerProcess(
+                worker(service, actor=RENEWING_WORKER, idle_seconds=2, max_steps=2), Mock(), dispatch
+            ).run(stop)
+
+        dispatch.assert_not_called()
+        service.execution_packet.assert_called_once()
+        self.assertEqual(service.workflow_ready.call_count, 7)
+        self.assertEqual(stop.wait.call_args_list, [call(2.0)] * 5)
+        self.assertNotIn('work resumed', stderr.getvalue())
+        self.assertEqual(stderr.getvalue().count('no work: no-ready-task'), 1)
+
 
 class WorkerForegroundTests(unittest.TestCase):
     def test_stop_signal_reaches_the_same_process_and_restores_handlers(self):

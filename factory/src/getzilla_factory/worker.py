@@ -202,7 +202,9 @@ class WorkerProcess:
                 # A cycle that lost every claim before handoff delivered no lease. Back off for the
                 # configured idle delay instead of looping immediately or logging a false resume.
                 stop_event.wait(self.worker.idle_delay.total_seconds())
-            elif noticed is not None:
+            elif noticed is not None and not (
+                steps and all(step.transition in ('idle', 'claim-lost') for step in steps)
+            ):
                 print(f"factory worker: work resumed after {noticed[0]}", file=sys.stderr)
                 noticed = None
                 idle_since = None
