@@ -2713,7 +2713,7 @@
         },
         ".getzilla/getzilla/security_snapshot_cache.py": {
           "mode": 420,
-          "sha256": "d7bf9dd13c3f912d50fc041efd591d76213f7255cadf48526f6d1732de18afe8"
+          "sha256": "1a1224e3b7a662314dc75bece183046589427eacae814ab06753bee832cb0ead"
         },
         ".getzilla/getzilla/security_tools.py": {
           "mode": 420,

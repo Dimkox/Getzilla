@@ -332,14 +332,17 @@ class WiringTests(unittest.TestCase):
         self.assertEqual(pin.fullmatch(restore['uses']).group(2), pin.fullmatch(save['uses']).group(2))
         key = cache.CACHE_KEY_PREFIX + '${{ github.run_id }}'
         self.assertEqual(restore['with'], {'key': key, 'restore-keys': cache.CACHE_KEY_PREFIX,
-                                           'path': '${{ runner.temp }}/security-snapshot-cache'})
+                                           'path': '${{ runner.temp }}/security-snapshot-bundle'})
         self.assertEqual(save['with'], {'key': key, 'path': '${{ runner.temp }}/security-snapshot-bundle'})
+        # The cache service derives the version of a cache from its path: a restore through another
+        # path does not see the saved bundle (run 52732751883 found nothing after run 52725113945 saved it).
+        self.assertEqual(restore['with']['path'], save['with']['path'])
         # The producer never restores: the base branch keeps its own refresh from the sources.
         self.assertIn("github.event_name != 'push'", restore['if'])
         # The cache action reports a failed save as a warning; no step of the gate is ignored.
         self.assertNotIn('continue-on-error', save)
         main = steps['Run all expanded checks with trusted tools and fresh security data']
-        self.assertIn('--snapshot-cache "$RUNNER_TEMP/security-snapshot-cache" --snapshot-publish "$RUNNER_TEMP/security-snapshot-bundle"', main['run'])
+        self.assertIn('--snapshot-cache "$RUNNER_TEMP/security-snapshot-bundle" --snapshot-publish "$RUNNER_TEMP/security-snapshot-bundle"', main['run'])
         self.assertIn('GITHUB_EVENT_NAME="$GITHUB_EVENT_NAME" GITHUB_REF="$GITHUB_REF"', main['run'])
         self.assertEqual((main['env']['GITHUB_EVENT_NAME'], main['env']['GITHUB_REF']), ('${{ github.event_name }}', '${{ github.ref }}'))
         # The bundle leaves the held volume inside the producer run; no second command reads the store afterwards.
@@ -518,7 +521,10 @@ class ReuseWindowTests(unittest.TestCase):
     def test_publish_snapshots_builds_only_from_a_push_run_of_the_base_and_never_raises(self):
         import inspect
         from getzilla import security_image_producer as producer
-        self.assertIn('publish_snapshots(request, database, tools, request[\'run\'], source)', inspect.getsource(producer._pipeline))
+        source_of_pipeline = inspect.getsource(producer._pipeline)
+        self.assertIn('published = publish_snapshots(request, database, tools, request[\'run\'], source)', source_of_pipeline)
+        # The evidence of a run names its cache record: an imported bundle, or the reason of a miss.
+        self.assertIn("report['acquisitions'] = [*(preparation.get('acquisitions') or [])", source_of_pipeline)
         real_clock = cache._clock
         clock = mock.patch.object(cache, '_clock', lambda value=None: NOW if value is None else real_clock(value))
         # The worker of the pipeline runs with a cleared environment: the identity of the run is in the request.
@@ -591,3 +597,63 @@ class ReuseWindowTests(unittest.TestCase):
 
 if __name__ == '__main__':
     unittest.main()
+
+
+class LargeMemberTests(unittest.TestCase):
+    """The Trivy database has about two GiB: the bound covers it, and members move in chunks."""
+
+    def setUp(self):
+        directory = tempfile.TemporaryDirectory(prefix='snapshot-large-')
+        self.addCleanup(directory.cleanup)
+        self.root = Path(directory.name)
+        os.chmod(self.root, 0o700)
+        self.size = cache._CHUNK * 3 + 12345
+        self.database = bytes(range(256)) * (self.size // 256) + bytes(self.size % 256)
+
+        original = tools_with_trivy
+
+        def tools_with_a_large_database(name, *, downloaded=PUBLISHED):
+            tools = original(name, downloaded=downloaded)
+            (tools / 'cache/db/trivy.db').write_bytes(self.database)
+            return tools
+
+        with mock.patch.object(sys.modules[__name__], 'tools_with_trivy', tools_with_a_large_database):
+            self.producer = Producer(self.root)
+        self.run_database, self.run_tools = self.root / 'run-store', self.root / 'run-tools'
+        self.run_database.mkdir(mode=0o700)
+        self.run_tools.mkdir(mode=0o700)
+
+    def test_the_bundle_bound_covers_the_trivy_database_and_a_large_member_round_trips(self):
+        import stat
+        self.assertGreater(cache.MAX_TOTAL_BYTES, 2_000_818_176)
+        self.assertEqual(self.producer.manifest['trivy_db']['size'], self.size)
+        self.assertEqual(self.producer.body['trivy/cache/db/trivy.db'], self.database)
+        trusted, record = import_bundle(self.producer.checker, self.run_database, self.run_tools,
+                                        self.producer.directory, now=NOW)
+        self.assertIsInstance(trusted, Trusted)
+        self.assertEqual((record['cache'], record['trivy_db']), ('imported', True))
+        installed = self.run_tools / 'cache/db/trivy.db'
+        self.assertEqual(installed.read_bytes(), self.database)
+        # One inode after the scratch is gone, with the mode of an ordinary download.
+        opened = os.stat(installed)
+        self.assertEqual((opened.st_nlink, stat.S_IMODE(opened.st_mode)), (1, 0o644))
+
+    def test_a_member_longer_than_its_entry_is_refused_and_installs_nothing(self):
+        with open(self.producer.directory / 'trivy/cache/db/trivy.db', 'ab') as stream:
+            stream.write(b'x')
+        trusted, record = import_bundle(self.producer.checker, self.run_database, self.run_tools,
+                                        self.producer.directory, now=NOW)
+        self.assertIsNone(trusted)
+        self.assertEqual((record['cache'], record['reason']),
+                         ('untrusted', 'bundle file is not the listed regular file'))
+        self.assertFalse((self.run_tools / 'cache/db/trivy.db').exists())
+
+    def test_a_store_file_over_the_bound_is_not_published(self):
+        bound = 1024 * 1024
+        (self.producer.tools / 'cache/db/trivy.db').write_bytes(b'x' * (bound + 1))
+        other = self.root / 'other-bundle'
+        with mock.patch.object(cache, 'MAX_TOTAL_BYTES', bound):
+            manifest = build_bundle(self.producer.store, self.producer.tools, self.producer.checker, other,
+                                    job=JOB, now=PUBLISHED)
+        self.assertIsNone(manifest['trivy_db'])
+        self.assertNotIn('trivy/cache/db/trivy.db', [row['path'] for row in manifest['files']])

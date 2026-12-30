@@ -38,7 +38,7 @@ LAYER_MEDIA = frozenset({TAR, GZIP, DOCKER_GZIP})
 OPAQUE_ATTESTATION = 'application/vnd.in-toto+json'
 LIMITS = {'max_images': 512, 'max_compressed_bytes': 512 * 1024 * 1024,
           'max_unpacked_bytes': 512 * 1024 * 1024, 'max_storage_bytes': 512 * 1024 * 1024,
-          'max_manifest_bytes': 16 * 1024 * 1024, 'max_layers': 10000, 'deadline_seconds': 900}
+          'max_manifest_bytes': 16 * 1024 * 1024, 'max_layers': 10000, 'deadline_seconds': 1500}
 _MAX_TAR_ENTRIES = 100000
 _MEASUREMENT_CEILING = 1_000_000
 # The worker fault line is nested into the fault line of the supervisor; both share

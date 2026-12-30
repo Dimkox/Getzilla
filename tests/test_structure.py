@@ -1134,6 +1134,17 @@ class StructureTests(unittest.TestCase):
         self.assertEqual(mac_trigger["pull_request"]["branches-ignore"], [branch])
         self.assertEqual(mac_trigger["push"]["branches"], ["main"])
 
+    def test_security_pipeline_deadline_ends_before_the_step_timeout(self) -> None:
+        import yaml
+        from getzilla.security_oci import LIMITS
+
+        gate = yaml.safe_load((ROOT / ".github/workflows/getzilla.yml").read_text(encoding="utf-8"))
+        steps = gate["jobs"]["security-expanded"]["steps"]
+        main = next(step for step in steps if step.get("name") == "Run all expanded checks with trusted tools and fresh security data")
+        # A step that ends at its own timeout leaves no evidence of the cause. The deadline of the owned
+        # pipeline must end first and leave the job three minutes for its setup and its evidence.
+        self.assertLessEqual(LIMITS["deadline_seconds"], main["timeout-minutes"] * 60 - 180)
+
     def test_pr_workflow_gates_quickly_and_the_windows_full_suite_runs_nightly(self) -> None:
         # The informational module-by-module Windows suite took ~36 of the ~37 minutes every PR
         # waited for the required `windows` check, while gating nothing (#51). It runs on a
