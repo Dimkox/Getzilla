@@ -100,9 +100,29 @@ class ProducerTests(unittest.TestCase):
                     self.assertEqual(state._TRANSITIONS.get(), ())
                     self.assertFalse(kwargs.get('blocking', True))
                 return real_lock(descriptor, *args, **kwargs)
-            with patch('getzilla.fsx.lock_file', side_effect=checked):
+            # The lock discipline is under test, not the fifty-millisecond budget of a best-effort delivery.
+            with patch.object(sprint_lifecycle, 'DELIVERY_SECONDS', 1.0), patch('getzilla.fsx.lock_file', side_effect=checked):
                 self.assertTrue(sprint_lifecycle.deliver(root, current['route_id']))
             self.assertEqual(journal_calls, [True])
+
+    def test_delivery_refuses_after_its_deadline_without_journal_lock(self):
+        from getzilla import fsx
+        with project_copy(git=True, minimal_runtime=True) as root:
+            route = self.route(root)
+            current = self.select(root, route, flush=False)
+            journal = (root / '.getzilla/runtime/metrics.jsonl').stat()
+            real_lock = fsx.lock_file
+            journal_calls = []
+            def checked(descriptor, *args, **kwargs):
+                info = os.fstat(descriptor)
+                if (info.st_dev, info.st_ino) == (journal.st_dev, journal.st_ino):
+                    journal_calls.append(True)
+                return real_lock(descriptor, *args, **kwargs)
+            # A spent budget refuses before the journal is read or locked, and nothing is delivered.
+            with patch.object(sprint_lifecycle, 'DELIVERY_SECONDS', -1.0), patch('getzilla.fsx.lock_file', side_effect=checked):
+                self.assertFalse(sprint_lifecycle.deliver(root, current['route_id']))
+            self.assertEqual(journal_calls, [])
+            self.assertEqual(state.canonical_route(root, current['route_id'])['observation_publication']['delivery'], {})
 
     def test_native_selection_replay_reuses_exact_committed_event(self):
         with project_copy(git=True, minimal_runtime=True) as root:
