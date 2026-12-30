@@ -1,9 +1,8 @@
-"""Restore and publish the trusted security snapshots of the base branch (GZDEV-422).
+"""Collect the trusted security snapshots of the base branch for the cache action (GZDEV-422).
 
-restore: the newest bundle of the base scope into a new directory, or a plain miss.
-publish: the valid snapshots of a refreshed store as one cache entry; only a push run of the
-pinned branch publishes. Each command prints one closed JSON line. The token of the cache
-service is read from the environment of the job and never appears in an output.
+build: the valid snapshots of a refreshed store as one bundle directory. The save step of the
+workflow uploads the directory; only a push run of the pinned branch builds. The command prints
+one closed JSON line and never a verdict of the run: the step that calls it only warns.
 """
 from __future__ import annotations
 
@@ -11,8 +10,8 @@ import argparse
 import json
 import os
 import pathlib
+import shutil
 import sys
-import tempfile
 from collections.abc import Mapping
 
 sys.dont_write_bytecode = True
@@ -21,7 +20,7 @@ ROOT = pathlib.Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / '.getzilla'))
 
 from getzilla.security_data import SecurityDataError  # noqa: E402
-from getzilla.security_snapshot_cache import CacheService, publish, restore  # noqa: E402
+from getzilla.security_snapshot_cache import RUN_IDENTITY, build_bundle, release_bundle  # noqa: E402
 
 
 def job_identity(environ: Mapping[str, str]) -> dict:
@@ -37,36 +36,30 @@ def emit(record: dict) -> int:
 
 
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(description='Restore or publish the trusted security snapshots of the base branch.')
-    parser.add_argument('command', choices=('restore', 'publish'))
+    parser = argparse.ArgumentParser(description='Collect the trusted security snapshots of the base branch.')
+    parser.add_argument('command', choices=('build',))
     parser.add_argument('--root', type=pathlib.Path, default=ROOT,
                         help='the checkout of the trusted checker (default: the checkout of this script)')
-    parser.add_argument('--out', type=pathlib.Path, help='restore: the new directory of the bundle')
-    parser.add_argument('--run-id', help='restore: the id of this run (default: GITHUB_RUN_ID)')
-    parser.add_argument('--database', type=pathlib.Path, help='publish: the refreshed snapshot store')
-    parser.add_argument('--tools', type=pathlib.Path, help='publish: the tools directory of the refreshed run')
-    parser.add_argument('--scratch', type=pathlib.Path, help='publish: a private directory for the bundle')
+    parser.add_argument('--database', type=pathlib.Path, required=True, help='the refreshed snapshot store')
+    parser.add_argument('--tools', type=pathlib.Path, required=True, help='the tools directory of the refreshed run')
+    parser.add_argument('--out', type=pathlib.Path, required=True, help='the new directory of the bundle')
+    parser.add_argument('--uid', type=int, required=True, help='the user of the job: the save step reads the bundle as this user')
+    parser.add_argument('--gid', type=int, required=True, help='the group of the job')
     args = parser.parse_args(argv)
-    service = CacheService.from_environment()
-    if args.command == 'restore':
-        if args.out is None:
-            parser.error('--out is required')
-        try:
-            record = restore(service, args.run_id or os.environ.get('GITHUB_RUN_ID'), args.out)
-        except SecurityDataError as exc:
-            record = {'kind': 'trusted-snapshot-cache-restore', 'status': 'pass', 'cache': 'absent', 'reason': str(exc)[:160]}
-        return emit(record)
-    if args.database is None or args.tools is None or args.scratch is None:
-        parser.error('--database, --tools and --scratch are required')
-    if service is None:
-        return emit({'kind': 'trusted-snapshot-cache-publish', 'status': 'pass', 'cache': 'unconfigured'})
-    args.scratch.mkdir(mode=0o700, parents=True, exist_ok=True)
+    args.out = args.out.absolute()
+    existed = args.out.exists()
     try:
-        with tempfile.TemporaryDirectory(prefix='security-snapshot-', dir=args.scratch) as scratch:
-            record = publish(service, args.database, args.tools, args.root, scratch, job=job_identity(os.environ))
-    except SecurityDataError as exc:
-        record = {'kind': 'trusted-snapshot-cache-publish', 'status': 'fail', 'reason': str(exc)[:160]}
-    return emit(record)
+        manifest = build_bundle(args.database, args.tools, args.root, args.out, job=job_identity(os.environ))
+        size = release_bundle(args.out, args.uid, args.gid)
+    except (SecurityDataError, OSError) as exc:
+        # The save step runs only after a complete record, so nothing half-made stays behind.
+        if not existed:
+            shutil.rmtree(args.out, ignore_errors=True)
+        return emit({'kind': 'trusted-snapshot-cache-build', 'status': 'fail',
+                     'reason': (str(exc) or type(exc).__name__)[:160]})
+    return emit({'kind': 'trusted-snapshot-cache-build', 'status': 'pass', 'cache': 'built', 'bytes': size,
+                 'sources': sorted(manifest['snapshots']), 'trivy_db': manifest['trivy_db'] is not None,
+                 **{name: manifest[name] for name in RUN_IDENTITY}})
 
 
 if __name__ == '__main__':

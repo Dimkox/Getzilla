@@ -297,7 +297,7 @@ def prepare_inputs(root: Path, database: Path, artifacts: Path, tools: Path, *, 
                         deadline=action_deadline, network_selection=profile.get('image_network_selection'), trusted=trusted))
                 if image_artifacts is not None:
                     with _preparation_step('image-database'):
-                        acquisitions.extend(refresh_image_database(tools, now=now))
+                        acquisitions.extend(refresh_image_database(tools, now=now, trusted=trusted))
         elif families is not None:
             raise SecurityDataError('family publication requires explicit refresh selection')
         with _preparation_step('obligations'):

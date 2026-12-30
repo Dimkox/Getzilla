@@ -7,13 +7,11 @@ import hashlib
 import io
 import json
 import os
+import re
 import shutil
 import sys
-import tarfile
 import tempfile
 import unittest
-import urllib.error
-import urllib.parse
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from unittest import mock
@@ -22,8 +20,8 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / '.getzilla'))
 from getzilla import security_snapshot_cache as cache
 from getzilla.security_acquisition import FetchResult, refresh_feeds
 from getzilla.security_data import SOURCE_URLS, SecurityDataError, read_snapshot
-from getzilla.security_snapshot_cache import (SnapshotCacheError, Trusted, build_archive, build_bundle, extract_archive,
-                                              import_bundle, publish, restore, verify_manifest)
+from getzilla.security_snapshot_cache import (SnapshotCacheError, Trusted, build_bundle, import_bundle, release_bundle,
+                                              verify_manifest)
 from getzilla.security_tools import refresh_image_database
 from tests.test_security_data import archive, record
 from tests.test_security_intelligence import epss_payload, kev_payload
@@ -37,9 +35,6 @@ PIN = {'schema_version': 1, 'publisher_id': cache.PUBLISHER_ID, 'repository': 'D
        'workflow': WORKFLOW, 'producer': PRODUCER}
 JOB = {'event': 'push', 'ref': 'refs/heads/' + BRANCH, 'run_id': '12345678901', 'run_attempt': '1',
       'head_sha': 'a' * 40, 'checker_commit': 'a' * 40}
-ENV = {'ACTIONS_CACHE_URL': 'https://example.cache.github.com/', 'ACTIONS_RUNTIME_TOKEN': 'fixture-token'}
-
-
 def fetch_feeds(url):
     payload = kev_payload() if url == SOURCE_URLS['kev'] else epss_payload()
     return FetchResult(payload, url, url, 200)
@@ -213,6 +208,9 @@ class BundleAgeTests(unittest.TestCase):
             self.assertEqual([(row['source_id'], row['status'], row.get('reused')) for row in reports],
                              [('osv:PyPI', 'pass', 'kept-after-failed-refresh'), ('kev', 'pass', 'kept-after-failed-refresh'),
                               ('epss', 'pass', 'kept-after-failed-refresh')])
+            kept = refresh_feeds(database, [], fetch=outage, now=later, trusted=trusted)
+            self.assertEqual([(row['status'], row.get('reused'), 'refresh_error' in row) for row in kept],
+                             [('pass', 'kept-after-failed-refresh', True)] * 2)
             self.assertEqual([row['status'] for row in refresh_feeds(database, [], fetch=outage, now=later)], ['fail', 'fail'])
             with mock.patch('getzilla.security_tools.pinned_tool', return_value=tools / 'absent-trivy'), \
                     mock.patch('getzilla.security_tools._process', return_value=mock.Mock(returncode=1)):
@@ -310,182 +308,6 @@ class ProducerTests(unittest.TestCase):
                              now=PUBLISHED + timedelta(hours=73))
 
 
-class ArchiveTests(unittest.TestCase):
-    def test_archive_round_trip_and_refusal_of_unsafe_members(self):
-        with tempfile.TemporaryDirectory() as name:
-            root = Path(name)
-            producer = Producer(root)
-            data = build_archive(producer.directory)
-            out = root / 'restored'
-            manifest = extract_archive(data, out)
-            self.assertEqual(manifest, producer.manifest)
-            for row in manifest['files']:
-                self.assertEqual((out / row['path']).read_bytes(), producer.body[row['path']])
-
-            def craft(member, content=b''):
-                buffer = io.BytesIO()
-                with tarfile.open(fileobj=buffer, mode='w:gz') as archive_file:
-                    member.size = len(content)
-                    archive_file.addfile(member, io.BytesIO(content) if member.isfile() else None)
-                return buffer.getvalue()
-
-            good = tarfile.TarInfo(cache.MANIFEST_NAME)
-            good.type = tarfile.REGTYPE
-            for bad in ('../x', '/etc/passwd', 'C:/x', 'a/./b'):
-                with self.subTest(path=bad), self.assertRaises(SnapshotCacheError):
-                    extract_archive(craft(_member(bad, tarfile.REGTYPE), b'{}'), root / ('unsafe-' + str(abs(hash(bad)))))
-            for kind in (tarfile.SYMTYPE, tarfile.LNKTYPE, tarfile.FIFOTYPE, tarfile.CHRTYPE):
-                with self.subTest(type=kind), self.assertRaises(SnapshotCacheError):
-                    extract_archive(craft(_member('data/x', kind)), root / ('kind-' + str(kind)))
-            with self.assertRaises(SnapshotCacheError):
-                extract_archive(craft(_member('a', tarfile.REGTYPE), b'a') + b'x', root / 'garbage')
-            with mock.patch.object(cache, 'MAX_TOTAL_BYTES', 3), self.assertRaises(SnapshotCacheError):
-                extract_archive(craft(_member('a', tarfile.REGTYPE), b'abcd'), root / 'big')
-
-
-def _member(name, kind):
-    member = tarfile.TarInfo(name)
-    member.type = kind
-    return member
-
-
-class Response(io.BytesIO):
-    def __init__(self, status, body=b''):
-        super().__init__(body)
-        self.status = status
-
-
-class FakeService:
-    """The cache service as the toolkit protocol describes it: entries by (key, version)."""
-
-    def __init__(self):
-        self.entries, self.staging, self.requests = {}, {}, []
-
-    def __call__(self, request, timeout=None):
-        url = urllib.parse.urlparse(request.full_url)
-        query = urllib.parse.parse_qs(url.query)
-        body = request.data or b''
-        self.requests.append((request.get_method(), url.path, query, dict(request.header_items()), body))
-        if request.get_method() == 'GET' and url.netloc == 'blob.example':
-            key = url.path.strip('/').removeprefix(cache.CACHE_KEY_PREFIX)
-            return Response(200, self.entries[cache.CACHE_KEY_PREFIX + key][1])
-        if not url.path.startswith('/_apis/artifactcache/'):
-            return Response(404)
-        resource = url.path.removeprefix('/_apis/artifactcache/')
-        if request.get_method() == 'GET' and resource == 'cache':
-            for key in query['keys'][0].split(','):
-                if key.startswith(cache.CACHE_KEY_PREFIX):
-                    for candidate, (version, data) in reversed(list(self.entries.items())):
-                        if candidate.startswith(key) and version == query['version'][0]:
-                            return Response(200, json.dumps({'cacheKey': candidate, 'cacheVersion': version,
-                                                             'archiveLocation': 'https://blob.example/' + candidate}).encode())
-            return Response(204)
-        if request.get_method() == 'POST' and resource == 'caches':
-            document = json.loads(body)
-            if any(key == document['key'] and version == document['version'] for key, (version, _) in self.entries.items()):
-                return Response(409)
-            identifier = str(len(self.entries) + 1)
-            self.staging[identifier] = [document['key'], document['version'], bytearray()]
-            return Response(201, json.dumps({'cacheId': int(identifier)}).encode())
-        if resource.startswith('caches/'):
-            identifier = resource.split('/')[1]
-            if request.get_method() == 'PATCH':
-                start = int(request.get_header('Content-range').split(' ')[1].split('-')[0])
-                buffer = self.staging[identifier][2]
-                assert start == len(buffer), 'a chunk arrived out of order'
-                buffer.extend(body)
-                return Response(204)
-            if request.get_method() == 'POST':
-                key, version, buffer = self.staging.pop(identifier)
-                assert json.loads(body)['size'] == len(buffer), 'the committed size differs from the uploaded bytes'
-                self.entries[key] = (version, bytes(buffer))
-                return Response(201)
-
-
-class TransportTests(unittest.TestCase):
-    def setUp(self):
-        directory = tempfile.TemporaryDirectory(prefix='snapshot-transport-')
-        self.addCleanup(directory.cleanup)
-        self.root = Path(directory.name)
-        os.chmod(self.root, 0o700)
-        self.producer = Producer(self.root)
-        self.fake = FakeService()
-        self.service = cache.CacheService(ENV['ACTIONS_CACHE_URL'], ENV['ACTIONS_RUNTIME_TOKEN'], opener=self.fake)
-
-    def test_restore_miss_hit_and_defect(self):
-        out = self.root / 'restored'
-        record = restore(self.service, JOB['run_id'], out)
-        self.assertEqual((record['cache'], out.exists()), ('absent', False))
-        method, path, query, headers, _ = self.fake.requests[-1]
-        self.assertEqual((method, path, query['keys'], query['version']),
-                         ('GET', '/_apis/artifactcache/cache', [cache.CACHE_KEY_PREFIX + JOB['run_id'] + ',' + cache.CACHE_KEY_PREFIX],
-                          [cache.CACHE_VERSION]))
-        self.assertEqual(headers['Authorization'], 'Bearer fixture-token')
-        self.assertEqual(restore(None, JOB['run_id'], out)['cache'], 'unconfigured')
-        self.assertEqual(restore(self.service, None, out)['cache'], 'untrusted')
-        publish(self.service, self.producer.store, self.producer.tools, self.producer.checker, self.root / 'scratch', job=JOB, now=NOW)
-        record = restore(self.service, '999', out)
-        self.assertEqual(record['cache'], 'restored')
-        self.assertEqual(record['run_id'], JOB['run_id'])
-        restored_manifest = read_bundle(out)
-        self.assertEqual(restored_manifest['created_at_utc'], NOW.isoformat())
-        self.assertEqual({name: value for name, value in restored_manifest.items() if name != 'created_at_utc'},
-                         {name: value for name, value in self.producer.manifest.items() if name != 'created_at_utc'})
-        # The directory exists: nothing is overwritten, and the existing bundle stays as it was.
-        self.assertEqual(restore(self.service, '999', out)['cache'], 'untrusted')
-        self.assertEqual(read_bundle(out)['run_id'], JOB['run_id'])
-        key = cache.CACHE_KEY_PREFIX + JOB['run_id']
-        self.fake.entries[key] = (cache.CACHE_VERSION, self.fake.entries[key][1][:-4] + b'oops')
-        out2 = self.root / 'restored-2'
-        self.assertEqual(restore(self.service, '999', out2)['cache'], 'untrusted')
-        self.assertFalse(out2.exists())
-        self.fake.entries[key] = (cache.CACHE_VERSION, b'')
-        self.assertEqual(restore(self.service, '999', self.root / 'restored-3')['cache'], 'untrusted')
-
-    def test_an_unreachable_or_refusing_service_is_a_plain_miss(self):
-        def refuse(request, timeout=None):
-            raise urllib.error.URLError('unreachable')
-        service = cache.CacheService(ENV['ACTIONS_CACHE_URL'], ENV['ACTIONS_RUNTIME_TOKEN'], opener=refuse)
-        self.assertEqual(restore(service, '1', self.root / 'a')['cache'], 'untrusted')
-        with self.assertRaises(SnapshotCacheError):
-            publish(service, self.producer.store, self.producer.tools, self.producer.checker, self.root / 'scratch', job=JOB, now=NOW)
-        service = cache.CacheService(ENV['ACTIONS_CACHE_URL'], ENV['ACTIONS_RUNTIME_TOKEN'], opener=lambda *a, **k: Response(503))
-        record = restore(service, '1', self.root / 'b')
-        self.assertEqual((record['cache'], record['reason']), ('untrusted', 'the cache service answered 503 to the lookup'))
-        self.assertIsNone(cache.CacheService.from_environment({}))
-        self.assertIsNone(cache.CacheService.from_environment({**ENV, 'ACTIONS_CACHE_URL': 'http://plain.example/'}))
-
-    def test_publish_uploads_bounded_chunks_and_the_first_entry_stays(self):
-        with mock.patch.object(cache, 'UPLOAD_CHUNK_BYTES', 1024 * 1024):
-            record = publish(self.service, self.producer.store, self.producer.tools, self.producer.checker, self.root / 'scratch',
-                             job=JOB, now=NOW)
-        data = self.fake.entries[record['key']][1]
-        self.assertEqual((record['archive_bytes'], record['archive_sha256']), (len(data), hashlib.sha256(data).hexdigest()))
-        restored = self.root / 'back'
-        self.assertEqual(extract_archive(data, restored)['created_at_utc'], NOW.isoformat())
-        self.assertEqual((restored / 'trivy/cache/db/trivy.db').read_bytes(), b'sqlite-fixture-trivy-db')
-        self.assertEqual(build_archive(self.root / 'scratch/bundle'), data)
-        self.assertEqual((record['status'], record['cache'], record['archive_bytes'], record['sources'], record['trivy_db']),
-                         ('pass', 'saved', len(data), ['epss', 'kev', 'osv:PyPI'], True))
-        self.assertEqual(self.fake.entries[cache.CACHE_KEY_PREFIX + JOB['run_id']], (cache.CACHE_VERSION, data))
-        patches = [row for row in self.fake.requests if row[0] == 'PATCH']
-        self.assertEqual([row[4] for row in patches][0][:1024 * 1024], data[:1024 * 1024])
-        self.assertEqual(b''.join(row[4] for row in patches), data)
-        for start, row in zip(range(0, len(data), 1024 * 1024), patches):
-            self.assertEqual(row[3]['Content-range'], f'bytes {start}-{start + len(row[4]) - 1}/*')
-        again = publish(self.service, self.producer.store, self.producer.tools, self.producer.checker, self.root / 'scratch2',
-                        job=JOB, now=NOW)
-        self.assertEqual(again['cache'], 'kept')
-        self.assertEqual(len(self.fake.entries), 1)
-        with self.assertRaises(SnapshotCacheError):
-            publish(self.service, self.producer.store, self.producer.tools, self.producer.checker, self.root / 'scratch3',
-                    job={**JOB, 'event': 'pull_request'}, now=NOW)
-
-
-def read_bundle(directory):
-    return cache.read_bundle(directory)
-
-
 class WiringTests(unittest.TestCase):
     """The checker accepts a cache only inside the run that refreshes or produces, and names the service honestly."""
 
@@ -496,28 +318,268 @@ class WiringTests(unittest.TestCase):
                       ['--refresh', '--snapshot-cache', 'cache']):
             with self.subTest(extra=extra), contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
                 security_cli.main(base + extra)
+    def refusing(self):
+        def fetch(url):
+            self.fail('a warm run downloaded ' + url)
+        return fetch
 
-    def test_the_script_reports_a_missing_cache_service_and_never_a_verdict(self):
+    def test_the_workflow_pins_the_cache_actions_and_agrees_with_the_checker(self):
+        import yaml
+        document = yaml.safe_load((Path(__file__).resolve().parents[1] / '.github/workflows/getzilla.yml').read_text(encoding='utf-8'))
+        steps = {step['name']: step for step in document['jobs']['security-expanded']['steps']}
+        restore = steps['Restore the trusted security snapshots of the base branch']
+        save = steps['Publish the refreshed snapshots for the pull requests of this base']
+        pin = re.compile(r'actions/cache/(restore|save)@([0-9a-f]{40})')
+        self.assertEqual(pin.fullmatch(restore['uses']).group(2), pin.fullmatch(save['uses']).group(2))
+        key = cache.CACHE_KEY_PREFIX + '${{ github.run_id }}'
+        self.assertEqual(restore['with'], {'key': key, 'restore-keys': cache.CACHE_KEY_PREFIX,
+                                           'path': '${{ runner.temp }}/security-snapshot-cache'})
+        self.assertEqual(save['with'], {'key': key, 'path': '${{ runner.temp }}/security-snapshot-bundle'})
+        # The producer never restores: the base branch keeps its own refresh from the sources.
+        self.assertIn("github.event_name != 'push'", restore['if'])
+        # The cache action reports a failed save as a warning; no step of the gate is ignored.
+        self.assertNotIn('continue-on-error', save)
+        build = steps['Collect the refreshed snapshots for the pull requests of this base']['run']
+        self.assertIn('getzilla_security_snapshots.py build --database "$RUNNER_TEMP/security-data" --tools "$RUNNER_TEMP/security-tools"'
+                      ' --out "$RUNNER_TEMP/security-snapshot-bundle"', build)
+        self.assertIn('--uid "$(id -u)" --gid "$(id -g)"', build)
+        main = steps['Run all expanded checks with trusted tools and fresh security data']['run']
+        self.assertIn('--snapshot-cache "$RUNNER_TEMP/security-snapshot-cache"', main)
+        self.assertIn('test -f trusted-checker/.getzilla/getzilla/security_snapshot_cache.py',
+                      steps['Select a checker that reads trusted snapshots']['run'])
+
+    def test_the_script_builds_only_from_a_push_run_of_the_pinned_branch_and_never_gives_a_verdict(self):
         scripts = Path(__file__).resolve().parents[1] / 'scripts'
         sys.path.insert(0, str(scripts))
         try:
             import getzilla_security_snapshots as tool
         finally:
             sys.path.pop(0)
-        with tempfile.TemporaryDirectory() as name, contextlib.redirect_stdout(io.StringIO()) as out, \
-                mock.patch.dict(os.environ, {'GITHUB_RUN_ID': '7'}, clear=True):
+        push = {'GITHUB_EVENT_NAME': 'push', 'GITHUB_REF': 'refs/heads/' + BRANCH, 'GITHUB_RUN_ID': JOB['run_id'],
+                'GITHUB_RUN_ATTEMPT': JOB['run_attempt'], 'GITHUB_SHA': JOB['head_sha'],
+                'GETZILLA_CHECKER_SHA': JOB['checker_commit']}
+        # The store of the fixture was refreshed at a fixed time; the builder reads that clock, not the wall clock.
+        real_clock = cache._clock
+        clock = mock.patch.object(cache, '_clock', lambda value=None: NOW if value is None else real_clock(value))
+        with clock, tempfile.TemporaryDirectory() as name, contextlib.redirect_stdout(io.StringIO()) as out:
             root = Path(name)
-            self.assertEqual(tool.main(['restore', '--out', str(root / 'bundle')]), 0)
-            self.assertEqual(json.loads(out.getvalue())['cache'], 'unconfigured')
-            self.assertFalse((root / 'bundle').exists())
-            (root / 'scratch').mkdir()
-            self.assertEqual(tool.main(['publish', '--database', str(root / 'db'), '--tools', str(root / 'tools'),
-                                        '--scratch', str(root / 'scratch')]), 0)
-            self.assertEqual(json.loads(out.getvalue().splitlines()[-1])['cache'], 'unconfigured')
+            os.chmod(root, 0o700)
+            producer = Producer(root)
+            bundle = root / 'handover'
+            command = ['build', '--database', str(producer.store), '--tools', str(producer.tools), '--out', str(bundle),
+                       '--uid', str(os.getuid()), '--gid', str(os.getgid())]
+            foreign = ['build', '--database', str(producer.store), '--tools', str(producer.tools), '--out', str(root / 'foreign'),
+                       '--uid', str(os.getuid()), '--gid', str(os.getgid())]
+            with mock.patch.dict(os.environ, {**push, 'GITHUB_EVENT_NAME': 'pull_request'}, clear=True):
+                self.assertEqual(tool.main(foreign), 1)
+            self.assertEqual((json.loads(out.getvalue())['status'], (root / 'foreign').exists()), ('fail', False))
+            with mock.patch.dict(os.environ, push, clear=True):
+                self.assertEqual(tool.main(command), 0)
+            built = json.loads(out.getvalue().splitlines()[-1])
+            self.assertEqual((built['kind'], built['status'], built['cache'], built['sources'], built['run_id'], built['trivy_db']),
+                             ('trusted-snapshot-cache-build', 'pass', 'built', ['epss', 'kev', 'osv:PyPI'], JOB['run_id'], True))
+            self.assertEqual(built['bytes'], sum(path.stat().st_size for path in bundle.rglob('*') if path.is_file()))
+            # The same command twice refuses the existing bundle and leaves it as it was.
+            with mock.patch.dict(os.environ, push, clear=True):
+                self.assertEqual(tool.main(command), 1)
+            self.assertEqual(cache.read_bundle(bundle)['run_id'], JOB['run_id'])
+            # A bundle that cannot be handed over to its user leaves nothing behind.
+            wrong = list(foreign)
+            wrong[wrong.index('--uid') + 1] = '0'
+            with mock.patch.dict(os.environ, push, clear=True):
+                self.assertEqual(tool.main(wrong), 1)
+            self.assertFalse((root / 'foreign').exists())
             self.assertEqual(tool.job_identity({'GITHUB_EVENT_NAME': 'push', 'GITHUB_REF': 'refs/heads/x', 'GITHUB_RUN_ID': '1',
                                                 'GITHUB_RUN_ATTEMPT': '2', 'GITHUB_SHA': 'a' * 40, 'GETZILLA_CHECKER_SHA': 'b' * 40}),
                              {'event': 'push', 'ref': 'refs/heads/x', 'run_id': '1', 'run_attempt': '2',
                               'head_sha': 'a' * 40, 'checker_commit': 'b' * 40})
+
+    def prepared(self, producer, root, *, inventory, profile, members, stop_at):
+        """Run prepare_inputs over a real store with a verified bundle; the patched members record the proof they received."""
+        from getzilla import security_cli as cli
+        database, tools = root / 'run-db', root / 'run-tools'
+        database.mkdir(mode=0o700)
+        tools.mkdir(mode=0o700)
+        source = root / 'source'
+        source.mkdir()
+        seen, stages = [], []
+        real_step, real_import, real_feeds = cli._preparation_step, cache.import_bundle, cli.refresh_feeds
+
+        def importing(*args, **options):
+            result = real_import(*args, **options)
+            seen.append(('import', result[1]['cache'], result[1]['sources']))
+            return result
+
+        def feeds(*args, **options):
+            seen.append(('feeds', options.get('trusted') is not None))
+            return real_feeds(*args, **{**options, 'fetch': self.refusing()})
+
+        def recording(name):
+            return lambda *args, **options: (seen.append((name, options.get('trusted') is not None)), [])[1]
+
+        with contextlib.ExitStack() as ports:
+            for member, value in (('read_image_selection', None), ('collect_inventory', inventory), ('_policy_digest', 'b' * 64),
+                                  ('source_binding', dict(owned='source')), ('validate_input_profile', {}), ('provision_tools', []),
+                                  ('acquire_pypi', {'gaps': []})):
+                ports.enter_context(mock.patch.object(cli, member, return_value=value))
+            ports.enter_context(mock.patch.object(cli, 'refresh_feeds', side_effect=feeds))
+            ports.enter_context(mock.patch.object(cache, 'import_bundle', side_effect=importing))
+            for member in members:
+                ports.enter_context(mock.patch.object(cli, member, side_effect=recording(member)))
+            ports.enter_context(mock.patch.object(cli, stop_at, side_effect=Stop()))
+            ports.enter_context(mock.patch.object(cli, '_preparation_step',
+                                                  side_effect=lambda stage: (stages.append(stage), real_step(stage))[1]))
+            with self.assertRaises(Stop):
+                cli.prepare_inputs(source, database, root / 'artifacts', tools, profile=profile, refresh=True, provision=True, now=NOW,
+                                   image_artifacts=root / 'catalog.json' if 'image_profile' in profile else None,
+                                   snapshot_cache=producer.directory)
+        return seen, stages
+
+    def test_prepare_inputs_imports_the_bundle_and_passes_the_proof_to_the_feeds(self):
+        with tempfile.TemporaryDirectory() as name:
+            root = Path(name)
+            os.chmod(root, 0o700)
+            producer = Producer(root)
+            inventory = dict(dependencies=[dict(ecosystem='PyPI')], tools=[], images=[], digest='a' * 64)
+            seen, stages = self.prepared(producer, root, inventory=inventory, profile={}, members=(), stop_at='acquire_pypi')
+        self.assertEqual(stages, ['setup', 'source-binding', 'profile-validation', 'tool-provision', 'snapshot-cache', 'feeds',
+                                 'package-artifacts'])
+        self.assertEqual(seen, [('import', 'imported', ['epss', 'kev', 'osv:PyPI']), ('feeds', True)])
+
+    def test_both_trivy_refreshes_of_a_run_receive_the_imported_database(self):
+        with tempfile.TemporaryDirectory() as name:
+            root = Path(name)
+            os.chmod(root, 0o700)
+            producer = Producer(root)
+            (root / 'catalog.json').write_bytes(b'{}')
+            inventory = dict(dependencies=[dict(ecosystem='PyPI')], tools=[],
+                             images=[dict(reference='ghcr.io/owned/image', platform='linux/amd64')], digest='a' * 64)
+            seen, stages = self.prepared(producer, root, inventory=inventory, profile={'image_profile': {}},
+                                         members=('refresh_images', 'refresh_image_database'), stop_at='security_obligations')
+        self.assertEqual(stages[5:8], ['feeds', 'package-artifacts', 'image-artifacts'])
+        self.assertEqual(seen, [('import', 'imported', ['epss', 'kev', 'osv:PyPI']), ('feeds', True),
+                                ('refresh_images', True), ('refresh_image_database', True)])
+
+
+class Stop(Exception):
+    """Ends prepare_inputs after the stages under test."""
+
+
+class ReuseWindowTests(unittest.TestCase):
+    """The reuse window and the unchanged-store proof are conditions of every reuse."""
+
+    def setUp(self):
+        directory = tempfile.TemporaryDirectory(prefix='snapshot-window-')
+        self.addCleanup(directory.cleanup)
+        self.root = Path(directory.name)
+        os.chmod(self.root, 0o700)
+        self.producer = Producer(self.root)
+        self.database, self.tools = self.root / 'store', self.root / 'tools-run'
+        self.database.mkdir(mode=0o700)
+        self.tools.mkdir(mode=0o700)
+
+    def downloads(self, calls):
+        return lambda url: (calls.append(url), (osv if url == SOURCE_URLS['osv:PyPI'] else fetch_feeds)(url))[1]
+
+    def refusing(self):
+        def fetch(url):
+            self.fail('a warm run downloaded ' + url)
+        return fetch
+
+    def failing_trivy(self):
+        return (mock.patch('getzilla.security_tools.pinned_tool', return_value=self.tools / 'absent-trivy'),
+                mock.patch('getzilla.security_tools._process', return_value=mock.Mock(returncode=1)))
+
+    def test_an_imported_snapshot_outside_the_reuse_window_is_downloaded_again(self):
+        later = PUBLISHED + timedelta(hours=30)
+        # The bundle is fresh; its snapshots are 30 hours old: outside the window and still valid.
+        self.producer.manifest.update(created_at_utc=later.isoformat())
+        self.producer.write()
+        trusted, _ = import_bundle(self.producer.checker, self.database, self.tools, self.producer.directory, now=later)
+        calls = []
+        reports = refresh_feeds(self.database, ['PyPI'], fetch=self.downloads(calls), now=later, trusted=trusted)
+        self.assertEqual(sorted(calls), sorted(SOURCE_URLS[name] for name in ('osv:PyPI', 'kev', 'epss')))
+        self.assertEqual([(row['status'], row.get('reused')) for row in reports], [('pass', None)] * 3)
+        for source_id in ('osv:PyPI', 'kev', 'epss'):
+            _, evidence = read_snapshot(self.database, source_id, now=later)
+            self.assertEqual(evidence['acquisition']['last_verified_sync_utc'], later.isoformat())
+        pinned, process = self.failing_trivy()
+        with pinned, process as run:
+            reports = refresh_image_database(self.tools, now=later, trusted=trusted)
+        run.assert_called_once()
+        self.assertEqual([(row['status'], row.get('reused')) for row in reports], [('pass', 'kept-after-failed-refresh')])
+
+    def test_a_store_file_changed_after_the_import_grants_no_reuse(self):
+        trusted, _ = import_bundle(self.producer.checker, self.database, self.tools, self.producer.directory, now=NOW)
+        pointer = self.database / 'feeds/kev/snapshot.json'
+        pointer.write_bytes(pointer.read_bytes() + b' ')
+        (self.tools / 'cache/db/trivy.db').write_bytes(b'rewritten after the import')
+        calls = []
+        reports = refresh_feeds(self.database, ['PyPI'], fetch=self.downloads(calls), now=NOW, trusted=trusted)
+        self.assertEqual(calls, [SOURCE_URLS['kev']])
+        self.assertEqual([(row['source_id'], row['status'], row.get('reused')) for row in reports],
+                         [('osv:PyPI', 'pass', 'trusted-snapshot-cache'), ('kev', 'pass', None),
+                          ('epss', 'pass', 'trusted-snapshot-cache')])
+        pinned, process = self.failing_trivy()
+        with pinned, process as run:
+            reports = refresh_image_database(self.tools, now=NOW, trusted=trusted)
+        run.assert_called_once()
+        self.assertEqual([(row['status'], row.get('reused')) for row in reports], [('fail', None)])
+
+    def test_a_source_the_run_cannot_receive_is_skipped_and_named_in_the_record(self):
+        real = cache.copy_snapshot
+
+        def refusing(source, destination, source_id, **options):
+            if source_id == 'kev':
+                raise SecurityDataError('snapshot fixture refused')
+            return real(source, destination, source_id, **options)
+
+        with mock.patch.object(cache, 'copy_snapshot', side_effect=refusing):
+            trusted, record = import_bundle(self.producer.checker, self.database, self.tools, self.producer.directory, now=NOW)
+        self.assertEqual((record['cache'], record['sources'], record['skipped']),
+                         ('imported', ['epss', 'osv:PyPI'], {'kev': 'snapshot fixture refused'}))
+        self.assertIsNone(trusted.source('kev'))
+        self.assertEqual([row.get('reused') for row in refresh_feeds(self.database, [], fetch=fetch_feeds, now=NOW, trusted=trusted)],
+                         [None, 'trusted-snapshot-cache'])
+
+    def test_a_link_in_place_of_the_restored_directory_is_not_a_bundle(self):
+        target = self.root / 'elsewhere'
+        target.mkdir()
+        (self.root / 'link').symlink_to(target, target_is_directory=True)
+        _, record = import_bundle(self.producer.checker, self.database, self.tools, self.root / 'link', now=NOW)
+        self.assertEqual((record['cache'], record['reason']), ('untrusted', 'the restored bundle is not a directory'))
+        self.assertEqual(sorted(path.name for path in self.database.iterdir()), [])
+
+    def test_the_rebuilt_store_is_private_under_a_group_writable_umask(self):
+        previous = os.umask(0o002)
+        try:
+            trusted, record = import_bundle(self.producer.checker, self.database, self.tools, self.producer.directory, now=NOW)
+            reports = refresh_feeds(self.database, ['PyPI'], fetch=self.refusing(), now=NOW, trusted=trusted)
+        finally:
+            os.umask(previous)
+        self.assertEqual((record['sources'], 'skipped' in record), (['epss', 'kev', 'osv:PyPI'], False))
+        self.assertEqual([row.get('reused') for row in reports], ['trusted-snapshot-cache'] * 3)
+
+
+class ReleaseTests(unittest.TestCase):
+    def test_release_hands_the_bundle_to_the_job_user_and_refuses_a_foreign_file(self):
+        uid, gid = os.getuid(), os.getgid()
+        with tempfile.TemporaryDirectory() as name:
+            root = Path(name)
+            producer = Producer(root)
+            out = root / 'handover'
+            manifest = build_bundle(producer.store, producer.tools, producer.checker, out, job=JOB, now=NOW)
+            total = release_bundle(out, uid, gid)
+            self.assertEqual(total, sum(row['size'] for row in manifest['files']) + len((out / cache.MANIFEST_NAME).read_bytes()))
+            for path in [out, *out.rglob('*')]:
+                self.assertEqual((path.stat().st_uid, path.stat().st_gid, path.stat().st_mode & 0o777),
+                                 (uid, gid, 0o755 if path.is_dir() else 0o644))
+            for other in ((0, gid), (uid, 0), ('1', gid), (uid, None)):
+                with self.subTest(other=other), self.assertRaises(SnapshotCacheError):
+                    release_bundle(out, *other)
+            (out / 'extra').write_bytes(b'x')
+            with self.assertRaises(SnapshotCacheError):
+                release_bundle(out, uid, gid)
 
 
 if __name__ == '__main__':

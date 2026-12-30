@@ -1,34 +1,31 @@
 """Trusted security snapshot cache (GZDEV-422).
 
-A pull request run downloads the OSV, KEV and EPSS snapshots and the Trivy database again on
+A pull request run downloaded the OSV, KEV and EPSS snapshots and the Trivy database again on
 every run. The cache service of GitHub Actions keeps an entry in the scope of the branch of the
-run that wrote it: a pull request run reads the scope of its base branch and writes only its own
-scope. The push run of the base branch publishes one bundle after its ordinary refresh; a pull
-request run restores the newest bundle and reuses a snapshot without a download only when this
-process imported it from a verified bundle and it lies inside the reuse window.
+run that wrote it: a pull request run reads the scope of its base branch and writes only its own.
+The push run of the base branch is the producer: it refreshes the store from the sources, collects
+the valid snapshots into one bundle directory, and the save step of the workflow uploads it. A
+pull request run restores the newest bundle with the restore step of the workflow before its own
+refresh, and reuses a snapshot without a download only when this process imported it from a
+verified bundle and the snapshot lies inside the reuse window. The producer never restores, so
+the base branch keeps its own refresh interval.
 
 A restored bundle is untrusted data until its manifest names the pinned producer and every listed
 file matches its size and digest. Every imported snapshot keeps its original acquisition time, so
 the freshness rules of each source stay in force. A store that somebody placed on disk before the
 run grants no reuse. No signature, secret or permission is involved: the scope of the cache service
-is the trust boundary, and the evidence names the run that published the bundle.
+is the trust boundary, and the evidence names the run that published the bundle. The transport
+belongs to the pinned cache actions of the workflow; this module never addresses the service.
 """
+
 from __future__ import annotations
 
-import gzip
 import hashlib
-import io
 import json
 import os
 import re
-import shutil
 import stat
-import tarfile
 import tempfile
-import urllib.error
-import urllib.parse
-import urllib.request
-import zlib
 from datetime import datetime
 from pathlib import Path
 
@@ -39,16 +36,13 @@ PUBLISHER_FILE = '.getzilla/config/security-snapshot-publisher.json'
 PUBLISHER_ID = 'getzilla-security-snapshots-v1'
 MANIFEST_NAME = 'publisher-manifest.json'
 SCHEMA_VERSION = 1
-# The key names the push run of the base branch that wrote the entry; the version closes the namespace.
+# The cache key names the push run of the base branch that wrote the entry; the workflow uses the same prefix.
 CACHE_KEY_PREFIX = 'getzilla-security-snapshots-v1-'
-CACHE_VERSION = 'getzilla-security-snapshots-v1'
-# Bounds of one bundle, of its archive and of the unpacked bytes.
+# Bounds of one bundle and of the bytes that its manifest may list.
 MAX_MANIFEST_BYTES = 1024 * 1024
 MAX_FILES = 64
-MAX_ARCHIVE_BYTES = 512 * 1024 * 1024
 MAX_TOTAL_BYTES = 512 * 1024 * 1024
 # The service accepts at most this many bytes in one upload request.
-UPLOAD_CHUNK_BYTES = 32 * 1024 * 1024
 # A verified snapshot inside this window is reused without a new download.
 REUSE_WINDOW_SECONDS = 24 * 3600
 CLOCK_SKEW_SECONDS = 300
@@ -227,10 +221,28 @@ def _rebuild(directory: Path, manifest: dict, scratch: Path) -> None:
     for row in manifest['files']:
         body = _read_member(directory, row)
         target = scratch / row['path']
-        target.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        _private_directory(target.parent)
         descriptor = os.open(target, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
         with os.fdopen(descriptor, 'wb') as stream:
             stream.write(body)
+
+
+def _private_directory(path: Path) -> None:
+    """Make one directory level by level, 0700 at every level whatever the umask of the job is.
+
+    mkdir(parents=True) gives the intermediate levels the default mode; under umask 002 they are
+    writable by the group, and the store reader refuses such a directory.
+    """
+    path = Path(path)
+    missing, level = [], path
+    while not level.exists():
+        missing.append(level)
+        level = level.parent
+    for level in reversed(missing):
+        try:
+            os.mkdir(level, 0o700)
+        except FileExistsError:
+            pass
 
 
 class Trusted:
@@ -294,31 +306,43 @@ def import_bundle(root: Path, database: Path, tools: Path, directory: Path | Non
     """Verify a restored bundle and copy its snapshots into the stores of this run.
 
     Returns the in-process proof (None when nothing was imported) and a closed
-    record for the acquisition list. Any defect leaves the stores untouched.
+    record for the acquisition list. A defective bundle leaves the stores untouched;
+    a source that this run cannot receive is skipped and named in the record.
     """
+    if directory is None:
+        return None, _absent('absent')
+    directory = Path(directory)
+    try:
+        opened = os.lstat(directory)
+    except OSError:
+        return None, _absent('absent')
+    # A link in place of the restored directory is not the bundle that the restore step wrote.
+    if not stat.S_ISDIR(opened.st_mode):
+        return None, _absent('untrusted', 'the restored bundle is not a directory')
     current = _clock(now)
     publisher = load_publisher(root)
     if publisher is None:
         return None, _absent('unconfigured')
-    if directory is None:
-        return None, _absent('absent')
-    directory = Path(directory)
     try:
         raw = (directory / MANIFEST_NAME).read_bytes()
     except OSError:
         return None, _absent('absent')
     try:
         manifest = verify_manifest(raw, publisher, now=current)
-        tools.mkdir(mode=0o700, parents=True, exist_ok=True)
+        _private_directory(tools)
         with tempfile.TemporaryDirectory(prefix='snapshot-import-', dir=tools) as temporary:
             scratch = Path(temporary)
-            imported = _import(directory, manifest, scratch, database, tools, current)
+            imported, trivy, skipped = _import(directory, manifest, scratch, database, tools, current)
     except (SnapshotCacheError, SecurityDataError, ValueError, TypeError) as exc:
         return None, _absent('untrusted', str(exc))
-    imported, trivy = imported
+    except OSError:
+        # The stores of this run cannot receive the bundle; the ordinary acquisition reports its own fault.
+        return None, _absent('absent', 'the store of this run cannot receive the bundle')
     record = {'kind': 'trusted-snapshot-cache', 'status': 'pass', 'cache': 'imported' if imported or trivy else 'absent',
               'sources': sorted(imported), 'trivy_db': trivy is not None,
               **{name: manifest[name] for name in RUN_IDENTITY}}
+    if skipped:
+        record['skipped'] = skipped
     return Trusted(_SEAL, imported, trivy, manifest), record
 
 
@@ -359,13 +383,15 @@ def _import(directory: Path, manifest: dict, scratch: Path, database: Path, tool
         if (metadata.get('DownloadedAt') != manifest['trivy_db']['downloaded_at']
                 or metadata.get('UpdatedAt') != manifest['trivy_db']['updated_at']):
             raise SnapshotCacheError('Trivy database metadata differs from the publisher manifest')
-    imported = {}
+    imported, skipped = {}, {}
     for source_id in manifest['snapshots']:
         try:
             copy_snapshot(scratch / 'data', database, source_id, now=current,
                           required_scope=_required_scope(source_id))
-        except (SecurityDataError, OSError, ValueError, TypeError):
-            continue  # stale or short of a required scope for this run: the ordinary acquisition covers it
+        except (SecurityDataError, OSError, ValueError, TypeError) as exc:
+            # Stale or short of a required scope for this run: the ordinary acquisition covers it, and the record says so.
+            skipped[source_id] = (str(exc) or type(exc).__name__)[:80]
+            continue
         imported[source_id] = manifest['snapshots'][source_id]
     trivy = None
     if manifest['trivy_db'] is not None:
@@ -376,15 +402,39 @@ def _import(directory: Path, manifest: dict, scratch: Path, database: Path, tool
         except (SecurityDataError, OSError, ValueError, TypeError, KeyError):
             evidence = None
         if evidence is not None and evidence.get('content_sha256') == manifest['trivy_db']['sha256']:
-            destination = tools / 'cache' / 'db'
-            destination.mkdir(mode=0o700, parents=True, exist_ok=True)
-            for name in TRIVY_FILES:
-                target = destination / Path(name).name
-                descriptor = os.open(target, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
-                with os.fdopen(descriptor, 'wb') as stream:
-                    stream.write((scratch / name).read_bytes())
-            trivy = manifest['trivy_db']
-    return imported, trivy
+            try:
+                _install_trivy(scratch, tools)
+                trivy = manifest['trivy_db']
+            except OSError as exc:
+                skipped['trivy-db'] = (str(exc) or 'OSError')[:80]
+    return imported, trivy, skipped
+
+
+def _install_trivy(scratch: Path, tools: Path) -> None:
+    """Place the verified Trivy database and its metadata into the tools store: both or neither.
+
+    The files get the modes of an ordinary download, so the scanner reads them under its own user.
+    """
+    destination = tools / 'cache' / 'db'
+    destination.mkdir(mode=0o755, parents=True, exist_ok=True)
+    staged = []
+    try:
+        for name in TRIVY_FILES:
+            temporary = destination / ('.' + Path(name).name + '.import')
+            descriptor = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC, 0o644)
+            staged.append(temporary)
+            with os.fdopen(descriptor, 'wb') as stream:
+                stream.write((scratch / name).read_bytes())
+        for temporary in staged:
+            # A failed second move leaves a database and a metadata that disagree; the next refresh downloads again.
+            os.replace(temporary, destination / temporary.name.removeprefix('.').removesuffix('.import'))
+    except OSError:
+        for temporary in staged:
+            try:
+                temporary.unlink()
+            except OSError:
+                pass
+        raise
 
 
 def _copy(source: Path, relative: str, destination: Path, files: dict) -> bytes:
@@ -463,225 +513,33 @@ def read_bundle(directory: Path) -> dict:
     return _json((Path(directory) / MANIFEST_NAME).read_bytes(), 'publisher manifest')
 
 
-def build_archive(directory: Path) -> bytes:
-    """Pack a bundle directory into one deterministic gzip archive of regular files with relative paths."""
-    manifest = read_bundle(directory)
-    buffer = io.BytesIO()
-    # A fixed time keeps the archive of one bundle identical across runs, so its digest is evidence.
-    with gzip.GzipFile(fileobj=buffer, mode='wb', mtime=0) as compressed, \
-            tarfile.open(fileobj=compressed, mode='w', format=tarfile.PAX_FORMAT) as archive:
-        for row in manifest['files']:
-            path = Path(directory) / row['path']
-            info = tarfile.TarInfo(row['path'])
-            info.size, info.mode, info.type, info.mtime = row['size'], 0o644, tarfile.REGTYPE, 0
-            with path.open('rb') as stream:
-                archive.addfile(info, stream)
-        info = tarfile.TarInfo(MANIFEST_NAME)
-        raw = (Path(directory) / MANIFEST_NAME).read_bytes()
-        info.size, info.mode, info.type, info.mtime = len(raw), 0o644, tarfile.REGTYPE, 0
-        archive.addfile(info, io.BytesIO(raw))
-    data = buffer.getvalue()
-    if len(data) > MAX_ARCHIVE_BYTES:
-        raise SnapshotCacheError('bundle archive exceeds its bound')
-    return data
+def release_bundle(directory: Path, uid: int, gid: int) -> int:
+    """Hand a built bundle to the user of the job: directories 0755, files 0644, owned by uid and gid.
 
-
-def _unpack(data: bytes) -> bytes:
-    """Decompress one gzip archive completely inside the bound; a damaged stream or a tail is refused."""
-    engine = zlib.decompressobj(wbits=31)
-    try:
-        raw = engine.decompress(data, MAX_TOTAL_BYTES + 1)
-        raw += engine.flush()
-    except zlib.error:
-        raise SnapshotCacheError('bundle archive is damaged') from None
-    if len(raw) > MAX_TOTAL_BYTES or not engine.eof or engine.unused_data or engine.unconsumed_tail:
-        raise SnapshotCacheError('bundle archive is damaged or exceeds the bundle bound')
-    return raw
-
-
-def extract_archive(data: bytes, destination: Path) -> dict:
-    """Unpack a bundle archive into a new directory: regular files only, relative closed paths, bounded."""
-    if len(data) > MAX_ARCHIVE_BYTES:
-        raise SnapshotCacheError('bundle archive exceeds its bound')
-    destination = Path(destination)
-    raw = _unpack(data)
-    with tarfile.open(fileobj=io.BytesIO(raw), mode='r:') as archive:
-        total, seen = 0, set()
-        for member in archive:
-            if (member.name in seen or not (member.isdir() or member.isreg())
-                    or member.name.startswith('/') or any(part in ('', '.', '..') for part in member.name.rstrip('/').split('/'))
-                    or not _PATH.fullmatch(member.name.rstrip('/'))):
-                raise SnapshotCacheError('bundle archive holds a link, a device or an unsafe path')
-            seen.add(member.name)
-            if member.isdir():
-                continue
-            total += member.size
-            if member.size > MAX_TOTAL_BYTES or total > MAX_TOTAL_BYTES or len(seen) > MAX_FILES + 8:
-                raise SnapshotCacheError('bundle archive exceeds the bundle bound')
-            # The pipeline reads the bundle after it dropped its privileges: ordinary modes, no write for others.
-            target = destination / member.name
-            target.parent.mkdir(mode=0o755, parents=True, exist_ok=True)
-            with archive.extractfile(member) as source, target.open('wb') as stream:
-                stream.write(source.read(member.size + 1))
-            target.chmod(0o644)
-    if not (destination / MANIFEST_NAME).is_file():
-        raise SnapshotCacheError('bundle archive holds no publisher manifest')
-    return read_bundle(destination)
-
-
-class CacheService:
-    """The cache service of the job: lookup, download, reserve, upload and commit (replaceable adapter).
-
-    The service is addressed as the runner exposes it to this job. Its token never appears in a
-    message, a record or an exception.
+    The save step of the workflow reads the bundle as that user; the checker that built it ran
+    as root. Returns the size of the bundle in bytes.
     """
-
-    def __init__(self, url: str | None, token: str | None, *, timeout: float = 120.0, opener=None):
-        if not url or not token or not url.startswith('https://'):
-            raise SnapshotCacheError('the cache service of the job is not configured')
-        self.url = url if url.endswith('/') else url + '/'
-        self.token = token
-        self.timeout = timeout
-        self._open = opener or urllib.request.urlopen
-
-    @classmethod
-    def from_environment(cls, environ=None, **options):
-        environ = os.environ if environ is None else environ
-        try:
-            return cls(environ.get('ACTIONS_CACHE_URL'), environ.get('ACTIONS_RUNTIME_TOKEN'), **options)
-        except SnapshotCacheError:
-            return None
-
-    def _call(self, method: str, resource: str, *, body: bytes | None = None, headers: dict | None = None):
-        request = urllib.request.Request(self.url + '_apis/artifactcache/' + resource, data=body, method=method)
-        request.add_header('Authorization', 'Bearer ' + self.token)
-        request.add_header('Accept', 'application/json;api-version=6.0-preview.1')
-        if body is not None:
-            request.add_header('Content-Type', 'application/json')
-        for name, value in (headers or {}).items():
-            request.add_header(name, value)
-        try:
-            return self._open(request, timeout=self.timeout)
-        except urllib.error.HTTPError as exc:
-            return exc
-        except (urllib.error.URLError, OSError, ValueError, TimeoutError):
-            raise SnapshotCacheError('the cache service is unreachable') from None
-
-    def lookup(self, keys: list[str]) -> dict | None:
-        """Return the newest entry that matches the keys, or None when the service has none."""
-        query = urllib.parse.urlencode({'keys': ','.join(keys), 'version': CACHE_VERSION})
-        response = self._call('GET', 'cache?' + query)
-        with response:
-            status = getattr(response, 'status', getattr(response, 'code', None))
-            if status == 204:
-                return None
-            if status != 200:
-                raise SnapshotCacheError(f'the cache service answered {status} to the lookup')
-            document = json.loads(response.read(MAX_MANIFEST_BYTES + 1))
-        location = document.get('archiveLocation')
-        if not isinstance(location, str) or not location.startswith('https://'):
-            raise SnapshotCacheError('the cache service named no archive location')
-        return {'key': document.get('cacheKey'), 'archive_location': location}
-
-    def download(self, location: str) -> bytes:
-        """Download one archive; the signed location authorizes the read, the bound closes it."""
-        request = urllib.request.Request(location, method='GET')
-        try:
-            with self._open(request, timeout=self.timeout) as response:
-                status = getattr(response, 'status', getattr(response, 'code', None))
-                data = response.read(MAX_ARCHIVE_BYTES + 1)
-        except (urllib.error.URLError, OSError, ValueError, TimeoutError):
-            raise SnapshotCacheError('the bundle archive is unreachable') from None
-        if status != 200:
-            raise SnapshotCacheError(f'the cache service answered {status} to the archive download')
-        if len(data) > MAX_ARCHIVE_BYTES:
-            raise SnapshotCacheError('bundle archive exceeds its bound')
-        return data
-
-    def reserve(self, key: str, size: int) -> int | None:
-        """Reserve one entry; None when the key exists already (the service keeps the first entry)."""
-        body = json.dumps({'key': key, 'version': CACHE_VERSION, 'cacheSize': size}).encode('ascii')
-        response = self._call('POST', 'caches', body=body)
-        with response:
-            status = getattr(response, 'status', getattr(response, 'code', None))
-            raw = response.read(MAX_MANIFEST_BYTES)
-        if status == 409:
-            return None
-        if status != 201:
-            raise SnapshotCacheError(f'the cache service answered {status} to the reservation')
-        identifier = json.loads(raw).get('cacheId')
-        if type(identifier) is not int or identifier <= 0:
-            raise SnapshotCacheError('the cache service named no entry')
-        return identifier
-
-    def upload(self, identifier: int, data: bytes) -> None:
-        """Upload the archive in bounded chunks and commit the entry."""
-        resource = f'caches/{identifier}'
-        for start in range(0, len(data), UPLOAD_CHUNK_BYTES):
-            chunk = data[start:start + UPLOAD_CHUNK_BYTES]
-            response = self._call('PATCH', resource, body=chunk, headers={
-                'Content-Type': 'application/octet-stream',
-                'Content-Range': f'bytes {start}-{start + len(chunk) - 1}/*'})
-            with response:
-                status = getattr(response, 'status', getattr(response, 'code', None))
-            if status not in (200, 201, 204):
-                raise SnapshotCacheError(f'the cache service answered {status} during the upload')
-        response = self._call('POST', resource, body=json.dumps({'size': len(data)}).encode('ascii'))
-        with response:
-            status = getattr(response, 'status', getattr(response, 'code', None))
-        if status != 201:
-            raise SnapshotCacheError(f'the cache service answered {status} to the commit')
+    if type(uid) is not int or type(gid) is not int or uid <= 0 or gid <= 0:
+        raise SnapshotCacheError('the user of the job is unknown')
+    directory = Path(directory)
+    expected = {row['path'] for row in read_bundle(directory)['files']} | {MANIFEST_NAME}
+    total = 0
+    for parent, directories, names in os.walk(directory, followlinks=False):
+        for name in directories:
+            path = Path(parent) / name
+            if path.is_symlink():
+                raise SnapshotCacheError('bundle directory holds a link')
+            os.chown(path, uid, gid)
+            os.chmod(path, 0o755)
+        for name in names:
+            path = Path(parent) / name
+            if path.is_symlink() or path.relative_to(directory).as_posix() not in expected:
+                raise SnapshotCacheError('bundle directory differs from the publisher manifest')
+            os.chown(path, uid, gid)
+            os.chmod(path, 0o644)
+            total += path.stat().st_size
+    os.chown(directory, uid, gid)
+    os.chmod(directory, 0o755)
+    return total
 
 
-def cache_key(run_id: str) -> str:
-    if not isinstance(run_id, str) or not _DIGITS.fullmatch(run_id):
-        raise SnapshotCacheError('the run id of the job is missing')
-    return CACHE_KEY_PREFIX + run_id
-
-
-def restore(service: CacheService, run_id: str, destination: Path) -> dict:
-    """Restore the newest bundle of the base scope; a miss, a defect or an unreachable service is a plain miss."""
-    record = {'kind': 'trusted-snapshot-cache-restore', 'status': 'pass', 'cache': 'absent'}
-    if service is None:
-        record.update(cache='unconfigured', reason='the job exposes no cache service')
-        return record
-    destination = Path(destination)
-    created = False
-    try:
-        entry = service.lookup([cache_key(run_id), CACHE_KEY_PREFIX])
-        if entry is None:
-            return record
-        data = service.download(entry['archive_location'])
-        if destination.exists():
-            raise SnapshotCacheError('the restore directory already exists')
-        destination.mkdir(mode=0o755, parents=True)
-        created = True
-        manifest = extract_archive(data, destination)
-    except (SnapshotCacheError, SecurityDataError, ValueError, TypeError, OSError, tarfile.TarError) as exc:
-        # A defective archive leaves nothing behind; a directory that existed before is not touched.
-        if created:
-            shutil.rmtree(destination, ignore_errors=True)
-        record.update(cache='untrusted', reason=str(exc)[:160] if isinstance(exc, SnapshotCacheError) else type(exc).__name__)
-        return record
-    record.update(cache='restored', **{name: manifest[name] for name in RUN_IDENTITY})
-    return record
-
-
-def publish(service: CacheService, database: Path, tools: Path, root: Path, scratch: Path, *, job: dict,
-            now: datetime | None = None) -> dict:
-    """Build the bundle of a refreshed store and save it as one entry; the first entry of a key stays."""
-    if service is None:
-        raise SnapshotCacheError('the job exposes no cache service')
-    scratch = Path(scratch)
-    bundle = scratch / 'bundle'
-    manifest = build_bundle(database, tools, root, bundle, job=job, now=now)
-    data = build_archive(bundle)
-    key = cache_key(job['run_id'])
-    record = {'kind': 'trusted-snapshot-cache-publish', 'status': 'pass', 'key': key, 'archive_bytes': len(data),
-              'archive_sha256': hashlib.sha256(data).hexdigest(), 'sources': sorted(manifest['snapshots']),
-              'trivy_db': manifest['trivy_db'] is not None, **{name: manifest[name] for name in RUN_IDENTITY}}
-    identifier = service.reserve(key, len(data))
-    if identifier is None:
-        return {**record, 'cache': 'kept'}
-    service.upload(identifier, data)
-    return {**record, 'cache': 'saved'}

@@ -433,7 +433,7 @@ def _pipeline(request, volume, builder):
             _event('prepare')
             with cli._preparation_step('prepare-inputs'):
                 preparation = cli.prepare_inputs(root, database, artifacts, tools, profile=profile,
-                                                 refresh=True, provision=True, snapshot_cache=request['snapshot_cache'], **options)
+                                                 refresh=True, provision=True, snapshot_cache=request.get('snapshot_cache'), **options)
             with cli._preparation_step('prepare-result'):
                 cli._atomic(Path(request['preparation']), canonical(preparation))
                 if preparation.get('status') != 'prepared':
