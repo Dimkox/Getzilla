@@ -514,10 +514,11 @@ def read_bundle(directory: Path) -> dict:
 
 
 def release_bundle(directory: Path, uid: int, gid: int) -> int:
-    """Hand a built bundle to the user of the job: directories 0755, files 0644, owned by uid and gid.
+    """Hand a built bundle to the user of the job: every directory and file owned by uid and gid.
 
     The save step of the workflow reads the bundle as that user; the checker that built it ran
-    as root. Returns the size of the bundle in bytes.
+    as root. The modes stay as the builder made them: an owner reads its own files. Returns the
+    size of the bundle in bytes.
     """
     if type(uid) is not int or type(gid) is not int or uid <= 0 or gid <= 0:
         raise SnapshotCacheError('the user of the job is unknown')
@@ -530,16 +531,13 @@ def release_bundle(directory: Path, uid: int, gid: int) -> int:
             if path.is_symlink():
                 raise SnapshotCacheError('bundle directory holds a link')
             os.chown(path, uid, gid)
-            os.chmod(path, 0o755)
         for name in names:
             path = Path(parent) / name
             if path.is_symlink() or path.relative_to(directory).as_posix() not in expected:
                 raise SnapshotCacheError('bundle directory differs from the publisher manifest')
             os.chown(path, uid, gid)
-            os.chmod(path, 0o644)
             total += path.stat().st_size
     os.chown(directory, uid, gid)
-    os.chmod(directory, 0o755)
     return total
 
 

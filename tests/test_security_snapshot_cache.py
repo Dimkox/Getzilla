@@ -562,18 +562,24 @@ class ReuseWindowTests(unittest.TestCase):
 
 
 class ReleaseTests(unittest.TestCase):
-    def test_release_hands_the_bundle_to_the_job_user_and_refuses_a_foreign_file(self):
+    def test_release_hands_every_path_to_the_job_user_and_refuses_a_foreign_file(self):
         uid, gid = os.getuid(), os.getgid()
         with tempfile.TemporaryDirectory() as name:
             root = Path(name)
             producer = Producer(root)
             out = root / 'handover'
             manifest = build_bundle(producer.store, producer.tools, producer.checker, out, job=JOB, now=NOW)
-            total = release_bundle(out, uid, gid)
+            # The modes are those of the builder: the release changes the owner only and widens nothing.
+            modes = {path: path.stat().st_mode & 0o777 for path in out.rglob('*')}
+            handed = []
+            with mock.patch.object(cache.os, 'chown', side_effect=lambda path, *owner: handed.append((Path(path), owner))):
+                total = release_bundle(out, uid, gid)
+            self.assertEqual({path: path.stat().st_mode & 0o777 for path in out.rglob('*')}, modes)
+            expected = {out, *(path for path in out.rglob('*'))}
+            self.assertEqual({path for path, _ in handed}, expected)
+            self.assertEqual(len(handed), len(expected))
+            self.assertEqual({owner for _, owner in handed}, {(uid, gid)})
             self.assertEqual(total, sum(row['size'] for row in manifest['files']) + len((out / cache.MANIFEST_NAME).read_bytes()))
-            for path in [out, *out.rglob('*')]:
-                self.assertEqual((path.stat().st_uid, path.stat().st_gid, path.stat().st_mode & 0o777),
-                                 (uid, gid, 0o755 if path.is_dir() else 0o644))
             for other in ((0, gid), (uid, 0), ('1', gid), (uid, None)):
                 with self.subTest(other=other), self.assertRaises(SnapshotCacheError):
                     release_bundle(out, *other)
