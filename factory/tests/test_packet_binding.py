@@ -185,6 +185,147 @@ class PacketBindingTests(unittest.TestCase):
             self.enterContext(patch.object(store, name, getattr(self.store, name)))
         return worker
 
+    def test_linux_reader_timeout_resumes_one_admission_across_committed_pin(self):
+        import subprocess
+        from getzilla_factory import github_reader
+        from getzilla_factory.github_intake import initialize_admission_state
+        from getzilla_factory.github_intake_context import LINUX_ONLY_BRANCH
+
+        ledger = packet_scope.ledger_for(LINUX_ONLY_BRANCH)
+        initialize_admission_state(ledger)
+        self.runner.environment.update(FACTORY_PACKET_BASE_REF=LINUX_ONLY_BRANCH,
+                                       FACTORY_LINUX_ONLY_ISSUE="857", FACTORY_INTAKE_LEDGER=str(ledger))
+        self.runner.reply = lambda: json.dumps({"ref": "refs/heads/" + LINUX_ONLY_BRANCH,
+                                               "object": {"type": "commit", "sha": BASE}}).encode()
+        respond = self.runner.respond
+
+        def pins():
+            return db.execute("SELECT * FROM issue_admission").fetchall()
+
+        def interrupt(argv, **kwargs):
+            path = argv[-1].split("?")[0]
+            if (stage == "scan" or (stage == "current" and path.endswith("/issues/857")
+                                    and any(p.endswith("/events") for p in self.runner.requests))
+                    or (stage in ("pin", "delivery") and path == github_reader._LINUX
+                        and bool(pins()) == (stage == "delivery"))):
+                raise subprocess.TimeoutExpired(argv, 15, stderr=b"test-only-operator-token")
+            return respond(argv, **kwargs)
+
+        with (closing(sqlite3.connect(ledger)) as db,
+              patch.object(self.store, "intake", wraps=self.store.intake) as submit):
+            self.runner.respond = interrupt
+            for stage in ("scan", "current", "pin", "delivery"):
+                self.runner.requests.clear()
+                result = self.runner.invoke(1, scheduled=True)[1]
+                self.assertEqual(result, dict(submitted=0, skipped=int(stage != "scan"), rejected=1,
+                    rejections=[dict(issue_number=857, stage=stage, reason_code="github_reader_timeout")]))
+                self.assertEqual(len(pins()), int(stage == "delivery"))
+                self.assertFalse(self.sql.rows)
+                submit.assert_not_called()
+            pinned = pins()
+            self.runner.respond = respond
+            for count in (1, 2):
+                self.runner.requests.clear()
+                self.assertEqual(self.runner.invoke(0, scheduled=True)[1], dict(submitted=1, skipped=0, rejected=0))
+                self.assertEqual(submit.call_count, count)
+                self.assertEqual(pins(), pinned)
+                self.assertEqual(sum(p.endswith("/events") for p in self.runner.requests), 2)
+                self.assertEqual(self.runner.requests[-1], github_reader._LINUX)
+                self.assertEqual(len(self.sql.rows), 1)
+            self.assertEqual(sum("INSERT INTO factory.tasks" in q for q, _ in self.sql.calls), 1)
+            first, replay = (c.args[0] for c in submit.call_args_list)
+            self.assertEqual((first.request_id, first.idempotency_key), (replay.request_id, replay.idempotency_key))
+
+    def test_same_commit_main_and_linux_admit_distinct_tasks_and_worker_claims(self):
+        from getzilla_factory.github_intake_context import LINUX_ONLY_BRANCH
+        from getzilla_factory.github_intake import initialize_admission_state
+
+        self.runner.invoke(0, scheduled=True)
+        main_task, _, _, main_body = self.sql.rows[0]
+        main_issue, main_context = packet_scope.read_admissions()[0]
+        main_ledger = self.runner.state
+        original_pin = main_ledger.read_bytes()
+        linux_ledger = packet_scope.ledger_for(LINUX_ONLY_BRANCH)
+        initialize_admission_state(linux_ledger)
+        self.runner.environment.update(FACTORY_PACKET_BASE_REF=LINUX_ONLY_BRANCH,
+                                       FACTORY_INTAKE_LEDGER=str(linux_ledger))
+        self.runner.requests.clear()
+        before = linux_ledger.read_bytes()
+        self.runner.invoke(2, scheduled=True)
+        self.assertEqual(self.runner.requests, [])
+        self.assertEqual(linux_ledger.read_bytes(), before)
+        self.assertEqual(len(self.sql.rows), 1)
+        self.runner.environment["FACTORY_LINUX_ONLY_ISSUE"] = "857"
+        from factory.tests.test_github_intake_runner import feed
+        self.runner.issues.append(feed.issue(number=963, title="Historical backlog", body=fixture_issue.OTHER_BODY))
+        self.runner.requests.clear()
+        self.runner.reply = lambda: json.dumps({"ref": "refs/heads/" + LINUX_ONLY_BRANCH,
+                                               "object": {"type": "commit", "sha": BASE}}).encode()
+        # The real poller, authenticated Factory service and SQL loader receive the distinct source.
+        self.runner.invoke(0, scheduled=True)
+        self.assertEqual(len(self.sql.rows), 2)
+        self.assertNotIn("/repos/dimkox/getzilla/issues", self.runner.requests)
+        self.assertFalse(any("/963" in path for path in self.runner.requests))
+        linux_task, _, _, linux_body = self.sql.rows[1]
+        linux_issue, linux_context = packet_scope.read_admissions(base_ref=LINUX_ONLY_BRANCH)[0]
+        self.assertEqual(main_issue, linux_issue)
+        self.assertEqual(main_ledger.read_bytes(), original_pin)
+        self.assertNotEqual(main_task, linux_task)
+        for key in ("source_id", "route_id", "change_id", "spec_digest", "idempotency_key"):
+            self.assertNotEqual(main_body[key], linux_body[key])
+        self.assertEqual(main_body["exact_base_sha"], linux_body["exact_base_sha"])
+        self.assertEqual(packet_scope.expected(BASE, linux_issue, base_ref=LINUX_ONLY_BRANCH)["source_id"],
+                         linux_body["source_id"])
+        self.assertFalse(packet_scope.historical_pin(
+            dict(packet_version=2, title=linux_issue.plan.title, body=linux_issue.body, context=linux_context),
+            linux_issue, BASE, base_ref=LINUX_ONLY_BRANCH))
+        from getzilla_factory.github_intake import packet_envelope
+        with self.assertRaises(WorkflowRejected):
+            packet_scope.historical_pin(packet_envelope(main_issue, main_context), main_issue, BASE,
+                                        base_ref=LINUX_ONLY_BRANCH)
+        main_boundary = packet_scope.lab_boundary(BASE, self.store._verify_m0_authority, self.runner.config)
+        linux_boundary = packet_scope.lab_boundary(BASE, self.store._verify_m0_authority, self.runner.config,
+                                                  base_ref=LINUX_ONLY_BRANCH, issue_number=857)
+        self.assertEqual(main_boundary.candidate(self.sql, main_issue.plan.node_key).factory_task_id, main_task)
+        self.assertEqual(linux_boundary.candidate(self.sql, linux_issue.plan.node_key).factory_task_id, linux_task)
+        other_boundary = packet_scope.lab_boundary(BASE, self.store._verify_m0_authority, self.runner.config,
+                                                  base_ref=LINUX_ONLY_BRANCH, issue_number=963)
+        with self.assertRaisesRegex(WorkflowRejected, "^packet-unavailable$"):
+            other_boundary._load_current(self.sql)
+        # A main-only process cannot load Linux input even if it shares the commit.
+        self.assertNotEqual(main_boundary._load_current(self.sql)["authority_digest"],
+                            linux_boundary._load_current(self.sql)["authority_digest"])
+        self.runner.environment["FACTORY_INTAKE_LEDGER"] = str(main_ledger)
+        self.runner.invoke(2, scheduled=True)
+        self.assertEqual(main_ledger.read_bytes(), original_pin)
+        self.assertEqual(len(self.sql.rows), 2)
+        self.runner.environment["FACTORY_INTAKE_LEDGER"] = str(linux_ledger)
+        self.runner.invoke(0, scheduled=True)
+        self.assertEqual(len(self.sql.rows), 2)
+        self.env.update(FACTORY_PACKET_BASE_REF=LINUX_ONLY_BRANCH, FACTORY_LINUX_ONLY_ISSUE="857")
+        worker = self.launched_worker()
+        result = worker.step(NOW)
+        self.assertEqual(result.transition, "prepared", result)
+        self.assertEqual(result.task_id, linux_task)
+        from getzilla_factory.execution_contracts import TaskPacketV1
+        raw, = [p[-2] for q, p in self.sql.calls if "SELECT factory.execution_start(" in q]
+        data = json.loads(raw)
+        digest = data.pop("packet_digest")
+        packet = TaskPacketV1.from_dict(data)
+        self.assertEqual(packet.packet_digest, digest)
+        self.assertEqual(packet_scope.verify_packet(packet, fixture_issue.PROMPT.decode(),
+                                                   base_ref=LINUX_ONLY_BRANCH), linux_issue)
+        with self.assertRaises(WorkflowRejected):
+            packet_scope.verify_packet(packet, fixture_issue.PROMPT.decode())
+        with patch.dict(os.environ, self.env, clear=True):
+            # The model writer uses the trusted default, not a second profile resolver.
+            self.assertEqual(packet_scope.verify_packet(packet, fixture_issue.PROMPT.decode()), linux_issue)
+            with self.assertRaises(WorkflowRejected):
+                packet_scope.verify_packet(packet, fixture_issue.PROMPT.decode(), number=963)
+            with patch.dict(os.environ, FACTORY_LINUX_ONLY_ISSUE="963"), self.assertRaises(WorkflowRejected):
+                packet_scope.verify_packet(packet, fixture_issue.PROMPT.decode())
+        self.assertEqual(self.sql.rows[0][1], "queued")
+
     def test_server_uses_same_packet_for_installed_profile(self):
         with (
             patch.dict(os.environ, self.env, clear=True),

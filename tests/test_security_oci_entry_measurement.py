@@ -269,7 +269,8 @@ class EntryMeasurementTests(unittest.TestCase):
         rows = [[name, 'sha256:' + format(index, '064x'), 12 * (name == 'python')]
                 for index, name in enumerate(('postgres', 'python', 'docker'), 1)]
         complete = dict(status='complete', prior=0, omitted=0, images=rows)
-        self.assertEqual(written['report.json'], dict(evaluated, image_entry_measurement=complete))
+        # The preparation without acquisitions and a run that publishes nothing give an empty list.
+        self.assertEqual(written['report.json'], dict(evaluated, image_entry_measurement=complete, acquisitions=[]))
         self.assertEqual(report, written['report.json'])
 
     def test_cli_report_of_a_refused_image_job_carries_the_measurement(self):

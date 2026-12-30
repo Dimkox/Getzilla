@@ -68,6 +68,8 @@ class API:
         self.runs = [run("linux", 1), run("windows", 2)]
         self.paths = [{"filename": "scripts/example.py"}]
         self.base = "main"
+        self.base_sha = OTHER
+        self.base_tip = OTHER
         self.head = SHA
         self.merges = []
         self.merge_errors = set()
@@ -99,7 +101,9 @@ class API:
             return self.paths[:100] if path.endswith("page=1") else self.paths[100:]
         if "/pulls?" in path:
             return [{"number": number} for number in self.open_numbers]
-        return {"state": "open", "draft": False, "head": {"sha": self.head}, "base": {"ref": self.base}}
+        if "/git/ref/heads/" in path:
+            return {"ref": "refs/heads/" + self.base, "object": {"type": "commit", "sha": self.base_tip}}
+        return {"state": "open", "draft": False, "head": {"sha": self.head}, "base": {"ref": self.base, "sha": self.base_sha}}
 
 
 class JiraTransportTest(unittest.TestCase):
@@ -276,6 +280,13 @@ class AutoMergeTest(unittest.TestCase):
                     f"Подтверждаю слияние PR #1 на `{SHA}`.", REVIEWER, "2026-12-10T12:00:10+00:00")]
                 self.assert_refused("условие требует подтверждения владельца")
 
+    def test_native_receipt_requires_clean_app_not_only_resolved_findings(self):
+        self.api.native_reviews=[self.native_review(("code_review","has_any_findings",True))]
+        self.assertIsNotNone(automerge.native_codex_review_time(1,SHA))
+        self.assertIsNone(automerge.native_codex_review_time(1,SHA,require_clean=True))
+        self.api.native_reviews=[self.native_review()]
+        self.assertIsNotNone(automerge.native_codex_review_time(1,SHA,require_clean=True))
+
     def test_same_jira_account_rejected_even_with_clean_native_reviews(self):
         self.api.confirmations = [comment(
             f"Подтверждаю слияние PR #1 на `{SHA}`.", REVIEWER, "2026-12-10T12:01:00+00:00")]
@@ -346,6 +357,25 @@ class AutoMergeTest(unittest.TestCase):
     def test_fails_closed_if_reviewer_is_unconfigured(self):
         with patch.dict(os.environ, {"GZ_AUTOMERGE_REVIEWER_ACCOUNT_ID": ""}):
             self.assert_refused("вердикт Claude не найден")
+
+    def test_linux_only_branch_does_not_require_windows(self):
+        self.api.base = "l5/linux-only-20261225"
+        for optional in ([], [run("windows", 2, "completed", "failure")],
+                         [run("windows", 2, "in_progress", None)]):
+            with self.subTest(optional=optional), patch.dict(os.environ, {
+                    "GZ_AUTOMERGE_BASE_REF": self.api.base}):
+                self.api.runs = [run("linux", 1), *optional]
+                self.assertIn("сухой прогон слияние разрешено", self.main("--dry-run", "--pr", "1"))
+                self.api.runs = optional
+                self.assert_refused("linux=missing")
+        self.assertEqual([], self.api.merges)
+
+    def test_main_still_requires_windows_and_unknown_base_ref_is_refused(self):
+        self.api.runs = [run("linux", 1)]
+        with patch.dict(os.environ, {"GZ_AUTOMERGE_BASE_REF": "main"}):
+            self.assert_refused("windows=missing")
+        with patch.dict(os.environ, {"GZ_AUTOMERGE_BASE_REF": "untrusted"}):
+            self.assert_refused("base")
 
     def test_latest_check_blocks_if_pending_or_failed(self):
         for status, conclusion in (("in_progress", None), ("completed", "failure")):
@@ -512,6 +542,24 @@ class AutoMergeTest(unittest.TestCase):
 
     def test_execute_allows_merge(self):
         self.assertIn("слит", self.main("--execute", "--pr", "1"))
+        self.assertEqual([(1, {"merge_method": "merge", "sha": SHA})], self.api.merges)
+
+    def test_selected_exact_head_refuses_different_current_verdict(self):
+        self.assertIn("expected head", self.main("--execute", "--pr", "1", "--expected-head", OTHER))
+        self.assertEqual([], self.api.merges)
+        self.assertFalse(self.state.exists())
+        self.assertIn("слит", self.main("--execute", "--pr", "1", "--expected-head", SHA))
+        self.assertEqual([(1, {"merge_method": "merge", "sha": SHA})], self.api.merges)
+
+    def test_selected_exact_base_rechecked_before_linux_merge(self):
+        self.api.base = automerge.LINUX_ONLY_BRANCH
+        with patch.dict(os.environ, {automerge.BASE_REF_ENV: self.api.base}):
+            args = ("--execute", "--pr", "1", "--expected-head", SHA, "--expected-base-sha", OTHER)
+            self.api.base_tip = "c" * 40
+            self.assertIn("expected base", self.main(*args))
+            self.assertEqual([], self.api.merges)
+            self.api.base_tip = OTHER
+            self.assertIn("слит", self.main(*args))
         self.assertEqual([(1, {"merge_method": "merge", "sha": SHA})], self.api.merges)
 
     def test_repeated_execute_does_not_merge_again(self):

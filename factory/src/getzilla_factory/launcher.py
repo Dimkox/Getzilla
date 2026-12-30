@@ -31,9 +31,9 @@ from .adapters import AdapterConformance, AdapterRegistry, TrustedExecutionProfi
 from .contracts import canonical_digest
 from .execution_contracts import (ExecutionContractError, ExecutionSelectionV1, NATIVE_WRITER_TEMPLATE_DIGEST,
                                   TaskPacketV1, native_model_window_is_exact, native_writer_scope, native_unittest_command)
-from .local_writer import LocalWriter, WriterStop, local_result_envelope
+from .local_writer import IntegratedParentStart, LocalWriter, WriterStop, local_result_envelope
 from .model_writer import ModelProxyLock, ModelWriterError, ModelWriterProfile, local_model_writer
-from . import packet_client, packet_scope
+from . import native_client, packet_client, packet_scope
 from .model_proxy import ModelProxyError, require_healthy_usage_journal, snapshot_usage_journal
 from .models import Actor, ExecutionGrant, ExecutionStage, FailureClass, LeaseGrant
 from .pricing import PriceTableV1, price_table_digest
@@ -49,7 +49,7 @@ from .workspace import (
     WorkspaceReleaseOutcome,
 )
 from .worker import WorkerProcess, compose_worker_from_environment
-from .workflow import WorkflowRejected
+from .workflow import WorkflowRejected, parent_results as native_parent_results
 from .writer_confine import BubblewrapConfine, WriterConfine
 from .writer_port import WriterPort
 
@@ -575,7 +575,9 @@ def default_writer_port(profile: WorkerProfile, confine: WriterConfine | None, *
     if native and (type(confine) is not BubblewrapConfine or profile.model is None
                    or profile.selection.provider.provider_id == LOCAL_WRITER_PROVIDER_ID
                    or profile.model.model_id != profile.selection.provider.model_id
-                   or not packet_client.valid_response_model(profile.model.model_id)
+                   or not native_client.valid_native_model(profile.model.model_id)
+                   or (profile.model.model_id == native_client.LOCAL_MODEL
+                       and str(profile.model.proxy_socket) != native_client.LOCAL_PROXY)
                    or profile.model.price_table != PriceTableV1(1, 0, 0, 0, 0, 0)):
         raise LauncherError("native_writer_free_confined_profile_required")
     if profile.selection.provider.provider_id != LOCAL_WRITER_PROVIDER_ID:
@@ -712,6 +714,46 @@ class LocalWriterDispatch:
             raise LauncherError("parent_result_ref_mismatch")
         return (head,)
 
+    def _native_parent_dispatch(self, packet, context, parents):
+        """Keep the original A proof while starting B' at its separately verified integration."""
+        marker = context.get('observed_integration')
+        if marker is None and not parents:
+            return (), None
+        starts = self._verified_parent_starts(parents)
+        if marker is None:
+            _git(self.profile.repository_root, "merge-base", "--is-ancestor",
+                 packet.authority.exact_head_sha, starts[0])
+            return starts, None
+        try:
+            if set(marker) != {'merged_node', 'operation_key', 'current_head_sha', 'old_base_sha',
+                               'parent_head_sha', 'merge_tree'}:
+                raise ValueError()
+            a = marker['merged_node']
+            bindings = context['factory_bindings']
+            nodes = [key for key, task in bindings.items() if task == packet.task_id]
+            if len(nodes) != 1 or len(bindings) != 2 or nodes[0] == a:
+                raise ValueError()
+            b = nodes[0]
+            accepted = context['dependency_evidence'][a]
+            if (native_parent_results(context, b) != parents
+                    or bindings[a] != parents[0]['task_id']
+                    or accepted['factory_task_id'] != bindings[a]
+                    or accepted['graph_digest'] != context['graph_digest']
+                    or accepted['authority_digest'] == context['authority_digest']
+                    or accepted['historical_integration'] != marker['operation_key']
+                    or context['intent_digests'][b] != packet.legacy_intent_digest
+                    or context['base_sha'][a] != marker['old_base_sha']
+                    or context['base_sha'][b] != marker['current_head_sha']
+                    or context['head_sha'] != marker['current_head_sha']):
+                raise ValueError()
+            proof = IntegratedParentStart(marker['operation_key'], canonical_digest(parents[0]),
+                marker['old_base_sha'], marker['parent_head_sha'], marker['current_head_sha'],
+                marker['merge_tree'])
+            proof.verify(packet, parents, starts, lambda *args: _git(self.profile.repository_root, *args))
+        except (ValueError, KeyError, TypeError, AttributeError, WorkflowRejected) as exc:
+            raise LauncherError("integrated_parent_proof_mismatch") from exc
+        return starts, proof
+
     def _release_run_failed(self, lease: LeaseGrant, failure: FailureClass, diagnostic: str) -> None:
         """Terminate the claimed run as an infrastructure failure with its exact reason."""
         self.service.release(
@@ -792,16 +834,18 @@ class LocalWriterDispatch:
                 if packet.provider.adapter_id == packet_client.CLIENT:
                     prompt = packet_scope.prompt(packet_scope.verify_packet(packet))
                 parent_starts: tuple[str, ...] = ()
-                if parents and native_prompt is not None:
+                integrated_parent = None
+                if native_prompt is not None:
                     try:
-                        parent_starts = self._verified_parent_starts(parents)
-                        _git(self.profile.repository_root, "merge-base", "--is-ancestor",
-                             packet.authority.exact_head_sha, parent_starts[0])
+                        parent_starts, integrated_parent = self._native_parent_dispatch(packet, context, parents)
                     except (LauncherError, StoreError, OSError, subprocess.SubprocessError) as exc:
                         diagnostic = exc.args[0] if isinstance(exc, LauncherError) else "parent_result_unverified"
                         self._release_run_failed(lease, FailureClass.VALIDATION, str(diagnostic)[:500])
                         raise LauncherError(str(diagnostic)) from exc
-                if parent_starts:
+                if integrated_parent is not None:
+                    result = writer.run(packet, prompt, stop=stop, parent_results=parents,
+                                        parent_starts=parent_starts, integrated_parent=integrated_parent)
+                elif parent_starts:
                     result = writer.run(packet, prompt, stop=stop, parent_results=parents,
                                         parent_starts=parent_starts)
                 else:
@@ -839,8 +883,11 @@ class LocalWriterDispatch:
                 self._quarantine_unknown_usage(handle, pulse.lease or lease, str(exc))
                 raise LauncherError(str(exc)) from exc
             if native_prompt is not None and not native_model_window_is_exact(records, model.model_id):
-                self._quarantine_unknown_usage(handle, pulse.lease or lease, 'native-writer-usage-unqualified')
-                raise LauncherError('native-writer-usage-unqualified')
+                diagnostic = 'native-writer-usage-unqualified'
+                if result.status == 'writer_failed' and result.failure_detail in packet_client.RESPONSE_DIAGNOSTIC_CODES:
+                    diagnostic += ':' + result.failure_detail
+                self._quarantine_unknown_usage(handle, pulse.lease or lease, diagnostic)
+                raise LauncherError(diagnostic)
             model_usage = [0, 0, 0, 0, 0]
             for record in records:
                 fact = record.get("usage") or {}
@@ -1054,15 +1101,17 @@ def _native_profile(profile: WorkerProfile) -> bool:
 def _packet_boundary(settings, profile):
     from .store import PostgresFactoryStore
 
+    base_ref = packet_scope.configured_base_ref()
+    issue_number = packet_scope.configured_issue(base_ref)
     if profile.selection.provider.adapter_id != packet_client.CLIENT:
-        if os.environ.get("FACTORY_PACKET_BASE"):
+        if os.environ.get("FACTORY_PACKET_BASE") or base_ref != "main":
             raise ValueError("packet_profile_required")
         return None
     if (settings.worker_id != "claw-worker" or settings.worker_repository != "Dimkox/Getzilla"
             or os.environ.get("FACTORY_WORKFLOW_ROOT_TASK")):
         raise ValueError("packet_worker_configuration")
     return packet_scope.lab_boundary(os.environ.get("FACTORY_PACKET_BASE"), PostgresFactoryStore._verify_m0_authority,
-                                     settings.actors_file)
+                                     settings.actors_file, base_ref=base_ref, issue_number=issue_number)
 
 
 def _worker_store(settings, profile, workflow_root):
@@ -1113,6 +1162,8 @@ def worker_from_environment() -> WorkerProcess:
                                      or not os.environ.get("FACTORY_WORKFLOW_ROOT_TASK")):
         # The native writer runs one published product root behind the boundary, or it does not start.
         raise LauncherError("native_worker_configuration")
+    if _native_profile(profile) and os.environ.get("FACTORY_WORKFLOW_REPOSITORY") != settings.worker_repository:
+        raise LauncherError("native_worker_repository_mismatch")
     actors, worker, token_file, token = _worker_actor(settings)
     if _native_profile(profile):
         # The native lab worker runs the staged client of this release that its own loaded profile names, or it

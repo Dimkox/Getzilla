@@ -28,18 +28,48 @@ def primary_report(scan, declaration, preparation):
     return 'bootstrap', {'status': 'fail', 'reason': 'trusted checker missing or bootstrap blocked'}
 
 
+# The closed gap vocabulary of the public input preparation (security_cli.preparation_result).
+PREPARATION_GAPS = frozenset({
+    'input-preparation-unavailable', 'input-worker-unavailable', 'source-changed',
+    'required-source-plan-incomplete', 'source-applicability-unknown', 'source-plan-binding-mismatch',
+    'source-inputs-unavailable', 'required-source-set-mismatch', 'required-source-unavailable',
+    'required-source-stale', 'source-applicability-mismatch', 'acquisition-incomplete',
+    'artifact-license-input-unverified'})
+_IDENTIFIER = re.compile('[A-Za-z0-9:._-]{1,64}')
+
+
+def _identifier(value):
+    """Keep a closed code or source identifier; never another report value."""
+    return value if isinstance(value, str) and _IDENTIFIER.fullmatch(value) else 'non-identifier'
+
+
+def _acquisitions(report):
+    """Name the stage and source of each acquisition with its gap codes only."""
+    rows = report.get('acquisitions')
+    if not isinstance(rows, list):
+        return []
+    output = []
+    for row in rows[:64]:
+        if isinstance(row, dict):
+            items = row.get('gaps')
+            codes = sorted({_identifier(gap.get('code')) for gap in (items if isinstance(items, list) else [])
+                            if isinstance(gap, dict)})[:24]
+            output.append({'kind': _identifier(row.get('kind')), 'status': _identifier(row.get('status')),
+                           **({'source_id': _identifier(row['source_id'])} if 'source_id' in row else {}),
+                           'gaps': codes})
+    return output
+
+
 def closed_phase_report(report, raw):
     """Retain a bounded primary refusal without exporting arbitrary report values."""
     gaps = report.get('gaps')
     gaps = gaps if isinstance(gaps, list) else []
-    known = {'input-preparation-unavailable', 'input-worker-unavailable', 'source-changed',
-             'required-source-plan-incomplete', 'source-applicability-unknown',
-             'source-plan-binding-mismatch', 'source-inputs-unavailable'}
-    selected = sorted({v for v in gaps if isinstance(v, str) and v in known})
+    selected = sorted({v for v in gaps if isinstance(v, str) and v in PREPARATION_GAPS})
     reason = report.get('reason')
     retained_reason = reason == 'selected public input/profile/source validation refused'
     return {'kind': 'public-security-input-refusal', 'status': 'fail', 'qualification': 'UNVERIFIED',
             'reason': reason if retained_reason else 'primary trusted phase refused', 'gaps': selected,
             'original_sha256': hashlib.sha256(raw).hexdigest(),
-            'omitted': {'gap_values': len(gaps) - sum(isinstance(v, str) and v in known for v in gaps),
-                        'reason': not retained_reason}}
+            'omitted': {'gap_values': len(gaps) - sum(isinstance(v, str) and v in PREPARATION_GAPS for v in gaps),
+                        'reason': not retained_reason},
+            **({'acquisitions': _acquisitions(report)} if 'acquisitions' in report else {})}

@@ -1073,15 +1073,17 @@
         ".getzilla/agents/task_analyst.toml",
         ".getzilla/agents/test_reviewer.toml",
         ".getzilla/config/ci-image-blobs/70bda1e795ded2a684ef9815955e05829b14ee5bb5c3eb2a940648e88f10fce9.json",
-        ".getzilla/config/ci-image-blobs/ab20e934b27ba3ff927c1b4c9ff8cf6c32f315f743efe68dd3441182a87fb085.json",
+        ".getzilla/config/ci-image-blobs/0dc1f9585b5ea11f389d6164f297e3b102bb02ed95a93b58cda11bc3813d764b.json",
         ".getzilla/config/ci-image-blobs/b7ddb46f14cdb6312b0ac3816e0513fe55904bd66e4525b8845058d3c1aa0f79.json",
-        ".getzilla/config/ci-image-blobs/e4cb93687b062cd25a0e8f672d85a7708235009d70d31f8a7698d9370092a9c4.json",
+        ".getzilla/config/ci-image-blobs/753c3faa9efbc4a4cf5c0eacd91ca4db7ffea3b65e876d1ad9728532bb186e4d.json",
         ".getzilla/config/ci-images.json",
         ".getzilla/config/codex-hooks.json",
         ".getzilla/config/cost-providers.json",
         ".getzilla/config/diff-risk-rules.json",
         ".getzilla/config/hooks.json",
         ".getzilla/config/install-baseline-v2.3.0.json",
+        ".getzilla/config/known-vulnerabilities.json",
+        ".getzilla/config/security-snapshot-publisher.json",
         ".getzilla/config/license-policy.json",
         ".getzilla/config/managed.json",
         ".getzilla/config/model-continuation.json",
@@ -1231,6 +1233,7 @@
         ".getzilla/getzilla/security_license_texts.py",
         ".getzilla/getzilla/security_licenses.py",
         ".getzilla/getzilla/security_osv_snapshot.py",
+        ".getzilla/getzilla/security_snapshot_cache.py",
         ".getzilla/getzilla/security_tools.py",
         ".getzilla/getzilla/session_progress.py",
         ".getzilla/getzilla/shell_targets.py",
@@ -2064,25 +2067,25 @@
           "mode": 420,
           "sha256": "5bffb99e398b3ece6eabd70d4ae8d1ec135de70996c0e874e7c6268488689496"
         },
+        ".getzilla/config/ci-image-blobs/0dc1f9585b5ea11f389d6164f297e3b102bb02ed95a93b58cda11bc3813d764b.json": {
+          "mode": 420,
+          "sha256": "0dc1f9585b5ea11f389d6164f297e3b102bb02ed95a93b58cda11bc3813d764b"
+        },
         ".getzilla/config/ci-image-blobs/70bda1e795ded2a684ef9815955e05829b14ee5bb5c3eb2a940648e88f10fce9.json": {
           "mode": 420,
           "sha256": "70bda1e795ded2a684ef9815955e05829b14ee5bb5c3eb2a940648e88f10fce9"
         },
-        ".getzilla/config/ci-image-blobs/ab20e934b27ba3ff927c1b4c9ff8cf6c32f315f743efe68dd3441182a87fb085.json": {
+        ".getzilla/config/ci-image-blobs/753c3faa9efbc4a4cf5c0eacd91ca4db7ffea3b65e876d1ad9728532bb186e4d.json": {
           "mode": 420,
-          "sha256": "ab20e934b27ba3ff927c1b4c9ff8cf6c32f315f743efe68dd3441182a87fb085"
+          "sha256": "753c3faa9efbc4a4cf5c0eacd91ca4db7ffea3b65e876d1ad9728532bb186e4d"
         },
         ".getzilla/config/ci-image-blobs/b7ddb46f14cdb6312b0ac3816e0513fe55904bd66e4525b8845058d3c1aa0f79.json": {
           "mode": 420,
           "sha256": "b7ddb46f14cdb6312b0ac3816e0513fe55904bd66e4525b8845058d3c1aa0f79"
         },
-        ".getzilla/config/ci-image-blobs/e4cb93687b062cd25a0e8f672d85a7708235009d70d31f8a7698d9370092a9c4.json": {
-          "mode": 420,
-          "sha256": "e4cb93687b062cd25a0e8f672d85a7708235009d70d31f8a7698d9370092a9c4"
-        },
         ".getzilla/config/ci-images.json": {
           "mode": 420,
-          "sha256": "27e95f49ec3d1d0a984d387d861c7c47fe05a979941737294b37bbc44a1be8b9"
+          "sha256": "dc653ed470bab5a84c1ea1e11bba02a63c79301ebc11e820a78824aeb6c6bb32"
         },
         ".getzilla/config/codex-hooks.json": {
           "mode": 420,
@@ -2103,6 +2106,10 @@
         ".getzilla/config/install-baseline-v2.3.0.json": {
           "mode": 420,
           "sha256": "03951fa0b6e0c8ef296592cdb768c5b7eb098c73b403f0a3728d50330987eafe"
+        },
+        ".getzilla/config/known-vulnerabilities.json": {
+          "mode": 420,
+          "sha256": "ed1de1641a54859add3be06afaa12cc36a978a043dc0d0b14decf5aa55605419"
         },
         ".getzilla/config/license-policy.json": {
           "mode": 420,
@@ -2126,7 +2133,7 @@
         },
         ".getzilla/config/platform-support.json": {
           "mode": 420,
-          "sha256": "12ab45f7f32f83faaed486d96c596bf4582563a22c2d87a6ccf40f91f9ed9cd1"
+          "sha256": "87635772c8afa0d1bbb8963cbed685bb349809f33ad6ef3d054403912b44a756"
         },
         ".getzilla/config/policy.json": {
           "mode": 420,
@@ -2187,6 +2194,10 @@
         ".getzilla/config/routing.json": {
           "mode": 420,
           "sha256": "245661a2326d0e47032ec87d0e60ca6d3aa746cc37197ee79f7cbbc31a050f86"
+        },
+        ".getzilla/config/security-snapshot-publisher.json": {
+          "mode": 420,
+          "sha256": "44bb750fe6ded6bef0dc4238303976a1ced057ce3457c09cfb6a50fd394e82f8"
         },
         ".getzilla/config/skill-catalog.json": {
           "mode": 420,
@@ -2422,7 +2433,7 @@
         },
         ".getzilla/getzilla/disposable_resources.py": {
           "mode": 420,
-          "sha256": "87bbac7e53e9501552b1f4368b37c882df1abd09741d2ec02e85de20dcb0da63"
+          "sha256": "7a864f7cd8860a2becfab5ccfce9d0bb757a529d7b9183407370ebc3d8073b5d"
         },
         ".getzilla/getzilla/doctor.py": {
           "mode": 420,
@@ -2442,7 +2453,7 @@
         },
         ".getzilla/getzilla/expanded_security.py": {
           "mode": 420,
-          "sha256": "34a344c427b8251f458e57719a60ea8f4b4ab2a34004d1dc6de7da3a3da7e66a"
+          "sha256": "1ffb9951b8278b7403c613556e6108731da9a2250a4f30e51e4640d7f1d6c929"
         },
         ".getzilla/getzilla/factory_tests.py": {
           "mode": 420,
@@ -2494,7 +2505,7 @@
         },
         ".getzilla/getzilla/known_vulns.py": {
           "mode": 420,
-          "sha256": "7cbaebaa220a314faa2a61dfcfb86f4f00a89af6f487511f230413f0ccbf1008"
+          "sha256": "f1ae0dbf70102d1d821c750f0f6d7a07deea15930b9d50ab3908cafa56fde859"
         },
         ".getzilla/getzilla/light_lane.py": {
           "mode": 420,
@@ -2658,19 +2669,19 @@
         },
         ".getzilla/getzilla/security_acquisition.py": {
           "mode": 420,
-          "sha256": "7d449a9f801c9237bf91fa54de1becb28c8d0bf24e0980e389fef07d43d887db"
+          "sha256": "122ae646ba82884e8b2620e77a295534d8437ff01edd1b36123c65ac0ebded0e"
         },
         ".getzilla/getzilla/security_artifacts.py": {
           "mode": 420,
-          "sha256": "fa611821eca2332fb2692c294af8af6d05456606e9db2d4ea8752eda928dda98"
+          "sha256": "949051f9a2d728fa9e58bc1ed568646f398306af952aa04d5b898136e9a4788c"
         },
         ".getzilla/getzilla/security_cli.py": {
           "mode": 420,
-          "sha256": "d31319d93f38bc3d7380d9f06200f1ce10b2c5b31705ebe349c66d6874c5fcdb"
+          "sha256": "c90ea50f46838d4730491f6b835e5199fbf5151920411fa97e7a983147539264"
         },
         ".getzilla/getzilla/security_data.py": {
           "mode": 420,
-          "sha256": "1c85bbcef15aac50976be8b95fab8cac5ec486387128cf91fd3e9f7efd3e23eb"
+          "sha256": "3ef6874c0b243e6bbd87587e5a13174e48a189a3fe471f7057f65e03ff72e943"
         },
         ".getzilla/getzilla/security_deliveries.py": {
           "mode": 420,
@@ -2694,15 +2705,19 @@
         },
         ".getzilla/getzilla/security_licenses.py": {
           "mode": 420,
-          "sha256": "bb7125bcc84332f8b0d827b041d08a9962a4ba1ba130c4499d231212e285003c"
+          "sha256": "c142224da1bd3e123a0d86ba2c1318dc545a635a97620d9d1fc968ce4f9290eb"
         },
         ".getzilla/getzilla/security_osv_snapshot.py": {
           "mode": 420,
-          "sha256": "57582aac5a0d9c02672a4ef8b1eef439135aa2369c960bfd49ef401b792c325f"
+          "sha256": "fabaefb70065725de816dfb981559831d8a615c2bbf5d6b87ea59799e840928b"
+        },
+        ".getzilla/getzilla/security_snapshot_cache.py": {
+          "mode": 420,
+          "sha256": "1a1224e3b7a662314dc75bece183046589427eacae814ab06753bee832cb0ead"
         },
         ".getzilla/getzilla/security_tools.py": {
           "mode": 420,
-          "sha256": "a19700d34bb42099df7ccb1b6d0200df8fcf77b494e6dd033eed7007f3935a8d"
+          "sha256": "e4f6d5e4c023bb0b4ed239ea0544ff5debd08ecfa882fdfa35829e53bb50fb51"
         },
         ".getzilla/getzilla/session_progress.py": {
           "mode": 420,
@@ -2838,7 +2853,7 @@
         },
         ".getzilla/getzilla/verification_dispositions.py": {
           "mode": 420,
-          "sha256": "5e3fb1a5335b14b61d5a8eae37f6baf32f3b610a4a1d85e0d9acf9bcfa3f76be"
+          "sha256": "7e02ce4d618409036314f7fc27cf6a4412c7764538a9681b3c366a600b314c75"
         },
         ".getzilla/getzilla/verification_journal.py": {
           "mode": 420,
@@ -5430,7 +5445,7 @@
         },
         "scripts/getzilla_platform_install.py": {
           "mode": 420,
-          "sha256": "03a89e6227b1f257f5a7ecec878b11f4867423ef4799dd9ba0d75cea05c748aa"
+          "sha256": "24873f5b341b423829009d7112c700b106752a331f68fb5cd6181acc4f70978a"
         },
         "scripts/getzilla_review.py": {
           "mode": 420,
@@ -6365,7 +6380,7 @@
         },
         "factory/compose.yaml": {
           "mode": 420,
-          "sha256": "e762f335c9aec06fb5f65b040af3822a8b4b2922f5b52db04cf97b510efef704"
+          "sha256": "38dfc8bf760633621d84ec4c0b69ec02296cca0ba32c719cadf2ce60f1885402"
         },
         "factory/contracts/jsonschema/bb-backend-profile.v1.schema.json": {
           "mode": 420,

@@ -154,3 +154,6 @@ class VerifiedDeliverySubjectTests(unittest.TestCase):
                 "verdict": repair.to_dict(), "verdict_digest": repair.digest}
             authority(value, value.operation_key)
         external.assert_called_once()
+        f.service.get_semantic_verdict.return_value = {"verdict": verdict.to_dict(), "verdict_digest": verdict.digest}
+        self.assertTrue(authority(value, value.branch_operation_key))
+        self.assertEqual(external.call_args.args, (value, value.branch_operation_key))

@@ -11,6 +11,29 @@ from getzilla_factory.execution_contracts import TaskPacketV1
 from factory.tests.test_execution_contracts import valid_packet
 
 
+def _descendant_stopped(pid):
+    try:
+        stat = Path(f'/proc/{pid}/stat').read_text()
+    except (FileNotFoundError, ProcessLookupError):
+        # A reaped process disappears at open (ENOENT) or during the read (ESRCH).
+        return True
+    return stat.rsplit(')', 1)[1].split()[0] == 'Z'
+
+
+class ProcfsObservationTests(unittest.TestCase):
+    def test_only_disappearance_or_a_zombie_counts_as_stopped(self):
+        from unittest.mock import patch
+        for error in (FileNotFoundError, ProcessLookupError):
+            with self.subTest(error=error), patch.object(Path, 'read_text', side_effect=error):
+                self.assertTrue(_descendant_stopped(123))
+        with patch.object(Path, 'read_text', side_effect=PermissionError):
+            with self.assertRaises(PermissionError):
+                _descendant_stopped(123)
+        for state in ('Z', 'R', 'S'):
+            with self.subTest(state=state), patch.object(Path, 'read_text', return_value=f'123 (a)b) {state} 1'):
+                self.assertEqual(_descendant_stopped(123), state == 'Z')
+
+
 @unittest.skipUnless(sys.platform == 'linux', 'local writer currently supports Linux')
 class LocalWriterTests(unittest.TestCase):
     def setUp(self):
@@ -718,6 +741,87 @@ class LocalWriterTests(unittest.TestCase):
             runner('native').run(packet, 'Return 42', parent_results=(other,), parent_starts=(parent_commit,))
         with self.assertRaisesRegex(ValueError, 'another task input'):
             runner('native').run(packet, 'Return 42', parent_results=(parent,), parent_starts=(head,))
+    def test_integrated_parent_starts_at_observed_merge_and_preserves_a_proof(self):
+        from dataclasses import replace
+        from getzilla_factory.contracts import canonical_digest
+        from getzilla_factory.local_writer import IntegratedParentStart, LocalWriter
+
+        (self.repo / 'limit.py').write_text('LIMIT = 0\n')
+        (self.repo / 'test_answer.py').write_text(
+            'import unittest\nfrom answer import answer\nfrom limit import LIMIT\n'
+            'class AnswerTests(unittest.TestCase):\n'
+            '    def test_answer(self):\n        self.assertEqual(answer() + LIMIT, 49)\n')
+        self.git('add', '.')
+        self.git('commit', '-qm', 'base')
+        base = self.git('rev-parse', 'HEAD').strip()
+        (self.repo / 'limit.py').write_text('LIMIT = 7\n')
+        self.git('commit', '-qam', 'accepted A')
+        a = self.git('rev-parse', 'HEAD').strip()
+        self.git('checkout', '-q', '--detach', base)
+        self.git('merge', '--no-ff', '-qm', 'observed merge A', a)
+        merge = self.git('rev-parse', 'HEAD').strip()
+        tree = self.git('rev-parse', 'HEAD^{tree}').strip()
+        parent = dict(task_id='task-a', run_id='run-a', fence=1, result_digest='a' * 64)
+        ref = 'refs/getzilla-factory/results/task-a/run-a'
+        self.git('update-ref', ref, a)
+        data = self.packet.to_dict(include_digest=False)
+        data['authority']['exact_base_sha'] = merge
+        data['authority']['exact_head_sha'] = merge
+        data['provider']['adapter_id'] = 'getzilla-native'
+        packet = TaskPacketV1.from_dict(data)
+        proof = IntegratedParentStart('b' * 64, canonical_digest(parent), base, a, merge, tree)
+        command = ('python3', '-m', 'unittest', 'test_answer')
+        writer = LocalWriter(self.repo, self.root / 'integrated', (sys.executable, str(self.writer)),
+                             (command, command), native_regression=True)
+        for invalid in (replace(proof, parent_proof_digest='c' * 64),
+                        replace(proof, merge_tree='d' * 40), replace(proof, old_base_sha=self.head)):
+            with self.assertRaises(ValueError):
+                writer.run(packet, 'Return 42', parent_results=(parent,), parent_starts=(a,),
+                           integrated_parent=invalid)
+        self.assertFalse(writer.runtime.exists())
+        # The default native path must not reinterpret a historical parent as
+        # an ancestor of the new merge; only trusted integrated dispatch may.
+        with self.assertRaises(subprocess.SubprocessError):
+            writer.run(packet, 'Return 42', parent_results=(parent,), parent_starts=(a,))
+        # A failed old-path run has its own identity, use a separate dormant
+        # candidate directory for the explicit integrated proof.
+        writer = LocalWriter(self.repo, self.root / 'integrated-explicit', (sys.executable, str(self.writer)),
+                             (command, command), native_regression=True)
+        ordinary = LocalWriter(self.repo, self.root / 'integrated-ordinary', (sys.executable, str(self.writer)),
+                               (command, command), native_regression=False)
+        with self.assertRaises(ValueError):
+            ordinary.run(packet, 'Return 42', parent_results=(parent,), parent_starts=(a,),
+                         integrated_parent=proof)
+        self.assertFalse(ordinary.runtime.exists())
+        self.git('replace', a, base)
+        try:
+            with self.assertRaises(ValueError):
+                writer.run(packet, 'Return 42', parent_results=(parent,), parent_starts=(a,),
+                           integrated_parent=proof)
+        finally:
+            self.git('replace', '-d', a)
+        self.assertFalse(writer.runtime.exists())
+        wrong = replace(packet, authority=replace(packet.authority, exact_base_sha=base))
+        with self.assertRaises(ValueError):
+            writer.run(wrong, 'Return 42', parent_results=(parent,), parent_starts=(a,),
+                       integrated_parent=proof)
+        result = writer.run(packet, 'Return 42', parent_results=(parent,), parent_starts=(a,),
+                            integrated_parent=proof)
+        self.assertEqual(result.status, 'checks_passed')
+        self.assertEqual(self.git('rev-parse', result.result_head_sha + '^').strip(), merge)
+        self.assertIn(b'answer.py', result.patch.read_bytes())
+        self.assertNotIn(b'limit.py', result.patch.read_bytes())
+        self.assertEqual(json.loads((result.report.parent / 'task.json').read_text())['parent_results'], [parent])
+        self.assertEqual(writer.run(packet, 'Return 42', parent_results=(parent,), parent_starts=(a,),
+                                    integrated_parent=proof).result_head_sha, result.result_head_sha)
+        with self.assertRaisesRegex(ValueError, 'another task input'):
+            writer.run(packet, 'Return 42', parent_results=(parent,), parent_starts=(a,),
+                       integrated_parent=replace(proof, operation_key='e' * 64))
+        self.git('update-ref', ref, base)
+        with self.assertRaises(ValueError):
+            writer.run(packet, 'Return 42', parent_results=(parent,), parent_starts=(a,),
+                       integrated_parent=proof)
+
     def test_changed_verification_command_cannot_reuse_previous_success(self):
         first = self.runner()
         first.run(self.packet, 'Return 42')
@@ -784,15 +888,10 @@ class LocalWriterTests(unittest.TestCase):
             self.assertEqual(owned_signals, [signal.SIGTERM, signal.SIGKILL])
             self.assertIn(b'return 41', result.patch.read_bytes())
             pid = int(pid_file.read_text())
-            def stopped():
-                try:
-                    return Path(f'/proc/{pid}/stat').read_text().rsplit(')', 1)[1].split()[0] == 'Z'
-                except FileNotFoundError:
-                    return True
             deadline = time.monotonic() + 1
-            while not stopped() and time.monotonic() < deadline:
+            while not _descendant_stopped(pid) and time.monotonic() < deadline:
                 time.sleep(0.01)
-            self.assertTrue(stopped(), 'owned descendant remained live after task timeout')
+            self.assertTrue(_descendant_stopped(pid), 'owned descendant remained live after task timeout')
             self.assertIn('return 0', (self.repo / 'answer.py').read_text())
         finally:
             if pid_file.exists():
@@ -858,15 +957,10 @@ class LocalWriterTests(unittest.TestCase):
         # The worktree of a stopped run stays in place: the caller holds it for quarantine.
         self.assertTrue(result.workspace.exists())
         pid = int(pid_file.read_text())
-        def stopped():
-            try:
-                return Path(f'/proc/{pid}/stat').read_text().rsplit(')', 1)[1].split()[0] == 'Z'
-            except FileNotFoundError:
-                return True
         deadline = time.monotonic() + 1
-        while not stopped() and time.monotonic() < deadline:
+        while not _descendant_stopped(pid) and time.monotonic() < deadline:
             time.sleep(0.01)
-        self.assertTrue(stopped(), 'owned descendant remained live after the outside stop')
+        self.assertTrue(_descendant_stopped(pid), 'owned descendant remained live after the outside stop')
 
     def test_deadline_records_the_deadline_reason_in_the_report(self):
         packet = self.packet.to_dict()

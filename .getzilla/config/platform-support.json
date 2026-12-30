@@ -9,7 +9,7 @@
   },
   "cells": [
     {"id":"linux-x64","os":"linux","arch":"x64","runner":"ubuntu-24.04","supported":true,"required":true,"qualification":"native-run-required"},
-    {"id":"linux-arm64","os":"linux","arch":"arm64","runner":"ubuntu-24.04-arm","supported":true,"required":true,"qualification":"native-run-required"},
+    {"id":"linux-arm64","os":"linux","arch":"arm64","runner":"ubuntu-24.04-arm","supported":false,"required":false,"qualification":"unsupported","reason":"Owner decision 2026-12-30: Linux arm64 left the required matrix as an extra shard; only Linux x64 has a real verification environment. Toolchain pins stay declared for a later return."},
     {"id":"macos-x64","os":"macos","arch":"x64","runner":"macos-15-intel","supported":true,"required":true,"qualification":"native-run-required"},
     {"id":"macos-arm64","os":"macos","arch":"arm64","runner":"macos-15","supported":true,"required":true,"qualification":"native-run-required"},
     {"id":"windows-x64","os":"windows","arch":"x64","runner":"windows-2025","supported":true,"required":true,"qualification":"native-run-required"},

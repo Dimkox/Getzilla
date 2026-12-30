@@ -261,14 +261,20 @@ class SelectedRunLicenseTests(unittest.TestCase):
         self.assertEqual(prepared["preparation_scope"], "selected-native-security-run")
         forged = copy.deepcopy(result)
         forged["selected_run"]["conditions"] = []
-        refused = cli.preparation_result(profile, source, source, obligations, [], forged, now=NOW)
-        self.assertEqual(refused["status"], "unavailable")
-        for field in ("gaps", "raw_coverage"):
-            with self.subTest(field=field):
-                forged = copy.deepcopy(result)
-                forged[field] = [] if field == "gaps" else {"complete": True}
-                refused = cli.preparation_result(profile, source, source, obligations, [], forged, now=NOW)
-                self.assertEqual(refused["status"], "unavailable")
+        # The waiver of the license verdict is one product switch, not a property of the evidence.
+        waived = cli.preparation_result(profile, source, source, obligations, [], forged, now=NOW)
+        self.assertEqual(waived["status"], "prepared", waived["gaps"])
+        self.assertNotIn("artifact-license-input-unverified", waived["gaps"])
+        self.assertEqual(waived["license_inputs"]["selected_run"]["conditions"], [])
+        with mock.patch.object(cli, "LICENSE_REVIEW_REQUIRED", True):
+            refused = cli.preparation_result(profile, source, source, obligations, [], forged, now=NOW)
+            self.assertEqual(refused["status"], "unavailable")
+            for field in ("gaps", "raw_coverage"):
+                with self.subTest(field=field):
+                    forged = copy.deepcopy(result)
+                    forged[field] = [] if field == "gaps" else {"complete": True}
+                    refused = cli.preparation_result(profile, source, source, obligations, [], forged, now=NOW)
+                    self.assertEqual(refused["status"], "unavailable")
 
     def test_finalizer_names_scoped_pass_and_keeps_raw_global_incomplete(self):
         from tests.test_security_cli import SecurityCliTests

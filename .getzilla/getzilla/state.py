@@ -1172,7 +1172,10 @@ def has_valid_approval(
     *,
     action: str | None = None,
     resource: str | None = None,
-) -> bool:
+    reason: str | None = None,
+    policy_id: str | None = None,
+    return_digest: bool = False,
+) -> bool | str:
     """Recheck exact task/epoch/owner and all existing source, resource and TTL fences."""
     route = get_active_route(root)
     if route:
@@ -1222,16 +1225,21 @@ def has_valid_approval(
         kind = approval_record_kind(approval)
         if kind not in {'active', 'operational'}:
             continue
+        if reason is not None and approval.get('reason') != reason:
+            continue
+        if policy_id is not None and (kind != 'operational' or
+                approval['operational_binding'].get('policy_id') != policy_id):
+            continue
         query = {**bindings, '_query': (scope, action, normalized_resource)}
         if kind == 'active':
             if _approval_matches(root, approval, route, query, head, now, strict='extension' in approval):
-                return True
+                return _grant_digest(approval) if return_digest else True
             continue
         from .operational_admission import admits
 
         if (_approval_matches(root, approval, route, query, head, now, operational=True)
                 and admits(root, route, approval, now, action, normalized_resource)):
-            return True
+            return _grant_digest(approval) if return_digest else True
     return False
 
 

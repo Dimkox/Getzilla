@@ -52,3 +52,23 @@ review/merge/deployment behavior or accounting/receipt/state contract is
 changed. A future complete independently qualified census requires separate
 reviewed authority over every affected effect/mutator plus a held supervisor
 and exact remote re-observation; do not substitute a database owner session.
+
+## Explicit local publisher diagnostic
+
+Once the corresponding reviewed package is available, the existing
+repository operator can run `python -m getzilla_factory.publish_inventory`
+with the Factory venv. This is read-only and offline, never needs sudo,
+creates no directories/files or credentials, and does not change the
+publisher's existing delivery/retry behavior. It separately inventories
+actual worker outbox and operator-private journal (including journal entries
+whose export is missing) with bounded all-entry double reads, exact manifest
+identity, actual bundle header and stale fingerprint comparison. It reports
+run/issue and coarse stage/condition only, no source payload, and distinguishes
+ambiguous publication, mismatched export and locally reviewed-but-unverified
+remote. Unknown/missing scope or malformed/over-limit scans are not empty or
+idle. The selector's private admissions and actual GitHub/Jira state are
+unobserved by this tool. `complete` and `idle` are always false. Do not use
+this local diagnostic to authorize deployment, reset a journal, or replay an
+uncertain operation; independently verify the authoritative remote and
+existing operational custody. No service, timer, permission or production
+configuration is installed or modified by this diagnostic.

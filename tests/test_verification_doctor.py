@@ -3191,8 +3191,10 @@ class Low336ScannerOwnershipTests(unittest.TestCase):
                             offline.assert_not_called()
                             online.assert_not_called()
                             owned_mirror = Path(directory) / 'owned-mirror'
+                            # A fixed version keeps the finding open; a finding without one is a third-party deferral.
                             record = {'id': 'OWNED-2026-1', 'aliases': [], 'affected': [{
-                                'package': {'ecosystem': 'PyPI', 'name': 'owned-fixture'}, 'versions': ['1.0']}]}
+                                'package': {'ecosystem': 'PyPI', 'name': 'owned-fixture'}, 'versions': ['1.0'],
+                                'ranges': [{'type': 'ECOSYSTEM', 'events': [{'introduced': '0'}, {'fixed': '1.0.1'}]}]}]}
                             _mirror(owned_mirror, 'PyPI', [record])
                             os.environ['GETZILLA_OSV_DB'] = str(owned_mirror)
                             report = known_vulns.scan(root, fetch=forbidden_fetch)

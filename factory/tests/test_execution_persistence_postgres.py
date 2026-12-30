@@ -76,6 +76,10 @@ from factory.tests.test_execution_service import (
 from factory.tests.test_postgres_integration import DATABASE_URL, NOW, OPERATOR, WORKER
 from factory.tests.postgres_fixture_reset import reset_fixture_tables
 from factory.tests.recovery_fixtures import recovery_candidate_for_run
+from getzilla_factory.release_dispatch import ReleaseDispatchError, ReleaseDispatchJournal
+from factory.tests.test_release_dispatch import (
+    ACTOR as RELEASE_DISPATCH_ACTOR, intent as release_dispatch_intent, tag as release_dispatch_tag,
+)
 
 
 def _pre_revision_is_killed(cursor, repositories):
@@ -320,6 +324,130 @@ class RecoveryContentionAcceptanceTests(unittest.TestCase):
     DATABASE_URL, "FACTORY_TEST_DATABASE_URL must name a disposable database"
 )
 class ExecutionPersistencePostgresTests(unittest.TestCase):
+    def release_dispatch_journal(self, **options):
+        return ReleaseDispatchJournal(self.runtime_store(), RELEASE_DISPATCH_ACTOR,
+                                      authority=options.pop("authority", mock.Mock(return_value=True)), **options)
+
+    def test_release_dispatch_concurrent_tag_reservation_once_and_reconnect_unknown(self):
+        value = release_dispatch_intent("9.0.101")
+        with ThreadPoolExecutor(max_workers=8) as pool:
+            states = list(pool.map(lambda _: self.release_dispatch_journal().reserve(value, "tag"), range(8)))
+        self.assertEqual(states.count("reserved"), 1)
+        self.assertEqual(states.count("unknown"), 7)
+        self.assertEqual(self.release_dispatch_journal().reserve(value, "tag"), "unknown")
+        with self.assertRaises(StoreError):
+            self.release_dispatch_journal().reserve(replace(value, artifact_sha256="e" * 64), "tag")
+        with self.assertRaises(StoreError):
+            ReleaseDispatchJournal(
+                self.runtime_store(), replace(RELEASE_DISPATCH_ACTOR, actor_id="other-host"),
+                authority=mock.Mock(return_value=True)).reserve(value, "tag")
+        with self.runtime_store()._transaction() as cursor:
+            cursor.execute("SELECT count(*) FROM factory.command_results WHERE idempotency_key=%s",
+                           (value.key("tag"),))
+            self.assertEqual(cursor.fetchone()[0], 1)
+
+    def test_release_dispatch_reservation_state_never_records_or_authorizes_write(self):
+        value=release_dispatch_intent('9.0.106')
+        authority=mock.Mock(return_value=True)
+        journal=self.release_dispatch_journal(authority=authority)
+        self.assertEqual(journal.reservation_state(value,'tag'),'absent')
+        self.assertEqual(journal.reservation_state(value,'release'),'absent')
+        authority.assert_not_called()
+        with self.runtime_store()._transaction() as cursor:
+            cursor.execute('SELECT count(*) FROM factory.command_results WHERE idempotency_key=%s',(value.key('tag'),))
+            self.assertEqual(cursor.fetchone()[0],0)
+        self.assertEqual(journal.reserve(value,'tag'),'reserved')
+        authority.reset_mock()
+        self.assertEqual(journal.reservation_state(value,'tag'),'unknown')
+        authority.assert_not_called()
+        with self.assertRaises(StoreError):
+            journal.reservation_state(replace(value,artifact_sha256='e'*64),'tag')
+
+    def test_release_dispatch_authority_rechecked_inside_lock_and_does_not_reserve_on_refusal(self):
+        value = release_dispatch_intent("9.0.102")
+        authority = mock.Mock(side_effect=[True, False])
+        with self.assertRaisesRegex(ReleaseDispatchError, "authority_refused"):
+            self.release_dispatch_journal(authority=authority).reserve(value, "tag")
+        self.assertEqual(authority.call_args_list, [mock.call(value, "tag")] * 2)
+        self.assertEqual(self.release_dispatch_journal().reserve(value, "tag"), "reserved")
+
+    def test_release_dispatch_release_requires_matching_tag_reservation_and_independent_readback(self):
+        value = release_dispatch_intent("9.0.103")
+        observer = mock.Mock(return_value=release_dispatch_tag(value))
+        with self.assertRaisesRegex(ReleaseDispatchError, "tag_reservation_missing"):
+            self.release_dispatch_journal(observe_tag=observer).reserve(value, "release")
+        observer.assert_not_called()
+        self.assertEqual(self.release_dispatch_journal().reserve(value, "tag"), "reserved")
+        for bad in (None, True, replace(release_dispatch_tag(value), source_tree="f" * 40)):
+            with self.subTest(bad=bad), self.assertRaisesRegex(ReleaseDispatchError, "tag_readback"):
+                self.release_dispatch_journal(observe_tag=mock.Mock(return_value=bad)).reserve(value, "release")
+        with self.assertRaises(StoreError):
+            self.release_dispatch_journal(observe_tag=observer).reserve(replace(value, artifact_sha256="e" * 64), "release")
+        with self.assertRaisesRegex(ReleaseDispatchError, "authority_refused"):
+            self.release_dispatch_journal(observe_tag=observer, authority=mock.Mock(side_effect=[True, True, False])).reserve(
+                value, "release")
+        self.assertEqual(self.release_dispatch_journal(observe_tag=observer).reserve(value, "release"), "reserved")
+        self.assertEqual(self.release_dispatch_journal().reserve(value, "release"), "unknown")
+        self.assertEqual(observer.call_count, 2)
+
+    def test_release_dispatch_completion_checks_exact_independent_release_readback(self):
+        value = release_dispatch_intent("9.0.104")
+        exact = dict(repository="Dimkox/Getzilla", tag="v" + value.version,
+                     tag_object="d" * 40, source_commit=value.source_commit, source_tree=value.source_tree,
+                     release_id=11, asset_id=12, artifact_name=value.artifact_name,
+                     artifact_sha256=value.artifact_sha256, artifact_size=value.artifact_size,
+                     url=f"https://github.com/Dimkox/Getzilla/releases/tag/v{value.version}")
+        with self.assertRaisesRegex(ReleaseDispatchError, "release_reservation_missing"):
+            self.release_dispatch_journal(observe_release=mock.Mock(return_value=exact)).complete(value)
+        self.release_dispatch_journal().reserve(value, "tag")
+        self.release_dispatch_journal(observe_tag=mock.Mock(return_value=release_dispatch_tag(value))).reserve(value, "release")
+        self.assertEqual(self.release_dispatch_journal().complete(value), "unknown")
+        for bad in (True, {**exact, "artifact_sha256": "e" * 64}, {**exact, "tag_object": "f" * 40}):
+            with self.subTest(bad=bad), self.assertRaisesRegex(ReleaseDispatchError, "release_readback"):
+                self.release_dispatch_journal(observe_release=mock.Mock(return_value=bad)).complete(value)
+        observer = mock.Mock(return_value=exact)
+        self.assertEqual(self.release_dispatch_journal(observe_release=observer).complete(value), "observed")
+        self.assertEqual(self.release_dispatch_journal(observe_release=observer).complete(value), "observed")
+        with self.assertRaises(StoreError):
+            self.release_dispatch_journal(observe_release=mock.Mock(return_value={**exact, "release_id": 13})).complete(value)
+        self.assertEqual(self.release_dispatch_journal().complete(value), "unknown")
+        self.assertEqual(self.release_dispatch_journal().reserve(value, "release"), "unknown")
+        with self.runtime_store()._transaction() as cursor:
+            cursor.execute("SELECT count(*) FROM factory.command_results WHERE idempotency_key=%s",
+                           (value.key("observed"),))
+            self.assertEqual(cursor.fetchone()[0], 1)
+
+    def test_release_asset_bytes_and_identity_share_one_durable_receipt(self):
+        from hashlib import sha256
+        raw=b'exact release asset'
+        value=replace(release_dispatch_intent('9.0.105'),artifact_sha256=sha256(raw).hexdigest(),artifact_size=len(raw))
+        exact=dict(repository='Dimkox/Getzilla',tag=value.tag,tag_object='d'*40,
+            source_commit=value.source_commit,source_tree=value.source_tree,release_id=11,asset_id=12,
+            artifact_name=value.artifact_name,artifact_sha256=value.artifact_sha256,artifact_size=value.artifact_size,
+            url=f'https://github.com/Dimkox/Getzilla/releases/tag/{value.tag}')
+        self.release_dispatch_journal().reserve(value,'tag')
+        self.release_dispatch_journal(observe_tag=mock.Mock(return_value=release_dispatch_tag(value))).reserve(value,'release')
+        changed={**exact,'asset_id':13}
+        with self.assertRaisesRegex(ReleaseDispatchError,'release_asset_observation_changed'):
+            self.release_dispatch_journal(observe_release=mock.Mock(side_effect=[exact,changed])).complete_bytes(value,lambda *_:raw)
+        with self.assertRaisesRegex(ReleaseDispatchError,'release_asset_bytes_mismatch'):
+            self.release_dispatch_journal(observe_release=mock.Mock(return_value=exact)).complete_bytes(value,lambda *_:b'wrong')
+        with self.runtime_store()._transaction() as cursor:
+            cursor.execute('SELECT count(*) FROM factory.command_results WHERE idempotency_key=%s',(value.key('observed'),))
+            self.assertEqual(cursor.fetchone()[0],0)
+        observer=mock.Mock(return_value=exact)
+        reader=mock.Mock(return_value=raw)
+        journal=self.release_dispatch_journal(observe_release=observer)
+        self.assertEqual(journal.complete_bytes(value,reader),('observed',raw))
+        reader.assert_called_once_with(value,exact)
+        self.assertEqual(journal.verified_observation(value),exact)
+        with self.assertRaises((ReleaseDispatchError,StoreError)):
+            self.release_dispatch_journal(observe_release=mock.Mock(return_value=changed)).verified_observation(value)
+        self.assertEqual(journal.complete_bytes(value,reader),('observed',raw))
+        with self.runtime_store()._transaction() as cursor:
+            cursor.execute('SELECT result FROM factory.command_results WHERE idempotency_key=%s',(value.key('asset_verified'),))
+            self.assertEqual(cursor.fetchone()[0]['observation'],exact)
+
     @classmethod
     def setUpClass(cls):
         PostgresMigrator(DATABASE_URL).apply()
@@ -7039,10 +7167,10 @@ class FreshClusterArtifactAttestorMigrationTests(unittest.TestCase):
             )
 
         migrations = discover_migrations()
-        if (len(migrations) != 34 or
-                [item.version for item in migrations] != list(range(1, 35)) or
+        if (len(migrations) != 36 or
+                [item.version for item in migrations] != list(range(1, 37)) or
                 migrations[14].name != "015_execution_canonical_persistence.sql"):
-            raise AssertionError("fresh-cluster test requires the complete current migration history 001..034")
+            raise AssertionError("fresh-cluster test requires the complete current migration history 001..036")
         with psycopg.connect(FRESH_CLUSTER_DATABASE_URL) as connection:
             with connection.cursor() as cursor:
                 cursor.execute("SELECT to_regnamespace('factory'),to_regrole('factory_artifact_attestor')")

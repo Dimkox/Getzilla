@@ -144,6 +144,13 @@ Keep the timer disabled during installation.
 5. Run `systemctl enable --now getzilla-factory-intake.timer`. Check the
    first hourly result and the stored task count. A submission can be a replay.
 
+`github_reader_timeout` means the isolated public reader exceeded 15 seconds.
+The reader limits DNS waits inside its sandbox. The timeout alone does not
+identify which part of the read stalled. A failed branch read reports
+`trusted_base_unavailable`. A verified revision mismatch reports `main_changed`.
+Check the selected issue, base, admission ledger and task count before resuming.
+Keep the original pin and label. A read failure gives no evidence of a model refusal.
+
 For an approved retry of #857, first install the new base and repeat the
 worker stability checks. Run `gf_deploy.sh retry-packet SHA` as root.
 The command runs the ledger change as UID 994 under the scan lock.
@@ -167,6 +174,85 @@ release with the old ledger path, move the latest stopped database back as
 UID 994 after checking that no sidecars or conflicting ledger exist.
 Restore the saved units and release. Reload the system manager and verify the previous services.
 Check existing work before resuming.
+
+## Linux-only profile cutover and rollback
+
+The first Linux-only mission is one owner-approved issue on
+`Dimkox/Getzilla:l5/linux-only-20261225`. The root-owned nonsecret
+`/etc/systemd/system/getzilla-packet.conf` is the only host selector. It binds the
+exact approved release SHA, ref and positive issue number. Do not copy these
+settings into worker, Factory or Jira environment files. A profile is not a
+publication grant, and it does not change M0, CI, review or approval rules.
+
+1. Hold an approved quiescent window. Disable and stop the system intake and
+   publish-export timers, and the repository operator's `gz-publish.timer`.
+   Stop any automerge or other publication schedulers and prevent manual starts.
+   Verify the complete authoritative task inventory, not the sampled report.
+   No task may be active, leased or queued. Reconcile all outstanding branch,
+   PR, review and release operations against independent exact remote evidence;
+   no ambiguous or uncertain publication may remain. The local offline
+   `getzilla_factory.publish_inventory` diagnostic for each relevant profile is
+   supplemental only: its `idle` and `complete` flags are never authorization.
+   Preserve all main and Linux ledger, clone, ready, outbox and journal state.
+2. Stop the worker and server, intake and sync, selector/export, and operator
+   publisher. Verify the units are inactive. With the old release still
+   current, use its `gf_deploy.sh intake-off OLD_SHA` if intake was installed;
+   the old installer must remove its own exact disabled unit templates and
+   overrides before the selector changes. Back up the exact old release link,
+   unit files, selector and private state. Stop and retain the publisher unit
+   templates until their approved replacements are installed. Hold the window
+   across the remaining steps; a missing manager, running unit, enabled timer,
+   old intake unit, unknown task or remote effect blocks the switch.
+3. Prepare the approved Linux release and worker clone by the existing
+   qualified release procedure. While all services remain stopped, use
+   `gf_deploy.sh packet-worker SHA l5/linux-only-20261225 ISSUE`. The command
+   checks the fixed manager states and old intake unit absence before a ref or
+   mission change. It does not prove complete remote quiescence. Read back the
+   exact selector. Use `gf_deploy.sh intake-linux-ledger SHA` once to provision
+   the separate `/var/lib/getzilla-factory-intake/admission-linux-only-20261225.sqlite`.
+   Never reinitialize a lost ledger; restore its verified backup. Then use
+   `gf_deploy.sh intake SHA` to install disabled intake units. Install the
+   matching reviewed publisher selector/export/operator unit templates and
+   read back their exact selector dependency. While the existing user
+   `gz-automerge.service` and `gz-automerge.timer` remain stopped and disabled,
+   install the reviewed `factory/runtime/gz-automerge-linux-only.conf.in` as
+   the operator's `gz-automerge.service.d/90-linux-mvp.conf`. Preserve the other
+   drop-ins; reload the user manager and read back the exact fixed release
+   venv, repository and `--drive` ExecStart. The existing timer now selects the
+   single published PR, invokes normal automerge and observes local delivery.
+   Do not add a timer or enable either profile's timers yet.
+4. Verify source and target identity. The selected clone is
+   `/var/lib/getzilla-intake-sync-linux-only-20261225/clone`. Selector ready
+   and export paths are `/var/lib/getzilla-factory-publish-select-linux-only/ready.json`
+   and `/var/lib/getzilla-factory-publish-linux-only/outbox`, with the operator
+   journal `~/.local/state/gz-publish-linux-only`. All consumers must agree on
+   the same selected ref and issue. A missing selector stops all new publisher
+   units; do not remove or guess it. Start only the approved worker/server,
+   verify the exact `Factory packet v2 SHA INVOCATION l5/linux-only-20261225 issue=ISSUE`
+   worker status, health and required stable-worker wait. Then run one bounded
+   intake and normal verified publication for that issue. Actual independent
+   review and required CI remain mandatory. Enable timers only after verifying
+   the intended operation. A new issue number needs a new quiescent cutover.
+5. Roll back in reverse under the same authoritative quiescence conditions.
+   Disable and stop timers/services, reconcile exact effects and run
+   `gf_deploy.sh intake-off CURRENT_SHA` using the current release **before**
+   changing it. Then use `gf_deploy.sh packet-worker-off CURRENT_SHA l5/linux-only-20261225 ISSUE`
+   with the exact active issue. This removes packet worker/server drop-ins
+   and atomically retains `FACTORY_PACKET_BASE_REF=main` in the root-owned
+   selector for the prior main/DAG publisher. Do not delete the selector or
+   any ledger/outbox/journal. Restore the approved previous release, units and
+   exact clone; restore the prior automerge ExecStart by removing only the
+   Linux-specific drop-in after verifying its saved identity, then reload the
+   user manager and check the previous command before resuming the same timer.
+   If the prior worker was the ordinary main packet worker,
+   select `gf_deploy.sh packet-worker OLD_SHA main`. For a previous DAG worker,
+   leave the explicit main-only selector. Main/DAG-only installations of the
+   new publisher units must provision that main-only selector with
+   `gf_deploy.sh packet-worker-off SHA main` before starting them. Reinstall
+   compatible prior intake units if needed; verify the previous worker, scope,
+   pending operations and health before resuming timers. An uncertain or
+   interrupted cutover blocks all service starts until the exact state is
+   reconciled. Never infer main from a missing Linux selector.
 
 ## Local API and CLI
 
@@ -332,3 +418,34 @@ The worker refuses to start without bubblewrap, without a product root, or on an
 
 `factory/tests/native_writer_chain_case.py` runs the chain from the intent to the completed node on a disposable
 PostgreSQL. The model answer in this case is fixed. The case does not qualify a live model.
+
+### Select native delivery for the existing Linux publisher
+
+The packet publisher keeps its ten-minute interval. Use the native settings only for
+an approved graph on `l5/linux-only-20261225`. Require the separately provisioned
+root-owned native profile, independent role settings, reviewed holdout and live M0
+source. The timer supplies no authority.
+
+1. Stop the packet schedulers in the quiescent window above. Reconcile outstanding
+   operations and save the old units and timer states. Run the existing
+   `gf_deploy.sh packet-worker-off` for the installed packet selection before
+   installing the native writer. Keep the one-line `FACTORY_PACKET_BASE_REF=main`
+   selector. Both packet worker and server drop-ins must be absent.
+2. Install the release's `getzilla-native-handoff-sync.service.in` and
+   `getzilla-native-handoff-sync.timer.in` as system units without the `.in`
+   suffix. Use the existing independent sync account. Verify a successful sync
+   of the protected tip before enabling the sync timer.
+3. Install `gz-publish-native.service.conf.in` and `gz-publish-native.timer.conf.in`
+   as `90-native.conf` under the operator's `gz-publish.service.d/` and
+   `gz-publish.timer.d/`, respectively. Keep the original service and timer.
+   Reload both managers after changing their units. Check the effective settings
+   and operator role bindings before starting the existing publisher timer.
+4. On an idle host the two timer waits including accuracy total at most 220 seconds.
+   Job runtime and network delays can still exhaust the 300-second M0 window.
+   On `continuation_waiting_m0`, check the external observation for the exact
+   merge and policy. Never reuse an expired observation.
+
+For rollback, stop both timers and reconcile in-flight work. Remove only the two
+native overrides installed in this change. Restore the saved units and selected
+profile under the same quiescence checks. Reload both managers and verify the
+packet interval and selected SHA before restoring the previous timer states.

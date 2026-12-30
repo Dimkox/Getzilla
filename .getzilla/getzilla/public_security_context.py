@@ -17,7 +17,7 @@ from .verification_actions import retain_stop, stop_details, updated_stop
 from .security_data import MAX_AGE_SECONDS, SecurityDataError
 from .security_artifacts import ArtifactError
 from .security_inventory import canonical_digest
-from .security_license_contracts import _repository_identity
+from .security_license_contracts import LICENSE_REVIEW_REQUIRED, _repository_identity
 from .security_osv_snapshot import VulnerabilityError, _source_git_root
 from .security_tools import _environment
 
@@ -180,7 +180,7 @@ def _profile_declaration(source,inventory,roots,run,policy,*,now=None,image_arti
         'security-kev': ['kev', *osv, *images] if counts['dependencies'] or counts['images'] else [],
         'security-epss': ['epss', *osv, *images] if counts['dependencies'] or counts['images'] else [],
         'security-malicious-packages': osv,
-        'security-licenses': ['artifact-license-catalog'] if any(counts.values()) else [],
+        'security-licenses': ['artifact-license-catalog'] if any(counts.values()) and LICENSE_REVIEW_REQUIRED else [],
         'security-container-images': images}
     body['image_profile'] = None
     if counts['images']:
@@ -304,7 +304,7 @@ _PREPARATION_STAGES = frozenset(('setup', 'source-binding', 'profile-declaration
     'tool-provision', 'feeds', 'package-artifacts', 'image-artifacts', 'image-database',
     'obligations', 'licenses', 'final-binding', 'prepare-inputs', 'prepare-result', 'package-target',
     'factory-target','factory-acquisition','factory-output','license-run-scope','action-source','release-tool-source',
-    'checker-tool-source'))
+    'checker-tool-source', 'snapshot-cache'))
 _PREPARATION_KINDS = frozenset(('artifact', 'security-data', 'oci', 'inventory', 'os',
     'key', 'type', 'value', 'runtime', 'other'))
 _PREPARATION_CODES = frozenset(('artifact-acquisition', 'artifact-origin', 'artifact-size',
@@ -316,7 +316,28 @@ _PREPARATION_CODES = frozenset(('artifact-acquisition', 'artifact-origin', 'arti
     'artifact-action-selector','artifact-action-source-count','artifact-action-source-provider','artifact-action-stale','artifact-action-transport',
     'artifact-npm-integrity','artifact-npm-metadata','artifact-npm-origin','artifact-npm-stale','artifact-npm-budget',
     'artifact-npm-cache','artifact-npm-transport','artifact-archive','artifact-family-preparation','artifact-context',
-    'license-conflict','license-metadata-missing','license-text-review','license-obligation-missing','license-transitive-coverage','other'))
+    'license-conflict','license-metadata-missing','license-text-review','license-obligation-missing','license-transitive-coverage',
+    'license-text-unrecognized',
+    'license-term-unproved',
+    'unsupported-postgres-components',
+    'dpkg-file-list-unproved',
+    'dpkg-copyright-missing',
+    'dpkg-legacy-license-scope',
+    'dpkg-binary-license-scope',
+    'license-common-text-missing',
+    'python-record-missing',
+    'python-record-mismatch',
+    'python-record-unhashed',
+    'python-license-file-missing',
+    'pip-vendor-declaration-unsupported',
+    'pip-vendor-files-missing',
+    'cpython-bundled-terms-unproved',
+    'unsupported-apk-components',
+    'unsupported-tool-bundle-components',
+    'unsupported-go-components',
+    'unattributed-software',
+    'software-catalog-empty',
+    'other'))
 
 
 def _preparation_detail(value):

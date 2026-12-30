@@ -75,6 +75,9 @@ def _validate_schema(connection):
 
 
 class PublicationStore:
+    request_type = PublicationRequestV1
+    scope = "owner-controlled-filesystem"
+
     def __init__(self, root: Path, *, readonly: bool = False):
         self.root = Path(root)
         self._root_descriptor = private_root(self.root)
@@ -165,11 +168,11 @@ class PublicationStore:
         ).fetchone()
         if row is None:
             raise PublicationError("publication_request_unavailable")
-        request = PublicationRequestV1.from_dict(decode(bytes(row[0])))
+        request = self.request_type.from_dict(decode(bytes(row[0])))
         if request.request_digest != request_digest or row[1] not in PHASES:
             raise PublicationError("publication_state_record")
         return {
-            "schema_version": 1, "scope": "owner-controlled-filesystem",
+            "schema_version": 1, "scope": self.scope,
             "request": request.to_dict(), "phase": row[1],
             "observation": decode(bytes(row[2])) if row[2] is not None else None,
             "grant_digest": row[3], "reason": row[4], "updated_at": row[5],
@@ -222,6 +225,7 @@ class LandingPublicationCoordinator:
                 action, artifact_ref, restore_from
             ):
                 raise PublicationError("publication_idempotency_conflict")
+            self._bound_request(previous)
             return previous
         baseline = self.adapter.observe()
         artifact_digest = desired_release = desired_manifest = None
@@ -251,12 +255,11 @@ class LandingPublicationCoordinator:
 
     def apply(self, request_digest, authority):
         saved = self.store.get(request_digest)
+        request = self._bound_request(saved)
         if saved["phase"] == "inflight":
             return self.reconcile(request_digest)
         if saved["phase"] != "prepared":
             return saved
-        request = PublicationRequestV1.from_dict(saved["request"])
-        self._target(request)
         observation = self.adapter.observe(request.desired_release)
         if self._achieved(request, observation):
             return self.store.transition(request, "prepared", self._success(request), observation=observation,
@@ -292,10 +295,9 @@ class LandingPublicationCoordinator:
 
     def reconcile(self, request_digest):
         saved = self.store.get(request_digest)
+        request = self._bound_request(saved)
         if saved["phase"] != "inflight":
             return saved
-        request = PublicationRequestV1.from_dict(saved["request"])
-        self._target(request)
         try:
             observation = self.adapter.observe(request.desired_release)
         except Exception:  # noqa: BLE001 - unavailable observation must never replay writes
@@ -306,6 +308,18 @@ class LandingPublicationCoordinator:
                                          observation=observation, reason="effect_observed")
         return self.store.transition(request, "inflight", "needs_human", observation=observation,
                                      reason="effect_ambiguous_no_replay")
+
+    def status(self, request_digest):
+        saved = self.store.get(request_digest)
+        self._bound_request(saved)
+        return saved
+
+    def _bound_request(self, saved):
+        # Even observation-only and terminal replays are receipts for exactly
+        # one target; no other configured adapter may return their success.
+        request = PublicationRequestV1.from_dict(saved["request"])
+        self._target(request)
+        return request
 
     def _target(self, request):
         if request.target_digest != self.adapter.target.target_digest:

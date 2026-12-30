@@ -1,0 +1,11 @@
+[Unit]
+Description=Keep the native continuation source clone current independently of packet intake
+
+[Timer]
+OnActiveSec=1s
+OnUnitInactiveSec=30s
+AccuracySec=5s
+Unit=getzilla-native-handoff-sync.service
+
+[Install]
+WantedBy=timers.target

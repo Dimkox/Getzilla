@@ -1,0 +1,9 @@
+[Service]
+# Keep the mandatory packet selector. Only packet-worker-off is compatible.
+Environment=FACTORY_NATIVE_DELIVERY_ENABLED=true
+Environment=FACTORY_NATIVE_PACKET_SELECTOR=off
+Environment=GZ_AUTOMERGE_BASE_REF=l5/linux-only-20261225
+ExecStartPre=/usr/bin/test "${FACTORY_NATIVE_DELIVERY_ENABLED}" = true
+ExecStartPre=/usr/bin/test "${FACTORY_NATIVE_PACKET_SELECTOR}" = off
+ExecStartPre=/usr/bin/test "${FACTORY_PACKET_BASE_REF}" = main
+ExecStartPre=/usr/bin/test "${GZ_AUTOMERGE_BASE_REF}" = l5/linux-only-20261225

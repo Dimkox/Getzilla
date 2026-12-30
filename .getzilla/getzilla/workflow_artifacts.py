@@ -177,6 +177,7 @@ TASK_KEYS = {
     "green",
     "status",
     "enrichment_required",
+    "adapter_candidate_id",
 }
 SOURCE_STATUS_VALUES = {"pending", "in_progress", "complete"}
 # Conservative-superset BMAD story-status vocabulary around
@@ -407,7 +408,12 @@ def load_runtime_authority(root: Path, kind: str) -> dict[str, Any]:
         raise WorkflowArtifactError(f"active {kind} must be an object", code=kind)
     if kind == "route":
         required = {"route_id", "write_agent", "review_agents", "required_evidence"}
-        if set(data) - RUNTIME_ROUTE_KEYS or not required.issubset(data):
+        # Only the canonical owned route was validated by continuity above.
+        # Its existing lease binding is authority data, never a legacy pointer field.
+        allowed = RUNTIME_ROUTE_KEYS
+        if selected is not None and has_task_context(selected):
+            allowed = allowed | {"workspace_lease_required"}
+        if set(data) - allowed or not required.issubset(data):
             raise WorkflowArtifactError("active route has an invalid closed shape", code="route")
         if "schema_version" in data and data["schema_version"] != 1:
             raise WorkflowArtifactError("active route schema version is invalid", code="route")
@@ -562,7 +568,7 @@ def _task_metadata(bundle: SourceBundle) -> list[tuple[WorkflowSource, dict[str,
             if (
                 not isinstance(value, dict)
                 or set(value) - TASK_KEYS
-                or not TASK_KEYS.difference({"enrichment_required"}).issubset(value)
+                or not TASK_KEYS.difference({"enrichment_required", "adapter_candidate_id"}).issubset(value)
             ):
                 raise WorkflowArtifactError("AGB task metadata has unsupported or missing fields", code="task")
             annotated_keys.add(str(value["key"]))
@@ -755,6 +761,24 @@ def compile_task_graph(
     raw_tasks = _task_metadata(bundle)
     if len(raw_tasks) > MAX_TASKS:
         raise WorkflowArtifactError("task graph exceeds the task limit", code="limit")
+    adapter_tasks = [raw for _source, raw in raw_tasks if "adapter_candidate_id" in raw]
+    adapter_observation = None
+    if adapter_tasks:
+        if len(adapter_tasks) != 1 or _legacy_identity:
+            raise WorkflowArtifactError("exactly one current adapter task is required", code="adapter-source")
+        from .intake_publication import read_intake_cut
+        from .requirements_intake import IntakeError
+        from .product_sources import project_adapter_task_binding
+
+        try:
+            adapter_observation = read_intake_cut(root, include_product_sources=True)
+            selected = adapter_tasks[0]
+            binding = project_adapter_task_binding(
+                adapter_observation, selected["adapter_candidate_id"],
+                selected["covers"], adapter_observation["cut_digest"],
+            )["binding"]
+        except (IntakeError, KeyError, TypeError) as error:
+            raise WorkflowArtifactError("adapter source binding is not current", code="adapter-source") from error
     keys: set[str] = set()
     interim: list[dict[str, Any]] = []
     for source, raw in raw_tasks:
@@ -797,6 +821,10 @@ def compile_task_graph(
                            covers=sorted(covers), files=sorted(files), interfaces=sorted(interfaces),
                            red=red, green=green, enrichment_required=sorted(enrichment))
         stable_core.pop("status")
+        if "adapter_candidate_id" in raw:
+            if status_value != "pending" or enrichment:
+                raise WorkflowArtifactError("adapter task must be complete in shape and pending", code="adapter-source")
+            stable_core["adapter_source"] = binding
         if _legacy_identity:
             stable_core = {name: stable_core[name] for name in
                            ("key", "title", "covers", "files", "interfaces", "enrichment_required")}
@@ -816,6 +844,7 @@ def compile_task_graph(
                 "source_status": status_value,
                 "enrichment_required": sorted(enrichment),
                 "source_sha256": source.identity["sha256"],
+                **({"adapter_source": binding} if "adapter_candidate_id" in raw else {}),
             }
         )
     aggregate_references = sum(
@@ -857,6 +886,17 @@ def compile_task_graph(
         ancestors[task_id] = set(dependencies[task_id])
         for dependency in dependencies[task_id]:
             ancestors[task_id].update(ancestors[dependency])
+    if adapter_observation is not None:
+        adapter = next(task for task in interim if "adapter_source" in task)
+        for task in interim:
+            if (task is not adapter and set(task["covers"]) & set(adapter["covers"])
+                    and adapter["task_id"] not in ancestors[task["task_id"]]):
+                raise WorkflowArtifactError("adapter must precede dependent requirements", code="adapter-source")
+        try:
+            if read_intake_cut(root, include_product_sources=True) != adapter_observation:
+                raise WorkflowArtifactError("adapter intake cut changed", code="adapter-source")
+        except IntakeError as error:
+            raise WorkflowArtifactError("adapter intake cut is unavailable", code="adapter-source") from error
     file_owners: dict[str, list[str]] = {}
     for task in interim:
         for path in task["files"]:
@@ -874,7 +914,7 @@ def compile_task_graph(
             f"task criterion coverage mismatch: unknown={sorted(unknown)} missing={sorted(missing)}", code="coverage"
         )
     graph: dict[str, Any] = {
-        "schema_version": 1,
+        "schema_version": 2 if adapter_observation is not None else 1,
         "change_id": change_id,
         "source_manifest_digest": bundle.manifest_digest,
         "write_agent": writer,
@@ -883,7 +923,7 @@ def compile_task_graph(
     }
     graph["graph_digest"] = digest_without(graph, "graph_digest")
     validate_task_graph(graph)
-    if stored_graph is not None and stored_graph != graph:
+    if stored_graph is not None and stored_graph != graph and adapter_observation is None:
         legacy = compile_task_graph(root, change_id, bundle, route, _legacy_identity=True)
         if legacy == stored_graph:
             return legacy
@@ -900,7 +940,8 @@ def validate_task_graph(graph: Any) -> dict[str, Any]:
         "tasks",
         "graph_digest",
     }
-    if not isinstance(graph, dict) or set(graph) != required or graph.get("schema_version") != 1:
+    if (not isinstance(graph, dict) or set(graph) != required
+            or type(graph.get("schema_version")) is not int or graph["schema_version"] not in {1, 2}):
         raise WorkflowArtifactError("task graph has an invalid closed shape", code="graph-schema")
     _bounded_text(graph.get("change_id"), "change_id", minimum=3, maximum=128)
     _bounded_text(graph.get("write_agent"), "write_agent", maximum=MAX_AGENT_LENGTH)
@@ -937,8 +978,13 @@ def validate_task_graph(graph: Any) -> dict[str, Any]:
     task_ids: set[str] = set()
     task_keys: set[str] = set()
     aggregate = 0
+    adapter_count = 0
     for task in tasks:
-        if not isinstance(task, dict) or set(task) != expected_task_keys:
+        fields = expected_task_keys
+        if graph["schema_version"] == 2 and isinstance(task, dict) and "adapter_source" in task:
+            fields = expected_task_keys | {"adapter_source"}
+            adapter_count += 1
+        if not isinstance(task, dict) or set(task) != fields:
             raise WorkflowArtifactError("task record has an invalid closed shape", code="graph-schema")
         task_id = task.get("task_id")
         key = task.get("key")
@@ -979,7 +1025,24 @@ def validate_task_graph(graph: Any) -> dict[str, Any]:
             raise WorkflowArtifactError("task source status is invalid", code="graph-schema")
         if not isinstance(task.get("source_sha256"), str) or not re.fullmatch(r"[0-9a-f]{64}", task["source_sha256"]):
             raise WorkflowArtifactError("task source digest is invalid", code="graph-schema")
+        if "adapter_source" in task:
+            source = task["adapter_source"]
+            expected = {"candidate_id", "source_commit", "source_sha256", "cut_digest", "requirement_ids"}
+            if (not isinstance(source, dict) or set(source) != expected
+                    or any(not isinstance(source[field], str) or re.fullmatch(r"[0-9a-f]{64}", source[field]) is None
+                           for field in ("candidate_id", "source_sha256", "cut_digest"))
+                    or not isinstance(source["source_commit"], str)
+                    or re.fullmatch(r"(?:[0-9a-f]{40}|[0-9a-f]{64})", source["source_commit"]) is None
+                    or not covers or enrichment or task["source_status"] != "pending"):
+                raise WorkflowArtifactError("adapter source shape is invalid", code="graph-schema")
+            ids = _string_list(source["requirement_ids"], "requirement_ids", allow_empty=False,
+                               maximum_items=500, maximum_length=128)
+            if any(re.fullmatch(r"[A-Za-z0-9_.:/-]{1,128}", value) is None for value in ids):
+                raise WorkflowArtifactError("adapter source requirement is invalid", code="graph-schema")
+            aggregate += len(ids)
         aggregate += len(dependencies) + len(covers) + len(files) + len(interfaces)
+    if graph["schema_version"] == 2 and adapter_count != 1:
+        raise WorkflowArtifactError("exactly one adapter source is required", code="graph-schema")
     if aggregate > MAX_TASK_REFERENCES:
         raise WorkflowArtifactError("task graph aggregate reference limit exceeded", code="graph-schema")
     if any(dependency not in task_ids for task in tasks for dependency in task["depends_on"]):
@@ -1308,6 +1371,109 @@ def converge(
     validate_convergence_report(report)
     return report
 
+
+def continuation_scope(root, previous, current, *, digest):
+    """Classify rechecks between trusted native host snapshots, not accept results.
+
+    The caller owns the native workflow lock and supplies its existing authority
+    digest function. It must retain the predecessor's
+    actual snapshot. This read-only scope calculation neither observes a merge
+    effect nor transfers a semantic PASS. Even a preservation candidate
+    requires independent proof before it can become current evidence.
+    """
+    from getzilla.spec import canonical_spec_digest
+    from getzilla.util import _git_name_status, git_head, git_output
+
+    for snapshot in (previous, current):
+        graph = validate_task_graph(snapshot['graph'])
+        authority = snapshot['authority']
+        report = validate_convergence_report(snapshot['report'])
+        if (not re.fullmatch(r'[0-9a-f]{40}', snapshot['head'])
+                or authority['head_sha'] != snapshot['head']
+                or authority['route'] != snapshot['route']
+                or authority['spec_digest'] != canonical_spec_digest(snapshot['native'])
+                or snapshot['authority_digest'] != digest(authority)
+                or graph['change_id'] != snapshot['change']
+                or graph['source_manifest_digest'] != snapshot['bundle'].manifest_digest
+                or graph['graph_digest'] != digest_without(graph, 'graph_digest')
+                or report['status'] != 'pass'
+                or report['graph_digest'] != graph['graph_digest']
+                or report['source_manifest_digest'] != graph['source_manifest_digest']
+                or report['report_digest'] != digest_without(report, 'report_digest')):
+            raise WorkflowArtifactError('continuation-snapshot-mismatch')
+    if (previous['change'] != current['change'] or previous['route'] != current['route']
+            or previous['authority'].get('product_root_task_id') != current['authority'].get('product_root_task_id')
+            or previous['native'].get('objective') != current['native'].get('objective')):
+        raise WorkflowArtifactError('continuation-authority-changed')
+
+    # Re-observe the current native inputs under the caller's transition lock:
+    # mutable source bytes cannot be hidden behind a formerly valid snapshot.
+    actual_route = load_runtime_authority(root, 'route')
+    actual_change = load_runtime_authority(root, 'change')['change_id']
+    actual_bundle = load_source_manifest(root, workflow_paths(root, actual_change)['manifest'])
+    if (actual_route != current['route'] or actual_change != current['change']
+            or _load_native_spec(root, actual_change) != current['native']
+            or actual_bundle.to_dict() != current['bundle'].to_dict()
+            or compile_task_graph(root, actual_change, actual_bundle, actual_route,
+                                  stored_graph=current['graph']) != current['graph']):
+        raise WorkflowArtifactError('continuation-snapshot-mismatch')
+
+    # Existing product-intent normalization preserves hard obligations too.
+    # Check the native specification itself before selecting any old evidence.
+    for group in ('acceptance_criteria', 'invariants', 'forbidden_outcomes'):
+        old = {entry['id']: entry for entry in previous['native'].get(group, [])}
+        new = {entry['id']: entry for entry in current['native'].get(group, [])}
+        if any(new.get(key) != value for key, value in old.items()):
+            raise WorkflowArtifactError('continuation-original-obligation-changed')
+
+    old_head, new_head = previous['head'], current['head']
+    if (git_head(root) != new_head
+            or git_output(root, 'rev-parse', '--verify', old_head + '^{commit}') != old_head
+            or git_output(root, 'rev-parse', '--verify', new_head + '^{commit}') != new_head
+            or git_output(root, 'merge-base', old_head, new_head) != old_head):
+        raise WorkflowArtifactError('continuation-history-unavailable')
+    records = _git_name_status(root, 'diff', '--name-status', '-z', '-M',
+                               old_head, new_head, '--')
+    if records is None or git_head(root) != new_head:
+        raise WorkflowArtifactError('continuation-history-unavailable')
+    changed = set()
+    for row in records:
+        status = row['status']
+        if status in {'A', 'D', 'M', 'T'}:
+            changed.add(row['path'])
+        elif status[:1] in {'R', 'C'} and status[1:].isdigit():
+            changed.update((row['original_path'], row['path']))
+        else:
+            raise WorkflowArtifactError('continuation-history-unavailable')
+
+    old_nodes = {node['key']: node for node in previous['graph']['tasks']}
+    new_nodes = {node['key']: node for node in current['graph']['tasks']}
+    paths = {key: {path.casefold() for node in (old_nodes.get(key), new_nodes.get(key))
+                   if node is not None for path in node['files']} for key in old_nodes.keys() | new_nodes.keys()}
+    affected_paths = {path.casefold() for path in changed}
+    known_paths = set().union(*paths.values())
+    # Declared write scopes are not a complete read-dependency inventory.
+    # Unknown changed paths or source/spec drift cannot prove isolation.
+    if (affected_paths - known_paths
+            or previous['bundle'].manifest_digest != current['bundle'].manifest_digest
+            or previous['authority']['spec_digest'] != current['authority']['spec_digest']):
+        affected = set(new_nodes)
+    else:
+        affected = {key for key, node in new_nodes.items()
+                    if old_nodes.get(key) != node or paths[key] & affected_paths}
+    keys_by_id = {node['task_id']: key for key, node in new_nodes.items()}
+    while True:
+        dependent = {key for key, node in new_nodes.items()
+                     if any(keys_by_id[dep] in affected for dep in node['depends_on'])}
+        if dependent <= affected:
+            break
+        affected.update(dependent)
+    return dict(scope_version=1, previous_head_sha=old_head, current_head_sha=new_head,
+                previous_graph_digest=previous['graph']['graph_digest'],
+                current_graph_digest=current['graph']['graph_digest'],
+                changed_paths=sorted(changed), required_rechecks=sorted(affected),
+                preservation_candidates=sorted(new_nodes.keys() - affected),
+                retired_nodes=sorted(old_nodes.keys() - new_nodes.keys()))
 
 def workflow_paths(root: Path, change_id: str) -> dict[str, Path]:
     if not re.fullmatch(r"[A-Za-z0-9._:-]{3,128}", change_id):

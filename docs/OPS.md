@@ -91,7 +91,14 @@ deployment, enable `getzilla-factory-report.timer`, with rollback
 replaced unit files. Read `/var/lib/getzilla-factory-report/report.json` over the
 approved SSH route without sudo. Check freshness, mode `0644` and at most
 20 entries containing only issue, generation, state, failure detail, model and
-time. Do not change the publish or publish-select state directories. The local
+time. Keep this main report for the deployment check. For a selected Linux-only
+issue, read `report-linux-only.json` in the same directory. Check its own
+freshness, mode and exact issue number. The same field and row limits apply.
+An empty or stale report cannot prove a refusal. A result of
+`model_writer_usage_unavailable` means that the worker could not establish
+usage. Preserve the quarantine. Do not retry or report zero usage. When the main profile is
+active, the next successful refresh clears the Linux view.
+Do not change the publish or publish-select state directories. The local
 report does not make claw reachable when the approved SSH route is unavailable.
 
 Do not change sudo scope or deploy networking to work around an offline host.
@@ -106,3 +113,7 @@ the rotator's deployment separate from the Factory release.
 
 Decision trail: GZDEV-258 comments 11546, 11547, 11552, 11673, 12024 and 12032;
 GZDEV-400 comment 12033; GZDEV-265 comments 12034 and 12035.
+
+### Linux-only qualification branch
+
+The owner-designated isolated qualification branch `l5/linux-only-20261225` runs the existing Ubuntu/Linux checks without provisioning Windows or macOS runners. Set `GZ_AUTOMERGE_BASE_REF=l5/linux-only-20261225` only for that branch; exact Linux, independent review, owner confirmation and resolved threads remain mandatory. Main keeps its existing policy until an independently reviewed migration. The existing main M0 signing criteria are unchanged; Linux-only evidence does not claim Windows qualification or M0 certification.

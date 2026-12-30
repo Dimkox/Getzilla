@@ -33,7 +33,8 @@ from .architecture_diff import (ArchitectureError, MAX_GIT_OUTPUT_BYTES)
 from . import fsx
 from .package_status import _git_read, _git_registration_absent
 from .security_data import (OSV_BUCKET, OSV_ECOSYSTEMS, SecurityDataError,
-                            osv_aliases, osv_decision_ids, osv_coverage, publish_snapshot, qualified_packagist, read_snapshot)
+                            osv_aliases, osv_decision_ids, osv_coverage, publish_snapshot, qualified_packagist, read_snapshot,
+                            deferral_records)
 
 try:
     import tomllib
@@ -437,7 +438,7 @@ def collect_dependencies(root: Path, *, exclude: Iterable[str] = DEFAULT_EXCLUDE
 def load_config(root: Path) -> dict[str, Any]:
     path = root / CONFIG_PATH
     if not path.is_file():
-        return {'exclude': list(DEFAULT_EXCLUDE), 'accept': []}
+        return {'exclude': list(DEFAULT_EXCLUDE), 'accept': [], 'deferrals': {}}
     try:
         data = json.loads(path.read_text(encoding='utf-8'))
     except (OSError, ValueError) as exc:
@@ -457,7 +458,10 @@ def load_config(root: Path) -> dict[str, Any]:
             date.fromisoformat(str(item['expires']))
         except ValueError as exc:
             raise VulnerabilityError(f'{CONFIG_PATH}: accept expires must be YYYY-MM-DD') from exc
-    return {'exclude': exclude, 'accept': accept}
+    try:
+        return {'exclude': exclude, 'accept': accept, 'deferrals': deferral_records(data, CONFIG_PATH)}
+    except SecurityDataError as exc:
+        raise VulnerabilityError(str(exc)) from exc
 
 
 from .security_artifacts import _semver_key as _semver_key
@@ -519,6 +523,25 @@ def _range_contains(version: str, item: dict[str, Any], *, ecosystem: str) -> bo
     return affected and (not limits or any(limit is None or target < limit for limit in limits))
 
 
+def _listed(target: tuple, value: str, key, ecosystem: str) -> bool:
+    """Compare one enumerated advisory version with the canonical installed version.
+
+    Advisory lists carry legacy spellings: the full PEP 440 grammar reads a second
+    spelling. A string that is no release is None; it never decides the entry, as in
+    the native reader. A range keeps its strict reading.
+    """
+    try:
+        return target == key(value)
+    except VulnerabilityError:
+        if ecosystem != 'PyPI':
+            raise
+    from .known_vulns import _pypi_full_key
+    try:
+        return target == _pypi_full_key(value)
+    except RuntimeError:
+        return None
+
+
 def _in_ranges(version: str, affected: dict[str, Any], *, ecosystem: str | None = None) -> bool:
     if not isinstance(affected, dict):
         raise VulnerabilityError('malformed OSV affected entry')
@@ -536,6 +559,10 @@ def _in_ranges(version: str, affected: dict[str, Any], *, ecosystem: str | None 
         return True
     if not ranges and not versions:
         raise VulnerabilityError('OSV affected version coverage is unknown for matched package')
+    # GIT ranges order commits, not releases; a sibling version range decides instead.
+    version_ranges = [item for item in ranges if not (isinstance(item, dict) and item.get('type') == 'GIT')]
+    # A commit range alone stays unknown coverage, even beside an enumeration.
+    comparable = version_ranges or ranges
     if ecosystem == 'Packagist':
         matches = [_range_contains(version, item, ecosystem=ecosystem) for item in ranges]
         if versions:
@@ -543,28 +570,36 @@ def _in_ranges(version: str, affected: dict[str, Any], *, ecosystem: str | None 
             matches.extend(target == _range_key(value, kind='ECOSYSTEM', ecosystem=ecosystem) for value in versions)
         return any(matches)
     errors = []
+    unknown, matched = False, False
     if versions:
         try:
             if ecosystem == 'PyPI':
                 key = _pypi_key
-            elif ranges and all(isinstance(item, dict) and item.get('type') == 'SEMVER' for item in ranges):
+            elif comparable and all(isinstance(item, dict) and item.get('type') == 'SEMVER' for item in comparable):
                 key = _semver_key
             else:
                 raise VulnerabilityError(f'unsupported enumerated-version normalization: {ecosystem}')
             target = key(version)
-            if any(target == key(value) for value in versions):
-                return True
+            for value in versions:
+                listed = _listed(target, value, key, ecosystem)
+                if listed is None:
+                    unknown = True
+                else:
+                    matched = matched or listed
         except VulnerabilityError as exc:
             errors.append(exc)
-    for item in ranges:
+    for item in comparable:
         try:
             if _range_contains(version, item, ecosystem=ecosystem):
                 return True
         except VulnerabilityError as exc:
             errors.append(exc)
+    # A listed string that is no release never decides the entry; alone, it leaves the coverage unknown.
+    if unknown and not version_ranges:
+        raise VulnerabilityError('OSV enumerated version coverage is unknown for matched package')
     if errors:
         raise errors[0]
-    return False
+    return matched
 
 
 def _describe(record: dict[str, Any], dependency: Dependency) -> Finding:

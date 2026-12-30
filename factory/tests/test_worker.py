@@ -1,8 +1,9 @@
 from dataclasses import replace
 from datetime import datetime, timedelta, timezone
+from io import StringIO
 from threading import Event
 import unittest
-from unittest.mock import ANY, Mock, call
+from unittest.mock import ANY, Mock, call, patch
 
 from factory.tests.test_execution_service import GRANT, WORKER, selection, trusted_registry
 from getzilla_factory.models import RunRole
@@ -241,6 +242,33 @@ class FactoryWorkerTests(unittest.TestCase):
         self.assertEqual(service.heartbeat.call_args_list, [
             call(GRANT, actor=RENEWING_WORKER, now=NOW), call(renewed, actor=RENEWING_WORKER, now=NOW),
         ])
+
+    def test_claim_lost_only_cycle_backs_off_without_false_resume(self):
+        service = Mock(spec=FactoryService)
+        candidate = WorkflowCandidate('a', GRANT.task_id, SNAPSHOT)
+        idle = dict(ready=[], blocked={}, snapshot_digest=SNAPSHOT)
+        ready = dict(ready=['a'], blocked={}, snapshot_digest=SNAPSHOT)
+        service.workflow_ready.side_effect = [idle, ready, candidate]
+        service.claim_execution.return_value = Mock(lease=GRANT)
+        service.execution_packet.side_effect = FenceError('expired')
+        stop = Mock(spec=Event)
+        calls = {'n': 0}
+
+        def is_set():
+            calls['n'] += 1
+            return calls['n'] >= 7
+
+        stop.is_set.side_effect = is_set
+        stop.wait.side_effect = [False, True]
+
+        with patch('sys.stderr', new_callable=StringIO) as stderr:
+            WorkerProcess(
+                worker(service, actor=RENEWING_WORKER, idle_seconds=2, max_steps=1), Mock(), Mock()
+            ).run(stop)
+
+        self.assertEqual(stop.wait.call_args_list, [call(2.0), call(2.0)])
+        self.assertNotIn('work resumed', stderr.getvalue())
+        self.assertIn('no work: no-ready-task', stderr.getvalue())
 
 
 class WorkerForegroundTests(unittest.TestCase):

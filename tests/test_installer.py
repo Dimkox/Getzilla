@@ -114,6 +114,12 @@ class InstallerTests(unittest.TestCase):
             'scripts/getzilla_m8.py',
             'scripts/getzilla_landing_publish.py',
             'scripts/getzilla_factory_intake.py',
+            'scripts/getzilla_product_acceptance.py',
+            'scripts/getzilla_native_release_host.py',
+            'scripts/getzilla_native_release_package.py',
+            'scripts/package_stack.py',
+            'delivery/src/getzilla_delivery/application_recovery.py',
+            'delivery/src/getzilla_delivery/application_target.py',
             'delivery/src/getzilla_delivery/landing_filesystem.py',
             'delivery/src/getzilla_delivery/landing_publication.py',
             'delivery/src/getzilla_delivery/landing_publication_contracts.py',
@@ -126,6 +132,8 @@ class InstallerTests(unittest.TestCase):
         self.assertFalse(support & core)
         for path in support:
             self.assertEqual(MODULE.component_of(path), 'factory', path)
+        from getzilla import factory_tests
+        self.assertEqual(set(factory_tests._INPUT_FILES), support | {'factory/pyproject.toml','factory/uv.lock'})
         self.assertEqual({path for path in full if path.startswith('delivery/')},
                          {path for path in support if path.startswith('delivery/')})
         core_proofs = {'engineering/verification-dispositions.json',
@@ -155,12 +163,17 @@ expected = {'factory.tests.' + path.stem for path in (root / 'factory/tests').gl
 assert expected and expected <= set(sys.modules)
 for name in expected | {'getzilla_factory.owner_autonomy', 'getzilla_delivery.landing_filesystem',
                         'getzilla_delivery.landing_publication', 'getzilla_delivery.landing_publication_contracts',
-                        'scripts.getzilla_m8', 'scripts.getzilla_landing_publish', 'scripts.getzilla_factory_intake'}:
+                        'scripts.getzilla_m8', 'scripts.getzilla_landing_publish', 'scripts.getzilla_factory_intake',
+                        'scripts.getzilla_product_acceptance','scripts.getzilla_native_release_host',
+                        'scripts.getzilla_native_release_package','scripts.package_stack',
+                        'getzilla_delivery.application_recovery','getzilla_delivery.application_target'}:
     module = importlib.import_module(name)
     assert pathlib.Path(module.__file__).resolve().is_relative_to(root), name
 assert suite.countTestCases() > 0
 targets = sys.argv[2:] or ['factory.tests.test_owner_autonomy', 'factory.tests.test_decision_contracts',
     'factory.tests.test_landing_publication_cli',
+    'factory.tests.test_product_loop_e2e',
+    'factory.tests.test_native_release_package', 'factory.tests.test_native_release_host',
     'factory.tests.test_result_admission_api.ResultEnvelopeV2Tests.test_v2_schema_and_openapi_embed_the_same_canonical_contract']
 result = unittest.TextTestRunner(verbosity=1).run(loader.loadTestsFromNames(targets))
 raise SystemExit(0 if result.wasSuccessful() and result.testsRun and not result.skipped else 1)
@@ -178,6 +191,36 @@ raise SystemExit(0 if result.wasSuccessful() and result.testsRun and not result.
                     return subprocess.run([sys.executable, '-I', '-c', code, str(target), *targets],
                                           cwd=target, env=environment, text=True, capture_output=True, timeout=90)
 
+            def run_acceptance():
+                with tempfile.TemporaryDirectory(prefix='factory-installed-control-', dir=os.path.realpath('/tmp')) as child_temp:
+                    environment = dict(os.environ, TMPDIR=child_temp, TEMP=child_temp, TMP=child_temp)
+                    return subprocess.run([sys.executable, '-I', str(target / 'scripts/getzilla_product_acceptance.py'),
+                                           '--fixture-only'], cwd=target, env=environment,
+                                          text=True, capture_output=True, timeout=90)
+
+            self.assertFalse((target / 'tests').exists())
+            acceptance = run_acceptance()
+            self.assertEqual(acceptance.returncode, 0, acceptance.stdout + acceptance.stderr)
+            report = json.loads(acceptance.stdout)
+            self.assertEqual(report['fixture_status'], 'pass')
+            self.assertIs(report['qualified'], False)
+            self.assertEqual(report['live']['status'], 'not_run')
+            self.assertEqual({row['stage']: row['executed'] for row in report['stages']},
+                             {'source_graph': 1, 'claim': 3, 'lifecycle_recovery': 3, 'telemetry': 3})
+            self.assertTrue(all(row['status'] == 'pass' and row['errors'] == 0 for row in report['stages']))
+            source_fixture = target / 'factory/tests/test_product_source_fixture.py'
+            fixture_bytes = source_fixture.read_bytes()
+            source_fixture.unlink()
+            try:
+                incomplete = run_acceptance()
+                self.assertEqual(incomplete.returncode, 1, incomplete.stdout + incomplete.stderr)
+                failed = json.loads(incomplete.stdout)
+                self.assertIs(failed['qualified'], False)
+                self.assertEqual(failed['fixture_status'], 'fail')
+                source_stage, = (row for row in failed['stages'] if row['stage'] == 'source_graph')
+                self.assertEqual((source_stage['status'], source_stage['errors']), ('fail', 1))
+            finally:
+                source_fixture.write_bytes(fixture_bytes)
             result = run()
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
             helper = target / 'factory/tests/json_schema_subset.py'

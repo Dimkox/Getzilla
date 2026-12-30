@@ -94,6 +94,21 @@ class PacketClientTests(unittest.TestCase):
         self.assertEqual(call.call_count, 2)
         self.assertEqual((self.tree / "answer.py").read_text(), "value = 1\n")
 
+    def test_retry_keeps_only_known_response_diagnostics(self):
+        self.retry_task()
+        for detail in ("response_http_504", "response_timeout", "response_invalid",
+                       "response_transport_failed", "response_http_600", "private", "invalid_edits"):
+            expected = ("answer_not_json_retry_transport"
+                        if detail in {"response_http_600", "private", "invalid_edits"} else detail)
+            failure = packet_client.Refusal(detail)
+            with self.subTest(detail=detail), patch.object(
+                    packet_client, "request", side_effect=[self.bad_json_reply(), failure]) as call:
+                with self.assertRaisesRegex(packet_client.Refusal, "^answer_not_json$") as caught:
+                    packet_client.apply(self.task, self.paths, root=self.tree)
+                self.assertEqual(call.call_count, 2)
+                self.assertEqual((self.tree / "answer.py").read_text(), "value = 1\n")
+                self.assertEqual(caught.exception.wire_code, expected)
+
     def test_retry_error_envelope_preserves_first_refusal(self):
         self.retry_task()
         for second in ({"error": {"message": "private transport output"}}, None):
@@ -133,22 +148,50 @@ class PacketClientTests(unittest.TestCase):
             client.makefile.return_value.__enter__.return_value.read.return_value = response
             packet_client.request("task", {"answer.py": ""})
             baseline = len(client.sendall.call_args.args[0].split(b"\r\n\r\n", 1)[1])
-            for size, expected in ((32768, 330), (32769, 360), (65536, 360),
-                                   (65537, 390), (400000, 570)):
+            for size, expected in ((16384, 330), (16385, 450), (32768, 450), (32769, 570),
+                                   (43 * 1024, 570), (65536, 570), (400000, 570)):
                 with self.subTest(size=size):
                     packet_client.request("task", {"answer.py": "a" * (size - baseline)})
                     body = client.sendall.call_args.args[0].split(b"\r\n\r\n", 1)[1]
                     self.assertEqual(len(body), size)
                     self.assertEqual(client.settimeout.call_args.args, (expected,))
 
+    def test_packet_client_http_statuses_cross_only_closed_writer_boundary(self):
+        import hashlib
+        import socket
+        from getzilla_factory import local_writer
+        with patch.object(socket, "socket") as sock:
+            client = sock.return_value.__enter__.return_value
+            stream = client.makefile.return_value.__enter__.return_value
+            for status in (201, 206, 301, 307, 400, 401, 403, 410, 411, 412, 413, 414, 415,
+                           429, 500, 502, 503, 504, 599):
+                with self.subTest(status=status):
+                    stream.read.return_value = (
+                        f"HTTP/1.1 {status} private status\r\nContent-Length: 18\r\n\r\nprivate diagnostic".encode()
+                    )
+                    code = f"response_http_{status}"
+                    with self.assertRaisesRegex(packet_client.Refusal, f"^{code}$"):
+                        packet_client.request("task", {"answer.py": ""})
+                    self.assertIn(code, packet_client.REFUSAL_CODES)
+                    digest = hashlib.sha256((code + "\n").encode()).hexdigest()
+                    self.assertEqual(local_writer._PACKET_REFUSALS.get(digest), code)
+            stream.read.return_value = b"HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\n{}"
+            with self.assertRaisesRegex(packet_client.Refusal, "^response_invalid$"):
+                packet_client.request("task", {"answer.py": ""})
+            stream.read.side_effect = TimeoutError("private")
+            with self.assertRaisesRegex(packet_client.Refusal, "^response_timeout$"):
+                packet_client.request("task", {"answer.py": ""})
+
     def test_retry_reserves_exact_larger_request_budget_and_finalization(self):
         sources = {"answer.py": "a" * 70000}
-        self.retry_task(seconds=449)
+        self.retry_task(seconds=599)
         with patch.object(packet_client, "request", side_effect=[self.bad_json_reply(), self.reply]) as call:
             with self.assertRaisesRegex(packet_client.Refusal, "^answer_not_json$"):
                 packet_client._request_edits(self.task, sources)
         call.assert_called_once()
-        self.retry_task(seconds=451)
+        self.retry_task(seconds=631)
+        self.task["packet"]["limits"]["wall_seconds"] = 700
+        self.task["packet"]["plan"]["stages"][1]["wall_seconds"] = 610
         with patch.object(packet_client, "request", side_effect=[self.bad_json_reply(), self.reply]) as call:
             self.assertEqual(len(packet_client._request_edits(self.task, sources)), 1)
         self.assertEqual(call.call_count, 2)
@@ -181,7 +224,10 @@ class PacketClientTests(unittest.TestCase):
 
     def test_other_refusals_do_not_retry_even_with_time(self):
         self.retry_task()
-        choices = lambda content, reason="stop": [dict(finish_reason=reason, message=dict(content=content))]
+
+        def choices(content, reason="stop"):
+            return [dict(finish_reason=reason, message=dict(content=content))]
+
         for expected, response in (
             ("model_id_mismatch", dict(self.reply, model="vendor/model")),
             ("finish_reason_not_stop", dict(self.reply, choices=choices("{}", "length"))),
@@ -709,6 +755,24 @@ else:
         safe = ("architecture_notes.md", "factory/runtime_notes.py", "scripts/gzip.py", "tests/test_workspace.py",
                 "scripts/getzilla-factory-notes.py")
         self.assertEqual(packet_scope.checks(replace(plan, files=(*plan.files, *safe))), packet_scope.checks(plan))
+
+    def test_linux_packet_scope_is_separate_at_identical_sha(self):
+        from getzilla_factory import packet_scope
+        from getzilla_factory.github_intake_context import LINUX_ONLY_BRANCH
+        from getzilla_factory.github_intake import GitHubIssuePoller
+
+        main = self._intake()
+        linux = packet_scope.expected(main["exact_base_sha"], self.issue, base_ref=LINUX_ONLY_BRANCH)
+        self.assertEqual(main, packet_scope.expected(main["exact_base_sha"], self.issue))
+        for key in ("source_id", "route_id", "change_id", "spec_digest"):
+            self.assertNotEqual(main[key], linux[key])
+        self.assertEqual(linux["source_id"], "dimkox/getzilla/refs/heads/l5/linux-only-20261225/issues/857")
+        self.assertNotEqual(packet_scope.ledger_for("main"), packet_scope.ledger_for(LINUX_ONLY_BRANCH))
+        with self.assertRaises(ValueError):
+            packet_scope.ledger_for("arbitrary")
+        with self.assertRaises(ValueError):
+            GitHubIssuePoller("Dimkox/Getzilla", admission_state=packet_scope.ledger_for("main"),
+                              transport=None, packet_only=True, base_ref=LINUX_ONLY_BRANCH)
 
     def test_only_a_verified_packet_can_bind_the_installed_template(self):
         from dataclasses import replace

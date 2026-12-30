@@ -134,8 +134,10 @@ class CanonicalProducerFixture(unittest.TestCase):
                 'inventory_sha256': inventory['digest'], 'policy_sha256': POLICY, 'data_sources': [], 'findings': [],
                 'gaps': [], 'assurance': 'local-input-integrity-only'}
             if not applies:
-                marker['applicability_evidence'] = {'complete': True, 'inventory_sha256': inventory['digest'],
-                                                   'reason': 'complete-inventory-no-objects'}
+                marker['applicability_evidence'] = {
+                    'complete': True, 'inventory_sha256': inventory['digest'],
+                    'reason': (security_cli.LICENSE_REVIEW_REASON if name == 'security-licenses'
+                               and not security_cli.LICENSE_REVIEW_REQUIRED else 'complete-inventory-no-objects')}
             status = 'pass' if applies else 'skip'
             checks.append({'name': name, 'status': status, 'details': [marker]})
             normalized.append({'name': name, 'status': status, 'outcome': marker['outcome'], 'finding_count': 0,
