@@ -164,7 +164,7 @@ class ProducerBoundaryTests(GuardedFixture):
                 try:
                     if expired:
                         with self.assertRaises(backend.BackendUnavailable):
-                            backend._collect_pipeline(child, started=time.monotonic() - 901)
+                            backend._collect_pipeline(child, started=time.monotonic() - backend.LIMITS['deadline_seconds'] - 1)
                     else:
                         self.assertEqual(backend._collect_pipeline(child), {'owned': True})
                 finally:
