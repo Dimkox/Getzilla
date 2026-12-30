@@ -26,7 +26,7 @@ from .security_data import MAX_AGE_SECONDS, SOURCE_URLS, SecurityDataError, _cov
 from .security_inventory import collect_inventory, declared_inventory, read_image_selection, canonical_digest
 from .security_license_acquisition import acquire_pypi
 from .security_licenses import evaluate_artifacts
-from .security_license_contracts import ALLOWED, _select_expression, load_policy
+from .security_license_contracts import ALLOWED, LICENSE_REVIEW_REASON, LICENSE_REVIEW_REQUIRED, _select_expression, load_policy
 from .security_artifacts import MAX_INDEX_BYTES, read_file, ArtifactError as ArtifactError
 from .security_osv_snapshot import VulnerabilityError as VulnerabilityError
 from .security_oci import source_bindings, bound_fault, _bound_detail, _BOUND_KEYS
@@ -78,6 +78,18 @@ def _input_fault_detail(value):
 
 
 
+def catalog_acquisition(bundle: dict) -> dict:
+    """The artifact catalog is license evidence for tools and dependencies.
+
+    Its gaps (unsupported ecosystems, unproved component closures, license texts)
+    are kept as diagnostics. They refuse the preparation only while a license
+    review is required; a failed or falsified download raises before this point.
+    """
+    gaps = bundle.get('gaps') if isinstance(bundle, dict) else None
+    gaps = list(gaps) if isinstance(gaps, list) else []
+    return {'kind': 'artifact-acquisition', 'status': 'fail' if gaps and LICENSE_REVIEW_REQUIRED else 'pass', 'gaps': gaps}
+
+
 def preparation_result(profile: dict, before: dict, after: dict, obligations: list[dict],
                        acquisitions: list[dict], license_result: dict, *, now=None) -> dict:
     """Preparation is not a scan verdict, receipt, or independent authority."""
@@ -122,7 +134,8 @@ def preparation_result(profile: dict, before: dict, after: dict, obligations: li
             and validate_result(selected,profile=profile,inventory_sha256=profile.get('inventory_sha256'),now=_clock(now),
                 diagnostics=license_result['gaps'],raw_coverage=license_result['raw_coverage'])
             and selected.get('status')=='pass-for-selected-run' and not selected.get('gaps'))
-    if not scoped_ok and (selected is not None or license_result.get('status') != ('pass' if count else 'skip')):
+    # License diagnostics refuse a preparation only while a license review is required.
+    if LICENSE_REVIEW_REQUIRED and not scoped_ok and (selected is not None or license_result.get('status') != ('pass' if count else 'skip')):
         gaps.append('artifact-license-input-unverified')
     return {'schema_version': 1, 'kind': 'public-security-input-preparation',
             'status': 'unavailable' if gaps else 'prepared', 'qualification': 'UNVERIFIED',
@@ -174,7 +187,7 @@ def _prepare_families(inventory,artifacts,tools,families,*,now=None,run_context=
 
 def prepare_inputs(root: Path, database: Path, artifacts: Path, tools: Path, *, profile=None,
                    run=None, write_profile=False, refresh=False, provision=False, families=None, now=None, image_artifacts=None, image_selection=None,
-                   package_target=None, network_selection=None) -> dict:
+                   package_target=None, network_selection=None, snapshot_cache=None) -> dict:
     """Reuse existing producers for explicit inputs; never run vulnerability/scanner callbacks."""
     if not write_profile and not isinstance(profile, dict):
         raise SecurityDataError('explicit current public input profile required before preparation')
@@ -253,9 +266,14 @@ def prepare_inputs(root: Path, database: Path, artifacts: Path, tools: Path, *, 
             with _preparation_step('tool-provision'):
                 acquisitions.extend(provision_tools(tools))
         if refresh:
+            with _preparation_step('snapshot-cache'):
+                from .security_snapshot_cache import import_bundle
+                trusted, cache_record = import_bundle(TRUSTED_ROOT, database, tools, snapshot_cache, now=now)
+            acquisitions.append(cache_record)
             if inventory['dependencies'] or inventory['images']:
                 with _preparation_step('feeds'):
-                    acquisitions.extend(refresh_feeds(database, sorted({item['ecosystem'] for item in inventory['dependencies']}), now=now))
+                    acquisitions.extend(refresh_feeds(database, sorted({item['ecosystem'] for item in inventory['dependencies']}), now=now,
+                                                      trusted=trusted))
             if inventory['dependencies'] or inventory['tools'] or inventory['images']:
                 with _preparation_step('package-artifacts'):
                     family_options={}
@@ -264,7 +282,7 @@ def prepare_inputs(root: Path, database: Path, artifacts: Path, tools: Path, *, 
                         family_options={'family_preparation':preparation}
                     bundle = acquire_pypi(required_dependencies, artifacts, inventory_digest=inventory['digest'], now=now, families=families,
                                           **python_options,**family_options)
-                    acquisitions.append({'kind': 'artifact-acquisition', 'status': 'fail' if bundle['gaps'] else 'pass', 'gaps': bundle['gaps']})
+                    acquisitions.append(catalog_acquisition(bundle))
                     if python_binding is not None and 'factory_inputs' in python_binding:
                         from .security_factory_inputs import prepare
                         prepare(root,artifacts,tools,python_binding,TRUSTED_ROOT,now=now)
@@ -276,10 +294,10 @@ def prepare_inputs(root: Path, database: Path, artifacts: Path, tools: Path, *, 
                 with _preparation_step('image-artifacts'):
                     acquisitions.extend(refresh_images(inventory, tools, now=now, profile=profile['image_profile'], image_artifacts=image_artifacts,
                         binding={'source': before, 'inventory_sha256': inventory['digest'], 'policy_sha256': policy, 'run': run},
-                        deadline=action_deadline, network_selection=profile.get('image_network_selection')))
+                        deadline=action_deadline, network_selection=profile.get('image_network_selection'), trusted=trusted))
                 if image_artifacts is not None:
                     with _preparation_step('image-database'):
-                        acquisitions.extend(refresh_image_database(tools, now=now))
+                        acquisitions.extend(refresh_image_database(tools, now=now, trusted=trusted))
         elif families is not None:
             raise SecurityDataError('family publication requires explicit refresh selection')
         with _preparation_step('obligations'):
@@ -350,6 +368,8 @@ def _supervised_preparation(args, profile):
             command.extend(['--image-selection', str(args.image_selection)])
         if args.family_records is not None:
             command.extend(['--family-records', str(args.family_records)])
+        if getattr(args, 'snapshot_cache', None) is not None:
+            command.extend(['--snapshot-cache', str(args.snapshot_cache)])
         previous = _output_identity(args.json_out)
         process = execute(command, args.root, environment, timeout=600)
         if process.returncode == 0 and process.terminal_state == 'completed' and not process.cleanup_error:
@@ -441,8 +461,10 @@ def _findings_consistent(name: str, detail: dict, current: datetime) -> bool:
         return True
     if name == 'secret-scan':
         fields = {'rule', 'path', 'line', 'column', 'file_sha256', 'disposition'}
+        from .verification_dispositions import SECRET_PATTERNS
+        # The rule table of the scanner names every rule a finding may carry.
         return all(isinstance(f, dict) and fields <= set(f) <= fields | {'byte_offset'}
-                   and f['rule'] == 'generic-secret' and _digest(f['file_sha256'])
+                   and f['rule'] in SECRET_PATTERNS and _digest(f['file_sha256'])
                    and isinstance(f['disposition'], str)
                    and re.fullmatch(r'[A-Za-z][A-Za-z0-9_-]{0,63}', f['disposition']) is not None
                    and isinstance(f['path'], str) and type(f['line']) is int and f['line'] > 0
@@ -491,6 +513,18 @@ def _findings_consistent(name: str, detail: dict, current: datetime) -> bool:
                    for f in finding['license_files'] + finding['notice_files']):
                 return False
         return True
+    if name == 'security-container-images':
+        fields = {'id', 'aliases', 'package', 'version', 'fixed', 'severity', 'image', 'target', 'accepted_until'}
+        try:
+            # A pass holds no open finding; each third-party exception is bounded by its date.
+            return not findings and all(
+                isinstance(finding, dict) and {'id', 'aliases', 'image', 'accepted_until'} <= set(finding) <= fields
+                and all(isinstance(finding[key], str) for key in set(finding) - {'aliases'})
+                and finding['id'] and '@sha256:' in finding['image'] and isinstance(finding['aliases'], list)
+                and date.fromisoformat(finding['accepted_until']) >= current.date()
+                for finding in accepted)
+        except (ValueError, TypeError, KeyError):
+            return False
     return not findings
 
 
@@ -498,7 +532,7 @@ def _detail_consistent(name: str, detail: dict, inventory: str, policy: str, cur
     required = {'kind', 'schema_version', 'outcome', 'inventory_sha256', 'policy_sha256',
                 'data_sources', 'findings', 'gaps', 'assurance'}
     extra = {'family', 'reason_code', 'applicability_evidence'}
-    extra |= ({'accepted'} if name == 'known-vulnerabilities' else
+    extra |= ({'accepted'} if name in {'known-vulnerabilities', 'security-container-images'} else
               {'factory_offline_use','selected_run','raw_coverage','raw_license_diagnostics'} if name == 'security-licenses' else
               {'binary_inputs'} if name == 'secret-scan' else
               {'coverage'} if name in {'opengrep', 'bandit', 'trivy-config'} else set())
@@ -591,7 +625,7 @@ def finalize_report(before: dict, after: dict, checks: list[dict], inventory_dig
         consistent = _detail_consistent(check.get('name'), detail, inventory_digest, policy_digest, current)
         if not consistent:
             gaps.append(f'{check.get("name")}: contradictory or incomplete per-check evidence')
-        if consistent and check['name'] == 'known-vulnerabilities':
+        if consistent and check['name'] in {'known-vulnerabilities', 'security-container-images'}:
             for finding in detail.get('accepted', []):
                 accepted_date = date.fromisoformat(finding['accepted_until'])
                 # Avoid adding a day to a far-future maximum date: it cannot shorten this report.
@@ -600,7 +634,9 @@ def finalize_report(before: dict, after: dict, checks: list[dict], inventory_dig
                                                 datetime.min.time(), tzinfo=timezone.utc)
                     expiry = min(expiry, boundary)
         if check.get('status') == 'skip':
-            expected = {'complete': True, 'inventory_sha256': inventory_digest, 'reason': 'complete-inventory-no-objects'}
+            reason = (LICENSE_REVIEW_REASON if check.get('name') == 'security-licenses' and not LICENSE_REVIEW_REQUIRED
+                      else 'complete-inventory-no-objects')
+            expected = {'complete': True, 'inventory_sha256': inventory_digest, 'reason': reason}
             if detail.get('outcome') != 'not_applicable' or detail.get('applicability_evidence') != expected:
                 gaps.append(f'{check.get("name")}: no applicable-object proof')
         elif check.get('status') != 'pass' or detail.get('outcome') != 'pass':
@@ -909,6 +945,8 @@ def main(argv=None) -> int:
     parser.add_argument('--oci-network-selection', type=Path,
                         help='explicit fixed-host global numeric peer map for profile declaration; automatic DNS unavailable')
     parser.add_argument('--family-records', type=Path, help='selected retained family record descriptors whose proof bytes already exist in --artifacts')
+    parser.add_argument('--snapshot-cache', type=Path, help='restored trusted security snapshot bundle; the pinned publisher verifies it before any reuse')
+    parser.add_argument('--snapshot-publish', type=Path, help='image producer only: the new directory of the refreshed snapshot bundle for the save step of the workflow')
     parser.add_argument('--image-selection', type=Path, help='bounded source/run/currentness declarations; never image execution credit')
     parser.add_argument('--image-artifacts', type=Path, help='explicit local OCI layout catalog bound to complete inventory/profile; no daemon or registry acquisition')
     parser.add_argument('--input-worker', help=argparse.SUPPRESS)
@@ -952,6 +990,14 @@ def main(argv=None) -> int:
         args.image_selection = args.image_selection.absolute()
     if args.family_records is not None and not (args.prepare_inputs and args.refresh):
         parser.error('--family-records requires explicit input preparation and refresh')
+    if args.snapshot_cache is not None and not ((args.prepare_inputs and args.refresh) or args.produce_images):
+        parser.error('--snapshot-cache requires explicit input preparation with refresh')
+    if args.snapshot_cache is not None:
+        args.snapshot_cache = args.snapshot_cache.absolute()
+    if args.snapshot_publish is not None and not args.produce_images:
+        parser.error('--snapshot-publish requires the image producer')
+    if args.snapshot_publish is not None:
+        args.snapshot_publish = args.snapshot_publish.absolute()
     if args.write_input_profile is not None and args.input_profile is not None:
         parser.error('profile declaration and profile consumption are separate operations')
     if args.input_worker is not None and (not args.prepare_inputs or not re.fullmatch('[0-9a-f]{32}', args.input_worker)
@@ -972,7 +1018,8 @@ def main(argv=None) -> int:
         elif args.prepare_inputs or args.write_input_profile is not None:
             report = prepare_inputs(args.root, args.database, args.artifacts, args.tools,
                 profile=profile, run=run, write_profile=args.write_input_profile is not None,
-                refresh=args.refresh, provision=args.provision_tools, families=families, image_artifacts=args.image_artifacts, image_selection=args.image_selection, network_selection=network_selection)
+                refresh=args.refresh, provision=args.provision_tools, families=families, image_artifacts=args.image_artifacts, image_selection=args.image_selection, network_selection=network_selection,
+                snapshot_cache=args.snapshot_cache)
             if args.write_input_profile is not None:
                 _atomic(args.write_input_profile, (json.dumps(report, sort_keys=True) + '\n').encode())
         else:

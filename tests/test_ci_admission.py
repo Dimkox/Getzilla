@@ -319,6 +319,25 @@ class CiAdmissionTests(unittest.TestCase):
         check["details"][0]["applicability_evidence"]["inventory_sha256"] = "0" * 64
         self.assertTrue(self.security_problems(records))
 
+    def test_security_license_waiver_reason_admits_only_the_license_check(self):
+        from getzilla import security_license_contracts as contracts
+
+        def waived(records, name):
+            check = next(c for c in records["security-expanded"]["report"]["checks"] if c["name"] == name)
+            check.update(status="skip", details=[{"kind": "security-result", "schema_version": 1, "outcome": "not_applicable",
+                "applicability_evidence": {"complete": True, "inventory_sha256": INVENTORY,
+                                           "reason": "license-review-not-required"}}])
+
+        records = self.records()
+        waived(records, "security-licenses")
+        self.assertEqual(self.security_problems(records), [])
+        waived(records, "security-kev")
+        self.assertIn("security-kev: required check unavailable or failed", self.security_problems(records))
+        records = self.records()
+        waived(records, "security-licenses")
+        with patch.object(contracts, "LICENSE_REVIEW_REQUIRED", True):
+            self.assertIn("security-licenses: required check unavailable or failed", self.security_problems(records))
+
     def test_security_expires_strictly_after_72_hours(self):
         self.assertEqual(self.security_problems(now=NOW + timedelta(hours=72)), [])
         self.assertTrue(self.security_problems(now=NOW + timedelta(hours=72, microseconds=1)))

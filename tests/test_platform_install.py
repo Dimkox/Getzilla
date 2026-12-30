@@ -20,14 +20,15 @@ from getzilla import platform_install as acceptance  # noqa: E402
 
 
 class PlatformContractTests(unittest.TestCase):
-    def test_supported_matrix_requires_five_native_pairs_and_explicit_windows_arm_gap(self):
+    def test_supported_matrix_requires_four_native_pairs_and_explicit_arm_gaps(self):
         cells = acceptance.load_matrix(ROOT)
         self.assertEqual({c['id'] for c in cells if c['required']},
-                         {'linux-x64', 'linux-arm64', 'macos-x64', 'macos-arm64', 'windows-x64'})
-        arm = next(c for c in cells if c['id'] == 'windows-arm64')
-        self.assertFalse(arm['supported'])
-        self.assertFalse(arm['required'])
-        self.assertIn('OpenGrep', arm['reason'])
+                         {'linux-x64', 'macos-x64', 'macos-arm64', 'windows-x64'})
+        for cell_id, note in (('windows-arm64', 'OpenGrep'), ('linux-arm64', 'Owner decision')):
+            arm = next(c for c in cells if c['id'] == cell_id)
+            self.assertFalse(arm['supported'])
+            self.assertFalse(arm['required'])
+            self.assertIn(note, arm['reason'])
 
     def test_architecture_must_be_observed_not_inferred_from_requested_runner(self):
         self.assertEqual(acceptance.native_platform('Darwin', 'arm64'), ('macos', 'arm64'))
@@ -136,7 +137,7 @@ class ActualCommandTests(unittest.TestCase):
         matrix = subprocess.run([sys.executable, str(script), '--matrix'], capture_output=True,
                                 text=True, timeout=5)
         self.assertEqual(matrix.returncode, 0, matrix.stderr)
-        self.assertEqual(len(json.loads(matrix.stdout)['include']), 5)
+        self.assertEqual(len(json.loads(matrix.stdout)['include']), 4)
         unknown = subprocess.run([sys.executable, str(script), '--check-platform', 'unknown'],
                                  capture_output=True, text=True, timeout=5)
         self.assertEqual(unknown.returncode, 1)
@@ -291,7 +292,7 @@ class CollectedArtifactTests(unittest.TestCase):
                 self.assertEqual(witness['uses'], installer['uses'])
                 self.assertEqual(witness['with']['retention-days'], 30)
                 self.assertEqual(witness['with']['if-no-files-found'], 'error')
-                self.assertEqual(len(list(collected.iterdir())), 2)
+                self.assertEqual(len(list(collected.iterdir())), 1)
                 for cell in ('macos-x64', 'macos-arm64'):
                     name = expand(witness['with']['name'], cell)
                     self.assertFalse(fnmatch.fnmatchcase(name, pattern))
@@ -434,11 +435,11 @@ class LinuxProfileTests(unittest.TestCase):
         default = self.invoke('--matrix')
         self.assertEqual(default.returncode, 0)
         self.assertEqual({c['id'] for c in json.loads(default.stdout)['include']},
-                         {'linux-x64', 'linux-arm64', 'macos-x64', 'macos-arm64', 'windows-x64'})
+                         {'linux-x64', 'macos-x64', 'macos-arm64', 'windows-x64'})
         linux = self.invoke('--matrix', '--profile', 'linux')
         self.assertEqual(linux.returncode, 0)
         self.assertEqual({c['id'] for c in json.loads(linux.stdout)['include']},
-                         {'linux-x64', 'linux-arm64'})
+                         {'linux-x64'})
         for arguments in (('--matrix','--profile',''), ('--matrix','--profile','unknown'),
                           ('--check-platform','linux-x64','--profile','all'),
                           ('--cell','linux-x64','--profile','linux'),
@@ -454,8 +455,8 @@ class LinuxProfileTests(unittest.TestCase):
         self.assertEqual(good.returncode, 0)
         report = json.loads(good.stdout)
         self.assertEqual(report['profile'], 'linux')
-        self.assertEqual(report['required_cells'], 2)
-        self.assertEqual(set(report['required_platforms']), {'linux-x64','linux-arm64'})
+        self.assertEqual(report['required_cells'], 1)
+        self.assertEqual(set(report['required_platforms']), {'linux-x64'})
         self.assertNotEqual(self.invoke('--aggregate',str(self.root),'--head',self.head,
                                         '--job-result','success').returncode, 0)
         for state in ('failure','skipped','cancelled','missing'):
@@ -513,10 +514,10 @@ class LinuxProfileTests(unittest.TestCase):
         argv = contract((ROOT/'.github/workflows/getzilla.yml').read_bytes())
         produced = self.invoke(*argv[2:])
         self.assertEqual(produced.returncode,0)
-        self.assertEqual({item['id'] for item in json.loads(produced.stdout)['include']}, {'linux-x64','linux-arm64'})
+        self.assertEqual({item['id'] for item in json.loads(produced.stdout)['include']}, {'linux-x64'})
 
     def test_select_latest_by_platform_and_fail_closed_on_lost_or_invalid_evidence(self):
-        for cell, attempt in (('linux-x64', '1'), ('linux-arm64', '2')):
+        for cell, attempt in (('linux-x64', '1'),):
             folder = self.root / f'getzilla-platform-{cell}-123-{attempt}'
             shutil.copytree(self.root / cell, folder)
             result = folder / 'result.json'
@@ -530,3 +531,34 @@ class LinuxProfileTests(unittest.TestCase):
         new = self.root / 'getzilla-platform-linux-x64-123-2'
         shutil.copytree(old, new)
         self.assertEqual(self.invoke(*args, '--job-result', 'success').returncode, 1)
+
+    def flat_download(self, **changes):
+        """actions/download-artifact extracts the only matching artifact without its name directory."""
+        root = Path(tempfile.mkdtemp(prefix='flat-download-', dir=self.temporary.name))
+        for name in os.listdir(self.root / 'linux-x64'):
+            shutil.copy(self.root / 'linux-x64' / name, root / name)
+        result = root / 'result.json'
+        record = json.loads(result.read_bytes())
+        record.update(run_id='123', run_attempt='1')
+        record.update(changes)
+        result.write_text(json.dumps(record))
+        return root
+
+    def linux_attempts(self, root):
+        return self.invoke('--aggregate', str(root), '--head', self.head, '--profile', 'linux', '--all-attempts',
+                           '--job-result', 'success')
+
+    def test_single_flat_artifact_download_keeps_its_producer_attempt(self):
+        root = self.flat_download()
+        result = self.linux_attempts(root)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertTrue((root / 'getzilla-platform-linux-x64-123-1' / 'result.json').is_file())
+        self.assertFalse((root / 'result.json').exists())
+
+    def test_flat_observation_of_another_run_cell_or_future_attempt_is_refused(self):
+        for changes in ({'run_id': '124'}, {'cell': 'linux-arm64'}, {'run_attempt': '3'}, {'run_attempt': 'x'}):
+            with self.subTest(changes=changes):
+                root = self.flat_download(**changes)
+                result = self.linux_attempts(root)
+                self.assertEqual(result.returncode, 1, result.stdout)
+                self.assertFalse(any(path.is_dir() for path in root.iterdir()))

@@ -38,6 +38,13 @@ FAMILIES = ('security-inventory', 'known-vulnerabilities', 'security-kev', 'secu
             'opengrep', 'secret-scan', 'bandit', 'trivy-config')
 
 
+def skip_reason(name: str) -> str:
+    """The applicable-object proof of the pinned Getzilla; its license waiver names its own reason."""
+    if name == 'security-licenses' and not security_cli.LICENSE_REVIEW_REQUIRED:
+        return security_cli.LICENSE_REVIEW_REASON
+    return 'complete-inventory-no-objects'
+
+
 class ProviderTransport:
     """Recorded provider boundary. No candidate-provided metadata enters this reader."""
 
@@ -103,7 +110,7 @@ class PublicAdmissionTests(unittest.TestCase):
                 continue
             check['status'] = 'skip'
             check['details'][0].update(outcome='not_applicable', applicability_evidence={
-                'complete': True, 'inventory_sha256': inventory, 'reason': 'complete-inventory-no-objects'})
+                'complete': True, 'inventory_sha256': inventory, 'reason': skip_reason(check['name'])})
         self.binding_payload = {
             'schema_version': 1, 'kind': 'getzilla-public-ci-binding',
             'repository': 'Dimkox/Getzilla', 'repository_id': 1404516308,
@@ -295,7 +302,7 @@ class PublicAdmissionTests(unittest.TestCase):
         check = self.report['checks'][1]
         check['status'] = 'skip'
         check['details'][0].update(outcome='not_applicable', applicability_evidence={
-            'complete': True, 'inventory_sha256': self.report['inventory_sha256'], 'reason': 'complete-inventory-no-objects'})
+            'complete': True, 'inventory_sha256': self.report['inventory_sha256'], 'reason': skip_reason(check['name'])})
         self.resign_report_binding()
         self.assertTrue(self.evaluate().eligible)
 

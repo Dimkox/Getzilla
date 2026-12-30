@@ -279,6 +279,31 @@ class AdmissionInstallerRepairs(unittest.TestCase):
         self.assertEqual(projected["original_sha256"], hashlib.sha256(raw).hexdigest())
         self.assertNotIn("PRIVATE", json.dumps(projected))
 
+    def test_primary_refusal_names_acquisition_stage_source_and_closed_gap_codes(self):
+        a = self.context()
+        projected = a.closed_phase_report(
+            {
+                "kind": "public-security-input-preparation", "status": "unavailable",
+                "gaps": ["acquisition-incomplete", "required-source-set-mismatch", "PRIVATE_GAP"],
+                "reason": "PRIVATE_REASON",
+                "acquisitions": [
+                    {"kind": "tool-provision", "status": "pass"},
+                    {"source_id": "osv:PyPI", "status": "fail", "reason": "PRIVATE_REASON",
+                     "gaps": [{"code": "artifact-target-unknown", "message": "PRIVATE"}, {"code": "PRIVATE CODE"}]},
+                    {"kind": "artifact-acquisition", "status": "fail", "gaps": [{"code": "release-format"}]},
+                    "PRIVATE_ROW",
+                ],
+            },
+            b"PRIVATE_BODY",
+        )
+        self.assertEqual(projected["gaps"], ["acquisition-incomplete", "required-source-set-mismatch"])
+        self.assertEqual(projected["acquisitions"], [
+            {"kind": "tool-provision", "status": "pass", "gaps": []},
+            {"kind": "non-identifier", "status": "fail", "source_id": "osv:PyPI", "gaps": ["artifact-target-unknown", "non-identifier"]},
+            {"kind": "artifact-acquisition", "status": "fail", "gaps": ["release-format"]},
+        ])
+        self.assertNotIn("PRIVATE", json.dumps(projected))
+
     def test_empty_report_and_all_eight_expectations_share_truthful_refusal(self):
         # This refusal must occur before any current plan producer is reached.
         tree = ast.parse((W / ".getzilla/getzilla/verification_plan.py").read_bytes())

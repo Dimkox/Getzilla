@@ -158,6 +158,7 @@ class HeldFamilyTests(fixtures.ImageComponentTests):
                 cli._prepare_families(inv, root, self.stage, None, run_context={})
 
     def test_unknown_groups_persist_diagnostic_bytes_without_qualified_family(self):
+        self.required_terms()
         rows = self.debian()
         rows[-1] = (rows[-1][0], b"legacy unknown terms")
         with self.fixture(rows) as (root, inv, source, run, state):
@@ -169,6 +170,41 @@ class HeldFamilyTests(fixtures.ImageComponentTests):
             self.assertFalse(document["observation"]["complete"])
             self.assertTrue(document["observation"]["unresolved"])
             self.assertEqual(state.get("image_families", {}), {})
+
+    def test_evaluator_accepts_custody_qualified_component_without_terms(self):
+        from datetime import datetime, timezone
+
+        from getzilla.security_licenses import _select_expression, evaluate_artifacts, load_policy
+        from getzilla.security_license_families import finding_consistent
+
+        rows = self.debian()
+        rows[-1] = (rows[-1][0], fixtures.COPY.split(b"Permission")[0])
+        with self.fixture(rows) as (root, inv, source, run, state):
+            inv.update(dependencies=[], tools=[], complete=True, gaps=[])
+            inv["images"][0]["distribution"] = "internal"
+            state["declared_inventory"] = inv
+            stamp = datetime.now(timezone.utc).isoformat()
+            records = image_licenses.prepare_families(root, inv, source, run)
+            (root / "manifest.json").write_text(
+                json.dumps(
+                    dict(
+                        schema_version=1,
+                        inventory_digest=inv["digest"],
+                        last_verified_sync_utc=stamp,
+                        records=records,
+                        gaps=[],
+                    )
+                )
+            )
+            policy = load_policy(Path(__file__).resolve().parents[1])
+            result = evaluate_artifacts(inv, root, policy)
+            self.assertEqual(result["status"], "pass", result["gaps"])
+            detail = result["details"][0]
+            self.assertEqual((detail["kind"], detail["selected_expression"], detail["license_files"]), ("image", "", []))
+            self.assertTrue(finding_consistent(detail, policy["auto_allow"], _select_expression))
+            changed = copy.deepcopy(detail)
+            changed["selected_expression"] = "MIT"
+            self.assertFalse(finding_consistent(changed, policy["auto_allow"], _select_expression))
 
     def test_whiteout_cannot_supply_removed_lower_hardlink_target(self):
         api = self.api()

@@ -123,14 +123,15 @@ class CapacityControls(unittest.TestCase):
             ):
                 admitted = job._memory_admission(parent)
                 self.assertEqual(admitted["remaining_bytes"], 14 * GIB)
-                self.assertEqual(admitted["reserve_bytes"], 2 * GIB)
-                (mount / "memory.max").write_text(str(13 * GIB))
+                self.assertEqual(admitted["reserve_bytes"], GIB)
+                # The job of 12 GiB plus one GiB of host reserve: an ancestor with less headroom refuses.
+                (mount / "memory.max").write_text(str(12 * GIB))
                 (mount / "memory.current").write_text("0")
                 with self.assertRaises(backend.BackendUnavailable):
                     job._memory_admission(parent)
                 (mount / "memory.max").unlink()
                 (mount / "memory.current").unlink()
-                memory[0] = "MemAvailable: 14680063 kB\n"
+                memory[0] = "MemAvailable: 13631487 kB\n"  # one kB below the 13 GiB of the admission
                 with self.assertRaises(backend.BackendUnavailable):
                     job._memory_admission(parent)
                 memory[0] = "MemAvailable: unknown kB\n"
@@ -142,7 +143,7 @@ class CapacityControls(unittest.TestCase):
                 (child / "memory.max").write_text("max")
                 (child / "memory.current").write_text("0")
                 self.assertEqual(job._memory_admission(child)["remaining_bytes"], 14 * GIB)
-                (parent / "memory.current").write_text(str(2 * GIB + 1))
+                (parent / "memory.current").write_text(str(4 * GIB))  # 16 GiB less 4 GiB is below the 13 GiB
                 with self.assertRaises(backend.BackendUnavailable):
                     job._memory_admission(child)
                 (parent / "memory.max").unlink()
@@ -214,7 +215,7 @@ class CapacityControls(unittest.TestCase):
                 with self.assertRaises(tools.SecurityDataError):
                     tools.image_acquisition_profile(inventory, declared["image_profile"])
                 with self.assertRaises(registry.RegistryError):
-                    collector._get("library/owned", "manifests", "tag", 100)
+                    collector._get("docker.io", "library/owned", "manifests", "tag", 100)
 
     def test_ci_memory_refusal_precedes_process_and_admitted_command_is_finite(self):
         with tempfile.TemporaryDirectory(dir=ROOT / ".getzilla/runtime") as directory, ExitStack() as stack:
@@ -247,7 +248,7 @@ class CapacityControls(unittest.TestCase):
                 job.run_job(b'{"kind":"pipeline"}', Path(directory), slice_name="system.slice", ci_corpus=True)
             port.assert_not_called()
             memory.side_effect = None
-            memory.return_value = {"remaining_bytes": 14 * GIB, "reserve_bytes": 2 * GIB}
+            memory.return_value = {"remaining_bytes": 14 * GIB, "reserve_bytes": GIB}
             job.run_job(b'{"kind":"pipeline"}', Path(directory), slice_name="system.slice", ci_corpus=True)
             command = port.call_args.args[0]
             self.assertIn("--property=MemoryMax=" + str(12 * GIB), command)

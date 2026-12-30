@@ -350,7 +350,7 @@ class CoreApiTests(unittest.TestCase):
         with oci.import_layouts(catalog, current, profile, self.roots[2]) as images:
             image = images[0]
             retained = image.layout
-            self.assertTrue(0 < image.remaining_seconds() <= 900)
+            self.assertTrue(0 < image.remaining_seconds() <= oci.LIMITS['deadline_seconds'])
             report = dict(SchemaVersion=2, ArtifactType='container_image', Metadata=dict(ImageID=config['digest']),
                           Results=[dict(Class='os-pkgs', Packages=[dict(Name='owned', Version='1')])])
             self.assertEqual(tools.image_report(report, image.reference, verified_oci=image)['package_count'], 1)
@@ -372,7 +372,7 @@ class CoreApiTests(unittest.TestCase):
         def process(command, cwd, scratch, **options):
             self.assertIn('--input', command)
             self.assertNotIn('--image-src', command)
-            self.assertTrue(0 < options['timeout'] <= 900)
+            self.assertTrue(0 < options['timeout'] <= oci.LIMITS['deadline_seconds'])
             self.assertTrue(Path(command[command.index('--input') + 1].split('@')[0]).is_relative_to(self.base))
             commands.append(command)
             Path(command[command.index('--output') + 1]).write_bytes(encoded(report))
@@ -400,7 +400,7 @@ class CoreApiTests(unittest.TestCase):
             with self.assertRaises(ValueError, msg=key):
                 with oci.import_layouts(catalog, current, dict(profile, **{key: value}), self.roots[2]):
                     self.fail('bound/platform ignored')
-        with patch.object(oci.time, 'monotonic', side_effect=[0, 901]), self.assertRaisesRegex(ValueError, 'deadline'):
+        with patch.object(oci.time, 'monotonic', side_effect=[0, oci.LIMITS['deadline_seconds'] + 1]), self.assertRaisesRegex(ValueError, 'deadline'):
             with oci.import_layouts(catalog, current, profile, self.roots[2]):
                 self.fail('deadline ignored')
         for desc in (config, layer):

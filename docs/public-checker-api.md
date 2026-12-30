@@ -110,7 +110,7 @@ and link constraints, and aggregate limits. It performs no extraction,
 registry access, daemon operation or image execution.
 
 The limits are 512 images, 512 MiB each for compressed, unpacked and stored
-bytes, 16 MiB per metadata object, 10,000 layers and 900 seconds shared across
+bytes, 16 MiB per metadata object, 10,000 layers and 1500 seconds shared across
 the import and consumption. Smaller positive limits are permitted. Only OCI
 indexes/manifests/configs and tar or gzip-tar layers are supported.
 

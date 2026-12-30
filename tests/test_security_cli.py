@@ -128,6 +128,12 @@ class SecurityCliTests(unittest.TestCase):
         by_name['security-epss']['findings']=[{'id':'CVE-2026-12345','aliases':[],
             'intelligence':{},'enrichment_reason':'cve-aliases'}]
         self.assertEqual(finalize_report(source,source,checks,'e'*64,'f'*64,now=NOW)['status'],'pass')
+        # Every rule of the scanner's table is a rule of a finding; no other name is.
+        by_name['secret-scan']['findings'][0]['rule']='private-key'
+        self.assertEqual(finalize_report(source,source,checks,'e'*64,'f'*64,now=NOW)['status'],'pass')
+        by_name['secret-scan']['findings'][0]['rule']='not-a-rule'
+        self.assertEqual(finalize_report(source,source,checks,'e'*64,'f'*64,now=NOW)['status'],'fail')
+        by_name['secret-scan']['findings'][0]['rule']='generic-secret'
         by_name['secret-scan']['findings'][0]['disposition']=None
         self.assertEqual(finalize_report(source,source,checks,'e'*64,'f'*64,now=NOW)['status'],'fail')
 
@@ -353,6 +359,41 @@ class SecurityCliTests(unittest.TestCase):
         self.assertEqual(finalize_report(source, source, checks, 'e' * 64, 'f' * 64, now=NOW)['status'], 'pass')
         checks[1]['details'][0]['applicability_evidence']['inventory_sha256'] = '0' * 64
         self.assertEqual(finalize_report(source, source, checks, 'e' * 64, 'f' * 64, now=NOW)['status'], 'fail')
+
+    def waiver(self, checks, name):
+        check = next(c for c in checks if c['name'] == name)
+        check['status'] = 'skip'
+        check['details'] = [dict(kind='security-result', schema_version=1, outcome='not_applicable',
+            inventory_sha256='e' * 64, policy_sha256='f' * 64, data_sources=[], findings=[], gaps=[],
+            assurance='local-input-integrity-only',
+            applicability_evidence={'complete': True, 'inventory_sha256': 'e' * 64,
+                                    'reason': 'license-review-not-required'})]
+
+    def test_artifact_catalog_gaps_refuse_only_a_required_license_review(self):
+        from getzilla import security_cli as cli
+        bundle = {'gaps': [{'code': 'go-cgo-native-unresolved'}, {'code': 'artifact-acquisition-ecosystem'}]}
+        waived = cli.catalog_acquisition(bundle)
+        self.assertEqual((waived['kind'], waived['status']), ('artifact-acquisition', 'pass'))
+        self.assertEqual(waived['gaps'], bundle['gaps'])
+        self.assertEqual(cli.catalog_acquisition({'gaps': []})['status'], 'pass')
+        with mock.patch.object(cli, 'LICENSE_REVIEW_REQUIRED', True):
+            self.assertEqual(cli.catalog_acquisition(bundle)['status'], 'fail')
+            self.assertEqual(cli.catalog_acquisition({'gaps': []})['status'], 'pass')
+
+    def test_license_review_waiver_names_only_its_check_and_only_while_required_is_off(self):
+        from getzilla import security_cli as cli
+        source, checks = self.report()
+        self.waiver(checks, 'security-licenses')
+        self.assertEqual(finalize_report(source, source, checks, 'e' * 64, 'f' * 64, now=NOW)['status'], 'pass')
+        other = copy.deepcopy(checks)
+        self.waiver(other, 'security-kev')
+        failed = finalize_report(source, source, other, 'e' * 64, 'f' * 64, now=NOW)
+        self.assertEqual(failed['status'], 'fail')
+        self.assertIn('security-kev: no applicable-object proof', failed['qualification_gaps'])
+        with mock.patch.object(cli, 'LICENSE_REVIEW_REQUIRED', True):
+            strict = finalize_report(source, source, checks, 'e' * 64, 'f' * 64, now=NOW)
+        self.assertEqual(strict['status'], 'fail')
+        self.assertIn('security-licenses: no applicable-object proof', strict['qualification_gaps'])
 
     def test_expiry_is_the_earliest_source_or_forecast_and_never_future_renewed(self):
         source, checks = self.report()
