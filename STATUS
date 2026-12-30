@@ -2543,3 +2543,6 @@
 2026-12-30T15:50:00Z pr 0 PR#1319 3f97f2e39f2bcc85d47a5f130e556b3cb766914f OCI import fault names class and errno of the cause; issue 1318; CI running
 2026-12-30T16:10:00Z pr 0 PR#1319 acc35ef7ee6dacf026a86b54ceaade1cddd3510c subTest report writes the run journal outside the guarded fixture (shard 1 of 52784683565); plain loop; CI running
 2026-12-30T16:42:00Z pr 0 PR#1319 1a2d763c1be575ef1295e716814ba836a9025c2b second head read the cause: HTTPError of the preparation wrapped as OCI input fault; consumer fault now passes unchanged, fault line carries cause; CI running
+2026-12-30T16:51:09Z label 0 #1080 factory event 16:51:09Z equals issue updated_at; body rewritten with exact RED and GREEN, proved on a copy of bd97d5ce (RED by assertion, GREEN one line)
+2026-12-30T17:00:00Z claw 0 bd97d5ce quiescent cutover per README: intake-off, packet-worker l5/linux-only-20261225 1080, intake, restart; ready schema 36; both publish timers back; previous issue 1163
+2026-12-30T17:00:19Z intake 1 #1080 intake_schedule_unavailable scan_unavailable at the check step: schedule_guard needs a packet worker at least 600 s old (restarted 16:59:46); retry after 17:10 UTC
