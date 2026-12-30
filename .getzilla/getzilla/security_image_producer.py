@@ -479,9 +479,11 @@ def _pipeline(request, volume, builder):
         # Both reports retain UNVERIFIED/fail when ordinary obligations fail.
         # Build completion never changes scanner/finalizer outcome.
         report = _with_entry_measurement(report, entry_budget.entry_report)
-        cli._atomic(Path(request['report']), canonical(report))
         # The refreshed store still exists only here, inside the held volume of this run.
-        publish_snapshots(request, database, tools, request['run'], source)
+        published = publish_snapshots(request, database, tools, request['run'], source)
+        # The acquisitions name the cache record of this run: an imported bundle or the reason of a miss.
+        report['acquisitions'] = [*(preparation.get('acquisitions') or []), *([published] if published is not None else [])]
+        cli._atomic(Path(request['report']), canonical(report))
         return report
 
 

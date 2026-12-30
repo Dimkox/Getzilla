@@ -521,7 +521,10 @@ class ReuseWindowTests(unittest.TestCase):
     def test_publish_snapshots_builds_only_from_a_push_run_of_the_base_and_never_raises(self):
         import inspect
         from getzilla import security_image_producer as producer
-        self.assertIn('publish_snapshots(request, database, tools, request[\'run\'], source)', inspect.getsource(producer._pipeline))
+        source_of_pipeline = inspect.getsource(producer._pipeline)
+        self.assertIn('published = publish_snapshots(request, database, tools, request[\'run\'], source)', source_of_pipeline)
+        # The evidence of a run names its cache record: an imported bundle, or the reason of a miss.
+        self.assertIn("report['acquisitions'] = [*(preparation.get('acquisitions') or [])", source_of_pipeline)
         real_clock = cache._clock
         clock = mock.patch.object(cache, '_clock', lambda value=None: NOW if value is None else real_clock(value))
         # The worker of the pipeline runs with a cleared environment: the identity of the run is in the request.
