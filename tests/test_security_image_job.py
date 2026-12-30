@@ -62,6 +62,7 @@ class JobControls(unittest.TestCase):
                 job.run_job(b'{"kind":"kernel-self-test"}', ROOT / '.getzilla/runtime', slice_name='user-9999.slice')
 
 
+@unittest.skipUnless(sys.platform == 'linux', 'Linux cgroup admission model required')
 class MemoryAdmission(unittest.TestCase):
     """The admission reads the memory of the host: the job of 12 GiB plus one GiB for the host."""
 
