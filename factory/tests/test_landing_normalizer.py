@@ -24,7 +24,7 @@ from getzilla_factory.landing_normalizer import (
     normalize_landing_text,
     decode_landing_draft,
 )
-from getzilla_factory.landing_provider import LandingNormalizationRequest, LandingProviderError
+from getzilla_factory.landing_provider import LandingNormalizationRequest
 
 
 NOW = datetime(2026, 9, 5, 12, 30, tzinfo=timezone.utc)
