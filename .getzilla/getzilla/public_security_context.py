@@ -304,7 +304,7 @@ _PREPARATION_STAGES = frozenset(('setup', 'source-binding', 'profile-declaration
     'tool-provision', 'feeds', 'package-artifacts', 'image-artifacts', 'image-database',
     'obligations', 'licenses', 'final-binding', 'prepare-inputs', 'prepare-result', 'package-target',
     'factory-target','factory-acquisition','factory-output','license-run-scope','action-source','release-tool-source',
-    'checker-tool-source'))
+    'checker-tool-source', 'snapshot-cache'))
 _PREPARATION_KINDS = frozenset(('artifact', 'security-data', 'oci', 'inventory', 'os',
     'key', 'type', 'value', 'runtime', 'other'))
 _PREPARATION_CODES = frozenset(('artifact-acquisition', 'artifact-origin', 'artifact-size',
