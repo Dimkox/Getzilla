@@ -14,7 +14,7 @@ from pathlib import Path
 from typing import Any
 
 from .security_osv_snapshot import Dependency, VulnerabilityError, load_config, query_offline
-from .security_data import CVE_ID, OSV_QUERY_SOURCE, SecurityDataError, osv_decision_ids, read_snapshot
+from .security_data import CVE_ID, OSV_QUERY_SOURCE, SecurityDataError, osv_decision_ids, read_snapshot, resolve_findings
 from .security_intelligence import IntelligenceError, enrich_findings, validate_epss, validate_kev
 from .security_inventory import canonical_digest, collect_inventory, read_image_selection, declared_inventory
 
@@ -333,7 +333,7 @@ def known_vulnerability_report(root: Path, *, environ: dict[str, str] | None = N
     root = Path(root).resolve()
     current = _clock(now)
     inventory = selected_inventory(root, environ=environ, now=now) if inventory is None else inventory
-    report: dict[str, Any] = {'status': 'fail', 'findings': [], 'accepted': [], 'source_evidence': [],
+    report: dict[str, Any] = {'status': 'fail', 'findings': [], 'accepted': [], 'deferrals': [], 'source_evidence': [],
                               'dependencies': len(inventory['dependencies']), 'inventory_sha256': inventory['digest'],
                               'policy_sha256': _policy_digest(policy_root or root), 'assurance': 'local-input-integrity-only'}
     if not inventory['complete']:
@@ -348,18 +348,18 @@ def known_vulnerability_report(root: Path, *, environ: dict[str, str] | None = N
         findings = query_offline(_dependencies(inventory), database, now=current, source_evidence=evidence)
         report['source_evidence'] = [{'database': _database_name(root, database),
                                      **{field: item[field] for field in _SOURCE_FIELDS}} for item in evidence]
-        accepted = {str(item['id']): item['expires'] for item in load_config(policy_root or root)['accept']
-                    if date.fromisoformat(item['expires']) >= current.date()}
-        for finding in findings:
-            expiry = next((accepted[item] for item in osv_decision_ids(finding.to_dict()) if item in accepted), None)
-            if expiry is not None:
-                finding.accepted_until = expiry
-                report['accepted'].append(finding.to_dict())
-            else:
-                report['findings'].append(finding.to_dict())
+        config = load_config(policy_root or root)
+        accepted_ids = {str(item['id']): item['expires'] for item in config['accept']
+                        if date.fromisoformat(item['expires']) >= current.date()}
+        # A finding without any fixed version depends on a third party and is deferred.
+        report['findings'], report['accepted'], report['deferrals'] = resolve_findings(
+            [item.to_dict() for item in findings], accepted_ids, config.get('deferrals', {}), current.date(),
+            third_party=lambda row: not row['fixed'])
+        pending = f'; {len(report["deferrals"])} third-party deferrals to record' if report['deferrals'] else ''
         report.update(status='fail' if report['findings'] else 'pass',
                       reason_code='affected-finding' if report['findings'] else 'complete',
-                      summary=f'{len(report["findings"])} unresolved known vulnerabilities; {len(report["accepted"])} time-limited exceptions')
+                      summary=f'{len(report["findings"])} unresolved known vulnerabilities; '
+                              f'{len(report["accepted"])} time-limited exceptions{pending}')
     except (VulnerabilityError, SecurityDataError, OSError, ValueError) as exc:
         report.update(summary=str(exc), reason_code='data-unavailable')
     return report
@@ -423,6 +423,22 @@ def run_checks(root: Path, *, environ: dict[str, str] | None = None, now: dateti
     if inventory['images'] and inventory['complete']:
         from .security_tools import scan_images, tools_directory
         image_scan = scan_images(inventory, environ={**env, 'GETZILLA_SECURITY_TOOLS': str(tools_directory(root, env))}, now=current)
+        if image_scan.get('outcome') != 'blocked':
+            # Every image finding depends on a third party: the base images and their
+            # packages. The dependencies this repository pins are gated by their own check.
+            try:
+                open_images, deferred, records = resolve_findings(
+                    image_scan['findings'], {}, load_config(policy_root or root).get('deferrals', {}), current.date(),
+                    third_party=lambda row: True)
+            except (SecurityDataError, VulnerabilityError) as exc:
+                image_scan.update(outcome='blocked', summary=str(exc),
+                                  gaps=[*image_scan.get('gaps', []), {'code': 'required-input-unavailable', 'message': str(exc)}])
+            else:
+                pending = f'; {len(records)} third-party deferrals to record' if records else ''
+                image_scan.update(findings=open_images, accepted=deferred, deferrals=records,
+                                  outcome='finding' if open_images else 'pass',
+                                  summary=f"{len(image_scan.get('images', []))} image scans; {len(open_images)} findings; "
+                                          f"{len(deferred)} third-party exceptions{pending}")
     for name in ('security-kev', 'security-epss', 'security-malicious-packages', 'security-licenses', 'security-container-images'):
         obligation = obligations[name]
         if obligation['applicability'] == 'not_applicable':
@@ -499,8 +515,10 @@ def run_checks(root: Path, *, environ: dict[str, str] | None = None, now: dateti
                               for item in (report.get('gaps') or [])[:4]]
                     raise SecurityDataError('image database changed since the required plan was derived'
                                             + (': ' + '; '.join(causes) if causes else ''))
-                results.append(_result(name, report['outcome'], report['summary'], inventory, policy,
-                                       sources=report.get('data_sources', []), findings=report.get('findings', []), gaps=report.get('gaps', [])))
+                check = _result(name, report['outcome'], report['summary'], inventory, policy,
+                                sources=report.get('data_sources', []), findings=report.get('findings', []), gaps=report.get('gaps', []))
+                check['details'][0]['accepted'] = report.get('accepted', [])
+                results.append(check)
         except (ImportError, OSError, ValueError, RuntimeError) as exc:
             results.append(_result(name, 'blocked', str(exc), inventory, policy,
                                    sources=obligation['data_sources'], gaps=[{'code': 'required-input-unavailable', 'message': str(exc)}]))

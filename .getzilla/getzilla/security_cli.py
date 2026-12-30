@@ -504,6 +504,18 @@ def _findings_consistent(name: str, detail: dict, current: datetime) -> bool:
                    for f in finding['license_files'] + finding['notice_files']):
                 return False
         return True
+    if name == 'security-container-images':
+        fields = {'id', 'aliases', 'package', 'version', 'fixed', 'severity', 'image', 'target', 'accepted_until'}
+        try:
+            # A pass holds no open finding; each third-party exception is bounded by its date.
+            return not findings and all(
+                isinstance(finding, dict) and {'id', 'aliases', 'image', 'accepted_until'} <= set(finding) <= fields
+                and all(isinstance(finding[key], str) for key in set(finding) - {'aliases'})
+                and finding['id'] and '@sha256:' in finding['image'] and isinstance(finding['aliases'], list)
+                and date.fromisoformat(finding['accepted_until']) >= current.date()
+                for finding in accepted)
+        except (ValueError, TypeError, KeyError):
+            return False
     return not findings
 
 
@@ -511,7 +523,7 @@ def _detail_consistent(name: str, detail: dict, inventory: str, policy: str, cur
     required = {'kind', 'schema_version', 'outcome', 'inventory_sha256', 'policy_sha256',
                 'data_sources', 'findings', 'gaps', 'assurance'}
     extra = {'family', 'reason_code', 'applicability_evidence'}
-    extra |= ({'accepted'} if name == 'known-vulnerabilities' else
+    extra |= ({'accepted'} if name in {'known-vulnerabilities', 'security-container-images'} else
               {'factory_offline_use','selected_run','raw_coverage','raw_license_diagnostics'} if name == 'security-licenses' else
               {'binary_inputs'} if name == 'secret-scan' else
               {'coverage'} if name in {'opengrep', 'bandit', 'trivy-config'} else set())
@@ -604,7 +616,7 @@ def finalize_report(before: dict, after: dict, checks: list[dict], inventory_dig
         consistent = _detail_consistent(check.get('name'), detail, inventory_digest, policy_digest, current)
         if not consistent:
             gaps.append(f'{check.get("name")}: contradictory or incomplete per-check evidence')
-        if consistent and check['name'] == 'known-vulnerabilities':
+        if consistent and check['name'] in {'known-vulnerabilities', 'security-container-images'}:
             for finding in detail.get('accepted', []):
                 accepted_date = date.fromisoformat(finding['accepted_until'])
                 # Avoid adding a day to a far-future maximum date: it cannot shorten this report.

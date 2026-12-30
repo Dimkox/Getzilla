@@ -33,13 +33,17 @@ import uuid as uuid
 import zipfile
 import zlib
 from dataclasses import dataclass
-from datetime import datetime, timezone
+from datetime import date, datetime, timedelta, timezone
 from pathlib import Path, PurePosixPath
 from typing import Any
 
 from . import fsx
 
 MAX_AGE_SECONDS = 259200
+# Owner rule of 2026-12-30: the factory does not stop when a fix depends on a third
+# party. Such a finding is marked and added to the exceptions for three weeks.
+DEFERRAL_DAYS = 21
+DEFERRAL_REASON = 'fix depends on a third party; no fix this repository can apply'
 MAX_PAYLOAD_BYTES = 1024 * 1024 * 1024
 MAX_MANIFEST_BYTES = 65536
 MAX_MEMBER_BYTES = 16 * 1024 * 1024
@@ -809,3 +813,67 @@ def copy_snapshot(source_database: Path, destination_database: Path, source_id: 
     """Copy a valid snapshot without refreshing its original acquisition time."""
     from .security_publication import copy_snapshot as implementation
     return implementation(source_database, destination_database, source_id, now=now, required_scope=required_scope)
+
+
+def deferral_records(data: dict, config_path: str) -> dict[str, str]:
+    """Read the first-seen dates of the recorded third-party deferrals of a policy document."""
+    entries = data.get('deferrals', [])
+    if not isinstance(entries, list):
+        raise SecurityDataError(f'{config_path}: deferrals must be a list')
+    recorded = {}
+    for entry in entries:
+        if (not isinstance(entry, dict) or set(entry) != {'id', 'reason', 'first_seen'}
+                or not str(entry['reason']).strip() or str(entry['id']) in recorded):
+            raise SecurityDataError(f'{config_path}: every deferral entry needs id, first_seen and reason')
+        try:
+            date.fromisoformat(str(entry['first_seen']))
+        except ValueError as exc:
+            raise SecurityDataError(f'{config_path}: deferral first_seen must be YYYY-MM-DD') from exc
+        # The dates stay text: the policy document is part of the hashed inventory.
+        recorded[str(entry['id'])] = str(entry['first_seen'])
+    return recorded
+
+
+def third_party_deferral(identifier: str, recorded: dict[str, str], today: date) -> tuple[str | None, str]:
+    """Return the accepted-until date and the state of one third-party deferral.
+
+    A recorded first-seen date grants DEFERRAL_DAYS; after that the finding is open
+    again until the record is renewed. A new finding is deferred from today and is
+    reported for the record. An expired record grants nothing.
+    """
+    if identifier not in recorded:
+        return (today + timedelta(days=DEFERRAL_DAYS)).isoformat(), 'new'
+    first_seen = date.fromisoformat(recorded[identifier])
+    if first_seen > today:
+        raise SecurityDataError('a third-party deferral is dated in the future')
+    expiry = first_seen + timedelta(days=DEFERRAL_DAYS)
+    return (expiry.isoformat(), 'recorded') if expiry >= today else (None, 'expired')
+
+
+def resolve_findings(rows: list[dict], accepted_ids: dict[str, str], recorded: dict[str, str], today: date, *,
+                     third_party) -> tuple[list[dict], list[dict], list[dict]]:
+    """Split finding records into open ones, time-limited exceptions and deferral records to add.
+
+    An accept entry always wins. Otherwise a finding whose fix depends on a third
+    party, as the caller decides, is deferred under its own id or one of its decision
+    ids. Everything else stays open and gates.
+    """
+    open_findings, accepted, records = [], [], []
+    for row in rows:
+        names = list(dict.fromkeys([str(row.get('id')), *osv_decision_ids(row)]))
+        expiry = next((accepted_ids[name] for name in names if name in accepted_ids), None)
+        if expiry is None and third_party(row):
+            known = [name for name in names if name in recorded]
+            if known:
+                # One finding under several recorded names keeps its latest live date.
+                dates = [third_party_deferral(name, recorded, today)[0] for name in known]
+                expiry = max((value for value in dates if value), default=None)
+            else:
+                expiry, _ = third_party_deferral(names[0], recorded, today)
+                if expiry:
+                    records.append({'id': names[0], 'first_seen': today.isoformat(), 'reason': DEFERRAL_REASON})
+        if expiry:
+            accepted.append({**row, 'accepted_until': expiry})
+        else:
+            open_findings.append(row)
+    return open_findings, accepted, records

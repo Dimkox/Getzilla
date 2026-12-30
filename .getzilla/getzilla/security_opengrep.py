@@ -612,7 +612,9 @@ def _bootstrap_core(launcher: SealedTool, run: OwnedRun, deadline) -> bytes:
     result = _run([launcher.path, '--version'], run.path, run.environment(), deadline,
                   inherited_fds=(launcher.descriptor,))
     if result.returncode or result.stdout.strip() != '1.30.1':
-        raise OpenGrepError('core_extraction_incomplete')
+        # The launcher's own words name the cause in the evidence of a refused run.
+        raise OpenGrepError(f'core_extraction_incomplete: launcher exit {result.returncode}, '
+                            f'stdout {result.stdout.strip()[:80]!r}, stderr {result.stderr.strip()[:240]!r}')
     run.assert_current()
     handles = []
     directory = run.fd

@@ -33,7 +33,8 @@ from .architecture_diff import (ArchitectureError, MAX_GIT_OUTPUT_BYTES)
 from . import fsx
 from .package_status import _git_read, _git_registration_absent
 from .security_data import (OSV_BUCKET, OSV_ECOSYSTEMS, SecurityDataError,
-                            osv_aliases, osv_decision_ids, osv_coverage, publish_snapshot, qualified_packagist, read_snapshot)
+                            osv_aliases, osv_decision_ids, osv_coverage, publish_snapshot, qualified_packagist, read_snapshot,
+                            deferral_records)
 
 try:
     import tomllib
@@ -437,7 +438,7 @@ def collect_dependencies(root: Path, *, exclude: Iterable[str] = DEFAULT_EXCLUDE
 def load_config(root: Path) -> dict[str, Any]:
     path = root / CONFIG_PATH
     if not path.is_file():
-        return {'exclude': list(DEFAULT_EXCLUDE), 'accept': []}
+        return {'exclude': list(DEFAULT_EXCLUDE), 'accept': [], 'deferrals': {}}
     try:
         data = json.loads(path.read_text(encoding='utf-8'))
     except (OSError, ValueError) as exc:
@@ -457,7 +458,10 @@ def load_config(root: Path) -> dict[str, Any]:
             date.fromisoformat(str(item['expires']))
         except ValueError as exc:
             raise VulnerabilityError(f'{CONFIG_PATH}: accept expires must be YYYY-MM-DD') from exc
-    return {'exclude': exclude, 'accept': accept}
+    try:
+        return {'exclude': exclude, 'accept': accept, 'deferrals': deferral_records(data, CONFIG_PATH)}
+    except SecurityDataError as exc:
+        raise VulnerabilityError(str(exc)) from exc
 
 
 from .security_artifacts import _semver_key as _semver_key

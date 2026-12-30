@@ -103,8 +103,9 @@ class NativeOsvRangeTests(unittest.TestCase):
                                 report = KV.scan(root, environ={'GETZILLA_OSV_DB': directory})
                             except KV.VulnerabilityError:
                                 self.fail('native complete literal-list miss was refused')
-                        self.assertEqual(report['status'], 'fail' if expected else 'pass')
-                        self.assertEqual([row['id'] for row in report['findings']],
+                        # A listed version without a fix is a third-party deferral; the hit keeps its id.
+                        self.assertEqual(report['status'], 'pass')
+                        self.assertEqual([row['id'] for row in report['findings'] + report['accepted']],
                                          ['OSV-SYNTHETIC-LITERAL'] if expected else [])
 
     def test_actual_cli_non_pypi_literal_hit_and_miss(self):
@@ -130,7 +131,7 @@ class NativeOsvRangeTests(unittest.TestCase):
                         self.assertEqual(result.returncode, 0, result.stderr)
                         report = json.loads(result.stdout)
                         self.assertEqual(report['status'], 'pass')
-                        self.assertEqual([row['id'] for row in report['findings']],
+                        self.assertEqual([row['id'] for row in report['findings'] + report.get('accepted', [])],
                                          ['OSV-SYNTHETIC-LITERAL'] if expected else [])
 
     def test_lockfile_gate_uses_only_fixed_versions_for_the_matched_package(self) -> None:
@@ -147,7 +148,9 @@ class NativeOsvRangeTests(unittest.TestCase):
                     fixtures._mirror(Path(db), 'PyPI', [record])
                     report = KV.lockfile_gate(KV.scan(root, environ={'GETZILLA_OSV_DB': db}))
                 self.assertEqual(report['status'], expected)
-                self.assertEqual([row['id'] for row in report['findings']], [fixtures.JINJA['id']])
+                # Without a fixed version the advisory is a third-party deferral, still reported by id.
+                reported = report['findings'] if fixed else report['accepted']
+                self.assertEqual([row['id'] for row in reported], [fixtures.JINJA['id']])
 
     def test_lockfile_gate_preserves_failures_without_source_evidence(self):
         report = {'status': 'fail', 'source_mode': 'query', 'source_evidence': [], 'findings': [{'fixed': []}]}

@@ -104,7 +104,9 @@ class ExpandedSecurityTests(unittest.TestCase):
         result = lockfile_check(self.root)
         self.assertEqual(result['status'], 'pass')
         self.assertEqual(result['details'][0]['outcome'], 'pass')
-        self.assertEqual([hit['id'] for hit in result['details'][0]['findings']], ['GHSA-fixture'])
+        # An advisory without a fixed version is a third-party deferral, reported by id.
+        self.assertEqual(result['details'][0]['findings'], [])
+        self.assertEqual([hit['id'] for hit in result['details'][0]['accepted']], ['GHSA-fixture'])
         req.write_text('sample==2.0.0\n')
         plan = lockfile_obligation(self.root)
         result = lockfile_check(self.root)
@@ -196,7 +198,8 @@ class ExpandedSecurityTests(unittest.TestCase):
                 identifier = f'GHSA-fixture-{index}'
                 archive.writestr(identifier + '.json', json.dumps({
                     'id': identifier, 'modified': '2026-11-01T00:00:00Z',
-                    'affected': [{'package': {'ecosystem': 'PyPI', 'name': 'sample'}, 'versions': ['1.0.0']}]}))
+                    'affected': [{'package': {'ecosystem': 'PyPI', 'name': 'sample'}, 'versions': ['1.0.0'],
+                   'ranges': [{'type': 'ECOSYSTEM', 'events': [{'introduced': '0'}, {'fixed': '2.0.0'}]}]}]}))
         payload = out.getvalue()
         self.feed('osv:PyPI', payload, osv_coverage(payload, 'PyPI'))
         result = known_vulnerability_check(self.root, now=NOW)
@@ -237,7 +240,8 @@ class ExpandedSecurityTests(unittest.TestCase):
                 identifier = f'GHSA-fixture-{index}'
                 archive.writestr(identifier + '.json', json.dumps({
                     'id': identifier, 'modified': '2026-11-01T00:00:00Z',
-                    'affected': [{'package': {'ecosystem': 'PyPI', 'name': 'sample'}, 'versions': ['1.0.0']}]}))
+                    'affected': [{'package': {'ecosystem': 'PyPI', 'name': 'sample'}, 'versions': ['1.0.0'],
+                   'ranges': [{'type': 'ECOSYSTEM', 'events': [{'introduced': '0'}, {'fixed': '2.0.0'}]}]}]}))
         payload = out.getvalue()
         self.feed('osv:PyPI', payload, osv_coverage(payload, 'PyPI'))
         with mock.patch('getzilla.expanded_security._clock', return_value=NOW):
@@ -254,14 +258,15 @@ class ExpandedSecurityTests(unittest.TestCase):
 
     def test_artifact_version_key_reads_the_legacy_rc_spelling_like_the_range_reader(self):
         from getzilla import known_vulns, security_artifacts
-        for spelling in ('0.6c1', '0.6C02', '1!1.2.0c02.post3.dev4', '0.6rc1+local.c1'):
+        for spelling in ('0.6c1', '0.6C02', '1!1.2.0c02.post3.dev4', '0.6rc1+local.c1', 'v1.6.1'):
             with self.subTest(spelling=spelling):
                 self.assertEqual(security_artifacts._pypi_key(spelling), known_vulns._pypi_key(spelling))
         key = security_artifacts._pypi_key
         self.assertLess(key('0.6b1'), key('0.6c1'))
         self.assertLess(key('0.6c1'), key('0.6'))
         self.assertEqual(key('0.6c1'), key('0.6rc1'))
-        for unsupported in ('0.6q1', '0.6cc1', 'v0.6c1', '0.6c1extra'):
+        self.assertEqual(key('v1.6.1'), key('1.6.1'))
+        for unsupported in ('0.6q1', '0.6cc1', ' 0.6c1', '0.6c1extra'):
             with self.subTest(unsupported=unsupported), self.assertRaises(security_artifacts.VulnerabilityError):
                 key(unsupported)
 

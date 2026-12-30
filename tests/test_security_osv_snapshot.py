@@ -324,10 +324,13 @@ class OfflineTests(unittest.TestCase):
             self.assertTrue(KV._in_ranges(left, {'package': {'ecosystem': 'PyPI'}, 'versions': [right]}))
 
     def test_unsupported_pypi_spelling_is_explicit(self) -> None:
-        for version in ('v1.0', '1.0-1', '1.0_preview1', ' 1.0'):
+        for version in ('1.0-1', '1.0_preview1', ' 1.0'):
             with self.subTest(version=version), self.assertRaises(KV.VulnerabilityError):
                 KV._in_ranges(version, {'package': {'ecosystem': 'PyPI'}, 'ranges': [
                     {'type': 'ECOSYSTEM', 'events': [{'introduced': '0'}]}]})
+        # The leading v of a release names the release, as in PEP 440 and in the native reader.
+        self.assertTrue(KV._in_ranges('v1.0', {'package': {'ecosystem': 'PyPI'}, 'ranges': [
+            {'type': 'ECOSYSTEM', 'events': [{'introduced': '0'}, {'fixed': '1.0.1'}]}]}))
         # The legacy spelling of a release candidate names a release, as in the range reader.
         self.assertFalse(KV._in_ranges('1.0c1', {'package': {'ecosystem': 'PyPI'}, 'ranges': [
             {'type': 'ECOSYSTEM', 'events': [{'introduced': '0'}, {'fixed': '1.0rc1'}]}]}))

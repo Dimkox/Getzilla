@@ -2104,6 +2104,10 @@
           "mode": 420,
           "sha256": "03951fa0b6e0c8ef296592cdb768c5b7eb098c73b403f0a3728d50330987eafe"
         },
+        ".getzilla/config/known-vulnerabilities.json": {
+          "mode": 420,
+          "sha256": "69fc3e8f345d24dfc8ecb89727106bccce2c91329af1618b5c046f1c69a5952b"
+        },
         ".getzilla/config/license-policy.json": {
           "mode": 420,
           "sha256": "7407214d1b4d2edc4b67793a082413ef50eae6e1e8bae3d947ca2dac12ccc511"
@@ -2442,7 +2446,7 @@
         },
         ".getzilla/getzilla/expanded_security.py": {
           "mode": 420,
-          "sha256": "d98990dcab23e5a004b30892d8f87d2a177f939c0530d8e1750bbc7ec3016696"
+          "sha256": "1ffb9951b8278b7403c613556e6108731da9a2250a4f30e51e4640d7f1d6c929"
         },
         ".getzilla/getzilla/factory_tests.py": {
           "mode": 420,
@@ -2494,7 +2498,7 @@
         },
         ".getzilla/getzilla/known_vulns.py": {
           "mode": 420,
-          "sha256": "7cbaebaa220a314faa2a61dfcfb86f4f00a89af6f487511f230413f0ccbf1008"
+          "sha256": "f1ae0dbf70102d1d821c750f0f6d7a07deea15930b9d50ab3908cafa56fde859"
         },
         ".getzilla/getzilla/light_lane.py": {
           "mode": 420,
@@ -2662,15 +2666,15 @@
         },
         ".getzilla/getzilla/security_artifacts.py": {
           "mode": 420,
-          "sha256": "4c63aa37ec919e528e7b28c3ae927a8f453b5067f8ba21ef95061620d403c730"
+          "sha256": "949051f9a2d728fa9e58bc1ed568646f398306af952aa04d5b898136e9a4788c"
         },
         ".getzilla/getzilla/security_cli.py": {
           "mode": 420,
-          "sha256": "99cba4b7b2f85eea52bf4325387a08347bf6aec293e08a428117edecfcbef303"
+          "sha256": "7e18789acb3bcebed1be6fddc2fe967beea1401a3ef6e5aedf91d93ec7af02c4"
         },
         ".getzilla/getzilla/security_data.py": {
           "mode": 420,
-          "sha256": "1c85bbcef15aac50976be8b95fab8cac5ec486387128cf91fd3e9f7efd3e23eb"
+          "sha256": "655233f25f4c4bf726187bc6dc92273e5ccc1eadbf4ba19f7b6e8824569d7c1c"
         },
         ".getzilla/getzilla/security_deliveries.py": {
           "mode": 420,
@@ -2698,7 +2702,7 @@
         },
         ".getzilla/getzilla/security_osv_snapshot.py": {
           "mode": 420,
-          "sha256": "f66700fbbc8d313d3ae1cb96e685a127394949a18dcd6470a8f2fc7b63d7cf4e"
+          "sha256": "4046350aca6edfc87f96a29d52b613e29b437aa7f1950968c0bf0d60baf8646d"
         },
         ".getzilla/getzilla/security_tools.py": {
           "mode": 420,

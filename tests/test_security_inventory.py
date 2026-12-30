@@ -446,6 +446,49 @@ class StructuralYamlInventoryTests(unittest.TestCase):
         self.assertIn('image database changed since the required plan was derived', image['summary'])
         self.assertIn('image-scan-unavailable: Trivy image process did not complete successfully', image['summary'])
 
+    def test_image_findings_are_third_party_deferrals_bounded_by_their_records(self):
+        from datetime import timedelta
+        from getzilla import expanded_security, security_cli
+        inventory = self.fixture('compose.yaml', f'services: {{db: {{image: "{IMAGE}"}}}}\n')
+        finding = {'id': 'CVE-2026-1000', 'aliases': [], 'package': 'libsample', 'version': '1.0', 'fixed': '',
+                   'severity': 'LOW', 'image': IMAGE, 'target': ''}
+        life = {'id': 'IMAGE-OS-END-OF-LIFE', 'aliases': [], 'image': IMAGE}
+        scanned = {'outcome': 'finding', 'summary': '2 image scans; 2 findings; 0 third-party exceptions',
+                   'findings': [finding, life], 'images': [{'reference': IMAGE}], 'gaps': [], 'data_sources': []}
+        names = ('security-kev', 'security-epss', 'security-malicious-packages', 'security-licenses',
+                 'security-container-images')
+        required = [{'check_id': name, 'applicability': 'required', 'data_sources': []} for name in names]
+
+        def fresh(*args, **kwargs):
+            return json.loads(json.dumps(scanned))
+
+        def run():
+            with mock.patch('getzilla.security_tools.scan_images', side_effect=fresh), \
+                 mock.patch('getzilla.expanded_security.security_obligations', return_value=required):
+                checks = expanded_security.run_checks(self.root, environ={}, now=NOW, inventory=inventory)
+            return next(item for item in checks if item['name'] == 'security-container-images')
+
+        image = run()
+        self.assertEqual(image['status'], 'pass', image['summary'])
+        detail = image['details'][0]
+        self.assertEqual(detail['findings'], [])
+        self.assertEqual([item['accepted_until'] for item in detail['accepted']],
+                         [(NOW.date() + timedelta(days=21)).isoformat()] * 2)
+        self.assertIn('2 third-party deferrals to record', image['summary'])
+        self.assertTrue(security_cli._findings_consistent('security-container-images', detail, NOW))
+        stale = json.loads(json.dumps(detail))
+        stale['accepted'][1]['accepted_until'] = (NOW.date() - timedelta(days=1)).isoformat()
+        self.assertFalse(security_cli._findings_consistent('security-container-images', stale, NOW))
+        record = {'id': 'CVE-2026-1000', 'reason': 'unfixed base package',
+                  'first_seen': (NOW.date() - timedelta(days=40)).isoformat()}
+        config = self.root / '.getzilla/config'
+        config.mkdir(parents=True, exist_ok=True)
+        (config / 'known-vulnerabilities.json').write_text(json.dumps({'deferrals': [record]}))
+        expired = run()
+        self.assertEqual(expired['status'], 'fail')
+        self.assertEqual([item['id'] for item in expired['details'][0]['findings']], ['CVE-2026-1000'])
+
+
 
 if __name__ == '__main__':
     unittest.main()
