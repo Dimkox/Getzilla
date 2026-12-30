@@ -2540,3 +2540,4 @@
 2026-12-30T15:21:00Z review 0 PR#1221 c94d4567385fb16d85541118996d73800be51035 base moved to l5/linux-only-20261225; linux success run 52776543585; windows failure is facultative
 2026-12-30T15:46:00Z deploy 0 bd97d5ce release clone units packet-worker l5/linux-only-20261225 1163 restart; ready schema 36; worker idle packet-unavailable; previous 676ddea6
 2026-12-30T15:46:00Z runner 1 zai-coding-plan 429 code 1113 insufficient balance or no resource package; every cycle since 05:31 UTC fails; 60 kept logs red
+2026-12-30T15:50:00Z pr 0 PR#1319 3f97f2e39f2bcc85d47a5f130e556b3cb766914f OCI import fault names class and errno of the cause; issue 1318; CI running
