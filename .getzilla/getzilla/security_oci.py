@@ -1348,8 +1348,13 @@ def import_layouts(catalog, inventory, profile, workspace, *, _budget=None, meas
             finally:
                 for image in images:
                     image._proof = None
-    except (OSError, KeyError, TypeError, AttributeError, EOFError, tarfile.TarError):
-        raise OCIError('Local OCI input unavailable, malformed or unsafe') from None
+    except (OSError, KeyError, TypeError, AttributeError, EOFError, tarfile.TarError) as error:
+        # The class of the cause and its errno separate a full volume or a dropped connection from a
+        # malformed input; no path, no content and no source text leaves with the fault.
+        cause = type(error).__name__
+        if isinstance(error, OSError) and error.errno is not None:
+            cause += ' errno ' + str(error.errno)
+        raise OCIError('Local OCI input unavailable, malformed or unsafe: ' + cause) from None
     finally:
         if job is not None and not imported and job.refusal is None:
             job.status = 'partial'
