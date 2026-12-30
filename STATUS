@@ -2553,3 +2553,4 @@
 2026-12-30T18:34:48Z merge 0 PR#1320 1d53cc4c Factory issue 1080: naive datetime zone refused as a domain error; linux success and security pass with pin = head 151cbbeaf; issue 1080 closed
 2026-12-30T18:33:23Z label 0 #1058 unhashable repair code of the landing renderer: body and owner label applied (RED/GREEN proved on a copy)
 2026-12-30T18:38:21Z claw 0 bd97d5ce cutover packet-worker issue 1058 (same release), intake after the 600 s guard
+2026-12-30T19:33:00Z pr 0 PR#1321 2165c00670d98dba2d41f307065b7cc4ac25bea8 Factory by issue #1058 on l5/linux-only-20261225; fitness and two internal reviews started
