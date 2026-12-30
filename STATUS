@@ -2546,3 +2546,4 @@
 2026-12-30T16:51:09Z label 0 #1080 factory event 16:51:09Z equals issue updated_at; body rewritten with exact RED and GREEN, proved on a copy of bd97d5ce (RED by assertion, GREEN one line)
 2026-12-30T17:00:00Z claw 0 bd97d5ce quiescent cutover per README: intake-off, packet-worker l5/linux-only-20261225 1080, intake, restart; ready schema 36; both publish timers back; previous issue 1163
 2026-12-30T17:00:19Z intake 1 #1080 intake_schedule_unavailable scan_unavailable at the check step: schedule_guard needs a packet worker at least 600 s old (restarted 16:59:46); retry after 17:10 UTC
+2026-12-30T17:35:00Z pr 0 PR#1320 151cbbeaf711bc4ac4e53e3b6996eecc92bfc961 Factory by issue #1080 on l5/linux-only-20261225; fitness and two internal reviews started
