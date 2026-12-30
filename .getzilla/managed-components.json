@@ -2703,7 +2703,7 @@
         },
         ".getzilla/getzilla/security_osv_snapshot.py": {
           "mode": 420,
-          "sha256": "4046350aca6edfc87f96a29d52b613e29b437aa7f1950968c0bf0d60baf8646d"
+          "sha256": "08d770d17f35f46f9e59b4957592dbdf534259f23d6ad55d554bdca37c24ab74"
         },
         ".getzilla/getzilla/security_tools.py": {
           "mode": 420,

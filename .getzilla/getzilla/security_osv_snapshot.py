@@ -523,6 +523,25 @@ def _range_contains(version: str, item: dict[str, Any], *, ecosystem: str) -> bo
     return affected and (not limits or any(limit is None or target < limit for limit in limits))
 
 
+def _listed(target: tuple, value: str, key, ecosystem: str) -> bool:
+    """Compare one enumerated advisory version with the canonical installed version.
+
+    Advisory lists carry legacy spellings. A listed version that no PEP 440 reading
+    normalizes cannot equal the canonical installed version; the native reader skips
+    it, and a range keeps its strict reading.
+    """
+    try:
+        return target == key(value)
+    except VulnerabilityError:
+        if ecosystem != 'PyPI':
+            raise
+    from .known_vulns import _pypi_full_key
+    try:
+        return target == _pypi_full_key(value)
+    except RuntimeError:
+        return False
+
+
 def _in_ranges(version: str, affected: dict[str, Any], *, ecosystem: str | None = None) -> bool:
     if not isinstance(affected, dict):
         raise VulnerabilityError('malformed OSV affected entry')
@@ -560,7 +579,7 @@ def _in_ranges(version: str, affected: dict[str, Any], *, ecosystem: str | None 
             else:
                 raise VulnerabilityError(f'unsupported enumerated-version normalization: {ecosystem}')
             target = key(version)
-            if any(target == key(value) for value in versions):
+            if any(_listed(target, value, key, ecosystem) for value in versions):
                 return True
         except VulnerabilityError as exc:
             errors.append(exc)
