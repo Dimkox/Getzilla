@@ -377,7 +377,7 @@ class HostOps:
         # Bundle copy is readable by only the existing worker identity.
         import pwd
         identity = pwd.getpwnam("getzilla-factory")
-        with tempfile.TemporaryDirectory(prefix="gf-deploy-next-", dir="/tmp") as work:
+        with tempfile.TemporaryDirectory(prefix="gf-deploy-next-", dir="/tmp") as work:  # nosec B108: fixed local directory, created 0700
             folder = Path(work)
             path = folder / "release.bundle"
             # Copy while the directory is root-only; ownership changes last.

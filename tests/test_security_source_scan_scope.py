@@ -62,7 +62,7 @@ class BanditNamedTargetTests(_Scratch):
                        if not any(item in name for item in excluded)]
             report = {'results': [], 'errors': [], 'metrics': {
                 name: {'loc': 1, 'nosec': 0, 'skipped_tests': 0} for name in scanned}}
-            report['metrics']['_totals'] = {'loc': len(scanned), 'nosec': 0, 'skipped_tests': 0}
+            report['metrics']['_totals'] = {'loc': len(scanned), 'nosec': 63, 'skipped_tests': 0}
             Path(command[command.index('-o') + 1]).write_text(json.dumps(report))
             return ProcessResult(command, 0)
 
@@ -74,6 +74,9 @@ class BanditNamedTargetTests(_Scratch):
         self.assertEqual(result['outcome'], 'pass', result)
         self.assertEqual(result['coverage']['observed'], sorted(files))
         self.assertEqual(commands[0][commands[0].index('-x') + 1], '')
+        # Reviewed `# nosec` markers apply as in the required gate, and their count stays visible.
+        self.assertNotIn('--ignore-nosec', commands[0])
+        self.assertEqual(result['summary'], f'{len(files)} files checked; 0 findings; 63 nosec-suppressed lines')
 
 
 class AcceptedBinaryInputTests(_Scratch):

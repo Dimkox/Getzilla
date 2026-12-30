@@ -275,8 +275,16 @@ def _image_packages(report: dict, reference: str) -> dict:
         if not isinstance(item, dict) or item.get('Class') not in {'os-pkgs', 'lang-pkgs'}:
             raise SecurityDataError('unsupported image result coverage')
         listed = item.get('Packages', [])
-        if not isinstance(listed, list) or any(not isinstance(p, dict) or not p.get('Name') or not p.get('Version') for p in listed):
+        if not isinstance(listed, list):
             raise SecurityDataError('invalid image package inventory')
+        for package in listed:
+            if not isinstance(package, dict) or not package.get('Name'):
+                raise SecurityDataError('invalid image package inventory')
+            # A Go main module compiled into a binary has no module version; its
+            # dependencies and the standard library carry theirs.
+            compiled_root = (item.get('Type') in {'gomod', 'gobinary'} and package.get('Relationship') == 'root')
+            if not package.get('Version') and not compiled_root:
+                raise SecurityDataError('invalid image package inventory')
         packages += len(listed)
         for finding in item.get('Vulnerabilities') or []:
             if not isinstance(finding, dict) or not all(finding.get(field) for field in ('VulnerabilityID', 'PkgName', 'InstalledVersion')):
@@ -610,7 +618,11 @@ def validate_tool_report(name: str, report: dict, targets: list[str]) -> dict:
     missing = expected - observed
     if missing:
         raise SecurityDataError(f'{name} omitted {len(missing)} required target files: {", ".join(sorted(missing)[:10])}')
-    return {'outcome': 'finding' if findings else 'pass', 'summary': f'{len(expected)} files checked; {len(findings)} findings',
+    suppressed = report.get('metrics', {}).get('_totals', {}).get('nosec', 0) if name == 'bandit' else 0
+    summary = f'{len(expected)} files checked; {len(findings)} findings'
+    if suppressed:
+        summary += f'; {suppressed} nosec-suppressed lines'
+    return {'outcome': 'finding' if findings else 'pass', 'summary': summary,
             'findings': findings, 'coverage': {'expected': sorted(expected), 'observed': sorted(observed)}}
 
 
@@ -859,8 +871,10 @@ def scan_source(root: Path, inventory: dict, *, environ=None, trusted_root: Path
                     # Bandit's implicit -x default (`.git`, `.tox`, ...) matches by
                     # substring, so it silently drops a named `.github/...` target.
                     # An empty list keeps every named target; scope is selected above.
+                    # Reviewed `# nosec` markers apply here as in the required gate; their
+                    # count stays visible in the summary instead of hiding the findings.
                     command = [sys.executable, '-I', '-m', 'bandit', '-c', str(bandit_config), '-x', '',
-                               '--ignore-nosec', '-q', '-f', 'json', '-o', str(output), '--', *files]
+                               '-q', '-f', 'json', '-o', str(output), '--', *files]
                 else:
                     neutral_config, neutral_ignore = _trivy_neutral(scratch)
                     command = [str(pinned_tool('trivy', tools)), 'config', '--config', str(neutral_config), '--ignorefile', str(neutral_ignore),
