@@ -127,7 +127,7 @@ class InstallerRetryTests(unittest.TestCase):
 
     def test_other_platforms_keep_single_normal_invocation(self):
         with patch('subprocess.call', return_value=1) as execute:
-            self.assertEqual(self.api['run']('linux-arm64', self.workspace, HEAD, ENV), 1)
+            self.assertEqual(self.api['run']('macos-x64', self.workspace, HEAD, ENV), 1)
         self.assertEqual(execute.call_count, 1)
         self.assertEqual(execute.call_args.kwargs['env'], ENV)
 

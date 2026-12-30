@@ -747,13 +747,14 @@ class DockerDouble:
         self.unavailable_listing = False
         self.next_id = 3
         self.commands = []
+        self.image_labels = {}
 
     def __call__(self, command, *_args, **kwargs):
         self.assert_bounded(kwargs)
         self.commands.append(list(command))
         args = command[1:]
         if args[:2] == ["image", "inspect"]:
-            value = [{"Id": IMAGE_ID, "RepoDigests": [PIN]}]
+            value = [{"Id": IMAGE_ID, "RepoDigests": [PIN], "Config": {"Labels": dict(self.image_labels) or None}}]
         elif args[:2] == ["volume", "create"] or args[:2] == ["network", "create"]:
             kind = args[0]
             name = args[-1]
@@ -783,7 +784,7 @@ class DockerDouble:
                                "Source": parts["source"], "Destination": parts["target"],
                                "RW": "readonly" not in parts})
             value = {"Id": identifier, "Name": "/" + name, "Image": IMAGE_ID,
-                     "Config": {"Image": PIN, "Labels": labels}, "Mounts": mounts,
+                     "Config": {"Image": PIN, "Labels": {**self.image_labels, **labels}}, "Mounts": mounts,
                      "State": {"Running": True}, "NetworkSettings": {"Networks": {}, "Ports": {}},
                      "HostConfig": {"NetworkMode": "default", "PortBindings": {}, "AutoRemove": False}}
             if "--network" in args:
@@ -1139,6 +1140,28 @@ class IsolatedResourceTests(unittest.TestCase):
                 with self.assertRaises(module.CleanupUnconfirmed):
                     owner.cleanup()
             self.assertEqual(docker.removed, [])
+
+    def test_image_labels_belong_to_the_exact_container_identity(self):
+        module = self.module()
+        with tempfile.TemporaryDirectory() as raw:
+            owner = module.OwnedDocker(Path(raw) / "owner.json", "gz-test")
+            docker = DockerDouble()
+            docker.image_labels = {"org.opencontainers.image.title": "Getzilla PostgreSQL 17 rebuild candidate"}
+            with patch.object(module, "_execute", side_effect=docker):
+                try:
+                    item = owner.container("db", PIN)
+                except ValueError as error:
+                    self.fail(f"pinned image with labels was refused: {error}")
+                self.assertEqual(item["identity"]["labels"], {**docker.image_labels, **owner.labels})
+                saved = json.loads((Path(raw) / "owner.json").read_text())["resources"][0]
+                self.assertEqual(saved["image_labels"], docker.image_labels)
+                # A label that neither the image nor this owner declares stays foreign.
+                docker.items["container"][item["id"]]["Config"]["Labels"]["foreign"] = "yes"
+                item["identity"]["labels"]["foreign"] = "yes"
+                with self.assertRaisesRegex(ValueError, "Foreign journal identity"):
+                    owner._save()
+                self.assertEqual(docker.items["container"][item["id"]]["Config"]["Labels"]["org.opencontainers.image.title"],
+                                 "Getzilla PostgreSQL 17 rebuild candidate")
 
     def test_factory_uses_the_owned_internal_endpoint_without_publishing_a_host_port(self):
         from factory.tests import run_disposable_exit as runner

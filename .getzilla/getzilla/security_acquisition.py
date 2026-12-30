@@ -125,17 +125,29 @@ def _body(response: FetchResult, expected_url: str) -> bytes:
 
 
 def refresh_feeds(database: Path, ecosystems: list[str], *, fetch: Callable[[str], FetchResult] = fetch_public,
-                  now: datetime | None = None) -> list[dict]:
+                  now: datetime | None = None, trusted=None) -> list[dict]:
+    """Acquire every fixed feed, or reuse a snapshot imported from the verified cache of this run.
+
+    Only a snapshot that this process imported from a verified bundle is reused,
+    and only while it is unchanged in the store. When a new download fails, such
+    a snapshot is kept with its original timestamps while it stays valid.
+    """
     # This expanded caller remains inactive in the native OSV-only closure.
     from .security_intelligence import validate_epss, validate_kev
+    from .security_snapshot_cache import Trusted
     results = []
+    current = datetime.now(timezone.utc) if now is None else now
+    imported = trusted if isinstance(trusted, Trusted) else None
     for source_id in [*(f'osv:{item}' for item in sorted(set(ecosystems))), 'kev', 'epss']:
+        held = imported.current(database, source_id, current) if imported is not None else None
+        if held is not None and imported.window(imported.source(source_id), current):
+            results.append({'source_id': source_id, 'status': 'pass', 'snapshot': held, 'reused': 'trusted-snapshot-cache'})
+            continue
         try:
             if source_id not in SOURCE_URLS:
                 raise SecurityDataError('unsupported mandatory security source')
             response = fetch(SOURCE_URLS[source_id])
             payload = _body(response, SOURCE_URLS[source_id])
-            current = datetime.now(timezone.utc) if now is None else now
             if source_id.startswith('osv:'):
                 coverage = osv_coverage(payload, source_id.removeprefix('osv:'))
                 published = None
@@ -151,7 +163,11 @@ def refresh_feeds(database: Path, ecosystems: list[str], *, fetch: Callable[[str
                             'http': {'requested_url': response.requested_url, 'final_url': response.final_url,
                                      'status': response.status}})
         except (OSError, ValueError, RuntimeError) as exc:
-            results.append({'source_id': source_id, 'status': 'fail', 'reason': str(exc)})
+            if held is not None:
+                results.append({'source_id': source_id, 'status': 'pass', 'snapshot': held,
+                                'reused': 'kept-after-failed-refresh', 'refresh_error': str(exc)[:512]})
+            else:
+                results.append({'source_id': source_id, 'status': 'fail', 'reason': str(exc)})
     return results
 
 

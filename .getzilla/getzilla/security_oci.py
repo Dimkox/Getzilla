@@ -38,7 +38,7 @@ LAYER_MEDIA = frozenset({TAR, GZIP, DOCKER_GZIP})
 OPAQUE_ATTESTATION = 'application/vnd.in-toto+json'
 LIMITS = {'max_images': 512, 'max_compressed_bytes': 512 * 1024 * 1024,
           'max_unpacked_bytes': 512 * 1024 * 1024, 'max_storage_bytes': 512 * 1024 * 1024,
-          'max_manifest_bytes': 16 * 1024 * 1024, 'max_layers': 10000, 'deadline_seconds': 900}
+          'max_manifest_bytes': 16 * 1024 * 1024, 'max_layers': 10000, 'deadline_seconds': 1500}
 _MAX_TAR_ENTRIES = 100000
 _MEASUREMENT_CEILING = 1_000_000
 # The worker fault line is nested into the fault line of the supervisor; both share
@@ -563,6 +563,7 @@ _PROOF_TOTAL = 512 * 1024 * 1024
 
 class _FileFact(NamedTuple):
     sha256: str
+    sha1: str
     elf: bool
     go_binary: bool
     body: bytes | None
@@ -570,6 +571,8 @@ class _FileFact(NamedTuple):
 
 def _file_fact(budget, size, chunks, selected):
     measured, count, head = hashlib.sha256(), 0, b''
+    # SHA1 is legacy APK declaration correlation only; SHA256 remains custody.
+    legacy = hashlib.sha1(usedforsecurity=False)
     parts, window, go_binary = [], b'', False
     for chunk in chunks:
         budget.tick()
@@ -577,6 +580,7 @@ def _file_fact(budget, size, chunks, selected):
         if count > size:
             raise OCIError('Component observation member exceeds declared size')
         measured.update(chunk)
+        legacy.update(chunk)
         if len(head) < 4:
             head = (head + chunk)[:4]
         window = window[-16:] + chunk
@@ -585,7 +589,7 @@ def _file_fact(budget, size, chunks, selected):
             parts.append(chunk)
     if count != size:
         raise OCIError('Component observation member truncated')
-    return _FileFact(measured.hexdigest(), head == b'\x7fELF', go_binary, b''.join(parts) if selected else None)
+    return _FileFact(measured.hexdigest(), legacy.hexdigest(), head == b'\x7fELF', go_binary, b''.join(parts) if selected else None)
 
 
 class _Member(NamedTuple):
@@ -951,7 +955,7 @@ def observe_final_files(image, retain):
                             raise OCIError('Component package proof exceeds bound')
                         image._budget._component_proof_bytes += member.size
                     file = body if type(body) is _FileFact else _file_fact(image._budget, member.size, body, selected)
-                    row.update(sha256=file.sha256, elf=file.elf, executable=bool(member.mode & 0o111), go_binary=file.go_binary)
+                    row.update(sha256=file.sha256, apk_legacy_sha1=file.sha1, elf=file.elf, executable=bool(member.mode & 0o111), go_binary=file.go_binary)
                     if selected:
                         if file.body is None or len(file.body) != member.size:
                             raise OCIError('Component package proof unavailable within bound')

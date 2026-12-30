@@ -168,7 +168,7 @@ class SystemdApplicationRuntime:
                      '--die-with-parent', '--new-session', '--cap-drop', 'ALL', '--clearenv',
                      '--ro-bind', '/usr', '/usr', '--ro-bind', '/lib', '/lib',
                      '--ro-bind', '/lib64', '/lib64', '--dev', '/dev', '--proc', '/proc',
-                     '--tmpfs', '/tmp', '--ro-bind', str(release), '/app',
+                     '--tmpfs', '/tmp', '--ro-bind', str(release), '/app',  # nosec B108: private sandbox tmpfs
                      '--bind', str(root / 'data'), '/data', '--ro-bind', str(root / 'config'), '/config',
                      '--chdir', '/app', '--setenv', 'PATH', '/usr/bin:/bin',
                      '--setenv', 'HOME', '/data', '--setenv', 'APP_DATA', '/data',

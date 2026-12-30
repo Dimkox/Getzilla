@@ -36,7 +36,7 @@ from itertools import chain
 from pathlib import Path, PurePosixPath
 from typing import Any, Callable, Iterable
 
-from .security_data import SecurityDataError, osv_aliases, osv_decision_ids
+from .security_data import SecurityDataError, deferral_records, osv_aliases, osv_decision_ids, resolve_findings
 
 try:
     import tomllib
@@ -974,7 +974,8 @@ def _policy_snapshot(root: Path):
     from .component_state import BoundRoot, ComponentStateError
     try:
         with BoundRoot(root) as bound:
-            snapshot = bound.read(CONFIG_PATH, limit=65536)
+            # The deferral records of the base images share this bound with the policy.
+            snapshot = bound.read(CONFIG_PATH, limit=262144)
             bound.check()
             return snapshot
     except (OSError, ValueError, ComponentStateError):
@@ -984,7 +985,7 @@ def _policy_snapshot(root: Path):
 def load_config(root: Path) -> dict[str, Any]:
     snapshot = _policy_snapshot(root)
     if snapshot is None:
-        return {'exclude': list(DEFAULT_EXCLUDE), 'accept': []}
+        return {'exclude': list(DEFAULT_EXCLUDE), 'accept': [], 'deferrals': {}}
     try:
         from .security_data import _json
         data = _json(snapshot.content)
@@ -1005,7 +1006,10 @@ def load_config(root: Path) -> dict[str, Any]:
             date.fromisoformat(str(item['expires']))
         except ValueError as exc:
             raise VulnerabilityError(f'{CONFIG_PATH}: accept expires must be YYYY-MM-DD') from exc
-    return {'exclude': exclude, 'accept': accept}
+    try:
+        return {'exclude': exclude, 'accept': accept, 'deferrals': deferral_records(data, CONFIG_PATH)}
+    except SecurityDataError as exc:
+        raise VulnerabilityError(str(exc)) from exc
 
 
 def _semver_key(version: str) -> tuple[Any, ...]:
@@ -1416,7 +1420,7 @@ def scan(root: Path, *, environ: dict[str, str] | None = None, fetch: Fetch = _d
     database = env.get('GETZILLA_OSV_DB', '').strip()
     online = env.get('GETZILLA_OSV_ONLINE', '').strip() == '1'
     report: dict[str, Any] = {'manifests': manifests, 'dependencies': len(dependencies), 'findings': [], 'accepted': [],
-                              'inventory': inventory, 'source_evidence': [], 'source_mode': 'absent'}
+                              'deferrals': [], 'inventory': inventory, 'source_evidence': [], 'source_mode': 'absent'}
     if not dependencies:
         report.update(status='skip', source=None, summary='no pinned dependencies in lockfiles or requirements')
         return report
@@ -1437,32 +1441,26 @@ def scan(root: Path, *, environ: dict[str, str] | None = None, fetch: Fetch = _d
                       summary=f'{len(dependencies)} pinned dependencies not checked: set GETZILLA_OSV_DB or GETZILLA_OSV_ONLINE=1')
         return report
     current = today or date.today()
-    accepted_ids = {}
-    for item in config['accept']:
-        if date.fromisoformat(str(item['expires'])) >= current:
-            accepted_ids[str(item['id'])] = str(item['expires'])
-    open_findings = []
-    for finding in findings:
-        try:
-            names = osv_decision_ids(finding.to_dict())
-        except SecurityDataError as exc:
-            raise VulnerabilityError(str(exc)) from exc
-        expiry = next((accepted_ids[name] for name in names if name in accepted_ids), None)
-        if expiry:
-            finding.accepted_until = expiry
-            report['accepted'].append(finding.to_dict())
-        else:
-            open_findings.append(finding)
-    report['findings'] = [item.to_dict() for item in open_findings]
-    packages = {(item.dependency.ecosystem, item.dependency.name, item.dependency.version) for item in open_findings}
+    accepted_ids = {str(item['id']): str(item['expires']) for item in config['accept']
+                    if date.fromisoformat(str(item['expires'])) >= current}
+    try:
+        # A finding without any fixed version depends on a third party and is deferred.
+        report['findings'], report['accepted'], report['deferrals'] = resolve_findings(
+            [item.to_dict() for item in findings], accepted_ids, config.get('deferrals', {}), current,
+            third_party=lambda row: not row['fixed'])
+    except SecurityDataError as exc:
+        raise VulnerabilityError(str(exc)) from exc
+    pending = f'; {len(report["deferrals"])} third-party deferrals to record' if report['deferrals'] else ''
+    open_rows = report['findings']
+    packages = {(item['ecosystem'], item['package'], item['version']) for item in open_rows}
     report['source'] = source
-    if open_findings:
+    if open_rows:
         report.update(status='fail',
-                      summary=f'{len(open_findings)} known vulnerabilities in {len(packages)} pinned packages ({source})')
+                      summary=f'{len(open_rows)} known vulnerabilities in {len(packages)} pinned packages ({source}){pending}')
     else:
         accepted = f', {len(report["accepted"])} accepted until expiry' if report['accepted'] else ''
         report.update(status='pass',
-                      summary=f'no known vulnerabilities in {len(dependencies)} pinned dependencies ({source}){accepted}')
+                      summary=f'no known vulnerabilities in {len(dependencies)} pinned dependencies ({source}){accepted}{pending}')
     # A query may take time: the initial inventory is not a final witness.
     if dependency_inventory(root, load_config(root))[2] != inventory:
         raise VulnerabilityError('security policy or inventory changed during the query')

@@ -42,7 +42,8 @@ def _ordered_rows(connection, name, column_count, without_rowid):
         if alias is None:
             raise PublicationError('application_database_schema')
         projection, order = alias + ', *', '1'
-    return connection.execute(f'SELECT {projection} FROM main.{table} ORDER BY {order}')
+    # The table name is a delimited identifier; the projection and order are fixed lists or ordinals.
+    return connection.execute(f'SELECT {projection} FROM main.{table} ORDER BY {order}')  # nosec B608
 
 
 def _data_digest(connection, schema_bytes):

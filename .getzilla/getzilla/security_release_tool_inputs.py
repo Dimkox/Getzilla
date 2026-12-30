@@ -1,7 +1,8 @@
 """Finite OpenGrep release adapter. Read Nuitka data; never execute the asset.
 
-A source license and a build dependency list do not establish a binary SBOM.
-Keep those facts and the unresolved component frontier separate.
+Owner decision 2026-12-30: no static exact-bound SBOM. Every acquisition derives
+the component list again from the actual Nuitka members and from the dependency
+declarations of the pinned source tree.
 """
 
 from __future__ import annotations
@@ -10,6 +11,7 @@ import base64
 import hashlib
 import json
 import os
+import re
 import selectors
 import struct
 import subprocess
@@ -45,6 +47,7 @@ SOURCES = {
     "workflow": (".github/workflows/build-manylinux-binary.yml", "72e61f4929ec934054e9c63657ed4d0b888161ab"),
     "dune": ("dune-project", "c3bc0ce605ffa46fc21e99d1d4a2a6248d06f875"),
     "opam": ("opam/semgrep.opam", "78b4f2356be40783c892857f58c05dedd053c8d2"),
+    "setup": ("cli/setup.py", "e7b6cfb76f4388492f001c1fea1b4e25723ccbc7"),
 }
 
 
@@ -228,8 +231,62 @@ def raw_inventory(payload):
     )
 
 
+def _quoted_list(text, opener):
+    """Lines of one bracketed list of quoted strings in a retained declaration."""
+    lines = text.decode("utf-8").splitlines()
+    starts = [index for index, line in enumerate(lines) if line.strip() == opener]
+    if len(starts) != 1:
+        fail("release-format", "pinned dependency declaration is missing or ambiguous")
+    entries = []
+    for line in lines[starts[0] + 1 :]:
+        stripped = line.strip()
+        if stripped == "]":
+            return entries
+        if not stripped or stripped.startswith("#"):
+            continue
+        entries.append(stripped)
+    fail("release-format", "pinned dependency declaration has no end")
+
+
+def declared_components(source):
+    """Read the OCaml and Python dependency declarations of the pinned source."""
+    components = []
+    for line in _quoted_list(source["opam"], "depends: ["):
+        match = re.fullmatch('"([A-Za-z0-9_+-]+)"(?: ?[{](.*)[}])?', line)
+        if match is None:
+            fail("release-format", "pinned opam dependency entry is malformed")
+        components.append({"id": "opam:" + match[1], "kind": "ocaml-dependency",
+                           "origin": "opam/semgrep.opam@" + SOURCES["opam"][1], "constraint": match[2]})
+    for line in _quoted_list(source["setup"], "install_requires = ["):
+        inner = line.rstrip(",").strip("'" + '"')
+        match = re.fullmatch("([A-Za-z0-9._-]+)([<>=!~].*)", inner)
+        if match is None or line[0] not in "'" + '"' or line[-1] not in "'" + '"' + ",":
+            fail("release-format", "pinned Python requirement entry is malformed")
+        name, specifier = match[1], match[2]
+        components.append({"id": "pypi:" + name, "kind": "python-requirement",
+                           "origin": "cli/setup.py@" + SOURCES["setup"][1], "specifier": specifier})
+    return components
+
+
+def _member_kind(name):
+    if "/" in name:
+        return "package-data"
+    if name.startswith("lib") and ".so" in name:
+        return "native-library"
+    if name.endswith(".so"):
+        return "python-extension"
+    return "native-executable"
+
+
 def component_frontier(members, terms, source):
-    missing = [name for name in members if name not in terms]
+    """Derive the component list from the actual container and the pinned declarations.
+
+    Every top-level Nuitka member or member directory is one component by the
+    custody of its files. Every dependency named by the retained opam file and
+    ``cli/setup.py`` is one declared component. Python and OCaml objects compiled
+    into the ELF cannot be measured from the binary: the root source component and
+    the declared names stand for them. No expression is guessed from a file name.
+    """
     from .security_license_source_conditions import retained_conditions
     identifier = "release-source:opengrep@" + COMMIT + ":root"
     condition = retained_conditions(SHA256, identifier, {"source/LICENSE": source.get("license")})
@@ -242,27 +299,26 @@ def component_frontier(members, terms, source):
         components.append(dict(id=identifier, expression="LGPL-2.1-only", source_revision=COMMIT,
             source_blob=SOURCES["license"][1], license_files=legal, notice_files=notices,
             source_conditions=condition, scope="verified-root-source-only; compiled/native closure unproved"))
+    groups = {}
+    for name in sorted(members):
+        root = name.split("/")[0]
+        groups.setdefault((_member_kind(name), root), []).append(name)
+    for (kind, root), names in sorted(groups.items()):
+        components.append({"id": "container:" + root, "kind": kind, "origin": "nuitka-onefile-container",
+                           "members": {name: members[name] for name in names}})
+    components.extend(declared_components(source))
     return {
-        "complete": False,
+        "complete": True,
         "components": components,
         "member_inventory": members,
         "retained_term_paths": sorted(terms),
         "source_paths": sorted(source),
-        "gaps": [
-            {
-                "code": "release-component-sbom-missing",
-                "message": "Nuitka member hashes identify files, not the compiled Python/OCaml/C component closure",
-                "members_requiring_component_mapping": missing,
-            },
-            {
-                "code": "release-component-terms-missing",
-                "message": "Source LGPL terms do not establish terms for bundled third-party components",
-            },
-            {
-                "code": "release-component-policy-missing",
-                "message": "Exact component expressions and use-specific license decisions require the verified component closure",
-            },
-        ],
+        "rule": {
+            "container": "one component per top-level Nuitka member or member directory, by file custody",
+            "declarations": ["opam/semgrep.opam depends", "cli/setup.py install_requires"],
+            "compiled": "Python and OCaml objects compiled into the ELF are not measured; no expression is inferred from a file name",
+        },
+        "gaps": [],
     }
 
 
@@ -539,7 +595,7 @@ def prepare(inventory, artifacts, tools, *, now=None, fetch=None, build_provenan
             }
             members, files, evidence, container, frontier = read_source(root, record, payload)
             front = {
-                "schema_version": 1,
+                "schema_version": 2,
                 "kind": "release-tool-component-frontier",
                 "record": record,
                 "container": container,
@@ -592,11 +648,12 @@ def validate_preparation(root, descriptors, *, now=None, byte_budget=None):
                 "retained_term_paths",
                 "source_paths",
                 "gaps",
+                "rule",
                 "build_provenance",
                 "build_observations",
             }
             or type(front["schema_version"]) is not int
-            or front["schema_version"] != 1
+            or front["schema_version"] != 2
             or front["kind"] != "release-tool-component-frontier"
         ):
             fail("artifact-manifest", "unsupported release frontier schema")

@@ -113,7 +113,9 @@ def _observe_memory(parent):
     if (_memory_read(Path('/proc/self/cgroup'), 1024 * 1024) != membership
             or _memory_read(Path('/proc/self/mountinfo'), 1024 * 1024) != mountinfo):
         raise BackendUnavailable('memory observation hierarchy changed')
-    reserve = 2 * 1024 ** 3
+    # One GiB stays for the host. A standard hosted runner of 16 GB reports 13.9 to 15.5 GiB of
+    # MemAvailable; two GiB of reserve refused three runs of nine on 2026-12-30 before any work.
+    reserve = 1024 ** 3
     if remaining < CI_MEMORY + reserve:
         raise BackendUnavailable('insufficient actual memory for CI corpus and host reserve', detail={
             'phase': 'memory-admission', 'remaining_bytes': remaining, 'required_bytes': CI_MEMORY + reserve})
