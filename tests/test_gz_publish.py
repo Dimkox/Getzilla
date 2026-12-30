@@ -334,6 +334,42 @@ class PublicationTests(unittest.TestCase):
         tip = dict(ref="refs/heads/" + branch, object=dict(type="commit", sha=self.base))
         self.assertEqual(enroll(Mock(side_effect=[pull, proof(), tip]))["state"], "armed")
 
+
+    def test_retired_mission_may_merge_after_the_base_moved(self):
+        meta = json.loads((self.export_linux() / "manifest.json").read_text())
+        branch = publish.api.LINUX_ONLY_BRANCH
+        operator = publish.Operator(branch)
+        candidate = publish.candidate_branch(meta, branch)
+        title, body = publish.marker(meta)
+        merge, moved = "d" * 40, "e" * 40
+        closed = dict(number=31, state="closed", merged=True, merged_at="2026-12-27T12:26:49Z",
+                      merge_commit_sha=merge, base=dict(repo=dict(full_name=publish.REPOSITORY), ref=branch),
+                      head=dict(repo=dict(full_name=publish.REPOSITORY), ref=candidate, sha=meta["head"]),
+                      title=title, body=body)
+        head = meta["head"]
+
+        def retire(parents, *replies):
+            commit = dict(sha=merge, parents=[dict(sha=sha) for sha in parents])
+            with patch.object(publish.api, "gh_api", side_effect=[closed, commit, *replies]) as api:
+                operator.completed_pr(31, meta)
+            return api.call_count
+
+        # The recorded base as the first parent needs no further read.
+        self.assertEqual(retire([self.base, head]), 2)
+        # The base moved on before the merge: the first parent contains the recorded base.
+        self.assertEqual(retire([moved, head], dict(status="ahead", ahead_by=5, behind_by=0)), 3)
+        self.assertEqual(retire([moved, head], dict(status="identical", ahead_by=0, behind_by=0)), 3)
+        for reply in (dict(status="diverged", ahead_by=5, behind_by=2), dict(status="behind", behind_by=3),
+                      dict(status="ahead", ahead_by=5, behind_by=1), {}, []):
+            with self.subTest(reply=reply):
+                with self.assertRaisesRegex(ValueError, "merge changed"):
+                    retire([moved, head], reply)
+        # The recorded head stays the second parent; no further read repairs another shape.
+        for parents in ([head, moved], [], [self.base], [self.base, head, moved], ["g" * 40, head]):
+            with self.subTest(parents=parents):
+                with self.assertRaisesRegex(ValueError, "merge changed"):
+                    retire(parents)
+
     def test_branch_batch_does_not_consume_main_batch(self):
         branch = publish.api.LINUX_ONLY_BRANCH
         ready = self.root / "ready.json"
