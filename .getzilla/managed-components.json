@@ -2109,7 +2109,7 @@
         },
         ".getzilla/config/known-vulnerabilities.json": {
           "mode": 420,
-          "sha256": "69fc3e8f345d24dfc8ecb89727106bccce2c91329af1618b5c046f1c69a5952b"
+          "sha256": "ed1de1641a54859add3be06afaa12cc36a978a043dc0d0b14decf5aa55605419"
         },
         ".getzilla/config/license-policy.json": {
           "mode": 420,

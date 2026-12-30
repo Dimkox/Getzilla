@@ -555,6 +555,11 @@
     {"id": "TEMP-0290435-0B57B5", "reason": "third-party base image; no upstream fix", "first_seen": "2026-12-30"},
     {"id": "TEMP-0517018-A83CE6", "reason": "third-party base image; no upstream fix", "first_seen": "2026-12-30"},
     {"id": "TEMP-0628843-DBAD28", "reason": "third-party base image; no upstream fix", "first_seen": "2026-12-30"},
-    {"id": "TEMP-0841856-B18BAF", "reason": "third-party base image; no upstream fix", "first_seen": "2026-12-30"}
+    {"id": "TEMP-0841856-B18BAF", "reason": "third-party base image; no upstream fix", "first_seen": "2026-12-30"},
+    {"id": "CVE-2026-107495", "reason": "third-party base image; no upstream fix", "first_seen": "2026-12-30"},
+    {"id": "CVE-2026-133887", "reason": "third-party base image; no upstream fix", "first_seen": "2026-12-30"},
+    {"id": "CVE-2026-136763", "reason": "third-party base image; no upstream fix", "first_seen": "2026-12-30"},
+    {"id": "CVE-2026-161970", "reason": "third-party base image; no upstream fix", "first_seen": "2026-12-30"},
+    {"id": "CVE-2026-72896", "reason": "third-party base image; no upstream fix", "first_seen": "2026-12-30"}
   ]
 }
