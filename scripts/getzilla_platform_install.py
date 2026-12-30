@@ -18,6 +18,31 @@ sys.path[:0] = [str(ROOT/'.getzilla'), str(ROOT)]
 from getzilla.platform_install import load_artifacts, load_contract, native_platform, select_platforms, validate_results  # noqa: E402
 
 
+def restore_named_layout(root: Path, run_id: str, current_attempt: str, cells: list[str]) -> None:
+    """actions/download-artifact extracts the only matching artifact straight into the root.
+
+    The artifact name directory carries the producer attempt. With one flat
+    observation that directory is rebuilt from the run identity in the record;
+    validate_results then binds the record to this run, head and platform again.
+    """
+    if root.is_symlink() or not root.is_dir():
+        raise ValueError('invalid Actions artifact root')
+    entries = sorted(root.iterdir())
+    if not entries or any(entry.is_dir() for entry in entries):
+        return
+    if any(entry.is_symlink() or not entry.is_file() for entry in entries) or (root / 'result.json') not in entries:
+        raise ValueError('artifact root holds neither named artifacts nor one observation')
+    record = json.loads((root / 'result.json').read_bytes())
+    cell, attempt = record.get('cell'), record.get('run_attempt')
+    if (cell not in cells or record.get('run_id') != run_id or not isinstance(attempt, str)
+            or not re.fullmatch(r'[1-9][0-9]{0,19}', attempt) or int(attempt) > int(current_attempt)):
+        raise ValueError('single platform observation does not belong to this run')
+    name = f'getzilla-platform-{cell}-{run_id}-{attempt}'
+    (root / name).mkdir(mode=0o700)
+    for entry in entries:
+        os.rename(entry, root / name / entry.name)
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     actions = parser.add_mutually_exclusive_group(required=True)
@@ -76,6 +101,7 @@ def main(argv=None):
         if args.all_attempts:
             from scripts.ci_artifact_attempt import select_artifact
             selected, producer_attempts = set(), {}
+            restore_named_layout(args.aggregate, run_id, attempt, [cell['id'] for cell in required])
             for cell in required:
                 name = cell['id']
                 artifact, producer_attempts[name] = select_artifact(args.aggregate, 'getzilla-platform-' + name, run_id, attempt)

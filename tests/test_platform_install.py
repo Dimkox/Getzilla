@@ -531,3 +531,34 @@ class LinuxProfileTests(unittest.TestCase):
         new = self.root / 'getzilla-platform-linux-x64-123-2'
         shutil.copytree(old, new)
         self.assertEqual(self.invoke(*args, '--job-result', 'success').returncode, 1)
+
+    def flat_download(self, **changes):
+        """actions/download-artifact extracts the only matching artifact without its name directory."""
+        root = Path(tempfile.mkdtemp(prefix='flat-download-', dir=self.temporary.name))
+        for name in os.listdir(self.root / 'linux-x64'):
+            shutil.copy(self.root / 'linux-x64' / name, root / name)
+        result = root / 'result.json'
+        record = json.loads(result.read_bytes())
+        record.update(run_id='123', run_attempt='1')
+        record.update(changes)
+        result.write_text(json.dumps(record))
+        return root
+
+    def linux_attempts(self, root):
+        return self.invoke('--aggregate', str(root), '--head', self.head, '--profile', 'linux', '--all-attempts',
+                           '--job-result', 'success')
+
+    def test_single_flat_artifact_download_keeps_its_producer_attempt(self):
+        root = self.flat_download()
+        result = self.linux_attempts(root)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertTrue((root / 'getzilla-platform-linux-x64-123-1' / 'result.json').is_file())
+        self.assertFalse((root / 'result.json').exists())
+
+    def test_flat_observation_of_another_run_cell_or_future_attempt_is_refused(self):
+        for changes in ({'run_id': '124'}, {'cell': 'linux-arm64'}, {'run_attempt': '3'}, {'run_attempt': 'x'}):
+            with self.subTest(changes=changes):
+                root = self.flat_download(**changes)
+                result = self.linux_attempts(root)
+                self.assertEqual(result.returncode, 1, result.stdout)
+                self.assertFalse(any(path.is_dir() for path in root.iterdir()))
