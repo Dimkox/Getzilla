@@ -1,7 +1,6 @@
-"""Package inventory rules of the image report reader and the state of the dropped controller."""
+"""Package inventory rules of the image report reader."""
 from __future__ import annotations
 
-import os
 import sys
 import unittest
 from pathlib import Path
@@ -10,7 +9,6 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / '.getzilla'))
 from getzilla.security_data import SecurityDataError  # noqa: E402
 from getzilla.security_tools import image_report  # noqa: E402
-from getzilla.security_image_producer import _restore_dumpable  # noqa: E402
 
 REFERENCE = 'ghcr.io/example/tool@sha256:' + 'a' * 64
 ROOT_MODULE = {'ID': 'github.com/example/tool', 'Name': 'github.com/example/tool', 'Relationship': 'root',
@@ -38,10 +36,3 @@ class ImagePackageInventoryTests(unittest.TestCase):
                               ('gobinary', 'stdlib')):
             with self.subTest(kind=kind, package=package), self.assertRaises(SecurityDataError):
                 image_report(report(package, kind=kind), REFERENCE)
-
-
-@unittest.skipUnless(sys.platform.startswith('linux'), 'the controller state is a Linux property')
-class DroppedControllerTests(unittest.TestCase):
-    def test_restore_keeps_an_ordinary_process_dumpable(self):
-        _restore_dumpable()
-        self.assertEqual(os.stat('/proc/self').st_uid, os.getuid())

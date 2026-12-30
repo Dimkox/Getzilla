@@ -504,7 +504,7 @@ class OwnedRun:
     def __init__(self, rules_root: Path):
         self.handles = []
         self.fd = self.runtime = self.project = self.rules = None
-        self.name = None
+        self.name = self.directory = None
         self.pid = os.getpid()
         if (not sys.platform.startswith('linux') or not hasattr(os, 'getuid')
                 or tuple(rules_root.parts[-3:]) != ('.getzilla', 'sast', 'rules')):
@@ -531,6 +531,10 @@ class OwnedRun:
             self.fd = self._child(self.runtime, self.name, private=True)
             self.identity = _directory_object(fsx.fstat_dir(self.fd))
             self.path = Path(f'/proc/{self.pid}/fd/{self.fd}')
+            # A child cannot resolve the /proc path of a process that dropped from root without
+            # exec: the kernel keeps it unreachable for every other process. The scanner processes
+            # reach the same directory by its name; assert_current binds the name to the descriptor.
+            self.directory = self.project_path / '.getzilla' / 'runtime' / self.name
             self.assert_current()
             for name in ('cache', 'settings', 'tmp'):
                 fsx.mkdir_at(self.fd, name, 0o700)
@@ -546,21 +550,28 @@ class OwnedRun:
             raise OpenGrepError('run_profile_unavailable')
         return child
 
+    def _named_is_current(self):
+        try:
+            return self.directory is not None and _directory_object(self.directory.lstat()) == self.identity
+        except OSError:
+            return False
+
     def assert_current(self):
         if (self.pid != os.getpid() or self.fd is None
                 or _directory_object(fsx.fstat_dir(self.fd)) != self.identity
                 or _directory_object(self.path.stat()) != self.identity
+                or not self._named_is_current()
                 or _directory_object(os.stat(self.name, dir_fd=self.runtime, follow_symlinks=False)) != self.identity):
             raise OpenGrepError('run_custody_changed')
 
     def environment(self):
         self.assert_current()
-        return {**_ENVIRONMENT, 'XDG_CACHE_HOME': str(self.path / 'cache'),
-                'XDG_CONFIG_HOME': str(self.path / 'settings'), 'TMPDIR': str(self.path / 'tmp'),
-                'OPENGREP_SETTINGS_FILE': str(self.path / 'settings/settings.yml'),
-                'SEMGREP_SETTINGS_FILE': str(self.path / 'settings/settings.yml'),
-                'OPENGREP_LOG_FILE': str(self.path / 'scanner.log'),
-                'SEMGREP_LOG_FILE': str(self.path / 'scanner.log'),
+        return {**_ENVIRONMENT, 'XDG_CACHE_HOME': str(self.directory / 'cache'),
+                'XDG_CONFIG_HOME': str(self.directory / 'settings'), 'TMPDIR': str(self.directory / 'tmp'),
+                'OPENGREP_SETTINGS_FILE': str(self.directory / 'settings/settings.yml'),
+                'SEMGREP_SETTINGS_FILE': str(self.directory / 'settings/settings.yml'),
+                'OPENGREP_LOG_FILE': str(self.directory / 'scanner.log'),
+                'SEMGREP_LOG_FILE': str(self.directory / 'scanner.log'),
                 'OPENGREP_SEND_METRICS': 'off', 'SEMGREP_SEND_METRICS': 'off',
                 'OPENGREP_ENABLE_VERSION_CHECK': '0', 'SEMGREP_ENABLE_VERSION_CHECK': '0'}
 
@@ -609,7 +620,7 @@ def _launcher_bytes(executable: Path) -> bytes:
 def _bootstrap_core(launcher: SealedTool, run: OwnedRun, deadline) -> bytes:
     """Derive bundled core from a fresh pinned launcher; do not claim sealed CLI chain."""
     run.assert_current()
-    result = _run([launcher.path, '--version'], run.path, run.environment(), deadline,
+    result = _run([launcher.path, '--version'], run.directory, run.environment(), deadline,
                   inherited_fds=(launcher.descriptor,))
     if result.returncode or result.stdout.strip() != '1.30.1':
         # The launcher's own words name the cause in the evidence of a refused run.
@@ -729,7 +740,7 @@ def scan_source(root: Path, *, rules_root: Path, executable: Path, profile: str)
             for entry in source.entries:
                 target_deadline = min(deadline, time.monotonic() + 30)
                 language = _LANGUAGE[Path(entry.path).suffix]
-                syntax_check(frontends[language], entry.raw, run.path, deadline=target_deadline)
+                syntax_check(frontends[language], entry.raw, run.directory, deadline=target_deadline)
                 with sealed_tool(entry.raw, executable=False) as target:
                     applicable = 0
                     for rule_entry in rule_source.entries:
@@ -748,7 +759,7 @@ def scan_source(root: Path, *, rules_root: Path, executable: Path, profile: str)
                             original_rules.assert_current()
                             command = [core.path, '-json_nodots', '-rules', rules.path, '-lang', language,
                                        '-strict', '-taint_intrafile', '-timeout', '30', '-j', '1', target.path]
-                            result = _run(command, run.path, run.environment(), target_deadline,
+                            result = _run(command, run.directory, run.environment(), target_deadline,
                                           inherited_fds=(core.descriptor, rules.descriptor, target.descriptor))
                             observations.append(project_core_report(decode_report(result.stdout),
                                                 {target.path: entry.path}, metadata, result.returncode))
