@@ -308,8 +308,15 @@ class Operator:
         require(isinstance(merge, str) and re.fullmatch(r"[a-f0-9]{40}", merge),
                 "previous mission merge missing")
         commit = api.gh_api(GITHUB + "git/commits/" + merge)
-        require(commit["sha"] == merge and [parent["sha"] for parent in commit["parents"]]
-                == [manifest["base"], manifest["head"]], "previous mission merge changed")
+        parents = [parent["sha"] for parent in commit["parents"]]
+        require(commit["sha"] == merge and len(parents) == 2 and parents[1] == manifest["head"],
+                "previous mission merge changed")
+        if parents[0] != manifest["base"]:
+            # The base moved between the publication and the merge: the first parent must
+            # contain the recorded base, so the merge still lands on the line of the packet.
+            compared = api.gh_api(GITHUB + "compare/" + manifest["base"] + "..." + parents[0])
+            require(compared.get("status") in ("ahead", "identical") and compared.get("behind_by") == 0,
+                    "previous mission merge changed")
 
     def requested(self, text):
         require(api.JIRA_BASE == JIRA, "unexpected Jira origin")
