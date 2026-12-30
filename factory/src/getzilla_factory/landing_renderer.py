@@ -253,13 +253,13 @@ def _validated_repairs(repair_codes: Sequence[str]) -> tuple[str, ...]:
         raise LandingRenderError("repair_codes")
     values = tuple(repair_codes)
     if (
-        values != tuple(sorted(set(values)))
-        or any(
+        any(
             not isinstance(value, str)
             or not _REPAIR_CODE.fullmatch(value)
             or value not in _REPAIR_CODES
             for value in values
         )
+        or values != tuple(sorted(set(values)))
     ):
         raise LandingRenderError("repair_codes")
     return values

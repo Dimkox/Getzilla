@@ -351,6 +351,24 @@ class LandingRendererTests(unittest.TestCase):
                 repair_codes=(),
             )
 
+    def test_unhashable_repair_code_is_refused_as_a_domain_error(self):
+        spec = landing_spec()
+        # A list element cannot be hashed: the gate must answer with its domain error, not a TypeError.
+        for codes in (("copy_density", ["copy_density"]), ([{"copy_density"}, "copy_density"])):
+            try:
+                DeterministicLandingRenderer().render(
+                    SOURCE_INDEX.encode(),
+                    b":root { color-scheme: dark; }\\n",
+                    spec,
+                    repair_codes=codes,
+                )
+            except LandingRenderError as error:
+                self.assertEqual(str(error), "repair_codes")
+            except Exception:
+                raise AssertionError("an unhashable repair code escaped as a built-in error") from None
+            else:
+                raise AssertionError("an unhashable repair code was accepted")
+
     def test_wrong_repository_identity_fails_before_workspace_creation(self):
         observed = []
         with sealed_target(), tempfile.TemporaryDirectory() as scratch:
