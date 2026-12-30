@@ -5435,7 +5435,7 @@
         },
         "scripts/getzilla_platform_install.py": {
           "mode": 420,
-          "sha256": "e1c411b397848345d1006a4a388bcb35fa37e8d997234707011f41f47c418c61"
+          "sha256": "24873f5b341b423829009d7112c700b106752a331f68fb5cd6181acc4f70978a"
         },
         "scripts/getzilla_review.py": {
           "mode": 420,
