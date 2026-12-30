@@ -31,6 +31,7 @@ from getzilla import expanded_security as expanded
 from getzilla import pytest_progress
 from getzilla import public_security_context
 from getzilla import security_cli as cli
+from getzilla import security_image_producer as producer
 from getzilla import security_inventory as inventory
 from getzilla import security_oci as oci
 from getzilla import security_tools as tools
@@ -720,3 +721,25 @@ class CoreApiFixtureIntegrationTests(unittest.TestCase):
 
 if __name__ == '__main__':
     unittest.main()
+
+
+class WorkerFaultLineTests(unittest.TestCase):
+    """The worker fault line names the class of a fault that is not a closed fault."""
+
+    def _line(self, error):
+        written = []
+        with patch.object(producer.os, 'write', side_effect=lambda fd, data: written.append(data)):
+            producer._fault(error)
+        self.assertEqual(len(written), 1)
+        return json.loads(written[0])
+
+    def test_class_errno_and_http_status_are_named_without_text(self):
+        for error, named in ((KeyError('owned detail'), 'KeyError'), (OSError(28, '/owned/detail/path'), 'OSError errno 28'),
+                             (HTTPError('owned', 503, 'owned detail', {}, None), 'HTTPError code 503')):
+            self.assertEqual((self._line(error)['fault']['cause'], self._line(error)['fault']['reason']),
+                             (named, 'worker operation refused'))
+            self.assertNotIn('owned', json.dumps(self._line(error)))
+
+    def test_closed_fault_keeps_its_reason(self):
+        fault = self._line(oci.OCIError('Aggregate OCI resource bound exceeded'))['fault']
+        self.assertEqual((fault['reason'], 'cause' in fault), ('Aggregate OCI resource bound exceeded', False))

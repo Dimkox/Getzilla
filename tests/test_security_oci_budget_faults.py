@@ -10,7 +10,6 @@ import sys
 import tempfile
 from types import SimpleNamespace
 import unittest
-from urllib.error import HTTPError
 from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -283,26 +282,3 @@ class BudgetFaultControls(unittest.TestCase):
                     self.assertEqual(body["qualification"], "UNVERIFIED")
                     self.assertEqual(body.get("fault"), closed_detail() if variant == "fresh" else None)
                     self.assertNotIn("PRIVATE_MARKER", json.dumps(body))
-
-
-class UnclosedFaultLine(unittest.TestCase):
-    """The worker fault line names the class of a fault that is not a closed fault."""
-
-    def _line(self, error):
-        written = []
-        with mock.patch.object(producer.os, 'write', side_effect=lambda fd, data: written.append(data)):
-            producer._fault(error)
-        self.assertEqual(len(written), 1)
-        return json.loads(written[0])
-
-    def test_class_errno_and_http_status_are_named_without_text(self):
-        for error, named in ((KeyError('owned secret'), 'KeyError'), (OSError(28, '/owned/secret/path'), 'OSError errno 28'),
-                             (HTTPError('owned', 503, 'owned secret', {}, None), 'HTTPError code 503')):
-            with self.subTest(named=named):
-                fault = self._line(error)['fault']
-                self.assertEqual((fault['cause'], fault['reason']), (named, 'worker operation refused'))
-                self.assertNotIn('owned', json.dumps(fault))
-
-    def test_closed_fault_keeps_its_reason(self):
-        fault = self._line(owned_error())['fault']
-        self.assertEqual((fault['reason'], 'cause' in fault), ('Aggregate OCI resource bound exceeded', False))
