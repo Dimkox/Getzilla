@@ -796,6 +796,8 @@ jobs:
           GITHUB_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
           GETZILLA_EVENT_SHA: ${{ github.sha }}
           SECURITY_CPUS: ${{ steps.security_startup.outputs.cpus }}
+          GITHUB_EVENT_NAME: ${{ github.event_name }}
+          GITHUB_REF: ${{ github.ref }}
         run: |
           export GITHUB_SHA="$SELECTED_SOURCE_SHA"
           python - <<'PYCONTEXT'
@@ -813,25 +815,9 @@ jobs:
           test -f trusted-checker/.getzilla/getzilla/security_image_provision.py || { echo 'BLOCKED: operator must accept an exact reviewed checker/producer SHA and configure GETZILLA_SECURITY_CHECKER_SHA; candidate HEAD is never selected automatically'; exit 1; }
           selected_python="$(command -v python)"
           taskset -c "$SECURITY_CPUS" "$selected_python" -I -S -B -c 'import sys;sys.path.insert(0,sys.argv[1]);from getzilla.security_image_provision import provision;provision(sys.argv[2])' "$GITHUB_WORKSPACE/trusted-checker/.getzilla" "$RUNNER_TEMP/security-buildkit"
-          sudo -n /usr/bin/env GITHUB_REPOSITORY="$GITHUB_REPOSITORY" GITHUB_RUN_ID="$GITHUB_RUN_ID" GITHUB_RUN_ATTEMPT="$GITHUB_RUN_ATTEMPT" GITHUB_SHA="$GITHUB_SHA" "$selected_python" -I -S -B -c 'import sys,sysconfig;sys.path.insert(0,sys.argv.pop(1));sys.path.extend(sorted(set(sysconfig.get_paths()[k] for k in ("purelib","platlib"))));from getzilla.security_cli import main;raise SystemExit(main())' "$GITHUB_WORKSPACE/trusted-checker/.getzilla" --root "$GITHUB_WORKSPACE/candidate" --database "$RUNNER_TEMP/security-data" --artifacts "$RUNNER_TEMP/security-artifacts" --tools "$RUNNER_TEMP/security-tools" --produce-images --ci-image-corpus --backend-tool-pins "$RUNNER_TEMP/security-buildkit/toolchain.json" --input-profile "$RUNNER_TEMP/security-input-profile.json" --json-out "$RUNNER_TEMP/security-expanded.json" --snapshot-cache "$RUNNER_TEMP/security-snapshot-cache"
-      - name: Collect the refreshed snapshots for the pull requests of this base
-        id: snapshot_bundle
-        if: github.event_name == 'push' && github.ref == 'refs/heads/l5/linux-only-20261225'
-        shell: bash
-        env:
-          CHECKER_REF: ${{ steps.checker_ref.outputs.sha }}
-        run: |
-          set -u
-          # The push run of the base branch is the only writer of the cache scope that pull request runs read.
-          # A failed collection changes no verdict; its record names the cause in the log.
-          selected_python="$(command -v python)"
-          if ! sudo -n /usr/bin/env GITHUB_EVENT_NAME="$GITHUB_EVENT_NAME" GITHUB_REF="$GITHUB_REF" GITHUB_RUN_ID="$GITHUB_RUN_ID" GITHUB_RUN_ATTEMPT="$GITHUB_RUN_ATTEMPT" GITHUB_SHA="$GITHUB_SHA" GETZILLA_CHECKER_SHA="$CHECKER_REF" "$selected_python" -I -S -B trusted-checker/scripts/getzilla_security_snapshots.py build --database "$RUNNER_TEMP/security-data" --tools "$RUNNER_TEMP/security-tools" --out "$RUNNER_TEMP/security-snapshot-bundle" --uid "$(id -u)" --gid "$(id -g)"; then
-            echo 'WARNING: the refreshed snapshots were not collected; pull request runs download as before'
-            exit 0
-          fi
-          echo 'bundle=ready' >> "$GITHUB_OUTPUT"
+          sudo -n /usr/bin/env GITHUB_REPOSITORY="$GITHUB_REPOSITORY" GITHUB_EVENT_NAME="$GITHUB_EVENT_NAME" GITHUB_REF="$GITHUB_REF" GITHUB_RUN_ID="$GITHUB_RUN_ID" GITHUB_RUN_ATTEMPT="$GITHUB_RUN_ATTEMPT" GITHUB_SHA="$GITHUB_SHA" "$selected_python" -I -S -B -c 'import sys,sysconfig;sys.path.insert(0,sys.argv.pop(1));sys.path.extend(sorted(set(sysconfig.get_paths()[k] for k in ("purelib","platlib"))));from getzilla.security_cli import main;raise SystemExit(main())' "$GITHUB_WORKSPACE/trusted-checker/.getzilla" --root "$GITHUB_WORKSPACE/candidate" --database "$RUNNER_TEMP/security-data" --artifacts "$RUNNER_TEMP/security-artifacts" --tools "$RUNNER_TEMP/security-tools" --produce-images --ci-image-corpus --backend-tool-pins "$RUNNER_TEMP/security-buildkit/toolchain.json" --input-profile "$RUNNER_TEMP/security-input-profile.json" --json-out "$RUNNER_TEMP/security-expanded.json" --snapshot-cache "$RUNNER_TEMP/security-snapshot-cache" --snapshot-publish "$RUNNER_TEMP/security-snapshot-bundle"
       - name: Publish the refreshed snapshots for the pull requests of this base
-        if: github.event_name == 'push' && github.ref == 'refs/heads/l5/linux-only-20261225' && steps.snapshot_bundle.outputs.bundle == 'ready'
+        if: github.event_name == 'push' && github.ref == 'refs/heads/l5/linux-only-20261225'
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           key: getzilla-security-snapshots-v1-${{ github.run_id }}

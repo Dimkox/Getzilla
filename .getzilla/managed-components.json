@@ -2677,7 +2677,7 @@
         },
         ".getzilla/getzilla/security_cli.py": {
           "mode": 420,
-          "sha256": "db1f960a64f0823deaed53161d19cf91d3e8f1e3ad686f994ca4a0c1581c9594"
+          "sha256": "c90ea50f46838d4730491f6b835e5199fbf5151920411fa97e7a983147539264"
         },
         ".getzilla/getzilla/security_data.py": {
           "mode": 420,
@@ -2713,7 +2713,7 @@
         },
         ".getzilla/getzilla/security_snapshot_cache.py": {
           "mode": 420,
-          "sha256": "cf3b65ad22f3ef09b0ce52e81e5696d23e737da70ff3a2623111cea2270a3a00"
+          "sha256": "d7bf9dd13c3f912d50fc041efd591d76213f7255cadf48526f6d1732de18afe8"
         },
         ".getzilla/getzilla/security_tools.py": {
           "mode": 420,
