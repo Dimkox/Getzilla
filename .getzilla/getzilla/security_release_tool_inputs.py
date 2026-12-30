@@ -17,6 +17,7 @@ import struct
 import subprocess
 import tempfile
 import time
+import urllib.error
 import urllib.request
 import zlib
 from pathlib import Path
@@ -42,6 +43,9 @@ SIZE = 46553256
 COMMIT = "525e67142af506e2f3ea1728d18c5824813f0248"
 TREE = "6cbeada93cb5095700d569bd00b7e980488b261e"
 API = "https://api.github.com/repos/opengrep/opengrep"
+API_WAITS = 2
+API_WAIT_SECONDS = 60
+API_WAIT_TOTAL = 60
 SOURCES = {
     "license": ("LICENSE", "8000a6faacf471c537530805ab29523c7732e11a"),
     "workflow": (".github/workflows/build-manylinux-binary.yml", "72e61f4929ec934054e9c63657ed4d0b888161ab"),
@@ -453,8 +457,40 @@ def read_source(root, record, payload):
     return members, files, evidence, container, component_frontier(members, terms, source)
 
 
+def _rate_limit_wait(error):
+    """Seconds to wait for an announced GitHub API rate limit with its facts; (None, None) for any other answer.
+
+    The API answers 403 with x-ratelimit-remaining 0 when the shared address of a runner has used
+    the hourly quota, and 403 or 429 with retry-after for its secondary limit. Any other 403
+    refuses the resource itself and is not waited for.
+    """
+    headers = error.headers
+    remaining = headers.get("x-ratelimit-remaining") if headers is not None else None
+    reset = headers.get("x-ratelimit-reset") if headers is not None else None
+    retry_after = headers.get("retry-after") if headers is not None else None
+    if error.code != 429 and remaining != "0" and retry_after is None:
+        return None, None
+    waits = [30]
+    if isinstance(reset, str) and reset.isdecimal():
+        waits.append(int(reset) - int(time.time()) + 2)
+    if isinstance(retry_after, str) and retry_after.isdecimal():
+        waits.append(int(retry_after))
+    return max(waits), {"remaining": remaining, "reset": reset, "retry_after": retry_after}
+
+
+def _observations(observation):
+    """HTTP observations of one document: the rate-limit answers it waited for, then the document."""
+    waits = observation.get("rate_limit_waits") or []
+    return [*waits, {key: value for key, value in observation.items() if key != "rate_limit_waits"}]
+
+
 def _fetcher():
-    """One finite public-data transaction; no credentials, config, proxy or retry."""
+    """One finite public-data transaction; no credentials, config or proxy.
+
+    A rate-limit answer of the API is waited for at most API_WAITS times inside API_WAIT_SECONDS each
+    and API_WAIT_TOTAL together, one new request per wait; the wait is not transfer time. A longer
+    or third answer refuses with the announced facts, and any other refusal is not waited for.
+    """
     from .security_acquisition import _HTTPSRedirects
 
     allowed = {
@@ -467,17 +503,37 @@ def _fetcher():
     started = time.monotonic()
     total = 0
     requests = 0
+    waits = 0
+    waited = 0
 
     def fetch(url, maximum):
-        nonlocal total, requests
-        if url not in allowed or requests >= 8 or time.monotonic() - started > 180:
-            fail("artifact-origin", "raw release acquisition exceeded its fixed request/deadline scope")
-        requests += 1
-        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), _HTTPSRedirects(url))
-        request = urllib.request.Request(
-            url, headers={"User-Agent": "Getzilla-release-evidence/1", "Accept-Encoding": "identity"}
-        )
-        with opener.open(request, timeout=10) as response:
+        nonlocal total, requests, started, waits, waited
+        answers = []
+        while True:
+            if url not in allowed or requests >= 8 + API_WAITS or time.monotonic() - started > 180:
+                fail("artifact-origin", "raw release acquisition exceeded its fixed request/deadline scope")
+            requests += 1
+            opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), _HTTPSRedirects(url))
+            request = urllib.request.Request(
+                url, headers={"User-Agent": "Getzilla-release-evidence/1", "Accept-Encoding": "identity"}
+            )
+            try:
+                response = opener.open(request, timeout=10)
+                break
+            except urllib.error.HTTPError as error:
+                seconds, facts = _rate_limit_wait(error)
+                if seconds is None:
+                    raise
+                if waits >= API_WAITS or seconds > API_WAIT_SECONDS or waited + seconds > API_WAIT_TOTAL:
+                    fail("artifact-acquisition", "GitHub API rate limit on " + url[len(API):]
+                         + " exceeds the wait bounds: " + json.dumps(facts, sort_keys=True))
+                time.sleep(seconds)
+                waits += 1
+                waited += seconds
+                started += seconds
+                answers.append({"requested_url": url, "final_url": url, "status": error.code, **facts,
+                                "waited_seconds": seconds})
+        with response:
             if response.status != 200 or response.headers.get("Content-Encoding", "identity") != "identity":
                 fail("artifact-origin", "raw release response is not exact public data")
             declared = response.headers.get("Content-Length")
@@ -493,7 +549,8 @@ def _fetcher():
                 chunks.append(chunk)
             if not size or declared is not None and size != int(declared):
                 fail("artifact-size", "raw release body is empty or incomplete")
-            return b"".join(chunks), {"requested_url": url, "final_url": response.geturl(), "status": response.status}
+            return b"".join(chunks), {"requested_url": url, "final_url": response.geturl(), "status": response.status,
+                                      "rate_limit_waits": answers}
 
     return fetch
 
@@ -540,7 +597,7 @@ def prepare(inventory, artifacts, tools, *, now=None, fetch=None, build_provenan
         body, observation = fetch(url, maximum)
         if not isinstance(body, bytes) or not body or len(body) > maximum:
             fail("artifact-size", "raw release fetch returned unbounded data")
-        http.append(observation)
+        http.extend(_observations(observation))
         return body
 
     try:

@@ -550,3 +550,157 @@ class SharedBudgetTests(unittest.TestCase):
                     family_preparation={"schema_version": 1, "providers": [{"kind": "caller-approved", "report": {}}]},
                 )
             self.assertFalse((Path(directory) / "manifest.json").exists())
+
+
+
+class ReleaseRateLimitTests(unittest.TestCase):
+    """The real fetcher waits for an announced API rate limit inside fixed bounds, or names it."""
+
+    CLOCK = 1_800_000_000
+
+    @staticmethod
+    def document(url, body):
+        """A successful response of one document."""
+
+        class Response:
+            status, headers = 200, {"Content-Length": str(len(body))}
+
+            def __init__(self):
+                self.sent = False
+
+            def geturl(self):
+                return url
+
+            def read1(self, size):
+                chunk = b"" if self.sent else body
+                self.sent = True
+                return chunk
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *error):
+                return False
+
+        return Response()
+
+    def refused(self, code, **headers):
+        from email.message import Message
+        from urllib.error import HTTPError
+
+        message = Message()
+        for name, value in headers.items():
+            message[name.replace("_", "-")] = value
+        return HTTPError(release.API + "/git/commits/x", code, "refused", message, None)
+
+    def fetcher(self, answers, ticks=None):
+        """The real fetcher over an opener that answers in turn; sleeps, the wall clock and monotonic ticks are replaced."""
+        import unittest.mock
+
+        calls, sleeps, state = [], [], {"now": self.CLOCK}
+
+        class Opener:
+            def open(self, request, timeout):
+                calls.append(request.full_url)
+                answer = answers[min(len(calls), len(answers)) - 1]
+                if isinstance(answer, Exception):
+                    raise answer
+                return answer
+
+        def sleep(seconds):
+            sleeps.append(seconds)
+            state["now"] += seconds
+
+        for target, name, value in (
+            (release.urllib.request, "build_opener", lambda *handlers: Opener()),
+            (release.time, "sleep", sleep),
+            (release.time, "time", lambda: state["now"]),
+        ):
+            patcher = unittest.mock.patch.object(target, name, value)
+            patcher.start()
+            self.addCleanup(patcher.stop)
+        monotonic = None
+        if ticks is not None:
+            patcher = unittest.mock.patch.object(release.time, "monotonic", side_effect=ticks)
+            monotonic = patcher.start()
+            self.addCleanup(patcher.stop)
+        return release._fetcher(), calls, sleeps, monotonic
+
+    def test_primary_limit_near_its_reset_is_waited_for_once(self):
+        url = release.API + "/git/commits/" + release.COMMIT
+        reset = str(self.CLOCK + 58)
+        fetch, calls, sleeps, _ = self.fetcher([
+            self.refused(403, x_ratelimit_remaining="0", x_ratelimit_reset=reset), self.document(url, b"{}"),
+        ])
+        self.assertEqual(fetch(url, release.MAX_INDEX_BYTES), (b"{}", {
+            "requested_url": url, "final_url": url, "status": 200,
+            "rate_limit_waits": [{"requested_url": url, "final_url": url, "status": 403, "remaining": "0",
+                                  "reset": reset, "retry_after": None, "waited_seconds": 60}],
+        }))
+        self.assertEqual((calls, sleeps), ([url, url], [60]))
+        wait = {"requested_url": url, "final_url": url, "status": 403, "waited_seconds": 60}
+        self.assertEqual(release._observations({"requested_url": url, "final_url": url, "status": 200, "rate_limit_waits": [wait]}),
+                         [wait, {"requested_url": url, "final_url": url, "status": 200}])
+        self.assertEqual(release._observations({"requested_url": url, "final_url": url, "status": 200}),
+                         [{"requested_url": url, "final_url": url, "status": 200}])
+
+    def test_secondary_limit_retry_after_is_waited_for(self):
+        url = release.API + "/git/trees/" + release.TREE + "?recursive=1"
+        for answer, seconds in ((self.refused(429, retry_after="30"), 30),
+                                (self.refused(403, x_ratelimit_remaining="59", retry_after="45"), 45),
+                                (self.refused(403, x_ratelimit_remaining="0"), 30)):
+            with self.subTest(code=answer.code, headers=answer.headers.items()):
+                fetch, calls, sleeps, _ = self.fetcher([answer, self.document(url, b"[]")])
+                self.assertEqual(fetch(url, release.MAX_INDEX_BYTES)[0], b"[]")
+                self.assertEqual((calls, sleeps), ([url, url], [seconds]))
+
+    def test_far_limit_is_refused_with_the_announced_facts(self):
+        url = release.API + "/git/commits/" + release.COMMIT
+        fetch, calls, sleeps, _ = self.fetcher(
+            [self.refused(403, x_ratelimit_remaining="0", x_ratelimit_reset=str(self.CLOCK + 900))])
+        with self.assertRaises(ArtifactError) as caught:
+            fetch(url, release.MAX_INDEX_BYTES)
+        self.assertEqual((caught.exception.code, calls, sleeps), ("artifact-acquisition", [url], []))
+        self.assertIn("/git/commits/" + release.COMMIT + " exceeds the wait bounds", str(caught.exception))
+        self.assertIn(str(self.CLOCK + 900), str(caught.exception))
+        # The second wait may not exceed the total of one transaction.
+        fetch, calls, sleeps, _ = self.fetcher([self.refused(403, retry_after="40"), self.refused(403, retry_after="30")])
+        with self.assertRaises(ArtifactError) as caught:
+            fetch(url, release.MAX_INDEX_BYTES)
+        self.assertEqual((caught.exception.code, calls, sleeps), ("artifact-acquisition", [url, url], [40]))
+
+    def test_third_limit_answer_is_refused_without_a_sleep(self):
+        url = release.API + "/git/commits/" + release.COMMIT
+        for third in (self.refused(403, retry_after="40"), self.refused(429, retry_after="10")):
+            with self.subTest(code=third.code):
+                # The least wait is 30 seconds; two of them make the total of one transaction.
+                fetch, calls, sleeps, _ = self.fetcher([
+                    self.refused(403, retry_after="30"), self.refused(403, retry_after="5"), self.document(url, b"{}"), third,
+                ])
+                self.assertEqual(fetch(url, release.MAX_INDEX_BYTES)[0], b"{}")
+                with self.assertRaises(ArtifactError) as caught:
+                    fetch(url, release.MAX_INDEX_BYTES)
+                self.assertEqual((caught.exception.code, len(calls), sleeps), ("artifact-acquisition", 4, [30, 30]))
+
+    def test_any_other_refusal_is_not_waited_for(self):
+        url = release.API + "/releases/tags/v1.30.1"
+        for answer in (self.refused(403, x_ratelimit_remaining="57"), self.refused(404), self.refused(500)):
+            with self.subTest(code=answer.code, headers=answer.headers.items()):
+                fetch, calls, sleeps, _ = self.fetcher([answer])
+                with self.assertRaises(Exception) as caught:
+                    fetch(url, release.MAX_INDEX_BYTES)
+                self.assertIs(type(caught.exception), type(answer))
+                self.assertEqual((calls, sleeps), ([url], []))
+
+    def test_the_wait_is_not_transfer_time(self):
+        url = release.URL
+        # Ticks: the start, the scope check, the scope check of the retry 70 seconds later, the transfer check.
+        fetch, calls, sleeps, monotonic = self.fetcher(
+            [self.refused(429, retry_after="60"), self.document(url, b"raw")], iter([0, 10, 70, 190]))
+        self.assertEqual(fetch(url, release.SIZE)[0], b"raw")
+        self.assertEqual((sleeps, monotonic.call_count), ([60], 4))
+        # Negative control: the same transfer without a wait has spent its 180 seconds and is refused.
+        fetch, calls, sleeps, monotonic = self.fetcher([self.document(url, b"raw")], iter([0, 10, 190]))
+        with self.assertRaises(ArtifactError) as caught:
+            fetch(url, release.SIZE)
+        self.assertEqual((caught.exception.code, sleeps, monotonic.call_count), ("artifact-size", [], 3))
