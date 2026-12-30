@@ -2534,3 +2534,4 @@
 2026-12-30T11:24:40Z pr 0 PR#1317 a8bc16c5 1500 s deadline 1 GiB host reserve one cache path; PR#1316 closed as carried; warm run pending
 2026-12-30T13:27:21Z warm 0 52755087773 attempt 2 PR#1317 12bfe3d6: Cache restored 160.9 MB; trusted-snapshot-cache imported; 4 feeds and trivy-db reused; main step 822 s
 2026-12-30T13:53:10Z merge 0 PR#1317 676ddea6 deadline 1500 s, host reserve 1 GiB, one cache path, bundle bound 4 GiB with chunked members, acquisitions in the report; linux green on 93e3e504 attempt 1; push run pending
+2026-12-30T14:11:52Z deploy 0 676ddea6 release clone units packet-worker l5/linux-only-20261225 1163 restart; ready schema 36; worker active, idle packet-unavailable; previous 35feaa83
