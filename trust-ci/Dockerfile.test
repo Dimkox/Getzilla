@@ -14,4 +14,11 @@ RUN python lock_profiles.py --check \
     && python -m pip install --no-cache-dir --only-binary=:all: --require-hashes --no-deps --no-compile -r requirements-test.txt \
     && python -m pip install --no-cache-dir --no-deps --no-compile --no-build-isolation .
 
+RUN groupadd --gid 10001 trustci \
+    && useradd --uid 10001 --gid 10001 --create-home --home-dir /home/trustci trustci
+
+# One test job, not a service: the check proves that the interpreter runs.
+HEALTHCHECK --interval=30s --timeout=10s --retries=3 CMD ["python3", "--version"]
+
+USER 10001:10001
 CMD ["python3", "-m", "unittest", "discover", "-s", "tests", "-p", "test_postgres_integration.py", "-v"]
