@@ -1082,6 +1082,7 @@
         ".getzilla/config/diff-risk-rules.json",
         ".getzilla/config/hooks.json",
         ".getzilla/config/install-baseline-v2.3.0.json",
+        ".getzilla/config/known-vulnerabilities.json",
         ".getzilla/config/license-policy.json",
         ".getzilla/config/managed.json",
         ".getzilla/config/model-continuation.json",
