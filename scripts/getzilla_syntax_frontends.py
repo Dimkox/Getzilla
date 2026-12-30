@@ -46,7 +46,7 @@ def admit_node() -> str:
     selected = pathlib.Path(shutil.which('node') or '').resolve(strict=True)
     if selected != expected or not selected.is_file():
         raise SystemExit('selected Node is outside its declared cache entry')
-    if subprocess.check_output([str(selected), '--version'], text=True).strip() != 'v' + NODE_VERSION:
+    if subprocess.check_output([str(selected), '--version'], encoding='utf-8').strip() != 'v' + NODE_VERSION:
         raise SystemExit('selected Node version differs')
     selected_digest = digest(selected)
     node = pathlib.Path('/usr/bin/node')
@@ -55,7 +55,7 @@ def admit_node() -> str:
     if (node.is_symlink() or not stat.S_ISREG(info.st_mode) or stat.S_IMODE(info.st_mode) != 0o755
             or node.resolve(strict=True) != node or digest(node) != selected_digest):
         raise SystemExit('physical Node identity differs')
-    if subprocess.check_output([str(node), '--version'], text=True).strip() != 'v' + NODE_VERSION:
+    if subprocess.check_output([str(node), '--version'], encoding='utf-8').strip() != 'v' + NODE_VERSION:
         raise SystemExit('physical Node version differs')
     return selected_digest
 

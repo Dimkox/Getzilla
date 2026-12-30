@@ -536,6 +536,10 @@ def _in_ranges(version: str, affected: dict[str, Any], *, ecosystem: str | None 
         return True
     if not ranges and not versions:
         raise VulnerabilityError('OSV affected version coverage is unknown for matched package')
+    # GIT ranges order commits, not releases; a sibling version range decides instead.
+    version_ranges = [item for item in ranges if not (isinstance(item, dict) and item.get('type') == 'GIT')]
+    # A commit range alone stays unknown coverage, even beside an enumeration.
+    comparable = version_ranges or ranges
     if ecosystem == 'Packagist':
         matches = [_range_contains(version, item, ecosystem=ecosystem) for item in ranges]
         if versions:
@@ -547,7 +551,7 @@ def _in_ranges(version: str, affected: dict[str, Any], *, ecosystem: str | None 
         try:
             if ecosystem == 'PyPI':
                 key = _pypi_key
-            elif ranges and all(isinstance(item, dict) and item.get('type') == 'SEMVER' for item in ranges):
+            elif comparable and all(isinstance(item, dict) and item.get('type') == 'SEMVER' for item in comparable):
                 key = _semver_key
             else:
                 raise VulnerabilityError(f'unsupported enumerated-version normalization: {ecosystem}')
@@ -556,7 +560,7 @@ def _in_ranges(version: str, affected: dict[str, Any], *, ecosystem: str | None 
                 return True
         except VulnerabilityError as exc:
             errors.append(exc)
-    for item in ranges:
+    for item in comparable:
         try:
             if _range_contains(version, item, ecosystem=ecosystem):
                 return True
