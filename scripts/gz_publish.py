@@ -314,9 +314,11 @@ class Operator:
         if parents[0] != manifest["base"]:
             # The base moved between the publication and the merge: the first parent must
             # contain the recorded base, so the merge still lands on the line of the packet.
-            compared = api.gh_api(GITHUB + "compare/" + manifest["base"] + "..." + parents[0])
-            require(compared.get("status") in ("ahead", "identical") and compared.get("behind_by") == 0,
+            require(all(re.fullmatch(r"[a-f0-9]{40}", sha) for sha in (manifest["base"], parents[0])),
                     "previous mission merge changed")
+            compared = api.gh_api(GITHUB + "compare/" + manifest["base"] + "..." + parents[0])
+            require(isinstance(compared, dict) and compared.get("status") in ("ahead", "identical")
+                    and compared.get("behind_by") == 0, "previous mission merge changed")
 
     def requested(self, text):
         require(api.JIRA_BASE == JIRA, "unexpected Jira origin")

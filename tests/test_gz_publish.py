@@ -360,12 +360,12 @@ class PublicationTests(unittest.TestCase):
         self.assertEqual(retire([moved, head], dict(status="ahead", ahead_by=5, behind_by=0)), 3)
         self.assertEqual(retire([moved, head], dict(status="identical", ahead_by=0, behind_by=0)), 3)
         for reply in (dict(status="diverged", ahead_by=5, behind_by=2), dict(status="behind", behind_by=3),
-                      dict(status="ahead", ahead_by=5, behind_by=1), {}):
+                      dict(status="ahead", ahead_by=5, behind_by=1), {}, []):
             with self.subTest(reply=reply):
                 with self.assertRaisesRegex(ValueError, "merge changed"):
                     retire([moved, head], reply)
         # The recorded head stays the second parent; no further read repairs another shape.
-        for parents in ([head, moved], [], [self.base], [self.base, head, moved]):
+        for parents in ([head, moved], [], [self.base], [self.base, head, moved], ["g" * 40, head]):
             with self.subTest(parents=parents):
                 with self.assertRaisesRegex(ValueError, "merge changed"):
                     retire(parents)
