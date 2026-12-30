@@ -60,3 +60,39 @@ class JobControls(unittest.TestCase):
                 mock.patch.object(job, '_retain_fault'), mock.patch('subprocess.Popen', side_effect=AssertionError('process denied')):
             with self.assertRaises(BackendUnavailable):
                 job.run_job(b'{"kind":"kernel-self-test"}', ROOT / '.getzilla/runtime', slice_name='user-9999.slice')
+
+
+class MemoryAdmission(unittest.TestCase):
+    """The admission reads the memory of the host: the job of 12 GiB plus one GiB for the host."""
+
+    def _observe(self, available_gib):
+        from getzilla import _cpu_capacity, security_image_authority
+        with tempfile.TemporaryDirectory() as name, ExitStack() as stack:
+            mount = Path(name).resolve()
+            parent = mount / 'slice'
+            parent.mkdir()
+            (parent / 'memory.max').write_text('max\n', encoding='ascii')
+            (parent / 'memory.current').write_text('0\n', encoding='ascii')
+            texts = {
+                '/proc/self/cgroup': '0::/slice\n',
+                '/proc/self/mountinfo': '1 0 0:1 / ' + str(mount) + ' rw,nosuid - cgroup2 cgroup2 rw\n',
+                '/proc/meminfo': 'MemAvailable: ' + str(int(available_gib * 1024 * 1024)) + ' kB\n',
+            }
+            stack.enter_context(mock.patch.object(job, '_memory_read', side_effect=lambda path, limit: texts[str(path)]))
+            stack.enter_context(mock.patch.object(_cpu_capacity, '_membership', return_value=('cgroup2', ('slice',))))
+            stack.enter_context(mock.patch.object(_cpu_capacity, '_mounts', return_value=[(mount, ('slice',))]))
+            stack.enter_context(mock.patch.object(security_image_authority, '_filesystem', return_value=0x63677270))
+            return job._observe_memory(parent)
+
+    def test_one_gibibyte_of_headroom_beyond_the_job_admits_the_run(self):
+        # The lowest MemAvailable seen on a standard runner was 13.915 GiB.
+        observed = self._observe(13.5)
+        self.assertEqual(observed['remaining_bytes'], int(13.5 * 1024 ** 3))
+        self.assertEqual((observed['reserve_bytes'], observed['allocation_bytes']), (1024 ** 3, 12 * 1024 ** 3))
+
+    def test_less_headroom_than_the_job_and_the_reserve_refuses_before_allocation(self):
+        with self.assertRaises(BackendUnavailable) as caught:
+            self._observe(12.99)
+        self.assertIn('host reserve', str(caught.exception))
+        self.assertEqual((caught.exception.detail['phase'], caught.exception.detail['required_bytes']),
+                         ('memory-admission', 13 * 1024 ** 3))
