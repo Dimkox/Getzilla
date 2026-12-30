@@ -760,6 +760,21 @@ jobs:
           test "$(git -C trusted-checker rev-parse HEAD)" = "$CHECKER_REF"
           test -f trusted-checker/scripts/getzilla_security.py || { echo 'BLOCKED: reviewed checker bootstrap is incomplete'; exit 1; }
           taskset -c "$SECURITY_CPUS" python -I -m pip install --disable-pip-version-check -r trusted-checker/.getzilla/config/python-quality-requirements.txt
+      - name: Set up the fixed Linux Node dependency
+        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: '24.22.2'
+          architecture: x64
+          package-manager-cache: false
+      - name: Admit protected syntax frontends for the source scanners
+        shell: bash
+        env:
+          SECURITY_CPUS: ${{ steps.security_startup.outputs.cpus }}
+        run: |
+          set -euo pipefail
+          sudo -n apt-get update
+          sudo -n apt-get install -y --no-install-recommends python3.12 php8.3-cli
+          taskset -c "$SECURITY_CPUS" python -I -B trusted-checker/scripts/getzilla_syntax_frontends.py --scratch "$RUNNER_TEMP/typescript-parser"
       - name: Run all expanded checks with trusted tools and fresh security data
         timeout-minutes: 30
         shell: bash

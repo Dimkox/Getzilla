@@ -104,11 +104,18 @@ class FactoryLicenseScopeTests(unittest.TestCase):
 
     def test_actual_incomplete_gate_reports_profile_gap_and_remains_blocked(self):
         self.synthetic_profile()
+        from unittest import mock
+        from getzilla import security_license_contracts as contracts
         lock = self.root / PATHS[0]
         lock.write_bytes(lock.read_bytes() + b' ')
         inv = {'complete': False, 'digest':'a'*64,'gaps':[{'code':'unresolved-image'}],
                'dependencies':[], 'images':[], 'tools':[], 'files':[], 'manifests':[], 'excluded_fixture_paths':[]}
-        result = expanded_security.run_checks(self.root, inventory=inv)
+        waived = next(x for x in expanded_security.run_checks(self.root, inventory=inv) if x['name']=='security-licenses')
+        # The product policy waives the license verdict; the other checks stay blocked by the incomplete inventory.
+        self.assertEqual((waived['status'], waived['details'][0]['outcome']), ('skip', 'not_applicable'))
+        self.assertEqual(waived['details'][0]['applicability_evidence']['reason'], 'license-review-not-required')
+        with mock.patch.object(contracts, 'LICENSE_REVIEW_REQUIRED', True):
+            result = expanded_security.run_checks(self.root, inventory=inv)
         check = next(x for x in result if x['name']=='security-licenses')
         self.assertEqual(check['status'], 'fail')
         self.assertEqual(check['details'][0]['outcome'], 'blocked')

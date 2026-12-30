@@ -13,13 +13,33 @@ import copy
 import csv
 from email.parser import BytesParser
 import io
+import hashlib
 import posixpath
 import re
 
 from . import security_oci as oci
+from .security_license_contracts import LICENSE_REVIEW_REQUIRED
 from .security_license_texts import recognized_license
 
 _PROOF = object()
+
+# License texts and license terms of installed image components do not qualify or
+# refuse an image (owner decision 2026-12-29, issue #1304, PR #1308; extended to
+# tools and dependencies on 2026-12-30). An image component is qualified by the
+# custody of its package and files. Its term attribution is kept in the observation
+# as notes and gets no expression. Every stage that recomputes terms reads this name.
+IMAGE_LICENSE_TERMS_REQUIRED = LICENSE_REVIEW_REQUIRED
+
+# Gaps that only state an unknown license term or an unknown term attribution
+# of observed software. Package and file custody gaps are not in this set and
+# keep refusing an image.
+_TERM_GAP_CODES = frozenset({
+    "license-text-unrecognized", "license-term-unproved", "unsupported-postgres-components",
+    "dpkg-copyright-missing", "dpkg-legacy-license-scope", "dpkg-binary-license-scope",
+    "license-common-text-missing", "python-license-file-missing", "pip-vendor-declaration-unsupported",
+    "cpython-bundled-terms-unproved", "unsupported-tool-bundle-components",
+    "unsupported-go-components", "unattributed-software",
+})
 
 
 _retain = oci._component_path
@@ -139,11 +159,15 @@ class ImageComponentObservation:
 def observe_components(image):
     """Build a component SBOM observation, never trust caller JSON as custody."""
     files = _Files(oci.observe_final_files(image, _retain))
-    components, unresolved, owners = [], [], defaultdict(set)
+    components, unresolved, owners, notes = [], [], defaultdict(set), []
     identities, owned_paths = set(), defaultdict(set)
 
     def gap(code, group, **detail):
-        unresolved.append(dict(code=code, group=group, **detail))
+        entry = dict(code=code, group=group, **detail)
+        if not IMAGE_LICENSE_TERMS_REQUIRED and code in _TERM_GAP_CODES:
+            notes.append(entry)
+        else:
+            unresolved.append(entry)
 
     def add(identity, kind):
         if identity in identities:
@@ -388,12 +412,114 @@ def observe_components(image):
             condition = retained_conditions(image_sha, component["id"], original)
             if condition is not None:
                 component["source_conditions"] = condition
-    if files.data("lib/apk/db/installed"):
-        gap("unsupported-apk-components", "apk")
+    apk_database = files.data("lib/apk/db/installed")
+    if apk_database:
+        from .apk_package_inventory import InventoryError, read_installed_packages
+
+        raw, proof = apk_database
+        declarations = {"status": "invalid", "database_sha256": proof["sha256"]}
+        inventory = []
+        try:
+            packages = read_installed_packages(raw)
+        except InventoryError:
+            pass
+        else:
+            declarations.update(
+                status="observed",
+                package_count=len(packages),
+                declared_path_count=sum(len(package.paths) for package in packages),
+                virtual_package_count=sum(package.is_virtual for package in packages),
+                # License terms are skipped by owner order (2026-12-29): the
+                # packages are open source, and the declared labels do not
+                # gate APK coverage.
+                license_terms="skipped by owner order 2026-12-29; APK packages are open source and declared labels do not gate coverage",
+            )
+            for package in packages:
+                observed = dict(
+                    id=f"apk:{package.name}:{package.architecture}@{package.version}",
+                    declared_license=package.declared_license,
+                    declared_path_count=len(package.paths),
+                    virtual=package.is_virtual,
+                    matched_regular_count=0, matched_symlink_count=0,
+                    mismatch_count=0, missing_count=0, unchecked_count=0,
+                    modified_config_count=0,
+                    files=[], unmatched_paths=[],
+                )
+                declared = {path: (algorithm, digest) for path, algorithm, digest in package.file_checksums}
+                for path in package.paths:
+                    image._budget.tick()
+                    row = files.rows.get(path)
+                    checksum = declared.get(path)
+                    if row is None:
+                        observed["missing_count"] += 1
+                        observed["unmatched_paths"].append(dict(path=path, reason="missing"))
+                    elif checksum is None or row["kind"] not in {"file", "symlink"}:
+                        observed["unchecked_count"] += 1
+                        observed["unmatched_paths"].append(dict(path=path, reason="unproved-checksum-or-kind"))
+                    else:
+                        algorithm, expected = checksum
+                        if row["kind"] == "symlink":
+                            # APK records the literal link target; never assign ownership of its destination.
+                            target = row["target"].encode("utf-8")
+                            actual = (hashlib.sha1(target, usedforsecurity=False).hexdigest()
+                                      if algorithm == "sha1" else hashlib.sha256(target).hexdigest())
+                        else:
+                            actual = row["apk_legacy_sha1"] if algorithm == "sha1" else row["sha256"]
+                        if algorithm == "sha256-160":
+                            actual = actual[:40]
+                        if actual != expected:
+                            # APK protects /etc: post-install edits by the
+                            # operator are expected and recorded separately,
+                            # never as unproved custody.
+                            if path == "etc" or path.startswith("etc/"):
+                                observed["modified_config_count"] += 1
+                                observed["unmatched_paths"].append(dict(path=path, reason="protected-config-modified"))
+                            else:
+                                observed["mismatch_count"] += 1
+                                observed["unmatched_paths"].append(dict(path=path, reason="checksum-mismatch"))
+                        elif row["kind"] == "file":
+                            observed["matched_regular_count"] += 1
+                            observed["files"].append(_evidence(row))
+                        else:
+                            observed["matched_symlink_count"] += 1
+                inventory.append(observed)
+        # A fully matched package becomes a component with exact file custody.
+        # APK license terms are skipped by owner order (2026-12-29): the
+        # packages are open source, the declared label is recorded as data and
+        # never gates coverage. Packages with any unmatched path keep a custody
+        # gap with the reasons. A malformed database remains a blanket apk
+        # coverage failure.
+        if declarations["status"] != "observed":
+            gap("unsupported-apk-components", "apk", declarations=declarations, file_inventory=inventory)
+        else:
+            declarations["file_inventory"] = inventory
+            for package, observed in zip(packages, inventory):
+                if observed["virtual"]:
+                    # Virtual groups own no software bytes; declarations cover them.
+                    continue
+                if observed["mismatch_count"] or observed["missing_count"] or observed["unchecked_count"]:
+                    gap(
+                        "apk-file-custody-unproved",
+                        observed["id"],
+                        declarations=declarations,
+                        unmatched_paths=observed["unmatched_paths"],
+                        mismatch_count=observed["mismatch_count"],
+                        missing_count=observed["missing_count"],
+                        unchecked_count=observed["unchecked_count"],
+                    )
+                    continue
+                c = add(observed["id"], "apk")
+                c["evidence"].append(proof)
+                own(c, [entry["path"] for entry in observed["files"]])
+                # License check is skipped: record the declared label as data
+                # only; it never gates coverage for APK packages.
+                c["raw_license_declarations"] = [package.declared_license]
     unknown = []
     go_files = []
     for path, row in files.rows.items():
-        if row.get("elf") and row.get("go_binary"):
+        # A Go binary inside a fully custody-proved package is accounted by
+        # that package; only unowned Go builds stay an explicit gap.
+        if row.get("elf") and row.get("go_binary") and not owners.get(path):
             go_files.append(_evidence(row))
         if row["kind"] == "file" and path.endswith(".jar"):
             gap("unsupported-tool-bundle-components", "java-bundles", file=_evidence(row))
@@ -421,6 +547,10 @@ def observe_components(image):
         components=components,
         unresolved=unresolved,
         complete=not unresolved,
+        # Term attribution that a required-terms policy would have refused.
+        license_term_notes=notes,
+        license_terms=("required" if IMAGE_LICENSE_TERMS_REQUIRED
+                       else "not required; owner decision 2026-12-29 (issue #1304)"),
         qualification="observation-only; source/run/native guard and policy join required",
     )
     proofs = {path: row["body"] for path, row in files.rows.items() if "body" in row}
@@ -542,7 +672,9 @@ def _family_projection(observation):
             path = term(proofs[proof["path"]], proof, dict(kind="identity"))
             c["notice_paths"].append(path)
         c["license_paths"] = sorted(set(c["license_paths"]))
-        if not c["license_paths"]:
+        # Without required terms a component keeps no expression and no term
+        # paths; its custody-qualified ownership is still projected in full.
+        if not c["license_paths"] and IMAGE_LICENSE_TERMS_REQUIRED:
             from .security_artifacts import ArtifactError
 
             raise ArtifactError(
@@ -817,6 +949,8 @@ def finding_consistent(finding, allowed, select_expression):
         evidence = verify_family(held.root, record)
         selected, licenses, notices = [], [], []
         for component in evidence["components"]:
+            if component["expression"] is None and not IMAGE_LICENSE_TERMS_REQUIRED:
+                continue
             chosen, identifiers = select_expression(component["expression"], allowed)
             owned = {item["path"] for item in component["files"]}
             paths = owned | set(component["license_paths"] + component["notice_paths"])

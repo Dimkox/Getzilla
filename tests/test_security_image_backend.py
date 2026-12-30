@@ -35,13 +35,32 @@ class OwnedControls(unittest.TestCase):
         for name in ('python', 'docker.io/library/python', 'registry-1.docker.io/library/python'):
             with self.subTest(name=name):
                 self.assertEqual(registry.split_reference(f'{name}:3.12-slim-bookworm@{digest}'),
-                                 ('library/python', digest))
+                                 ('docker.io', 'library/python', digest))
         for name in ('python:', 'python:bad:tag', 'python:.bad', 'python:' + 'a' * 129,
-                     'other.example/org/python:3', 'other.example:443/org/python:3'):
+                     'other.example/org/python:3', 'other.example:443/org/python:3',
+                     'ghcr.io/library', 'ghcr.io:443/dimkox/owned'):
             with self.subTest(name=name), self.assertRaises(registry.RegistryError):
                 registry.split_reference(f'{name}@{digest}')
         with self.assertRaises(registry.RegistryError):
             registry.split_reference('python:3@sha256:invalid')
+
+    def test_ghcr_reference_keeps_owner_and_fixed_host(self):
+        digest = 'sha256:' + 'a' * 64
+        for name, selector in (('ghcr.io/dimkox/getzilla-postgres17', digest),
+                               ('ghcr.io/dimkox/getzilla-postgres17:hardened', 'hardened')):
+            with self.subTest(name=name):
+                self.assertEqual(registry.split_reference(f'{name}@{digest}' if selector == digest else name),
+                                 ('ghcr.io', 'dimkox/getzilla-postgres17', selector))
+        self.assertEqual(registry.split_reference('dimkox/owned@' + digest), ('docker.io', 'dimkox/owned', digest))
+        # Only a ghcr blob request may follow the published GitHub blob store redirect.
+        with self.assertRaises(registry.RegistryError):
+            registry._Redirect('https://ghcr.io/v2/dimkox/owned/manifests/sha256:' + 'a' * 64).redirect_request(
+                None, None, 307, 'Temporary Redirect', {},
+                'https://pkg-containers.githubusercontent.com/ghcrblobs11/blobs/sha256:' + 'a' * 64)
+        with self.assertRaises(registry.RegistryError):
+            registry._Redirect('https://registry-1.docker.io/v2/library/owned/blobs/sha256:' + 'a' * 64).redirect_request(
+                None, None, 307, 'Temporary Redirect', {},
+                'https://pkg-containers.githubusercontent.com/ghcrblobs11/blobs/sha256:' + 'a' * 64)
 
     def test_five_uses_keep_four_recipes_and_fixture_context_bytes(self):
         with tempfile.TemporaryDirectory(dir=ROOT / '.getzilla/runtime') as directory:

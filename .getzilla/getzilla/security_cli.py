@@ -26,7 +26,7 @@ from .security_data import MAX_AGE_SECONDS, SOURCE_URLS, SecurityDataError, _cov
 from .security_inventory import collect_inventory, declared_inventory, read_image_selection, canonical_digest
 from .security_license_acquisition import acquire_pypi
 from .security_licenses import evaluate_artifacts
-from .security_license_contracts import ALLOWED, _select_expression, load_policy
+from .security_license_contracts import ALLOWED, LICENSE_REVIEW_REASON, LICENSE_REVIEW_REQUIRED, _select_expression, load_policy
 from .security_artifacts import MAX_INDEX_BYTES, read_file, ArtifactError as ArtifactError
 from .security_osv_snapshot import VulnerabilityError as VulnerabilityError
 from .security_oci import source_bindings, bound_fault, _bound_detail, _BOUND_KEYS
@@ -78,6 +78,18 @@ def _input_fault_detail(value):
 
 
 
+def catalog_acquisition(bundle: dict) -> dict:
+    """The artifact catalog is license evidence for tools and dependencies.
+
+    Its gaps (unsupported ecosystems, unproved component closures, license texts)
+    are kept as diagnostics. They refuse the preparation only while a license
+    review is required; a failed or falsified download raises before this point.
+    """
+    gaps = bundle.get('gaps') if isinstance(bundle, dict) else None
+    gaps = list(gaps) if isinstance(gaps, list) else []
+    return {'kind': 'artifact-acquisition', 'status': 'fail' if gaps and LICENSE_REVIEW_REQUIRED else 'pass', 'gaps': gaps}
+
+
 def preparation_result(profile: dict, before: dict, after: dict, obligations: list[dict],
                        acquisitions: list[dict], license_result: dict, *, now=None) -> dict:
     """Preparation is not a scan verdict, receipt, or independent authority."""
@@ -122,7 +134,8 @@ def preparation_result(profile: dict, before: dict, after: dict, obligations: li
             and validate_result(selected,profile=profile,inventory_sha256=profile.get('inventory_sha256'),now=_clock(now),
                 diagnostics=license_result['gaps'],raw_coverage=license_result['raw_coverage'])
             and selected.get('status')=='pass-for-selected-run' and not selected.get('gaps'))
-    if not scoped_ok and (selected is not None or license_result.get('status') != ('pass' if count else 'skip')):
+    # License diagnostics refuse a preparation only while a license review is required.
+    if LICENSE_REVIEW_REQUIRED and not scoped_ok and (selected is not None or license_result.get('status') != ('pass' if count else 'skip')):
         gaps.append('artifact-license-input-unverified')
     return {'schema_version': 1, 'kind': 'public-security-input-preparation',
             'status': 'unavailable' if gaps else 'prepared', 'qualification': 'UNVERIFIED',
@@ -264,7 +277,7 @@ def prepare_inputs(root: Path, database: Path, artifacts: Path, tools: Path, *, 
                         family_options={'family_preparation':preparation}
                     bundle = acquire_pypi(required_dependencies, artifacts, inventory_digest=inventory['digest'], now=now, families=families,
                                           **python_options,**family_options)
-                    acquisitions.append({'kind': 'artifact-acquisition', 'status': 'fail' if bundle['gaps'] else 'pass', 'gaps': bundle['gaps']})
+                    acquisitions.append(catalog_acquisition(bundle))
                     if python_binding is not None and 'factory_inputs' in python_binding:
                         from .security_factory_inputs import prepare
                         prepare(root,artifacts,tools,python_binding,TRUSTED_ROOT,now=now)
@@ -441,8 +454,10 @@ def _findings_consistent(name: str, detail: dict, current: datetime) -> bool:
         return True
     if name == 'secret-scan':
         fields = {'rule', 'path', 'line', 'column', 'file_sha256', 'disposition'}
+        from .verification_dispositions import SECRET_PATTERNS
+        # The rule table of the scanner names every rule a finding may carry.
         return all(isinstance(f, dict) and fields <= set(f) <= fields | {'byte_offset'}
-                   and f['rule'] == 'generic-secret' and _digest(f['file_sha256'])
+                   and f['rule'] in SECRET_PATTERNS and _digest(f['file_sha256'])
                    and isinstance(f['disposition'], str)
                    and re.fullmatch(r'[A-Za-z][A-Za-z0-9_-]{0,63}', f['disposition']) is not None
                    and isinstance(f['path'], str) and type(f['line']) is int and f['line'] > 0
@@ -491,6 +506,18 @@ def _findings_consistent(name: str, detail: dict, current: datetime) -> bool:
                    for f in finding['license_files'] + finding['notice_files']):
                 return False
         return True
+    if name == 'security-container-images':
+        fields = {'id', 'aliases', 'package', 'version', 'fixed', 'severity', 'image', 'target', 'accepted_until'}
+        try:
+            # A pass holds no open finding; each third-party exception is bounded by its date.
+            return not findings and all(
+                isinstance(finding, dict) and {'id', 'aliases', 'image', 'accepted_until'} <= set(finding) <= fields
+                and all(isinstance(finding[key], str) for key in set(finding) - {'aliases'})
+                and finding['id'] and '@sha256:' in finding['image'] and isinstance(finding['aliases'], list)
+                and date.fromisoformat(finding['accepted_until']) >= current.date()
+                for finding in accepted)
+        except (ValueError, TypeError, KeyError):
+            return False
     return not findings
 
 
@@ -498,7 +525,7 @@ def _detail_consistent(name: str, detail: dict, inventory: str, policy: str, cur
     required = {'kind', 'schema_version', 'outcome', 'inventory_sha256', 'policy_sha256',
                 'data_sources', 'findings', 'gaps', 'assurance'}
     extra = {'family', 'reason_code', 'applicability_evidence'}
-    extra |= ({'accepted'} if name == 'known-vulnerabilities' else
+    extra |= ({'accepted'} if name in {'known-vulnerabilities', 'security-container-images'} else
               {'factory_offline_use','selected_run','raw_coverage','raw_license_diagnostics'} if name == 'security-licenses' else
               {'binary_inputs'} if name == 'secret-scan' else
               {'coverage'} if name in {'opengrep', 'bandit', 'trivy-config'} else set())
@@ -591,7 +618,7 @@ def finalize_report(before: dict, after: dict, checks: list[dict], inventory_dig
         consistent = _detail_consistent(check.get('name'), detail, inventory_digest, policy_digest, current)
         if not consistent:
             gaps.append(f'{check.get("name")}: contradictory or incomplete per-check evidence')
-        if consistent and check['name'] == 'known-vulnerabilities':
+        if consistent and check['name'] in {'known-vulnerabilities', 'security-container-images'}:
             for finding in detail.get('accepted', []):
                 accepted_date = date.fromisoformat(finding['accepted_until'])
                 # Avoid adding a day to a far-future maximum date: it cannot shorten this report.
@@ -600,7 +627,9 @@ def finalize_report(before: dict, after: dict, checks: list[dict], inventory_dig
                                                 datetime.min.time(), tzinfo=timezone.utc)
                     expiry = min(expiry, boundary)
         if check.get('status') == 'skip':
-            expected = {'complete': True, 'inventory_sha256': inventory_digest, 'reason': 'complete-inventory-no-objects'}
+            reason = (LICENSE_REVIEW_REASON if check.get('name') == 'security-licenses' and not LICENSE_REVIEW_REQUIRED
+                      else 'complete-inventory-no-objects')
+            expected = {'complete': True, 'inventory_sha256': inventory_digest, 'reason': reason}
             if detail.get('outcome') != 'not_applicable' or detail.get('applicability_evidence') != expected:
                 gaps.append(f'{check.get("name")}: no applicable-object proof')
         elif check.get('status') != 'pass' or detail.get('outcome') != 'pass':

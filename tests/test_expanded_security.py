@@ -61,8 +61,31 @@ class ExpandedSecurityTests(unittest.TestCase):
         self.assertEqual(checks['security-inventory']['status'], 'pass')
         self.assertEqual(checks['security-licenses']['details'][0]['outcome'], 'not_applicable')
         (self.root / 'requirements.txt').write_text('unresolved>=1\n')
-        obligations = security_obligations(self.root, now=NOW)
-        self.assertTrue(all(item['applicability'] == 'required' for item in obligations))
+        obligations = {item['check_id']: item for item in security_obligations(self.root, now=NOW)}
+        # License review is a product decision; an unknown inventory keeps every data check required.
+        self.assertTrue(all(item['applicability'] == 'required' for name, item in obligations.items()
+                            if name != 'security-licenses'))
+        self.assertEqual((obligations['security-licenses']['applicability'], obligations['security-licenses']['reason']),
+                         ('not_applicable', 'license-review-not-required'))
+
+    def test_license_review_waiver_is_one_policy_switch_and_keeps_other_gates(self):
+        from unittest import mock
+        from getzilla import security_license_contracts as contracts
+        (self.root / 'requirements.txt').write_text('unresolved>=1' + chr(10))
+        waived = {item['check_id']: item for item in security_obligations(self.root, now=NOW)}['security-licenses']
+        self.assertEqual((waived['applicability'], waived['reason'], waived['data_sources']),
+                         ('not_applicable', 'license-review-not-required', []))
+        checks = {item['name']: item for item in run_checks(self.root, now=NOW)}
+        waived = checks['security-licenses']
+        self.assertEqual(waived['status'], 'skip')
+        self.assertEqual(waived['details'][0]['applicability_evidence']['reason'], 'license-review-not-required')
+        self.assertIn('not required by the product policy', waived['summary'])
+        self.assertEqual(checks['security-inventory']['status'], 'fail')
+        with mock.patch.object(contracts, 'LICENSE_REVIEW_REQUIRED', True):
+            required = {item['check_id']: item for item in security_obligations(self.root, now=NOW)}['security-licenses']
+            self.assertEqual(required['applicability'], 'required')
+            strict = {item['name']: item for item in run_checks(self.root, now=NOW)}['security-licenses']
+            self.assertEqual((strict['status'], strict['details'][0]['outcome']), ('fail', 'blocked'))
 
     def test_standalone_pr_osv_requires_lockfile_evidence_independently_of_images(self):
         from getzilla.expanded_security import lockfile_check, lockfile_obligation
@@ -81,7 +104,9 @@ class ExpandedSecurityTests(unittest.TestCase):
         result = lockfile_check(self.root)
         self.assertEqual(result['status'], 'pass')
         self.assertEqual(result['details'][0]['outcome'], 'pass')
-        self.assertEqual([hit['id'] for hit in result['details'][0]['findings']], ['GHSA-fixture'])
+        # An advisory without a fixed version is a third-party deferral, reported by id.
+        self.assertEqual(result['details'][0]['findings'], [])
+        self.assertEqual([hit['id'] for hit in result['details'][0]['accepted']], ['GHSA-fixture'])
         req.write_text('sample==2.0.0\n')
         plan = lockfile_obligation(self.root)
         result = lockfile_check(self.root)
@@ -173,7 +198,8 @@ class ExpandedSecurityTests(unittest.TestCase):
                 identifier = f'GHSA-fixture-{index}'
                 archive.writestr(identifier + '.json', json.dumps({
                     'id': identifier, 'modified': '2026-11-01T00:00:00Z',
-                    'affected': [{'package': {'ecosystem': 'PyPI', 'name': 'sample'}, 'versions': ['1.0.0']}]}))
+                    'affected': [{'package': {'ecosystem': 'PyPI', 'name': 'sample'}, 'versions': ['1.0.0'],
+                   'ranges': [{'type': 'ECOSYSTEM', 'events': [{'introduced': '0'}, {'fixed': '2.0.0'}]}]}]}))
         payload = out.getvalue()
         self.feed('osv:PyPI', payload, osv_coverage(payload, 'PyPI'))
         result = known_vulnerability_check(self.root, now=NOW)
@@ -214,7 +240,8 @@ class ExpandedSecurityTests(unittest.TestCase):
                 identifier = f'GHSA-fixture-{index}'
                 archive.writestr(identifier + '.json', json.dumps({
                     'id': identifier, 'modified': '2026-11-01T00:00:00Z',
-                    'affected': [{'package': {'ecosystem': 'PyPI', 'name': 'sample'}, 'versions': ['1.0.0']}]}))
+                    'affected': [{'package': {'ecosystem': 'PyPI', 'name': 'sample'}, 'versions': ['1.0.0'],
+                   'ranges': [{'type': 'ECOSYSTEM', 'events': [{'introduced': '0'}, {'fixed': '2.0.0'}]}]}]}))
         payload = out.getvalue()
         self.feed('osv:PyPI', payload, osv_coverage(payload, 'PyPI'))
         with mock.patch('getzilla.expanded_security._clock', return_value=NOW):
@@ -228,6 +255,20 @@ class ExpandedSecurityTests(unittest.TestCase):
                        if item['check_id'] == result.name)
         self.assertEqual(structured['data_sources'], planned['data_sources'])
         self.assertTrue(validate_data_source(structured['data_sources'][0], root=self.root, now=NOW))
+
+    def test_artifact_version_key_reads_the_legacy_rc_spelling_like_the_range_reader(self):
+        from getzilla import known_vulns, security_artifacts
+        for spelling in ('0.6c1', '0.6C02', '1!1.2.0c02.post3.dev4', '0.6rc1+local.c1', 'v1.6.1'):
+            with self.subTest(spelling=spelling):
+                self.assertEqual(security_artifacts._pypi_key(spelling), known_vulns._pypi_key(spelling))
+        key = security_artifacts._pypi_key
+        self.assertLess(key('0.6b1'), key('0.6c1'))
+        self.assertLess(key('0.6c1'), key('0.6'))
+        self.assertEqual(key('0.6c1'), key('0.6rc1'))
+        self.assertEqual(key('v1.6.1'), key('1.6.1'))
+        for unsupported in ('0.6q1', '0.6cc1', ' 0.6c1', '0.6c1extra'):
+            with self.subTest(unsupported=unsupported), self.assertRaises(security_artifacts.VulnerabilityError):
+                key(unsupported)
 
 
 class ExpandedSecurityEnvironmentTests(unittest.TestCase):

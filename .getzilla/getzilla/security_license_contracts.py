@@ -38,6 +38,14 @@ _NONALLOW = ('GPL-2.0-only', 'GPL-2.0-or-later', 'GPL-3.0-only', 'GPL-3.0-or-lat
 
 _RECOGNIZED = {name.lower(): name for name in (*ALLOWED, *_NONALLOW)}
 
+# Owner decisions 2026-12-29 (image components, issue #1304) and 2026-12-30 (tools and
+# dependencies): license reviews, texts, expressions, exception conditions and use or
+# distribution scope of open-source components are reported as diagnostics and never
+# gate a run. Artifact identity, custody, acquisition and coverage stay gates.
+LICENSE_REVIEW_REQUIRED = False
+# Skip reason of the security-licenses check while a review is not required.
+LICENSE_REVIEW_REASON = 'license-review-not-required'
+
 
 def _policy(policy: dict) -> dict:
     required = {'schema_version', 'project_repository', 'auto_allow', 'usage_distribution'}

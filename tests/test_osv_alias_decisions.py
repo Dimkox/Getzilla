@@ -135,7 +135,8 @@ class AliasDecisionTests(unittest.TestCase):
 
     def scanned(self,module,raw,accepted_id):
         dependency=module.Dependency('PyPI','owned','1.0.0','owned.lock')
-        finding=module.Finding(dependency,'OSV-OWNED-1',aliases=[],raw_aliases=raw)
+        # A fixable finding passes only through a sound waiver; nothing defers it.
+        finding=module.Finding(dependency,'OSV-OWNED-1',aliases=[],raw_aliases=raw,fixed=['2.0.0'])
         config={'exclude':[],'accept':[{'id':accepted_id,'expires':'2099-01-01'}]}
         with ExitStack() as stack:
             proof=snapshot_ports(stack,module,archive([record(raw)]))

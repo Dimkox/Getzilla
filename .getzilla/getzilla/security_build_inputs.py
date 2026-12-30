@@ -112,7 +112,9 @@ def _instructions(text):
         if stripped.endswith('\\'):
             continue
         statement = pending.strip()
-        if not re.match(r'(?:ARG|FROM|ENV|RUN|WORKDIR|COPY|USER|EXPOSE|ENTRYPOINT|CMD)\s', statement, re.I):
+        # HEALTHCHECK is read as data like EXPOSE or CMD; it runs only when a
+        # container is started, and these images are imported, never started.
+        if not re.match(r'(?:ARG|FROM|ENV|RUN|WORKDIR|COPY|USER|EXPOSE|ENTRYPOINT|CMD|HEALTHCHECK)\s', statement, re.I):
             raise BuildInputError('Dockerfile instruction is outside the closed current build grammar')
         result.append((first, statement))
         pending = ''

@@ -220,11 +220,23 @@ class StructuralYamlInventoryTests(unittest.TestCase):
             self.assertEqual(checked[name]['status'], 'fail', (name, checked))
             self.assertEqual(checked[name]['details'][0]['outcome'], 'blocked', (name, checked))
 
+    def assert_license_waived(self):
+        """License review is a product decision; the check keeps its structure and proves the reason."""
+        planned, checked = self.consumers()
+        waived = planned['security-licenses']
+        self.assertEqual((waived['applicability'], waived['reason'], waived['data_sources']),
+                         ('not_applicable', 'license-review-not-required', []))
+        self.assertEqual(checked['security-licenses']['status'], 'skip')
+        self.assertEqual(checked['security-licenses']['details'][0]['applicability_evidence']['reason'],
+                         'license-review-not-required')
+
     def assert_incomplete(self, inventory):
         self.assertFalse(inventory['complete'], inventory)
         self.assertTrue(inventory['gaps'])
-        self.assert_required_blocked('security-inventory', 'security-container-images', 'security-licenses',
+        self.assert_required_blocked('security-inventory', 'security-container-images',
                                      'security-kev', 'security-epss', 'security-malicious-packages')
+        # License review is waived by the product policy; custody and coverage checks stay required.
+        self.assert_license_waived()
 
     def test_compose_block_flow_and_decoded_quoted_keys_have_the_same_image_obligations(self):
         variants = [f'services:\n  db:\n    image: {IMAGE}\n',
@@ -238,7 +250,8 @@ class StructuralYamlInventoryTests(unittest.TestCase):
                 self.assertTrue(inventory['complete'], inventory)
                 self.assertEqual([item['reference'] for item in inventory['images']], [IMAGE])
                 self.assertGreater(inventory['images'][0]['line'], 0)
-                self.assert_required_blocked('security-container-images', 'security-kev', 'security-epss', 'security-licenses')
+                self.assert_required_blocked('security-container-images', 'security-kev', 'security-epss')
+                self.assert_license_waived()
 
     def test_compose_override_names_do_not_hide_the_same_structural_model(self):
         for path in ('docker-compose.override.yml', 'docker-compose.production.yaml', 'compose.override.yml'):
@@ -246,7 +259,8 @@ class StructuralYamlInventoryTests(unittest.TestCase):
                 inventory = self.fixture(path, f'services: {{db: {{image: "{IMAGE}"}}}}\n')
                 self.assertTrue(inventory['complete'], inventory)
                 self.assertEqual([item['reference'] for item in inventory['images']], [IMAGE])
-                self.assert_required_blocked('security-container-images', 'security-licenses')
+                self.assert_required_blocked('security-container-images')
+                self.assert_license_waived()
 
     def test_actions_step_block_flow_and_quoted_keys_retain_tools(self):
         variants = [f'jobs:\n  scan:\n    steps:\n      - uses: {ACTION}\n',
@@ -258,7 +272,7 @@ class StructuralYamlInventoryTests(unittest.TestCase):
                 inventory = self.fixture('.github/workflows/check.yml', text)
                 self.assertTrue(inventory['complete'], inventory)
                 self.assertEqual([item['reference'] for item in inventory['tools']], [ACTION])
-                self.assert_required_blocked('security-licenses')
+                self.assert_license_waived()
 
     def test_actions_job_container_string_object_and_service_images_are_inventoried(self):
         variants = [f'jobs:\n  scan:\n    container: {IMAGE}\n    steps: [{{run: echo ok}}]\n',
@@ -272,14 +286,16 @@ class StructuralYamlInventoryTests(unittest.TestCase):
                 inventory = self.fixture('.github/workflows/check.yml', text)
                 self.assertTrue(inventory['complete'], inventory)
                 self.assertEqual([item['reference'] for item in inventory['images']], [IMAGE])
-                self.assert_required_blocked('security-container-images', 'security-kev', 'security-epss', 'security-licenses')
+                self.assert_required_blocked('security-container-images', 'security-kev', 'security-epss')
+                self.assert_license_waived()
 
     def test_docker_action_is_an_image(self):
         for reference in ('docker://' + IMAGE, 'docker://postgres:latest'):
             inventory = self.fixture('.github/workflows/check.yml', f'jobs: {{scan: {{steps: [{{uses: "{reference}"}}]}}}}\n')
             self.assertEqual([item['reference'] for item in inventory['images']], [reference.removeprefix('docker://')])
             self.assertEqual(inventory['complete'], reference.endswith('a' * 64))
-            self.assert_required_blocked('security-container-images', 'security-licenses')
+            self.assert_required_blocked('security-container-images')
+            self.assert_license_waived()
 
     def test_reusable_or_local_actions_are_unresolved_composition(self):
         for reference in ('./.github/actions/local', './.github/workflows/reusable.yml',
@@ -417,6 +433,61 @@ class StructuralYamlInventoryTests(unittest.TestCase):
         image_obligation = next(item for item in plan['obligations'] if item['check_id'] == 'security-container-images')
         self.assertEqual(image_obligation['applicability'], 'required')
         self.assertEqual(image_obligation['evidence']['inventory_sha256'], inventory['digest'])
+    def test_stopped_image_scan_names_its_own_gap_in_the_refusal(self):
+        from getzilla.expanded_security import run_checks
+        inventory = self.fixture('compose.yaml', f'services: {{db: {{image: "{IMAGE}"}}}}\n')
+        stopped = {'outcome': 'blocked', 'summary': '0 image scans; 0 findings; 1 gaps', 'findings': [], 'images': [],
+                   'gaps': [{'code': 'image-scan-unavailable', 'message': 'Trivy image process did not complete successfully'}],
+                   'data_sources': []}
+        with mock.patch('getzilla.security_tools.scan_images', return_value=stopped):
+            checks = run_checks(self.root, environ={}, now=NOW, inventory=inventory)
+        image = next(item for item in checks if item['name'] == 'security-container-images')
+        self.assertEqual(image['status'], 'fail')
+        self.assertIn('image database changed since the required plan was derived', image['summary'])
+        self.assertIn('image-scan-unavailable: Trivy image process did not complete successfully', image['summary'])
+
+    def test_image_findings_are_third_party_deferrals_bounded_by_their_records(self):
+        from datetime import timedelta
+        from getzilla import expanded_security, security_cli
+        inventory = self.fixture('compose.yaml', f'services: {{db: {{image: "{IMAGE}"}}}}\n')
+        finding = {'id': 'CVE-2026-1000', 'aliases': [], 'package': 'libsample', 'version': '1.0', 'fixed': '',
+                   'severity': 'LOW', 'image': IMAGE, 'target': ''}
+        life = {'id': 'IMAGE-OS-END-OF-LIFE', 'aliases': [], 'image': IMAGE}
+        scanned = {'outcome': 'finding', 'summary': '2 image scans; 2 findings; 0 third-party exceptions',
+                   'findings': [finding, life], 'images': [{'reference': IMAGE}], 'gaps': [], 'data_sources': []}
+        names = ('security-kev', 'security-epss', 'security-malicious-packages', 'security-licenses',
+                 'security-container-images')
+        required = [{'check_id': name, 'applicability': 'required', 'data_sources': []} for name in names]
+
+        def fresh(*args, **kwargs):
+            return json.loads(json.dumps(scanned))
+
+        def run():
+            with mock.patch('getzilla.security_tools.scan_images', side_effect=fresh), \
+                 mock.patch('getzilla.expanded_security.security_obligations', return_value=required):
+                checks = expanded_security.run_checks(self.root, environ={}, now=NOW, inventory=inventory)
+            return next(item for item in checks if item['name'] == 'security-container-images')
+
+        image = run()
+        self.assertEqual(image['status'], 'pass', image['summary'])
+        detail = image['details'][0]
+        self.assertEqual(detail['findings'], [])
+        self.assertEqual([item['accepted_until'] for item in detail['accepted']],
+                         [(NOW.date() + timedelta(days=21)).isoformat()] * 2)
+        self.assertIn('2 third-party deferrals to record', image['summary'])
+        self.assertTrue(security_cli._findings_consistent('security-container-images', detail, NOW))
+        stale = json.loads(json.dumps(detail))
+        stale['accepted'][1]['accepted_until'] = (NOW.date() - timedelta(days=1)).isoformat()
+        self.assertFalse(security_cli._findings_consistent('security-container-images', stale, NOW))
+        record = {'id': 'CVE-2026-1000', 'reason': 'unfixed base package',
+                  'first_seen': (NOW.date() - timedelta(days=40)).isoformat()}
+        config = self.root / '.getzilla/config'
+        config.mkdir(parents=True, exist_ok=True)
+        (config / 'known-vulnerabilities.json').write_text(json.dumps({'deferrals': [record]}))
+        expired = run()
+        self.assertEqual(expired['status'], 'fail')
+        self.assertEqual([item['id'] for item in expired['details'][0]['findings']], ['CVE-2026-1000'])
+
 
 
 if __name__ == '__main__':

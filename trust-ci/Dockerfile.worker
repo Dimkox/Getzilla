@@ -35,6 +35,10 @@ RUN python -I -B /usr/local/lib/install_public_checker.py \
     --commit "$PUBLIC_CHECKER_COMMIT" \
     --tree "$PUBLIC_CHECKER_TREE"
 
+# The worker has no endpoint of its own; the check proves that the installed
+# application still imports. compose.yaml overrides it for the deployment.
+HEALTHCHECK --interval=30s --timeout=10s --retries=3 CMD ["python", "-c", "import adaptive_trust_ci.cli"]
+
 USER 10001:10001
 ENTRYPOINT ["adaptive-trust-ci"]
 CMD ["worker"]
