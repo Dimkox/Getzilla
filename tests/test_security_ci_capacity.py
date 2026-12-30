@@ -214,7 +214,7 @@ class CapacityControls(unittest.TestCase):
                 with self.assertRaises(tools.SecurityDataError):
                     tools.image_acquisition_profile(inventory, declared["image_profile"])
                 with self.assertRaises(registry.RegistryError):
-                    collector._get("library/owned", "manifests", "tag", 100)
+                    collector._get("docker.io", "library/owned", "manifests", "tag", 100)
 
     def test_ci_memory_refusal_precedes_process_and_admitted_command_is_finite(self):
         with tempfile.TemporaryDirectory(dir=ROOT / ".getzilla/runtime") as directory, ExitStack() as stack:

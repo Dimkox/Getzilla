@@ -80,11 +80,11 @@ _REVIEWED_SECRET_INPUTS = {
             'test-fixture', 'Marker in the preparation error redaction test.'),
     },
     ('tests/test_security_tools.py',
-     '83c2975cf347f697917cc898496f1fe506732d5a7c8fcdb5ad02752fea929766'): {
-        (452, 23, 'generic-secret'): (
+     'c6f2af306ec6bbef228fbbaaa47a951e83b5cb6a3207f90b9591dba650c065e6'): {
+        (472, 23, 'generic-secret'): (
             '4249a1e9d3f0ebf349246ba02be849c75f9d48fc212a29b414d50ad85010acae',
             'false-positive', 'Pattern spans Python concatenation in the encoding test.'),
-        (483, 24, 'generic-secret'): (
+        (503, 24, 'generic-secret'): (
             '36acc2a1da13a9369b7874e218b5f827759a1865d91ddfcd4ee73dd074892c0b',
             'test-fixture', 'Byte-view fixture exercises scanning of binary input.'),
     },

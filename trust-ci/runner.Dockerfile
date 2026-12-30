@@ -36,6 +36,9 @@ RUN apt-get update \
     && chmod 0755 /usr/local/bin/opengrep \
     && opengrep --version
 
+# A toolchain image, not a service: the check proves that the interpreter runs.
+HEALTHCHECK --interval=30s --timeout=10s --retries=3 CMD ["python3", "--version"]
+
 USER 10001:10001
 WORKDIR /workspace
 CMD ["python3", "--version"]

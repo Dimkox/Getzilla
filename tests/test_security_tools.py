@@ -225,6 +225,26 @@ class SecurityToolTests(unittest.TestCase):
         with self.assertRaises(SecurityDataError):
             security_tools._process(command, self.root, self.root)
 
+    def test_trivy_commands_close_config_and_ignore_inputs_with_existing_empty_files(self):
+        # Trivy 0.74.0 refuses an empty --config value, and an omitted value lets
+        # default discovery load a config that sits near the scanned tree.
+        from types import SimpleNamespace
+        seen = {}
+
+        def run(command, cwd, scratch, **options):
+            config = Path(command[command.index('--config') + 1])
+            seen.update(empty_argument='' in command, size=config.stat().st_size,
+                        private=config.parent == Path(scratch), mode=config.stat().st_mode & 0o777)
+            return SimpleNamespace(returncode=0)
+
+        with tempfile.TemporaryDirectory() as directory:
+            tools = Path(directory) / 'tools'
+            tools.mkdir()
+            tool = Path(directory) / 'not-executed'
+            with (mock.patch.object(security_tools, 'pinned_tool', return_value=tool),
+                  mock.patch.object(security_tools, '_process', side_effect=run)):
+                security_tools.refresh_image_database(tools)
+        self.assertEqual(seen, dict(empty_argument=False, size=0, private=True, mode=0o600))
     def test_finding_exit_still_requires_a_report(self):
         result = security_tools._process([sys.executable, '-c', 'import sys; sys.exit(1)'],
                                          self.root, self.root, finding_exit=True)

@@ -70,7 +70,7 @@ class OpaqueAttestationGraphTests(unittest.TestCase):
         f, inventory, catalog, index, desc, layer, config = self.world()
         collector = registry.Registry(transport=object())
 
-        def get(_repository, _kind, digest, _maximum):
+        def get(_host, _repository, _kind, digest, _maximum):
             raw = (f.layout / "blobs/sha256" / digest[7:]).read_bytes()
             return {}, raw, None
 
@@ -78,7 +78,7 @@ class OpaqueAttestationGraphTests(unittest.TestCase):
             patch.object(collector, "_get", side_effect=get),
             patch("socket.socket", side_effect=AssertionError("no network")),
         ):
-            collector._graph("library/owned", index)
+            collector._graph("docker.io", "library/owned", index)
         self.assertIn(layer["digest"], collector.blobs)
         with oci.import_layouts(catalog, inventory, f.profile, f.stage) as images:
             image = images[0]

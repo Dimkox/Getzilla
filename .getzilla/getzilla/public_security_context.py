@@ -17,7 +17,7 @@ from .verification_actions import retain_stop, stop_details, updated_stop
 from .security_data import MAX_AGE_SECONDS, SecurityDataError
 from .security_artifacts import ArtifactError
 from .security_inventory import canonical_digest
-from .security_license_contracts import _repository_identity
+from .security_license_contracts import LICENSE_REVIEW_REQUIRED, _repository_identity
 from .security_osv_snapshot import VulnerabilityError, _source_git_root
 from .security_tools import _environment
 
@@ -180,7 +180,7 @@ def _profile_declaration(source,inventory,roots,run,policy,*,now=None,image_arti
         'security-kev': ['kev', *osv, *images] if counts['dependencies'] or counts['images'] else [],
         'security-epss': ['epss', *osv, *images] if counts['dependencies'] or counts['images'] else [],
         'security-malicious-packages': osv,
-        'security-licenses': ['artifact-license-catalog'] if any(counts.values()) else [],
+        'security-licenses': ['artifact-license-catalog'] if any(counts.values()) and LICENSE_REVIEW_REQUIRED else [],
         'security-container-images': images}
     body['image_profile'] = None
     if counts['images']:

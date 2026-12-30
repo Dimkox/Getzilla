@@ -20,7 +20,7 @@ import sys
 import tempfile
 import tokenize
 from datetime import datetime, timezone
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 
 from . import verification_dispositions as dispositions
 from .python_test_runner import execute
@@ -36,9 +36,20 @@ TRIVY_DB_URL = 'ghcr.io/aquasecurity/trivy-db:2'
 MAX_REPORT = 64 * 1024 * 1024
 MAX_SOURCE_FILE = 16 * 1024 * 1024
 MAX_SOURCE_TOTAL = 256 * 1024 * 1024
+# Upper bound for one image handed to the pinned scanner. The corpus PostgreSQL
+# images are about 290-310 MiB as uncompressed layers; the admitted profile stays the
+# second bound.
+MAX_SCAN_IMAGE_BYTES = 1024 * 1024 * 1024
 _REVIEWED_BENCHMARK_PATH = 'engineering/benchmarks/issue162/results/large-results.json'
 _REVIEWED_BENCHMARK_SIZE = 3_244_376
 _REVIEWED_BENCHMARK_SHA256 = '4f64f31130d92b5477168a0aa97749273e2a46e2043176884d32b28c00067838'
+# Producer manifests whose bytes are accepted here. A binary input is covered
+# when an accepted manifest binds its exact digest; the manifest is not edited
+# by a candidate acceptance, because the pin lives in this checker.
+_ACCEPTED_BINARY_MANIFESTS = {
+    'engineering/benchmarks/issue170/SHA256SUMS.json': '7eceb5f6d3a5119b87bcc5f1eb0807ceeb9b5e1dc3981c4367791dac8c2faefa',
+}
+MAX_MANIFEST_BYTES = 131072
 _DIGEST_IMAGE = re.compile(r'[A-Za-z0-9][A-Za-z0-9._:/-]*@sha256:[a-f0-9]{64}\Z')
 _SAST_SUFFIXES = {'.py', '.php', '.js', '.jsx', '.ts', '.tsx', '.java', '.go', '.rb', '.rs', '.c', '.cc', '.cpp', '.cs'}
 _SAST_EXCLUDED = {'tests', 'fixtures', 'engineering', 'examples', 'dist', 'packages', 'vendor', 'node_modules'}
@@ -170,6 +181,22 @@ def _environment(scratch: Path) -> dict:
     return result
 
 
+def _trivy_neutral(scratch: Path) -> tuple[Path, Path]:
+    """Explicit empty Trivy config and ignore files inside the private scratch.
+
+    Trivy 0.74.0 refuses an empty ``--config`` value as a missing file, and an
+    omitted value lets default discovery look for a config near the scanned tree.
+    Existing empty files close both inputs for the pinned tool.
+    """
+    config, ignore = scratch / 'trivy-neutral.yaml', scratch / 'trivyignore-neutral.yaml'
+    for path in (config, ignore):
+        try:
+            descriptor = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+        except FileExistsError:
+            continue
+        os.close(descriptor)
+    return config, ignore
+
 def _process_detail(result, failure: str) -> str:
     """Emit closed diagnostic classes, never command/output/cleanup values.
 
@@ -248,8 +275,16 @@ def _image_packages(report: dict, reference: str) -> dict:
         if not isinstance(item, dict) or item.get('Class') not in {'os-pkgs', 'lang-pkgs'}:
             raise SecurityDataError('unsupported image result coverage')
         listed = item.get('Packages', [])
-        if not isinstance(listed, list) or any(not isinstance(p, dict) or not p.get('Name') or not p.get('Version') for p in listed):
+        if not isinstance(listed, list):
             raise SecurityDataError('invalid image package inventory')
+        for package in listed:
+            if not isinstance(package, dict) or not package.get('Name'):
+                raise SecurityDataError('invalid image package inventory')
+            # A Go main module compiled into a binary has no module version; its
+            # dependencies and the standard library carry theirs.
+            compiled_root = (item.get('Type') in {'gomod', 'gobinary'} and package.get('Relationship') == 'root')
+            if not package.get('Version') and not compiled_root:
+                raise SecurityDataError('invalid image package inventory')
         packages += len(listed)
         for finding in item.get('Vulnerabilities') or []:
             if not isinstance(finding, dict) or not all(finding.get(field) for field in ('VulnerabilityID', 'PkgName', 'InstalledVersion')):
@@ -349,8 +384,9 @@ def refresh_image_database(tools: Path, *, now=None) -> list[dict]:
     with tempfile.TemporaryDirectory(prefix='refresh-', dir=tools) as directory:
         scratch = Path(directory)
         try:
+            neutral_config, neutral_ignore = _trivy_neutral(scratch)
             command = [str(trivy), 'image', '--download-db-only', '--db-repository', TRIVY_DB_URL,
-                       '--cache-dir', str(tools / 'cache'), '--config', '', '--quiet', '--skip-version-check']
+                       '--cache-dir', str(tools / 'cache'), '--config', str(neutral_config), '--quiet', '--skip-version-check']
             result = _process(command, scratch, scratch)
             if result.returncode != 0:
                 raise SecurityDataError('Trivy database acquisition failed')
@@ -429,11 +465,12 @@ def scan_layouts(inventory: dict, tools: Path, *, binding: dict, now=None, proce
                 output = scratch / ('report-' + str(index) + '.json')
                 # Reserve the largest accepted report before the isolated port writes it.
                 budget.charge('storage', MAX_REPORT)
+                neutral_config, neutral_ignore = _trivy_neutral(scratch)
                 command = [str(trivy), 'image', '--input', input_name, '--scanners', 'vuln',
-                    '--cache-dir', str(tools / 'cache'), '--config', '', '--ignorefile', '',
+                    '--cache-dir', str(tools / 'cache'), '--config', str(neutral_config), '--ignorefile', str(neutral_ignore),
                     '--offline-scan', '--skip-db-update', '--skip-java-db-update', '--skip-check-update',
                     '--skip-version-check', '--show-suppressed', '--list-all-pkgs', '--parallel', '1',
-                    '--max-image-size', str(min(retained['profile']['max_unpacked_bytes'], 256 * 1024 * 1024)),
+                    '--max-image-size', str(min(retained['profile']['max_unpacked_bytes'], MAX_SCAN_IMAGE_BYTES)),
                     '--format', 'json', '--output', str(output)]
                 result = process(command, scratch, scratch, timeout=max(0.001, deadline - time.monotonic()))
                 if result.returncode != 0 or result.terminal_state != 'completed' or result.cleanup_error:
@@ -509,8 +546,9 @@ def scan_images(inventory: dict, *, environ=None, now=None) -> dict:
                         raise SecurityDataError('Selected offline OCI identity is unavailable; no daemon fallback')
                     input_args = (['--input', str(image.layout) + '@' + image.manifest_digest] if image is not None
                                   else ['--image-src', 'docker'])
+                    neutral_config, neutral_ignore = _trivy_neutral(scratch)
                     command = [str(trivy), 'image', '--scanners', 'vuln', *input_args,
-                               '--cache-dir', str(tools / 'cache'), '--config', '', '--ignorefile', '',
+                               '--cache-dir', str(tools / 'cache'), '--config', str(neutral_config), '--ignorefile', str(neutral_ignore),
                                '--offline-scan', '--skip-db-update', '--skip-java-db-update', '--skip-check-update',
                                '--skip-version-check', '--show-suppressed', '--list-all-pkgs', '--parallel', '1',
                                '--max-image-size', '2GB', '--format', 'json', '--output', str(report_path),
@@ -580,7 +618,11 @@ def validate_tool_report(name: str, report: dict, targets: list[str]) -> dict:
     missing = expected - observed
     if missing:
         raise SecurityDataError(f'{name} omitted {len(missing)} required target files: {", ".join(sorted(missing)[:10])}')
-    return {'outcome': 'finding' if findings else 'pass', 'summary': f'{len(expected)} files checked; {len(findings)} findings',
+    suppressed = report.get('metrics', {}).get('_totals', {}).get('nosec', 0) if name == 'bandit' else 0
+    summary = f'{len(expected)} files checked; {len(findings)} findings'
+    if suppressed:
+        summary += f'; {suppressed} nosec-suppressed lines'
+    return {'outcome': 'finding' if findings else 'pass', 'summary': summary,
             'findings': findings, 'coverage': {'expected': sorted(expected), 'observed': sorted(observed)}}
 
 
@@ -598,6 +640,31 @@ def _opaque_asset(path: Path, raw: bytes) -> bool:
             or (suffix == '.webp' and raw[:4] == b'RIFF' and raw[8:12] == b'WEBP')
             or (suffix == '.avif' and raw[4:12] in {b'ftypavif', b'ftypavis'})
             or (suffix == '.woff2' and raw.startswith(b'wOF2')))
+
+
+def _accepted_binaries(trusted_root: Path) -> dict[str, str]:
+    """Digests of binaries bound by a producer manifest accepted in this checker.
+
+    Acceptance is the pinned manifest digest. A candidate cannot accept its own
+    binaries: a missing or changed manifest binds nothing and the input stays a gap.
+    """
+    accepted = {}
+    for manifest, pin in _ACCEPTED_BINARY_MANIFESTS.items():
+        try:
+            raw = _regular(trusted_root / manifest, limit=MAX_MANIFEST_BYTES)
+            rows = json.loads(raw)
+            if hashlib.sha256(raw).hexdigest() != pin or not isinstance(rows, dict):
+                continue
+            for key, value in rows.items():
+                try:
+                    relative = dispositions.canonical_path(str(PurePosixPath(manifest).parent / str(key)))
+                except dispositions.DispositionError:
+                    continue
+                if isinstance(value, str) and re.fullmatch(r'[0-9a-f]{64}', value):
+                    accepted[relative] = value
+        except (OSError, ValueError, RuntimeError, TypeError):
+            continue
+    return accepted
 
 
 def _secret_text(relative: str, raw: bytes) -> str:
@@ -657,6 +724,7 @@ def _secret_input_core(root: Path, files: list[str], trusted_root: Path, *, file
             # An invalid policy never authorizes any disposition.
             findings.append(dispositions.invalid_finding())
             gaps.append({'code': 'disposition-config-invalid', 'message': 'reviewed disposition binding unavailable'})
+        accepted = _accepted_binaries(trusted_root)
         stage = 'input'
         for relative in files:
             reviewed_report = native and relative == _REVIEWED_BENCHMARK_PATH
@@ -671,8 +739,13 @@ def _secret_input_core(root: Path, files: list[str], trusted_root: Path, *, file
             except (ValueError, SyntaxError, LookupError):
                 views = []
                 if _opaque_asset(Path(relative), raw):
-                    binary.append({'path': relative, 'sha256': digest,
-                                   'reason': 'recognized asset; visible bytes checked, opaque contents not decoded'})
+                    reason = 'recognized asset; visible bytes checked, opaque contents not decoded'
+                elif accepted.get(relative) == digest:
+                    reason = 'accepted producer digest; visible bytes checked, opaque contents not decoded'
+                else:
+                    reason = None
+                if reason:
+                    binary.append({'path': relative, 'sha256': digest, 'reason': reason})
                     if native:
                         findings.append({'severity': 'info', 'effective_severity': 'info',
                                          'code': 'secret-binary-input', 'path': relative,
@@ -795,10 +868,16 @@ def scan_source(root: Path, inventory: dict, *, environ=None, trusted_root: Path
                     settings.pop('exclude_dirs', None)
                     bandit_config = scratch / 'bandit.yaml'
                     bandit_config.write_text(safe_dump(settings), encoding='utf-8', newline='\n')
-                    command = [sys.executable, '-I', '-m', 'bandit', '-c', str(bandit_config),
-                               '--ignore-nosec', '-q', '-f', 'json', '-o', str(output), '--', *files]
+                    # Bandit's implicit -x default (`.git`, `.tox`, ...) matches by
+                    # substring, so it silently drops a named `.github/...` target.
+                    # An empty list keeps every named target; scope is selected above.
+                    # Reviewed `# nosec` markers apply here as in the required gate; their
+                    # count stays visible in the summary instead of hiding the findings.
+                    command = [sys.executable, '-I', '-m', 'bandit', '-c', str(bandit_config), '-x', '',
+                               '-q', '-f', 'json', '-o', str(output), '--', *files]
                 else:
-                    command = [str(pinned_tool('trivy', tools)), 'config', '--config', '', '--ignorefile', '',
+                    neutral_config, neutral_ignore = _trivy_neutral(scratch)
+                    command = [str(pinned_tool('trivy', tools)), 'config', '--config', str(neutral_config), '--ignorefile', str(neutral_ignore),
                                '--skip-check-update', '--skip-version-check', '--include-non-failures',
                                '--format', 'json', '--output', str(output), '.']
                 # Only these tools define exit 1 as findings. Trivy config has

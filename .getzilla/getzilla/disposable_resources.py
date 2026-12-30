@@ -384,11 +384,13 @@ class OwnedDocker:
                 raise ValueError("Invalid resource journal")
             allowed = {"kind", "name", "status", "identity", "cleanup_error", "cleanup_mismatch_fields"}
             if item["kind"] == "container":
-                allowed |= {"id", "image", "image_id"}
+                allowed |= {"id", "image", "image_id", "image_labels"}
             if item["kind"] == "directory":
                 allowed.add("directory_removal")
             if set(item) - allowed:
                 raise ValueError("Unknown resource journal fields")
+            if "image_labels" in item and type(item["image_labels"]) is not dict:
+                raise ValueError("Invalid container image labels")
             seen.add((item["kind"], item["name"]))
             if item["status"] == "bound" and type(item.get("identity")) is not dict:
                 raise ValueError("Missing bound resource identity")
@@ -409,8 +411,10 @@ class OwnedDocker:
                 if item["kind"] == "directory":
                     if any(type(identity[k]) is not int or identity[k] <= 0 for k in keys):
                         raise ValueError("Invalid directory identity")
+                # Docker merges the labels of the pinned image into the container;
+                # the ownership labels override them. The exact set is the identity.
                 elif (identity.get("name", identity.get("Name")) != item["name"]
-                      or identity.get("labels", identity.get("Labels")) != self.labels):
+                      or identity.get("labels", identity.get("Labels")) != item.get("image_labels", {}) | self.labels):
                     raise ValueError("Foreign journal identity")
                 if item["kind"] == "container":
                     _canonical_mounts(identity["mounts"])
@@ -800,7 +804,12 @@ class OwnedDocker:
         image_id = images[0]["Id"]
         if not re.fullmatch(r"sha256:[0-9a-f]{64}", image_id):
             raise ValueError("Invalid Docker image identity")
-        item = self._intent("container", suffix, image=image, image_id=image_id)
+        # Docker merges the image labels into every container of this image, so
+        # they are retained with the intent and belong to its exact identity.
+        image_labels = (images[0].get("Config") or {}).get("Labels") or {}
+        if type(image_labels) is not dict or any(type(k) is not str or type(v) is not str for k, v in image_labels.items()):
+            raise ValueError("Invalid image labels")
+        item = self._intent("container", suffix, image=image, image_id=image_id, image_labels=image_labels)
         arguments = ["run", "--detach", "--name", item["name"], "--cpus", "1", "--memory", "512m", *self._labels()]
         if volume:
             if volume not in self.resources or volume["kind"] != "volume":

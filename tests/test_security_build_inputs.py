@@ -109,6 +109,29 @@ class RegistryReaderTests(GuardedFixture):
         with self.assertRaises(registry.RegistryError):
             registry.Registry(transport=port).resolve('owned:fixture', 'linux/amd64')
 
+    def test_ghcr_reference_uses_its_own_token_and_manifest_hosts(self):
+        config = canonical(dict(architecture='amd64', os='linux', rootfs=dict(type='layers', diff_ids=[])))
+        descriptor = dict(mediaType=CONFIG, digest='sha256:' + hashlib.sha256(config).hexdigest(), size=len(config))
+        body = canonical(dict(schemaVersion=2, mediaType=MANIFEST, config=descriptor, layers=[]))
+        digest = 'sha256:' + hashlib.sha256(body).hexdigest()
+        seen = []
+        class Port:
+            def get(self, url, _headers, _maximum):
+                seen.append(url)
+                if urlsplit(url).path == '/token':
+                    return {}, b'{"token":"owned-anonymous-fixture"}'
+                if '/blobs/' in url:
+                    return {'digest': ''}, config
+                return {'type': MANIFEST, 'digest': digest}, body
+        resolved = registry.Registry(transport=Port())
+        reference, root = resolved.resolve('ghcr.io/dimkox/owned:fixture', 'linux/amd64')
+        self.assertEqual(reference, 'ghcr.io/dimkox/owned@' + digest)
+        self.assertEqual(root['digest'], digest)
+        self.assertEqual(seen[0], 'https://ghcr.io/token?service=ghcr.io&scope=repository:dimkox/owned:pull')
+        self.assertEqual([urlsplit(url).hostname for url in seen], ['ghcr.io'] * 3)
+        self.assertTrue(seen[1].startswith('https://ghcr.io/v2/dimkox/owned/manifests/'))
+        self.assertTrue(seen[2].startswith('https://ghcr.io/v2/dimkox/owned/blobs/'))
+
 
 class ProducerBoundaryTests(GuardedFixture):
     def test_json_build_claim_cannot_restore_actual_completion(self):
@@ -150,6 +173,19 @@ class ProducerBoundaryTests(GuardedFixture):
                     child.wait(timeout=5)
                     child.stdout.close()
                     child.stderr.close()
+
+
+class InstructionGrammarTests(unittest.TestCase):
+    def test_healthcheck_is_read_as_data_and_other_instructions_stay_outside(self):
+        from getzilla.security_build_inputs import BuildInputError, _instructions
+        text = 'FROM x\nHEALTHCHECK --interval=30s --timeout=10s --retries=3 CMD ["python3", "--version"]\nCMD ["a"]\n'
+        statements = [value for _, value in _instructions(text)]
+        self.assertEqual(statements, ['FROM x',
+                                      'HEALTHCHECK --interval=30s --timeout=10s --retries=3 CMD ["python3", "--version"]',
+                                      'CMD ["a"]'])
+        for outside in ('VOLUME /data', 'ADD a b', 'LABEL a=b', 'SHELL ["/bin/sh"]'):
+            with self.subTest(outside=outside), self.assertRaises(BuildInputError):
+                _instructions('FROM x\n' + outside + '\n')
 
 
 if __name__ == '__main__':
