@@ -858,7 +858,7 @@ def resolve_findings(rows: list[dict], accepted_ids: dict[str, str], recorded: d
     party, as the caller decides, is deferred under its own id or one of its decision
     ids. Everything else stays open and gates.
     """
-    open_findings, accepted, records = [], [], []
+    open_findings, accepted, records = [], [], {}
     for row in rows:
         names = list(dict.fromkeys([str(row.get('id')), *osv_decision_ids(row)]))
         expiry = next((accepted_ids[name] for name in names if name in accepted_ids), None)
@@ -871,9 +871,11 @@ def resolve_findings(rows: list[dict], accepted_ids: dict[str, str], recorded: d
             else:
                 expiry, _ = third_party_deferral(names[0], recorded, today)
                 if expiry:
-                    records.append({'id': names[0], 'first_seen': today.isoformat(), 'reason': DEFERRAL_REASON})
+                    # One record per id, however many finding rows carry it (one id, several images).
+                    records.setdefault(names[0], {'id': names[0], 'first_seen': today.isoformat(),
+                                                   'reason': DEFERRAL_REASON})
         if expiry:
             accepted.append({**row, 'accepted_until': expiry})
         else:
             open_findings.append(row)
-    return open_findings, accepted, records
+    return open_findings, accepted, list(records.values())

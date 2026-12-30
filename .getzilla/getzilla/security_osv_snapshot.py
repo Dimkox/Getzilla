@@ -526,9 +526,9 @@ def _range_contains(version: str, item: dict[str, Any], *, ecosystem: str) -> bo
 def _listed(target: tuple, value: str, key, ecosystem: str) -> bool:
     """Compare one enumerated advisory version with the canonical installed version.
 
-    Advisory lists carry legacy spellings. A listed version that no PEP 440 reading
-    normalizes cannot equal the canonical installed version; the native reader skips
-    it, and a range keeps its strict reading.
+    Advisory lists carry legacy spellings: the full PEP 440 grammar reads a second
+    spelling. A string that is no release is None; it never decides the entry, as in
+    the native reader. A range keeps its strict reading.
     """
     try:
         return target == key(value)
@@ -539,7 +539,7 @@ def _listed(target: tuple, value: str, key, ecosystem: str) -> bool:
     try:
         return target == _pypi_full_key(value)
     except RuntimeError:
-        return False
+        return None
 
 
 def _in_ranges(version: str, affected: dict[str, Any], *, ecosystem: str | None = None) -> bool:
@@ -570,6 +570,7 @@ def _in_ranges(version: str, affected: dict[str, Any], *, ecosystem: str | None 
             matches.extend(target == _range_key(value, kind='ECOSYSTEM', ecosystem=ecosystem) for value in versions)
         return any(matches)
     errors = []
+    unknown, matched = False, False
     if versions:
         try:
             if ecosystem == 'PyPI':
@@ -579,8 +580,12 @@ def _in_ranges(version: str, affected: dict[str, Any], *, ecosystem: str | None 
             else:
                 raise VulnerabilityError(f'unsupported enumerated-version normalization: {ecosystem}')
             target = key(version)
-            if any(_listed(target, value, key, ecosystem) for value in versions):
-                return True
+            for value in versions:
+                listed = _listed(target, value, key, ecosystem)
+                if listed is None:
+                    unknown = True
+                else:
+                    matched = matched or listed
         except VulnerabilityError as exc:
             errors.append(exc)
     for item in comparable:
@@ -589,9 +594,12 @@ def _in_ranges(version: str, affected: dict[str, Any], *, ecosystem: str | None 
                 return True
         except VulnerabilityError as exc:
             errors.append(exc)
+    # A listed string that is no release never decides the entry; alone, it leaves the coverage unknown.
+    if unknown and not version_ranges:
+        raise VulnerabilityError('OSV enumerated version coverage is unknown for matched package')
     if errors:
         raise errors[0]
-    return False
+    return matched
 
 
 def _describe(record: dict[str, Any], dependency: Dependency) -> Finding:

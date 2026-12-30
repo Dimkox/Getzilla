@@ -335,11 +335,19 @@ class OfflineTests(unittest.TestCase):
     def test_a_listed_legacy_spelling_that_no_reading_normalizes_is_not_a_match(self):
         # Advisory lists carry legacy spellings: one that no PEP 440 reading normalizes is skipped,
         # as in the native reader; one that the full grammar reads still names its release.
-        affected = {'package': {'ecosystem': 'PyPI'}, 'versions': ['v0.1.1d', 'v1.6.1', '1.0.0-1']}
+        affected = {'package': {'ecosystem': 'PyPI'}, 'versions': ['v1.6.1', '1.0.0-1']}
         self.assertTrue(KV._in_ranges('1.6.1', affected))
         self.assertTrue(KV._in_ranges('1.0.0.post1', affected))
         self.assertFalse(KV._in_ranges('0.1.1', affected))
         self.assertFalse(KV._in_ranges('0.1.1.dev0', affected))
+        # A string that is no release never decides; alone it leaves the coverage unknown, as in the native reader.
+        alone = {'package': {'ecosystem': 'PyPI'}, 'versions': ['v0.1.1d']}
+        with self.assertRaises(KV.VulnerabilityError):
+            KV._in_ranges('0.1.1', alone)
+        sibling = {'package': {'ecosystem': 'PyPI'}, 'versions': ['v0.1.1d'], 'ranges': [
+            {'type': 'ECOSYSTEM', 'events': [{'introduced': '0'}, {'fixed': '0.5'}]}]}
+        self.assertFalse(KV._in_ranges('0.6', sibling))
+        self.assertTrue(KV._in_ranges('0.2', sibling))
         # The legacy spelling of a release candidate names a release, as in the range reader.
         self.assertFalse(KV._in_ranges('1.0c1', {'package': {'ecosystem': 'PyPI'}, 'ranges': [
             {'type': 'ECOSYSTEM', 'events': [{'introduced': '0'}, {'fixed': '1.0rc1'}]}]}))

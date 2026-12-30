@@ -454,8 +454,10 @@ def _findings_consistent(name: str, detail: dict, current: datetime) -> bool:
         return True
     if name == 'secret-scan':
         fields = {'rule', 'path', 'line', 'column', 'file_sha256', 'disposition'}
+        from .verification_dispositions import SECRET_PATTERNS
+        # The rule table of the scanner names every rule a finding may carry.
         return all(isinstance(f, dict) and fields <= set(f) <= fields | {'byte_offset'}
-                   and f['rule'] == 'generic-secret' and _digest(f['file_sha256'])
+                   and f['rule'] in SECRET_PATTERNS and _digest(f['file_sha256'])
                    and isinstance(f['disposition'], str)
                    and re.fullmatch(r'[A-Za-z][A-Za-z0-9_-]{0,63}', f['disposition']) is not None
                    and isinstance(f['path'], str) and type(f['line']) is int and f['line'] > 0

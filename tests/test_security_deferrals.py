@@ -75,6 +75,13 @@ class ResolveTests(unittest.TestCase):
         self.assertEqual(accepted_rows, [{**unfixed(), 'accepted_until': EXPIRY}])
         self.assertEqual(records, [{'id': 'GHSA-unfixed', 'first_seen': TODAY.isoformat(), 'reason': DEFERRAL_REASON}])
 
+    def test_one_record_is_reported_per_id_however_many_rows_carry_it(self):
+        rows = [unfixed(), {**unfixed(), 'manifest': 'other.lock'}, unfixed('GHSA-other')]
+        open_rows, accepted_rows, records = resolve_findings(rows, {}, {}, TODAY, third_party=lambda row: True)
+        self.assertEqual((len(open_rows), len(accepted_rows)), (0, 3))
+        self.assertEqual([record['id'] for record in records], ['GHSA-unfixed', 'GHSA-other'])
+        deferral_records({'deferrals': records}, 'policy')
+
     def test_an_expired_record_leaves_the_finding_open(self):
         open_rows, accepted_rows, records = resolve_findings([unfixed()], {}, {'GHSA-unfixed': seen(40)}, TODAY,
                                                              third_party=lambda row: True)

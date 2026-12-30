@@ -128,6 +128,12 @@ class SecurityCliTests(unittest.TestCase):
         by_name['security-epss']['findings']=[{'id':'CVE-2026-12345','aliases':[],
             'intelligence':{},'enrichment_reason':'cve-aliases'}]
         self.assertEqual(finalize_report(source,source,checks,'e'*64,'f'*64,now=NOW)['status'],'pass')
+        # Every rule of the scanner's table is a rule of a finding; no other name is.
+        by_name['secret-scan']['findings'][0]['rule']='private-key'
+        self.assertEqual(finalize_report(source,source,checks,'e'*64,'f'*64,now=NOW)['status'],'pass')
+        by_name['secret-scan']['findings'][0]['rule']='not-a-rule'
+        self.assertEqual(finalize_report(source,source,checks,'e'*64,'f'*64,now=NOW)['status'],'fail')
+        by_name['secret-scan']['findings'][0]['rule']='generic-secret'
         by_name['secret-scan']['findings'][0]['disposition']=None
         self.assertEqual(finalize_report(source,source,checks,'e'*64,'f'*64,now=NOW)['status'],'fail')
 
