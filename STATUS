@@ -2528,3 +2528,7 @@
 2026-12-30T06:17:07Z deploy 0 500e13ca release clone units packet-worker l5/linux-only-20261225 1163 restart; ready; worker idle; previous 405a9f2b
 2026-12-30T08:21:34Z merge 0 PR#1312 35feaa83 security-expanded pass, linux green on 7a84268a; cache transport actions/cache v6.1.0 pinned 55cc8345; cold run 52710921336
 2026-12-30T08:48:18Z deploy 0 35feaa83 release clone units packet-worker l5/linux-only-20261225 1163 restart; ready schema 36; worker idle packet-unavailable; previous 500e13ca
+2026-12-30T09:52:10Z merge 0 PR#1313 49d51bbf identity of the run in the worker request; linux green on 86e91fa3 attempt 2; memory admission refusal recorded as #1314
+2026-12-30T10:34:21Z cold 0 52725113945 push of 49d51bbf attempt 2 Cache saved 160.9 MB key -52725113945; main step 758 s; attempt 1 died at the 900 s deadline
+2026-12-30T10:59:30Z merge 0 PR#1315 3183f175 five third-party deferrals for three weeks; base push run 52735836952 green attempt 1
+2026-12-30T11:24:40Z pr 0 PR#1317 a8bc16c5 1500 s deadline 1 GiB host reserve one cache path; PR#1316 closed as carried; warm run pending
