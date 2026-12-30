@@ -2526,3 +2526,4 @@
 2026-12-30T05:04:40Z merge 0 PR#1308 8a4407a7 security-expanded pass 12 checks no gaps, linux green on 82641731
 2026-12-30T05:49:10Z merge 0 PR#1310 500e13ca linux green on 0d55999d after one rerun of a timing flake in shard 0
 2026-12-30T06:17:07Z deploy 0 500e13ca release clone units packet-worker l5/linux-only-20261225 1163 restart; ready; worker idle; previous 405a9f2b
+2026-12-30T08:21:34Z merge 0 PR#1312 35feaa83 security-expanded pass, linux green on 7a84268a; cache transport actions/cache v6.1.0 pinned 55cc8345; cold run 52710921336
