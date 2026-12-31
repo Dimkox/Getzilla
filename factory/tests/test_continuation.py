@@ -1,19 +1,15 @@
-"""The continuation state contract: one document holds the intake and the publication during a transition."""
+"""The continuation contract kept in PostgreSQL: one state row, one event per step, over an in-memory store."""
 
-import json
-import os
-import stat
-import tempfile
 import unittest
-from pathlib import Path
-from unittest import mock
 
+from factory.tests.cycle_memory import MemoryStore
 from getzilla_factory import continuation
 
 NOW = 1_800_000_000
 TIP = "a" * 40
 OLD = "b" * 40
-KEYS = {"schema_version", "stage", "target", "previous", "previous_issue", "issue", "attempt", "since", "reason"}
+EVENTS = ("seq", "ts", "task_id", "run_id", "stage", "status", "exact_sha", "previous_sha", "issue", "attempt",
+          "evidence_ref", "reason_code", "action", "duration")
 
 
 def document(**changes):
@@ -23,8 +19,11 @@ def document(**changes):
     return base
 
 
-def encoded(**changes):
-    return json.dumps(document(**changes), sort_keys=True).encode()
+class Result:
+    """The shape of one step result the contract reads (scripts.gz_continue.Result has these fields)."""
+
+    def __init__(self, stage, action, outcome, reason):
+        self.stage, self.action, self.result, self.reason = stage, action, outcome, reason
 
 
 def stage_record(stage):
@@ -35,150 +34,167 @@ def stage_record(stage):
     return document(stage=stage)
 
 
-class DecodeTests(unittest.TestCase):
-    def test_every_active_stage_and_the_idle_document_decode(self):
+class CheckTests(unittest.TestCase):
+    def test_every_active_stage_and_the_idle_document_validate(self):
         for stage in continuation.STAGES:
             with self.subTest(stage=stage):
-                decoded = continuation.decode(json.dumps(stage_record(stage), sort_keys=True).encode(), now=NOW)
-                self.assertEqual(set(decoded), KEYS)
-                self.assertEqual(decoded["stage"], stage)
-        self.assertEqual(continuation.decode(encoded(stage="rebind", issue=1148), now=NOW)["issue"], 1148)
+                checked = continuation.check(stage_record(stage), now=NOW)
+                self.assertEqual(checked["stage"], stage)
+        self.assertEqual(continuation.check(document(stage="rebind", issue=1148), now=NOW)["issue"], 1148)
 
     def test_wrong_documents_are_refused(self):
-        wrong = [
-            b"", b"null", b"[]", encoded().replace(b'"attempt": 1', b'"attempt": 1, "attempt": 1'),
-            json.dumps(dict(document(), extra=1)).encode(),
-            json.dumps({key: value for key, value in document().items() if key != "reason"}).encode(),
-            encoded(schema_version=2), encoded(stage="unknown"), encoded(stage="idle"),
-            encoded(target="A" * 40), encoded(target=None), encoded(previous="short"), encoded(previous_issue=0),
-            encoded(previous_issue=True), encoded(issue="1148"), encoded(attempt=True), encoded(attempt=0),
-            encoded(attempt=4), encoded(since=NOW + 1), encoded(since="123"), encoded(reason="x" * 121),
-            encoded(stage="blocked", reason=None), encoded(stage="blocked", reason=""),
-            b'{"schema_version": 1, "stage": "idle", "target": null, "previous": null, "previous_issue": null, "issue": 1, "attempt": 0, "since": %d, "reason": null}' % NOW,
-            b'{"schema_version": 1, "stage": "idle", "target": null, "previous": null, "previous_issue": null, "issue": null, "attempt": 1, "since": %d, "reason": null}' % NOW,
-            b" " * (continuation.MAX_BYTES + 1),
-        ]
-        for index, raw in enumerate(wrong):
-            with self.subTest(index=index, head=raw[:40]):
+        wrong = [None, [], "text", {}, dict(document(), extra=1),
+                 dict(document(), schema_version=2), dict(document(), schema_version=True),
+                 dict(document(), stage="done"), dict(document(), target="A" * 40), dict(document(), target=None),
+                 dict(document(), previous="short"), dict(document(), previous_issue=0), dict(document(), issue=-1),
+                 dict(document(), attempt=0), dict(document(), attempt=4), dict(document(), since=NOW + 1),
+                 dict(document(), since="123"), dict(document(), reason="x" * 121), dict(document(), reason="Has Space"),
+                 dict(document(), reason=""),
+                 dict(document(), stage="idle", issue=1),
+                 dict(document(), stage="idle", attempt=1),
+                 dict(document(), stage="idle", reason="left"),
+                 dict(document(), stage="blocked", reason=None)]
+        for candidate in wrong:
+            with self.subTest(candidate=str(candidate)[:60]):
                 with self.assertRaises(continuation.ContractError):
-                    continuation.decode(raw, now=NOW)
+                    continuation.check(candidate, now=NOW)
         with self.assertRaises(continuation.ContractError):
-            continuation.decode(encoded(), now=NOW - 10)
+            continuation.check(document(), now=NOW - 10)
 
 
-class HoldTests(unittest.TestCase):
+class StoreCase(unittest.TestCase):
+    def setUp(self):
+        self.store = MemoryStore()
+        self.connect = self.store.connect
+
+
+class ReadTests(StoreCase):
+    def test_nothing_stored_is_idle_and_a_written_document_reads_back_with_its_sequence(self):
+        self.assertEqual(continuation.read(now=NOW, connect=self.connect), (0, None))
+        first = continuation.write(stage_record("qualify"), Result("idle", None, "ok", "base_moved"), expected_seq=0,
+                                   now=NOW, connect=self.connect)
+        self.assertEqual(continuation.read(now=NOW, connect=self.connect), (first, stage_record("qualify")))
+        second = continuation.write(stage_record("release"), Result("qualify", None, "ok", "qualified"),
+                                    expected_seq=first, now=NOW, connect=self.connect)
+        self.assertEqual(second, first + 1)
+        self.assertEqual(continuation.read(now=NOW, connect=self.connect)[1]["stage"], "release")
+
+    def test_a_store_that_is_down_or_not_configured_is_an_error_never_idle(self):
+        self.store.refuse = True
+        with self.assertRaises(continuation.StoreError):
+            continuation.read(now=NOW, connect=self.connect)
+        self.store.refuse = False
+        self.store.seed_raw(1, "done", TIP, OLD, 1331, None, 1, NOW, None)
+        with self.assertRaises(continuation.ContractError):
+            continuation.read(now=NOW, connect=self.connect)
+
+
+class HoldTests(StoreCase):
     def test_an_absent_document_holds_nothing(self):
-        with tempfile.TemporaryDirectory() as directory:
-            self.assertIsNone(continuation.hold(Path(directory) / "continuation.json", now=NOW))
+        self.assertIsNone(continuation.hold(now=NOW, connect=self.connect))
 
     def test_idle_holds_nothing_and_every_other_stage_holds_with_its_name(self):
-        with tempfile.TemporaryDirectory() as directory:
-            path = Path(directory) / "continuation.json"
-            continuation.write_state(path, stage_record("idle"), now=NOW)
-            self.assertIsNone(continuation.hold(path, now=NOW))
-            for stage in continuation.STAGES:
-                if stage == "idle":
-                    continue
-                continuation.write_state(path, stage_record(stage), now=NOW)
-                self.assertEqual(continuation.hold(path, now=NOW), "continuation_" + stage, stage)
+        self.store.seed(stage_record("idle"))
+        self.assertIsNone(self.store.hold(NOW))
+        for stage in continuation.ACTIVE_STAGES:
+            with self.subTest(stage=stage):
+                self.store.seed(stage_record(stage))
+                self.assertEqual(self.store.hold(NOW), "continuation_" + stage, stage)
 
     def test_an_invalid_or_unreadable_document_holds(self):
-        with tempfile.TemporaryDirectory() as directory:
-            path = Path(directory) / "continuation.json"
-            path.write_bytes(b"{")
-            self.assertEqual(continuation.hold(path, now=NOW), "continuation_invalid")
-            path.write_bytes(json.dumps(dict(document(), stage="idle", target=None, previous=None, previous_issue=None,
-                                             attempt=0, extra=1)).encode())
-            self.assertEqual(continuation.hold(path, now=NOW), "continuation_invalid")
-            path.unlink()
-            path.mkdir()
-            self.assertEqual(continuation.hold(path, now=NOW), "continuation_unreadable")
-            # A stand without the coordinator has no document at all: nothing holds there.
-            self.assertIsNone(continuation.hold(Path(directory) / "missing" / "continuation.json", now=NOW))
+        self.store.seed_raw(1, "done", TIP, OLD, 1331, None, 1, NOW, None)
+        self.assertEqual(self.store.hold(NOW), "continuation_invalid")
+        self.assertEqual(self.store.hold(NOW, kind="publication"), "continuation_invalid")
+        self.store.refuse = True
+        self.assertEqual(self.store.hold(NOW), "continuation_unreadable")
 
     def test_the_publication_is_held_only_outside_qualify_and_quiesce(self):
-        # Two kinds of hold: the intake waits for idle; a finished result may still leave the stand
-        # while its base is qualified or the stand waits for its work, never from intake_off on.
-        self.assertEqual(continuation.PUBLICATION_OPEN_STAGES, frozenset({"idle", "qualify", "quiesce"}))
-        with tempfile.TemporaryDirectory() as directory:
-            path = Path(directory) / "continuation.json"
-            for stage in continuation.STAGES:
-                with self.subTest(stage=stage):
-                    continuation.write_state(path, stage_record(stage), now=NOW)
-                    intake = continuation.hold(path, now=NOW)
-                    publication = continuation.hold(path, now=NOW, kind="publication")
-                    if stage == "idle":
-                        self.assertIsNone(intake)
-                        self.assertIsNone(publication)
-                    else:
-                        self.assertEqual(intake, "continuation_" + stage)
-                        expected = None if stage in continuation.PUBLICATION_OPEN_STAGES else "continuation_" + stage
-                        self.assertEqual(publication, expected)
-            # An unknown kind is the strict one, and a damaged document holds every kind.
-            continuation.write_state(path, stage_record("quiesce"), now=NOW)
-            self.assertEqual(continuation.hold(path, now=NOW, kind="something"), "continuation_quiesce")
-            path.write_bytes(b"{")
-            self.assertEqual(continuation.hold(path, now=NOW, kind="publication"), "continuation_invalid")
-            self.assertEqual(continuation.hold(path, now=NOW, kind="intake"), "continuation_invalid")
+        self.assertEqual(continuation.PUBLICATION_OPEN_STAGES, {"idle", "qualify", "quiesce"})
+        for stage in continuation.STAGES:
+            with self.subTest(stage=stage):
+                self.store.seed(stage_record(stage))
+                intake = None if stage == "idle" else "continuation_" + stage
+                publication = None if stage in continuation.PUBLICATION_OPEN_STAGES else "continuation_" + stage
+                self.assertEqual(self.store.hold(NOW, kind="intake"), intake)
+                self.assertEqual(self.store.hold(NOW, kind="publication"), publication)
+        self.store.seed(stage_record("quiesce"))
+        self.assertEqual(self.store.hold(NOW, kind="something"), "continuation_quiesce")
 
 
-class WriteTests(unittest.TestCase):
-    def test_the_document_is_replaced_atomically_and_reads_back(self):
-        with tempfile.TemporaryDirectory() as directory:
-            path = Path(directory) / "continuation.json"
-            continuation.write_state(path, document(), now=NOW)
-            info = path.lstat()
-            self.assertTrue(stat.S_ISREG(info.st_mode) and stat.S_IMODE(info.st_mode) == 0o644 and info.st_nlink == 1)
-            continuation.write_state(path, document(stage="release", attempt=2, reason=None), now=NOW + 1)
-            self.assertEqual(continuation.read_state(path, now=NOW + 2)["stage"], "release")
-            self.assertEqual(sorted(item.name for item in Path(directory).iterdir()), ["continuation.json"])
+class WriteTests(StoreCase):
+    def test_a_stale_or_duplicate_writer_is_refused_and_writes_nothing(self):
+        first = continuation.write(stage_record("qualify"), Result("idle", None, "ok", "base_moved"), expected_seq=0,
+                                   now=NOW, connect=self.connect)
+        for other in (0, first + 7):
+            with self.subTest(expected=other):
+                with self.assertRaisesRegex(continuation.StoreError, "cycle_seq_mismatch"):
+                    continuation.write(stage_record("release"), Result("qualify", None, "ok", "qualified"),
+                                       expected_seq=other, now=NOW, connect=self.connect)
+        self.assertEqual(len(self.store.events), 1)
+        self.assertEqual(self.store.read(NOW)["stage"], "qualify")
 
-    def test_a_wrong_document_is_not_written(self):
-        with tempfile.TemporaryDirectory() as directory:
-            path = Path(directory) / "continuation.json"
-            for record in (document(attempt=9), document(stage="idle"), dict(document(), extra=1)):
-                with self.subTest(record=record.get("attempt"), stage=record["stage"]):
-                    with self.assertRaises(continuation.ContractError):
-                        continuation.write_state(path, record, now=NOW)
-            self.assertEqual(list(Path(directory).iterdir()), [])
-            with self.assertRaises(continuation.ContractError):
-                continuation.read_state(path, now=NOW)
+    def test_a_wrong_document_or_event_field_is_not_written(self):
+        good = ("idle", None, "ok", "base_moved")
+        with self.assertRaises(continuation.ContractError):
+            continuation.write(dict(stage_record("qualify"), attempt=9), Result(*good), expected_seq=0, now=NOW,
+                               connect=self.connect)
+        for bad in (("idle", None, "ok", "not a reason"), ("idle", "Do That", "ok", "base_moved")):
+            with self.subTest(event=bad), self.assertRaises(continuation.ContractError):
+                continuation.write(stage_record("qualify"), Result(*bad), expected_seq=0, now=NOW, connect=self.connect)
+        for extra in ({"run_id": 0}, {"evidence_ref": "line\nbreak"}, {"duration": -1}):
+            with self.subTest(extra=extra), self.assertRaises(continuation.ContractError):
+                continuation.write(stage_record("qualify"), Result(*good), expected_seq=0, now=NOW,
+                                   connect=self.connect, **extra)
+        self.assertEqual(self.store.events, [])
+
+    def test_the_event_carries_the_task_the_run_the_exact_sha_and_the_evidence_reference(self):
+        seq = continuation.write(stage_record("qualify"), Result("idle", None, "ok", "base_moved"), expected_seq=0,
+                                 now=NOW, run_id=4935, evidence_ref="github.com/Dimkox/Getzilla/actions/runs/4935/attempts/1",
+                                 connect=self.connect)
+        continuation.write(document(stage="resume", reason="restarted"), Result("restart", None, "ok", "restarted"),
+                           expected_seq=seq, now=NOW + 40, evidence_ref="Factory packet v2 " + TIP + " c" * 32,
+                           connect=self.connect)
+        continuation.write(document(stage="resume", reason="restarted"),
+                           Result("resume", "resume", "ok", "resumed"), expected_seq=seq + 1, now=NOW + 50,
+                           duration=55, connect=self.connect)
+        first, second, third = reversed(continuation.events(3, connect=self.connect))
+        self.assertEqual(first, dict(seq=seq, ts=NOW, task_id="cycle-" + str(NOW - 5) + "-" + TIP[:8], run_id=4935,
+                                     stage="qualify", status="PASS", exact_sha=TIP, previous_sha=OLD, issue=None,
+                                     attempt=1, evidence_ref="github.com/Dimkox/Getzilla/actions/runs/4935/attempts/1",
+                                     reason_code="base_moved", action=None, duration=None))
+        self.assertEqual((second["status"], second["reason_code"], second["exact_sha"], second["evidence_ref"]),
+                         ("PASS", "restarted", TIP, "Factory packet v2 " + TIP + " c" * 32))
+        self.assertEqual((third["status"], third["reason_code"], third["action"], third["duration"], third["seq"]),
+                         ("PASS", "resumed", "resume", 55, seq + 2))
+
+    def test_the_events_are_newest_first_and_bounded(self):
+        for stage in ("qualify", "quiesce", "intake_off"):
+            continuation.write(stage_record(stage), Result("idle", None, "ok", "moved"), expected_seq=self.store.seq,
+                               now=NOW, connect=self.connect)
+        self.assertEqual([event["stage"] for event in continuation.events(2, connect=self.connect)],
+                         ["intake_off", "quiesce"])
+        with self.assertRaises(continuation.ContractError):
+            continuation.events(0, connect=self.connect)
 
 
-class JournalTests(unittest.TestCase):
-    def test_the_journal_appends_one_line_per_record_and_reads_back(self):
-        with tempfile.TemporaryDirectory() as directory:
-            path = Path(directory) / "journal.jsonl"
-            first = dict(at=NOW, stage="qualify", target=TIP, previous=OLD, issue=None, result="done", seconds=3)
-            second = dict(at=NOW + 9, stage="quiesce", target=TIP, previous=OLD, issue=1148, result="done", seconds=1)
-            continuation.append_journal(path, first)
-            continuation.append_journal(path, second)
-            self.assertEqual(continuation.read_journal(path), [first, second])
-            self.assertEqual(stat.S_IMODE(path.lstat().st_mode), 0o644)
-            self.assertEqual(path.read_bytes().count(b"\n"), 2)
+class StatusTests(unittest.TestCase):
+    def test_pass_retry_fail_and_blocked_have_one_meaning_each(self):
+        cases = (("ok", "qualified", "PASS"), ("wait", "ci_running", "RETRY"), ("hold", "hold", "RETRY"),
+                 ("nothing", "up_to_date", "RETRY"))
+        for outcome, reason, status in cases:
+            with self.subTest(outcome=outcome, reason=reason):
+                self.assertEqual(continuation.status_of(outcome, reason), status)
+        for reason in sorted(continuation.FAIL_REASONS):
+            with self.subTest(reason=reason):
+                self.assertEqual(continuation.status_of("blocked", reason), "FAIL")
+        for reason in ("rollback_failed", "intake_off_failed", "ci_rerun_refused", "security_rerun_failed",
+                       "step_failed", "store_unavailable", "never_heard_of"):
+            with self.subTest(reason=reason):
+                self.assertEqual(continuation.status_of("blocked", reason), "BLOCKED")
 
-    def test_the_journal_refuses_lines_that_are_not_short_objects(self):
-        with tempfile.TemporaryDirectory() as directory:
-            path = Path(directory) / "journal.jsonl"
-            for record in ([1], {"at": "x" * 5000}, "text"):
-                with self.subTest(record=str(record)[:20]):
-                    with self.assertRaises(continuation.ContractError):
-                        continuation.append_journal(path, record)
-            self.assertFalse(path.exists())
-            path.write_bytes(b'{"at": 1}\nnot json\n')
-            with self.assertRaises(continuation.ContractError):
-                continuation.read_journal(path)
-
-    def test_a_short_write_of_one_record_is_completed(self):
-        # A write can be shorter than the line (a full disk, a signal): the rest follows at once, so
-        # the journal never keeps a cut line that read_journal would refuse for good.
-        with tempfile.TemporaryDirectory() as directory:
-            path = Path(directory) / "journal.jsonl"
-            record = dict(at=NOW, stage="qualify", target=TIP, previous=OLD, issue=None, result="done", seconds=3)
-            real_write = os.write
-            with mock.patch.object(continuation.os, "write", lambda descriptor, data: real_write(descriptor, data[:7])):
-                continuation.append_journal(path, record)
-            self.assertEqual(continuation.read_journal(path), [record])
+    def test_the_task_id_names_the_transition_by_its_start_and_target(self):
+        self.assertEqual(continuation.task_id(document()), "cycle-" + str(NOW - 5) + "-" + TIP[:8])
+        self.assertEqual(continuation.task_id(stage_record("idle")), "cycle-" + str(NOW - 5) + "-none")
 
 
 if __name__ == "__main__":

@@ -271,12 +271,18 @@ every identity check in three observations five seconds apart without one automa
 restart; the proof holds for the same process for two minutes, and `--check` waits up to
 two minutes for a worker that starts. An older worker is admitted at once, as before.
 
-One document, `/var/lib/getzilla-factory-continuation/continuation.json`, holds the intake
-and the publication while the continuation coordinator moves the stand to a merged base
-commit; see `factory/runtime/gz_continue.md`. A stage other than `idle` makes the intake,
-the selector and the publisher refuse without any network read; an absent document is
-`idle`. The publisher marks a finished mission folder as retired in its journal and does
-not read GitHub for it again.
+One row of the Factory database (`factory.cycle_state`, migration 037) holds the intake and
+the publication while the continuation coordinator moves the stand to a merged base commit,
+and one table (`factory.cycle_events`) keeps every step as a structured event — task, run,
+stage, status (`PASS`, `RETRY`, `FAIL`, `BLOCKED`), exact SHA, time, evidence reference and
+reason code; see `factory/runtime/gz_continue.md`. A stage other than `idle` makes the intake
+refuse without any network read; the selector and the publisher refuse from `intake_off` on,
+so a finished result still leaves the stand while its base is qualified or the stand waits for
+its work (the export unit has no network: its gate is the selector it requires). An absent row
+is `idle`; a row that cannot be read holds everything. The readers use the runtime role of the
+database (`FACTORY_DATABASE_URL`; the operator's units read it from
+`~/.config/getzilla/factory-runtime.env`). The publisher marks a finished mission folder as
+retired in its journal and does not read GitHub for it again.
 
 ## Local API and CLI
 

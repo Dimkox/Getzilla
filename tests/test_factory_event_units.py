@@ -8,6 +8,7 @@ import unittest
 from contextlib import nullcontext
 from unittest.mock import Mock, patch
 
+from factory.tests.cycle_memory import MemoryStore
 from getzilla_factory import continuation
 from scripts import getzilla_factory_intake as runner, getzilla_factory_publish as export, gz_publish as publish
 
@@ -54,23 +55,36 @@ class EventUnitTests(unittest.TestCase):
 
 class ContinuationHoldTests(unittest.TestCase):
     def setUp(self):
+        # The continuation store is the in-memory answer to the contract statements.
+        self.store = MemoryStore()
         directory = tempfile.TemporaryDirectory()
         self.addCleanup(directory.cleanup)
         self.document = Path(directory.name) / "continuation.json"
-        patcher = patch.object(continuation, "STATE_PATH", self.document)
+        patcher = patch.object(continuation, "connection_factory", self.store.connect)
         patcher.start()
         self.addCleanup(patcher.stop)
 
     def hold(self, stage):
-        continuation.write_state(self.document, dict(
+        self.store.seed(dict(
             schema_version=1, stage=stage, target="e" * 40, previous="a" * 40, previous_issue=7, issue=None,
-            attempt=1, since=0, reason="release_failed" if stage == "blocked" else None), now=int(time.time()))
+            attempt=1, since=0, reason="release_failed" if stage == "blocked" else None))
 
-    def test_the_selector_and_the_exporter_refuse_while_the_continuation_holds(self):
+    def test_the_selector_refuses_while_the_continuation_holds_and_the_export_is_gated_by_it(self):
         self.hold("release")
         with patch.object(runner, "lab_transaction", side_effect=AssertionError("database read during a hold")):
             self.assertEqual(export.main(["select"]), 1)
-            self.assertEqual(export.main(["export"]), 1)
+        # The export unit has no network and no database: it never reads the store; its gate is
+        # the selector it requires, which refuses first and whose failure stops the export.
+        self.assertIn("Requires=getzilla-factory-publish-select.service\n", read("getzilla-factory-publish-export.service"))
+        self.assertIn("PrivateNetwork=true\n", read("getzilla-factory-publish-export.service"))
+
+        class Reached(Exception):
+            pass
+
+        with (patch.object(continuation, "hold", side_effect=AssertionError("store read in the export")),
+              patch.object(export, "paths_for", side_effect=Reached)):
+            with self.assertRaises(Reached):
+                export.main(["export"])
 
     def test_the_publisher_refuses_before_any_remote_read(self):
         self.hold("restart")
@@ -80,7 +94,7 @@ class ContinuationHoldTests(unittest.TestCase):
         operator.assert_not_called()
 
     def test_without_a_document_everything_runs_as_before(self):
-        self.assertFalse(self.document.exists())
+        self.assertIsNone(self.store.read(int(time.time())))
         with (patch.object(export.packet_scope, "read_admissions", return_value=()),
               patch.object(export, "READY", self.document.with_name("ready.json")),
               patch.object(runner, "lab_transaction", return_value=nullcontext(Mock()))):
@@ -104,7 +118,7 @@ class ContinuationHoldTests(unittest.TestCase):
                 remote.assert_called_once()
                 # The intake holds in every stage other than idle
                 # (factory/tests/test_intake_stability.py runs the scheduled scan against this stage).
-                self.assertEqual(continuation.hold(continuation.STATE_PATH), "continuation_" + stage)
+                self.assertEqual(self.store.hold(int(time.time())), "continuation_" + stage)
 
     def test_publication_is_held_from_intake_off_on(self):
         for stage in HELD_FOR_PUBLICATION:

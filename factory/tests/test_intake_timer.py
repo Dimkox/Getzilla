@@ -9,12 +9,18 @@ import tempfile
 import unittest
 from unittest.mock import Mock, patch
 
+from factory.tests.cycle_memory import MemoryStore
+from getzilla_factory import continuation
 from scripts import getzilla_factory_intake as runner
 
 
 @unittest.skipUnless(sys.platform == "linux", "the system timer uses Linux")
 class IntakeTimerTests(unittest.TestCase):
     def setUp(self):
+        # The intake reads its hold from the continuation store.
+        patcher = patch.object(continuation, "connection_factory", MemoryStore().connect)
+        patcher.start()
+        self.addCleanup(patcher.stop)
         temporary = tempfile.TemporaryDirectory()
         self.addCleanup(temporary.cleanup)
         self.root = Path(temporary.name).resolve()

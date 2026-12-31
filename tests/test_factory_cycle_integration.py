@@ -17,7 +17,7 @@ from unittest.mock import Mock, patch
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "factory" / "src"))
 
-from getzilla_factory import continuation, packet_scope
+from getzilla_factory import packet_scope
 from scripts import getzilla_factory_intake as runner, getzilla_factory_publish as export, gz_publish as publish
 from scripts import gz_continue as coordinator
 
@@ -37,11 +37,7 @@ def rest_item(number, body):
 
 
 class CycleTests(StepCase):
-    def setUp(self):
-        super().setUp()
-        patcher = patch.object(continuation, "STATE_PATH", self.paths.state)
-        patcher.start()
-        self.addCleanup(patcher.stop)
+    # StepCase already replaces the connection factory of the contract by an in-memory store.
 
     def publishable(self):
         """export select and the publisher with their I/O faked: (export exit, publisher exit, publisher calls)."""
@@ -55,12 +51,12 @@ class CycleTests(StepCase):
 
     @property
     def document(self):
-        return self.paths.state
+        return self.root / "continuation.json"
 
     def assert_cycle(self, *, intake, publication):
         """The intake hold and the publication hold of the real document, and the consumers' answer."""
-        self.assertEqual(continuation.hold(self.paths.state), intake)
-        self.assertEqual(continuation.hold(self.paths.state, kind="publication"), publication)
+        self.assertEqual(self.memory.hold(self.now), intake)
+        self.assertEqual(self.memory.hold(self.now, kind="publication"), publication)
         if publication is None:
             self.assertEqual(self.publishable(), (0, 0, 1))
         else:
@@ -133,9 +129,11 @@ class CycleTests(StepCase):
         self.commands.answer(["gh", "issue", "view", str(NEXT), "-R", REPO],
                              stdout=json.dumps({"updatedAt": "2026-12-30T12:00:00Z"}))
         events = ["gh", "api", f"repos/{REPO}/issues/{NEXT}/events?per_page=100"]
-        self.commands.answer(events, stdout=json.dumps([{"event": "labeled", "created_at": "2026-12-30T11:00:00Z"}]),
+        self.commands.answer(events, stdout=json.dumps([{"event": "labeled", "created_at": "2026-12-30T11:00:00Z",
+                                                           "label": {"name": "factory"}}]),
                              once=True)
-        self.commands.answer(events, stdout=json.dumps([{"event": "labeled", "created_at": "2026-12-30T12:00:00Z"}]))
+        self.commands.answer(events, stdout=json.dumps([{"event": "labeled", "created_at": "2026-12-30T12:00:00Z",
+                                                           "label": {"name": "factory"}}]))
         result = self.step()
         self.assertEqual((result.stage, result.result, result.reason), ("restart", "ok", "rebound"))
         self.assertEqual(self.sleeps, [3, 3])
@@ -150,13 +148,13 @@ class CycleTests(StepCase):
         self.assertEqual([call[12] for call in self.deploy_calls("restart")], ["restart"])
         self.assert_cycle(intake="continuation_resume", publication="continuation_resume")
         seen = []
-        self.commands.on(INTAKE_START, lambda argv: seen.append(continuation.hold(self.paths.state)))
+        self.commands.on(INTAKE_START, lambda argv: seen.append(self.memory.hold(self.now)))
         result = self.step()
         self.assertEqual((result.stage, result.result, result.reason), ("idle", "ok", "resumed"))
         self.assertEqual(seen, [None])
         self.assert_cycle(intake=None, publication=None)
         self.assertEqual(self.commands.count(INTAKE_START), 1)
-        receipt = self.journal()[-1]
+        receipt = self.journal()[-2]
         self.assertEqual((receipt["action"], receipt["issue"], receipt["duration"]), ("resume", NEXT, self.now - NOW))
         # The intake guard admits the worker the coordinator verified: young, but the same process
         # three observations five seconds apart without one automatic restart.

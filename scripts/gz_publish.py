@@ -763,7 +763,7 @@ def main():
         return 1
     try:
         from getzilla_factory import continuation
-        hold = continuation.hold(continuation.STATE_PATH, kind="publication")
+        hold = continuation.hold(kind="publication")
         if hold is not None:
             # A release transition holds the publication from intake_off on; the coordinator starts
             # one publication itself at quiesce, and the path unit or the timer starts the next attempt.

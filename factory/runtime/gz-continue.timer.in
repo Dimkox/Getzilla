@@ -1,10 +1,10 @@
 [Unit]
-Description=Run the Getzilla Factory continuation coordinator every 20 seconds
+Description=Recovery of the Getzilla Factory continuation coordinator: starts the service again five minutes after it stopped
 
 [Timer]
 OnActiveSec=30s
-OnUnitInactiveSec=20s
-AccuracySec=5s
+OnUnitInactiveSec=5min
+AccuracySec=15s
 Unit=gz-continue.service
 
 [Install]

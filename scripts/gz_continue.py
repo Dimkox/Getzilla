@@ -2,8 +2,12 @@
 """Factory continuation coordinator: the dev stand moves from a merged base commit to the next
 Factory intake without an operator (GZDEV-425, GZDEV-426).
 
-The user timer gz-continue.timer starts ``gz_continue.py step`` every 20 seconds. Each run
-performs at most one stage transition of the state document (getzilla_factory.continuation):
+``gz_continue.py run`` is the service: one step, then a wait for exactly the event its result
+waits for (a completed CI run, an empty task inventory, a moved base tip, a new labelled issue),
+then the next step. ``step`` is one step by hand. The user timer gz-continue.timer is the
+recovery only: it starts the service five minutes after it stopped. Every step performs at most
+one stage transition of the state kept in PostgreSQL (getzilla_factory.continuation): the row
+factory.cycle_state and one structured event per step in factory.cycle_events.
 
   idle       watch for work. The hold file (~/.local/state/gz-continue/HOLD) stops everything
              here. A base tip different from the installed release starts transition A
@@ -47,11 +51,12 @@ performs at most one stage transition of the state document (getzilla_factory.co
 decide(document, facts, now) is pure: the stored document (or None) plus the facts observed by
 run_step map to one Transition. run_step is the only I/O: it gathers facts through the injected
 ``commands`` callable (an argv list in, a (returncode, stdout) pair out; the one exception is
-``git archive``, which is sent to a file so the tar stays binary), performs the action, writes
-the document with write_state and appends exactly one journal line per step that writes one.
-Reason codes are fixed lowercase words; a failed command is recorded with its return code only,
-never with stderr or output text. The coordinator never interrupts an active task, never runs a
-stage twice inside one step and never touches anything outside the documented commands.
+``git archive``, which is sent to a file so the tar stays binary), performs the action and
+records the step in the store through the injected ``connect`` (a psycopg connection factory; the
+default reads FACTORY_DATABASE_URL). A step that changes nothing records nothing. Reason codes
+are fixed lowercase words; a failed command is recorded with its return code only, never with
+stderr or output text. The coordinator never interrupts an active task, never runs a stage twice
+inside one step and never touches anything outside the documented commands.
 """
 
 from __future__ import annotations
@@ -102,7 +107,7 @@ COMMAND_TIMEOUT = 900
 RESTART_BOUND = 60
 RESTART_POLL = 5
 RERUN_POLL = 5
-RERUN_WAIT = 60
+RERUN_WAIT = 180
 LABEL_CYCLE_SLEEP = 3
 LABEL_CYCLES = 6
 JOURNAL_TAIL = 40
@@ -130,6 +135,7 @@ CYCLE_UNITS = (
     ("system", "getzilla-factory-intake.path"),
     ("user", "gz-publish.timer"),
     ("user", "gz-publish.path"),
+    ("user", "gz-automerge.timer"),
 )
 deployed_units = (
     "getzilla-factory-publish-export.timer",
@@ -161,8 +167,6 @@ def command(argv, cwd=None, stdout_file=None):
 
 @dataclass(frozen=True)
 class Paths:
-    state: Path
-    journal: Path
     hold: Path
     toolkit_root: Path
     bootstrap_source: Path
@@ -214,6 +218,34 @@ class Result:
     action: str | None
     result: str
     reason: str
+    run_id: int | None = None
+
+
+class Store:
+    """The continuation store of one step: its connection and the sequence this step read.
+
+    finish() records the step as one event unless it changes nothing (a step that decides again
+    what is already stored, or a nothing-step). A writer on a sequence that moved is refused by
+    the database: a duplicate or a stale step writes nothing.
+    """
+
+    def __init__(self, connect=None, seq=0):
+        self.connect = connect
+        self.seq = seq
+
+    def finish(self, stored, document, result, now, **event):
+        if document is None or document == stored:
+            return result
+        self.seq = continuation.write(document, result, expected_seq=self.seq, now=now,
+                                      connect=self.connect, **event)
+        return result
+
+
+def _run_ref(run):
+    """The reference of a CI run attempt: the evidence of every qualify step."""
+    if not run:
+        return None
+    return f"github.com/{REPOSITORY}/actions/runs/{run['id']}/attempts/{run['attempt']}"
 
 
 def _document(stage, *, target, previous, previous_issue, issue, attempt, since, reason):
@@ -339,10 +371,16 @@ def _decide_qualify(document, facts, now):
     if evidence.get("head") != tip:
         return _wait(document, "evidence_stale")
     if evidence.get("selected_ref") != tip:
-        rerun_seen = rerunning or (run.get("attempt") or 1) > 1
-        if rerun_seen or facts.checker_pin == tip:
-            return _wait(document, "security_rerunning")
+        # The pin is read when the job starts; a base push run is created before its merge commit
+        # can be pinned, so its evidence names the checker of the last pull request head. One
+        # security rerun gets the pin of the tip; a rerun that is over and still names another
+        # checker refuses the tip (to ask again would rerun the job without end).
+        done = rerunning or (facts.checker_pin == tip and (run.get("attempt") or 1) > 1)
+        if done:
+            return Transition("blocked", None, _blocked_document(document, "security_failed"),
+                              "security_failed", "blocked")
         if facts.runs_in_flight > 0:
+            # One pin at a time: a queued job of another run would read the pin of this tip.
             return _wait(document, "pin_busy")
         rerun = _document("qualify", target=tip, previous=document["previous"],
                           previous_issue=document["previous_issue"], issue=None, attempt=document["attempt"],
@@ -454,7 +492,8 @@ def _selector(paths):
     """The packet selector: base, base_ref and issue of /etc/systemd/system/getzilla-packet.conf."""
     result = {"base": None, "base_ref": None, "issue": None}
     try:
-        raw = paths.selector.read_bytes()
+        with paths.selector.open("rb") as stream:
+            raw = stream.read(4097)
     except OSError:
         return result
     if len(raw) > 4096:
@@ -711,6 +750,10 @@ def _quiesce_commands():
     return [
         (SYSTEMCTL + ("disable", "--now", "getzilla-factory-publish-export.timer"), ()),
         (USERCTL + ("disable", "--now", "gz-publish.timer"), ()),
+        # The automerge merges a reviewed pull request into the base; while the stand moves to a
+        # release nothing may move the base under it (a missing automerge unit is tolerated).
+        (USERCTL + ("disable", "--now", "gz-automerge.timer"), (5,)),
+        (USERCTL + ("stop", "gz-automerge.service"), (5,)),
         (SYSTEMCTL + ("disable", "--now", "getzilla-factory-publish-export.path"), (5,)),
         (SYSTEMCTL + ("disable", "--now", "getzilla-factory-intake.path"), (5,)),
         (USERCTL + ("disable", "--now", "gz-publish.path"), (5,)),
@@ -733,6 +776,7 @@ def _resume_commands():
         (SYSTEMCTL + ("enable", "--now", "getzilla-factory-publish-export.path"), (5,)),
         (SYSTEMCTL + ("enable", "--now", "getzilla-factory-intake.path"), (5,)),
         (USERCTL + ("enable", "--now", "gz-publish.path"), (5,)),
+        (USERCTL + ("enable", "--now", "gz-automerge.timer"), (5,)),
     ]
 
 
@@ -756,8 +800,22 @@ def _perform_resume(commands):
     return True
 
 
-def _rerun_security(commands, run_id, tip):
-    """Set the checker pin to the tip, read it back and rerun the security-expanded job."""
+def _run_left(commands, run_id, sleep):
+    """True when the run left the completed state within RERUN_WAIT after a rerun was asked for."""
+    for _ in range(RERUN_WAIT // RERUN_POLL):
+        code, out = _run(commands, ["gh", "run", "view", str(run_id), "-R", REPOSITORY, "--json", "status,attempt"])
+        try:
+            view = json.loads(out) if code == 0 else None
+        except ValueError:
+            view = None
+        if isinstance(view, dict) and view.get("status") != "completed":
+            return True
+        sleep(RERUN_POLL)
+    return False
+
+
+def _rerun_security(commands, run_id, tip, sleep):
+    """Set the checker pin to the tip, read it back, rerun the security-expanded job and see it start."""
     if _run(commands, ["gh", "variable", "set", CHECKER_VARIABLE, "-R", REPOSITORY, "--body", tip])[0] != 0:
         return False
     code, out = _run(commands, ["gh", "variable", "get", CHECKER_VARIABLE, "-R", REPOSITORY])
@@ -770,15 +828,16 @@ def _rerun_security(commands, run_id, tip):
     jobs = [line.strip() for line in out.splitlines() if line.strip().isdigit()]
     if not jobs:
         return False
-    return _run(commands, ["gh", "api", "-X", "POST",
+    return (_run(commands, ["gh", "api", "-X", "POST",
                            f"repos/{REPOSITORY}/actions/jobs/{jobs[-1]}/rerun"])[0] == 0
+            and _run_left(commands, run_id, sleep))
 
 
 def _rerun_ci(commands, run_id, seen, sleep):
-    """Rerun the failed jobs of the push run; False when GitHub did not take the command.
+    """Rerun the failed jobs of the push run; False when GitHub did not take or start the command.
 
-    After the command the run is polled for the bound so that a lagging GitHub does not look
-    like a refusal; the next step judges a rerun that never started.
+    After the command the run is polled for the bound: a rerun that starts changes the status or
+    the attempt number; one that does not is a command GitHub refused.
     """
     if _run(commands, ["gh", "run", "rerun", str(run_id), "-R", REPOSITORY, "--failed"])[0] != 0:
         return False
@@ -790,9 +849,9 @@ def _rerun_ci(commands, run_id, seen, sleep):
             view = None
         if isinstance(view, dict) and (view.get("status") != "completed"
                                        or (isinstance(view.get("attempt"), int) and view["attempt"] > seen)):
-            break
+            return True
         sleep(RERUN_POLL)
-    return True
+    return False
 
 
 def _release_action(sha, commands, paths):
@@ -826,19 +885,34 @@ def _latest_label_event(commands, issue):
     if not isinstance(events, list):
         return None
     for item in reversed(events):
-        if isinstance(item, dict) and item.get("event") == "labeled":
+        # The intake reads the latest labeled event of the factory label by the owner; another
+        # label added later says nothing about the freshness of this one.
+        label = item.get("label") if isinstance(item, dict) else None
+        if isinstance(label, dict) and label.get("name", "").lower() == "factory" and item.get("event") == "labeled":
             return _timestamp(item.get("created_at"))
     return None
 
 
-def _label_cycle(commands, issue, clock, sleep):
-    """Cycle the factory label until its label event is not older than the issue, at most 6 cycles."""
+def _issue_updated(commands, issue):
     code, out = _run(commands, ["gh", "issue", "view", str(issue), "-R", REPOSITORY, "--json", "updatedAt"])
-    updated = _timestamp(json.loads(out).get("updatedAt")) if code == 0 else None
-    if updated is None:
-        return False
+    try:
+        value = json.loads(out).get("updatedAt") if code == 0 else None
+    except ValueError:
+        value = None
+    return _timestamp(value)
+
+
+def _label_cycle(commands, issue, clock, sleep):
+    """Cycle the factory label until its label event is not older than the issue, at most 6 cycles.
+
+    The update time is read again after every cycle: the cycle itself moves it, and the intake
+    compares the label event with the update time it reads at its own run.
+    """
     latest = _latest_label_event(commands, issue)
     for _ in range(LABEL_CYCLES):
+        updated = _issue_updated(commands, issue)
+        if updated is None:
+            return False
         if latest is not None and latest >= updated:
             return True
         if _run(commands, ["gh", "issue", "edit", str(issue), "-R", REPOSITORY, "--remove-label",
@@ -850,7 +924,8 @@ def _label_cycle(commands, issue, clock, sleep):
             return False
         sleep(LABEL_CYCLE_SLEEP)
         latest = _latest_label_event(commands, issue)
-    return latest is not None and latest >= updated
+    updated = _issue_updated(commands, issue)
+    return updated is not None and latest is not None and latest >= updated
 
 
 def _rebind_action(document, issue, commands, paths, clock, sleep):
@@ -894,21 +969,12 @@ def _perform_rollback(document, commands, paths, clock, sleep):
     return _perform_resume(commands)
 
 
-def _finish(paths, document, result, now):
-    """Write the document, append the one journal line of this step and return the result."""
-    continuation.write_state(paths.state, document, now=now)
-    continuation.append_journal(paths.journal, {"ts": now, "stage": document["stage"], "action": result.action,
-                                                "result": result.result, "reason": result.reason,
-                                                "target": document["target"], "attempt": document["attempt"]})
-    return result
-
-
-def _fail_stage(document, reason, commands, paths, clock, sleep, now, action):
+def _fail_stage(document, reason, commands, paths, clock, sleep, now, action, store, **event):
     """A failed stage from release on: roll back to the previous release and issue, then block."""
     if not _perform_rollback(document, commands, paths, clock, sleep):
         reason = "rollback_failed"
     blocked = _blocked_document(document, reason)
-    return _finish(paths, blocked, Result("blocked", action, "blocked", reason), now)
+    return store.finish(document, blocked, Result("blocked", action, "blocked", reason), now, **event)
 
 
 def _idle_facts(commands, paths):
@@ -918,15 +984,18 @@ def _idle_facts(commands, paths):
                  next_issue=_next_issue(commands), disabled_units=_cycle_units_disabled(commands))
 
 
-def _step_idle(document, commands, paths, now, clock, sleep):
+def _step_idle(document, commands, paths, now, clock, sleep, store):
     transition = decide(document, _idle_facts(commands, paths), now)
     if transition.document is None:
         return Result(transition.stage, None, transition.result, transition.reason)
     if transition.action == "repair":
-        result = "ok" if _perform_resume(commands) else "wait"
-        return _finish(paths, transition.document, Result("idle", "repair", result, transition.reason), now)
-    return _finish(paths, transition.document,
-                   Result(transition.stage, None, transition.result, transition.reason), now)
+        # A repair that fails changes nothing: the stored document stays and the next step tries again.
+        if not _perform_resume(commands):
+            return Result("idle", "repair", "wait", "units_restored")
+        return store.finish(document, transition.document,
+                            Result("idle", "repair", "ok", "units_restored"), now)
+    return store.finish(document, transition.document,
+                        Result(transition.stage, None, transition.result, transition.reason), now)
 
 
 def _qualify_facts(document, commands, paths):
@@ -943,157 +1012,269 @@ def _qualify_facts(document, commands, paths):
                  security=security, checker_pin=pin, runs_in_flight=in_flight)
 
 
-def _step_qualify(document, commands, paths, now, clock, sleep):
+def _step_qualify(document, commands, paths, now, clock, sleep, store):
     facts = _qualify_facts(document, commands, paths)
     transition = decide(document, facts, now)
+    run = facts.push_run
+    event = {"run_id": run["id"] if run else None, "evidence_ref": _run_ref(run)}
+
+    def result(stage, action, outcome, reason):
+        return Result(stage, action, outcome, reason, run_id=event["run_id"])
+
     if transition.action == "rerun_security":
-        if facts.push_run is None or not _rerun_security(commands, facts.push_run["id"], document["target"]):
-            return _finish(paths, _blocked_document(document, "security_rerun_failed"),
-                           Result("blocked", "rerun_security", "blocked", "security_rerun_failed"), now)
-        return _finish(paths, transition.document,
-                       Result("qualify", "rerun_security", "wait", "security_rerunning"), now)
+        if run is not None and _rerun_security(commands, run["id"], document["target"], sleep):
+            return store.finish(document, transition.document,
+                                result("qualify", "rerun_security", "wait", "security_rerunning"), now, **event)
+        # A command GitHub did not take is tried once more on the next step, then the operator.
+        if document["reason"] == "security_rerun_retry":
+            blocked = _blocked_document(document, "security_rerun_failed")
+            return store.finish(document, blocked, result("blocked", "rerun_security", "blocked", "security_rerun_failed"),
+                                now, **event)
+        return store.finish(document, dict(document, reason="security_rerun_retry"),
+                            result("qualify", "rerun_security", "wait", "security_rerun_retry"), now, **event)
     if transition.action == "rerun_ci":
-        run = facts.push_run
         taken = _rerun_ci(commands, run["id"], run["attempt"], sleep)
-        written = transition.document if taken else dict(transition.document, reason="ci_rerun_failed")
-        return _finish(paths, written, Result("qualify", "rerun_ci", "wait", written["reason"]), now)
-    return _finish(paths, transition.document,
-                   Result(transition.stage, None, transition.result, transition.reason), now)
+        if taken:
+            return store.finish(document, transition.document,
+                                result("qualify", "rerun_ci", "wait", "ci_rerunning"), now, **event)
+        # A command GitHub did not take consumes no attempt and is tried once more on the next step.
+        if document["reason"] == "ci_rerun_retry":
+            blocked = _blocked_document(document, "ci_rerun_failed")
+            return store.finish(document, blocked, result("blocked", "rerun_ci", "blocked", "ci_rerun_failed"),
+                                now, **event)
+        return store.finish(document, dict(document, reason="ci_rerun_retry"),
+                            result("qualify", "rerun_ci", "wait", "ci_rerun_retry"), now, **event)
+    return store.finish(document, transition.document,
+                        result(transition.stage, transition.action, transition.result, transition.reason), now, **event)
 
 
-def _step_quiesce(document, commands, paths, now, clock, sleep):
+def _step_quiesce(document, commands, paths, now, clock, sleep, store):
     facts = Facts(tasks=_task_inventory(commands), pending_publications=_pending_publications(paths))
     transition = decide(document, facts, now)
     if transition.action == "publish_once":
         # The export moves a finished result into the outbox, the publisher opens its pull request.
         published = _run(commands, EXPORT_START)[0] == 0 and _run(commands, PUBLISH_START)[0] == 0
         if published:
-            return _finish(paths, transition.document,
-                           Result("quiesce", "publish_once", "ok", "publish_once"), now)
-        return _finish(paths, dict(document, reason="publish_failed"),
-                       Result("quiesce", "publish_once", "wait", "publish_failed"), now)
+            return store.finish(document, transition.document,
+                                Result("quiesce", "publish_once", "ok", "publish_once"), now)
+        return store.finish(document, dict(document, reason="publish_failed"),
+                            Result("quiesce", "publish_once", "wait", "publish_failed"), now)
     if transition.action == "quiesce":
         if not _perform_quiesce(commands):
-            return _finish(paths, dict(document, reason="quiesce_failed"),
-                           Result("quiesce", "quiesce", "wait", "quiesce_failed"), now)
-        return _finish(paths, transition.document,
-                       Result("intake_off", "quiesce", "ok", "quiesced"), now)
-    return _finish(paths, transition.document,
-                   Result("quiesce", None, transition.result, transition.reason), now)
+            return store.finish(document, dict(document, reason="quiesce_failed"),
+                                Result("quiesce", "quiesce", "wait", "quiesce_failed"), now)
+        return store.finish(document, transition.document,
+                            Result("intake_off", "quiesce", "ok", "quiesced"), now)
+    return store.finish(document, transition.document,
+                        Result("quiesce", None, transition.result, transition.reason), now)
 
 
-def _step_intake_off(document, commands, paths, now, clock, sleep):
+def _step_intake_off(document, commands, paths, now, clock, sleep, store):
     # The installed script of the previous release: the intake stages need no toolkit values.
     script = f"{RELEASE_ROOT}/releases/{document['previous']}/repository/factory/runtime/gf_deploy.sh"
     ok = _run(commands, [*NSENTER, "bash", script, "intake-off", document["previous"]])[0] == 0
     transition = decide(document, Facts(action_ok=ok), now)
     if ok:
-        return _finish(paths, transition.document,
-                       Result(transition.stage, "intake_off", "ok", transition.reason), now)
+        return store.finish(document, transition.document,
+                            Result(transition.stage, "intake_off", "ok", transition.reason), now)
     # Nothing to roll back: intake-off is the first change and the stand still runs the previous release.
-    return _finish(paths, transition.document,
-                   Result("blocked", "intake_off", "blocked", transition.reason), now)
+    return store.finish(document, transition.document,
+                        Result("blocked", "intake_off", "blocked", transition.reason), now)
 
 
-def _step_release(document, commands, paths, now, clock, sleep):
+def _step_release(document, commands, paths, now, clock, sleep, store):
     ok = _release_action(document["target"], commands, paths)
     transition = decide(document, Facts(action_ok=ok), now)
     if ok:
-        return _finish(paths, transition.document,
-                       Result("rebind", "release", "ok", "released"), now)
-    return _fail_stage(document, "release_failed", commands, paths, clock, sleep, now, "release")
+        return store.finish(document, transition.document, Result("rebind", "release", "ok", "released"), now)
+    return _fail_stage(document, "release_failed", commands, paths, clock, sleep, now, "release", store)
 
 
-def _step_rebind(document, commands, paths, now, clock, sleep):
+def _step_rebind(document, commands, paths, now, clock, sleep, store):
     transition = decide(document, Facts(next_issue=_next_issue(commands)), now)
     if transition.result == "blocked":
-        return _fail_stage(document, transition.reason, commands, paths, clock, sleep, now, "rebind")
+        return _fail_stage(document, transition.reason, commands, paths, clock, sleep, now, "rebind", store)
     if not _rebind_action(document, transition.document["issue"], commands, paths, clock, sleep):
-        return _fail_stage(document, "rebind_failed", commands, paths, clock, sleep, now, "rebind")
-    return _finish(paths, transition.document,
-                   Result("restart", "rebind", "ok", "rebound"), now)
+        return _fail_stage(document, "rebind_failed", commands, paths, clock, sleep, now, "rebind", store)
+    return store.finish(document, transition.document, Result("restart", "rebind", "ok", "rebound"), now)
 
 
-def _step_restart(document, commands, paths, now, clock, sleep):
+def _step_restart(document, commands, paths, now, clock, sleep, store):
     installed = _installed_release(commands)
     if installed is None or not _build_toolkit(commands, paths, installed) \
             or not _deploy(commands, paths, installed, "restart"):
-        return _fail_stage(document, "restart_failed", commands, paths, clock, sleep, now, "restart")
+        return _fail_stage(document, "restart_failed", commands, paths, clock, sleep, now, "restart", store)
     facts = _await_worker(document, commands, clock, sleep)
     if facts is None:
-        return _fail_stage(document, "restart_failed", commands, paths, clock, sleep, now, "restart")
+        return _fail_stage(document, "restart_failed", commands, paths, clock, sleep, now, "restart", store)
     transition = decide(document, facts, now)
-    return _finish(paths, transition.document,
-                   Result("resume", "restart", "ok", "restarted"), now)
+    # The status text of the worker is the readiness evidence of the restart.
+    return store.finish(document, transition.document, Result("resume", "restart", "ok", "restarted"), now,
+                        evidence_ref=facts.worker_text)
 
 
-def _step_resume(document, commands, paths, now, clock, sleep):
+def _step_resume(document, commands, paths, now, clock, sleep, store):
     transition = decide(document, Facts(), now)
-    continuation.write_state(paths.state, transition.document, now=now)
+    # The receipt first (the bound issue and the duration of the whole transition), then idle:
+    # the intake and the publisher refuse while the document is active, and resume starts the intake.
+    store.finish(document, dict(document, reason="resumed"),
+                 Result("resume", "resume", "ok", "resumed"), now, duration=now - document["since"])
+    store.finish(document, transition.document, Result("idle", "resume", "ok", "idle"), now)
     if not _perform_resume(commands):
         blocked = _blocked_document(document, "resume_failed")
-        return _finish(paths, blocked, Transition("blocked", "resume", blocked, "resume_failed", "blocked"),
-                       Result("blocked", "resume", "blocked", "resume_failed"), now)
-    continuation.append_journal(paths.journal, {"ts": now, "stage": "idle", "action": "resume", "result": "ok",
-                                                "reason": "resumed", "target": document["target"],
-                                                "attempt": document["attempt"], "issue": document["issue"],
-                                                "duration": now - document["since"]})
+        return store.finish(transition.document, blocked,
+                            Result("blocked", "resume", "blocked", "resume_failed"), now)
     return Result("idle", "resume", "ok", "resumed")
 
 
 _STEPS = {"idle": _step_idle, "qualify": _step_qualify, "quiesce": _step_quiesce, "intake_off": _step_intake_off,
           "release": _step_release, "rebind": _step_rebind, "restart": _step_restart, "resume": _step_resume}
 
+# The waits of the qualify stage that a CI run ends.
+_CI_WAITS = ("ci_running", "security_rerunning", "ci_rerunning")
+# Seconds between two looks at the event a waiting step waits for: the smallest intervals that
+# leave the stand and the GitHub API calm between two confirmations of one event.
+POLL = {"idle": 15, "hold": 15, "ci": 20, "tasks": 10, "publication": 5, "evidence_missing": 15, "pin_busy": 30,
+        "transient": 20, "blocked": 60}
+# Calm looks at the idle facts (one every POLL["idle"]) before the idle step runs again by itself.
+IDLE_LOOKS = 60
 
-def _load(paths, now):
-    """The stored document, None when absent, False when invalid (fail-closed, never overwritten)."""
-    if not paths.state.exists():
-        return None
+
+def _run_status(commands, run_id):
+    code, out = _run(commands, ["gh", "run", "view", str(run_id), "-R", REPOSITORY, "--json", "status"])
     try:
-        return continuation.read_state(paths.state, now=now)
-    except continuation.ContractError:
-        return False
+        return json.loads(out).get("status") if code == 0 else None
+    except ValueError:
+        return None
 
 
-def run_step(commands, paths, *, clock=time.time, sleep=time.sleep):
-    """One transition: facts through the commands, the pure decision, the action, document and journal."""
-    now = int(clock())
-    document = _load(paths, now)
-    if document is False:
-        return Result(None, None, "blocked", "continuation_invalid")
-    stage = document["stage"] if document else "idle"
-    return _STEPS[stage if stage != "blocked" else "idle"](document, commands, paths, now, clock, sleep)
+def _idle_watch(commands, seen, sleep):
+    """Wait for the base tip or the open labelled issues to move; returns the seen facts.
+
+    Nothing is decided here: the next step reads and judges the facts. This only saves the step
+    while nothing moved; after IDLE_LOOKS calm looks the step runs again on its own.
+    """
+    for _ in range(IDLE_LOOKS):
+        tip = _base_tip(commands)
+        code, out = _run(commands, ISSUE_LIST)
+        try:
+            items = json.loads(out) if code == 0 else None
+        except ValueError:
+            items = None
+        numbers = sorted(item["number"] for item in items
+                         if isinstance(item, dict) and type(item.get("number")) is int) if isinstance(items, list) else None
+        facts = (tip, numbers)
+        if facts != seen:
+            return facts
+        sleep(POLL["idle"])
+    return seen
 
 
-def _default_paths():
-    return Paths(state=continuation.STATE_PATH, journal=continuation.JOURNAL_PATH, hold=HOLD_PATH,
-                 toolkit_root=TOOLKIT_ROOT, bootstrap_source=BOOTSTRAP_SOURCE, selector=SELECTOR_PATH,
-                 outbox=OUTBOX_ROOT, publish_state=PUBLISH_STATE)
+def _await_event(result, commands, paths, seen, *, sleep):
+    """Sleep until the event this result waits for may have happened; the next step confirms it.
+
+    A step that moved the machine is followed by the next step at once. A step that waits is
+    followed by a look at exactly its event: the CI run until GitHub says it is over, the task
+    inventory until no task is active, the outbox until nothing is pending, the base tip and the
+    labelled issues until they move. What has no event of its own is looked at again after a
+    bounded interval (the recovery timer of the unit repeats the whole step on its own).
+    """
+    reason = result.reason
+    if result.result == "ok":
+        return seen
+    if reason == "hold":
+        sleep(POLL["hold"])
+        return seen
+    if result.stage == "qualify" and reason in _CI_WAITS and result.run_id:
+        while _run_status(commands, result.run_id) not in ("completed", None):
+            sleep(POLL["ci"])
+        return seen
+    if result.stage == "quiesce" and reason == "tasks_active":
+        while _active_task_count(_task_inventory(commands) or {}) > 0:
+            sleep(POLL["tasks"])
+        return seen
+    if result.stage == "quiesce" and reason == "publication_pending":
+        while _pending_publications(paths) > 0:
+            sleep(POLL["publication"])
+        return seen
+    if reason in ("base_unavailable", "release_unavailable", "up_to_date"):
+        return _idle_watch(commands, seen, sleep)
+    if reason in ("store_unavailable", "step_failed"):
+        sleep(POLL["transient"])
+    else:
+        sleep(POLL["blocked"] if result.result == "blocked" else POLL.get(reason, POLL["transient"]))
+    return seen
 
 
-def _status(paths):
-    document = _load(paths, int(time.time()))
-    if document is False:
-        print("continuation document invalid", file=sys.stderr)
-        return 1
-    print(json.dumps(document if document is not None else {"stage": "idle"}))
+def run(commands, paths, *, clock=time.time, sleep=time.sleep, connect=None, limit=None):
+    """The service loop: one step, the wait for its event, the next step; one JSON line per step."""
+    seen = None
+    while limit is None or limit > 0:
+        if limit is not None:
+            limit -= 1
+        try:
+            result = run_step(commands, paths, clock=clock, sleep=sleep, connect=connect)
+        except continuation.StoreError:
+            result = Result(None, None, "blocked", "store_unavailable")
+        except continuation.ContractError:
+            result = Result(None, None, "blocked", "continuation_invalid")
+        print(json.dumps(_line(result)), flush=True)
+        seen = _await_event(result, commands, paths, seen, sleep=sleep)
     return 0
 
 
-def _journal(paths):
+def _line(result):
+    line = {"stage": result.stage, "action": result.action, "result": result.result, "reason": result.reason}
+    if result.run_id is not None:
+        line["run_id"] = result.run_id
+    return line
+
+
+def run_step(commands, paths, *, clock=time.time, sleep=time.sleep, connect=None):
+    """One transition: facts through the commands, the pure decision, the action and its event."""
+    now = int(clock())
     try:
-        records = continuation.read_journal(paths.journal)
+        seq, document = continuation.read(now=now, connect=connect)
     except continuation.ContractError:
-        print("continuation journal invalid", file=sys.stderr)
+        return Result(None, None, "blocked", "continuation_invalid")
+    stage = document["stage"] if document else "idle"
+    store = Store(connect, seq)
+    if stage == "blocked":
+        # A stored blocked document is decided by the idle rules: it is the record of the previous attempt.
+        return _step_idle(document, commands, paths, now, clock, sleep, store)
+    return _STEPS[stage](document, commands, paths, now, clock, sleep, store)
+
+
+def _default_paths():
+    return Paths(hold=HOLD_PATH, toolkit_root=TOOLKIT_ROOT, bootstrap_source=BOOTSTRAP_SOURCE,
+                 selector=SELECTOR_PATH, outbox=OUTBOX_ROOT, publish_state=PUBLISH_STATE)
+
+
+def _status(connect=None):
+    try:
+        seq, document = continuation.read(connect=connect)
+    except continuation.ContractError:
+        print("continuation document invalid", file=sys.stderr)
         return 1
-    except OSError:
-        return 0
-    for record in records[-JOURNAL_TAIL:]:
+    except continuation.StoreError as error:
+        print("continuation store unavailable: " + str(error), file=sys.stderr)
+        return 1
+    print(json.dumps(dict(document, seq=seq) if document is not None else {"stage": "idle", "seq": seq}))
+    return 0
+
+
+def _journal(connect=None):
+    try:
+        records = continuation.events(JOURNAL_TAIL, connect=connect)
+    except continuation.StoreError as error:
+        print("continuation store unavailable: " + str(error), file=sys.stderr)
+        return 1
+    for record in reversed(records):
         print(json.dumps(record))
     return 0
 
 
-def _release_hold(paths):
+def _release_hold(paths, connect=None):
     """The operator release: remove the hold file and clear a blocked document back to idle."""
     try:
         paths.hold.unlink()
@@ -1102,34 +1283,44 @@ def _release_hold(paths):
     except OSError:
         print("hold file not removable", file=sys.stderr)
         return 1
-    now = int(time.time())
-    document = _load(paths, now)
-    if document is False:
+    try:
+        seq, document = continuation.read(connect=connect)
+        if document is not None and document["stage"] == "blocked":
+            continuation.write(_idle_document(int(time.time())), Result("idle", "release", "ok", "released_by_operator"),
+                               expected_seq=seq, now=int(time.time()), connect=connect)
+    except continuation.ContractError:
         print("continuation document invalid", file=sys.stderr)
         return 1
-    if document is not None and document["stage"] == "blocked":
-        continuation.write_state(paths.state, _idle_document(now), now=now)
-        continuation.append_journal(paths.journal, {"ts": now, "stage": "idle", "action": "release",
-                                                    "result": "ok", "reason": "released_by_operator",
-                                                    "target": None, "attempt": 0})
+    except continuation.StoreError as error:
+        print("continuation release refused: " + str(error), file=sys.stderr)
+        return 1
     return 0
 
 
-def main(argv, paths=None):
+def _report(step):
+    """Run one step by hand; nothing of a failure but its fixed code reaches the output."""
+    try:
+        result = step()
+    except continuation.StoreError:
+        result = Result(None, None, "blocked", "store_unavailable")
+    except Exception as error:  # a defect must not leave a traceback (it can carry command text) in the journal
+        print("step raised " + type(error).__name__, file=sys.stderr)
+        result = Result(None, None, "blocked", "step_failed")
+    print(json.dumps(_line(result)))
+    return 1 if result.result == "blocked" else 0
+
+
+def main(argv, paths=None, connect=None):
     paths = paths if paths is not None else _default_paths()
     name = argv[1] if len(argv) > 1 else ""
     if name == "step":
-        try:
-            result = run_step(command, paths)
-        except (OSError, continuation.ContractError):
-            result = Result(None, None, "blocked", "step_failed")
-        print(json.dumps({"stage": result.stage, "action": result.action, "result": result.result,
-                          "reason": result.reason}))
-        return 1 if result.result == "blocked" else 0
+        return _report(lambda: run_step(command, paths, connect=connect))
+    if name == "run":
+        return run(command, paths, connect=connect)
     if name == "status":
-        return _status(paths)
+        return _status(connect)
     if name == "journal":
-        return _journal(paths)
+        return _journal(connect)
     if name == "hold":
         try:
             paths.hold.parent.mkdir(parents=True, exist_ok=True)
@@ -1139,8 +1330,8 @@ def main(argv, paths=None):
             return 1
         return 0
     if name == "release":
-        return _release_hold(paths)
-    print("usage: gz_continue.py step|status|journal|hold|release", file=sys.stderr)
+        return _release_hold(paths, connect)
+    print("usage: gz_continue.py run|step|status|journal|hold|release", file=sys.stderr)
     return 2
 
 

@@ -17,6 +17,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "factory" / "src"))
 
+from factory.tests.cycle_memory import MemoryStore
 from getzilla_factory import continuation
 from getzilla_factory.models import TaskStatus
 from scripts import gz_continue as coordinator
@@ -103,15 +104,17 @@ class StepCase(unittest.TestCase):
         self.addCleanup(tmp.cleanup)
         self.root = Path(tmp.name)
         self.paths = coordinator.Paths(
-            state=self.root / "state" / "continuation.json",
-            journal=self.root / "state" / "journal.jsonl",
             hold=self.root / "hold" / "HOLD",
             toolkit_root=self.root / "cache",
             bootstrap_source=self.root / "bootstrap" / "gf_bootstrap.py",
             selector=self.root / "selector.conf",
             outbox=self.root / "outbox",
             publish_state=self.root / "publish-state")
-        self.paths.state.parent.mkdir(parents=True)
+        # The continuation store is the in-memory answer to the contract statements.
+        self.memory = MemoryStore()
+        patcher = unittest.mock.patch.object(continuation, "connection_factory", self.memory.connect)
+        patcher.start()
+        self.addCleanup(patcher.stop)
         self.paths.hold.parent.mkdir(parents=True)
         self.paths.bootstrap_source.parent.mkdir(parents=True)
         self.paths.bootstrap_source.write_text("# bootstrap\n")
@@ -132,15 +135,15 @@ class StepCase(unittest.TestCase):
             "FACTORY_LINUX_ONLY_ISSUE=100\n")
 
     def step(self):
-        return coordinator.run_step(self.commands, self.paths, clock=lambda: self.now, sleep=self.sleep)
+        return coordinator.run_step(self.commands, self.paths, clock=lambda: self.now, sleep=self.sleep,
+                                    connect=self.memory.connect)
 
     def sleep(self, seconds):
         self.sleeps.append(seconds)
         self.now += seconds
 
     def write_doc(self, document):
-        continuation.write_state(self.paths.state, document, now=self.now)
-        return document
+        return self.memory.seed(document)
 
     def active(self, stage, *, target=TIP, previous=PREVIOUS, previous_issue=100, issue=None,
                attempt=1, reason="base_moved", since=None):
@@ -149,12 +152,15 @@ class StepCase(unittest.TestCase):
                                "since": self.now if since is None else since, "reason": reason})
 
     def state(self):
-        return continuation.read_state(self.paths.state, now=self.now)
+        return self.memory.read(self.now)
 
     def journal(self):
-        if not self.paths.journal.exists():
-            return []
-        return continuation.read_journal(self.paths.journal)
+        """The events of the cycle, oldest first."""
+        return self.memory.journal()
+
+    def clear(self):
+        """No stored document and no event: the store before the first transition."""
+        self.memory.reset()
 
     def remote_tip(self, tip=TIP):
         self.commands.answer(["git", "-C", SOURCE, "ls-remote"], stdout=f"{tip}\trefs/heads/{REF}\n")
@@ -177,10 +183,10 @@ class StepCase(unittest.TestCase):
                               "-d", "factory_lab", "-At", "-c", DISTINCT_SQL],
                              stdout="".join(f"Dimkox/Getzilla/issues/{n}\n" for n in bound))
 
-    def push_run(self, *, status="completed", conclusion="success", attempt=1, tip=TIP, run_id=77):
+    def push_run(self, *, status="completed", conclusion="success", attempt=1, tip=TIP, run_id=77, once=False):
         self.commands.answer(["gh", "run", "list", "-R", REPO, "--branch", REF],
                              stdout=json.dumps([{"databaseId": run_id, "headSha": tip, "status": status,
-                                                 "conclusion": conclusion, "attempt": attempt}]))
+                                                 "conclusion": conclusion, "attempt": attempt}]), once=once)
 
     def evidence(self, head=TIP, selected=TIP, status="pass"):
         manifest = {"source": {"head": head}, "checker": {"selected_ref": selected}, "status": status}
@@ -229,9 +235,11 @@ class StepCase(unittest.TestCase):
         self.commands.answer(["gh", "issue", "view", "101", "-R", REPO],
                              stdout=json.dumps({"updatedAt": "2026-12-30T12:00:00Z"}))
         events = ["gh", "api", f"repos/{REPO}/issues/101/events?per_page=100"]
-        self.commands.answer(events, stdout=json.dumps([{"event": "labeled", "created_at": first}]), once=True)
+        self.commands.answer(events, stdout=json.dumps([{"event": "labeled", "created_at": first,
+                                                           "label": {"name": "factory"}}]), once=True)
         if second is not None:
-            self.commands.answer(events, stdout=json.dumps([{"event": "labeled", "created_at": second}]))
+            self.commands.answer(events, stdout=json.dumps([{"event": "labeled", "created_at": second,
+                                                           "label": {"name": "factory"}}]))
 
 
 class IdleTests(StepCase):
@@ -241,8 +249,8 @@ class IdleTests(StepCase):
         self.issues([], bound=(100,))
         result = self.step()
         self.assertEqual((result.stage, result.result, result.reason), ("idle", "nothing", "up_to_date"))
-        self.assertFalse(self.paths.state.exists())
-        self.assertFalse(self.paths.journal.exists())
+        self.assertIsNone(self.state())
+        self.assertEqual(self.journal(), [])
         self.assertTrue(all("stop" not in call and "disable" not in call and "enable" not in call
                             for call in self.commands.calls))
         # Every installed cycle unit is read once without privilege; a unit that is not installed
@@ -267,7 +275,7 @@ class IdleTests(StepCase):
         self.assertEqual(self.commands.count([*NS, "systemctl", "enable", "--now", "getzilla-factory-publish-export.timer"]), 1)
         self.assertEqual(self.commands.count(["systemctl", "--user", "enable", "--now", "gz-publish.path"]), 1)
         self.assertEqual(self.state()["stage"], "idle")
-        self.assertEqual(self.journal()[-1]["reason"], "units_restored")
+        self.assertEqual(self.journal()[-1]["reason_code"], "units_restored")
         self.assertTrue(all("stop" not in call and "disable" not in call for call in self.commands.calls))
 
     def test_2_idle_newer_tip_enters_qualify_and_hold_stops_it(self):
@@ -282,13 +290,12 @@ class IdleTests(StepCase):
         self.assertEqual(document["since"], NOW)
         self.assertEqual(len(self.journal()), 1)
         self.fresh()
-        self.paths.state.unlink()
-        self.paths.journal.unlink()
+        self.clear()
         self.paths.hold.touch()
         result = self.step()
         self.assertEqual((result.stage, result.result, result.reason), ("idle", "hold", "hold"))
-        self.assertFalse(self.paths.state.exists())
-        self.assertFalse(self.paths.journal.exists())
+        self.assertIsNone(self.state())
+        self.assertEqual(self.journal(), [])
 
     def test_3_idle_open_labelled_issue_without_task_starts_rebind(self):
         self.remote_tip(TIP)
@@ -311,14 +318,13 @@ class IdleTests(StepCase):
         self.assertEqual(self.state()["issue"], 1331)
         self.assertEqual(self.commands.count(ISSUE_LIST), 1)
         self.fresh()
-        self.paths.state.unlink()
-        self.paths.journal.unlink()
+        self.clear()
         self.remote_tip(TIP)
         self.installed(TIP)
         self.issues([831, 832, 833], bound=(), not_projecting=(831, 832, 833))
         result = self.step()
         self.assertEqual((result.stage, result.result, result.reason), ("idle", "nothing", "up_to_date"))
-        self.assertFalse(self.paths.state.exists())
+        self.assertIsNone(self.state())
 
     def test_3c_an_unreadable_issue_list_does_not_bind_anything(self):
         self.remote_tip(TIP)
@@ -326,7 +332,7 @@ class IdleTests(StepCase):
         self.commands.answer(ISSUE_LIST, code=1)
         result = self.step()
         self.assertEqual((result.stage, result.result, result.reason), ("idle", "nothing", "up_to_date"))
-        self.assertFalse(self.paths.state.exists())
+        self.assertIsNone(self.state())
 
 
 class QualifyTests(StepCase):
@@ -416,14 +422,23 @@ class QualifyTests(StepCase):
         self.active("qualify", attempt=1, reason="base_moved")
         self.commands.answer(RUN_VIEW, stdout='{"status":"completed","attempt":1}\n')
         result = self.step()
-        # The command was sent; the poll waits its bound, then the next observation decides.
-        self.assertEqual((result.action, result.reason), ("rerun_ci", "ci_rerunning"))
-        self.assertEqual(self.sleeps, [coordinator.RERUN_POLL] * (coordinator.RERUN_WAIT // coordinator.RERUN_POLL))
-        self.assertEqual(self.state()["attempt"], 2)
+        # The command was taken but the run never started within the bound: no attempt is consumed
+        # and the command is tried once more on the next step.
+        self.assertEqual((result.action, result.result, result.reason), ("rerun_ci", "wait", "ci_rerun_retry"))
+        bound = coordinator.RERUN_WAIT // coordinator.RERUN_POLL
+        self.assertEqual(self.sleeps, [coordinator.RERUN_POLL] * bound)
+        self.assertEqual(self.state()["attempt"], 1)
+        self.assertEqual(self.commands.count(RERUN), 1)
+        result = self.step()
+        self.assertEqual((result.stage, result.result, result.reason), ("blocked", "blocked", "ci_rerun_failed"))
+        self.assertEqual(self.sleeps, [coordinator.RERUN_POLL] * (2 * bound))
+        self.assertEqual(self.commands.count(RERUN), 2)
         self.fresh()
         self.installed(PREVIOUS)
         self.remote_tip(TIP)
         self.push_run(conclusion="failure", attempt=1)
+        # A rerun that started and then showed the old attempt again is a refusal of GitHub.
+        self.active("qualify", attempt=2, reason="ci_rerunning")
         result = self.step()
         self.assertEqual((result.stage, result.result, result.reason), ("blocked", "blocked", "ci_rerun_refused"))
         self.assertEqual(self.commands.count(RERUN), 0)
@@ -454,9 +469,16 @@ class QualifyTests(StepCase):
         self.active("qualify", attempt=1, reason="base_moved")
         self.commands.answer(RERUN, code=1)
         result = self.step()
-        self.assertEqual((result.action, result.result, result.reason), ("rerun_ci", "wait", "ci_rerun_failed"))
+        self.assertEqual((result.action, result.result, result.reason), ("rerun_ci", "wait", "ci_rerun_retry"))
         self.assertEqual(self.sleeps, [])
-        self.assertEqual(self.state()["attempt"], 2)
+        self.assertEqual(self.state()["attempt"], 1)
+        self.assertEqual(self.journal()[-1]["status"], "RETRY")
+        self.assertEqual(self.commands.count(RERUN), 1)
+        # One retry, then the operator.
+        self.assertEqual(self.state()["reason"], "ci_rerun_retry")
+        result = self.step()
+        self.assertEqual((result.stage, result.result, result.reason), ("blocked", "blocked", "ci_rerun_failed"))
+        self.assertEqual(self.commands.count(RERUN), 2)
 
     def test_5_checker_pin(self):
         self.installed(PREVIOUS)
@@ -467,13 +489,19 @@ class QualifyTests(StepCase):
         self.pin(OTHER, once=True)
         self.pin(TIP)
         self.in_flight(0)
+        # After the rerun request the run leaves the completed state: GitHub took it.
+        self.commands.answer(RUN_VIEW, stdout='{"status":"in_progress","attempt":1}\n')
         self.job_id()
         result = self.step()
         self.assertEqual((result.stage, result.action, result.result), ("qualify", "rerun_security", "wait"))
         self.assertEqual(result.reason, "security_rerunning")
+        self.assertEqual(result.run_id, 77)
         self.assertEqual(self.commands.count(["gh", "variable", "set", "GETZILLA_SECURITY_CHECKER_SHA"]), 1)
         self.assertEqual(self.commands.count(["gh", "variable", "get", "GETZILLA_SECURITY_CHECKER_SHA"]), 2)
-        self.assertEqual(self.commands.count(["gh", "run", "view", "77"]), 1)
+        self.assertEqual(self.commands.count(["gh", "run", "view", "77"]), 2)
+        event = self.journal()[-1]
+        self.assertEqual((event["status"], event["run_id"], event["evidence_ref"], event["exact_sha"]),
+                         ("RETRY", 77, "github.com/" + REPO + "/actions/runs/77/attempts/1", TIP))
         self.assertEqual(self.commands.count(["gh", "api", "-X", "POST",
                                               f"repos/{REPO}/actions/jobs/999/rerun"]), 1)
         state = self.state()
@@ -604,6 +632,8 @@ class QuiesceTests(StepCase):
         expected = [
             [*NS, "systemctl", "disable", "--now", "getzilla-factory-publish-export.timer"],
             ["systemctl", "--user", "disable", "--now", "gz-publish.timer"],
+            ["systemctl", "--user", "disable", "--now", "gz-automerge.timer"],
+            ["systemctl", "--user", "stop", "gz-automerge.service"],
             [*NS, "systemctl", "disable", "--now", "getzilla-factory-publish-export.path"],
             [*NS, "systemctl", "disable", "--now", "getzilla-factory-intake.path"],
             ["systemctl", "--user", "disable", "--now", "gz-publish.path"],
@@ -733,9 +763,11 @@ class RestartResumeTests(StepCase):
         self.assertEqual((result.stage, result.result, result.reason), ("idle", "ok", "resumed"))
         self.assertEqual(seen, ["idle"])
         self.assertEqual(self.state()["stage"], "idle")
-        receipt = self.journal()[-1]
-        self.assertEqual((receipt["stage"], receipt["action"], receipt["result"]), ("idle", "resume", "ok"))
+        receipt, idle = self.journal()[-2:]
+        self.assertEqual((receipt["stage"], receipt["action"], receipt["status"]), ("resume", "resume", "PASS"))
         self.assertEqual((receipt["duration"], receipt["issue"]), (50, 101))
+        self.assertEqual((idle["stage"], idle["action"], idle["status"], idle["reason_code"]),
+                         ("idle", "resume", "PASS", "idle"))
         self.assertEqual(self.commands.count([*NS, "systemctl", "enable", "--now",
                                               "getzilla-factory-publish-export.timer"]), 1)
         self.assertEqual(self.commands.count(["systemctl", "--user", "enable", "--now", "gz-publish.timer"]), 1)
@@ -822,7 +854,8 @@ class AttemptBoundTests(StepCase):
         result = self.step()
         self.assertEqual((result.stage, result.result, result.reason), ("blocked", "blocked", "attempts_exhausted"))
         self.assertEqual([call for call in self.commands.calls[before:] if "variable" in call], [])
-        self.assertEqual(len(self.journal()), records + 1)
+        # A step that decides again what is already stored records nothing (no event without a change).
+        self.assertEqual(len(self.journal()), records)
         self.fresh()
         # The CLI release writes with the real clock; this scenario runs after it.
         self.now = int(time.time()) + 5
@@ -830,9 +863,9 @@ class AttemptBoundTests(StepCase):
         self.remote_tip(TIP)
         self.installed(PREVIOUS)
         self.issues([], bound=(100,))
-        self.assertEqual(coordinator.main(["gz_continue.py", "release"], self.paths), 0)
+        self.assertEqual(coordinator.main(["gz_continue.py", "release"], self.paths, self.memory.connect), 0)
         self.assertFalse(self.paths.hold.exists())
-        state = continuation.read_state(self.paths.state, now=int(time.time()))
+        state = self.state()
         self.assertEqual((state["stage"], state["attempt"]), ("idle", 0))
         result = self.step()
         self.assertEqual((result.stage, result.reason), ("qualify", "base_moved"))
@@ -845,9 +878,11 @@ class StaticTests(StepCase):
         service = (ROOT / "factory" / "runtime" / "gz-continue.service.in").read_text()
         for line in (
             "ExecStart=/opt/getzilla-factory/current/venv/bin/python -IB "
-            "/opt/getzilla-factory/current/repository/scripts/gz_continue.py step",
-            "TimeoutStartSec=40min",
+            "/opt/getzilla-factory/current/repository/scripts/gz_continue.py run",
+            "Type=simple",
+            "Restart=always",
             "UMask=0077",
+            "EnvironmentFile=%h/.config/getzilla/factory-runtime.env",
             "WorkingDirectory=/opt/getzilla-factory/current/repository",
         ):
             self.assertIn(line, service)
@@ -856,10 +891,15 @@ class StaticTests(StepCase):
         self.assertNotRegex(service, r"(?m)^NoNewPrivileges=(yes|true|1)")
         self.assertTrue(all(call[0] != "sudo" or call[1] == "-n" for step in (self.quiesce_calls(),)
                             for call in step))
+        # The timer is the recovery only: it starts the service again long after it stopped.
         timer = (ROOT / "factory" / "runtime" / "gz-continue.timer.in").read_text()
-        for line in ("OnActiveSec=30s", "OnUnitInactiveSec=20s", "AccuracySec=5s", "Unit=gz-continue.service",
+        for line in ("OnActiveSec=30s", "OnUnitInactiveSec=5min", "AccuracySec=15s", "Unit=gz-continue.service",
                      "[Install]", "WantedBy=timers.target"):
             self.assertIn(line, timer)
+        # The publisher reads the hold from the store with the runtime role and keeps its isolation.
+        publisher = (ROOT / "factory" / "runtime" / "gz-publish.service.in").read_text()
+        self.assertIn("EnvironmentFile=%h/.config/getzilla/factory-runtime.env", publisher)
+        self.assertIn("NoNewPrivileges=true", publisher)
 
     def quiesce_calls(self):
         return [argv for argv, _ in coordinator._quiesce_commands()]
@@ -871,15 +911,15 @@ class StaticTests(StepCase):
                              stdout="fatal: ghp_SECRETMARKER rejected")
         buffer = io.StringIO()
         with contextlib.redirect_stdout(buffer):
-            code = coordinator.main(["gz_continue.py", "step"], self.paths)
+            code = coordinator.main(["gz_continue.py", "step"], self.paths, self.memory.connect)
         self.assertEqual(code, 1)
         printed = buffer.getvalue()
         self.assertIn('"result": "blocked"', printed)
         self.assertIn("intake_off_failed", printed)
         self.assertNotIn("SECRETMARKER", printed)
-        self.assertNotIn(b"SECRETMARKER", self.paths.journal.read_bytes())
+        self.assertNotIn("SECRETMARKER", json.dumps(self.journal()))
         record = self.journal()[-1]
-        self.assertEqual((record["result"], record["reason"]), ("blocked", "intake_off_failed"))
+        self.assertEqual((record["status"], record["reason_code"]), ("BLOCKED", "intake_off_failed"))
 
     def test_20_terminal_states_are_the_finished_members_of_task_status(self):
         # A member of TaskStatus that is in neither set fails here until the coordinator decides.
@@ -907,32 +947,27 @@ class StaticTests(StepCase):
                 self.assertFalse(coordinator._admissible(damaged))
 
     def test_22_hold_kinds_of_the_contract(self):
-        self.assertIsNone(continuation.hold(self.paths.state, kind="publication"))
-        self.assertEqual(continuation.hold(self.paths.state), None)
+        self.assertIsNone(self.memory.hold(self.now, kind="publication"))
+        self.assertEqual(self.memory.hold(self.now), None)
         # The publication is open while the base is qualified and while the stand waits for its work.
         for stage in ("qualify", "quiesce"):
             with self.subTest(stage=stage):
-                continuation.write_state(self.paths.state, dict(
-                    schema_version=1, stage=stage, target=TIP, previous=PREVIOUS, previous_issue=100, issue=None,
-                    attempt=1, since=0, reason=None), now=self.now)
-                self.assertEqual(continuation.hold(self.paths.state), "continuation_" + stage, stage)
-                self.assertIsNone(continuation.hold(self.paths.state, kind="publication"))
+                self.active(stage, reason=None, since=0)
+                self.assertEqual(self.memory.hold(self.now), "continuation_" + stage, stage)
+                self.assertIsNone(self.memory.hold(self.now, kind="publication"))
         for stage in ("intake_off", "release", "rebind", "restart", "resume", "blocked"):
-            record = dict(schema_version=1, stage=stage, target=TIP, previous=PREVIOUS, previous_issue=100,
-                          issue=None, attempt=1, since=0,
-                          reason="release_failed" if stage == "blocked" else None)
-            continuation.write_state(self.paths.state, record, now=self.now)
-            self.assertEqual(continuation.hold(self.paths.state, kind="publication"), "continuation_" + stage, stage)
-            self.assertEqual(continuation.hold(self.paths.state), "continuation_" + stage, stage)
+            self.active(stage, reason="release_failed" if stage == "blocked" else None, since=0)
+            self.assertEqual(self.memory.hold(self.now, kind="publication"), "continuation_" + stage, stage)
+            self.assertEqual(self.memory.hold(self.now), "continuation_" + stage, stage)
 
     def test_23_the_journal_command_reads_nothing_before_the_first_transition(self):
         buffer = io.StringIO()
         with contextlib.redirect_stdout(buffer):
-            self.assertEqual(coordinator.main(["gz_continue.py", "journal"], self.paths), 0)
-            self.assertEqual(coordinator.main(["gz_continue.py", "status"], self.paths), 0)
-        self.assertEqual(buffer.getvalue().splitlines(), ['{"stage": "idle"}'])
-        self.assertFalse(self.paths.journal.exists())
-        self.assertFalse(self.paths.state.exists())
+            self.assertEqual(coordinator.main(["gz_continue.py", "journal"], self.paths, self.memory.connect), 0)
+            self.assertEqual(coordinator.main(["gz_continue.py", "status"], self.paths, self.memory.connect), 0)
+        self.assertEqual(buffer.getvalue().splitlines(), ['{"stage": "idle", "seq": 0}'])
+        self.assertEqual(self.journal(), [])
+        self.assertIsNone(self.state())
 
     def test_24_the_real_command_discards_stderr_and_keeps_stdout_for_parsing_only(self):
         # A command may print a secret on either stream: stderr never reaches the coordinator, and
@@ -941,6 +976,184 @@ class StaticTests(StepCase):
         self.assertEqual((code, out), (0, "out-secret\n"))
         self.assertEqual(coordinator.command(["sh", "-c", "exit 3"]), (3, ""))
         self.assertEqual(coordinator.command(["/nonexistent/binary"]), (127, ""))
+
+
+class StoreEventTests(StepCase):
+    def test_25_a_resume_that_fails_is_blocked_after_the_receipt(self):
+        self.active("resume", issue=101, reason="restarted", since=NOW - 50)
+        self.commands.answer(["systemctl", "--user", "enable", "--now", "gz-publish.timer"], code=1)
+        result = self.step()
+        self.assertEqual((result.stage, result.result, result.reason), ("blocked", "blocked", "resume_failed"))
+        self.assertEqual(self.state()["stage"], "blocked")
+        statuses = [(event["stage"], event["status"], event["reason_code"]) for event in self.journal()]
+        self.assertEqual(statuses, [("resume", "PASS", "resumed"), ("idle", "PASS", "idle"),
+                                    ("blocked", "FAIL", "resume_failed")])
+
+    def test_26_the_events_name_the_task_the_run_and_the_evidence(self):
+        self.active("qualify", reason="base_moved", since=NOW - 9)
+        self.installed(PREVIOUS)
+        self.remote_tip(TIP)
+        self.push_run()
+        self.evidence(selected=TIP, status="pass")
+        result = self.step()
+        self.assertEqual((result.stage, result.reason), ("quiesce", "qualified"))
+        event = self.journal()[-1]
+        self.assertEqual((event["task_id"], event["run_id"], event["status"], event["exact_sha"]),
+                         ("cycle-" + str(NOW - 9) + "-" + TIP[:8], 77, "PASS", TIP))
+        self.assertEqual(event["evidence_ref"], "github.com/" + REPO + "/actions/runs/77/attempts/1")
+        self.assertEqual((event["previous_sha"], event["attempt"], event["reason_code"]), (PREVIOUS, 1, "qualified"))
+        # The restart carries the status text of the worker as its readiness evidence.
+        self.clear()
+        self.installed(TIP)
+        self.active("restart", target=TIP, previous=PREVIOUS, issue=101, reason="rebound")
+        self.worker()
+        self.step()
+        event = self.journal()[-1]
+        self.assertEqual((event["stage"], event["status"], event["evidence_ref"]), ("resume", "PASS", TIP_TEXT))
+
+    def test_27_the_latest_factory_label_event_decides_not_another_label(self):
+        events = ["gh", "api", f"repos/{REPO}/issues/101/events?per_page=100"]
+        # A newer labeled event of another label must not count as the fresh factory label.
+        self.commands.answer(events, stdout=json.dumps([
+            {"event": "labeled", "created_at": "2026-12-30T10:00:00Z", "label": {"name": "factory"}},
+            {"event": "labeled", "created_at": "2026-12-30T13:00:00Z", "label": {"name": "bug"}}]))
+        self.commands.answer(["gh", "issue", "view", "101", "-R", REPO],
+                             stdout=json.dumps({"updatedAt": "2026-12-30T11:00:00Z"}))
+        self.assertFalse(coordinator._label_cycle(self.commands, 101, lambda: self.now, self.sleep))
+        self.assertEqual(self.sleeps, [3, 3] * coordinator.LABEL_CYCLES)
+
+    def test_28_the_update_time_is_read_again_after_a_label_cycle(self):
+        events = ["gh", "api", f"repos/{REPO}/issues/101/events?per_page=100"]
+        self.commands.answer(events, stdout=json.dumps([{"event": "labeled", "created_at": "2026-12-30T10:00:00Z",
+                                                           "label": {"name": "factory"}}]), once=True)
+        self.commands.answer(events, stdout=json.dumps([{"event": "labeled", "created_at": "2026-12-30T12:00:05Z",
+                                                           "label": {"name": "factory"}}]))
+        # The cycle moves the update time of the issue: it is read again after the cycle.
+        self.commands.answer(["gh", "issue", "view", "101", "-R", REPO],
+                             stdout=json.dumps({"updatedAt": "2026-12-30T10:30:00Z"}), once=True)
+        self.commands.answer(["gh", "issue", "view", "101", "-R", REPO],
+                             stdout=json.dumps({"updatedAt": "2026-12-30T12:00:05Z"}))
+        self.assertTrue(coordinator._label_cycle(self.commands, 101, lambda: self.now, self.sleep))
+        self.assertEqual(self.sleeps, [3, 3])
+        self.assertEqual(self.commands.count(["gh", "issue", "view", "101", "-R", REPO]), 2)
+
+    def test_29_a_defect_of_the_coordinator_is_one_fixed_code_and_no_traceback(self):
+        self.active("intake_off", reason="quiesced")
+        raising = unittest.mock.Mock(side_effect=TypeError("SECRET call text"))
+        with unittest.mock.patch.dict(coordinator._STEPS, {"intake_off": raising}):
+            buffer, errors = io.StringIO(), io.StringIO()
+            with contextlib.redirect_stdout(buffer), contextlib.redirect_stderr(errors):
+                code = coordinator.main(["gz_continue.py", "step"], self.paths, self.memory.connect)
+        self.assertEqual(code, 1)
+        self.assertIn('"reason": "step_failed"', buffer.getvalue())
+        self.assertIn("TypeError", errors.getvalue())
+        self.assertNotIn("SECRET", errors.getvalue() + buffer.getvalue())
+
+    def test_30_a_store_that_is_down_blocks_the_step_and_the_loop_goes_on(self):
+        self.active("release", reason="quiesced")
+        self.memory.refuse = True
+        buffer = io.StringIO()
+        with contextlib.redirect_stdout(buffer):
+            code = coordinator.main(["gz_continue.py", "step"], self.paths, self.memory.connect)
+        self.assertEqual((code, json.loads(buffer.getvalue())["reason"]), (1, "store_unavailable"))
+        self.fresh()
+        self.remote_tip(TIP)
+        self.installed(PREVIOUS)
+        self.issues([], bound=(100,))
+        buffer = io.StringIO()
+        with contextlib.redirect_stdout(buffer):
+            coordinator.run(self.commands, self.paths, clock=lambda: self.now, sleep=self.sleep,
+                            connect=self.memory.connect, limit=3)
+        self.assertEqual(len(buffer.getvalue().splitlines()), 3)
+        self.assertEqual(self.sleeps, [coordinator.POLL["transient"]] * 3)
+
+
+class ServiceLoopTests(StepCase):
+    def loop(self, limit):
+        buffer = io.StringIO()
+        with contextlib.redirect_stdout(buffer):
+            coordinator.run(self.commands, self.paths, clock=lambda: self.now, sleep=self.sleep,
+                            connect=self.memory.connect, limit=limit)
+        return [json.loads(line) for line in buffer.getvalue().splitlines()]
+
+    def test_31_a_moved_machine_is_followed_by_the_next_step_at_once(self):
+        self.installed(PREVIOUS)
+        self.remote_tip(TIP)
+        self.issues([], bound=(100,))
+        self.push_run()
+        self.evidence(selected=TIP, status="pass")
+        self.tasks("")
+        self.inactive_units()
+        lines = self.loop(3)
+        self.assertEqual([(line["stage"], line["reason"]) for line in lines],
+                         [("qualify", "base_moved"), ("quiesce", "qualified"), ("quiesce", "publish_once")])
+        self.assertEqual(self.sleeps, [])
+
+    def test_32_a_wait_looks_at_its_event_only_until_it_happens(self):
+        self.active("qualify", reason="base_moved")
+        self.installed(PREVIOUS)
+        self.remote_tip(TIP)
+        status = ["gh", "run", "view", "77", "-R", REPO, "--json", "status"]
+        self.push_run(status="in_progress", conclusion=None, once=True)
+        self.commands.answer(status, stdout='{"status":"in_progress"}\n', once=True)
+        self.commands.answer(status, stdout='{"status":"in_progress"}\n', once=True)
+        self.commands.answer(status, stdout='{"status":"completed"}\n')
+        self.push_run()
+        self.evidence(selected=TIP, status="pass")
+        lines = self.loop(2)
+        self.assertEqual([(line["stage"], line["result"], line["reason"]) for line in lines],
+                         [("qualify", "wait", "ci_running"), ("quiesce", "ok", "qualified")])
+        self.assertEqual(self.sleeps, [coordinator.POLL["ci"]] * 2)
+        self.assertEqual(self.commands.count(["gh", "run", "list"]), 2)
+        # The status of the run is the only thing looked at between the two steps.
+        self.assertEqual(self.commands.count(["git", "-C", SOURCE, "ls-remote"]), 2)
+
+    def test_33_an_active_task_is_looked_at_in_the_inventory_until_none_is_active(self):
+        self.active("quiesce", reason="publish_once")
+        sql = [*NS, "docker", "exec", "getzilla-factory-postgres", "psql", "-U", "postgres", "-d", "factory_lab",
+               "-At", "-c", GROUP_SQL]
+        self.commands.answer(sql, stdout="implementing|1\n", once=True)
+        self.commands.answer(sql, stdout="implementing|1\n", once=True)
+        self.tasks("")
+        self.inactive_units()
+        lines = self.loop(3)
+        self.assertEqual([(line["stage"], line["reason"]) for line in lines],
+                         [("quiesce", "tasks_active"), ("quiesce", "publish_once"), ("intake_off", "quiesced")])
+        self.assertEqual(self.sleeps, [coordinator.POLL["tasks"]])
+
+    def test_34_nothing_to_do_waits_for_the_idle_facts_to_move(self):
+        self.installed(TIP)
+        self.remote_tip(TIP)
+        self.issues([], bound=(100,))
+        looks = []
+
+        def move_base(argv):
+            # The base moves while the loop looks at the idle facts: after one calm look.
+            looks.append(argv)
+            if len(looks) == 5:
+                self.commands.rules = [rule for rule in self.commands.rules
+                                       if rule[0] != ("git", "-C", SOURCE, "ls-remote")]
+                self.remote_tip(OTHER)
+
+        self.commands.on(["git", "-C", SOURCE, "ls-remote"], move_base)
+        lines = self.loop(3)
+        self.assertEqual([(line["stage"], line["result"], line["reason"]) for line in lines],
+                         [("idle", "nothing", "up_to_date"), ("idle", "nothing", "up_to_date"),
+                          ("qualify", "ok", "base_moved")])
+        self.assertEqual(self.sleeps, [coordinator.POLL["idle"]])
+        self.assertEqual(len(looks), 6)
+
+    def test_35_the_automerge_timer_is_a_cycle_unit(self):
+        self.assertIn(("user", "gz-automerge.timer"), coordinator.CYCLE_UNITS)
+        self.assertIn(("systemctl", "--user", "enable", "--now", "gz-automerge.timer"),
+                      [argv for argv, _ in coordinator._resume_commands()])
+        self.assertIn(("systemctl", "--user", "disable", "--now", "gz-automerge.timer"),
+                      [argv for argv, _ in coordinator._quiesce_commands()])
+
+    def test_36_the_intervals_are_the_measured_minima(self):
+        self.assertEqual(coordinator.POLL, {"idle": 15, "hold": 15, "ci": 20, "tasks": 10, "publication": 5,
+                                            "evidence_missing": 15, "pin_busy": 30, "transient": 20, "blocked": 60})
+        self.assertEqual(coordinator.RERUN_WAIT, 180)
 
 
 if __name__ == "__main__":

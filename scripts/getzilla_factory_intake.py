@@ -350,7 +350,7 @@ def scheduled(*, check=False):
         stage = "continuation_hold"
         from getzilla_factory import continuation
         # A release transition holds the intake; its coordinator starts the next intake itself.
-        if continuation.hold(continuation.STATE_PATH) is not None:
+        if continuation.hold() is not None:
             raise ValueError("continuation holds the intake")
         base_ref = packet_scope.configured_base_ref()
         issue_number = packet_scope.configured_issue(base_ref)

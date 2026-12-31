@@ -16,6 +16,8 @@ ROOT = Path(__file__).resolve().parents[1]
 if sys.platform == "linux":
     sys.path.insert(0, str(ROOT / "factory" / "src"))
     from factory.tests import packet_fixture as fixture
+    from factory.tests.cycle_memory import MemoryStore
+    from getzilla_factory import continuation
     from scripts import getzilla_factory_publish as export, gz_publish as publish
 
 TASK = "a0000000-0000-4000-8000-000000000001"
@@ -27,6 +29,10 @@ BRANCH = "factory/963-b1111111"
 @unittest.skipUnless(sys.platform == "linux", "The publisher runs on Linux")
 class PublicationTests(unittest.TestCase):
     def setUp(self):
+        # The selector reads the publication hold from the continuation store.
+        patcher = patch.object(continuation, "connection_factory", MemoryStore().connect)
+        patcher.start()
+        self.addCleanup(patcher.stop)
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         self.root = Path(tmp.name)

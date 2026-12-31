@@ -1,15 +1,18 @@
 [Unit]
-Description=Getzilla Factory continuation coordinator: one stage transition per run
+Description=Getzilla Factory continuation coordinator: one step, the wait for its event, the next step
 
 [Service]
-Type=oneshot
+Type=simple
 UMask=0077
-# No NoNewPrivileges here: every stage of the coordinator goes through the sudo of the stand
+# No NoNewPrivileges here: the privileged stages go through the sudo of the stand
 # (sudo -n nsenter -t 1 -n ...); with that flag sudo cannot run as root (proved on the stand,
-# 2026-12-31). The hardening of the coordinator is its fixed command set, not the unit.
+# 2026-12-31). The store of the coordinator is the Factory database with its runtime role.
+EnvironmentFile=%h/.config/getzilla/factory-runtime.env
 WorkingDirectory=/opt/getzilla-factory/current/repository
-ExecStart=/opt/getzilla-factory/current/venv/bin/python -IB /opt/getzilla-factory/current/repository/scripts/gz_continue.py step
-TimeoutStartSec=40min
+ExecStart=/opt/getzilla-factory/current/venv/bin/python -IB /opt/getzilla-factory/current/repository/scripts/gz_continue.py run
+Restart=always
+RestartSec=5
+TimeoutStopSec=120
 
 [Install]
 WantedBy=default.target

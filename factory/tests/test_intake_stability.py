@@ -11,6 +11,7 @@ import tempfile
 import unittest
 from unittest.mock import Mock, patch
 
+from factory.tests.cycle_memory import MemoryStore
 from getzilla_factory import continuation
 from scripts import getzilla_factory_intake as runner
 
@@ -150,11 +151,12 @@ class StabilityGuardTests(unittest.TestCase):
         self.assertEqual((self.sleeps, self.read.call_count), ([5] * 24, 25))
 
     def test_the_scheduled_scan_refuses_while_a_continuation_holds(self):
-        continuation.write_state(self.proof.with_name("continuation.json"), dict(
+        store = MemoryStore()
+        store.seed(dict(
             schema_version=1, stage="quiesce", target="e" * 40, previous=BASE, previous_issue=7, issue=None,
-            attempt=1, since=0, reason=None), now=int(self.now))
+            attempt=1, since=0, reason=None))
         output = io.StringIO()
-        with (patch.object(continuation, "STATE_PATH", self.proof.with_name("continuation.json")),
+        with (patch.object(continuation, "connection_factory", store.connect),
               redirect_stdout(output), patch.object(runner, "schedule_guard") as guard):
             self.assertEqual(runner.scheduled(check=True), 2)
             self.assertEqual(runner.scheduled(), 2)
