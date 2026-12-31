@@ -254,6 +254,36 @@ publication grant, and it does not change M0, CI, review or approval rules.
    interrupted cutover blocks all service starts until the exact state is
    reconciled. Never infer main from a missing Linux selector.
 
+## Event-driven cycle and automatic continuation
+
+The Linux-only profile does not wait for a timer. Three path units start the work when
+its input changes, and the timers stay as a bounded fallback of sixty seconds:
+
+- `getzilla-factory-intake.path` starts the intake service when the packet selector
+  changes. `gf_deploy.sh intake SHA` installs it with the other intake units; enable it
+  when the timers are enabled.
+- `getzilla-factory-publish-export.path` starts the selector and the export when a
+  result reference appears under the worker clone.
+- `gz-publish.path` (repository operator) starts the publisher when the outbox changes.
+
+The intake guard admits a worker younger than ten minutes after the same process passed
+every identity check in three observations five seconds apart without one automatic
+restart; the proof holds for the same process for two minutes, and `--check` waits up to
+two minutes for a worker that starts. An older worker is admitted at once, as before.
+
+One row of the Factory database (`factory.cycle_state`, migration 037) holds the intake and
+the publication while the continuation coordinator moves the stand to a merged base commit,
+and one table (`factory.cycle_events`) keeps every step as a structured event — task, run,
+stage, status (`PASS`, `RETRY`, `FAIL`, `BLOCKED`), exact SHA, time, evidence reference and
+reason code; see `factory/runtime/gz_continue.md`. A stage other than `idle` makes the intake
+refuse without any network read; the selector and the publisher refuse from `intake_off` on,
+so a finished result still leaves the stand while its base is qualified or the stand waits for
+its work (the export unit has no network: its gate is the selector it requires). An absent row
+is `idle`; a row that cannot be read holds everything. The readers use the runtime role of the
+database (`FACTORY_DATABASE_URL`; the operator's units read it from
+`~/.config/getzilla/factory-runtime.env`). The publisher marks a finished mission folder as
+retired in its journal and does not read GitHub for it again.
+
 ## Local API and CLI
 
 The supported composition command is `getzilla-factory-server`. It builds the store, service, authenticator and ASGI application, then pre-binds only an operator-owned Unix socket (default `/run/getzilla-factory/control.sock`) at mode `0660`; there is no TCP option. The socket parent must be owned by the process user and not group/world writable. Actor configuration and every referenced token file require an absolute, owner-pinned, no-follow descriptor walk and a mode-`0600` leaf; see `actors.example.json`. The service login must be a `NOINHERIT` member of `factory_runtime`: every store connection executes `SET ROLE factory_runtime`, while migrations use a separate owner connection.

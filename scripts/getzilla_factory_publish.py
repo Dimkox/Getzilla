@@ -249,6 +249,15 @@ def main(args, *, base_ref=None, issue_number=None):
     scope = profile_args(base_ref)
     mission = mission_args(base_ref, issue_number)
     mission_kwargs = {"issue_number": issue_number} if mission else {}
+    from getzilla_factory import continuation
+    # The export unit has no network and no database: its gate is the selector it requires, which
+    # refuses first under the hold. The selector and the publisher read the hold from the store.
+    hold = None if args == ["export"] else continuation.hold(kind="publication")
+    if hold is not None:
+        # A release transition holds the publication from intake_off on; the coordinator starts
+        # one export itself at quiesce, and the path unit or the timer starts the next attempt.
+        print("factory publish held: " + hold, file=sys.stderr)
+        return 1
     ready, outbox = paths_for(base_ref)
     if args == ["select"]:
         from scripts.getzilla_factory_intake import lab_transaction

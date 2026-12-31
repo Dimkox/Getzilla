@@ -1,0 +1,11 @@
+[Unit]
+Description=Export a completed Factory issue result as soon as its reference exists
+
+[Path]
+PathModified=/var/lib/getzilla-factory/repo/.git/refs/getzilla-factory/results
+DirectoryMode=recursive
+MakeDirectory=no
+Unit=getzilla-factory-publish-export.service
+
+[Install]
+WantedBy=multi-user.target

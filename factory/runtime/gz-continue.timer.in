@@ -1,0 +1,11 @@
+[Unit]
+Description=Recovery of the Getzilla Factory continuation coordinator: starts the service again five minutes after it stopped
+
+[Timer]
+OnActiveSec=30s
+OnUnitInactiveSec=5min
+AccuracySec=15s
+Unit=gz-continue.service
+
+[Install]
+WantedBy=timers.target

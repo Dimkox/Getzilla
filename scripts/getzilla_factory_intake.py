@@ -3,6 +3,7 @@
 
 import json
 import os
+import re
 import sys
 from contextlib import contextmanager
 sys.dont_write_bytecode = True
@@ -26,6 +27,7 @@ SCHEDULE_STAGES = frozenset({
     "settings_rejected", "ledger_unavailable", "checkout_unavailable", "base_invalid", "release_mismatch",
     "sync_uid_rejected", "actors_unavailable", "context_unavailable", "governance_unavailable",
     "trusted_base_unavailable", GitHubReaderTimeout.code, "main_changed", "ledger_context_mismatch", "scan_unavailable",
+    "continuation_hold",
 })
 
 
@@ -73,7 +75,7 @@ def utcnow():
 def worker_properties():
     import subprocess
     names = ("ActiveState", "SubState", "MainPID", "ExecMainStartTimestampMonotonic", "DropInPaths",
-             "InvocationID", "NeedDaemonReload", "StatusText")
+             "InvocationID", "NeedDaemonReload", "StatusText", "NRestarts")
     result = subprocess.run(
         ["/usr/bin/systemctl", "--system", "show", "getzilla-factory-worker.service",
          "--property=" + ",".join(names)], timeout=10, check=True, env={"LANG": "C"},
@@ -94,23 +96,86 @@ def lab_transaction(**options):
     return PostgresFactoryStore(settings.database_url)._transaction(**options)
 
 
-def schedule_guard(policy):
+STABLE_AGE_SECONDS = 600
+STABILITY_SECONDS = 5
+STABILITY_OBSERVATIONS = 3
+PROOF_SECONDS = 120
+WAIT_SECONDS = 120
+SELECTOR = "/etc/systemd/system/getzilla-factory-worker.service.d/99-packet-worker.conf"
+
+
+def proof_path():
+    directory = os.environ.get("STATE_DIRECTORY")
+    return Path(directory) / "worker-stability.json" if directory else None
+
+
+def worker_identity(facts, base):
+    """Every check of the worker that does not depend on time; False when one fails."""
+    try:
+        base_ref = packet_scope.configured_base_ref()
+        return (facts["ActiveState"] == "active" and facts["SubState"] == "running" and int(facts["MainPID"]) > 0
+                and facts["NeedDaemonReload"] == "no" and re.fullmatch("[a-f0-9]{32}", facts["InvocationID"]) is not None
+                and facts["StatusText"] == packet_scope.worker_status(
+                    base, facts["InvocationID"], base_ref=base_ref, issue_number=packet_scope.configured_issue(base_ref))
+                and SELECTOR in facts["DropInPaths"].split() and int(facts["ExecMainStartTimestampMonotonic"]) > 0)
+    except (KeyError, TypeError, ValueError):
+        return False
+
+
+def process(facts):
+    return facts["MainPID"], facts["InvocationID"], facts.get("NRestarts")
+
+
+def proven(facts, path, *, monotonic):
+    """A proof of an earlier call holds for the same process for PROOF_SECONDS."""
+    try:
+        proof = json.loads(path.read_bytes())
+        return (type(proof) is dict and set(proof) == {"process", "monotonic"} and proof["process"] == list(process(facts))
+                and type(proof["monotonic"]) in (int, float) and 0 <= monotonic() - proof["monotonic"] <= PROOF_SECONDS)
+    except (OSError, ValueError, TypeError, KeyError):
+        return False
+
+
+def save_proof(facts, path, *, monotonic):
+    temporary = path.with_name(".worker-stability.json")
+    with os.fdopen(os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "wb") as stream:
+        stream.write(json.dumps({"process": list(process(facts)), "monotonic": monotonic()}).encode())
+    os.replace(temporary, path)
+
+
+def schedule_guard(policy, *, wait=False, sleep=None):
     import time
-    import re
     from getzilla_factory.service import _CLAW_LAB_EXCEPTION_EXPIRY
-    facts = worker_properties()
-    selector = "/etc/systemd/system/getzilla-factory-worker.service.d/99-packet-worker.conf"
-    start = int(facts["ExecMainStartTimestampMonotonic"])
+    sleep = time.sleep if sleep is None else sleep
     base = os.environ["FACTORY_PACKET_BASE"]
-    invocation = facts["InvocationID"]
-    base_ref = packet_scope.configured_base_ref()
-    issue_number = packet_scope.configured_issue(base_ref)
-    if (facts["ActiveState"] != "active" or facts["SubState"] != "running" or int(facts["MainPID"]) <= 0
-            or facts["NeedDaemonReload"] != "no" or not re.fullmatch("[a-f0-9]{32}", invocation)
-            or facts["StatusText"] != packet_scope.worker_status(base, invocation, base_ref=base_ref, issue_number=issue_number)
-            or selector not in facts["DropInPaths"].split() or start <= 0
-            or time.monotonic() - start / 1_000_000 <= 600):
-        raise ValueError("stable packet worker required")
+    facts = worker_properties()
+    if not worker_identity(facts, base):
+        if not wait:
+            raise ValueError("stable packet worker required")
+        # --check waits for a worker that starts: only the service manager is read here, no network.
+        deadline = time.monotonic() + WAIT_SECONDS
+        while not worker_identity(facts, base):
+            if time.monotonic() >= deadline:
+                raise ValueError("stable packet worker required")
+            sleep(STABILITY_SECONDS)
+            facts = worker_properties()
+    started = int(facts["ExecMainStartTimestampMonotonic"])
+    path = proof_path()
+    if (time.monotonic() - started / 1_000_000 <= STABLE_AGE_SECONDS
+            and not (path is not None and proven(facts, path, monotonic=time.monotonic))):
+        # A worker younger than the fixed age is admitted after the same process passed every check in
+        # three observations five seconds apart without one automatic restart. The proof holds for the
+        # same process for PROOF_SECONDS, so the scan and the check before the delivery do not wait again.
+        if facts.get("NRestarts") != "0":
+            raise ValueError("stable packet worker required")
+        for _ in range(STABILITY_OBSERVATIONS - 1):
+            sleep(STABILITY_SECONDS)
+            again = worker_properties()
+            if not worker_identity(again, base) or process(again) != process(facts):
+                raise ValueError("stable packet worker required")
+            facts = again
+        if path is not None:
+            save_proof(facts, path, monotonic=time.monotonic)
     with lab_transaction(consistent_read=True, connect_timeout=5) as cursor:
         cursor.execute(
             """SELECT true FROM factory.m0_bootstrap_exceptions
@@ -121,7 +186,7 @@ def schedule_guard(policy):
             (_CLAW_LAB_EXCEPTION_EXPIRY, policy))
         if cursor.fetchall() != [(True,)]:
             raise ValueError("current lab authority required")
-    return facts["MainPID"], invocation, start
+    return facts["MainPID"], facts["InvocationID"], started
 
 
 @contextmanager
@@ -282,6 +347,11 @@ def scheduled(*, check=False):
                    "FACTORY_LINUX_ONLY_ISSUE"}
         if any(key.startswith("FACTORY_") and key not in allowed for key in os.environ):
             raise ValueError("unexpected Factory setting")
+        stage = "continuation_hold"
+        from getzilla_factory import continuation
+        # A release transition holds the intake; its coordinator starts the next intake itself.
+        if continuation.hold() is not None:
+            raise ValueError("continuation holds the intake")
         base_ref = packet_scope.configured_base_ref()
         issue_number = packet_scope.configured_issue(base_ref)
         stage = "ledger_unavailable"
@@ -322,7 +392,7 @@ def scheduled(*, check=False):
                 if check:
                     from getzilla_factory.github_intake_context import _checkout
                     _checkout(checkout, base, owner, read_git)
-                    schedule_guard(policy)
+                    schedule_guard(policy, wait=True)
                     return 0
                 return main(scheduled=True, policy=policy, source=source, actors=actors)
     except GitHubReaderTimeout:

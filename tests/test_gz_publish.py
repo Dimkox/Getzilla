@@ -16,6 +16,8 @@ ROOT = Path(__file__).resolve().parents[1]
 if sys.platform == "linux":
     sys.path.insert(0, str(ROOT / "factory" / "src"))
     from factory.tests import packet_fixture as fixture
+    from factory.tests.cycle_memory import MemoryStore
+    from getzilla_factory import continuation
     from scripts import getzilla_factory_publish as export, gz_publish as publish
 
 TASK = "a0000000-0000-4000-8000-000000000001"
@@ -27,6 +29,10 @@ BRANCH = "factory/963-b1111111"
 @unittest.skipUnless(sys.platform == "linux", "The publisher runs on Linux")
 class PublicationTests(unittest.TestCase):
     def setUp(self):
+        # The selector reads the publication hold from the continuation store.
+        patcher = patch.object(continuation, "connection_factory", MemoryStore().connect)
+        patcher.start()
+        self.addCleanup(patcher.stop)
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         self.root = Path(tmp.name)
@@ -254,7 +260,7 @@ class PublicationTests(unittest.TestCase):
             publish.publish(self.outbox, self.state, self.remote, base_ref=branch, issue_number=964)
         self.assertEqual(api.call_args_list[0].args[0], publish.GITHUB + "pulls/31")
         self.assertEqual(api.call_args_list[1].args[0], publish.GITHUB + "git/commits/" + merge_sha)
-        self.assertEqual(json.loads(journal.read_text()), entry)
+        self.assertEqual(json.loads(journal.read_text()), dict(entry, retired=True))
         self.remote.issue.assert_not_called()
         self.remote.stage_objects.assert_not_called()
         self.remote.create_ref.assert_not_called()
@@ -369,6 +375,38 @@ class PublicationTests(unittest.TestCase):
             with self.subTest(parents=parents):
                 with self.assertRaisesRegex(ValueError, "merge changed"):
                     retire(parents)
+
+    def test_a_finished_mission_folder_is_retired_once_and_never_read_again(self):
+        branch = publish.api.LINUX_ONLY_BRANCH
+        folder = self.export_linux()
+        meta = json.loads((folder / "manifest.json").read_bytes())
+        self.state.mkdir(mode=0o700)
+        journal = self.state / (folder.name + ".json")
+        export.save(journal, dict(stage="reviewed", manifest=meta, number=31, base_ref=branch))
+        merge = "d" * 40
+        title, body = publish.marker(meta)
+        closed = dict(number=31, state="closed", merged=True, merged_at="2026-12-27T12:26:49Z", merge_commit_sha=merge,
+                      base=dict(repo=dict(full_name=publish.REPOSITORY), ref=branch),
+                      head=dict(repo=dict(full_name=publish.REPOSITORY), ref=publish.candidate_branch(meta, branch),
+                                sha=meta["head"]), title=title, body=body)
+        commit = dict(sha=merge, parents=[dict(sha=self.base), dict(sha=meta["head"])])
+        operator = publish.Operator(branch)
+        with patch.object(publish.api, "gh_api", side_effect=[closed, commit]) as api:
+            publish.publish(self.outbox, self.state, operator, base_ref=branch, issue_number=964)
+        self.assertEqual(api.call_count, 2)
+        saved = json.loads(journal.read_bytes())
+        self.assertEqual(set(saved), {"stage", "manifest", "number", "base_ref", "retired"})
+        self.assertIs(saved["retired"], True)
+        # The next ticks of the timer do not read GitHub for a retired folder.
+        with patch.object(publish.api, "gh_api", side_effect=AssertionError("retired folder read GitHub")) as api:
+            publish.publish(self.outbox, self.state, operator, base_ref=branch, issue_number=964)
+        api.assert_not_called()
+        # Another shape or another value of the marker is not a retirement.
+        for marker in ("yes", False, None):
+            with self.subTest(marker=marker):
+                export.save(journal, dict(stage="reviewed", manifest=meta, number=31, base_ref=branch, retired=marker))
+                with self.assertRaisesRegex(ValueError, "wrong mission issue"):
+                    publish.publish(self.outbox, self.state, operator, base_ref=branch, issue_number=964)
 
     def test_branch_batch_does_not_consume_main_batch(self):
         branch = publish.api.LINUX_ONLY_BRANCH
@@ -1192,4 +1230,4 @@ class UnitTests(unittest.TestCase):
         self.assertIn("IPAddressAllow=localhost", read("getzilla-factory-publish-select.service"))
         self.assertIn("gz_publish.py", read("gz-publish.service"))
         for timer in ("getzilla-factory-publish-export.timer", "gz-publish.timer"):
-            self.assertIn("OnUnitInactiveSec=10min", read(timer))
+            self.assertIn("OnUnitInactiveSec=60s", read(timer))
