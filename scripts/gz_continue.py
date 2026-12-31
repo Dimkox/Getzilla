@@ -8,23 +8,34 @@ performs at most one stage transition of the state document (getzilla_factory.co
   idle       watch for work. The hold file (~/.local/state/gz-continue/HOLD) stops everything
              here. A base tip different from the installed release starts transition A
              (qualify, quiesce, intake_off, release, rebind, restart, resume); an open
-             ``factory`` issue without a task that differs from the selector issue starts
-             transition B (quiesce ... resume) on the installed release. A blocked document
-             for the same tip is retried with attempt + 1; past MAX_ATTEMPTS the tip is refused
-             with ``attempts_exhausted`` until the operator runs ``release``.
-  qualify    the push run of the tip must be completed and successful (three failed observations
-             block with ``ci_failed``), and the security evidence of the latest run attempt must
-             say pass with source.head == tip and checker.selected_ref == tip. A stale checker
-             pin is moved to the tip only when no other run is queued or running, then the
-             security-expanded job is rerun and the next attempt is awaited.
-  quiesce    never interrupts work: waits while any task sits in a non-terminal state and while
-             the Linux-only outbox has an unreviewed folder, then disables the intake, export
-             and publish timers and path units and stops the services.
+             ``factory`` issue without a task that the intake would admit and that differs from
+             the selector issue starts transition B (quiesce ... resume) on the installed release.
+             A blocked document for the same tip is retried with attempt + 1; past MAX_ATTEMPTS
+             the tip is refused with ``attempts_exhausted`` until the operator runs ``release``.
+             An installed cycle unit (timer or path) that is not enabled is enabled again, and one
+             intake starts: a step that was killed after ``resume`` wrote idle must not leave the
+             stand without its timers.
+  qualify    the push run of the tip must be completed and successful. A completed run that did
+             not succeed is rerun by the coordinator (``gh run rerun --failed``, at most
+             MAX_ATTEMPTS - 1 times, one per attempt number); a rerun that never starts is refused
+             with ``ci_rerun_refused``, a run that failed every attempt blocks with ``ci_failed``.
+             The security evidence of the latest run attempt must say pass with source.head == tip
+             and checker.selected_ref == tip. A stale checker pin is moved to the tip only when no
+             other run is queued or running, then the security-expanded job is rerun and the next
+             attempt is awaited.
+  quiesce    never interrupts work: waits while any task sits in a non-terminal state. Then one
+             export and one publication run (finished work leaves the stand before anything is
+             stopped; the publication kind of the contract is open in this stage), and the stand
+             waits while the Linux-only outbox has a folder that is not reviewed. Clean: disable
+             the intake, export and publish timers and path units and stop the services; the
+             restart counter of the worker is cleared (systemd 255 flushes NRestarts of a loaded
+             unit only in reset-failed).
   intake_off gf_deploy.sh intake-off of the previous release. The point of no return.
   release    toolkit of the tip, then gf_deploy.sh release, clone, units of the tip.
-  rebind     the issue for the new selector (a fresh open ``factory`` issue, else the previous
-             one), the label cycle until the label event is fresh, then gf_deploy.sh
-             packet-worker and intake with the toolkit of the installed release.
+  rebind     the issue for the new selector (the next open ``factory`` issue without a task that
+             the intake would admit, else the previous one), the label cycle until the label event
+             is fresh, then gf_deploy.sh packet-worker and intake with the toolkit of the
+             installed release.
   restart    gf_deploy.sh restart, then within 60 s the worker must be active with the exact
              status text ``Factory packet v2 <target> <invocation> l5/linux-only-20261225
              issue=<issue>`` and NRestarts 0, and the readiness endpoint must answer ready.
@@ -63,6 +74,7 @@ if __name__ == "__main__":
     sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "factory" / "src"))
 
 from getzilla_factory import continuation
+from getzilla_factory.models import TaskStatus
 
 REPOSITORY = "Dimkox/Getzilla"
 BASE_REF = "l5/linux-only-20261225"
@@ -75,13 +87,22 @@ SELECTOR_PATH = Path("/etc/systemd/system/getzilla-packet.conf")
 OUTBOX_ROOT = Path("/var/lib/getzilla-factory-publish-linux-only/outbox")
 PUBLISH_STATE = Path("/home/pall/.local/state/gz-publish-linux-only")
 HOLD_PATH = Path("~/.local/state/gz-continue/HOLD").expanduser()
-# The terminal task states of the factory package: the packet admission keeps its identity
-# closed for state NOT IN ('needs_human','dead','cancelled','superseded')
-# (factory/src/getzilla_factory/store.py:2456, TaskStatus in factory/src/getzilla_factory/models.py:14).
-TERMINAL_TASK_STATES = frozenset({"needs_human", "dead", "cancelled", "superseded"})
+# Every TaskStatus that is not finished work. A task in one of these states holds the stand in
+# quiesce; a member of TaskStatus that is in neither list is not possible (the test pins the
+# partition), and a state the inventory reports outside the terminal set counts as active.
+ACTIVE_TASK_STATES = frozenset({
+    "inbox", "triaged", "waiting_design_approval", "queued", "leased", "analyzing", "implementing",
+    "verifying", "reviewing", "retry",
+})
+# ready_for_human is a result that waits for its human: finished work. The other four are the
+# states in which the packet admission closes the identity of a task
+# (factory/src/getzilla_factory/store.py, "state NOT IN ('needs_human','dead','cancelled','superseded')").
+TERMINAL_TASK_STATES = frozenset(status.value for status in TaskStatus) - ACTIVE_TASK_STATES
 COMMAND_TIMEOUT = 900
 RESTART_BOUND = 60
 RESTART_POLL = 5
+RERUN_POLL = 5
+RERUN_WAIT = 60
 LABEL_CYCLE_SLEEP = 3
 LABEL_CYCLES = 6
 JOURNAL_TAIL = 40
@@ -97,7 +118,19 @@ PSQL = NSENTER + ("docker", "exec", "getzilla-factory-postgres", "psql", "-U", "
                   "-d", "factory_lab", "-At", "-c")
 STATUS_QUERY = "SELECT state, count(*) FROM factory.tasks GROUP BY state"
 SOURCE_QUERY = "SELECT DISTINCT source_id FROM factory.tasks WHERE source_type='github_issue_projection'"
+ISSUE_LIST = ["gh", "api", f"repos/{REPOSITORY}/issues?labels=factory&state=open&per_page=100"]
 INTAKE_START = SYSTEMCTL + ("start", "getzilla-factory-intake.service")
+EXPORT_START = SYSTEMCTL + ("start", "getzilla-factory-publish-export.service")
+PUBLISH_START = USERCTL + ("start", "gz-publish.service")
+# The timers and path units of the cycle that resume enables; is-enabled answers 4 when a unit is
+# not installed, which is not a disabled unit.
+CYCLE_UNITS = (
+    ("system", "getzilla-factory-publish-export.timer"),
+    ("system", "getzilla-factory-publish-export.path"),
+    ("system", "getzilla-factory-intake.path"),
+    ("user", "gz-publish.timer"),
+    ("user", "gz-publish.path"),
+)
 deployed_units = (
     "getzilla-factory-publish-export.timer",
     "getzilla-factory-publish-export.path",
@@ -158,6 +191,7 @@ class Facts:
     worker_restarts: int | None = None
     ready: bool = False
     action_ok: bool = True
+    disabled_units: tuple = ()
 
 
 @dataclass(frozen=True)
@@ -186,6 +220,11 @@ def _document(stage, *, target, previous, previous_issue, issue, attempt, since,
     return {"schema_version": continuation.SCHEMA_VERSION, "stage": stage, "target": target,
             "previous": previous, "previous_issue": previous_issue, "issue": issue,
             "attempt": attempt, "since": since, "reason": reason}
+
+
+def _idle_document(now):
+    return _document("idle", target=None, previous=None, previous_issue=None, issue=None,
+                     attempt=0, since=now, reason=None)
 
 
 def _blocked_document(document, reason):
@@ -223,10 +262,7 @@ def decide(document, facts, now):
         return _decide_rebind(document, facts, now)
     if stage == "restart":
         return _decide_restart(document, facts, now)
-    return Transition("idle", "resume",
-                      _document("idle", target=None, previous=None, previous_issue=None, issue=None,
-                                attempt=0, since=now, reason=None),
-                      "resumed", "ok")
+    return Transition("idle", "resume", _idle_document(now), "resumed", "ok")
 
 
 def _decide_idle(document, facts, now):
@@ -255,7 +291,29 @@ def _decide_idle(document, facts, now):
                             previous_issue=facts.selector_issue, issue=facts.next_issue, attempt=1, since=now,
                             reason="rebind_needed")
         return Transition("quiesce", None, entered, "rebind_needed", "ok")
+    if facts.disabled_units:
+        # A step that was killed after resume wrote idle leaves the cycle units disabled.
+        return Transition("idle", "repair", _idle_document(now), "units_restored", "ok")
     return Transition("idle", None, None, "up_to_date", "nothing")
+
+
+def _failed_run(document, seen):
+    """A completed push run that did not succeed: rerun it up to the attempt bound, then block.
+
+    ``attempt`` of the document is 1 + the number of reruns asked for this tip; ``seen`` is the
+    attempt GitHub reports. seen below the document means the rerun that was asked for never
+    started.
+    """
+    if seen >= continuation.MAX_ATTEMPTS:
+        return Transition("blocked", None, _blocked_document(dict(document, attempt=continuation.MAX_ATTEMPTS),
+                                                             "ci_failed"), "ci_failed", "blocked")
+    if seen < document["attempt"]:
+        return Transition("blocked", None, _blocked_document(document, "ci_rerun_refused"),
+                          "ci_rerun_refused", "blocked")
+    rerun = _document("qualify", target=document["target"], previous=document["previous"],
+                      previous_issue=document["previous_issue"], issue=None, attempt=seen + 1,
+                      since=document["since"], reason="ci_rerunning")
+    return Transition("qualify", "rerun_ci", rerun, "ci_rerunning", "wait")
 
 
 def _decide_qualify(document, facts, now):
@@ -273,9 +331,7 @@ def _decide_qualify(document, facts, now):
     if run is None or run.get("status") != "completed":
         return _wait(document, "ci_running")
     if run.get("conclusion") != "success":
-        if document["attempt"] >= continuation.MAX_ATTEMPTS:
-            return Transition("blocked", None, _blocked_document(document, "ci_failed"), "ci_failed", "blocked")
-        return _wait(dict(document, attempt=document["attempt"] + 1), "ci_failed")
+        return _failed_run(document, run["attempt"])
     evidence = facts.security
     rerunning = document["reason"] == "security_rerunning"
     if evidence is None:
@@ -304,11 +360,11 @@ def _decide_qualify(document, facts, now):
 def _decide_quiesce(document, facts, now):
     if facts.tasks is None or _active_task_count(facts.tasks) > 0:
         return _wait(document, "tasks_active")
+    if document["reason"] not in ("publish_once", "publication_pending"):
+        # Finished work leaves the stand before anything is stopped: one export, one publication.
+        return Transition("quiesce", "publish_once", dict(document, reason="publish_once"), "publish_once", "wait")
     if facts.pending_publications > 0:
-        if document["reason"] == "publish_once":
-            return _wait(document, "publication_pending")
-        triggered = dict(document, reason="publish_once")
-        return Transition("quiesce", "publish_once", triggered, "publish_once", "wait")
+        return _wait(document, "publication_pending")
     entered = _document("intake_off", target=document["target"], previous=document["previous"],
                         previous_issue=document["previous_issue"], issue=document["issue"],
                         attempt=document["attempt"], since=document["since"], reason="quiesced")
@@ -521,9 +577,35 @@ def _pending_publications(paths):
     return pending
 
 
+def _admissible(item):
+    """The rule of the intake for one open labelled issue (github_intake._poll in packet-only mode):
+    it must project and its plan must pass the packet checks. False for anything damaged; never raises."""
+    try:
+        from getzilla_factory import github_intake, packet_scope
+        projection = github_intake._project(REPOSITORY.lower(), item)
+        if projection is None:
+            return False
+        packet_scope.checks(projection.plan)
+        return True
+    except (ValueError, TypeError, KeyError, AttributeError, ImportError):
+        return False
+
+
+def _bound_issues(commands):
+    code, out = _run(commands, [*PSQL, SOURCE_QUERY])
+    if code != 0:
+        return None
+    bound = set()
+    for line in out.splitlines():
+        match = re.search(r"/issues/([0-9]+)$", line.strip())
+        if match:
+            bound.add(int(match.group(1)))
+    return bound
+
+
 def _next_issue(commands):
-    code, out = _run(commands, ["gh", "issue", "list", "-R", REPOSITORY, "--label", "factory", "--state", "open",
-                                "--limit", "60", "--json", "number,updatedAt"])
+    """The lowest open ``factory`` issue without a task that the intake would admit."""
+    code, out = _run(commands, ISSUE_LIST)
     if code != 0:
         return None
     try:
@@ -533,19 +615,24 @@ def _next_issue(commands):
     if not isinstance(issues, list):
         return None
     numbers = sorted(item["number"] for item in issues
-                     if isinstance(item, dict) and isinstance(item.get("number"), int))
-    code, out = _run(commands, [*PSQL, SOURCE_QUERY])
-    if code != 0:
+                     if isinstance(item, dict) and type(item.get("number")) is int and _admissible(item))
+    bound = _bound_issues(commands)
+    if bound is None:
         return None
-    bound = set()
-    for line in out.splitlines():
-        match = re.search(r"/issues/([0-9]+)$", line.strip())
-        if match:
-            bound.add(int(match.group(1)))
     for number in numbers:
         if number not in bound:
             return number
     return None
+
+
+def _cycle_units_disabled(commands):
+    """Installed cycle units that are not enabled; is-enabled answers 4 for a unit that is not installed."""
+    disabled = []
+    for manager, unit in CYCLE_UNITS:
+        code, _ = _run(commands, [*(SYSTEMCTL if manager == "system" else USERCTL), "is-enabled", unit])
+        if code not in (0, 4):
+            disabled.append(unit)
+    return tuple(disabled)
 
 
 def _worker_facts(commands):
@@ -626,6 +713,10 @@ def _quiesce_commands():
         (SYSTEMCTL + ("stop", "getzilla-factory-worker.service", "getzilla-factory.service",
                       "getzilla-factory-intake.service", "getzilla-factory-intake-sync.service",
                       "getzilla-factory-publish-select.service", "getzilla-factory-publish-export.service"), ()),
+        # systemd 255 keeps NRestarts of a loaded unit across stop and start (it flushes the counter
+        # in reset-failed): a stale count would refuse the restart verification and the early
+        # admission of the intake for a worker that runs.
+        (SYSTEMCTL + ("reset-failed", "getzilla-factory-worker.service", "getzilla-factory.service"), "any"),
         (SYSTEMCTL + ("reset-failed", "getzilla-factory-intake.service"), "any"),
         (USERCTL + ("reset-failed", "gz-publish.service"), "any"),
     ]
@@ -677,6 +768,27 @@ def _rerun_security(commands, run_id, tip):
         return False
     return _run(commands, ["gh", "api", "-X", "POST",
                            f"repos/{REPOSITORY}/actions/jobs/{jobs[-1]}/rerun"])[0] == 0
+
+
+def _rerun_ci(commands, run_id, seen, sleep):
+    """Rerun the failed jobs of the push run; False when GitHub did not take the command.
+
+    After the command the run is polled for the bound so that a lagging GitHub does not look
+    like a refusal; the next step judges a rerun that never started.
+    """
+    if _run(commands, ["gh", "run", "rerun", str(run_id), "-R", REPOSITORY, "--failed"])[0] != 0:
+        return False
+    for _ in range(RERUN_WAIT // RERUN_POLL):
+        code, out = _run(commands, ["gh", "run", "view", str(run_id), "-R", REPOSITORY, "--json", "status,attempt"])
+        try:
+            view = json.loads(out) if code == 0 else None
+        except ValueError:
+            view = None
+        if isinstance(view, dict) and (view.get("status") != "completed"
+                                       or (isinstance(view.get("attempt"), int) and view["attempt"] > seen)):
+            break
+        sleep(RERUN_POLL)
+    return True
 
 
 def _release_action(sha, commands, paths):
@@ -799,13 +911,16 @@ def _idle_facts(commands, paths):
     selector = _selector(paths)
     return Facts(hold=paths.hold.exists(), base_tip=_base_tip(commands),
                  installed_release=_installed_release(commands), selector_issue=selector["issue"],
-                 next_issue=_next_issue(commands))
+                 next_issue=_next_issue(commands), disabled_units=_cycle_units_disabled(commands))
 
 
 def _step_idle(document, commands, paths, now, clock, sleep):
     transition = decide(document, _idle_facts(commands, paths), now)
     if transition.document is None:
         return Result(transition.stage, None, transition.result, transition.reason)
+    if transition.action == "repair":
+        result = "ok" if _perform_resume(commands) else "wait"
+        return _finish(paths, transition.document, Result("idle", "repair", result, transition.reason), now)
     return _finish(paths, transition.document,
                    Result(transition.stage, None, transition.result, transition.reason), now)
 
@@ -833,6 +948,11 @@ def _step_qualify(document, commands, paths, now, clock, sleep):
                            Result("blocked", "rerun_security", "blocked", "security_rerun_failed"), now)
         return _finish(paths, transition.document,
                        Result("qualify", "rerun_security", "wait", "security_rerunning"), now)
+    if transition.action == "rerun_ci":
+        run = facts.push_run
+        taken = _rerun_ci(commands, run["id"], run["attempt"], sleep)
+        written = transition.document if taken else dict(transition.document, reason="ci_rerun_failed")
+        return _finish(paths, written, Result("qualify", "rerun_ci", "wait", written["reason"]), now)
     return _finish(paths, transition.document,
                    Result(transition.stage, None, transition.result, transition.reason), now)
 
@@ -841,8 +961,9 @@ def _step_quiesce(document, commands, paths, now, clock, sleep):
     facts = Facts(tasks=_task_inventory(commands), pending_publications=_pending_publications(paths))
     transition = decide(document, facts, now)
     if transition.action == "publish_once":
-        code, _ = _run(commands, [*USERCTL, "start", "gz-publish.service"])
-        if code == 0:
+        # The export moves a finished result into the outbox, the publisher opens its pull request.
+        published = _run(commands, EXPORT_START)[0] == 0 and _run(commands, PUBLISH_START)[0] == 0
+        if published:
             return _finish(paths, transition.document,
                            Result("quiesce", "publish_once", "ok", "publish_once"), now)
         return _finish(paths, dict(document, reason="publish_failed"),
@@ -858,8 +979,9 @@ def _step_quiesce(document, commands, paths, now, clock, sleep):
 
 
 def _step_intake_off(document, commands, paths, now, clock, sleep):
+    # The installed script of the previous release: the intake stages need no toolkit values.
     script = f"{RELEASE_ROOT}/releases/{document['previous']}/repository/factory/runtime/gf_deploy.sh"
-    ok = _run(commands, ["sudo", "-n", "bash", script, "intake-off", document["previous"]])[0] == 0
+    ok = _run(commands, [*NSENTER, "bash", script, "intake-off", document["previous"]])[0] == 0
     transition = decide(document, Facts(action_ok=ok), now)
     if ok:
         return _finish(paths, transition.document,
@@ -982,8 +1104,7 @@ def _release_hold(paths):
         print("continuation document invalid", file=sys.stderr)
         return 1
     if document is not None and document["stage"] == "blocked":
-        continuation.write_state(paths.state, _document("idle", target=None, previous=None, previous_issue=None,
-                                                        issue=None, attempt=0, since=now, reason=None), now=now)
+        continuation.write_state(paths.state, _idle_document(now), now=now)
         continuation.append_journal(paths.journal, {"ts": now, "stage": "idle", "action": "release",
                                                     "result": "ok", "reason": "released_by_operator",
                                                     "target": None, "attempt": 0})

@@ -2,8 +2,10 @@
 
 One document says whether a release transition holds the intake and the publication. Only the
 continuation coordinator writes it. The intake, the publish selector and the publisher read it
-and refuse while any stage other than idle is written. An absent document is idle; an invalid
-or unreadable document holds everything. The journal is appendix-only: one line per transition.
+and refuse while the document holds their kind: the intake from every stage other than idle, the
+publication from intake_off on (a finished result still leaves the stand while its base is
+qualified or the stand waits for its work). An absent document is idle; an invalid or unreadable
+document holds everything. The journal is appendix-only: one line per transition.
 """
 
 from __future__ import annotations
@@ -17,6 +19,9 @@ from pathlib import Path
 
 STAGES = ("idle", "qualify", "quiesce", "intake_off", "release", "rebind", "restart", "resume", "blocked")
 ACTIVE_STAGES = frozenset(STAGES) - {"idle"}
+# Stages in which the publication is open: nothing of the stand is stopped or moved yet.
+PUBLICATION_OPEN_STAGES = frozenset({"idle", "qualify", "quiesce"})
+HOLD_KINDS = ("intake", "publication")
 SCHEMA_VERSION = 1
 MAX_ATTEMPTS = 3
 MAX_BYTES = 4096
@@ -97,8 +102,12 @@ def read_state(path, *, now):
     return decode(raw, now=now)
 
 
-def hold(path=STATE_PATH, *, now=None):
-    """None when nothing holds the cycle, else a fixed code of the hold. Never raises."""
+def hold(path=STATE_PATH, *, now=None, kind="intake"):
+    """None when nothing holds the cycle, else a fixed code of the hold. Never raises.
+
+    kind "intake" (the default) holds in every stage other than idle. kind "publication" holds
+    only outside PUBLICATION_OPEN_STAGES. Any other kind holds like the intake.
+    """
     path = Path(path)
     try:
         raw = path.read_bytes()
@@ -110,7 +119,10 @@ def hold(path=STATE_PATH, *, now=None):
         document = decode(raw, now=int(time.time()) if now is None else now)
     except ContractError:
         return "continuation_invalid"
-    return None if document["stage"] == "idle" else "continuation_" + document["stage"]
+    stage = document["stage"]
+    if stage == "idle" or (kind == "publication" and stage in PUBLICATION_OPEN_STAGES):
+        return None
+    return "continuation_" + stage
 
 
 def write_state(path, document, *, now):

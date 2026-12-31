@@ -763,9 +763,10 @@ def main():
         return 1
     try:
         from getzilla_factory import continuation
-        hold = continuation.hold(continuation.STATE_PATH)
+        hold = continuation.hold(continuation.STATE_PATH, kind="publication")
         if hold is not None:
-            # A release transition holds the publication; the path unit or the timer starts the next attempt.
+            # A release transition holds the publication from intake_off on; the coordinator starts
+            # one publication itself at quiesce, and the path unit or the timer starts the next attempt.
             print("Factory publication held: " + hold, file=sys.stderr)
             return 1
         base = export.packet_scope.configured_base_ref()

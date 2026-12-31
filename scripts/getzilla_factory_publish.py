@@ -250,9 +250,10 @@ def main(args, *, base_ref=None, issue_number=None):
     mission = mission_args(base_ref, issue_number)
     mission_kwargs = {"issue_number": issue_number} if mission else {}
     from getzilla_factory import continuation
-    hold = continuation.hold(continuation.STATE_PATH)
+    hold = continuation.hold(continuation.STATE_PATH, kind="publication")
     if hold is not None:
-        # A release transition holds the publication; the path unit or the timer starts the next attempt.
+        # A release transition holds the publication from intake_off on; the coordinator starts
+        # one export itself at quiesce, and the path unit or the timer starts the next attempt.
         print("factory publish held: " + hold, file=sys.stderr)
         return 1
     ready, outbox = paths_for(base_ref)
