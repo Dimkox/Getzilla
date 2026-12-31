@@ -129,9 +129,8 @@ GF_CONSTRAINTS=<constraints> GF_TOOL_DIR=<toolkit>/factory/runtime bash
   stage. A failed publication run is repeated (`publish_failed`). Then the stand waits while the
   Linux-only outbox has a folder that is not reviewed (`publication_pending`). Clean: disable
   `getzilla-factory-publish-export.timer` (system), `gz-publish.timer`, `gz-automerge.timer`
-  and stop `gz-automerge.service` (user; a missing automerge unit is tolerated), disable
-  `getzilla-factory-publish-export.path` and `getzilla-factory-intake.path` (system) and
-  `gz-publish.path` (user; a missing path unit is tolerated, exit 5), stop
+  and stop `gz-automerge.service` (user), disable `getzilla-factory-publish-export.path` and
+  `getzilla-factory-intake.path` (system) and `gz-publish.path` (user), stop
   `getzilla-factory-worker.service getzilla-factory.service getzilla-factory-intake.service
   getzilla-factory-intake-sync.service getzilla-factory-publish-select.service
   getzilla-factory-publish-export.service` (system), `reset-failed` the worker and the server
@@ -206,6 +205,11 @@ The directory of the hold file is created by `hold`. The coordinator unit sets n
 `NoNewPrivileges`: every privileged stage is a `sudo -n nsenter -t 1 -n ...` of the stand, and
 with that flag the service manager refuses exactly that privilege gain (proved on the stand).
 
+A unit without a unit file (`systemctl is-enabled` answers 4) is tolerated for the automerge
+timer and the three path units, in `resume` as in `quiesce`; systemd 255 answers exit 1 for
+`enable` or `disable` of such a unit, so the exit code alone does not tell it from a failure: the
+coordinator asks `is-enabled` and fails on every other exit 1.
+
 ## Rollback
 
 A failed action from `release` on (or a failed `restart` verification) replays the same actions
@@ -220,6 +224,9 @@ bound gives every tip three tries, reruns of its push run included; after that `
 the tip with `attempts_exhausted` until the operator runs `release`.
 
 ## Reason codes
+
+The reason codes of the step lines of `run` and `step` and of the events (the hold that the
+readers answer is named in the section on preconditions):
 
 `hold`, `up_to_date`, `base_unavailable`, `release_unavailable`, `base_moved`,
 `attempts_exhausted`, `tip_moved`, `ci_running`, `ci_rerunning`, `ci_rerun_retry`,

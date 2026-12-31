@@ -781,11 +781,29 @@ def _resume_commands():
     ]
 
 
-def _perform_quiesce(commands):
-    for argv, tolerated in _quiesce_commands():
+def _unit_missing(commands, argv):
+    """True when the unit of one enable or disable command has no unit file (is-enabled answers 4)."""
+    manager = SYSTEMCTL if argv[0] == "sudo" else USERCTL
+    return _run(commands, [*manager, "is-enabled", argv[-1]])[0] == 4
+
+
+def _run_units(commands, plan):
+    """The unit commands of quiesce or resume; False on the first command that failed and is not
+    tolerated. Where the plan tolerates a missing unit (5), exit 1 is tolerated only when the unit
+    is really missing: systemd 255 answers 1 for enable or disable of a unit without a unit file."""
+    for argv, tolerated in plan:
         code, _ = _run(commands, argv)
-        if tolerated != "any" and code != 0 and code not in tolerated:
-            return False
+        if code == 0 or tolerated == "any" or code in tolerated:
+            continue
+        if 5 in tolerated and code == 1 and _unit_missing(commands, argv):
+            continue
+        return False
+    return True
+
+
+def _perform_quiesce(commands):
+    if not _run_units(commands, _quiesce_commands()):
+        return False
     for unit in deployed_units:
         if _run(commands, [*SYSTEMCTL, "is-active", unit])[0] != 3:
             return False
@@ -793,10 +811,8 @@ def _perform_quiesce(commands):
 
 
 def _perform_resume(commands):
-    for argv, tolerated in _resume_commands():
-        code, _ = _run(commands, argv)
-        if code != 0 and code not in tolerated:
-            return False
+    if not _run_units(commands, _resume_commands()):
+        return False
     _run(commands, INTAKE_START)
     return True
 
@@ -1298,7 +1314,7 @@ def _journal(connect=None):
     return 0
 
 
-def _release_hold(paths, connect=None):
+def _release_hold(paths, connect=None, clock=time.time):
     """The operator release: remove the hold file and clear a blocked document back to idle."""
     try:
         paths.hold.unlink()
@@ -1310,8 +1326,9 @@ def _release_hold(paths, connect=None):
     try:
         seq, document = continuation.read(connect=connect)
         if document is not None and document["stage"] == "blocked":
-            continuation.write(_idle_document(int(time.time())), Result("idle", "release", "ok", "released_by_operator"),
-                               expected_seq=seq, now=int(time.time()), connect=connect)
+            now = int(clock())
+            continuation.write(_idle_document(now), Result("idle", "release", "ok", "released_by_operator"),
+                               expected_seq=seq, now=now, connect=connect)
     except continuation.ContractError:
         print("continuation document invalid", file=sys.stderr)
         return 1
@@ -1334,7 +1351,7 @@ def _report(step):
     return 1 if result.result == "blocked" else 0
 
 
-def main(argv, paths=None, connect=None):
+def main(argv, paths=None, connect=None, clock=time.time):
     paths = paths if paths is not None else _default_paths()
     name = argv[1] if len(argv) > 1 else ""
     if name == "step":
@@ -1354,7 +1371,7 @@ def main(argv, paths=None, connect=None):
             return 1
         return 0
     if name == "release":
-        return _release_hold(paths, connect)
+        return _release_hold(paths, connect, clock)
     print("usage: gz_continue.py run|step|status|journal|hold|release", file=sys.stderr)
     return 2
 

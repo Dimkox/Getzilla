@@ -9,7 +9,6 @@ import io
 import json
 import sys
 import tempfile
-import time
 import unittest
 import unittest.mock
 from pathlib import Path
@@ -684,6 +683,31 @@ class QuiesceTests(StepCase):
         self.assertEqual(self.state()["stage"], "intake_off")
         self.assertEqual((self.commands.count(EXPORT_START), self.commands.count(PUBLISH_START)), (0, 0))
 
+    def test_9b_a_unit_without_a_unit_file_is_tolerated_only_where_the_plan_says_so(self):
+        # systemd 255 answers 1, not 5, for enable or disable of a unit that has no unit file.
+        disable = ["systemctl", "--user", "disable", "--now", "gz-automerge.timer"]
+        enabled = ["systemctl", "--user", "is-enabled", "gz-automerge.timer"]
+        self.active("quiesce", reason="publish_once")
+        self.tasks("")
+        self.inactive_units()
+        self.commands.answer(disable, code=1)
+        self.commands.answer(enabled, code=4)
+        result = self.step()
+        self.assertEqual((result.stage, result.result), ("intake_off", "ok"))
+        self.assertEqual(self.commands.count(enabled), 1)
+        self.fresh()
+        self.active("quiesce", reason="publish_once")
+        self.tasks("")
+        self.inactive_units()
+        # The same exit code of an installed unit is a failure: nothing after it runs.
+        before = len(self.commands.calls)
+        self.commands.answer(disable, code=1)
+        result = self.step()
+        self.assertEqual((result.stage, result.result, result.reason), ("quiesce", "wait", "quiesce_failed"))
+        self.assertEqual(self.state()["stage"], "quiesce")
+        self.assertEqual([call for call in self.commands.calls[before:] if "disable" in call or "stop" in call][-1],
+                         disable)
+
 
 class TransitionTests(StepCase):
     def test_10_intake_off_failure_blocks_without_release(self):
@@ -890,13 +914,12 @@ class AttemptBoundTests(StepCase):
         # A step that decides again what is already stored records nothing (no event without a change).
         self.assertEqual(len(self.journal()), records)
         self.fresh()
-        # The CLI release writes with the real clock; this scenario runs after it.
-        self.now = int(time.time()) + 5
         self.paths.hold.touch()
         self.remote_tip(TIP)
         self.installed(PREVIOUS)
         self.issues([], bound=(100,))
-        self.assertEqual(coordinator.main(["gz_continue.py", "release"], self.paths, self.memory.connect), 0)
+        self.assertEqual(coordinator.main(["gz_continue.py", "release"], self.paths, self.memory.connect,
+                                           lambda: self.now), 0)
         self.assertFalse(self.paths.hold.exists())
         state = self.state()
         self.assertEqual((state["stage"], state["attempt"]), ("idle", 0))
@@ -1209,6 +1232,7 @@ class ServiceLoopTests(StepCase):
         lines = self.loop(2)
         self.assertEqual([(line["stage"], line["result"], line["reason"]) for line in lines],
                          [(None, "blocked", "store_unavailable")] * 2)
+        self.assertEqual(self.sleeps, [coordinator.POLL["transient"]] * 2)
         self.assertIsNone(self.state())
         # The writer that came first is stored now; the next step reads the store again and goes on.
         self.memory.stale = False
