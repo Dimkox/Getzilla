@@ -157,7 +157,7 @@ class WorkerUnitInstallTests(unittest.TestCase):
         result = invoke("intake")
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn("--shell /usr/sbin/nologin getzilla-intake-sync", (self.root / "account").read_text())
-        self.assertEqual(len(list(self.units.iterdir())), 3)
+        self.assertEqual(len(list(self.units.iterdir())), 4)
         self.assertEqual(invoke("intake-off").returncode, 0)
         self.assertFalse(list(self.units.iterdir()))
         self.assertEqual(set((self.root / "actions").read_text().splitlines()), {"daemon-reload"})

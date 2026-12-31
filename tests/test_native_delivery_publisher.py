@@ -34,7 +34,7 @@ class ExistingPublisherTests(unittest.TestCase):
         self.assertEqual(triggers[:3], ['OnActiveSec=', 'OnUnitInactiveSec=', 'OnActiveSec=1s'])
         self.assertEqual(len(triggers), 4)
         self.assertTrue(triggers[-1].startswith('OnUnitInactiveSec='))
-        self.assertIn('OnUnitInactiveSec=10min\n', (units / 'gz-publish.timer.in').read_text())
+        self.assertIn('OnUnitInactiveSec=60s\n', (units / 'gz-publish.timer.in').read_text())
         sync = (units / 'getzilla-native-handoff-sync.timer.in').read_text()
 
         def seconds(text, name):
