@@ -1148,6 +1148,9 @@ POLL = {"idle": 15, "hold": 15, "ci": 20, "tasks": 10, "publication": 5, "eviden
         "transient": 20, "blocked": 60}
 # Calm looks at the idle facts (one every POLL["idle"]) before the idle step runs again by itself.
 IDLE_LOOKS = 60
+# The longest wait inside one step. After it the step ends without a record and the loop reads the
+# store again, so a document the operator wrote in between (release, hold) is seen during a long wait.
+WAIT_MAX = 1800
 
 
 def _run_status(commands, run_id):
@@ -1181,7 +1184,8 @@ def _idle_watch(commands, seen, sleep):
 
 
 def _await_event(result, commands, paths, seen, *, sleep):
-    """Sleep until the event this result waits for may have happened; the next step confirms it.
+    """Sleep until the event this result waits for may have happened; the next step confirms it. No
+    wait is longer than WAIT_MAX: then the step ends and the loop reads the store again.
 
     A step that moved the machine is followed by the next step at once. A step that waits is
     followed by a look at exactly its event: the CI run until GitHub says it is over, the task
@@ -1196,15 +1200,21 @@ def _await_event(result, commands, paths, seen, *, sleep):
         sleep(POLL["hold"])
         return seen
     if result.stage == "qualify" and reason in _CI_WAITS and result.run_id:
-        while _run_status(commands, result.run_id) not in ("completed", None):
+        for _ in range(WAIT_MAX // POLL["ci"]):
+            if _run_status(commands, result.run_id) in ("completed", None):
+                break
             sleep(POLL["ci"])
         return seen
     if result.stage == "quiesce" and reason == "tasks_active":
-        while _active_task_count(_task_inventory(commands) or {}) > 0:
+        for _ in range(WAIT_MAX // POLL["tasks"]):
+            if _active_task_count(_task_inventory(commands) or {}) == 0:
+                break
             sleep(POLL["tasks"])
         return seen
     if result.stage == "quiesce" and reason == "publication_pending":
-        while _pending_publications(paths) > 0:
+        for _ in range(WAIT_MAX // POLL["publication"]):
+            if _pending_publications(paths) == 0:
+                break
             sleep(POLL["publication"])
         return seen
     if reason in ("base_unavailable", "release_unavailable", "up_to_date"):

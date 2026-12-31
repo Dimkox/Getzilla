@@ -4,7 +4,10 @@ The coordinator moves the dev stand from a merged base commit to the next Factor
 without an operator (GZDEV-425, GZDEV-426). The user unit `gz-continue.service` runs
 `gz_continue.py run`: one step, the wait for exactly the event its result waits for, the next step.
 The user timer `gz-continue.timer` is the recovery only: it starts the service again five minutes
-after it stopped. Every step performs at most one stage transition and is safe to repeat.
+after it stopped. Every step performs at most one stage transition and is safe to repeat. No
+wait inside one step is longer than thirty minutes (`WAIT_MAX`): then the step ends without a
+record and the loop reads the store again, so a `release` or a `hold` of the operator is seen
+during a long wait.
 
 ## Commands of the operator tool
 

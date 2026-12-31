@@ -81,6 +81,13 @@ class Connection:
                 raise Refused("cycle_task_invalid")
             if event_reason is None or not continuation._REASON.fullmatch(event_reason):
                 raise Refused("cycle_reason_invalid")
+            # The check constraints of the tables: a violation is a check error, not a code of the function.
+            if ((run_id is not None and run_id <= 0) or (duration is not None and duration < 0)
+                    or len(event_reason) > continuation.MAX_REASON
+                    or (evidence_ref is not None and len(evidence_ref.encode()) > 512)
+                    or (action is not None and not re.fullmatch(r"[a-z_]{1,40}", action))
+                    or (issue is not None and issue <= 0) or (previous_issue is not None and previous_issue <= 0)):
+                raise Refused('new row in relation "cycle_events" violates check constraint')
             store.seq += 1
             store.state = (store.seq, 1, stage, target, previous, previous_issue, issue, attempt, since, reason)
             store.events.append(dict(zip(EVENTS, (store.seq, ts, task_id, run_id, stage, status, target, previous,

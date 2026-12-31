@@ -1216,6 +1216,20 @@ class ServiceLoopTests(StepCase):
         self.assertEqual((result.stage, result.result, result.reason), ("qualify", "ok", "base_moved"))
         self.assertEqual(self.state()["stage"], "qualify")
 
+    def test_39_no_wait_inside_a_step_is_longer_than_the_bound(self):
+        self.active("qualify", reason="base_moved")
+        self.installed(PREVIOUS)
+        self.remote_tip(TIP)
+        self.push_run(status="in_progress", conclusion=None)
+        status = ["gh", "run", "view", "77", "-R", REPO, "--json", "status"]
+        self.commands.answer(status, stdout='{"status":"in_progress"}\n')
+        self.loop(2)
+        polls = coordinator.WAIT_MAX // coordinator.POLL["ci"]
+        self.assertEqual(self.sleeps, [coordinator.POLL["ci"]] * (2 * polls))
+        self.assertEqual(self.commands.count(status), 2 * polls)
+        # The store and the facts are read again after every bound.
+        self.assertEqual(self.commands.count(["git", "-C", SOURCE, "ls-remote"]), 2)
+
     def test_36_the_intervals_are_the_measured_minima(self):
         self.assertEqual(coordinator.POLL, {"idle": 15, "hold": 15, "ci": 20, "tasks": 10, "publication": 5,
                                             "evidence_missing": 15, "pin_busy": 30, "transient": 20, "blocked": 60})
