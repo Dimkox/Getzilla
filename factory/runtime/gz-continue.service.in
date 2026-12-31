@@ -1,0 +1,13 @@
+[Unit]
+Description=Getzilla Factory continuation coordinator: one stage transition per run
+
+[Service]
+Type=oneshot
+UMask=0077
+NoNewPrivileges=true
+WorkingDirectory=/opt/getzilla-factory/current/repository
+ExecStart=/opt/getzilla-factory/current/venv/bin/python -IB /opt/getzilla-factory/current/repository/scripts/gz_continue.py step
+TimeoutStartSec=40min
+
+[Install]
+WantedBy=default.target
