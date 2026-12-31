@@ -26,6 +26,9 @@ if sys.platform == "linux":
 
     NS = coordinator.NSENTER
     from tests.test_gz_continue import BODY, EXPORT_START, INTAKE_START, INVOCATION, ISSUE_LIST, NOW, PUBLISH_START, REF, REPO, TIP, PREVIOUS, STAND_INVENTORY, StepCase
+else:
+    # The nightly Windows discovery imports the module: the cycle itself runs on Linux only.
+    StepCase = unittest.TestCase
 
 NEXT = 1400
 OLD_UNPROJECTING = 831
