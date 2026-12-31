@@ -2596,3 +2596,6 @@
 2026-12-31T19:54Z review 1 PR#1341 7b4de646: codex clean (comment 19:52 UTC); internal free-model review started (2 requests, fin9)
 2026-12-31T19:53Z coordinator 0 stand blocked attempts_exhausted on target 4ce93bdb: qualify -> ci_rerun_refused (run 53026725621 startup_failure) x3, fail-closed, no issue bound, previous_issue 1337; cause = GitHub Actions startup_failure for every new run since 16:07 UTC (external, owner; GZDEV-258 14233)
 2026-12-31T19:54Z review 1 PR#1341 7b4de646: codex clean (comment 19:52 UTC); internal free-model review started (2 requests, fin9)
+2026-12-31T20:12Z push 0 PR#1341 8dc59501905cd5eb0b8bd7491b5c231b85c29e69 (test_9e: user publisher exit 4 quiesces, exit 1 refuses; 77 tests OK, fitness pass, gate pass; pin = head)
+2026-12-31T20:12Z review 0 PR#1341 8dc59501905cd5eb0b8bd7491b5c231b85c29e69
+2026-12-31T20:10Z review 1 PR#1341 7b4de646: internal fin9 2x PASS particle-ai; Medium test_9c order = not a finding (first matching rule); Low untested publisher exit 4 -> test_9e; Medium tip-read/bind race and Low quiesce_failed overloaded -> GitHub issue
