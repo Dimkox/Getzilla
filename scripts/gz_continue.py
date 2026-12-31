@@ -133,10 +133,13 @@ RERUN_POLL = 5
 RERUN_WAIT = 180
 LABEL_CYCLE_SLEEP = 3
 LABEL_CYCLES = 6
+# The tries of the one addition of a label cycle: a request GitHub refused is asked again.
+LABEL_ADD_TRIES = 3
 JOURNAL_TAIL = 40
 HEX40 = re.compile(r"[0-9a-f]{40}")
-# The lock file of one step, beside the hold file.
+# The lock file of one step and the record of a label refresh in progress, beside the hold file.
 LOCK_NAME = "step.lock"
+REFRESH_NAME = "label-refresh.json"
 RUN_ENV = dict(os.environ, GH_PAGER="cat", GH_NO_UPDATE_NOTIFIER="1", GIT_TERMINAL_PROMPT="0")
 
 NSENTER = ("sudo", "-n", "nsenter", "-t", "1", "-n")
@@ -262,6 +265,12 @@ class Store:
                                       connect=self.connect, **event)
         return result
 
+    def record(self, document, result, now, **event):
+        """One event of an action that changed the stand and left the document as it is."""
+        self.seq = continuation.write(document, result, expected_seq=self.seq, now=now,
+                                      connect=self.connect, **event)
+        return result
+
 
 def _run_ref(run):
     """The reference of a CI run attempt: the evidence of every qualify step."""
@@ -360,7 +369,28 @@ def _decide_idle(document, facts, now):
     if facts.disabled_units:
         # A step that was killed after resume wrote idle leaves the cycle units disabled.
         return Transition("idle", "repair", _idle_document(now), "units_restored", "ok")
+    if facts.next_issue is not None and facts.next_issue == facts.selector_issue:
+        # The bound issue has no task: the intake did not take it (its start failed or a step was
+        # interrupted). Idle starts the intake again, bounded like a transition: a blocked document
+        # for the same release and issue is the record of a failed start and counts its attempt.
+        if _intake_attempt(document, facts) > continuation.MAX_ATTEMPTS:
+            blocked = _document("blocked", target=facts.installed_release, previous=document["previous"],
+                                previous_issue=document["previous_issue"], issue=facts.selector_issue,
+                                attempt=continuation.MAX_ATTEMPTS, since=document["since"],
+                                reason="attempts_exhausted")
+            return Transition("blocked", None, blocked, "attempts_exhausted", "blocked")
+        return Transition("idle", "intake", _idle_document(now), "intake_pending", "ok")
     return Transition("idle", None, None, "up_to_date", "nothing")
+
+
+def _intake_attempt(document, facts):
+    """The attempt of the next start of the intake for the bound issue: one more than a blocked
+    document that records a failed start for the same release and issue."""
+    if (document is not None and document["stage"] == "blocked"
+            and document["target"] == facts.installed_release and document["issue"] == facts.selector_issue
+            and document["reason"] in ("intake_failed", "attempts_exhausted")):
+        return document["attempt"] + 1
+    return 1
 
 
 def _failed_run(document, seen):
@@ -700,29 +730,40 @@ def _bound_issues(commands):
 
 
 def _label_events(commands, issue):
-    """The event records of one issue as the intake reads them; None when GitHub did not answer."""
-    code, out = _run(commands, ["gh", "api", f"repos/{REPOSITORY}/issues/{issue}/events?per_page=100"])
+    """The event records of one issue as the intake reads them, every page (an issue with more
+    than 100 events keeps its newest label event on a later page); None when GitHub did not answer.
+    gh --paginate --slurp answers one array of pages."""
+    code, out = _run(commands, ["gh", "api", f"repos/{REPOSITORY}/issues/{issue}/events?per_page=100",
+                                "--paginate", "--slurp"])
     try:
-        events = json.loads(out) if code == 0 else None
+        pages = json.loads(out) if code == 0 else None
     except ValueError:
-        events = None
-    return events if isinstance(events, list) else None
+        pages = None
+    if not isinstance(pages, list) or not all(isinstance(page, list) for page in pages):
+        return None
+    return [record for page in pages for record in page]
+
+
+def _owner_label(commands, issue):
+    """(state, event) of the ``factory`` label of the issue, read with the rule of the intake
+    (github_intake.owner_label): state True and the latest label event when the intake accepts the
+    label, a labeling by the owner; False and None when it does not; None and None when GitHub did
+    not answer. A label another actor applied is never refreshed into an owner label: that would
+    be an approval the owner did not give."""
+    events = _label_events(commands, issue)
+    if events is None:
+        return None, None
+    from getzilla_factory import github_intake
+    try:
+        return True, github_intake.owner_label(events)
+    except RuntimeError:
+        # The intake refuses this history (a label of another actor, a malformed record).
+        return False, None
 
 
 def _owner_labelled(commands, issue):
-    """True when the ``factory`` label of the issue is one the intake accepts: its latest label
-    event is a labeling by the owner (github_intake.owner_label). False when it is not, None when
-    GitHub did not answer. A label another actor applied is never refreshed into an owner label:
-    that would be an approval the owner did not give."""
-    events = _label_events(commands, issue)
-    if events is None:
-        return None
-    from getzilla_factory import github_intake
-    try:
-        github_intake.owner_label(events)
-    except (RuntimeError, ValueError, TypeError, KeyError, AttributeError, ImportError):
-        return False
-    return True
+    """True, False or None (GitHub did not answer) for the ``factory`` label of the issue."""
+    return _owner_label(commands, issue)[0]
 
 
 def _next_issue(commands):
@@ -917,10 +958,9 @@ def _perform_quiesce(commands):
 
 
 def _perform_resume(commands):
-    if not _run_units(commands, _resume_commands()):
-        return False
-    _run(commands, INTAKE_START)
-    return True
+    """The cycle units of the stand enabled again. The intake is not started here: it refuses while
+    a document is active, so the idle rules start it from idle (_step_intake) and verify the result."""
+    return _run_units(commands, _resume_commands())
 
 
 def _run_left(commands, run_id, sleep):
@@ -1006,43 +1046,164 @@ def _issue_updated(commands, issue):
     return _timestamp(value)
 
 
-def _label_cycle(commands, issue, clock, sleep):
+def _refresh_path(paths):
+    return paths.hold.parent / REFRESH_NAME
+
+
+def _write_refresh(paths, issue, event):
+    """The record of one refresh, written before its removal: the issue and the id of the owner
+    label event the cycle verified. A reader sees either the whole record or none."""
+    path = _refresh_path(paths)
+    temporary = path.with_name(path.name + ".new")
+    temporary.write_text(json.dumps({"issue": issue, "event": event}), encoding="utf-8", newline="\n")
+    os.replace(temporary, path)
+
+
+def _clear_refresh(paths):
+    try:
+        _refresh_path(paths).unlink()
+    except FileNotFoundError:
+        pass
+
+
+def _issue_open(commands, issue):
+    """True when the issue is open, False when it is not, None when GitHub did not answer."""
+    code, out = _run(commands, ["gh", "issue", "view", str(issue), "-R", REPOSITORY, "--json", "state"])
+    try:
+        state = json.loads(out).get("state") if code == 0 else None
+    except ValueError:
+        state = None
+    return None if not isinstance(state, str) else state == "OPEN"
+
+
+def _refresh_approved(before, removal, event):
+    """Whether ``removal`` is the removal of one refresh of the owner label event ``event``: the
+    intake accepts the history before the removal as a labeling by the owner with that id, and the
+    label was removed by the account that applied it."""
+    from getzilla_factory import github_intake
+    try:
+        verified = github_intake.owner_label(before)
+    except RuntimeError:
+        return False
+    applied = next((item for item in before if isinstance(item, dict) and item.get("id") == event), None)
+    remover = removal.get("actor") if isinstance(removal, dict) else None
+    applier = applied.get("actor") if isinstance(applied, dict) else None
+    same = isinstance(remover, dict) and isinstance(applier, dict) and remover.get("id") == applier.get("id")
+    return applied is not None and verified.id == event and verified.by_owner and same
+
+
+def _finish_refresh(commands, paths):
+    """Complete the label refresh a stopped step left unfinished; True when nothing is pending.
+
+    A refresh is recorded before the label is removed. A step that stops between the removal and
+    the addition leaves the issue without its label, which neither the coordinator nor the intake
+    takes again: the approval of the owner would be lost. The label is added again only when the
+    history of the issue still shows the recorded owner label event, then one removal by the same
+    account, then nothing: the addition completes the approval the owner gave and creates none.
+    Any other history (a label another actor applied, a newer labeling by the owner), a closed
+    issue or a record that is not of this contract replaces the record. False when GitHub did not
+    answer: the record stays and the next step completes the refresh.
+    """
+    try:
+        record = json.loads(_refresh_path(paths).read_bytes())
+    except FileNotFoundError:
+        return True
+    except (OSError, ValueError):
+        _clear_refresh(paths)
+        return True
+    if (not isinstance(record, dict) or type(record.get("issue")) is not int
+            or type(record.get("event")) is not int):
+        _clear_refresh(paths)
+        return True
+    issue = record["issue"]
+    records = _label_events(commands, issue)
+    if records is None:
+        return False
+    # The records come oldest first; the last factory label event is the newest one.
+    latest = None
+    for item in records:
+        if (isinstance(item, dict) and item.get("event") in ("labeled", "unlabeled")
+                and isinstance(item.get("label"), dict)
+                and str(item["label"].get("name", "")).lower() == "factory"):
+            latest = item
+    if latest is None or latest["event"] == "labeled":
+        # Nothing was removed, or the owner labelled the issue again: nothing to complete.
+        _clear_refresh(paths)
+        return True
+    if _refresh_approved(records[:records.index(latest)], latest, record["event"]):
+        opened = _issue_open(commands, issue)
+        if opened is None:
+            return False
+        if opened and _run(commands, ["gh", "issue", "edit", str(issue), "-R", REPOSITORY, "--add-label",
+                                      "factory"])[0] != 0:
+            return False
+    _clear_refresh(paths)
+    return True
+
+
+def _label_cycle(commands, issue, clock, sleep, paths):
     """Cycle the factory label until its label event is not older than the issue, at most 6 cycles.
+
+    True when the label is fresh. None when GitHub did not answer a read: the next step reads
+    again and nothing is rolled back for an unknown. False when the label is not one the owner
+    applied or a label command failed.
 
     Only an issue whose factory label the owner applied is cycled: the cycle re-applies the label
     with the credentials of the operator, and that must not turn the label of another actor into
     an approval of the owner. The update time is read again after every cycle: the cycle itself
     moves it, and the intake compares the label event with the update time it reads at its own run.
+    Every removal is recorded before it runs: a step that stops before the addition leaves the
+    issue without its label, and the next step adds it again from that record (_finish_refresh).
     """
-    if _owner_labelled(commands, issue) is not True:
-        return False
-    latest = _latest_label_event(commands, issue)
+    state, verified = _owner_label(commands, issue)
+    if state is not True:
+        return None if state is None else False
+    latest = _timestamp(verified.created_at)
     for _ in range(LABEL_CYCLES):
         updated = _issue_updated(commands, issue)
         if updated is None:
-            return False
+            return None
         if latest is not None and latest >= updated:
             return True
+        try:
+            _write_refresh(paths, issue, verified.id)
+        except OSError:
+            return False
         if _run(commands, ["gh", "issue", "edit", str(issue), "-R", REPOSITORY, "--remove-label",
                            "factory"])[0] != 0:
+            # The label may be removed or not: the record stays and the next step reads the history.
             return False
         sleep(LABEL_CYCLE_SLEEP)
-        if _run(commands, ["gh", "issue", "edit", str(issue), "-R", REPOSITORY, "--add-label",
-                           "factory"])[0] != 0:
+        for _ in range(LABEL_ADD_TRIES):
+            if _run(commands, ["gh", "issue", "edit", str(issue), "-R", REPOSITORY, "--add-label",
+                               "factory"])[0] == 0:
+                break
+            sleep(LABEL_CYCLE_SLEEP)
+        else:
             return False
+        _clear_refresh(paths)
         sleep(LABEL_CYCLE_SLEEP)
         latest = _latest_label_event(commands, issue)
+        if latest is None:
+            return None
     updated = _issue_updated(commands, issue)
-    return updated is not None and latest is not None and latest >= updated
+    if updated is None:
+        return None
+    return latest is not None and latest >= updated
 
 
 def _rebind_action(document, issue, commands, paths, clock, sleep):
-    """Label cycle for a new issue, then packet-worker and intake with the toolkit of the installed release."""
+    """Label cycle for a new issue, then packet-worker and intake with the toolkit of the installed
+    release. None when GitHub did not answer the label history: the step waits, nothing is rolled back."""
     installed = _installed_release(commands)
     if installed is None or not _build_toolkit(commands, paths, installed):
         return False
-    if issue != document["previous_issue"] and not _label_cycle(commands, issue, clock, sleep):
-        return False
+    if issue != document["previous_issue"]:
+        fresh = _label_cycle(commands, issue, clock, sleep, paths)
+        if fresh is None:
+            return None
+        if not fresh:
+            return False
     return (_deploy(commands, paths, installed, "packet-worker", document["target"], BASE_REF, str(issue))
             and _deploy(commands, paths, installed, "intake", document["target"]))
 
@@ -1124,6 +1285,8 @@ def _step_idle(document, commands, paths, now, clock, sleep, store):
                             previous_issue=facts.selector_issue, issue=None, attempt=1, since=now,
                             reason="resume_failed")
         return store.finish(document, blocked, failed, now)
+    if transition.action == "intake":
+        return _step_intake(document, transition, facts, commands, now, store)
     return store.finish(document, transition.document,
                         Result(transition.stage, None, transition.result, transition.reason), now)
 
@@ -1228,7 +1391,12 @@ def _step_rebind(document, commands, paths, now, clock, sleep, store):
         return store.finish(document, transition.document, Result("rebind", None, "wait", transition.reason), now)
     if transition.result == "blocked":
         return _fail_stage(document, transition.reason, commands, paths, clock, sleep, now, "rebind", store)
-    if not _rebind_action(document, transition.document["issue"], commands, paths, clock, sleep):
+    done = _rebind_action(document, transition.document["issue"], commands, paths, clock, sleep)
+    if done is None:
+        # GitHub did not answer the label history: an unknown is never a refusal that rolls back.
+        waited = _wait(document, "label_unavailable")
+        return store.finish(document, waited.document, Result("rebind", None, "wait", waited.reason), now)
+    if not done:
         return _fail_stage(document, "rebind_failed", commands, paths, clock, sleep, now, "rebind", store)
     return store.finish(document, transition.document, Result("restart", "rebind", "ok", "rebound"), now)
 
@@ -1250,7 +1418,8 @@ def _step_restart(document, commands, paths, now, clock, sleep, store):
 def _step_resume(document, commands, paths, now, clock, sleep, store):
     transition = decide(document, Facts(), now)
     # The receipt first (the bound issue and the duration of the whole transition), then idle:
-    # the intake and the publisher refuse while the document is active, and resume starts the intake.
+    # the intake and the publisher refuse while the document is active. The intake is started by
+    # the next step from idle, while the bound issue has no task (_step_intake).
     store.finish(document, dict(document, reason="resumed"),
                  Result("resume", "resume", "ok", "resumed"), now, duration=now - document["since"])
     store.finish(document, transition.document, Result("idle", "resume", "ok", "idle"), now)
@@ -1259,6 +1428,37 @@ def _step_resume(document, commands, paths, now, clock, sleep, store):
         return store.finish(transition.document, blocked,
                             Result("blocked", "resume", "blocked", "resume_failed"), now)
     return Result("idle", "resume", "ok", "resumed")
+
+
+def _step_intake(document, transition, facts, commands, now, store):
+    """Start the intake for the bound issue, which has no task, and verify the outcome.
+
+    The intake refuses while a document is active: the record of a failed start (a blocked
+    document) is cleared to idle first. The service is a oneshot and start returns when it ended:
+    the issue has its task then, or the intake refused it or did not finish. Exit 0 alone is not a
+    success (a scan deferred under a GitHub rate limit ends with 0 and no task). A start after
+    which the issue has no task is one failed attempt of the bound (the idle rules count it).
+    """
+    idle = transition.document
+    if document is not None and document["stage"] == "blocked":
+        store.finish(document, idle, Result("idle", "intake", "ok", "intake_retry"), now)
+    issue = facts.selector_issue
+    _run(commands, INTAKE_START)
+    bound = _bound_issues(commands)
+    if bound is None:
+        # The database did not answer: the outcome is unknown, so nothing is counted and the next
+        # step reads it again.
+        return Result("idle", "intake", "wait", "intake_unverified")
+    if issue in bound:
+        return store.record(idle, Result("idle", "intake", "ok", "intake_started"), now,
+                            evidence_ref=f"github.com/{REPOSITORY}/issues/{issue}")
+    failed = _document("blocked", target=facts.installed_release,
+                       previous=document["previous"] if document is not None and document["stage"] == "blocked"
+                       else facts.installed_release,
+                       previous_issue=facts.selector_issue, issue=issue, attempt=_intake_attempt(document, facts),
+                       since=document["since"] if document is not None and document["stage"] == "blocked" else now,
+                       reason="intake_failed")
+    return store.finish(idle, failed, Result("blocked", "intake", "blocked", "intake_failed"), now)
 
 
 _STEPS = {"idle": _step_idle, "qualify": _step_qualify, "quiesce": _step_quiesce, "intake_off": _step_intake_off,
@@ -1407,6 +1607,10 @@ def run_step(commands, paths, *, clock=time.time, sleep=time.sleep, connect=None
     if lock is None:
         return Result(None, None, "wait", "step_locked")
     try:
+        # Under the lock: a label refresh a stopped step left is completed before anything is read
+        # or decided, so no decision sees an issue without the label the owner applied.
+        if not _finish_refresh(commands, paths):
+            return Result(None, None, "wait", "label_refresh")
         return _step(commands, paths, clock, sleep, connect)
     finally:
         lock.close()

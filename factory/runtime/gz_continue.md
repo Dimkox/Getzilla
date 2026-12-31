@@ -20,6 +20,9 @@ during a long wait.
   file, that spans the read of the store, the action and the write. A second runner (the service
   and `step` by hand at the same moment) gets `step_locked` (RETRY) and reads, runs and writes
   nothing; a lock file that cannot be opened is `step_lock_unavailable` and runs nothing either.
+  Under the same lock a step first completes a label refresh a stopped step left
+  (`label-refresh.json` in the same directory; `label_refresh`, RETRY, while GitHub does not
+  answer), so no decision sees an issue without the label the owner applied.
 - `status` — the state row with its sequence; `{"stage": "idle", "seq": 0}` when none is stored.
 - `journal` — the last 40 events of the cycle, oldest first.
 - `hold` — create `~/.local/state/gz-continue/HOLD`. While it exists the coordinator does nothing
@@ -120,17 +123,29 @@ GF_CONSTRAINTS=<constraints> GF_TOOL_DIR=<toolkit>/factory/runtime bash
   issue exists: transition B. Tip equal, no next issue and an installed cycle unit (a timer or
   a path unit of the six that `resume` enables; a unit that is not installed is not one) is
   not enabled — read with `systemctl is-enabled`, which needs no privilege — the resume commands
-  run again with one intake (`units_restored`): a step that was killed after `resume` wrote
-  `idle` must not leave the stand without its timers. A repair that fails is recorded once (the
-  document becomes `blocked` with `resume_failed`, one FAIL event; `status` shows it) and is
-  tried again by the next idle step until the units are enabled.
+  run again (`units_restored`): a step that was killed after `resume` wrote `idle` must not leave
+  the stand without its timers. A repair that fails is recorded once (the document becomes
+  `blocked` with `resume_failed`, one FAIL event; `status` shows it) and is tried again by the
+  next idle step until the units are enabled. Tip equal and the bound issue (the one the selector
+  names) is itself the next issue, so it has no task: the intake did not take it (its start
+  failed or a step was interrupted). The intake is started from idle (`intake_pending`, then
+  `intake_started` with the issue as evidence) and the outcome is verified, never assumed: the
+  service is a oneshot, so when `start` returns the issue has its task or the intake refused it
+  or did not finish (exit 0 alone is not a success: a scan deferred under a GitHub rate limit ends
+  with 0 and no task). A start that leaves the issue without a task is `blocked` / `intake_failed`
+  (FAIL) and counts an attempt, like a transition: the next idle step clears the record to idle
+  (`intake_retry`) and starts the intake again; after three starts the stand blocks with
+  `attempts_exhausted` until the operator runs `release`. A database that does not answer after a
+  start counts nothing (`intake_unverified`, RETRY).
 - The next issue is the lowest number among the open labelled issues that have no task in
   `factory.tasks`, **that the intake itself would admit** and **whose `factory` label the owner
   applied**: the REST list
   `gh api repos/Dimkox/Getzilla/issues?labels=factory&state=open` is read with the projection
   rule of the intake (`github_intake._project`: owner, open, not a pull request, a plan that
   builds) and the packet checks of its plan (`packet_scope.checks`); then the label history of
-  each candidate in order is read (`…/issues/N/events`) with the rule of the intake
+  each candidate in order is read (`gh api …/issues/N/events?per_page=100 --paginate --slurp`,
+  every page: an issue with more than 100 events keeps its newest label event on a later page)
+  with the rule of the intake
   (`github_intake.owner_label`: the newest `factory` label event is a labeling by the owner).
   An issue that does not project (for example #831, #832 and #833 on the dev stand) is never
   bound; one whose label another actor applied is passed over, never bound and never cycled (the
@@ -202,10 +217,21 @@ GF_CONSTRAINTS=<constraints> GF_TOOL_DIR=<toolkit>/factory/runtime bash
   otherwise the next open `factory` issue without a task that the intake would admit, or the
   previous issue. A new issue gets the
   label cycle — only for a `factory` label the owner applied (`owner_label` is read first; any
-  other label is refused, the rebind fails and rolls back): the latest `labeled` event **of the `factory` label** and the update time of the
-  issue are read, and while the event is older than the update time (at most 6 cycles) the
-  `factory` label is removed, 3 s, added, 3 s; the update time is read again after every cycle
-  (the cycle itself moves it, and the intake compares the event with the time it reads itself).
+  other label is refused, the rebind fails and rolls back; an answer GitHub does not give is the
+  wait `label_unavailable`, never a rollback: an unknown is not a refusal): the latest `labeled`
+  event **of the `factory` label** and the update time of the issue are read, and while the event
+  is older than the update time (at most 6 cycles) the `factory` label is removed, 3 s, added
+  (a request GitHub refuses is asked again, at most three times), 3 s; the update time is read
+  again after every cycle (the cycle itself moves it, and the intake compares the event with the
+  time it reads itself). Every removal is recorded before it runs
+  (`~/.local/state/gz-continue/label-refresh.json`: the issue and the id of the owner label event
+  the cycle verified): a step that stops between the removal and the addition leaves the issue
+  without its label, which neither the coordinator nor the intake would take again. The next step
+  completes the refresh before anything is read or decided, and only from the history of the
+  issue: the recorded owner event, then one removal by the same account, then nothing — the label
+  is added again (`label_refresh`, RETRY while GitHub does not answer). Any other history (a
+  label another actor applied, a newer labeling by the owner), a closed issue or a record that is
+  not of this contract replaces the record; the record alone never adds a label.
   Then the deployed stages `packet-worker <tip> l5/linux-only-20261225 <issue>` and
   `intake <tip>` with the toolkit of the installed release.
 - `restart` — the deployed stage `restart` with the toolkit of the installed release; then
@@ -218,9 +244,10 @@ GF_CONSTRAINTS=<constraints> GF_TOOL_DIR=<toolkit>/factory/runtime bash
   `duration` of the whole transition), then `idle` (the intake and the publisher refuse while the
   document is active), then enables `getzilla-factory-publish-export.timer` (system),
   `gz-publish.timer`, the three path units and `gz-automerge.timer` (user; a missing unit is
-  tolerated), and starts `getzilla-factory-intake.service` once (a non-zero exit is not a
-  failure: the intake writes its own journal line). A resume that fails is recorded as
-  `blocked` / `resume_failed` right after.
+  tolerated). The intake is not started here: the intake refuses an active document, and a start
+  whose result nobody verified is not a success. The next step starts it from idle while the
+  bound issue has no task (see the idle rules). A resume that fails is recorded as `blocked` /
+  `resume_failed` right after.
 
 ## What the loop waits for
 
@@ -293,10 +320,11 @@ readers answer is named in the section on preconditions):
 `security_failed`, `qualified`, `tasks_active`, `publish_once`, `publish_failed`,
 `publication_pending`, `quiesce_failed`, `quiesced`, `intake_off`, `intake_off_failed`,
 `release_unqualified`, `stage_untrusted`, `released`, `release_failed`, `rebound`,
-`issue_unavailable`, `issue_changed`, `rebind_failed`, `no_issue`, `restarted`,
-`restart_failed`, `resumed`, `idle`, `units_restored`, `resume_failed`, `rollback_failed`,
-`released_by_operator`, `continuation_invalid`, `store_unavailable`, `step_failed`,
-`step_locked`, `step_lock_unavailable`.
+`issue_unavailable`, `issue_changed`, `label_unavailable`, `label_refresh`, `rebind_failed`,
+`no_issue`, `restarted`, `restart_failed`, `resumed`, `idle`, `units_restored`, `intake_pending`,
+`intake_started`, `intake_retry`, `intake_unverified`, `intake_failed`, `resume_failed`,
+`rollback_failed`, `released_by_operator`, `continuation_invalid`, `store_unavailable`,
+`step_failed`, `step_locked`, `step_lock_unavailable`.
 
 ## What the coordinator never does
 

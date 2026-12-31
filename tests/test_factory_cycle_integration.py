@@ -25,7 +25,7 @@ if sys.platform == "linux":
     from scripts import gz_continue as coordinator
 
     NS = coordinator.NSENTER
-    from tests.test_gz_continue import BODY, EXPORT_START, INTAKE_START, INVOCATION, ISSUE_LIST, NOW, PUBLISH_START, REF, REPO, TIP, PREVIOUS, STAND_INVENTORY, StepCase
+    from tests.test_gz_continue import BODY, EXPORT_START, INTAKE_START, INVOCATION, ISSUE_LIST, NOW, PUBLISH_START, REF, REPO, TIP, PREVIOUS, STAND_INVENTORY, StepCase, labelled, pages
 else:
     # The nightly Windows discovery imports the module: the cycle itself runs on Linux only.
     StepCase = unittest.TestCase
@@ -142,11 +142,8 @@ class CycleTests(StepCase):
         self.commands.answer(["gh", "issue", "view", str(NEXT), "-R", REPO],
                              stdout=json.dumps({"updatedAt": "2026-12-30T12:00:00Z"}))
         events = ["gh", "api", f"repos/{REPO}/issues/{NEXT}/events?per_page=100"]
-        self.commands.answer(events, stdout=json.dumps([{"event": "labeled", "created_at": "2026-12-30T11:00:00Z",
-                                                           "label": {"name": "factory"}}]),
-                             once=True)
-        self.commands.answer(events, stdout=json.dumps([{"event": "labeled", "created_at": "2026-12-30T12:00:00Z",
-                                                           "label": {"name": "factory"}}]))
+        self.commands.answer(events, stdout=pages(labelled(1, "2026-12-30T11:00:00Z")), once=True)
+        self.commands.answer(events, stdout=pages(labelled(2, "2026-12-30T12:00:00Z")))
         result = self.step()
         self.assertEqual((result.stage, result.result, result.reason), ("restart", "ok", "rebound"))
         self.assertEqual(self.sleeps, [3, 3])
@@ -166,11 +163,20 @@ class CycleTests(StepCase):
         self.commands.on(INTAKE_START, lambda argv: seen.append(self.memory.hold(self.now)))
         result = self.step()
         self.assertEqual((result.stage, result.result, result.reason), ("idle", "ok", "resumed"))
-        self.assertEqual(seen, [None])
+        self.assertEqual(seen, [])
         self.assert_cycle(intake=None, publication=None)
-        self.assertEqual(self.commands.count(INTAKE_START), 1)
+        self.assertEqual(self.commands.count(INTAKE_START), 0)
         receipt = self.journal()[-2]
         self.assertEqual((receipt["action"], receipt["issue"], receipt["duration"]), ("resume", NEXT, self.now - NOW))
+        # The bound issue has no task: the next step starts the intake from idle (the intake refuses
+        # a held cycle) and verifies that the issue got one.
+        self.commands.on(INTAKE_START, lambda argv: self.bound(1331, NEXT))
+        result = self.step()
+        self.assertEqual((result.stage, result.action, result.result, result.reason),
+                         ("idle", "intake", "ok", "intake_started"))
+        self.assertEqual(seen, [None])
+        self.assertEqual(self.commands.count(INTAKE_START), 1)
+        self.assertEqual(self.journal()[-1]["reason_code"], "intake_started")
         # The intake guard admits the worker the coordinator verified: young, but the same process
         # three observations five seconds apart without one automatic restart.
         guard_facts = {"ActiveState": "active", "SubState": "running", "MainPID": "130", "StatusText": text,

@@ -49,6 +49,25 @@ TIP_TEXT = f"Factory packet v2 {TIP} {INVOCATION} {REF} issue=101"
 PREVIOUS_TEXT = f"Factory packet v2 {PREVIOUS} {INVOCATION} {REF} issue=100"
 # The task inventory of the dev stand on 2026-12-31: nothing active, 99 results wait for a human.
 STAND_INVENTORY = "cancelled|6\ndead|28\nneeds_human|59\nready_for_human|99\nsuperseded|1\n"
+OWNER = {"login": "Dimkox", "id": 4_751_099}
+HISTORY_101 = ["gh", "api", f"repos/{REPO}/issues/101/events?per_page=100"]
+STATE_101 = ["gh", "issue", "view", "101", "-R", REPO, "--json", "state"]
+REMOVE_101 = ["gh", "issue", "edit", "101", "-R", REPO, "--remove-label", "factory"]
+ADD_101 = ["gh", "issue", "edit", "101", "-R", REPO, "--add-label", "factory"]
+REFRESH = "label-refresh.json"
+
+
+def labelled(event_id, when, actor=OWNER):
+    return {"id": event_id, "event": "labeled", "created_at": when, "label": {"name": "factory"}, "actor": actor}
+
+
+def unlabelled(event_id, when, actor=OWNER):
+    return {"id": event_id, "event": "unlabeled", "created_at": when, "label": {"name": "factory"}, "actor": actor}
+
+
+def pages(*records):
+    """The answer of gh api --paginate --slurp: one array that holds the pages of the records."""
+    return json.dumps([list(records)])
 BODY = """The module answers a bare TypeError for an unhashable identifier. On the base the new test fails with AssertionError.
 
 ## AC
@@ -220,9 +239,15 @@ class StepCase(unittest.TestCase):
         patcher = unittest.mock.patch.object(coordinator, "_owner_labelled", return_value=True)
         patcher.start()
         self.addCleanup(patcher.stop)
-        self.commands.answer([*NS, "docker", "exec", "getzilla-factory-postgres", "psql", "-U", "postgres",
-                              "-d", "factory_lab", "-At", "-c", DISTINCT_SQL],
-                             stdout="".join(f"Dimkox/Getzilla/issues/{n}\n" for n in bound))
+        self.bound(*bound)
+
+    def bound(self, *numbers, code=0):
+        """The issues that have a task (the source ids of the tasks of the packet); this answer
+        replaces an earlier one. code 1: the database does not answer."""
+        prefix = [*NS, "docker", "exec", "getzilla-factory-postgres", "psql", "-U", "postgres",
+                  "-d", "factory_lab", "-At", "-c", DISTINCT_SQL]
+        self.commands.rules = [rule for rule in self.commands.rules if rule[0] != tuple(prefix)]
+        self.commands.answer(prefix, code=code, stdout="".join(f"Dimkox/Getzilla/issues/{n}\n" for n in numbers))
 
     def push_run(self, *, status="completed", conclusion="success", attempt=1, tip=TIP, run_id=77, once=False):
         self.commands.answer(["gh", "run", "list", "-R", REPO, "--branch", REF],
@@ -290,14 +315,16 @@ class StepCase(unittest.TestCase):
         self.commands.answer(["systemctl", "--user", "is-active"], code=3)
 
     def issue_101_events(self, first, second=None):
+        """The label history of #101: the owner labelled it at ``first`` (older than the update time
+        of the issue, so one cycle is needed) and again at ``second`` after the cycle."""
         self.commands.answer(["gh", "issue", "view", "101", "-R", REPO],
                              stdout=json.dumps({"updatedAt": "2026-12-30T12:00:00Z"}))
-        events = ["gh", "api", f"repos/{REPO}/issues/101/events?per_page=100"]
-        self.commands.answer(events, stdout=json.dumps([{"event": "labeled", "created_at": first,
-                                                           "label": {"name": "factory"}}]), once=True)
+        self.commands.answer(HISTORY_101, stdout=pages(labelled(1, first)), once=True)
         if second is not None:
-            self.commands.answer(events, stdout=json.dumps([{"event": "labeled", "created_at": second,
-                                                           "label": {"name": "factory"}}]))
+            self.commands.answer(HISTORY_101, stdout=pages(labelled(2, second)))
+
+    def record(self):
+        return json.loads((self.paths.hold.parent / REFRESH).read_text(encoding="utf-8"))
 
 
 class IdleTests(StepCase):
@@ -329,7 +356,8 @@ class IdleTests(StepCase):
         self.commands.answer(["systemctl", "is-enabled", "getzilla-factory-intake.path"], code=4)
         result = self.step()
         self.assertEqual((result.stage, result.action, result.result, result.reason), ("idle", "repair", "ok", "units_restored"))
-        self.assertEqual(self.commands.count(INTAKE_START), 1)
+        # The bound issue has its task: the repair restores the units and starts no intake.
+        self.assertEqual(self.commands.count(INTAKE_START), 0)
         self.assertEqual(self.commands.count([*NS, "systemctl", "enable", "--now", "getzilla-factory-publish-export.timer"]), 1)
         self.assertEqual(self.commands.count(["systemctl", "--user", "enable", "--now", "gz-publish.path"]), 1)
         self.assertEqual(self.state()["stage"], "idle")
@@ -360,14 +388,15 @@ class IdleTests(StepCase):
         self.assertEqual((second.stage, second.result, second.reason), ("blocked", "blocked", "resume_failed"))
         self.assertEqual(self.journal(), events)
         self.assertTrue(all("stop" not in call and "disable" not in call for call in self.commands.calls))
-        # The units can be enabled again: the repair ends the block with one intake and nothing else.
+        # The units can be enabled again: the repair ends the block without an intake start (the
+        # bound issue has its task; the idle rules start the intake only for an issue without one).
         self.commands.answer(enable, code=0)
         third = self.step()
         self.assertEqual((third.stage, third.result, third.reason), ("idle", "ok", "units_restored"))
         self.assertEqual(self.state()["stage"], "idle")
         self.assertEqual([(event["status"], event["reason_code"]) for event in self.journal()[-1:]],
                          [("PASS", "units_restored")])
-        self.assertEqual(self.commands.count(INTAKE_START), 1)
+        self.assertEqual(self.commands.count(INTAKE_START), 0)
 
     def test_2_idle_newer_tip_enters_qualify_and_hold_stops_it(self):
         self.remote_tip(TIP)
@@ -443,18 +472,53 @@ class IdleTests(StepCase):
 
         self.issues([101, 102], bound=(100,))
         with unittest.mock.patch.object(coordinator, "_owner_labelled", side_effect=self.real_owner_labelled):
-            self.commands.answer(history(101), stdout=json.dumps([labelled(1, "2026-12-30T11:00:00Z", other)]))
-            self.commands.answer(history(102), stdout=json.dumps([labelled(2, "2026-12-30T11:00:00Z", owner)]),
+            self.commands.answer(history(101), stdout=pages(labelled(1, "2026-12-30T11:00:00Z", other)))
+            self.commands.answer(history(102), stdout=pages(labelled(2, "2026-12-30T11:00:00Z", owner)),
                                  once=True)
             self.assertEqual(coordinator._next_issue(self.commands), 102)
             # The newest labeling decides: one by another actor after the owner's is not an owner label.
-            self.commands.answer(history(102), stdout=json.dumps([labelled(2, "2026-12-30T11:00:00Z", owner),
-                                                                  labelled(3, "2026-12-30T12:00:00Z", other)]),
+            self.commands.answer(history(102), stdout=pages(labelled(2, "2026-12-30T11:00:00Z", owner),
+                                                           labelled(3, "2026-12-30T12:00:00Z", other)),
                                  once=True)
             self.assertEqual(coordinator._next_issue(self.commands), None)
             self.assertIsNone(coordinator._owner_labelled(self.commands, 103))
             self.commands.answer(history(102), code=1)
             self.assertEqual(coordinator._next_issue(self.commands), None)
+
+    def test_3e_the_label_history_is_read_to_its_last_page(self):
+        # gh --paginate --slurp answers one array of pages. An issue with more than 100 events keeps
+        # its newest label event on a later page: the first page alone would pass an issue whose
+        # newest label another actor applied.
+        history = ["gh", "api", f"repos/{REPO}/issues/101/events?per_page=100"]
+        later = [{"event": "commented", "id": 50}, labelled(2, "2026-12-30T12:00:00Z", {"login": "someone", "id": 7})]
+        by_other = json.dumps([[labelled(1, "2026-12-30T11:00:00Z")], later])
+        by_owner = json.dumps([[labelled(1, "2026-12-30T11:00:00Z")],
+                               [{"event": "commented", "id": 50}, labelled(2, "2026-12-30T12:00:00Z")]])
+        with unittest.mock.patch.object(coordinator, "_owner_labelled", side_effect=self.real_owner_labelled):
+            for answer, expected in ((by_other, False), (by_owner, True)):
+                with self.subTest(expected=expected):
+                    self.fresh()
+                    self.commands.answer(history, stdout=answer)
+                    self.assertIs(coordinator._owner_labelled(self.commands, 101), expected)
+                    # The pages are one history, oldest first.
+                    self.assertEqual(coordinator._label_events(self.commands, 101), json.loads(answer)[0] + json.loads(answer)[1])
+        for answer in (json.dumps([labelled(1, "2026-12-30T11:00:00Z")]), "not json", "{}"):
+            with self.subTest(answer=answer):
+                self.fresh()
+                self.commands.answer(history, stdout=answer)
+                # Not of this shape: None, never a history to judge by.
+                self.assertIsNone(coordinator._label_events(self.commands, 101))
+        self.fresh()
+        self.commands.answer(history, code=1)
+        self.assertIsNone(coordinator._label_events(self.commands, 101))
+        self.fresh()
+        self.commands.answer(history, stdout=by_owner)
+        # A broken deployment is a defect of the step, never a label of another actor: an import
+        # error is not swallowed as a refusal of the intake rule.
+        from getzilla_factory import github_intake
+        with unittest.mock.patch.object(github_intake, "owner_label", side_effect=ImportError("broken")):
+            with self.assertRaises(ImportError):
+                coordinator._owner_labelled(self.commands, 101)
 
 
 class QualifyTests(StepCase):
@@ -805,7 +869,9 @@ class TransitionTests(StepCase):
         self.assertEqual(worker[12:16], ["packet-worker", PREVIOUS, REF, "100"])
         self.assertEqual(self.deploy_calls("intake")[-1][12:14], ["intake", PREVIOUS])
         self.assertEqual(self.deploy_calls("restart")[-1][12], "restart")
-        self.assertEqual(self.commands.count(INTAKE_START), 1)
+        # The rollback restores the units of the stand; the intake is started by the idle rules
+        # only while the restored issue has no task.
+        self.assertEqual(self.commands.count(INTAKE_START), 0)
         self.assertEqual(self.commands.count([*NS, "systemctl", "enable", "--now",
                                               "getzilla-factory-publish-export.timer"]), 1)
 
@@ -950,7 +1016,20 @@ class TransitionTests(StepCase):
         self.assertEqual((result.stage, result.result, result.reason), ("resume", "ok", "restarted"))
         result = self.step()
         self.assertEqual((result.stage, result.result, result.reason), ("idle", "ok", "resumed"))
-        self.assertEqual(self.commands.count(INTAKE_START), 1)
+        # Resume enables the units and starts no intake: the intake refuses while a document is
+        # active. The next step starts it from idle, because the bound issue has no task, and the
+        # intake gives it one.
+        self.assertEqual(self.commands.count(INTAKE_START), 0)
+        self.remote_tip(TIP)
+        seen = []
+        self.commands.on(INTAKE_START, lambda argv: (seen.append(self.state()["stage"]), self.bound(100, 101)))
+        result = self.step()
+        self.assertEqual((result.stage, result.action, result.result, result.reason),
+                         ("idle", "intake", "ok", "intake_started"))
+        self.assertEqual((seen, self.commands.count(INTAKE_START)), (["idle"], 1))
+        event = self.journal()[-1]
+        self.assertEqual((event["stage"], event["status"], event["reason_code"], event["evidence_ref"]),
+                         ("idle", "PASS", "intake_started", f"github.com/{REPO}/issues/101"))
         # The same state without a readable qualification is refused and nothing is deployed.
         self.fresh()
         self.clear()
@@ -1077,12 +1156,129 @@ class TransitionTests(StepCase):
         # The cycle re-applies the label with the credentials of the operator: it runs only for a
         # label the owner applied, and never turns the label of another actor into an approval.
         history = ["gh", "api", f"repos/{REPO}/issues/101/events?per_page=100"]
-        self.commands.answer(history, stdout=json.dumps([
-            {"id": 1, "event": "labeled", "created_at": "2026-12-30T11:00:00Z", "label": {"name": "factory"},
-             "actor": {"login": "someone", "id": 7}}]))
+        self.commands.answer(history, stdout=pages(labelled(1, "2026-12-30T11:00:00Z", {"login": "someone", "id": 7})))
         with unittest.mock.patch.object(coordinator, "_owner_labelled", side_effect=self.real_owner_labelled):
-            self.assertFalse(coordinator._label_cycle(self.commands, 101, lambda: self.now, self.sleep))
+            self.assertIs(coordinator._label_cycle(self.commands, 101, lambda: self.now, self.sleep, self.paths), False)
         self.assertEqual(self.commands.count(["gh", "issue", "edit"]), 0)
+        self.assertFalse((self.paths.hold.parent / REFRESH).exists())
+
+    def test_12e_a_label_refresh_a_stopped_step_left_is_completed_by_the_next_step(self):
+        # The cycle records the refresh (the issue and the owner label event it verified) before it
+        # removes the label. GitHub refuses every addition here: the stage fails and rolls back, and
+        # the record stays. The next step reads the history: the owner event, then one removal by
+        # the same account. It adds the label again from the record, clears it, and only then decides.
+        self.rollback_answers()
+        self.installed(TIP)
+        self.remote_tip(TIP)
+        self.issues([101], bound=(100,))
+        self.commands.answer(STATE_101, stdout='{"state":"OPEN"}')
+        self.issue_101_events("2026-12-30T11:00:00Z", "2026-12-30T11:00:00Z")
+        self.commands.answer(ADD_101, code=1)
+        self.active("rebind", issue=None, reason="released")
+        result = self.step()
+        self.assertEqual((result.stage, result.result, result.reason), ("blocked", "blocked", "rebind_failed"))
+        self.assertEqual(self.commands.count(ADD_101), coordinator.LABEL_ADD_TRIES)
+        self.assertEqual(self.record(), {"issue": 101, "event": 1})
+        # A stand where the step stopped right after the removal: the history shows it.
+        self.fresh()
+        self.installed(TIP)
+        self.remote_tip(TIP)
+        self.issues([101], bound=(100,))
+        self.commands.answer(STATE_101, stdout='{"state":"OPEN"}')
+        self.commands.answer(HISTORY_101, stdout=pages(labelled(1, "2026-12-30T11:00:00Z"),
+                                                       unlabelled(3, "2026-12-30T11:00:03Z")))
+        result = self.step()
+        self.assertEqual(self.commands.count(ADD_101), 1)
+        self.assertFalse((self.paths.hold.parent / REFRESH).exists())
+        # The approved issue is labelled again and the idle rules take it as transition B.
+        self.assertEqual((result.stage, result.result, result.reason), ("quiesce", "ok", "rebind_needed"))
+        self.assertEqual(self.state()["issue"], 101)
+
+    def test_12f_the_refresh_record_decides_from_the_history_never_from_its_presence(self):
+        # The record alone adds nothing: the history must still show the recorded owner event and
+        # one removal by the same account. Another actor's label, a closed issue, a record that is
+        # not of this contract: nothing is added. No answer from GitHub: the record stays.
+        def stand(history=None, state='{"state":"OPEN"}'):
+            self.commands = FakeCommands()
+            if history is not None:
+                self.commands.answer(HISTORY_101, stdout=history)
+            self.commands.answer(STATE_101, stdout=state)
+            self.paths.hold.parent.joinpath(REFRESH).write_text(
+                json.dumps({"issue": 101, "event": 1}), encoding="utf-8")
+
+        removed = pages(labelled(1, "2026-12-30T11:00:00Z"), unlabelled(3, "2026-12-30T11:00:03Z"))
+        stand(removed)
+        self.assertTrue(coordinator._finish_refresh(self.commands, self.paths))
+        self.assertEqual(self.commands.count(ADD_101), 1)
+        self.assertFalse((self.paths.hold.parent / REFRESH).exists())
+        # Nothing was removed (the removal command failed): the record is cleared and nothing added.
+        stand(pages(labelled(1, "2026-12-30T11:00:00Z")))
+        self.assertTrue(coordinator._finish_refresh(self.commands, self.paths))
+        self.assertEqual(self.commands.count(["gh", "issue", "edit"]), 0)
+        # Another actor labelled the issue after the removal: that label is not replaced.
+        stand(pages(labelled(1, "2026-12-30T11:00:00Z"), unlabelled(3, "2026-12-30T11:00:03Z"),
+                    labelled(4, "2026-12-30T11:00:10Z", {"login": "someone", "id": 7})))
+        self.assertTrue(coordinator._finish_refresh(self.commands, self.paths))
+        self.assertEqual(self.commands.count(["gh", "issue", "edit"]), 0)
+        # The removal was by another account than the one that applied the owner label.
+        stand(pages(labelled(1, "2026-12-30T11:00:00Z"),
+                    unlabelled(3, "2026-12-30T11:00:03Z", {"login": "someone", "id": 7})))
+        self.assertTrue(coordinator._finish_refresh(self.commands, self.paths))
+        self.assertEqual(self.commands.count(["gh", "issue", "edit"]), 0)
+        # The owner closed the issue: the label is not added to it.
+        stand(removed, state='{"state":"CLOSED"}')
+        self.assertTrue(coordinator._finish_refresh(self.commands, self.paths))
+        self.assertEqual(self.commands.count(["gh", "issue", "edit"]), 0)
+        # GitHub did not answer the history: the record stays for the next step.
+        stand()
+        self.commands.answer(HISTORY_101, code=1)
+        self.assertFalse(coordinator._finish_refresh(self.commands, self.paths))
+        self.assertTrue((self.paths.hold.parent / REFRESH).exists())
+        self.commands = FakeCommands()
+        self.commands.answer(HISTORY_101, stdout=removed)
+        self.commands.answer(STATE_101, code=1)
+        self.assertFalse(coordinator._finish_refresh(self.commands, self.paths))
+        self.assertTrue((self.paths.hold.parent / REFRESH).exists())
+        # A record that is not of this contract is removed, and the addition that GitHub refuses
+        # leaves the record.
+        self.paths.hold.parent.joinpath(REFRESH).write_text("{not json", encoding="utf-8")
+        self.assertTrue(coordinator._finish_refresh(self.commands, self.paths))
+        self.assertFalse((self.paths.hold.parent / REFRESH).exists())
+        stand(removed)
+        self.commands.answer(ADD_101, code=1)
+        self.assertFalse(coordinator._finish_refresh(self.commands, self.paths))
+        self.assertTrue((self.paths.hold.parent / REFRESH).exists())
+        # Nothing recorded: nothing is read.
+        self.paths.hold.parent.joinpath(REFRESH).unlink()
+        self.commands = FakeCommands()
+        self.assertTrue(coordinator._finish_refresh(self.commands, self.paths))
+        self.assertEqual(self.commands.calls, [])
+
+    def test_12g_a_label_history_github_does_not_answer_is_a_wait_never_a_rollback(self):
+        # The tri-state of the label read: None (no answer) is not a refusal. The rebind waits and
+        # reads again; nothing is removed, bound or rolled back.
+        self.installed(TIP)
+        self.issues([101], bound=(100,))
+        self.commands.answer(HISTORY_101, code=1)
+        self.active("rebind", issue=None, reason="released")
+        result = self.step()
+        self.assertEqual((result.stage, result.result, result.reason), ("rebind", "wait", "label_unavailable"))
+        self.assertEqual((self.state()["stage"], self.state()["reason"]), ("rebind", "label_unavailable"))
+        self.assertEqual(self.commands.count(["gh", "issue", "edit"]), 0)
+        self.assertEqual(self.deploy_calls("packet-worker"), [])
+        self.assertEqual(self.deploy_calls("release"), [])
+        self.assertEqual(continuation.status_of("wait", "label_unavailable"), "RETRY")
+        self.assertFalse((self.paths.hold.parent / REFRESH).exists())
+        # The update time of the issue that GitHub does not answer is a wait the same way.
+        self.fresh()
+        self.installed(TIP)
+        self.issues([101], bound=(100,))
+        self.commands.answer(HISTORY_101, stdout=pages(labelled(1, "2026-12-30T11:00:00Z")))
+        self.commands.answer(["gh", "issue", "view", "101", "-R", REPO], code=1)
+        result = self.step()
+        self.assertEqual((result.stage, result.result, result.reason), ("rebind", "wait", "label_unavailable"))
+        self.assertEqual(self.commands.count(["gh", "issue", "edit"]), 0)
+        self.assertEqual(self.deploy_calls("release"), [])
 
     def test_11h_the_rollback_restores_the_quiet_cutover_before_the_selector(self):
         # gf_deploy.sh refuses a change of the issue while the intake units exist (packet cutover
@@ -1167,7 +1363,7 @@ class RestartResumeTests(StepCase):
         self.commands.on(INTAKE_START, lambda argv: seen.append(self.state()["stage"]))
         result = self.step()
         self.assertEqual((result.stage, result.result, result.reason), ("idle", "ok", "resumed"))
-        self.assertEqual(seen, ["idle"])
+        self.assertEqual(seen, [])
         self.assertEqual(self.state()["stage"], "idle")
         receipt, idle = self.journal()[-2:]
         self.assertEqual((receipt["stage"], receipt["action"], receipt["status"]), ("resume", "resume", "PASS"))
@@ -1177,6 +1373,108 @@ class RestartResumeTests(StepCase):
         self.assertEqual(self.commands.count([*NS, "systemctl", "enable", "--now",
                                               "getzilla-factory-publish-export.timer"]), 1)
         self.assertEqual(self.commands.count(["systemctl", "--user", "enable", "--now", "gz-publish.timer"]), 1)
+        # Resume enables the units and starts no intake: the intake refuses while a document is
+        # active. The next step starts it from idle, because the bound issue has no task.
+        self.assertEqual(self.commands.count(INTAKE_START), 0)
+        self.remote_tip(TIP)
+        self.issues([101], bound=(100,))
+        self.commands.on(INTAKE_START, lambda argv: self.bound(100, 101))
+        result = self.step()
+        self.assertEqual((result.stage, result.action, result.result, result.reason),
+                         ("idle", "intake", "ok", "intake_started"))
+        self.assertEqual(seen, ["idle"])
+        self.assertEqual(self.commands.count(INTAKE_START), 1)
+
+    def test_14b_a_failed_intake_start_is_tried_again_and_then_blocks(self):
+        # The bound issue has no task after the intake was started: the start failed, or the oneshot
+        # ended with 0 and no task (a scan deferred under a GitHub rate limit). Idle starts the
+        # intake again from idle, bounded like a transition; then the stand blocks for an operator.
+        self.remote_tip(TIP)
+        self.installed(TIP)
+        self.selector_issue(101)
+        self.issues([101], bound=(100,))
+        self.commands.answer(INTAKE_START, code=1)
+        first = self.step()
+        self.assertEqual((first.stage, first.action, first.result, first.reason),
+                         ("blocked", "intake", "blocked", "intake_failed"))
+        stored = self.state()
+        self.assertEqual((stored["stage"], stored["reason"], stored["target"], stored["previous"], stored["issue"],
+                          stored["attempt"]), ("blocked", "intake_failed", TIP, TIP, 101, 1))
+        self.assertEqual([(event["status"], event["reason_code"]) for event in self.journal()[-1:]],
+                         [("FAIL", "intake_failed")])
+        self.assertEqual(continuation.status_of("blocked", "intake_failed"), "FAIL")
+        # The second try starts from idle: the record of the failed try is cleared first. Exit 0 of
+        # the service is not a success when the issue still has no task.
+        self.commands.answer(INTAKE_START, code=0)
+        second = self.step()
+        self.assertEqual((second.stage, second.result, second.reason), ("blocked", "blocked", "intake_failed"))
+        self.assertEqual(self.state()["attempt"], 2)
+        self.assertEqual([(event["stage"], event["status"], event["reason_code"]) for event in self.journal()[-2:]],
+                         [("idle", "PASS", "intake_retry"), ("blocked", "FAIL", "intake_failed")])
+        # The intake takes the issue: one PASS that names the issue, and the stand is idle.
+        self.commands.on(INTAKE_START, lambda argv: self.bound(100, 101))
+        third = self.step()
+        self.assertEqual((third.stage, third.action, third.result, third.reason),
+                         ("idle", "intake", "ok", "intake_started"))
+        self.assertEqual(self.state()["stage"], "idle")
+        self.assertEqual([(event["status"], event["reason_code"], event["evidence_ref"])
+                          for event in self.journal()[-2:]],
+                         [("PASS", "intake_retry", None), ("PASS", "intake_started", f"github.com/{REPO}/issues/101")])
+        # No task after three starts: the bound is spent and no fourth start is made.
+        self.fresh()
+        self.clear()
+        self.remote_tip(TIP)
+        self.installed(TIP)
+        self.selector_issue(101)
+        self.issues([101], bound=(100,))
+        self.commands.answer(INTAKE_START, code=0)
+        for attempt in (1, 2, 3):
+            result = self.step()
+            self.assertEqual((result.result, result.reason), ("blocked", "intake_failed"), attempt)
+            self.assertEqual(self.state()["attempt"], attempt, attempt)
+        fourth = self.step()
+        self.assertEqual((fourth.stage, fourth.result, fourth.reason), ("blocked", "blocked", "attempts_exhausted"))
+        self.assertEqual((self.state()["reason"], self.state()["attempt"]), ("attempts_exhausted", 3))
+        self.assertEqual(self.commands.count(INTAKE_START), 3)
+        self.assertEqual(self.step().reason, "attempts_exhausted")
+        self.assertEqual(self.commands.count(INTAKE_START), 3)
+
+    def test_14c_the_intake_is_started_only_for_a_bound_issue_without_a_task(self):
+        # A bound issue that has its task starts nothing; a disabled cycle unit is repaired first;
+        # a database that does not answer after a start counts nothing.
+        self.remote_tip(TIP)
+        self.installed(TIP)
+        self.selector_issue(101)
+        self.issues([], bound=(100, 101))
+        result = self.step()
+        self.assertEqual((result.stage, result.result, result.reason), ("idle", "nothing", "up_to_date"))
+        self.assertEqual(self.commands.count(INTAKE_START), 0)
+        self.fresh()
+        self.clear()
+        self.remote_tip(TIP)
+        self.installed(TIP)
+        self.selector_issue(101)
+        self.issues([101], bound=(100,))
+        self.commands.answer(["systemctl", "is-enabled", "getzilla-factory-intake.path"], code=1, once=True)
+        self.commands.on(INTAKE_START, lambda argv: self.bound(100, 101))
+        result = self.step()
+        self.assertEqual((result.action, result.reason), ("repair", "units_restored"))
+        self.assertEqual(self.commands.count(INTAKE_START), 0)
+        result = self.step()
+        self.assertEqual((result.action, result.reason), ("intake", "intake_started"))
+        self.assertEqual(self.commands.count(INTAKE_START), 1)
+        # A database that does not answer after the start: the outcome is unknown, nothing is counted.
+        self.fresh()
+        self.clear()
+        self.remote_tip(TIP)
+        self.installed(TIP)
+        self.selector_issue(101)
+        self.issues([101], bound=(100,))
+        self.commands.on(INTAKE_START, lambda argv: self.bound(code=1))
+        result = self.step()
+        self.assertEqual((result.stage, result.action, result.result, result.reason),
+                         ("idle", "intake", "wait", "intake_unverified"))
+        self.assertEqual(self.journal(), [])
         self.assertEqual(self.commands.count(INTAKE_START), 1)
 
 
@@ -1457,30 +1755,29 @@ class StoreEventTests(StepCase):
         self.assertEqual((event["stage"], event["status"], event["evidence_ref"]), ("resume", "PASS", TIP_TEXT))
 
     def test_27_the_latest_factory_label_event_decides_not_another_label(self):
-        events = ["gh", "api", f"repos/{REPO}/issues/101/events?per_page=100"]
         # A newer labeled event of another label must not count as the fresh factory label.
-        self.commands.answer(events, stdout=json.dumps([
-            {"event": "labeled", "created_at": "2026-12-30T10:00:00Z", "label": {"name": "factory"}},
-            {"event": "labeled", "created_at": "2026-12-30T13:00:00Z", "label": {"name": "bug"}}]))
+        self.commands.answer(HISTORY_101, stdout=pages(labelled(1, "2026-12-30T10:00:00Z"),
+                                                       {"id": 2, "event": "labeled", "created_at": "2026-12-30T13:00:00Z",
+                                                        "label": {"name": "bug"}}))
         self.commands.answer(["gh", "issue", "view", "101", "-R", REPO],
                              stdout=json.dumps({"updatedAt": "2026-12-30T11:00:00Z"}))
-        with unittest.mock.patch.object(coordinator, "_owner_labelled", return_value=True):
-            self.assertFalse(coordinator._label_cycle(self.commands, 101, lambda: self.now, self.sleep))
+        self.assertIs(coordinator._label_cycle(self.commands, 101, lambda: self.now, self.sleep, self.paths), False)
         self.assertEqual(self.sleeps, [3, 3] * coordinator.LABEL_CYCLES)
+        # Every removal was recorded before it ran and cleared after the addition.
+        self.assertFalse((self.paths.hold.parent / REFRESH).exists())
 
     def test_28_the_update_time_is_read_again_after_a_label_cycle(self):
-        events = ["gh", "api", f"repos/{REPO}/issues/101/events?per_page=100"]
-        self.commands.answer(events, stdout=json.dumps([{"event": "labeled", "created_at": "2026-12-30T10:00:00Z",
-                                                           "label": {"name": "factory"}}]), once=True)
-        self.commands.answer(events, stdout=json.dumps([{"event": "labeled", "created_at": "2026-12-30T12:00:05Z",
-                                                           "label": {"name": "factory"}}]))
+        self.commands.answer(HISTORY_101, stdout=pages(labelled(1, "2026-12-30T10:00:00Z")), once=True)
+        self.commands.answer(HISTORY_101, stdout=pages(labelled(2, "2026-12-30T12:00:05Z")))
         # The cycle moves the update time of the issue: it is read again after the cycle.
         self.commands.answer(["gh", "issue", "view", "101", "-R", REPO],
                              stdout=json.dumps({"updatedAt": "2026-12-30T10:30:00Z"}), once=True)
         self.commands.answer(["gh", "issue", "view", "101", "-R", REPO],
                              stdout=json.dumps({"updatedAt": "2026-12-30T12:00:05Z"}))
-        with unittest.mock.patch.object(coordinator, "_owner_labelled", return_value=True):
-            self.assertTrue(coordinator._label_cycle(self.commands, 101, lambda: self.now, self.sleep))
+        seen = []
+        self.commands.on(REMOVE_101, lambda argv: seen.append(self.record()))
+        self.assertIs(coordinator._label_cycle(self.commands, 101, lambda: self.now, self.sleep, self.paths), True)
+        self.assertEqual(seen, [{"issue": 101, "event": 1}])
         self.assertEqual(self.sleeps, [3, 3])
         self.assertEqual(self.commands.count(["gh", "issue", "view", "101", "-R", REPO]), 2)
 

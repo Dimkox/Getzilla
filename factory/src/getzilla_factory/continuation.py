@@ -37,10 +37,11 @@ STATUSES = ("PASS", "FAIL", "BLOCKED", "RETRY")
 # A blocked document with one of these reasons refused its candidate and left the stand on the
 # previous release. Every other block is a state of the stand an operator must clear. A document
 # that does not match the stand or the qualification (stage_untrusted, release_unqualified) and an
-# issue that changed (issue_changed) are refusals too: nothing of the candidate was kept.
+# issue that changed (issue_changed) are refusals too: nothing of the candidate was kept. An
+# intake that did not take the bound issue (intake_failed) refuses that issue as a candidate.
 FAIL_REASONS = frozenset({"attempts_exhausted", "ci_failed", "security_failed", "no_issue", "issue_changed",
-                          "release_unqualified", "release_failed", "rebind_failed", "restart_failed",
-                          "resume_failed", "stage_untrusted"})
+                          "intake_failed", "release_unqualified", "release_failed", "rebind_failed",
+                          "restart_failed", "resume_failed", "stage_untrusted"})
 _KEYS = frozenset({"schema_version", "stage", "target", "previous", "previous_issue", "issue", "attempt", "since", "reason"})
 _HEX40 = re.compile(r"[a-f0-9]{40}")
 _REASON = re.compile(r"[a-z0-9_]+")
