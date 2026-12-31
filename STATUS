@@ -2599,3 +2599,4 @@
 2026-12-31T20:12Z push 0 PR#1341 8dc59501905cd5eb0b8bd7491b5c231b85c29e69 (test_9e: user publisher exit 4 quiesces, exit 1 refuses; 77 tests OK, fitness pass, gate pass; pin = head)
 2026-12-31T20:12Z review 0 PR#1341 8dc59501905cd5eb0b8bd7491b5c231b85c29e69
 2026-12-31T20:10Z review 1 PR#1341 7b4de646: internal fin9 2x PASS particle-ai; Medium test_9c order = not a finding (first matching rule); Low untested publisher exit 4 -> test_9e; Medium tip-read/bind race and Low quiesce_failed overloaded -> GitHub issue
+2026-12-31T20:15Z ci 1 Actions answers again since 20:12 UTC (CodeQL dynamic run of 8dc59501 success, pull request run in progress); base tip 4ce93bdb push run 53026725621 cannot be rerun; PR#1340 run started again by close+reopen (same SHA 7143b225); the stand leaves blocked by the operator command release after a new base tip is qualified
