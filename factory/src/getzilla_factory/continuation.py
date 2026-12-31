@@ -166,7 +166,9 @@ def append_journal(path, record):
     descriptor = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_APPEND | os.O_NOFOLLOW, 0o644)
     try:
         os.fchmod(descriptor, 0o644)
-        os.write(descriptor, line)
+        # A write may be shorter than the line: the rest follows at once, or the error stops here.
+        while line:
+            line = line[os.write(descriptor, line):]
         os.fsync(descriptor)
     finally:
         os.close(descriptor)

@@ -39,7 +39,9 @@ transition), `previous_issue` (issue of the selector before the transition, or n
 (the issue to bind after the transition), `attempt` (1..3; `idle` stores 0), `since` (UNIX time
 the transition started), `reason` (a fixed lowercase code). An absent document is `idle`; an
 invalid document holds the intake and the publication and the coordinator refuses to overwrite
-it (`blocked`, reason `continuation_invalid`).
+it (`blocked`, reason `continuation_invalid`). `decode` also refuses `since` later than the clock:
+a step of the clock behind `since` (never a slew; a step larger than the age of the transition)
+therefore holds everything until the clock passes `since` again, and nothing is rewritten.
 
 Two kinds of hold read the same document (`continuation.hold`): the **intake** is held by every
 stage other than `idle`; the **publication** (the publish selector, the export and the
@@ -160,6 +162,12 @@ The Linux-only profile of `factory/README.md`: `gz-automerge.timer` and `gz-auto
 stay stopped and disabled (the stage `packet-worker` refuses a cutover while they are not), the
 intake timer is not enabled, and the operator holds the stand with the `hold` file, never by
 disabling units: `idle` enables a disabled cycle unit again.
+
+The coordinator is a user unit, so the directory of its document
+(`/var/lib/getzilla-factory-continuation`) must exist and be writable by the user of the
+coordinator: the first install creates it with mode 0755 owned by that user, and the directory
+survives every release. With the directory missing or not writable the coordinator blocks with
+`step_failed` and writes nothing.
 
 ## Rollback
 

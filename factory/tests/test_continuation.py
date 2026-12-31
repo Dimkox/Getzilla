@@ -1,10 +1,12 @@
 """The continuation state contract: one document holds the intake and the publication during a transition."""
 
 import json
+import os
 import stat
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 from getzilla_factory import continuation
 
@@ -166,6 +168,17 @@ class JournalTests(unittest.TestCase):
             path.write_bytes(b'{"at": 1}\nnot json\n')
             with self.assertRaises(continuation.ContractError):
                 continuation.read_journal(path)
+
+    def test_a_short_write_of_one_record_is_completed(self):
+        # A write can be shorter than the line (a full disk, a signal): the rest follows at once, so
+        # the journal never keeps a cut line that read_journal would refuse for good.
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "journal.jsonl"
+            record = dict(at=NOW, stage="qualify", target=TIP, previous=OLD, issue=None, result="done", seconds=3)
+            real_write = os.write
+            with mock.patch.object(continuation.os, "write", lambda descriptor, data: real_write(descriptor, data[:7])):
+                continuation.append_journal(path, record)
+            self.assertEqual(continuation.read_journal(path), [record])
 
 
 if __name__ == "__main__":
