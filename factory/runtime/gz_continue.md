@@ -16,6 +16,10 @@ during a long wait.
   (and `run_id` for a CI wait); exit 0 when the step completed or nothing was to do, exit 1 when
   the result is `blocked`. A defect of the coordinator prints the type of its exception on stderr
   and the fixed code `step_failed`; a traceback never reaches the journal.
+- One step runs under an exclusive lock, `~/.local/state/gz-continue/step.lock` beside the hold
+  file, that spans the read of the store, the action and the write. A second runner (the service
+  and `step` by hand at the same moment) gets `step_locked` (RETRY) and reads, runs and writes
+  nothing; a lock file that cannot be opened is `step_lock_unavailable` and runs nothing either.
 - `status` — the state row with its sequence; `{"stage": "idle", "seq": 0}` when none is stored.
 - `journal` — the last 40 events of the cycle, oldest first.
 - `hold` — create `~/.local/state/gz-continue/HOLD`. While it exists the coordinator does nothing
@@ -53,6 +57,20 @@ A step that changes nothing records nothing (a step that decides again what is s
 of an event: **PASS** the stage did its work and the machine moved on; **RETRY** the stage runs
 again by itself (a wait); **FAIL** the candidate was refused and the stand is back on its previous
 release; **BLOCKED** the stand cannot continue without an operator. Free text is never an event.
+
+A stored document is not a proof. The record function is written through the ordinary runtime
+login of the Factory, so any process with that login can store a stage; the privileged stages
+therefore observe the stand first and refuse a document that does not match it, before any
+command runs (`stage_untrusted`, FAIL): the installed release must be the `previous` of the
+document in `quiesce`, `intake_off` and `release`, its `target` from `rebind` on; the selector
+must name the `previous_issue` until the rebind moves it and the `issue` after it. `release`
+reads the whole qualification again (base tip, successful push run, security evidence of the
+tip; `release_unqualified` otherwise). The issue of transition B must still be one the intake
+would admit and that has no task when `rebind` runs (`issue_changed`, rollback to the previous
+issue; `issue_unavailable` is a wait). A rollback deploys only a commit that is in the history
+of the base branch (`rollback_failed` otherwise). What a forged document can still cause is a
+refusal, a stop of the intake or a rollback to an earlier tip of the base branch; a dedicated
+coordinator login is the structural fix and is tracked as its own issue.
 
 Two kinds of hold read the same row (`continuation.hold`): the **intake** is held by every stage
 other than `idle`; the **publication** (the publish selector and the publisher) is held by every
@@ -107,13 +125,11 @@ GF_CONSTRAINTS=<constraints> GF_TOOL_DIR=<toolkit>/factory/runtime bash
   again is refused at once (`ci_rerun_refused`); a run that failed its third attempt blocks with
   `ci_failed`. The security evidence of the latest run attempt
   (`gh run download RUN -n getzilla-security-expanded-evidence-RUN-ATTEMPT`, `manifest.json`)
-  must have `source.head == tip`, `status == pass` and `checker.selected_ref == tip`. When the
-  selected ref is stale (a base push run is created before its merge commit can be pinned) the
-  coordinator sets the checker variable `GETZILLA_SECURITY_CHECKER_SHA` to the tip, reads it
-  back and reruns the `security-expanded` job once, when no other run is queued or running
-  (`pin_busy` otherwise). A rerun that is over and still names another checker refuses the tip
-  (`security_failed`); a rerun command GitHub did not take is tried once more
-  (`security_rerun_retry`), then refused (`security_rerun_failed`). Every qualify event carries the run id and
+  must have `source.head == tip` and `status == pass`. The checker the evidence names is the one
+  the workflow's rule selected (the operator variable `GETZILLA_SECURITY_CHECKER_SHA` or the
+  accepted base commit, `docs/security-image-producer.md`); the coordinator does not choose it,
+  never reads the variable and never writes it: a checker SHA is a security approval, which stays
+  with the operator. Every qualify event carries the run id and
   `github.com/Dimkox/Getzilla/actions/runs/RUN/attempts/N` as its evidence. A tip that moved
   mid-qualification replaces the target (attempt 1, the older target is abandoned).
 - `quiesce` — active tasks wait (`tasks_active`): the inventory
@@ -144,7 +160,11 @@ GF_CONSTRAINTS=<constraints> GF_TOOL_DIR=<toolkit>/factory/runtime bash
   Exit 0: `release` (transition A) or `rebind` (transition B). This is the point of no return;
   a failure blocks with `intake_off_failed` and the stand still runs the previous release, so
   nothing is rolled back.
-- `release` — toolkit of the tip in `~/.cache/gz-continue/toolkit-<sha>` (`git fetch`,
+- `release` — the qualification is read again first (the base tip is the target, its push run is
+  completed and successful, the security evidence of that attempt says pass for the target; its
+  run id and evidence go into the event): a document that does not pass is refused with
+  `release_unqualified` before any deployment command. Then toolkit of the tip in
+  `~/.cache/gz-continue/toolkit-<sha>` (`git fetch`,
   `git cat-file -e <sha>^{commit}`, `git archive <sha> factory/runtime factory/uv.lock
   factory/pyproject.toml` to a temporary file and `tar -x -f` into the toolkit, the host
   `gf_bootstrap.py` copied into `factory/runtime/`, `chmod -R a+rX`, constraints from
@@ -153,8 +173,11 @@ GF_CONSTRAINTS=<constraints> GF_TOOL_DIR=<toolkit>/factory/runtime bash
   deployed stages `release <sha>`, `clone <sha>`, `units <sha>` and `bootstrap factory_lab`
   (the migrations of the database of the stand: the server answers ready only on a complete
   schema, so they are applied before `restart` verifies the worker).
-- `rebind` — the issue: the chosen one for transition B, otherwise the next open `factory`
-  issue without a task that the intake would admit, or the previous issue. A new issue gets the
+- `rebind` — the issue: the chosen one for transition B (read again at this stage: it must still
+  be open, labelled, without a task and admitted by the intake rule; `issue_changed` rolls back
+  to the previous issue, an answer GitHub does not give is the wait `issue_unavailable`),
+  otherwise the next open `factory` issue without a task that the intake would admit, or the
+  previous issue. A new issue gets the
   label cycle: the latest `labeled` event **of the `factory` label** and the update time of the
   issue are read, and while the event is older than the update time (at most 6 cycles) the
   `factory` label is removed, 3 s, added, 3 s; the update time is read again after every cycle
@@ -179,13 +202,13 @@ GF_CONSTRAINTS=<constraints> GF_TOOL_DIR=<toolkit>/factory/runtime bash
 
 A step that moved the machine is followed by the next step at once. A step that waits is
 followed by a look at exactly its event, then the next step: the CI run every 20 s until GitHub
-says it is over (`ci_running`, `ci_rerunning`, `security_rerunning`); the task inventory every
-10 s until no task is active (`tasks_active`); the outbox every 5 s until nothing is pending
-(`publication_pending`); the base tip and the open labelled issues every 15 s until they move
-(idle with nothing to do; after 60 calm looks the idle step runs again by itself). What has no
-event of its own is looked at again after 15–30 s (the hold file, the security evidence that is
-not yet visible, a busy pin), a blocked stand after 60 s, a store that cannot be reached after
-20 s.
+says it is over (`ci_running`, `ci_rerunning`); the task inventory every 10 s until no task is
+active (`tasks_active`); the outbox every 5 s until nothing is pending (`publication_pending`);
+the base tip and the open labelled issues every 15 s until they move (idle with nothing to do;
+after 60 calm looks the idle step runs again by itself). What has no event of its own is looked
+at again after 15–20 s (the hold file, the security evidence that is not yet visible, the issue
+read that GitHub did not answer), a blocked stand after 60 s, a store that cannot be reached
+after 20 s.
 
 ## Preconditions of the stand
 
@@ -203,7 +226,8 @@ it survives every release. Without it every reader answers `continuation_unreada
 The runtime login is created `NOINHERIT`: every connection of the contract module takes the role
 `factory_runtime` itself (`SET ROLE`) and reads the session back, as the store does; a login that
 cannot take the role holds everything.
-The directory of the hold file is created by `hold`. The coordinator unit sets no
+The directory of the hold file and of the lock file is created by the first step and by `hold`.
+The coordinator unit sets no
 `NoNewPrivileges`: every privileged stage is a `sudo -n nsenter -t 1 -n ...` of the stand, and
 with that flag the service manager refuses exactly that privilege gain (proved on the stand).
 
@@ -237,12 +261,13 @@ readers answer is named in the section on preconditions):
 `hold`, `up_to_date`, `base_unavailable`, `release_unavailable`, `base_moved`,
 `attempts_exhausted`, `tip_moved`, `ci_running`, `ci_rerunning`, `ci_rerun_retry`,
 `ci_rerun_failed`, `ci_rerun_refused`, `ci_failed`, `evidence_missing`, `evidence_stale`,
-`security_rerunning`, `security_rerun_retry`, `pin_busy`, `security_failed`,
-`security_rerun_failed`, `qualified`, `tasks_active`, `publish_once`, `publish_failed`,
+`security_failed`, `qualified`, `tasks_active`, `publish_once`, `publish_failed`,
 `publication_pending`, `quiesce_failed`, `quiesced`, `intake_off`, `intake_off_failed`,
-`released`, `release_failed`, `rebound`, `rebind_failed`, `no_issue`, `restarted`,
+`release_unqualified`, `stage_untrusted`, `released`, `release_failed`, `rebound`,
+`issue_unavailable`, `issue_changed`, `rebind_failed`, `no_issue`, `restarted`,
 `restart_failed`, `resumed`, `idle`, `units_restored`, `resume_failed`, `rollback_failed`,
-`released_by_operator`, `continuation_invalid`, `store_unavailable`, `step_failed`.
+`released_by_operator`, `continuation_invalid`, `store_unavailable`, `step_failed`,
+`step_locked`, `step_lock_unavailable`.
 
 ## What the coordinator never does
 
@@ -258,8 +283,11 @@ readers answer is named in the section on preconditions):
   reason is always one of the fixed codes above.
 - It never writes the store outside `factory.cycle_record_v1`, never edits an event, and never
   deletes or overwrites an invalid document.
-- It never calls `gh` with side effects except the documented rerun of the push run, the one
-  documented rerun of the `security-expanded` job with its pin variable, and the label cycle of
-  the issue it binds; it never touches the GitHub API otherwise.
+- It never reads or writes the checker variable `GETZILLA_SECURITY_CHECKER_SHA` and never reruns
+  the `security-expanded` job: the checker of a run is the operator's decision.
+- It never runs a stage of a document that does not match the stand (`stage_untrusted`) and
+  never deploys a tip whose qualification it has not read itself (`release_unqualified`).
+- It never calls `gh` with side effects except the documented rerun of the push run and the
+  label cycle of the issue it binds; it never touches the GitHub API otherwise.
 - It never starts or stops a unit outside the documented `quiesce`, `resume`, rollback and
   stage commands, and it never changes `gf_deploy.sh` or calls an undocumented stage.

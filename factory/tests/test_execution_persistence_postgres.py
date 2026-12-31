@@ -522,9 +522,12 @@ class ExecutionPersistencePostgresTests(unittest.TestCase):
                 return connection.execute(statement).fetchall()
 
         def clean():
+            # The shared reset of the fixture leaves the sequence of the events untouched: a second
+            # run of this test on the same database would start above 1, so the cleanup rewinds it.
             with psycopg.connect(DATABASE_URL) as connection:
                 connection.execute("DELETE FROM factory.cycle_events")
                 connection.execute("DELETE FROM factory.cycle_state")
+                connection.execute("SELECT setval('factory.cycle_events_seq', 1, false)")
 
         def refusal(values):
             # The raw login has no privilege of the role (NOINHERIT): the role is taken as the module does.

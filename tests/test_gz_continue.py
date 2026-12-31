@@ -14,12 +14,18 @@ import unittest.mock
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
-sys.path.insert(0, str(ROOT / "factory" / "src"))
+if sys.platform == "linux":
+    # The coordinator runs on Linux (fcntl, systemd); the nightly Windows discovery imports every
+    # root test module without the Factory dependencies.
+    import fcntl
+    import shutil
 
-from factory.tests.cycle_memory import MemoryStore
-from getzilla_factory import continuation
-from getzilla_factory.models import TaskStatus
-from scripts import gz_continue as coordinator
+    sys.path.insert(0, str(ROOT / "factory" / "src"))
+
+    from factory.tests.cycle_memory import MemoryStore
+    from getzilla_factory import continuation
+    from getzilla_factory.models import TaskStatus
+    from scripts import gz_continue as coordinator
 
 REPO = "Dimkox/Getzilla"
 REF = "l5/linux-only-20261225"
@@ -97,6 +103,7 @@ class FakeCommands:
         return sum(1 for call in self.calls if call[:len(prefix)] == list(prefix))
 
 
+@unittest.skipUnless(sys.platform == "linux", "The coordinator runs on Linux")
 class StepCase(unittest.TestCase):
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
@@ -122,10 +129,12 @@ class StepCase(unittest.TestCase):
         self.fresh()
 
     def fresh(self):
-        """New commands and clock for the next scenario; documents and paths stay."""
+        """New commands and clock for the next scenario; documents and paths stay. The stand runs
+        PREVIOUS on issue 100 until a test says otherwise (the default of every document)."""
         self.commands = FakeCommands()
         self.now = NOW
         self.sleeps = []
+        self.installed(PREVIOUS)
         self.paths.selector.write_text(
             "FACTORY_WORKER_PROFILE_FILE=/etc/getzilla-factory/worker-profile-packet-v2.json\n"
             "FACTORY_WORKER_REPOSITORY=Dimkox/Getzilla\n"
@@ -165,8 +174,23 @@ class StepCase(unittest.TestCase):
         self.commands.answer(["git", "-C", SOURCE, "ls-remote"], stdout=f"{tip}\trefs/heads/{REF}\n")
 
     def installed(self, sha=PREVIOUS):
+        # The newest answer wins: fresh() answers PREVIOUS by default.
+        self.commands.rules = [rule for rule in self.commands.rules
+                               if rule[0] != ("readlink", "/opt/getzilla-factory/current")]
         self.commands.answer(["readlink", "/opt/getzilla-factory/current"],
                              stdout=f"/opt/getzilla-factory/releases/{sha}\n")
+
+    def selector_issue(self, number):
+        """The selector file of the stand names ``number`` (the rebind moved it)."""
+        text = self.paths.selector.read_text().replace("FACTORY_LINUX_ONLY_ISSUE=100",
+                                                       f"FACTORY_LINUX_ONLY_ISSUE={number}")
+        self.paths.selector.write_text(text)
+
+    def qualified_tip(self, *, tip=TIP, conclusion="success", status="pass"):
+        """The tip as a qualified candidate: base tip, completed push run, security evidence."""
+        self.remote_tip(tip)
+        self.push_run(tip=tip, conclusion=conclusion)
+        self.evidence(head=tip, status=status)
 
     def issues(self, numbers, bound=(100,), not_projecting=()):
         """Open labelled issues as the REST API returns them; not_projecting ones fail the intake rule."""
@@ -174,6 +198,9 @@ class StepCase(unittest.TestCase):
                   "user": {"login": "Dimkox", "id": 4_751_099}, "labels": [{"name": "factory"}],
                   "updated_at": "2026-12-30T10:00:00Z"} for number in numbers]
         self.commands.answer(ISSUE_LIST, stdout=json.dumps(items))
+        # The issue of transition B is read again at its rebind: open, labelled, without a task.
+        for item in items:
+            self.commands.answer(["gh", "api", f"repos/{REPO}/issues/{item['number']}"], stdout=json.dumps(item))
         patcher = unittest.mock.patch.object(
             coordinator, "_admissible", side_effect=lambda item: item["number"] not in not_projecting)
         patcher.start()
@@ -192,16 +219,9 @@ class StepCase(unittest.TestCase):
         self.commands.on(["gh", "run", "download"], lambda argv:
                          (Path(argv[argv.index("-D") + 1]) / "manifest.json").write_text(json.dumps(manifest)))
 
-    def in_flight(self, count):
-        runs = [{"databaseId": 900 + number, "status": "queued"} for number in range(count)]
-        self.commands.answer(["gh", "run", "list", "-R", REPO, "--limit", "30"], stdout=json.dumps(runs))
-
-    def pin(self, value, once=False):
-        self.commands.answer(["gh", "variable", "get", "GETZILLA_SECURITY_CHECKER_SHA"],
-                             stdout=value + "\n", once=once)
-
-    def job_id(self, job="999"):
-        self.commands.answer(["gh", "run", "view", "77"], stdout=job + "\n")
+    def pin_reads(self):
+        """Every read of the checker variable (the coordinator must make none)."""
+        return [call for call in self.commands.calls if call[:3] == ["gh", "variable"]]
 
     def tasks(self, lines):
         self.commands.answer([*NS, "docker", "exec", "getzilla-factory-postgres", "psql", "-U", "postgres",
@@ -512,51 +532,22 @@ class QualifyTests(StepCase):
         self.assertEqual((result.stage, result.result, result.reason), ("blocked", "blocked", "ci_rerun_failed"))
         self.assertEqual(self.commands.count(RERUN), 2)
 
-    def test_5_checker_pin(self):
+    def test_5_the_coordinator_never_reads_or_writes_the_checker_pin(self):
+        # The evidence names the checker the workflow's rule selected (the operator variable or the
+        # accepted base commit); it need not be the tip, and no rerun is asked for.
         self.installed(PREVIOUS)
         self.remote_tip(TIP)
         self.push_run()
         self.active("qualify", attempt=1, reason="base_moved")
         self.evidence(selected=OTHER)
-        self.pin(OTHER, once=True)
-        self.pin(TIP)
-        self.in_flight(0)
-        # After the rerun request the run leaves the completed state: GitHub took it.
-        self.commands.answer(RUN_VIEW, stdout='{"status":"in_progress","attempt":1}\n')
-        self.job_id()
         result = self.step()
-        self.assertEqual((result.stage, result.action, result.result), ("qualify", "rerun_security", "wait"))
-        self.assertEqual(result.reason, "security_rerunning")
-        self.assertEqual(result.run_id, 77)
-        self.assertEqual(self.commands.count(["gh", "variable", "set", "GETZILLA_SECURITY_CHECKER_SHA"]), 1)
-        self.assertEqual(self.commands.count(["gh", "variable", "get", "GETZILLA_SECURITY_CHECKER_SHA"]), 2)
-        self.assertEqual(self.commands.count(["gh", "run", "view", "77"]), 2)
+        self.assertEqual((result.stage, result.action, result.result, result.reason),
+                         ("quiesce", None, "ok", "qualified"))
+        self.assertEqual(self.pin_reads(), [])
+        self.assertEqual(self.commands.count(RERUN), 0)
         event = self.journal()[-1]
         self.assertEqual((event["status"], event["run_id"], event["evidence_ref"], event["exact_sha"]),
-                         ("RETRY", 77, "github.com/" + REPO + "/actions/runs/77/attempts/1", TIP))
-        self.assertEqual(self.commands.count(["gh", "api", "-X", "POST",
-                                              f"repos/{REPO}/actions/jobs/999/rerun"]), 1)
-        state = self.state()
-        self.assertEqual((state["stage"], state["reason"]), ("qualify", "security_rerunning"))
-        self.fresh()
-        self.installed(PREVIOUS)
-        self.remote_tip(TIP)
-        self.push_run()
-        self.active("qualify", attempt=1, reason="base_moved")
-        self.evidence(selected=OTHER)
-        self.pin(OTHER)
-        self.in_flight(2)
-        result = self.step()
-        self.assertEqual((result.stage, result.result, result.reason), ("qualify", "wait", "pin_busy"))
-        self.assertEqual(self.commands.count(["gh", "variable", "set", "GETZILLA_SECURITY_CHECKER_SHA"]), 0)
-        self.fresh()
-        self.installed(PREVIOUS)
-        self.remote_tip(TIP)
-        self.push_run()
-        self.active("qualify", attempt=1, reason="security_rerunning")
-        self.evidence(selected=TIP, status="pass")
-        result = self.step()
-        self.assertEqual((result.stage, result.result, result.reason), ("quiesce", "ok", "qualified"))
+                         ("PASS", 77, "github.com/" + REPO + "/actions/runs/77/attempts/1", TIP))
         self.fresh()
         self.installed(PREVIOUS)
         self.remote_tip(TIP)
@@ -729,6 +720,7 @@ class TransitionTests(StepCase):
     def test_11_release_failure_rolls_back_with_previous_release_and_issue(self):
         self.active("release", reason="quiesced")
         self.installed(PREVIOUS)
+        self.qualified_tip()
         self.commands.answer(self.deploy_prefix(TIP, "release", TIP), code=3)
         self.rollback_answers()
         result = self.step()
@@ -749,16 +741,23 @@ class TransitionTests(StepCase):
         # The server is ready only on a complete schema: the release applies the migrations of
         # the tip after its units and before the restart verifies the worker.
         self.active("release", reason="quiesced")
+        self.installed(PREVIOUS)
+        self.qualified_tip()
         result = self.step()
         self.assertEqual((result.stage, result.result, result.reason), ("rebind", "ok", "released"))
         stages = [call[12:] for call in self.commands.calls
                   if len(call) > 12 and call[10] == "bash" and call[11].endswith("gf_deploy.sh")]
         self.assertEqual(stages, [["release", TIP], ["clone", TIP], ["units", TIP], ["bootstrap", "factory_lab"]])
         self.assertEqual(self.state()["stage"], "rebind")
+        # The event of the release names the run and its evidence: the qualification it read again.
+        event = self.journal()[-1]
+        self.assertEqual((event["status"], event["run_id"], event["evidence_ref"], event["exact_sha"]),
+                         ("PASS", 77, "github.com/" + REPO + "/actions/runs/77/attempts/1", TIP))
 
     def test_11c_a_failed_bootstrap_blocks_the_release_like_a_failed_stage(self):
         self.active("release", reason="quiesced")
         self.installed(PREVIOUS)
+        self.qualified_tip()
         self.commands.answer(self.deploy_prefix(TIP, "bootstrap", "factory_lab"), code=1)
         self.rollback_answers()
         result = self.step()
@@ -766,6 +765,86 @@ class TransitionTests(StepCase):
         self.assertEqual([(event["status"], event["reason_code"]) for event in self.journal()[-1:]],
                          [("FAIL", "release_failed")])
         self.assertEqual(self.deploy_calls("packet-worker")[-1][12:14], ["packet-worker", PREVIOUS])
+
+    def test_11d_a_stored_release_that_is_not_qualified_deploys_nothing(self):
+        # The store is written through the ordinary runtime login: a stored release stage is not a
+        # proof. The release reads the qualification again and refuses the document before any
+        # deployment command: a failed run, a moved base tip, a failing evidence, a missing evidence.
+        self.installed(PREVIOUS)
+        cases = (("failed_run", TIP, "failure", "pass", True), ("tip_moved", OTHER, "success", "pass", True),
+                 ("evidence_failed", TIP, "success", "failure", True),
+                 ("evidence_missing", TIP, "success", "pass", False))
+        for name, base_tip, conclusion, status, evidence in cases:
+            with self.subTest(name=name):
+                self.fresh()
+                self.clear()
+                self.installed(PREVIOUS)
+                self.active("release", reason="quiesced")
+                self.remote_tip(base_tip)
+                self.push_run(conclusion=conclusion)
+                if evidence:
+                    self.evidence(head=TIP, status=status)
+                before = len(self.commands.calls)
+                result = self.step()
+                self.assertEqual((result.stage, result.result, result.reason),
+                                 ("blocked", "blocked", "release_unqualified"), name)
+                self.assertEqual(self.deploy_calls("release"), [], name)
+                self.assertEqual(self.commands.count(["git", "-C", SOURCE, "archive"]), 0, name)
+                self.assertFalse(any("nsenter" in call for call in self.commands.calls[before:]), name)
+                state = self.state()
+                self.assertEqual((state["stage"], state["reason"]), ("blocked", "release_unqualified"), name)
+                self.assertEqual([(event["status"], event["reason_code"]) for event in self.journal()[-1:]],
+                                 [("FAIL", "release_unqualified")], name)
+                self.assertEqual(continuation.status_of("blocked", "release_unqualified"), "FAIL", name)
+
+    def test_11e_a_stored_stage_that_does_not_match_the_stand_is_refused_before_any_command(self):
+        # Another installed release than the document acts on, or another selector issue: refused.
+        self.installed(OTHER)
+        self.active("release", reason="quiesced")
+        self.qualified_tip()
+        result = self.step()
+        self.assertEqual((result.stage, result.result, result.reason), ("blocked", "blocked", "stage_untrusted"))
+        self.assertEqual(self.deploy_calls("release"), [])
+        self.assertEqual(self.commands.count(["gh", "run", "download"]), 0)
+        self.assertEqual(self.state()["reason"], "stage_untrusted")
+        for stage, document in (("rebind", dict(issue=None, reason="released")),
+                                ("restart", dict(issue=101, reason="rebound")),
+                                ("resume", dict(issue=101, reason="restarted")),
+                                ("intake_off", dict(issue=None, reason="quiesced"))):
+            with self.subTest(stage=stage):
+                self.fresh()
+                self.clear()
+                self.installed(OTHER)
+                self.active(stage, **document)
+                result = self.step()
+                self.assertEqual((result.stage, result.result, result.reason),
+                                 ("blocked", "blocked", "stage_untrusted"), stage)
+                self.assertFalse(any("nsenter" in call for call in self.commands.calls), stage)
+                self.assertEqual(self.commands.count(["gh", "issue", "edit"]), 0, stage)
+        # After the release the selector names the new issue: a restart document with another
+        # issue than the stand has is refused the same way.
+        self.fresh()
+        self.clear()
+        self.installed(TIP)
+        self.active("restart", issue=101, reason="rebound")
+        result = self.step()
+        self.assertEqual(result.reason, "stage_untrusted")
+        self.assertEqual(self.deploy_calls("restart"), [])
+
+    def test_11f_a_rollback_goes_only_to_a_commit_of_the_base_history(self):
+        # The rollback target comes from the document: a commit outside the history of the base
+        # branch is not deployed, and the stage blocks with rollback_failed.
+        self.active("release", reason="quiesced")
+        self.installed(PREVIOUS)
+        self.qualified_tip()
+        self.commands.answer(self.deploy_prefix(TIP, "release", TIP), code=3)
+        self.rollback_answers()
+        self.commands.answer(["git", "-C", SOURCE, "merge-base", "--is-ancestor", PREVIOUS, TIP], code=1)
+        result = self.step()
+        self.assertEqual((result.stage, result.result, result.reason), ("blocked", "blocked", "rollback_failed"))
+        self.assertEqual(len(self.deploy_calls("release")), 1)
+        self.assertEqual(self.deploy_calls("packet-worker"), [])
+        self.assertEqual(self.commands.count(INTAKE_START), 0)
 
     def test_12_rebind(self):
         self.active("rebind", issue=None, reason="released")
@@ -784,18 +863,54 @@ class TransitionTests(StepCase):
         state = self.state()
         self.assertEqual((state["stage"], state["issue"]), ("restart", 101))
         self.fresh()
-        self.active("rebind", issue=None, reason="released")
+        self.rollback_answers()
         self.installed(TIP)
+        self.active("rebind", issue=None, reason="released")
         self.issues([101], bound=(100,))
         self.issue_101_events("2026-12-30T12:00:00Z")
         self.commands.answer(self.deploy_prefix(TIP, "packet-worker", TIP, REF, "101"), code=1)
-        self.rollback_answers()
         result = self.step()
         self.assertEqual((result.stage, result.result, result.reason), ("blocked", "blocked", "rebind_failed"))
         self.assertEqual(len(self.deploy_calls("release")), 1)
         self.assertEqual(self.deploy_calls("release")[-1][12:14], ["release", PREVIOUS])
         self.assertEqual(self.deploy_calls("packet-worker")[-1][12:16], ["packet-worker", PREVIOUS, REF, "100"])
         self.assertEqual(self.deploy_calls("intake")[-1][12:14], ["intake", PREVIOUS])
+
+    def test_12b_transition_b_keeps_its_issue_only_while_the_intake_would_admit_it(self):
+        # The issue of transition B comes from its document: at the rebind it must still be open,
+        # labelled, admissible and without a task. One that got a task is refused (rollback to the
+        # previous issue); an answer GitHub does not give is a wait, never a bind.
+        self.installed(PREVIOUS)
+        self.issues([101], bound=(100, 101))
+        self.rollback_answers()
+        self.active("rebind", target=PREVIOUS, previous=PREVIOUS, issue=101, reason="quiesced")
+        result = self.step()
+        self.assertEqual((result.stage, result.result, result.reason), ("blocked", "blocked", "issue_changed"))
+        self.assertEqual(self.commands.count(["gh", "issue", "edit"]), 0)
+        self.assertEqual(self.deploy_calls("packet-worker")[-1][12:16], ["packet-worker", PREVIOUS, REF, "100"])
+        self.assertEqual(self.state()["reason"], "issue_changed")
+        self.assertEqual(continuation.status_of("blocked", "issue_changed"), "FAIL")
+        self.fresh()
+        self.clear()
+        self.installed(PREVIOUS)
+        # The first matching rule wins: GitHub does not answer the issue read.
+        self.commands.answer(["gh", "api", f"repos/{REPO}/issues/101"], code=1)
+        self.issues([101], bound=(100,))
+        self.active("rebind", target=PREVIOUS, previous=PREVIOUS, issue=101, reason="quiesced")
+        result = self.step()
+        self.assertEqual((result.stage, result.result, result.reason), ("rebind", "wait", "issue_unavailable"))
+        self.assertEqual(self.commands.count(["gh", "issue", "edit"]), 0)
+        self.assertEqual(self.deploy_calls("packet-worker"), [])
+        # The issue the rule still admits: the label cycle and the bind run.
+        self.fresh()
+        self.clear()
+        self.installed(PREVIOUS)
+        self.issues([101], bound=(100,))
+        self.issue_101_events("2026-12-30T11:00:00Z", "2026-12-30T12:00:00Z")
+        self.active("rebind", target=PREVIOUS, previous=PREVIOUS, issue=101, reason="quiesced")
+        result = self.step()
+        self.assertEqual((result.stage, result.action, result.result), ("restart", "rebind", "ok"))
+        self.assertEqual(self.deploy_calls("packet-worker")[-1][12:16], ["packet-worker", PREVIOUS, REF, "101"])
 
 
 class RestartResumeTests(StepCase):
@@ -807,6 +922,7 @@ class RestartResumeTests(StepCase):
         for name, text, restarts, ready_code in cases:
             with self.subTest(name=name):
                 self.fresh()
+                self.selector_issue(101)
                 self.active("restart", issue=101, reason="rebound")
                 self.installed(TIP)
                 self.commands.answer([*NS, "systemctl", "show"],
@@ -826,6 +942,7 @@ class RestartResumeTests(StepCase):
                 state = self.state()
                 self.assertEqual((state["stage"], state["reason"]), ("blocked", "restart_failed"), name)
         self.fresh()
+        self.selector_issue(101)
         self.active("restart", issue=101, reason="rebound")
         self.installed(TIP)
         self.worker()
@@ -835,7 +952,9 @@ class RestartResumeTests(StepCase):
         self.assertEqual(self.state()["stage"], "resume")
 
     def test_14_resume_writes_idle_before_the_intake_starts(self):
+        self.selector_issue(101)
         self.active("resume", issue=101, reason="restarted", since=NOW - 50)
+        self.installed(TIP)
         seen = []
         self.commands.on(INTAKE_START, lambda argv: seen.append(self.state()["stage"]))
         result = self.step()
@@ -894,7 +1013,7 @@ class RepeatabilityTests(StepCase):
         self.assertEqual(self.commands.calls[before:], first)
 
     def test_16_kill_and_restart_resumes_the_stage_from_the_real_state(self):
-        self.installed(TIP)
+        self.qualified_tip()
         self.active("release", target=TIP, previous=PREVIOUS, reason="quiesced")
         result = self.step()
         self.assertEqual((result.stage, result.result), ("rebind", "ok"))
@@ -909,6 +1028,7 @@ class RepeatabilityTests(StepCase):
         self.assertEqual(self.deploy_calls("packet-worker")[-1][12:16], ["packet-worker", TIP, REF, "101"])
         self.fresh()
         self.installed(TIP)
+        self.selector_issue(101)
         self.active("restart", target=TIP, previous=PREVIOUS, issue=101, reason="rebound")
         self.worker()
         result = self.step()
@@ -988,7 +1108,8 @@ class StaticTests(StepCase):
         self.commands.answer([*NS, "bash", script, "intake-off", PREVIOUS], code=7,
                              stdout="fatal: ghp_SECRETMARKER rejected")
         buffer = io.StringIO()
-        with contextlib.redirect_stdout(buffer):
+        # The CLI entry with the fake commands: the stand of the test, not the real one.
+        with contextlib.redirect_stdout(buffer), unittest.mock.patch.object(coordinator, "command", self.commands):
             code = coordinator.main(["gz_continue.py", "step"], self.paths, self.memory.connect)
         self.assertEqual(code, 1)
         printed = buffer.getvalue()
@@ -1058,6 +1179,8 @@ class StaticTests(StepCase):
 
 class StoreEventTests(StepCase):
     def test_25_a_resume_that_fails_is_blocked_after_the_receipt(self):
+        self.installed(TIP)
+        self.selector_issue(101)
         self.active("resume", issue=101, reason="restarted", since=NOW - 50)
         self.commands.answer(["systemctl", "--user", "enable", "--now", "gz-publish.timer"], code=1)
         result = self.step()
@@ -1083,6 +1206,7 @@ class StoreEventTests(StepCase):
         # The restart carries the status text of the worker as its readiness evidence.
         self.clear()
         self.installed(TIP)
+        self.selector_issue(101)
         self.active("restart", target=TIP, previous=PREVIOUS, issue=101, reason="rebound")
         self.worker()
         self.step()
@@ -1118,10 +1242,12 @@ class StoreEventTests(StepCase):
     def test_29_a_defect_of_the_coordinator_is_one_fixed_code_and_no_traceback(self):
         self.active("intake_off", reason="quiesced")
         raising = unittest.mock.Mock(side_effect=TypeError("SECRET call text"))
-        with unittest.mock.patch.dict(coordinator._STEPS, {"intake_off": raising}):
-            buffer, errors = io.StringIO(), io.StringIO()
-            with contextlib.redirect_stdout(buffer), contextlib.redirect_stderr(errors):
-                code = coordinator.main(["gz_continue.py", "step"], self.paths, self.memory.connect)
+        buffer, errors = io.StringIO(), io.StringIO()
+        # The CLI entry with the fake commands (the stand of the test, not the real one).
+        with contextlib.redirect_stdout(buffer), contextlib.redirect_stderr(errors), \
+                unittest.mock.patch.object(coordinator, "command", self.commands), \
+                unittest.mock.patch.dict(coordinator._STEPS, {"intake_off": raising}):
+            code = coordinator.main(["gz_continue.py", "step"], self.paths, self.memory.connect)
         self.assertEqual(code, 1)
         self.assertIn('"reason": "step_failed"', buffer.getvalue())
         self.assertIn("TypeError", errors.getvalue())
@@ -1278,8 +1404,58 @@ class ServiceLoopTests(StepCase):
 
     def test_36_the_intervals_are_the_measured_minima(self):
         self.assertEqual(coordinator.POLL, {"idle": 15, "hold": 15, "ci": 20, "tasks": 10, "publication": 5,
-                                            "evidence_missing": 15, "pin_busy": 30, "transient": 20, "blocked": 60})
+                                            "evidence_missing": 15, "transient": 20, "blocked": 60})
         self.assertEqual(coordinator.RERUN_WAIT, 180)
+        self.assertEqual(continuation.status_of("wait", "step_locked"), "RETRY")
+        self.assertEqual(continuation.status_of("blocked", "step_lock_unavailable"), "BLOCKED")
+
+    def test_40_a_second_runner_is_refused_by_the_step_lock(self):
+        # The service and a step by hand: one lock spans the read, the action and the write of a
+        # step. A runner that does not get it reads, runs and writes nothing.
+        lock_path = self.paths.hold.parent / "step.lock"
+        holder = open(lock_path, "a+b")
+        self.addCleanup(holder.close)
+        fcntl.flock(holder.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        self.remote_tip(TIP)
+        self.installed(TIP)
+        self.issues([], bound=(100,))
+        result = self.step()
+        self.assertEqual((result.stage, result.action, result.result, result.reason),
+                         (None, None, "wait", "step_locked"))
+        self.assertEqual(self.commands.calls, [])
+        self.assertIsNone(self.state())
+        self.assertEqual(self.journal(), [])
+        fcntl.flock(holder.fileno(), fcntl.LOCK_UN)
+        # During a step the lock is held: a second open descriptor cannot take it; after the step it can.
+        seen = []
+        other = open(lock_path, "a+b")
+        self.addCleanup(other.close)
+
+        def probe(argv):
+            try:
+                fcntl.flock(other.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                seen.append("held")
+            else:
+                seen.append("free")
+                fcntl.flock(other.fileno(), fcntl.LOCK_UN)
+
+        self.commands.on(["git", "-C", SOURCE, "ls-remote"], probe)
+        result = self.step()
+        self.assertEqual((result.stage, result.result, result.reason), ("idle", "nothing", "up_to_date"))
+        self.assertEqual(seen, ["held"])
+        fcntl.flock(other.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        fcntl.flock(other.fileno(), fcntl.LOCK_UN)
+
+    def test_40b_a_lock_file_that_cannot_be_opened_runs_nothing(self):
+        shutil.rmtree(self.paths.hold.parent)
+        self.paths.hold.parent.write_text("not a directory\n")
+        self.remote_tip(TIP)
+        self.installed(TIP)
+        result = self.step()
+        self.assertEqual((result.stage, result.result, result.reason),
+                         (None, "blocked", "step_lock_unavailable"))
+        self.assertEqual(self.commands.calls, [])
 
 
 if __name__ == "__main__":

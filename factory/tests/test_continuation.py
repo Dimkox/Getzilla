@@ -250,7 +250,9 @@ class StatusTests(unittest.TestCase):
         for reason in sorted(continuation.FAIL_REASONS):
             with self.subTest(reason=reason):
                 self.assertEqual(continuation.status_of("blocked", reason), "FAIL")
-        for reason in ("rollback_failed", "intake_off_failed", "ci_rerun_refused", "security_rerun_failed",
+        # step_locked is a RETRY of the second runner; step_lock_unavailable a state of the stand.
+        self.assertEqual(continuation.status_of("wait", "step_locked"), "RETRY")
+        for reason in ("rollback_failed", "intake_off_failed", "ci_rerun_refused", "step_lock_unavailable",
                        "step_failed", "store_unavailable", "never_heard_of"):
             with self.subTest(reason=reason):
                 self.assertEqual(continuation.status_of("blocked", reason), "BLOCKED")

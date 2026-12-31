@@ -15,14 +15,17 @@ from pathlib import Path
 from unittest.mock import Mock, patch
 
 ROOT = Path(__file__).resolve().parents[1]
-sys.path.insert(0, str(ROOT / "factory" / "src"))
+if sys.platform == "linux":
+    # The cycle runs on Linux; the nightly Windows discovery imports every root test module
+    # without the Factory dependencies.
+    sys.path.insert(0, str(ROOT / "factory" / "src"))
 
-from getzilla_factory import packet_scope
-from scripts import getzilla_factory_intake as runner, getzilla_factory_publish as export, gz_publish as publish
-from scripts import gz_continue as coordinator
+    from getzilla_factory import packet_scope
+    from scripts import getzilla_factory_intake as runner, getzilla_factory_publish as export, gz_publish as publish
+    from scripts import gz_continue as coordinator
 
-NS = coordinator.NSENTER
-from tests.test_gz_continue import BODY, EXPORT_START, INTAKE_START, INVOCATION, ISSUE_LIST, NOW, PUBLISH_START, REF, REPO, TIP, PREVIOUS, STAND_INVENTORY, StepCase
+    NS = coordinator.NSENTER
+    from tests.test_gz_continue import BODY, EXPORT_START, INTAKE_START, INVOCATION, ISSUE_LIST, NOW, PUBLISH_START, REF, REPO, TIP, PREVIOUS, STAND_INVENTORY, StepCase
 
 NEXT = 1400
 OLD_UNPROJECTING = 831
@@ -36,6 +39,7 @@ def rest_item(number, body):
             "updated_at": "2026-12-30T12:00:00Z"}
 
 
+@unittest.skipUnless(sys.platform == "linux", "The Factory cycle runs on Linux")
 class CycleTests(StepCase):
     # StepCase already replaces the connection factory of the contract by an in-memory store.
 
@@ -89,7 +93,8 @@ class CycleTests(StepCase):
         result = self.step()
         self.assertEqual((result.stage, result.result, result.reason), ("qualify", "wait", "ci_running"))
         self.assertEqual(self.commands.count(EXPORT_START), 0)
-        # The push run of the tip is green and its security evidence says pass with checker = tip.
+        # The push run of the tip is green and its security evidence says pass for the tip (the
+        # checker is the one the workflow's rule selected).
         self.fresh()
         self.installed(PREVIOUS)
         self.remote_tip(TIP)
@@ -140,6 +145,8 @@ class CycleTests(StepCase):
         self.assertEqual([call[12:16] for call in self.deploy_calls("packet-worker")], [["packet-worker", TIP, REF, str(NEXT)]])
         self.assertEqual([call[12:14] for call in self.deploy_calls("intake")], [["intake", TIP]])
         self.assert_cycle(intake="continuation_restart", publication="continuation_restart")
+        # The bind moved the selector to the new issue; the restart and resume stages must see it.
+        self.selector_issue(NEXT)
         # The worker answers with the status text of the new selector: the verified facts.
         text = packet_scope.worker_status(TIP, INVOCATION, base_ref=REF, issue_number=NEXT)
         self.worker(text=text)

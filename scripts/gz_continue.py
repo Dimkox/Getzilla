@@ -24,10 +24,9 @@ factory.cycle_state and one structured event per step in factory.cycle_events.
              not succeed is rerun by the coordinator (``gh run rerun --failed``, at most
              MAX_ATTEMPTS - 1 times, one per attempt number); a rerun that never starts is refused
              with ``ci_rerun_refused``, a run that failed every attempt blocks with ``ci_failed``.
-             The security evidence of the latest run attempt must say pass with source.head == tip
-             and checker.selected_ref == tip. A stale checker pin is moved to the tip only when no
-             other run is queued or running, then the security-expanded job is rerun and the next
-             attempt is awaited.
+             The security evidence of the latest run attempt must say pass with source.head == tip.
+             The checker is the one the workflow's rule selected (the operator variable or the
+             accepted base commit): the coordinator never writes the checker pin.
   quiesce    never interrupts work: waits while any task sits in a non-terminal state. Then one
              export and one publication run (finished work leaves the stand before anything is
              stopped; the publication kind of the contract is open in this stage), and the stand
@@ -36,12 +35,14 @@ factory.cycle_state and one structured event per step in factory.cycle_events.
              restart counter of the worker is cleared (systemd 255 flushes NRestarts of a loaded
              unit only in reset-failed).
   intake_off gf_deploy.sh intake-off of the previous release. The point of no return.
-  release    toolkit of the tip, then gf_deploy.sh release, clone, units and bootstrap
-             factory_lab (the migrations of the database) of the tip.
+  release    the qualification is read again (base tip, successful push run, security evidence of
+             the tip); a document that does not pass it is refused with ``release_unqualified``
+             before any deployment command. Then toolkit of the tip, gf_deploy.sh release, clone,
+             units and bootstrap factory_lab (the migrations of the database) of the tip.
   rebind     the issue for the new selector (the next open ``factory`` issue without a task that
-             the intake would admit, else the previous one), the label cycle until the label event
-             is fresh, then gf_deploy.sh packet-worker and intake with the toolkit of the
-             installed release.
+             the intake would admit, else the previous one; transition B keeps its issue only
+             while it is still that next issue), the label cycle until the label event is fresh,
+             then gf_deploy.sh packet-worker and intake with the toolkit of the installed release.
   restart    gf_deploy.sh restart, then within 60 s the worker must be active with the exact
              status text ``Factory packet v2 <target> <invocation> l5/linux-only-20261225
              issue=<issue>`` and NRestarts 0, and the readiness endpoint must answer ready.
@@ -49,6 +50,12 @@ factory.cycle_state and one structured event per step in factory.cycle_events.
              active), then enables the timers and path units and starts the intake once; the
              journal line carries the receipt with the duration since ``since``.
   blocked    a failed stage or an exhausted attempt bound. ``release`` clears it.
+
+The store is written through the ordinary Factory runtime login, so a document is not a proof:
+every stage that changes the stand (intake_off, release, rebind, restart, resume) first observes
+the installed release and the selector issue, and refuses a document that does not match them
+(``stage_untrusted``, nothing is run); a rollback goes only to a commit in the history of the
+base branch.
 
 decide(document, facts, now) is pure: the stored document (or None) plus the facts observed by
 run_step map to one Transition. run_step is the only I/O: it gathers facts through the injected
@@ -58,7 +65,9 @@ records the step in the store through the injected ``connect`` (a psycopg connec
 default reads FACTORY_DATABASE_URL). A step that changes nothing records nothing. Reason codes
 are fixed lowercase words; a failed command is recorded with its return code only, never with
 stderr or output text. The coordinator never interrupts an active task, never runs a stage twice
-inside one step and never touches anything outside the documented commands.
+inside one step and never touches anything outside the documented commands. One step runs under
+an exclusive lock (``step.lock`` beside the hold file): a second runner (the service and a step
+by hand) gets ``step_locked`` and reads, runs and writes nothing.
 """
 
 from __future__ import annotations
@@ -74,6 +83,11 @@ import time
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
+
+try:
+    import fcntl
+except ImportError:  # the coordinator runs on Linux; the tests are skipped elsewhere
+    fcntl = None
 
 sys.dont_write_bytecode = True
 
@@ -113,9 +127,9 @@ RERUN_WAIT = 180
 LABEL_CYCLE_SLEEP = 3
 LABEL_CYCLES = 6
 JOURNAL_TAIL = 40
-CHECKER_VARIABLE = "GETZILLA_SECURITY_CHECKER_SHA"
-SECURITY_JOB = "security-expanded"
 HEX40 = re.compile(r"[0-9a-f]{40}")
+# The lock file of one step, beside the hold file.
+LOCK_NAME = "step.lock"
 RUN_ENV = dict(os.environ, GH_PAGER="cat", GH_NO_UPDATE_NOTIFIER="1", GIT_TERMINAL_PROMPT="0")
 
 NSENTER = ("sudo", "-n", "nsenter", "-t", "1", "-n")
@@ -186,10 +200,9 @@ class Facts:
     installed_release: str | None = None
     selector_issue: int | None = None
     next_issue: int | None = None
+    issue_kept: bool | None = None
     push_run: dict | None = None
     security: dict | None = None
-    checker_pin: str | None = None
-    runs_in_flight: int = 0
     tasks: dict | None = None
     pending_publications: int = 0
     worker_active: bool = False
@@ -367,27 +380,12 @@ def _decide_qualify(document, facts, now):
     if run.get("conclusion") != "success":
         return _failed_run(document, run["attempt"])
     evidence = facts.security
-    rerunning = document["reason"] == "security_rerunning"
     if evidence is None:
-        return _wait(document, "security_rerunning" if rerunning else "evidence_missing")
+        return _wait(document, "evidence_missing")
     if evidence.get("head") != tip:
         return _wait(document, "evidence_stale")
-    if evidence.get("selected_ref") != tip:
-        # The pin is read when the job starts; a base push run is created before its merge commit
-        # can be pinned, so its evidence names the checker of the last pull request head. One
-        # security rerun gets the pin of the tip; a rerun that is over and still names another
-        # checker refuses the tip (to ask again would rerun the job without end).
-        done = rerunning or (facts.checker_pin == tip and (run.get("attempt") or 1) > 1)
-        if done:
-            return Transition("blocked", None, _blocked_document(document, "security_failed"),
-                              "security_failed", "blocked")
-        if facts.runs_in_flight > 0:
-            # One pin at a time: a queued job of another run would read the pin of this tip.
-            return _wait(document, "pin_busy")
-        rerun = _document("qualify", target=tip, previous=document["previous"],
-                          previous_issue=document["previous_issue"], issue=None, attempt=document["attempt"],
-                          since=document["since"], reason="security_rerunning")
-        return Transition("qualify", "rerun_security", rerun, "security_rerunning", "wait")
+    # The checker named by the evidence is the one the workflow's rule selected (the operator
+    # variable or the accepted base commit); the coordinator does not choose it and never writes it.
     if evidence.get("status") != "pass":
         return Transition("blocked", None, _blocked_document(document, "security_failed"),
                           "security_failed", "blocked")
@@ -436,6 +434,13 @@ def _decide_release(document, facts, now):
 def _decide_rebind(document, facts, now):
     if document["target"] == document["previous"]:
         issue = document["issue"]
+        # Transition B binds the issue of its document: only while the issue is still one the intake
+        # would admit and that has no task (``issue_kept``; None when the answer is not available).
+        if facts.issue_kept is None:
+            return _wait(document, "issue_unavailable")
+        if not facts.issue_kept:
+            return Transition("blocked", None, _blocked_document(document, "issue_changed"), "issue_changed",
+                              "blocked", rollback=True)
     else:
         issue = facts.next_issue if facts.next_issue is not None else document["previous_issue"]
     if issue is None:
@@ -461,6 +466,41 @@ def _decide_restart(document, facts, now):
         return Transition("resume", None, entered, "restarted", "ok")
     return Transition("blocked", None, _blocked_document(document, "restart_failed"),
                       "restart_failed", "blocked", rollback=True)
+
+
+# The stages that change the stand. The installed release must be the previous release until the
+# release is deployed and the target from the rebind on; the selector issue must be the previous
+# issue until the rebind moves it and the document issue after it.
+_TRUSTED = {"quiesce": ("previous", "previous_issue"), "intake_off": ("previous", "previous_issue"),
+            "release": ("previous", "previous_issue"), "rebind": ("target", "previous_issue"),
+            "restart": ("target", "issue"), "resume": ("target", "issue")}
+
+
+def _decide_trusted(document, facts):
+    """None when the stored document matches the stand; else the transition that refuses it.
+
+    The store is written through the ordinary Factory runtime login, so a stored stage is not a
+    proof that the rules chose it. A document that names another release than the installed one,
+    or another selector issue than the stand has, is refused before any command runs; the idle
+    rules then decide the stand again from what they observe.
+    """
+    fields = _TRUSTED.get(document["stage"])
+    if fields is None:
+        return None
+    release, issue = fields
+    if document[release] != facts.installed_release or document[issue] != facts.selector_issue:
+        return Transition("blocked", None, _blocked_document(document, "stage_untrusted"),
+                          "stage_untrusted", "blocked")
+    return None
+
+
+def _qualified(document, facts):
+    """The qualification read again: the base tip is the target, its push run succeeded and the
+    security evidence of that run attempt says pass for the target."""
+    run, evidence = facts.push_run, facts.security
+    return (facts.base_tip == document["target"] and run is not None and run.get("status") == "completed"
+            and run.get("conclusion") == "success" and evidence is not None
+            and evidence.get("head") == document["target"] and evidence.get("status") == "pass")
 
 
 def _run(commands, argv, *, cwd=None, stdout_file=None):
@@ -555,28 +595,6 @@ def _security_evidence(commands, run_id, attempt):
     return {"head": head, "selected_ref": selected, "status": status}
 
 
-def _checker_pin(commands):
-    code, out = _run(commands, ["gh", "variable", "get", CHECKER_VARIABLE, "-R", REPOSITORY])
-    if code != 0:
-        return None
-    return out.strip() or None
-
-
-def _runs_in_flight(commands, except_run):
-    code, out = _run(commands, ["gh", "run", "list", "-R", REPOSITORY, "--limit", "30", "--json",
-                                "databaseId,status"])
-    if code != 0:
-        return 1
-    try:
-        runs = json.loads(out)
-    except ValueError:
-        return 1
-    if not isinstance(runs, list):
-        return 1
-    return sum(1 for item in runs if isinstance(item, dict) and item.get("status") in ("queued", "in_progress")
-               and item.get("databaseId") != except_run)
-
-
 def _task_inventory(commands):
     code, out = _run(commands, [*PSQL, STATUS_QUERY])
     if code != 0:
@@ -664,6 +682,25 @@ def _next_issue(commands):
         if number not in bound:
             return number
     return None
+
+
+def _issue_kept(commands, number):
+    """Whether one issue is still one the intake would admit and that has no task: the issue of
+    transition B at its rebind. None when GitHub or the database did not answer."""
+    code, out = _run(commands, ["gh", "api", f"repos/{REPOSITORY}/issues/{number}"])
+    try:
+        item = json.loads(out) if code == 0 else None
+    except ValueError:
+        item = None
+    if not isinstance(item, dict) or item.get("number") != number:
+        return None
+    labels = item.get("labels")
+    labelled = isinstance(labels, list) and any(isinstance(label, dict) and label.get("name") == "factory"
+                                                for label in labels)
+    if item.get("state") != "open" or not labelled or not _admissible(item):
+        return False
+    bound = _bound_issues(commands)
+    return None if bound is None else number not in bound
 
 
 def _cycle_units_disabled(commands):
@@ -832,25 +869,6 @@ def _run_left(commands, run_id, sleep):
     return False
 
 
-def _rerun_security(commands, run_id, tip, sleep):
-    """Set the checker pin to the tip, read it back, rerun the security-expanded job and see it start."""
-    if _run(commands, ["gh", "variable", "set", CHECKER_VARIABLE, "-R", REPOSITORY, "--body", tip])[0] != 0:
-        return False
-    code, out = _run(commands, ["gh", "variable", "get", CHECKER_VARIABLE, "-R", REPOSITORY])
-    if code != 0 or out.strip() != tip:
-        return False
-    code, out = _run(commands, ["gh", "run", "view", str(run_id), "-R", REPOSITORY, "--json", "jobs", "-q",
-                                f'.jobs[] | select(.name=="{SECURITY_JOB}") | .databaseId'])
-    if code != 0:
-        return False
-    jobs = [line.strip() for line in out.splitlines() if line.strip().isdigit()]
-    if not jobs:
-        return False
-    return (_run(commands, ["gh", "api", "-X", "POST",
-                           f"repos/{REPOSITORY}/actions/jobs/{jobs[-1]}/rerun"])[0] == 0
-            and _run_left(commands, run_id, sleep))
-
-
 def _rerun_ci(commands, run_id, seen, sleep):
     """Rerun the failed jobs of the push run; False when GitHub did not take or start the command.
 
@@ -976,9 +994,16 @@ def _await_worker(document, commands, clock, sleep):
 
 
 def _perform_rollback(document, commands, paths, clock, sleep):
-    """Restore the previous release and issue; False when any restore step fails (fail-closed)."""
+    """Restore the previous release and issue; False when any restore step fails (fail-closed).
+
+    The target comes from the document, so it must be a commit of the history of the base branch
+    (an earlier tip): a document that names any other commit is not rolled back.
+    """
     previous, issue = document["previous"], document["previous_issue"]
     if previous is None:
+        return False
+    if _run(commands, ["git", "-C", SOURCE_CLONE, "merge-base", "--is-ancestor", previous,
+                       document["target"]])[0] != 0:
         return False
     if _installed_release(commands) != previous and not _release_action(previous, commands, paths):
         return False
@@ -1034,15 +1059,11 @@ def _step_idle(document, commands, paths, now, clock, sleep, store):
 def _qualify_facts(document, commands, paths):
     tip = document["target"]
     run = _push_run(commands, tip)
-    security, pin, in_flight = None, None, 0
+    security = None
     if run is not None and run["status"] == "completed" and run["conclusion"] == "success":
         security = _security_evidence(commands, run["id"], run["attempt"])
-        if security is not None and security.get("selected_ref") != tip:
-            pin = _checker_pin(commands)
-            in_flight = _runs_in_flight(commands, run["id"])
     return Facts(base_tip=_base_tip(commands), installed_release=_installed_release(commands),
-                 selector_issue=_selector(paths)["issue"], push_run=run,
-                 security=security, checker_pin=pin, runs_in_flight=in_flight)
+                 selector_issue=_selector(paths)["issue"], push_run=run, security=security)
 
 
 def _step_qualify(document, commands, paths, now, clock, sleep, store):
@@ -1054,17 +1075,6 @@ def _step_qualify(document, commands, paths, now, clock, sleep, store):
     def result(stage, action, outcome, reason):
         return Result(stage, action, outcome, reason, run_id=event["run_id"])
 
-    if transition.action == "rerun_security":
-        if run is not None and _rerun_security(commands, run["id"], document["target"], sleep):
-            return store.finish(document, transition.document,
-                                result("qualify", "rerun_security", "wait", "security_rerunning"), now, **event)
-        # A command GitHub did not take is tried once more on the next step, then the operator.
-        if document["reason"] == "security_rerun_retry":
-            blocked = _blocked_document(document, "security_rerun_failed")
-            return store.finish(document, blocked, result("blocked", "rerun_security", "blocked", "security_rerun_failed"),
-                                now, **event)
-        return store.finish(document, dict(document, reason="security_rerun_retry"),
-                            result("qualify", "rerun_security", "wait", "security_rerun_retry"), now, **event)
     if transition.action == "rerun_ci":
         taken = _rerun_ci(commands, run["id"], run["attempt"], sleep)
         if taken:
@@ -1116,15 +1126,30 @@ def _step_intake_off(document, commands, paths, now, clock, sleep, store):
 
 
 def _step_release(document, commands, paths, now, clock, sleep, store):
+    facts = _qualify_facts(document, commands, paths)
+    run = facts.push_run
+    if not _qualified(document, facts):
+        # A stored release stage is not a proof of qualification: nothing is deployed.
+        event = {"run_id": run["id"] if run else None, "evidence_ref": _run_ref(run)}
+        blocked = _blocked_document(document, "release_unqualified")
+        return store.finish(document, blocked, Result("blocked", "release", "blocked", "release_unqualified",
+                                                      run_id=event["run_id"]), now, **event)
     ok = _release_action(document["target"], commands, paths)
     transition = decide(document, Facts(action_ok=ok), now)
     if ok:
-        return store.finish(document, transition.document, Result("rebind", "release", "ok", "released"), now)
-    return _fail_stage(document, "release_failed", commands, paths, clock, sleep, now, "release", store)
+        return store.finish(document, transition.document, Result("rebind", "release", "ok", "released"), now,
+                            run_id=run["id"], evidence_ref=_run_ref(run))
+    return _fail_stage(document, "release_failed", commands, paths, clock, sleep, now, "release", store,
+                       run_id=run["id"], evidence_ref=_run_ref(run))
 
 
 def _step_rebind(document, commands, paths, now, clock, sleep, store):
-    transition = decide(document, Facts(next_issue=_next_issue(commands)), now)
+    kept = None
+    if document["target"] == document["previous"]:
+        kept = _issue_kept(commands, document["issue"])
+    transition = decide(document, Facts(next_issue=_next_issue(commands), issue_kept=kept), now)
+    if transition.result == "wait":
+        return store.finish(document, transition.document, Result("rebind", None, "wait", transition.reason), now)
     if transition.result == "blocked":
         return _fail_stage(document, transition.reason, commands, paths, clock, sleep, now, "rebind", store)
     if not _rebind_action(document, transition.document["issue"], commands, paths, clock, sleep):
@@ -1164,10 +1189,10 @@ _STEPS = {"idle": _step_idle, "qualify": _step_qualify, "quiesce": _step_quiesce
           "release": _step_release, "rebind": _step_rebind, "restart": _step_restart, "resume": _step_resume}
 
 # The waits of the qualify stage that a CI run ends.
-_CI_WAITS = ("ci_running", "security_rerunning", "ci_rerunning")
+_CI_WAITS = ("ci_running", "ci_rerunning")
 # Seconds between two looks at the event a waiting step waits for: the smallest intervals that
 # leave the stand and the GitHub API calm between two confirmations of one event.
-POLL = {"idle": 15, "hold": 15, "ci": 20, "tasks": 10, "publication": 5, "evidence_missing": 15, "pin_busy": 30,
+POLL = {"idle": 15, "hold": 15, "ci": 20, "tasks": 10, "publication": 5, "evidence_missing": 15,
         "transient": 20, "blocked": 60}
 # Calm looks at the idle facts (one every POLL["idle"]) before the idle step runs again by itself.
 IDLE_LOOKS = 60
@@ -1277,8 +1302,40 @@ def _line(result):
     return line
 
 
+def _step_lock(paths):
+    """An open descriptor that holds the exclusive lock of one step, None when another runner
+    holds it; OSError when the lock file cannot be opened (nothing runs then)."""
+    paths.hold.parent.mkdir(parents=True, exist_ok=True)
+    handle = open(paths.hold.parent / LOCK_NAME, "a+b")
+    if fcntl is None:
+        return handle
+    try:
+        fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError as error:
+        handle.close()
+        if isinstance(error, BlockingIOError):
+            return None
+        raise
+    return handle
+
+
 def run_step(commands, paths, *, clock=time.time, sleep=time.sleep, connect=None):
-    """One transition: facts through the commands, the pure decision, the action and its event."""
+    """One transition under the step lock: facts through the commands, the pure decision, the
+    action and its event. The lock spans the read, the action and the write, so two runners (the
+    service and a step by hand) never run one stage twice."""
+    try:
+        lock = _step_lock(paths)
+    except OSError:
+        return Result(None, None, "blocked", "step_lock_unavailable")
+    if lock is None:
+        return Result(None, None, "wait", "step_locked")
+    try:
+        return _step(commands, paths, clock, sleep, connect)
+    finally:
+        lock.close()
+
+
+def _step(commands, paths, clock, sleep, connect):
     now = int(clock())
     try:
         seq, document = continuation.read(now=now, connect=connect)
@@ -1289,6 +1346,11 @@ def run_step(commands, paths, *, clock=time.time, sleep=time.sleep, connect=None
     if stage == "blocked":
         # A stored blocked document is decided by the idle rules: it is the record of the previous attempt.
         return _step_idle(document, commands, paths, now, clock, sleep, store)
+    if stage in _TRUSTED:
+        facts = Facts(installed_release=_installed_release(commands), selector_issue=_selector(paths)["issue"])
+        refused = _decide_trusted(document, facts)
+        if refused is not None:
+            return store.finish(document, refused.document, Result("blocked", None, "blocked", refused.reason), now)
     return _STEPS[stage](document, commands, paths, now, clock, sleep, store)
 
 

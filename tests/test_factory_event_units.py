@@ -2,18 +2,24 @@
 are the bounded fallback, and every consumer refuses while a continuation holds the cycle."""
 
 from pathlib import Path
+import sys
 import tempfile
 import time
 import unittest
 from contextlib import nullcontext
 from unittest.mock import Mock, patch
 
-from factory.tests.cycle_memory import MemoryStore
-from getzilla_factory import continuation
-from scripts import getzilla_factory_intake as runner, getzilla_factory_publish as export, gz_publish as publish
-
 ROOT = Path(__file__).resolve().parents[1]
 RUNTIME = ROOT / "factory" / "runtime"
+if sys.platform == "linux":
+    # The consumers run on Linux; the nightly Windows discovery imports every root test module
+    # without the Factory dependencies.
+    sys.path.insert(0, str(ROOT / "factory" / "src"))
+
+    from factory.tests.cycle_memory import MemoryStore
+    from getzilla_factory import continuation
+    from scripts import getzilla_factory_intake as runner, getzilla_factory_publish as export, gz_publish as publish
+
 # Stages in which a finished result may still leave the stand (continuation.PUBLICATION_OPEN_STAGES).
 OPEN_FOR_PUBLICATION = ("qualify", "quiesce")
 HELD_FOR_PUBLICATION = ("intake_off", "release", "rebind", "restart", "resume", "blocked")
@@ -53,6 +59,7 @@ class EventUnitTests(unittest.TestCase):
             self.assertIn(line, timer)
 
 
+@unittest.skipUnless(sys.platform == "linux", "The Factory consumers run on Linux")
 class ContinuationHoldTests(unittest.TestCase):
     def setUp(self):
         # The continuation store is the in-memory answer to the contract statements.
