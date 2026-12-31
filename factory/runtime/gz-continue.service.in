@@ -4,7 +4,9 @@ Description=Getzilla Factory continuation coordinator: one stage transition per 
 [Service]
 Type=oneshot
 UMask=0077
-NoNewPrivileges=true
+# No NoNewPrivileges here: every stage of the coordinator goes through the sudo of the stand
+# (sudo -n nsenter -t 1 -n ...); with that flag sudo cannot run as root (proved on the stand,
+# 2026-12-31). The hardening of the coordinator is its fixed command set, not the unit.
 WorkingDirectory=/opt/getzilla-factory/current/repository
 ExecStart=/opt/getzilla-factory/current/venv/bin/python -IB /opt/getzilla-factory/current/repository/scripts/gz_continue.py step
 TimeoutStartSec=40min

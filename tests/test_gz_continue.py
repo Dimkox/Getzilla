@@ -848,14 +848,21 @@ class StaticTests(StepCase):
             "/opt/getzilla-factory/current/repository/scripts/gz_continue.py step",
             "TimeoutStartSec=40min",
             "UMask=0077",
-            "NoNewPrivileges=true",
             "WorkingDirectory=/opt/getzilla-factory/current/repository",
         ):
             self.assertIn(line, service)
+        # Every privileged command of the coordinator is a sudo -n of the stand: with
+        # NoNewPrivileges the service manager forbids exactly that (proved on the stand).
+        self.assertNotRegex(service, r"(?m)^NoNewPrivileges=(yes|true|1)")
+        self.assertTrue(all(call[0] != "sudo" or call[1] == "-n" for step in (self.quiesce_calls(),)
+                            for call in step))
         timer = (ROOT / "factory" / "runtime" / "gz-continue.timer.in").read_text()
         for line in ("OnActiveSec=30s", "OnUnitInactiveSec=20s", "AccuracySec=5s", "Unit=gz-continue.service",
                      "[Install]", "WantedBy=timers.target"):
             self.assertIn(line, timer)
+
+    def quiesce_calls(self):
+        return [argv for argv, _ in coordinator._quiesce_commands()]
 
     def test_19_failed_commands_log_the_code_only(self):
         self.active("intake_off", reason="quiesced")

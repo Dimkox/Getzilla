@@ -23,6 +23,12 @@ The service runs `/opt/getzilla-factory/current/venv/bin/python` on
 new release with the document of the old one: the document is validated against its
 `schema_version` at every read, and a document of another version is refused, never rewritten.
 
+The unit template `factory/runtime/gz-continue.service.in` sets no `NoNewPrivileges`. Every
+privileged command of the coordinator is a `sudo -n nsenter -t 1 -n ...` of the stand, and with
+that flag the service manager refuses exactly that privilege gain (proved on the dev stand with
+`systemd-run --user -p NoNewPrivileges=yes sudo -n true`: exit 1). The hardening of the
+coordinator is its fixed command set and its never-privileged `idle` read, not the unit flag.
+
 ## State document
 
 Written only by this tool through `getzilla_factory.continuation` (`decode`, `read_state`,
