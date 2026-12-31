@@ -857,6 +857,24 @@ class QuiesceTests(StepCase):
         self.assertEqual((result.stage, result.result, result.reason), ("quiesce", "wait", "quiesce_failed"))
         self.assertEqual(self.state()["stage"], "quiesce")
 
+    def test_9e_the_user_publisher_is_treated_like_the_deployed_units(self):
+        # The publisher unit of the user answers 4 when it is not installed and 1 when it failed:
+        # the first is inactive, the second still refuses the quiesce.
+        publisher = ["systemctl", "--user", "is-active", "gz-publish.service"]
+        self.active("quiesce", reason="publish_once")
+        self.tasks("")
+        self.inactive_units()
+        self.commands.answer(publisher, code=4)
+        result = self.step()
+        self.assertEqual((result.stage, result.result, result.reason), ("intake_off", "ok", "quiesced"))
+        self.fresh()
+        self.active("quiesce", reason="publish_once")
+        self.tasks("")
+        self.commands.answer(publisher, code=1)
+        self.inactive_units()
+        result = self.step()
+        self.assertEqual((result.stage, result.result, result.reason), ("quiesce", "wait", "quiesce_failed"))
+
     def test_9d_a_quiesce_tried_again_does_not_publish_a_second_time(self):
         # The export and the publication run once before the stand is stopped; a quiesce that
         # failed (and is tried again by the next step) does not run them again on every try.
