@@ -37,8 +37,10 @@ factory.cycle_state and one structured event per step in factory.cycle_events.
   intake_off gf_deploy.sh intake-off of the previous release. The point of no return.
   release    the qualification is read again (base tip, successful push run, security evidence of
              the tip); a document that does not pass it is refused with ``release_unqualified``
-             before any deployment command. Then toolkit of the tip, gf_deploy.sh release, clone,
-             units and bootstrap factory_lab (the migrations of the database) of the tip.
+             before any deployment command. A target that is already installed (the record of
+             its deployment was lost) is not deployed again. Then toolkit of the tip,
+             gf_deploy.sh release, clone, units and bootstrap factory_lab (the migrations of the
+             database) of the tip.
   rebind     the issue for the new selector (the next open ``factory`` issue without a task that
              the intake would admit, else the previous one; transition B keeps its issue only
              while it is still that next issue), the label cycle until the label event is fresh,
@@ -54,8 +56,10 @@ factory.cycle_state and one structured event per step in factory.cycle_events.
 The store is written through the ordinary Factory runtime login, so a document is not a proof:
 every stage that changes the stand (intake_off, release, rebind, restart, resume) first observes
 the installed release and the selector issue, and refuses a document that does not match them
-(``stage_untrusted``, nothing is run); a rollback goes only to a commit in the history of the
-base branch.
+(``stage_untrusted``, nothing is run); a rollback goes only to a commit that is an ancestor of
+the target. A stored ``release`` whose target is already installed (a step that was stopped after
+the deployment, or a state write the database refused) goes on to ``rebind`` after the
+qualification is read again; nothing is deployed twice.
 
 decide(document, facts, now) is pure: the stored document (or None) plus the facts observed by
 run_step map to one Transition. run_step is the only I/O: it gathers facts through the injected
@@ -483,14 +487,22 @@ def _decide_trusted(document, facts):
     proof that the rules chose it. A document that names another release than the installed one,
     or another selector issue than the stand has, is refused before any command runs; the idle
     rules then decide the stand again from what they observe.
+
+    One state is legitimate and is not a mismatch: a stored ``release`` whose target is already
+    installed. The deployment ran and the record of it was lost (a step that was stopped, or a
+    write the database refused); ``_step_release`` then reads the qualification again and goes on
+    to ``rebind`` without deploying anything a second time.
     """
     fields = _TRUSTED.get(document["stage"])
     if fields is None:
         return None
     release, issue = fields
     if document[release] != facts.installed_release or document[issue] != facts.selector_issue:
-        return Transition("blocked", None, _blocked_document(document, "stage_untrusted"),
-                          "stage_untrusted", "blocked")
+        deployed = (document["stage"] == "release" and document["target"] == facts.installed_release
+                    and document[issue] == facts.selector_issue)
+        if not deployed:
+            return Transition("blocked", None, _blocked_document(document, "stage_untrusted"),
+                              "stage_untrusted", "blocked")
     return None
 
 
@@ -686,18 +698,18 @@ def _next_issue(commands):
 
 def _issue_kept(commands, number):
     """Whether one issue is still one the intake would admit and that has no task: the issue of
-    transition B at its rebind. None when GitHub or the database did not answer."""
-    code, out = _run(commands, ["gh", "api", f"repos/{REPOSITORY}/issues/{number}"])
+    transition B at its rebind. False when it is no longer among the open labelled issues (closed,
+    deleted or unlabelled), when the intake would not admit it any more or when it has a task;
+    None when GitHub or the database did not answer."""
+    code, out = _run(commands, ISSUE_LIST)
     try:
-        item = json.loads(out) if code == 0 else None
+        items = json.loads(out) if code == 0 else None
     except ValueError:
-        item = None
-    if not isinstance(item, dict) or item.get("number") != number:
+        items = None
+    if not isinstance(items, list):
         return None
-    labels = item.get("labels")
-    labelled = isinstance(labels, list) and any(isinstance(label, dict) and label.get("name") == "factory"
-                                                for label in labels)
-    if item.get("state") != "open" or not labelled or not _admissible(item):
+    item = next((entry for entry in items if isinstance(entry, dict) and entry.get("number") == number), None)
+    if item is None or not _admissible(item):
         return False
     bound = _bound_issues(commands)
     return None if bound is None else number not in bound
@@ -996,8 +1008,9 @@ def _await_worker(document, commands, clock, sleep):
 def _perform_rollback(document, commands, paths, clock, sleep):
     """Restore the previous release and issue; False when any restore step fails (fail-closed).
 
-    The target comes from the document, so it must be a commit of the history of the base branch
-    (an earlier tip): a document that names any other commit is not rolled back.
+    The target comes from the document, so it must be an ancestor of the target of the transition
+    (a former tip of the base branch or a commit merged into it): a document that names any other
+    commit is not rolled back.
     """
     previous, issue = document["previous"], document["previous_issue"]
     if previous is None:
@@ -1128,19 +1141,25 @@ def _step_intake_off(document, commands, paths, now, clock, sleep, store):
 def _step_release(document, commands, paths, now, clock, sleep, store):
     facts = _qualify_facts(document, commands, paths)
     run = facts.push_run
+    event = {"run_id": run["id"] if run else None, "evidence_ref": _run_ref(run)}
     if not _qualified(document, facts):
         # A stored release stage is not a proof of qualification: nothing is deployed.
-        event = {"run_id": run["id"] if run else None, "evidence_ref": _run_ref(run)}
         blocked = _blocked_document(document, "release_unqualified")
         return store.finish(document, blocked, Result("blocked", "release", "blocked", "release_unqualified",
                                                       run_id=event["run_id"]), now, **event)
+    if _installed_release(commands) == document["target"]:
+        # The deployment of this document already ran and its record was lost (a step that was
+        # stopped, or a write the database refused): nothing is deployed a second time, the
+        # transition goes on where it stopped.
+        transition = decide(document, Facts(action_ok=True), now)
+        return store.finish(document, transition.document, Result("rebind", "release", "ok", "released"), now,
+                            **event)
     ok = _release_action(document["target"], commands, paths)
     transition = decide(document, Facts(action_ok=ok), now)
     if ok:
         return store.finish(document, transition.document, Result("rebind", "release", "ok", "released"), now,
-                            run_id=run["id"], evidence_ref=_run_ref(run))
-    return _fail_stage(document, "release_failed", commands, paths, clock, sleep, now, "release", store,
-                       run_id=run["id"], evidence_ref=_run_ref(run))
+                            **event)
+    return _fail_stage(document, "release_failed", commands, paths, clock, sleep, now, "release", store, **event)
 
 
 def _step_rebind(document, commands, paths, now, clock, sleep, store):
@@ -1304,11 +1323,12 @@ def _line(result):
 
 def _step_lock(paths):
     """An open descriptor that holds the exclusive lock of one step, None when another runner
-    holds it; OSError when the lock file cannot be opened (nothing runs then)."""
+    holds it; OSError when the lock cannot be taken (no fcntl, or a lock file that cannot be
+    opened): nothing runs then."""
+    if fcntl is None:
+        raise OSError("step lock needs fcntl")
     paths.hold.parent.mkdir(parents=True, exist_ok=True)
     handle = open(paths.hold.parent / LOCK_NAME, "a+b")
-    if fcntl is None:
-        return handle
     try:
         fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
     except OSError as error:

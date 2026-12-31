@@ -198,9 +198,6 @@ class StepCase(unittest.TestCase):
                   "user": {"login": "Dimkox", "id": 4_751_099}, "labels": [{"name": "factory"}],
                   "updated_at": "2026-12-30T10:00:00Z"} for number in numbers]
         self.commands.answer(ISSUE_LIST, stdout=json.dumps(items))
-        # The issue of transition B is read again at its rebind: open, labelled, without a task.
-        for item in items:
-            self.commands.answer(["gh", "api", f"repos/{REPO}/issues/{item['number']}"], stdout=json.dumps(item))
         patcher = unittest.mock.patch.object(
             coordinator, "_admissible", side_effect=lambda item: item["number"] not in not_projecting)
         patcher.start()
@@ -846,6 +843,49 @@ class TransitionTests(StepCase):
         self.assertEqual(self.deploy_calls("packet-worker"), [])
         self.assertEqual(self.commands.count(INTAKE_START), 0)
 
+    def test_11g_a_release_whose_deployment_ran_without_its_record_goes_on(self):
+        # The deployment ran and its record was lost (a step that was stopped after the release, or
+        # a state write the database refused): the target is installed and the document still says
+        # release. The qualification is read again, nothing is deployed a second time, and the
+        # transition goes on to rebind, restart and resume: the stand does not stay down.
+        self.installed(TIP)
+        self.qualified_tip()
+        self.active("release", reason="quiesced")
+        result = self.step()
+        self.assertEqual((result.stage, result.action, result.result, result.reason),
+                         ("rebind", "release", "ok", "released"))
+        self.assertEqual(self.deploy_calls("release"), [])
+        self.assertEqual(self.commands.count(["git", "-C", SOURCE, "archive"]), 0)
+        self.assertEqual(self.state()["stage"], "rebind")
+        event = self.journal()[-1]
+        self.assertEqual((event["stage"], event["status"], event["reason_code"], event["run_id"]),
+                         ("rebind", "PASS", "released", 77))
+        self.fresh()
+        self.installed(TIP)
+        self.issues([101], bound=(100,))
+        self.issue_101_events("2026-12-30T11:00:00Z", "2026-12-30T12:00:00Z")
+        result = self.step()
+        self.assertEqual((result.stage, result.result, result.reason), ("restart", "ok", "rebound"))
+        self.assertEqual(self.deploy_calls("packet-worker")[-1][12:16], ["packet-worker", TIP, REF, "101"])
+        self.selector_issue(101)
+        self.worker()
+        result = self.step()
+        self.assertEqual((result.stage, result.result, result.reason), ("resume", "ok", "restarted"))
+        result = self.step()
+        self.assertEqual((result.stage, result.result, result.reason), ("idle", "ok", "resumed"))
+        self.assertEqual(self.commands.count(INTAKE_START), 1)
+        # The same state without a readable qualification is refused and nothing is deployed.
+        self.fresh()
+        self.clear()
+        self.installed(TIP)
+        self.remote_tip(TIP)
+        self.push_run(conclusion="failure")
+        self.active("release", reason="quiesced")
+        result = self.step()
+        self.assertEqual((result.stage, result.result, result.reason),
+                         ("blocked", "blocked", "release_unqualified"))
+        self.assertEqual(self.deploy_calls("release"), [])
+
     def test_12_rebind(self):
         self.active("rebind", issue=None, reason="released")
         self.installed(TIP)
@@ -893,14 +933,23 @@ class TransitionTests(StepCase):
         self.fresh()
         self.clear()
         self.installed(PREVIOUS)
-        # The first matching rule wins: GitHub does not answer the issue read.
-        self.commands.answer(["gh", "api", f"repos/{REPO}/issues/101"], code=1)
+        # The first matching rule wins: GitHub does not answer the issue list.
+        self.commands.answer(ISSUE_LIST, code=1)
         self.issues([101], bound=(100,))
         self.active("rebind", target=PREVIOUS, previous=PREVIOUS, issue=101, reason="quiesced")
         result = self.step()
         self.assertEqual((result.stage, result.result, result.reason), ("rebind", "wait", "issue_unavailable"))
         self.assertEqual(self.commands.count(["gh", "issue", "edit"]), 0)
         self.assertEqual(self.deploy_calls("packet-worker"), [])
+        # An issue that left the open labelled list (closed, deleted, unlabelled) is refused too.
+        self.fresh()
+        self.clear()
+        self.issues([102], bound=(100,))
+        self.rollback_answers()
+        self.active("rebind", target=PREVIOUS, previous=PREVIOUS, issue=101, reason="quiesced")
+        result = self.step()
+        self.assertEqual((result.stage, result.result, result.reason), ("blocked", "blocked", "issue_changed"))
+        self.assertEqual(self.commands.count(["gh", "issue", "edit", "101", "-R", REPO]), 0)
         # The issue the rule still admits: the label cycle and the bind run.
         self.fresh()
         self.clear()
@@ -1453,6 +1502,13 @@ class ServiceLoopTests(StepCase):
         self.remote_tip(TIP)
         self.installed(TIP)
         result = self.step()
+        self.assertEqual((result.stage, result.result, result.reason),
+                         (None, "blocked", "step_lock_unavailable"))
+        self.assertEqual(self.commands.calls, [])
+        # Without fcntl there is no lock and therefore no step.
+        self.paths.hold.parent.unlink()
+        with unittest.mock.patch.object(coordinator, "fcntl", None):
+            result = self.step()
         self.assertEqual((result.stage, result.result, result.reason),
                          (None, "blocked", "step_lock_unavailable"))
         self.assertEqual(self.commands.calls, [])

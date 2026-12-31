@@ -67,8 +67,12 @@ must name the `previous_issue` until the rebind moves it and the `issue` after i
 reads the whole qualification again (base tip, successful push run, security evidence of the
 tip; `release_unqualified` otherwise). The issue of transition B must still be one the intake
 would admit and that has no task when `rebind` runs (`issue_changed`, rollback to the previous
-issue; `issue_unavailable` is a wait). A rollback deploys only a commit that is in the history
-of the base branch (`rollback_failed` otherwise). What a forged document can still cause is a
+issue; `issue_unavailable` is a wait). A rollback deploys only a commit that is an ancestor of
+the target (a former tip of the base branch or a commit merged into it; `rollback_failed`
+otherwise). One state is not a mismatch: a stored `release` whose target is already installed,
+which is what a step leaves that was stopped after the deployment or whose state write the
+database refused; it goes on to `rebind` after the qualification is read again and deploys
+nothing a second time. What a forged document can still cause is a
 refusal, a stop of the intake or a rollback to an earlier tip of the base branch; a dedicated
 coordinator login is the structural fix and is tracked as its own issue.
 
@@ -163,7 +167,9 @@ GF_CONSTRAINTS=<constraints> GF_TOOL_DIR=<toolkit>/factory/runtime bash
 - `release` — the qualification is read again first (the base tip is the target, its push run is
   completed and successful, the security evidence of that attempt says pass for the target; its
   run id and evidence go into the event): a document that does not pass is refused with
-  `release_unqualified` before any deployment command. Then toolkit of the tip in
+  `release_unqualified` before any deployment command. A target that is already installed (the
+  record of its deployment was lost) is not deployed again: the stage goes on to `rebind`. Then
+  toolkit of the tip in
   `~/.cache/gz-continue/toolkit-<sha>` (`git fetch`,
   `git cat-file -e <sha>^{commit}`, `git archive <sha> factory/runtime factory/uv.lock
   factory/pyproject.toml` to a temporary file and `tar -x -f` into the toolkit, the host
