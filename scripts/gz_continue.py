@@ -16,6 +16,7 @@ factory.cycle_state and one structured event per step in factory.cycle_events.
              the selector issue starts transition B (quiesce ... resume) on the installed release.
              A blocked document for the same tip is retried with attempt + 1; past MAX_ATTEMPTS
              the tip is refused with ``attempts_exhausted`` until the operator runs ``release``.
+             Transition B is bounded the same way per release and issue.
              An installed cycle unit (timer or path) that is not enabled is enabled again, and one
              intake starts: a step that was killed after ``resume`` wrote idle must not leave the
              stand without its timers. A repair that fails is recorded once (``blocked`` with
@@ -339,8 +340,20 @@ def _decide_idle(document, facts, now):
                             reason="base_moved")
         return Transition("qualify", None, entered, "base_moved", "ok")
     if facts.next_issue is not None and facts.next_issue != facts.selector_issue:
+        # Transition B is bounded like transition A: a blocked document for the same release and
+        # the same issue is the record of a failed try and counts its attempt.
+        attempt = 1
+        if (document is not None and document["stage"] == "blocked"
+                and document["target"] == facts.installed_release and document["issue"] == facts.next_issue):
+            attempt = document["attempt"] + 1
+        if attempt > continuation.MAX_ATTEMPTS:
+            blocked = _document("blocked", target=facts.installed_release, previous=document["previous"],
+                                previous_issue=document["previous_issue"], issue=facts.next_issue,
+                                attempt=continuation.MAX_ATTEMPTS, since=document["since"],
+                                reason="attempts_exhausted")
+            return Transition("blocked", None, blocked, "attempts_exhausted", "blocked")
         entered = _document("quiesce", target=facts.installed_release, previous=facts.installed_release,
-                            previous_issue=facts.selector_issue, issue=facts.next_issue, attempt=1, since=now,
+                            previous_issue=facts.selector_issue, issue=facts.next_issue, attempt=attempt, since=now,
                             reason="rebind_needed")
         return Transition("quiesce", None, entered, "rebind_needed", "ok")
     if facts.disabled_units:
@@ -489,15 +502,25 @@ def _decide_trusted(document, facts):
     or another selector issue than the stand has, is refused before any command runs; the idle
     rules then decide the stand again from what they observe.
 
-    One state is legitimate and is not a mismatch: a stored ``release`` whose target is already
-    installed. The step was stopped after the release stage of gf_deploy.sh moved ``current`` (or
-    lost its state write); ``_step_release`` then reads the qualification again and runs the
-    deployment stages again, which are idempotent, so that nothing stays half deployed.
+    Two states are legitimate and are not mismatches, the record of a step that was stopped
+    after it changed the stand and before it could write (or whose write the database refused):
+
+    - a stored ``release`` whose target is already installed: the release stage of gf_deploy.sh
+      moved ``current`` before ``clone``, ``units`` and ``bootstrap`` ran. ``_step_release`` reads
+      the qualification again and runs the deployment stages again, which are idempotent, so
+      nothing stays half deployed;
+    - a stored ``rebind`` whose selector already names the issue this rebind binds (the issue of
+      the document for transition B, the next issue for transition A): the bind ran. The rebind
+      runs again under its own admission checks and goes on to ``restart`` and ``resume``.
     """
     fields = _TRUSTED.get(document["stage"])
     if fields is None:
         return None
     release, issue = fields
+    if document["stage"] == "rebind":
+        bound = document["issue"] if document["target"] == document["previous"] else facts.next_issue
+        if bound is not None and document["target"] == facts.installed_release and facts.selector_issue == bound:
+            return None
     if document[release] != facts.installed_release or document[issue] != facts.selector_issue:
         deployed = (document["stage"] == "release" and document["target"] == facts.installed_release
                     and document[issue] == facts.selector_issue)
@@ -1366,7 +1389,9 @@ def _step(commands, paths, clock, sleep, connect):
         # A stored blocked document is decided by the idle rules: it is the record of the previous attempt.
         return _step_idle(document, commands, paths, now, clock, sleep, store)
     if stage in _TRUSTED:
-        facts = Facts(installed_release=_installed_release(commands), selector_issue=_selector(paths)["issue"])
+        # The rebind moves the selector: its next issue is part of the facts the check compares with.
+        facts = Facts(installed_release=_installed_release(commands), selector_issue=_selector(paths)["issue"],
+                      next_issue=_next_issue(commands) if stage == "rebind" else None)
         refused = _decide_trusted(document, facts)
         if refused is not None:
             return store.finish(document, refused.document, Result("blocked", None, "blocked", refused.reason), now)

@@ -69,13 +69,20 @@ tip; `release_unqualified` otherwise). The issue of transition B must still be o
 would admit and that has no task when `rebind` runs (`issue_changed`, rollback to the previous
 issue; `issue_unavailable` is a wait). A rollback deploys only a commit that is an ancestor of
 the target (a former tip of the base branch or a commit merged into it; `rollback_failed`
-otherwise). One state is not a mismatch: a stored `release` whose target is already installed,
-which is what a step leaves that was stopped after the release stage of `gf_deploy.sh` moved
-`current` (before `clone`, `units` and `bootstrap` ran) or whose state write the database
-refused; it reads the qualification again and runs the deployment stages again — never skipped,
-they are idempotent (the release stage reuses the environment of a complete release and completes
-an interrupted one; `clone`, `units` and `bootstrap` complete what is missing) — and goes on to
-`rebind`. What a forged document can still cause is a
+otherwise). Two states are not mismatches, the record of a step that was stopped after it
+changed the stand and before it could write (or whose write the database refused):
+
+- a stored `release` whose target is already installed, which a step leaves that was stopped
+  after the release stage of `gf_deploy.sh` moved `current` (before `clone`, `units` and
+  `bootstrap` ran): it reads the qualification again and runs the deployment stages again — never
+  skipped, they are idempotent (the release stage reuses the environment of a complete release and
+  completes an interrupted one; `clone`, `units` and `bootstrap` complete what is missing) — and
+  goes on to `rebind`;
+- a stored `rebind` whose selector already names the issue this rebind binds (the issue of the
+  document in transition B, the next issue in transition A): the bind ran; it runs again under
+  its own checks and goes on to `restart` and `resume`.
+
+What a forged document can still cause is a
 refusal, a stop of the intake or a rollback to an earlier tip of the base branch; a dedicated
 coordinator login is the structural fix and is tracked as its own issue.
 
@@ -257,7 +264,9 @@ failure (`release_failed`, `rebind_failed`, `restart_failed`) — status FAIL. W
 fails too, the document becomes `blocked` with `rollback_failed` and nothing else is started
 (fail-closed) — status BLOCKED. `no_issue` at `rebind` rolls back the same way. The attempt
 bound gives every tip three tries, reruns of its push run included; after that `idle` refuses
-the tip with `attempts_exhausted` until the operator runs `release`. Migrations are
+the tip with `attempts_exhausted` until the operator runs `release`. Transition B has the same
+bound per release and issue: a blocked document for the same release and the same issue counts
+its attempt, the fourth try is refused the same way (the stand stays on the previous issue). Migrations are
 forward-only: after a release that carried one, the previous release is not ready on the newer
 schema (its readiness refuses an applied migration that its package does not hold), so a
 rollback then ends as `rollback_failed` and the operator decides; the migration of this package

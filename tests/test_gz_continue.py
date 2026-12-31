@@ -7,6 +7,7 @@ directory. RED first on the base commit, then GREEN.
 import contextlib
 import io
 import json
+import re
 import sys
 import tempfile
 import unittest
@@ -181,10 +182,9 @@ class StepCase(unittest.TestCase):
                              stdout=f"/opt/getzilla-factory/releases/{sha}\n")
 
     def selector_issue(self, number):
-        """The selector file of the stand names ``number`` (the rebind moved it)."""
-        text = self.paths.selector.read_text().replace("FACTORY_LINUX_ONLY_ISSUE=100",
-                                                       f"FACTORY_LINUX_ONLY_ISSUE={number}")
-        self.paths.selector.write_text(text)
+        """The selector file of the stand names ``number`` (the rebind or a rollback moved it)."""
+        text = self.paths.selector.read_text()
+        self.paths.selector.write_text(re.sub(r"FACTORY_LINUX_ONLY_ISSUE=\d+", f"FACTORY_LINUX_ONLY_ISSUE={number}", text))
 
     def qualified_tip(self, *, tip=TIP, conclusion="success", status="pass"):
         """The tip as a qualified candidate: base tip, completed push run, security evidence."""
@@ -963,6 +963,41 @@ class TransitionTests(StepCase):
         self.assertEqual((result.stage, result.action, result.result), ("restart", "rebind", "ok"))
         self.assertEqual(self.deploy_calls("packet-worker")[-1][12:16], ["packet-worker", PREVIOUS, REF, "101"])
 
+    def test_12c_a_rebind_whose_selector_already_moved_runs_again(self):
+        # The bind ran and its state write was lost (a step that was stopped after the selector
+        # changed, or a write the database refused): the selector names the new issue and the
+        # document still says rebind. The selector names exactly the issue this rebind binds, so
+        # the step is trusted; the bind runs again and the transition goes on to restart.
+        self.installed(TIP)
+        self.issues([101], bound=(100,))
+        self.issue_101_events("2026-12-30T11:00:00Z", "2026-12-30T12:00:00Z")
+        self.selector_issue(101)
+        self.active("rebind", issue=None, reason="released")
+        result = self.step()
+        self.assertEqual((result.stage, result.result, result.reason), ("restart", "ok", "rebound"))
+        self.assertEqual(self.deploy_calls("packet-worker")[-1][12:16], ["packet-worker", TIP, REF, "101"])
+        self.assertEqual(self.state()["issue"], 101)
+        # Transition B the same way, under its own admission check.
+        self.fresh()
+        self.clear()
+        self.installed(PREVIOUS)
+        self.issues([101], bound=(100,))
+        self.issue_101_events("2026-12-30T11:00:00Z", "2026-12-30T12:00:00Z")
+        self.selector_issue(101)
+        self.active("rebind", target=PREVIOUS, previous=PREVIOUS, issue=101, reason="quiesced")
+        result = self.step()
+        self.assertEqual((result.stage, result.result, result.reason), ("restart", "ok", "rebound"))
+        # A selector that names neither the previous issue nor the issue this rebind binds is refused.
+        self.fresh()
+        self.clear()
+        self.installed(TIP)
+        self.issues([101], bound=(100,))
+        self.selector_issue(102)
+        self.active("rebind", issue=None, reason="released")
+        result = self.step()
+        self.assertEqual(result.reason, "stage_untrusted")
+        self.assertEqual(self.deploy_calls("packet-worker"), [])
+
 
 class RestartResumeTests(StepCase):
     def test_13_restart_verification(self):
@@ -1120,6 +1155,40 @@ class AttemptBoundTests(StepCase):
         self.assertEqual((result.stage, result.reason), ("qualify", "base_moved"))
         state = self.state()
         self.assertEqual(state["attempt"], 1)
+
+    def test_17b_transition_b_is_bounded_per_release_and_issue(self):
+        # Three failures of transition B for the same release and issue: the blocked document of
+        # each try counts the attempt, the fourth is refused with attempts_exhausted until the
+        # operator runs release (or another issue becomes the next one).
+        old_text = f"Factory packet v2 {TIP} {INVOCATION} {REF} issue=100"
+        self.remote_tip(TIP)
+        self.installed(TIP)
+        self.issues([101], bound=(100,))
+        self.worker(text=old_text)
+        for attempt in (1, 2, 3):
+            result = self.step()
+            self.assertEqual((result.stage, result.reason), ("quiesce", "rebind_needed"), attempt)
+            self.assertEqual(self.state()["attempt"], attempt)
+            # The bind moved the selector; the restart verification fails and the stand rolls back to 100.
+            self.selector_issue(101)
+            self.active("restart", target=TIP, previous=TIP, issue=101, attempt=attempt, reason="rebound")
+            result = self.step()
+            self.assertEqual((result.stage, result.reason), ("blocked", "restart_failed"), attempt)
+            self.assertEqual(self.deploy_calls("packet-worker")[-1][12:16], ["packet-worker", TIP, REF, "100"], attempt)
+            self.selector_issue(100)
+        result = self.step()
+        self.assertEqual((result.stage, result.result, result.reason), ("blocked", "blocked", "attempts_exhausted"))
+        state = self.state()
+        self.assertEqual((state["attempt"], state["reason"], state["issue"]), (3, "attempts_exhausted", 101))
+        records = len(self.journal())
+        result = self.step()
+        self.assertEqual(result.reason, "attempts_exhausted")
+        self.assertEqual(len(self.journal()), records)
+        # The operator releases: the bound restarts at 1.
+        self.assertEqual(coordinator.main(["gz_continue.py", "release"], self.paths, self.memory.connect,
+                                           lambda: self.now), 0)
+        result = self.step()
+        self.assertEqual((result.stage, result.reason, self.state()["attempt"]), ("quiesce", "rebind_needed", 1))
 
 
 class StaticTests(StepCase):
