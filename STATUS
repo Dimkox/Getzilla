@@ -2590,3 +2590,5 @@
 2026-12-31T19:42Z merge 0 PR#1338 (Factory #1331) d28cc46f -> 4ce93bdbeed3704ea7c80558d8273efbac8d43fd; reviewed (36 lines, 22 tests OK on claw, CI green), merged 19:38 UTC
 2026-12-31T19:42Z infra 2 GitHub Actions: every new run since 16:07 UTC ends startup_failure before any job (PR #1340 x2 incl. close+reopen, CodeQL, and a rerun of base run 52963894237 that was green at 12:22); public repo, so not minutes; cause not visible via API (billing endpoint needs the user scope); the base run of 4ce93bdb 53026725621 startup_failure too
 2026-12-31T19:42Z live 3 pipeline waits by design: PR #1340 (Factory #1336) has no checks (Actions), the publisher needs it terminal before the next mission; coordinator transition B to #1337 runs on the previous release while the tip moved (design gap: no base re-check at rebind)
+2026-12-31T19:50Z push 0 PR#1341 fix/coordinator-live-findings head 7b4de6469838f8275b8d57d74dfd61c2984a7309 (live findings: is-active 4, no second publication, tip check at rebind; 73/171 tests, fitness pass, gate pass; pin = head; CI blocked by the Actions startup_failure)
+2026-12-31T19:50Z review 0 PR#1341 7b4de6469838f8275b8d57d74dfd61c2984a7309
