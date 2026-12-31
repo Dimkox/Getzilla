@@ -2592,3 +2592,5 @@
 2026-12-31T19:42Z live 3 pipeline waits by design: PR #1340 (Factory #1336) has no checks (Actions), the publisher needs it terminal before the next mission; coordinator transition B to #1337 runs on the previous release while the tip moved (design gap: no base re-check at rebind)
 2026-12-31T19:50Z push 0 PR#1341 fix/coordinator-live-findings head 7b4de6469838f8275b8d57d74dfd61c2984a7309 (live findings: is-active 4, no second publication, tip check at rebind; 73/171 tests, fitness pass, gate pass; pin = head; CI blocked by the Actions startup_failure)
 2026-12-31T19:50Z review 0 PR#1341 7b4de6469838f8275b8d57d74dfd61c2984a7309
+2026-12-31T19:53Z coordinator 0 stand blocked attempts_exhausted on target 4ce93bdb: qualify -> ci_rerun_refused (run 53026725621 startup_failure) x3, fail-closed, no issue bound; previous_issue 1337; cause = GitHub Actions startup_failure for every new run since 16:07 UTC (external, owner), GZDEV-258 14233
+2026-12-31T19:54Z review 1 PR#1341 7b4de646: codex clean (comment 19:52 UTC); internal free-model review started (2 requests, fin9)
