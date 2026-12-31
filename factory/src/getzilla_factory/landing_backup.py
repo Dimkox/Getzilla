@@ -464,7 +464,9 @@ def plan_incident_cleanup(
             "assets": rows,
             "retention_seconds": retention_seconds,
             "created_at": now.astimezone(timezone.utc).isoformat(),
-            "retain_until": (now + timedelta(seconds=retention_seconds)).astimezone(timezone.utc).isoformat(),
+            # The retention interval is elapsed time: count it in UTC, not on the local wall clock
+            # that a timezone offset transition moves inside the interval.
+            "retain_until": (now.astimezone(timezone.utc) + timedelta(seconds=retention_seconds)).isoformat(),
             "redaction": "metadata-only; original bytes stay in private approved backups",
             "mutation_requires": "exact asset authority and fresh source/backup checks; no executor is implemented",
         }

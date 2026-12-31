@@ -7,6 +7,7 @@ import sqlite3
 import subprocess
 import sys
 import textwrap
+from datetime import datetime, timedelta, timezone, tzinfo
 from pathlib import Path
 import tempfile
 import unittest
@@ -441,6 +442,38 @@ class HostConfigPathNulTests(HostFixture):
         with self.assertRaisesRegex(SettingsError, "^absolute normalized caller path required$"):
             absolute_path("/tmp/factory-fixture\x00leaf")
         self.assertEqual(absolute_path("/tmp/factory-fixture"), Path("/tmp/factory-fixture"))
+
+
+class TransitionOffset(tzinfo):
+    def __init__(self, before, after):
+        self.before, self.after = before, after
+
+    def utcoffset(self, instant):
+        return timedelta(hours=self.before if instant.hour < 3 else self.after)
+
+    def dst(self, instant):
+        return timedelta(0)
+
+
+class IncidentRetentionClockTests(unittest.TestCase):
+    def test_retention_uses_elapsed_utc_seconds_across_offset_transition(self):
+        # The offset changes at 03:00 local time, inside the retention hour that starts at 02:30.
+        for before, after in ((0, 1), (1, 0)):
+            now = datetime(2026, 3, 29, 2, 30, tzinfo=TransitionOffset(before, after))
+            with patch.object(landing_backup, "_incident_root", side_effect=lambda path: path), patch.object(
+                landing_backup, "_incident_asset", return_value=("1" * 64, 1, 0o600)
+            ):
+                plan = landing_backup.plan_incident_cleanup(
+                    incident_id="fixture", source_root=Path("/source"), backup_root=Path("/backup"),
+                    quarantine_root=Path("/quarantine"), assets=["fixture.txt"], retention_seconds=3600,
+                    source_identity="2" * 64, clock=lambda: now,
+                )
+            created = datetime.fromisoformat(plan["created_at"])
+            retain_until = datetime.fromisoformat(plan["retain_until"])
+            self.assertEqual(created, now.astimezone(timezone.utc))
+            self.assertEqual((retain_until - created).total_seconds(), 3600)
+            self.assertEqual(plan["action"], "plan-only")
+            self.assertEqual(plan["mutations_performed"], 0)
 
 
 if __name__ == "__main__":
