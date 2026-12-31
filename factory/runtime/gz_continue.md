@@ -224,8 +224,10 @@ fails too, the document becomes `blocked` with `rollback_failed` and nothing els
 (fail-closed) — status BLOCKED. `no_issue` at `rebind` rolls back the same way. The attempt
 bound gives every tip three tries, reruns of its push run included; after that `idle` refuses
 the tip with `attempts_exhausted` until the operator runs `release`. Migrations are
-forward-only: after a release that carried one, a rollback runs the previous release on the
-newer schema (the migrations of this package only add tables).
+forward-only: after a release that carried one, the previous release is not ready on the newer
+schema (its readiness refuses an applied migration that its package does not hold), so a
+rollback then ends as `rollback_failed` and the operator decides; the migration of this package
+only adds tables, so the previous release can be started by hand.
 
 ## Reason codes
 

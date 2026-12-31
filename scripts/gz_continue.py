@@ -877,8 +877,8 @@ def _release_action(sha, commands, paths):
 
     The server answers ready only on a complete schema (its readiness compares the applied
     migrations with the packaged ones), so the bootstrap stage runs before the restart verifies
-    the worker. Migrations are forward-only: a rollback after a release with a migration keeps
-    the newer schema.
+    the worker. Migrations are forward-only: after a release with a migration the previous
+    release is not ready on the newer schema, so a rollback then ends as rollback_failed.
     """
     if not _build_toolkit(commands, paths, sha):
         return False
