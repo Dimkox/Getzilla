@@ -25,17 +25,19 @@ def encoded(**changes):
     return json.dumps(document(**changes), sort_keys=True).encode()
 
 
+def stage_record(stage):
+    if stage == "idle":
+        return document(stage="idle", target=None, previous=None, previous_issue=None, attempt=0)
+    if stage == "blocked":
+        return document(stage="blocked", reason="ci_failed")
+    return document(stage=stage)
+
+
 class DecodeTests(unittest.TestCase):
     def test_every_active_stage_and_the_idle_document_decode(self):
         for stage in continuation.STAGES:
-            if stage == "idle":
-                raw = encoded(stage="idle", target=None, previous=None, previous_issue=None, attempt=0)
-            elif stage == "blocked":
-                raw = encoded(stage="blocked", reason="ci_failed")
-            else:
-                raw = encoded(stage=stage)
             with self.subTest(stage=stage):
-                decoded = continuation.decode(raw, now=NOW)
+                decoded = continuation.decode(json.dumps(stage_record(stage), sort_keys=True).encode(), now=NOW)
                 self.assertEqual(set(decoded), KEYS)
                 self.assertEqual(decoded["stage"], stage)
         self.assertEqual(continuation.decode(encoded(stage="rebind", issue=1148), now=NOW)["issue"], 1148)
@@ -70,13 +72,12 @@ class HoldTests(unittest.TestCase):
     def test_idle_holds_nothing_and_every_other_stage_holds_with_its_name(self):
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "continuation.json"
-            continuation.write_state(path, document(stage="idle", target=None, previous=None, previous_issue=None, attempt=0), now=NOW)
+            continuation.write_state(path, stage_record("idle"), now=NOW)
             self.assertIsNone(continuation.hold(path, now=NOW))
             for stage in continuation.STAGES:
                 if stage == "idle":
                     continue
-                record = document(stage="blocked", reason="ci_failed") if stage == "blocked" else document(stage=stage)
-                continuation.write_state(path, record, now=NOW)
+                continuation.write_state(path, stage_record(stage), now=NOW)
                 self.assertEqual(continuation.hold(path, now=NOW), "continuation_" + stage, stage)
 
     def test_an_invalid_or_unreadable_document_holds(self):
@@ -92,6 +93,31 @@ class HoldTests(unittest.TestCase):
             self.assertEqual(continuation.hold(path, now=NOW), "continuation_unreadable")
             # A stand without the coordinator has no document at all: nothing holds there.
             self.assertIsNone(continuation.hold(Path(directory) / "missing" / "continuation.json", now=NOW))
+
+    def test_the_publication_is_held_only_outside_qualify_and_quiesce(self):
+        # Two kinds of hold: the intake waits for idle; a finished result may still leave the stand
+        # while its base is qualified or the stand waits for its work, never from intake_off on.
+        self.assertEqual(continuation.PUBLICATION_OPEN_STAGES, frozenset({"idle", "qualify", "quiesce"}))
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "continuation.json"
+            for stage in continuation.STAGES:
+                with self.subTest(stage=stage):
+                    continuation.write_state(path, stage_record(stage), now=NOW)
+                    intake = continuation.hold(path, now=NOW)
+                    publication = continuation.hold(path, now=NOW, kind="publication")
+                    if stage == "idle":
+                        self.assertIsNone(intake)
+                        self.assertIsNone(publication)
+                    else:
+                        self.assertEqual(intake, "continuation_" + stage)
+                        expected = None if stage in continuation.PUBLICATION_OPEN_STAGES else "continuation_" + stage
+                        self.assertEqual(publication, expected)
+            # An unknown kind is the strict one, and a damaged document holds every kind.
+            continuation.write_state(path, stage_record("quiesce"), now=NOW)
+            self.assertEqual(continuation.hold(path, now=NOW, kind="something"), "continuation_quiesce")
+            path.write_bytes(b"{")
+            self.assertEqual(continuation.hold(path, now=NOW, kind="publication"), "continuation_invalid")
+            self.assertEqual(continuation.hold(path, now=NOW, kind="intake"), "continuation_invalid")
 
 
 class WriteTests(unittest.TestCase):

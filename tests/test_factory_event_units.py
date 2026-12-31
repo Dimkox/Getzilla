@@ -13,6 +13,9 @@ from scripts import getzilla_factory_intake as runner, getzilla_factory_publish 
 
 ROOT = Path(__file__).resolve().parents[1]
 RUNTIME = ROOT / "factory" / "runtime"
+# Stages in which a finished result may still leave the stand (continuation.PUBLICATION_OPEN_STAGES).
+OPEN_FOR_PUBLICATION = ("qualify", "quiesce")
+HELD_FOR_PUBLICATION = ("intake_off", "release", "rebind", "restart", "resume", "blocked")
 
 
 def read(name):
@@ -61,10 +64,10 @@ class ContinuationHoldTests(unittest.TestCase):
     def hold(self, stage):
         continuation.write_state(self.document, dict(
             schema_version=1, stage=stage, target="e" * 40, previous="a" * 40, previous_issue=7, issue=None,
-            attempt=1, since=0, reason=None), now=int(time.time()))
+            attempt=1, since=0, reason="release_failed" if stage == "blocked" else None), now=int(time.time()))
 
     def test_the_selector_and_the_exporter_refuse_while_the_continuation_holds(self):
-        self.hold("quiesce")
+        self.hold("release")
         with patch.object(runner, "lab_transaction", side_effect=AssertionError("database read during a hold")):
             self.assertEqual(export.main(["select"]), 1)
             self.assertEqual(export.main(["export"]), 1)
@@ -85,6 +88,34 @@ class ContinuationHoldTests(unittest.TestCase):
         with patch.object(publish, "publish") as remote, patch.object(publish, "Operator"):
             self.assertEqual(publish.main(), 0)
         remote.assert_called_once()
+
+    def test_publication_runs_while_the_base_is_qualified_or_the_stand_waits_for_its_work(self):
+        # A result that is ready must still leave the stand during qualify and quiesce: the
+        # coordinator itself starts one export and one publication there before it stops anything.
+        for stage in OPEN_FOR_PUBLICATION:
+            with self.subTest(stage=stage):
+                self.hold(stage)
+                with (patch.object(export.packet_scope, "read_admissions", return_value=()),
+                      patch.object(export, "READY", self.document.with_name("ready.json")),
+                      patch.object(runner, "lab_transaction", return_value=nullcontext(Mock()))):
+                    self.assertEqual(export.main(["select"]), 0)
+                with patch.object(publish, "publish") as remote, patch.object(publish, "Operator"):
+                    self.assertEqual(publish.main(), 0)
+                remote.assert_called_once()
+                # The intake holds in every stage other than idle
+                # (factory/tests/test_intake_stability.py runs the scheduled scan against this stage).
+                self.assertEqual(continuation.hold(continuation.STATE_PATH), "continuation_" + stage)
+
+    def test_publication_is_held_from_intake_off_on(self):
+        for stage in HELD_FOR_PUBLICATION:
+            with self.subTest(stage=stage):
+                self.hold(stage)
+                with patch.object(runner, "lab_transaction", side_effect=AssertionError("database read during a hold")):
+                    self.assertEqual(export.main(["select"]), 1)
+                with patch.object(publish, "publish") as remote, patch.object(publish, "Operator") as operator:
+                    self.assertEqual(publish.main(), 1)
+                remote.assert_not_called()
+                operator.assert_not_called()
 
 
 if __name__ == "__main__":
