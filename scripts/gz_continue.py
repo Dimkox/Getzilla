@@ -37,10 +37,10 @@ factory.cycle_state and one structured event per step in factory.cycle_events.
   intake_off gf_deploy.sh intake-off of the previous release. The point of no return.
   release    the qualification is read again (base tip, successful push run, security evidence of
              the tip); a document that does not pass it is refused with ``release_unqualified``
-             before any deployment command. A target that is already installed (the record of
-             its deployment was lost) is not deployed again. Then toolkit of the tip,
-             gf_deploy.sh release, clone, units and bootstrap factory_lab (the migrations of the
-             database) of the tip.
+             before any deployment command. A target that is already installed (a step that was
+             interrupted after the release stage) gets the stages again: they are idempotent. Then
+             toolkit of the tip, gf_deploy.sh release, clone, units and bootstrap factory_lab (the
+             migrations of the database) of the tip.
   rebind     the issue for the new selector (the next open ``factory`` issue without a task that
              the intake would admit, else the previous one; transition B keeps its issue only
              while it is still that next issue), the label cycle until the label event is fresh,
@@ -58,8 +58,9 @@ every stage that changes the stand (intake_off, release, rebind, restart, resume
 the installed release and the selector issue, and refuses a document that does not match them
 (``stage_untrusted``, nothing is run); a rollback goes only to a commit that is an ancestor of
 the target. A stored ``release`` whose target is already installed (a step that was stopped after
-the deployment, or a state write the database refused) goes on to ``rebind`` after the
-qualification is read again; nothing is deployed twice.
+the release stage moved ``current``, or a state write the database refused) reads the
+qualification again and runs the deployment stages again: they are idempotent (the release stage
+of a complete release reuses its environment), so nothing stays half deployed.
 
 decide(document, facts, now) is pure: the stored document (or None) plus the facts observed by
 run_step map to one Transition. run_step is the only I/O: it gathers facts through the injected
@@ -489,9 +490,9 @@ def _decide_trusted(document, facts):
     rules then decide the stand again from what they observe.
 
     One state is legitimate and is not a mismatch: a stored ``release`` whose target is already
-    installed. The deployment ran and the record of it was lost (a step that was stopped, or a
-    write the database refused); ``_step_release`` then reads the qualification again and goes on
-    to ``rebind`` without deploying anything a second time.
+    installed. The step was stopped after the release stage of gf_deploy.sh moved ``current`` (or
+    lost its state write); ``_step_release`` then reads the qualification again and runs the
+    deployment stages again, which are idempotent, so that nothing stays half deployed.
     """
     fields = _TRUSTED.get(document["stage"])
     if fields is None:
@@ -1147,13 +1148,11 @@ def _step_release(document, commands, paths, now, clock, sleep, store):
         blocked = _blocked_document(document, "release_unqualified")
         return store.finish(document, blocked, Result("blocked", "release", "blocked", "release_unqualified",
                                                       run_id=event["run_id"]), now, **event)
-    if _installed_release(commands) == document["target"]:
-        # The deployment of this document already ran and its record was lost (a step that was
-        # stopped, or a write the database refused): nothing is deployed a second time, the
-        # transition goes on where it stopped.
-        transition = decide(document, Facts(action_ok=True), now)
-        return store.finish(document, transition.document, Result("rebind", "release", "ok", "released"), now,
-                            **event)
+    # A target that is already installed is the record of an interrupted step: gf_deploy.sh moves
+    # current in its release stage, before clone, units and bootstrap run. The stages are run
+    # again, never skipped: they are idempotent (release reuses the environment of a complete
+    # release and completes an interrupted one; clone, units and bootstrap complete what is
+    # missing), so nothing is left half deployed.
     ok = _release_action(document["target"], commands, paths)
     transition = decide(document, Facts(action_ok=ok), now)
     if ok:

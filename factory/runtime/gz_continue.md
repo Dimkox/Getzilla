@@ -70,9 +70,12 @@ would admit and that has no task when `rebind` runs (`issue_changed`, rollback t
 issue; `issue_unavailable` is a wait). A rollback deploys only a commit that is an ancestor of
 the target (a former tip of the base branch or a commit merged into it; `rollback_failed`
 otherwise). One state is not a mismatch: a stored `release` whose target is already installed,
-which is what a step leaves that was stopped after the deployment or whose state write the
-database refused; it goes on to `rebind` after the qualification is read again and deploys
-nothing a second time. What a forged document can still cause is a
+which is what a step leaves that was stopped after the release stage of `gf_deploy.sh` moved
+`current` (before `clone`, `units` and `bootstrap` ran) or whose state write the database
+refused; it reads the qualification again and runs the deployment stages again — never skipped,
+they are idempotent (the release stage reuses the environment of a complete release and completes
+an interrupted one; `clone`, `units` and `bootstrap` complete what is missing) — and goes on to
+`rebind`. What a forged document can still cause is a
 refusal, a stop of the intake or a rollback to an earlier tip of the base branch; a dedicated
 coordinator login is the structural fix and is tracked as its own issue.
 
@@ -167,8 +170,9 @@ GF_CONSTRAINTS=<constraints> GF_TOOL_DIR=<toolkit>/factory/runtime bash
 - `release` — the qualification is read again first (the base tip is the target, its push run is
   completed and successful, the security evidence of that attempt says pass for the target; its
   run id and evidence go into the event): a document that does not pass is refused with
-  `release_unqualified` before any deployment command. A target that is already installed (the
-  record of its deployment was lost) is not deployed again: the stage goes on to `rebind`. Then
+  `release_unqualified` before any deployment command. A target that is already installed (a
+  step that was interrupted after the release stage) gets every stage again, never a skip: they
+  are idempotent, so nothing stays half deployed. Then
   toolkit of the tip in
   `~/.cache/gz-continue/toolkit-<sha>` (`git fetch`,
   `git cat-file -e <sha>^{commit}`, `git archive <sha> factory/runtime factory/uv.lock

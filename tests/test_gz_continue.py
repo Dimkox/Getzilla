@@ -843,19 +843,21 @@ class TransitionTests(StepCase):
         self.assertEqual(self.deploy_calls("packet-worker"), [])
         self.assertEqual(self.commands.count(INTAKE_START), 0)
 
-    def test_11g_a_release_whose_deployment_ran_without_its_record_goes_on(self):
-        # The deployment ran and its record was lost (a step that was stopped after the release, or
-        # a state write the database refused): the target is installed and the document still says
-        # release. The qualification is read again, nothing is deployed a second time, and the
-        # transition goes on to rebind, restart and resume: the stand does not stay down.
+    def test_11g_a_release_whose_step_was_interrupted_runs_its_stages_again(self):
+        # gf_deploy.sh moves current in its release stage, before clone, units and bootstrap run. A
+        # step that was stopped after that (or whose state write the database refused) leaves the
+        # target installed and the document at release. The qualification is read again and every
+        # deployment stage runs again (they are idempotent: nothing stays half deployed, nothing
+        # is skipped), then the transition goes on to rebind, restart and resume.
         self.installed(TIP)
         self.qualified_tip()
         self.active("release", reason="quiesced")
         result = self.step()
         self.assertEqual((result.stage, result.action, result.result, result.reason),
                          ("rebind", "release", "ok", "released"))
-        self.assertEqual(self.deploy_calls("release"), [])
-        self.assertEqual(self.commands.count(["git", "-C", SOURCE, "archive"]), 0)
+        stages = [call[12:] for call in self.commands.calls
+                  if len(call) > 12 and call[10] == "bash" and call[11].endswith("gf_deploy.sh")]
+        self.assertEqual(stages, [["release", TIP], ["clone", TIP], ["units", TIP], ["bootstrap", "factory_lab"]])
         self.assertEqual(self.state()["stage"], "rebind")
         event = self.journal()[-1]
         self.assertEqual((event["stage"], event["status"], event["reason_code"], event["run_id"]),
