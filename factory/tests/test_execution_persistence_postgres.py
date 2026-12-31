@@ -491,6 +491,110 @@ class ExecutionPersistencePostgresTests(unittest.TestCase):
                     sql.SQL("DROP ROLE IF EXISTS {}").format(sql.Identifier(login))
                 )
 
+    def test_cycle_continuation_takes_the_runtime_role_and_the_database_refuses(self):
+        """The continuation contract (migration 037) against the real database with the logins of this
+        class. The runtime login is NOINHERIT: the contract module must take factory_runtime itself.
+        The in-memory store of the coordinator tests (factory/tests/cycle_memory.py) answers the
+        protocol only, so the refusals of the record function and the grants are proved here."""
+        from types import SimpleNamespace
+
+        import psycopg
+
+        from getzilla_factory import continuation
+
+        target, previous = "a" * 40, "b" * 40
+        since = 1700000000
+        record = "SELECT factory.cycle_record_v1(%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)"
+        names = ("expected", "stage", "target", "previous", "previous_issue", "issue", "attempt", "since",
+                 "reason", "status", "run_id", "evidence_ref", "ts", "task_id", "action", "duration",
+                 "event_reason")
+
+        def row(**changes):
+            values = dict(expected=0, stage="qualify", target=target, previous=previous, previous_issue=1331,
+                          issue=None, attempt=1, since=since, reason=None, status="PASS", run_id=4935,
+                          evidence_ref=None, ts=since + 1, task_id="cycle-1700000000-aaaaaaaa", action=None,
+                          duration=None, event_reason="base_moved")
+            values.update(changes)
+            return tuple(values[name] for name in names)
+
+        def owner(statement):
+            with psycopg.connect(DATABASE_URL) as connection:
+                return connection.execute(statement).fetchall()
+
+        def clean():
+            with psycopg.connect(DATABASE_URL) as connection:
+                connection.execute("DELETE FROM factory.cycle_events")
+                connection.execute("DELETE FROM factory.cycle_state")
+
+        def refusal(values):
+            # The raw login has no privilege of the role (NOINHERIT): the role is taken as the module does.
+            with psycopg.connect(self.runtime_url) as connection:
+                connection.execute("SET ROLE factory_runtime")
+                with self.assertRaises(psycopg.Error) as raised:
+                    connection.execute(record, values)
+            return raised.exception.diag.message_primary
+
+        document = dict(schema_version=1, stage="qualify", target=target, previous=previous,
+                        previous_issue=1331, issue=None, attempt=1, since=since, reason=None)
+        clean()
+        try:
+            with mock.patch.dict(os.environ, {"FACTORY_DATABASE_URL": self.runtime_url}):
+                self.assertEqual(continuation.read(now=since + 10), (0, None))
+                self.assertEqual(continuation.hold(now=since + 10), None)
+                # An empty store expects 0. Every wrong shape is refused by the database itself, in the
+                # order of the function, and writes nothing.
+                self.assertEqual(refusal(row(expected=1)), "cycle_seq_mismatch")
+                for changes, code in (({"stage": "done"}, "cycle_stage_invalid"),
+                                      ({"status": "done"}, "cycle_status_invalid"),
+                                      ({"target": "not-a-sha"}, "cycle_active_shape"),
+                                      ({"attempt": 4}, "cycle_active_shape"),
+                                      ({"stage": "blocked", "event_reason": "ci_failed"}, "cycle_blocked_reason"),
+                                      ({"ts": since - 1}, "cycle_since_invalid"),
+                                      ({"task_id": "Not A Task"}, "cycle_task_invalid"),
+                                      ({"event_reason": "Not A Code"}, "cycle_reason_invalid")):
+                    with self.subTest(code=code):
+                        self.assertEqual(refusal(row(**changes)), code)
+                self.assertEqual(owner("SELECT count(*) FROM factory.cycle_events"), [(0,)])
+                self.assertEqual(owner("SELECT count(*) FROM factory.cycle_state"), [(0,)])
+                # The module writes under the sequence it read; a stale writer is refused and writes nothing.
+                step = SimpleNamespace(action=None, result="ok", reason="base_moved")
+                self.assertEqual(continuation.write(document, step, expected_seq=0, now=since + 2, run_id=4935,
+                                                    evidence_ref="run/1"), 1)
+                seq, stored = continuation.read(now=since + 10)
+                self.assertEqual((seq, stored["stage"]), (1, "qualify"))
+                with self.assertRaises(continuation.StoreError) as raised:
+                    continuation.write(document, step, expected_seq=0, now=since + 3)
+                self.assertEqual(str(raised.exception), "cycle_seq_mismatch")
+                self.assertEqual(continuation.read(now=since + 10)[0], 1)
+                blocked = dict(document, stage="blocked", attempt=3, reason="ci_failed")
+                self.assertEqual(continuation.write(blocked, SimpleNamespace(action=None, result="blocked",
+                                                                            reason="ci_failed"),
+                                                  expected_seq=seq, now=since + 4), 2)
+                self.assertEqual(owner("SELECT stage||'|'||attempt||'|'||reason FROM factory.cycle_state WHERE id=1"),
+                                 [("blocked|3|ci_failed",)])
+                events = continuation.events(5)
+                self.assertEqual([(event["stage"], event["status"], event["reason_code"], event["run_id"],
+                                   event["evidence_ref"], event["exact_sha"]) for event in events],
+                                 [("blocked", "FAIL", "ci_failed", None, None, target),
+                                  ("qualify", "PASS", "base_moved", 4935, "run/1", target)])
+                self.assertEqual(continuation.hold(now=since + 10), "continuation_blocked")
+                self.assertEqual(continuation.hold(now=since + 10, kind="publication"), "continuation_blocked")
+            # The runtime role writes nothing around the function.
+            with psycopg.connect(self.runtime_url) as connection:
+                connection.execute("SET ROLE factory_runtime")
+                for statement in ("INSERT INTO factory.cycle_events (ts,task_id,stage,status,attempt,reason_code)"
+                                  " VALUES (1,'cycle-x','idle','PASS',0,'idle')",
+                                  "UPDATE factory.cycle_state SET stage='idle'"):
+                    with self.subTest(statement=statement.split()[0]):
+                        with self.assertRaises(psycopg.errors.InsufficientPrivilege):
+                            with connection.transaction():
+                                connection.execute(statement)
+            # A login that cannot take the role holds everything.
+            self.assertEqual(continuation.hold(now=since + 10, connect=lambda: psycopg.connect(self.attestor_url)),
+                             "continuation_unreadable")
+        finally:
+            clean()
+
     @classmethod
     def runtime_store(cls, database_url: str | None = None):
         if database_url is None:

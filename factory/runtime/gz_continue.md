@@ -86,7 +86,9 @@ GF_CONSTRAINTS=<constraints> GF_TOOL_DIR=<toolkit>/factory/runtime bash
   a path unit of the six that `resume` enables; a unit that is not installed is not one) is
   not enabled — read with `systemctl is-enabled`, which needs no privilege — the resume commands
   run again with one intake (`units_restored`): a step that was killed after `resume` wrote
-  `idle` must not leave the stand without its timers.
+  `idle` must not leave the stand without its timers. A repair that fails is recorded once (the
+  document becomes `blocked` with `resume_failed`, one FAIL event; `status` shows it) and is
+  tried again by the next idle step until the units are enabled.
 - The next issue is the lowest number among the open labelled issues that have no task in
   `factory.tasks` **and that the intake itself would admit**: the REST list
   `gh api repos/Dimkox/Getzilla/issues?labels=factory&state=open` is read with the projection
@@ -194,6 +196,9 @@ The coordinator and the publisher are user units of the operator and read the st
 runtime role: `%h/.config/getzilla/factory-runtime.env` (mode 0600) holds the
 `FACTORY_DATABASE_URL` of `/etc/getzilla-factory/factory.env`; the first install writes it and
 it survives every release. Without it every reader answers `continuation_unreadable` and holds.
+The runtime login is created `NOINHERIT`: every connection of the contract module takes the role
+`factory_runtime` itself (`SET ROLE`) and reads the session back, as the store does; a login that
+cannot take the role holds everything.
 The directory of the hold file is created by `hold`. The coordinator unit sets no
 `NoNewPrivileges`: every privileged stage is a `sudo -n nsenter -t 1 -n ...` of the stand, and
 with that flag the service manager refuses exactly that privilege gain (proved on the stand).

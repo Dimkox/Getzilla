@@ -278,6 +278,39 @@ class IdleTests(StepCase):
         self.assertEqual(self.journal()[-1]["reason_code"], "units_restored")
         self.assertTrue(all("stop" not in call and "disable" not in call for call in self.commands.calls))
 
+    def test_1c_a_failed_repair_is_recorded_once_and_tried_again(self):
+        self.remote_tip(TIP)
+        self.installed(TIP)
+        self.issues([], bound=(100,))
+        self.commands.answer(["systemctl", "is-enabled", "getzilla-factory-publish-export.timer"], code=1)
+        self.commands.answer(["systemctl", "is-enabled", "getzilla-factory-intake.path"], code=4)
+        enable = ["systemctl", "--user", "enable", "--now", "gz-publish.path"]
+        self.commands.answer(enable, code=1, once=True)
+        first = self.step()
+        self.assertEqual((first.stage, first.action, first.result, first.reason),
+                         ("blocked", "repair", "blocked", "resume_failed"))
+        stored = self.state()
+        self.assertEqual((stored["stage"], stored["reason"], stored["target"], stored["previous"], stored["attempt"]),
+                         ("blocked", "resume_failed", TIP, TIP, 1))
+        events = self.journal()
+        self.assertEqual([(event["stage"], event["status"], event["reason_code"]) for event in events],
+                         [("blocked", "FAIL", "resume_failed")])
+        self.assertEqual(self.commands.count(INTAKE_START), 0)
+        # The failure is not recorded again while it lasts; nothing else moves.
+        self.commands.answer(enable, code=1, once=True)
+        second = self.step()
+        self.assertEqual((second.stage, second.result, second.reason), ("blocked", "blocked", "resume_failed"))
+        self.assertEqual(self.journal(), events)
+        self.assertTrue(all("stop" not in call and "disable" not in call for call in self.commands.calls))
+        # The units can be enabled again: the repair ends the block with one intake and nothing else.
+        self.commands.answer(enable, code=0)
+        third = self.step()
+        self.assertEqual((third.stage, third.result, third.reason), ("idle", "ok", "units_restored"))
+        self.assertEqual(self.state()["stage"], "idle")
+        self.assertEqual([(event["status"], event["reason_code"]) for event in self.journal()[-1:]],
+                         [("PASS", "units_restored")])
+        self.assertEqual(self.commands.count(INTAKE_START), 1)
+
     def test_2_idle_newer_tip_enters_qualify_and_hold_stops_it(self):
         self.remote_tip(TIP)
         self.installed(PREVIOUS)
@@ -1149,6 +1182,39 @@ class ServiceLoopTests(StepCase):
                       [argv for argv, _ in coordinator._resume_commands()])
         self.assertIn(("systemctl", "--user", "disable", "--now", "gz-automerge.timer"),
                       [argv for argv, _ in coordinator._quiesce_commands()])
+
+    def test_37_a_step_that_raises_is_named_by_its_type_and_the_loop_goes_on(self):
+        self.remote_tip(TIP)
+        self.installed(TIP)
+        self.issues([], bound=(100,))
+        errors = io.StringIO()
+        with unittest.mock.patch.object(coordinator, "_idle_facts", side_effect=ValueError("private text")):
+            with contextlib.redirect_stderr(errors):
+                lines = self.loop(2)
+        self.assertEqual([(line["stage"], line["result"], line["reason"]) for line in lines],
+                         [(None, "blocked", "step_failed")] * 2)
+        self.assertEqual(errors.getvalue(), "step raised ValueError\n" * 2)
+        self.assertEqual(self.sleeps, [coordinator.POLL["transient"]] * 2)
+
+    def test_38_a_stale_sequence_is_refused_by_the_store_and_the_next_step_reads_again(self):
+        self.installed(PREVIOUS)
+        self.remote_tip(TIP)
+        self.issues([], bound=(100,))
+        self.memory.stale = True
+        with self.assertRaises(continuation.StoreError) as raised:
+            self.step()
+        self.assertEqual(str(raised.exception), "cycle_seq_mismatch")
+        self.assertIsNone(self.state())
+        self.assertEqual(self.journal(), [])
+        lines = self.loop(2)
+        self.assertEqual([(line["stage"], line["result"], line["reason"]) for line in lines],
+                         [(None, "blocked", "store_unavailable")] * 2)
+        self.assertIsNone(self.state())
+        # The writer that came first is stored now; the next step reads the store again and goes on.
+        self.memory.stale = False
+        result = self.step()
+        self.assertEqual((result.stage, result.result, result.reason), ("qualify", "ok", "base_moved"))
+        self.assertEqual(self.state()["stage"], "qualify")
 
     def test_36_the_intervals_are_the_measured_minima(self):
         self.assertEqual(coordinator.POLL, {"idle": 15, "hold": 15, "ci": 20, "tasks": 10, "publication": 5,

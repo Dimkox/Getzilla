@@ -2,11 +2,17 @@
 
 Tests of the coordinator, of the intake guard and of the contract replace
 continuation.connection_factory with MemoryStore.connect: the state row, the append-only events
-and the refusal of a stale sequence behave like factory.cycle_record_v1 without a database. The
-database function itself is proved on a copy of the stand database before a release uses it.
+and the refusals behave like factory.cycle_record_v1 without a database. The record branch keeps
+the rules of the function in its order and with its codes; the function itself is proved against
+PostgreSQL (test_execution_persistence_postgres with a disposable database) and on a copy of the
+stand database before a release uses it.
 """
 
+import re
+
 from getzilla_factory import continuation
+
+TASK = re.compile(r"[a-z0-9-]{1,80}")
 
 COLUMNS = ("schema_version", "stage", "target", "previous", "previous_issue", "issue", "attempt", "since", "reason")
 EVENTS = ("seq", "ts", "task_id", "run_id", "stage", "status", "exact_sha", "previous_sha", "issue", "attempt",
@@ -50,18 +56,31 @@ class Connection:
             (expected, stage, target, previous, previous_issue, issue, attempt, since, reason, status,
              run_id, evidence_ref, ts, task_id, action, duration, event_reason) = params
             current = None if store.state is None else store.state[0]
+            if store.stale:
+                raise Refused("cycle_seq_mismatch")
+            # The rules of factory.cycle_record_v1, in its order and with its codes.
             if (current is None and expected not in (None, 0)) or (current is not None and current != expected):
                 raise Refused("cycle_seq_mismatch")
-            if stage == "idle" and (target or previous or previous_issue or issue or attempt != 0 or reason):
-                raise Refused("cycle_idle_shape")
-            if stage != "idle" and (target is None or previous is None or not 1 <= attempt <= 3):
-                raise Refused("cycle_active_shape")
-            if since > ts:
-                raise Refused("cycle_since_invalid")
-            if event_reason is None or not continuation._REASON.fullmatch(event_reason):
-                raise Refused("cycle_reason_invalid")
+            if stage not in continuation.STAGES:
+                raise Refused("cycle_stage_invalid")
             if status not in continuation.STATUSES:
                 raise Refused("cycle_status_invalid")
+            if stage == "idle":
+                if (target is not None or previous is not None or previous_issue is not None or issue is not None
+                        or attempt != 0 or reason is not None):
+                    raise Refused("cycle_idle_shape")
+            elif (target is None or previous is None or attempt is None
+                  or not continuation.MAX_ATTEMPTS >= attempt >= 1
+                  or not continuation._HEX40.fullmatch(target) or not continuation._HEX40.fullmatch(previous)):
+                raise Refused("cycle_active_shape")
+            elif stage == "blocked" and reason is None:
+                raise Refused("cycle_blocked_reason")
+            if since is None or ts is None or since < 0 or since > ts:
+                raise Refused("cycle_since_invalid")
+            if task_id is None or not TASK.fullmatch(task_id):
+                raise Refused("cycle_task_invalid")
+            if event_reason is None or not continuation._REASON.fullmatch(event_reason):
+                raise Refused("cycle_reason_invalid")
             store.seq += 1
             store.state = (store.seq, 1, stage, target, previous, previous_issue, issue, attempt, since, reason)
             store.events.append(dict(zip(EVENTS, (store.seq, ts, task_id, run_id, stage, status, target, previous,
@@ -83,6 +102,8 @@ class MemoryStore:
         self.events = []
         self.seq = 0
         self.refuse = False
+        # True answers every record with the refusal of a stale sequence (another writer came first).
+        self.stale = False
 
     def connect(self):
         if self.refuse:

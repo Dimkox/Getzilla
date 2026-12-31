@@ -18,7 +18,8 @@ factory.cycle_state and one structured event per step in factory.cycle_events.
              the tip is refused with ``attempts_exhausted`` until the operator runs ``release``.
              An installed cycle unit (timer or path) that is not enabled is enabled again, and one
              intake starts: a step that was killed after ``resume`` wrote idle must not leave the
-             stand without its timers.
+             stand without its timers. A repair that fails is recorded once (``blocked`` with
+             ``resume_failed``, one FAIL event) and is tried again by the idle rules.
   qualify    the push run of the tip must be completed and successful. A completed run that did
              not succeed is rerun by the coordinator (``gh run rerun --failed``, at most
              MAX_ATTEMPTS - 1 times, one per attempt number); a rerun that never starts is refused
@@ -985,15 +986,24 @@ def _idle_facts(commands, paths):
 
 
 def _step_idle(document, commands, paths, now, clock, sleep, store):
-    transition = decide(document, _idle_facts(commands, paths), now)
+    facts = _idle_facts(commands, paths)
+    transition = decide(document, facts, now)
     if transition.document is None:
         return Result(transition.stage, None, transition.result, transition.reason)
     if transition.action == "repair":
-        # A repair that fails changes nothing: the stored document stays and the next step tries again.
-        if not _perform_resume(commands):
-            return Result("idle", "repair", "wait", "units_restored")
-        return store.finish(document, transition.document,
-                            Result("idle", "repair", "ok", "units_restored"), now)
+        if _perform_resume(commands):
+            return store.finish(document, transition.document,
+                                Result("idle", "repair", "ok", "units_restored"), now)
+        # The failure of resume is visible in the store: one FAIL event and a blocked document. The
+        # idle rules decide a blocked document, so the repair is tried again until the units are
+        # enabled; the record of another refusal (a refused candidate) stays as it is.
+        failed = Result("blocked", "repair", "blocked", "resume_failed")
+        if document is not None and document["stage"] == "blocked":
+            return failed
+        blocked = _document("blocked", target=facts.installed_release, previous=facts.installed_release,
+                            previous_issue=facts.selector_issue, issue=None, attempt=1, since=now,
+                            reason="resume_failed")
+        return store.finish(document, blocked, failed, now)
     return store.finish(document, transition.document,
                         Result(transition.stage, None, transition.result, transition.reason), now)
 
@@ -1218,6 +1228,10 @@ def run(commands, paths, *, clock=time.time, sleep=time.sleep, connect=None, lim
             result = Result(None, None, "blocked", "store_unavailable")
         except continuation.ContractError:
             result = Result(None, None, "blocked", "continuation_invalid")
+        except Exception as error:
+            # A defect of a step is named by its type only, never as a traceback or with its text.
+            print("step raised " + type(error).__name__, file=sys.stderr, flush=True)
+            result = Result(None, None, "blocked", "step_failed")
         print(json.dumps(_line(result)), flush=True)
         seen = _await_event(result, commands, paths, seen, sleep=sleep)
     return 0

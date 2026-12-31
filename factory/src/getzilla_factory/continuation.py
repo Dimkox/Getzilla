@@ -57,14 +57,31 @@ class StoreError(RuntimeError):
     """The store is not configured, cannot be reached, or refused the write with a cycle_ code."""
 
 
+# The runtime login of the Factory is created NOINHERIT: a member of factory_runtime that has the
+# privileges of the role only after it takes it, as every store connection does.
+_ROLE = ("SET search_path=pg_catalog", "SET ROLE factory_runtime", "SET search_path=pg_catalog,factory")
+
+
 def _connect():
     url = os.environ.get("FACTORY_DATABASE_URL", "")
     if not url:
         raise StoreError("continuation store is not configured")
     try:
-        return psycopg.connect(url, connect_timeout=5)
+        connection = psycopg.connect(url, connect_timeout=5)
     except (psycopg.Error, OSError) as error:
         raise StoreError("continuation store unreachable") from error
+    try:
+        with connection.cursor() as cursor:
+            for statement in _ROLE:
+                cursor.execute(statement)
+            session = cursor.execute("SELECT current_user,current_setting('search_path')").fetchone()
+    except psycopg.Error as error:
+        connection.close()
+        raise StoreError("continuation role unavailable") from error
+    if session != ("factory_runtime", "pg_catalog, factory"):
+        connection.close()
+        raise StoreError("continuation role unavailable")
+    return connection
 
 
 # Tests replace it with a factory of in-memory connections.

@@ -1,6 +1,7 @@
 """The continuation contract kept in PostgreSQL: one state row, one event per step, over an in-memory store."""
 
 import unittest
+from unittest import mock
 
 from factory.tests.cycle_memory import MemoryStore
 from getzilla_factory import continuation
@@ -175,6 +176,68 @@ class WriteTests(StoreCase):
                          ["intake_off", "quiesce"])
         with self.assertRaises(continuation.ContractError):
             continuation.events(0, connect=self.connect)
+
+
+class ConnectTests(unittest.TestCase):
+    """The real connection factory: the runtime login takes factory_runtime itself and reads it back."""
+
+    def connect(self, *, session=("factory_runtime", "pg_catalog, factory"), role_error=None, url="postgresql://x@/db"):
+        statements, state = [], {}
+
+        class Cursor:
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *exception):
+                return False
+
+            def execute(self, sql, params=None):
+                statements.append(sql)
+                if sql == "SET ROLE factory_runtime" and role_error is not None:
+                    raise role_error
+                return type("Result", (), {"fetchone": lambda self: session})()
+
+        class Connection:
+            def cursor(self):
+                return Cursor()
+
+            def close(self):
+                state["closed"] = True
+
+        environment = {} if url is None else {"FACTORY_DATABASE_URL": url}
+        with mock.patch.dict(continuation.os.environ, environment, clear=False):
+            with mock.patch.object(continuation.psycopg, "connect", return_value=Connection()) as connect:
+                try:
+                    state["connection"] = continuation._connect()
+                except continuation.StoreError as error:
+                    state["error"] = str(error)
+        return statements, state, connect.call_args
+
+    def test_the_runtime_login_takes_the_role_and_reads_it_back(self):
+        statements, state, call = self.connect()
+        self.assertNotIn("error", state)
+        self.assertEqual(statements, ["SET search_path=pg_catalog", "SET ROLE factory_runtime",
+                                      "SET search_path=pg_catalog,factory",
+                                      "SELECT current_user,current_setting('search_path')"])
+        self.assertEqual(call.kwargs, {"connect_timeout": 5})
+        self.assertNotIn("closed", state)
+
+    def test_a_session_without_the_role_is_closed_and_refused(self):
+        for session, error in ((("claw_factory_runtime", "pg_catalog, factory"), None),
+                               (("factory_runtime", "pg_catalog, factory"), continuation.psycopg.Error("denied"))):
+            with self.subTest(session=session, error=error):
+                statements, state, _ = self.connect(session=session, role_error=error)
+                self.assertEqual(state["error"], "continuation role unavailable")
+                self.assertTrue(state["closed"])
+
+    def test_a_store_that_is_down_or_not_configured_is_an_error(self):
+        with mock.patch.object(continuation.psycopg, "connect", side_effect=OSError("down")):
+            with mock.patch.dict(continuation.os.environ, {"FACTORY_DATABASE_URL": "postgresql://x@/db"}):
+                with self.assertRaises(continuation.StoreError) as raised:
+                    continuation._connect()
+            self.assertEqual(str(raised.exception), "continuation store unreachable")
+        _, state, _ = self.connect(url=None)
+        self.assertEqual(state["error"], "continuation store is not configured")
 
 
 class StatusTests(unittest.TestCase):
