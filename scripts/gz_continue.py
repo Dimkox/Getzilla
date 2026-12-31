@@ -160,7 +160,7 @@ def command(argv, cwd=None, stdout_file=None):
                                       stdout=stream, stderr=subprocess.DEVNULL, timeout=COMMAND_TIMEOUT)
             return done.returncode, ""
         done = subprocess.run(argv, cwd=cwd, env=RUN_ENV, stdin=subprocess.DEVNULL, capture_output=True,
-                              text=True, timeout=COMMAND_TIMEOUT)
+                              text=True, encoding="utf-8", timeout=COMMAND_TIMEOUT)
         return done.returncode, done.stdout
     except (OSError, subprocess.TimeoutExpired, ValueError):
         return 127, ""
