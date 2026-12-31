@@ -125,11 +125,17 @@ GF_CONSTRAINTS=<constraints> GF_TOOL_DIR=<toolkit>/factory/runtime bash
   document becomes `blocked` with `resume_failed`, one FAIL event; `status` shows it) and is
   tried again by the next idle step until the units are enabled.
 - The next issue is the lowest number among the open labelled issues that have no task in
-  `factory.tasks` **and that the intake itself would admit**: the REST list
+  `factory.tasks`, **that the intake itself would admit** and **whose `factory` label the owner
+  applied**: the REST list
   `gh api repos/Dimkox/Getzilla/issues?labels=factory&state=open` is read with the projection
   rule of the intake (`github_intake._project`: owner, open, not a pull request, a plan that
-  builds) and the packet checks of its plan (`packet_scope.checks`). An issue that does not
-  project (for example #831, #832 and #833 on the dev stand) is never bound.
+  builds) and the packet checks of its plan (`packet_scope.checks`); then the label history of
+  each candidate in order is read (`…/issues/N/events`) with the rule of the intake
+  (`github_intake.owner_label`: the newest `factory` label event is a labeling by the owner).
+  An issue that does not project (for example #831, #832 and #833 on the dev stand) is never
+  bound; one whose label another actor applied is passed over, never bound and never cycled (the
+  cycle would turn that label into an approval of the owner); one GitHub does not answer about
+  is passed over too. Transition B reads the same rule again at its rebind (`issue_kept`).
 - `qualify` — the push run of the tip (`gh run list --event push`) must be `completed` with
   conclusion `success`; while it runs the stage waits (`ci_running`). A completed run that did
   not succeed is rerun by the coordinator (`gh run rerun RUN --failed`, one per attempt number,
@@ -195,7 +201,8 @@ GF_CONSTRAINTS=<constraints> GF_TOOL_DIR=<toolkit>/factory/runtime bash
   to the previous issue, an answer GitHub does not give is the wait `issue_unavailable`),
   otherwise the next open `factory` issue without a task that the intake would admit, or the
   previous issue. A new issue gets the
-  label cycle: the latest `labeled` event **of the `factory` label** and the update time of the
+  label cycle — only for a `factory` label the owner applied (`owner_label` is read first; any
+  other label is refused, the rebind fails and rolls back): the latest `labeled` event **of the `factory` label** and the update time of the
   issue are read, and while the event is older than the update time (at most 6 cycles) the
   `factory` label is removed, 3 s, added, 3 s; the update time is read again after every cycle
   (the cycle itself moves it, and the intake compares the event with the time it reads itself).
@@ -257,7 +264,10 @@ coordinator asks `is-enabled` and fails on every other exit 1.
 
 A failed action from `release` on (or a failed `restart` verification) replays the same actions
 with the previous release and the previous issue: the `release` stage only when the installed
-release differs from `previous`, then `packet-worker` (without the issue arguments when the
+release differs from `previous`, then the quiesce commands and the deployed stage
+`intake-off <previous>` — `gf_deploy.sh` refuses a change of the issue while the intake units
+exist or a service of the stand runs (`packet cutover not quiescent`), and a rebind that ran
+installed them — then `packet-worker` (without the issue arguments when the
 previous issue is none), `intake`, `restart` (verified like the forward restart when an issue
 is bound) and the `resume` commands. The document becomes `blocked` with the reason of the
 failure (`release_failed`, `rebind_failed`, `restart_failed`) — status FAIL. When the rollback
@@ -292,7 +302,8 @@ readers answer is named in the section on preconditions):
 
 - It never interrupts an active task: the `quiesce` inventory waits while any task sits in a
   non-terminal state, and a state outside the terminal set is never assumed finished.
-- It never binds an issue that already has a task or that the intake would not admit, never
+- It never binds an issue that already has a task, that the intake would not admit or whose
+  `factory` label the owner did not apply (it never cycles such a label), never
   binds while the operator holds the stand, and never releases the hold itself: only `release`
   clears a blocked document.
 - It never runs more than one stage transition per step and never repeats a failed stage

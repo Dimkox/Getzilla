@@ -72,12 +72,14 @@ Normalize each identifier with tuple(sorted(set(...))) only after the type check
 
 
 class FakeCommands:
-    """Records every argv and answers from scripted rules; the first matching rule wins."""
+    """Records every argv and answers from scripted rules; the first matching rule wins. A guard
+    answers from the calls made so far (the real guards of gf_deploy.sh depend on the stand)."""
 
     def __init__(self):
         self.calls = []
         self.rules = []
         self.effects = []
+        self.guards = []
         self.default = (0, "")
 
     def answer(self, prefix, code=0, stdout="", once=False):
@@ -86,12 +88,21 @@ class FakeCommands:
     def on(self, prefix, effect):
         self.effects.append((tuple(prefix), effect))
 
+    def guard(self, prefix, check):
+        """``check(argv)`` answers a return code, or None to fall through to the rules."""
+        self.guards.append((tuple(prefix), check))
+
     def __call__(self, argv, cwd=None, stdout_file=None):
         argv = list(argv)
         self.calls.append(argv)
         for prefix, effect in self.effects:
             if argv[:len(prefix)] == list(prefix):
                 effect(argv)
+        for prefix, check in self.guards:
+            if argv[:len(prefix)] == list(prefix):
+                code = check(argv)
+                if code is not None:
+                    return code, ""
         for rule in self.rules:
             prefix, code, stdout, once = rule
             if argv[:len(prefix)] == list(prefix):
@@ -119,6 +130,8 @@ class StepCase(unittest.TestCase):
             publish_state=self.root / "publish-state")
         # The continuation store is the in-memory answer to the contract statements.
         self.memory = MemoryStore()
+        # The real readers of the label history, before issues() replaces them for a scenario.
+        self.real_owner_labelled = coordinator._owner_labelled
         patcher = unittest.mock.patch.object(continuation, "connection_factory", self.memory.connect)
         patcher.start()
         self.addCleanup(patcher.stop)
@@ -202,6 +215,11 @@ class StepCase(unittest.TestCase):
             coordinator, "_admissible", side_effect=lambda item: item["number"] not in not_projecting)
         patcher.start()
         self.addCleanup(patcher.stop)
+        # The label history of the issues (an owner-applied factory label) is read by a GitHub call
+        # of its own; the tests answer it as the intake would accept it unless a test says otherwise.
+        patcher = unittest.mock.patch.object(coordinator, "_owner_labelled", return_value=True)
+        patcher.start()
+        self.addCleanup(patcher.stop)
         self.commands.answer([*NS, "docker", "exec", "getzilla-factory-postgres", "psql", "-U", "postgres",
                               "-d", "factory_lab", "-At", "-c", DISTINCT_SQL],
                              stdout="".join(f"Dimkox/Getzilla/issues/{n}\n" for n in bound))
@@ -242,6 +260,30 @@ class StepCase(unittest.TestCase):
         return [call for call in self.commands.calls
                 if len(call) > 12 and call[10] == "bash" and call[11].endswith("gf_deploy.sh")
                 and call[12] == stage]
+
+    def cutover_guard(self):
+        """The guard of gf_deploy.sh packet-worker: a change of the issue (the selector names another
+        one) needs the quiet cutover, no intake units since the last intake-off; the fake refuses with
+        exit 1 like the stage. The selector issue is the one in the selector file of the test."""
+        def deployed(call, stage):
+            return len(call) > 12 and call[10] == "bash" and call[12:13] == [stage]
+
+        def script(call, stage):
+            # The intake-off of the forward flow runs the installed script without a toolkit.
+            return len(call) > 8 and call[6] == "bash" and call[8:9] == [stage]
+
+        def check(argv):
+            issue = argv[15] if len(argv) > 15 else None
+            prior = re.search(r"FACTORY_LINUX_ONLY_ISSUE=(\d+)", self.paths.selector.read_text()).group(1)
+            if issue is None or issue == prior:
+                return None
+            installs = [n for n, call in enumerate(self.commands.calls[:-1]) if deployed(call, "intake")]
+            removals = [n for n, call in enumerate(self.commands.calls[:-1])
+                        if deployed(call, "intake-off") or script(call, "intake-off")]
+            if installs and not (removals and max(removals) > max(installs)):
+                return 1
+            return None
+        self.commands.guard(NS + ("env",), check)
 
     def inactive_units(self):
         self.commands.answer([*NS, "systemctl", "is-active"], code=3)
@@ -382,6 +424,37 @@ class IdleTests(StepCase):
         result = self.step()
         self.assertEqual((result.stage, result.result, result.reason), ("idle", "nothing", "up_to_date"))
         self.assertIsNone(self.state())
+
+
+    def test_3d_an_issue_whose_label_another_actor_applied_is_not_chosen(self):
+        # The intake requires a factory label the owner applied. The coordinator reads the label
+        # history of each candidate in order and passes over one another actor labelled: cycling
+        # such a label would turn it into an approval of the owner. GitHub not answering is a pass
+        # too (nothing is bound on an unknown).
+        owner = {"login": "Dimkox", "id": 4_751_099}
+        other = {"login": "someone", "id": 7}
+
+        def history(number):
+            return ["gh", "api", f"repos/{REPO}/issues/{number}/events?per_page=100"]
+
+        def labelled(event_id, when, actor):
+            return {"id": event_id, "event": "labeled", "created_at": when, "label": {"name": "factory"},
+                    "actor": actor}
+
+        self.issues([101, 102], bound=(100,))
+        with unittest.mock.patch.object(coordinator, "_owner_labelled", side_effect=self.real_owner_labelled):
+            self.commands.answer(history(101), stdout=json.dumps([labelled(1, "2026-12-30T11:00:00Z", other)]))
+            self.commands.answer(history(102), stdout=json.dumps([labelled(2, "2026-12-30T11:00:00Z", owner)]),
+                                 once=True)
+            self.assertEqual(coordinator._next_issue(self.commands), 102)
+            # The newest labeling decides: one by another actor after the owner's is not an owner label.
+            self.commands.answer(history(102), stdout=json.dumps([labelled(2, "2026-12-30T11:00:00Z", owner),
+                                                                  labelled(3, "2026-12-30T12:00:00Z", other)]),
+                                 once=True)
+            self.assertEqual(coordinator._next_issue(self.commands), None)
+            self.assertIsNone(coordinator._owner_labelled(self.commands, 103))
+            self.commands.answer(history(102), code=1)
+            self.assertEqual(coordinator._next_issue(self.commands), None)
 
 
 class QualifyTests(StepCase):
@@ -713,6 +786,8 @@ class TransitionTests(StepCase):
     def rollback_answers(self):
         self.installed(PREVIOUS)
         self.worker(text=PREVIOUS_TEXT)
+        # The rollback quiets the stand again: every unit reads inactive.
+        self.inactive_units()
 
     def test_11_release_failure_rolls_back_with_previous_release_and_issue(self):
         self.active("release", reason="quiesced")
@@ -998,6 +1073,52 @@ class TransitionTests(StepCase):
         self.assertEqual(result.reason, "stage_untrusted")
         self.assertEqual(self.deploy_calls("packet-worker"), [])
 
+    def test_12d_the_label_cycle_refuses_a_label_another_actor_applied(self):
+        # The cycle re-applies the label with the credentials of the operator: it runs only for a
+        # label the owner applied, and never turns the label of another actor into an approval.
+        history = ["gh", "api", f"repos/{REPO}/issues/101/events?per_page=100"]
+        self.commands.answer(history, stdout=json.dumps([
+            {"id": 1, "event": "labeled", "created_at": "2026-12-30T11:00:00Z", "label": {"name": "factory"},
+             "actor": {"login": "someone", "id": 7}}]))
+        with unittest.mock.patch.object(coordinator, "_owner_labelled", side_effect=self.real_owner_labelled):
+            self.assertFalse(coordinator._label_cycle(self.commands, 101, lambda: self.now, self.sleep))
+        self.assertEqual(self.commands.count(["gh", "issue", "edit"]), 0)
+
+    def test_11h_the_rollback_restores_the_quiet_cutover_before_the_selector(self):
+        # gf_deploy.sh refuses a change of the issue while the intake units exist (packet cutover
+        # not quiescent). In transition B the rebind installed them; a restart verification that
+        # fails then rolls back to the previous issue: the rollback quiets the stand and removes the
+        # intake units first, or the real stage refuses and the stand blocks with rollback_failed.
+        self.cutover_guard()
+        old_text = f"Factory packet v2 {PREVIOUS} {INVOCATION} {REF} issue=100"
+        self.remote_tip(PREVIOUS)
+        self.installed(PREVIOUS)
+        self.issues([101], bound=(100,))
+        self.issue_101_events("2026-12-30T11:00:00Z", "2026-12-30T12:00:00Z")
+        self.tasks(STAND_INVENTORY)
+        self.inactive_units()
+        self.worker(text=old_text)
+        path = [("quiesce", "rebind_needed"), ("quiesce", "publish_once"), ("intake_off", "quiesced"),
+                ("rebind", "intake_off"), ("restart", "rebound")]
+        for stage, reason in path:
+            result = self.step()
+            self.assertEqual((result.stage, result.reason), (stage, reason), reason)
+        self.selector_issue(101)
+        result = self.step()
+        self.assertEqual((result.stage, result.result, result.reason), ("blocked", "blocked", "restart_failed"))
+        calls = self.commands.calls
+        # The intake-off of the forward flow (the installed script) and the one of the rollback (toolkit).
+        removals = [n for n, call in enumerate(calls) if call[12:13] == ["intake-off"] or call[8:9] == ["intake-off"]]
+        restores = [n for n, call in enumerate(calls) if call[12:16] == ["packet-worker", PREVIOUS, REF, "100"]]
+        self.assertEqual((len(removals), len(restores)), (2, 1))
+        self.assertLess(removals[-1], restores[0])
+        # The rollback quiets the stand again before it removes the intake units (three system
+        # disables per quiesce: the export timer and the two path units).
+        disables = [n for n, call in enumerate(calls) if call[6:9] == ["systemctl", "disable", "--now"]]
+        self.assertEqual(len(disables), 6)
+        self.assertLess(disables[-1], removals[-1])
+        self.assertEqual(self.deploy_calls("restart")[-1][12:13], ["restart"])
+
 
 class RestartResumeTests(StepCase):
     def test_13_restart_verification(self):
@@ -1009,6 +1130,7 @@ class RestartResumeTests(StepCase):
             with self.subTest(name=name):
                 self.fresh()
                 self.selector_issue(101)
+                self.inactive_units()
                 self.active("restart", issue=101, reason="rebound")
                 self.installed(TIP)
                 self.commands.answer([*NS, "systemctl", "show"],
@@ -1165,6 +1287,7 @@ class AttemptBoundTests(StepCase):
         self.installed(TIP)
         self.issues([101], bound=(100,))
         self.worker(text=old_text)
+        self.inactive_units()
         for attempt in (1, 2, 3):
             result = self.step()
             self.assertEqual((result.stage, result.reason), ("quiesce", "rebind_needed"), attempt)
@@ -1341,7 +1464,8 @@ class StoreEventTests(StepCase):
             {"event": "labeled", "created_at": "2026-12-30T13:00:00Z", "label": {"name": "bug"}}]))
         self.commands.answer(["gh", "issue", "view", "101", "-R", REPO],
                              stdout=json.dumps({"updatedAt": "2026-12-30T11:00:00Z"}))
-        self.assertFalse(coordinator._label_cycle(self.commands, 101, lambda: self.now, self.sleep))
+        with unittest.mock.patch.object(coordinator, "_owner_labelled", return_value=True):
+            self.assertFalse(coordinator._label_cycle(self.commands, 101, lambda: self.now, self.sleep))
         self.assertEqual(self.sleeps, [3, 3] * coordinator.LABEL_CYCLES)
 
     def test_28_the_update_time_is_read_again_after_a_label_cycle(self):
@@ -1355,7 +1479,8 @@ class StoreEventTests(StepCase):
                              stdout=json.dumps({"updatedAt": "2026-12-30T10:30:00Z"}), once=True)
         self.commands.answer(["gh", "issue", "view", "101", "-R", REPO],
                              stdout=json.dumps({"updatedAt": "2026-12-30T12:00:05Z"}))
-        self.assertTrue(coordinator._label_cycle(self.commands, 101, lambda: self.now, self.sleep))
+        with unittest.mock.patch.object(coordinator, "_owner_labelled", return_value=True):
+            self.assertTrue(coordinator._label_cycle(self.commands, 101, lambda: self.now, self.sleep))
         self.assertEqual(self.sleeps, [3, 3])
         self.assertEqual(self.commands.count(["gh", "issue", "view", "101", "-R", REPO]), 2)
 

@@ -72,6 +72,11 @@ class CycleTests(StepCase):
 
     def open_issues(self):
         """The open labelled issues as the REST API returns them, and the issues that have a task."""
+        # The label history of the candidates (an owner-applied factory label) is read by a GitHub
+        # call of its own; the cycle test answers it as the intake would accept it.
+        patcher = patch.object(coordinator, "_owner_labelled", return_value=True)
+        patcher.start()
+        self.addCleanup(patcher.stop)
         self.commands.answer(ISSUE_LIST, stdout=json.dumps([
             rest_item(OLD_UNPROJECTING, BODY.split("## GREEN")[0]), rest_item(1331, BODY), rest_item(NEXT, BODY)]))
         self.commands.answer([*NS, "docker", "exec", "getzilla-factory-postgres", "psql", "-U", "postgres",

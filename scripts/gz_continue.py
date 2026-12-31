@@ -12,8 +12,9 @@ factory.cycle_state and one structured event per step in factory.cycle_events.
   idle       watch for work. The hold file (~/.local/state/gz-continue/HOLD) stops everything
              here. A base tip different from the installed release starts transition A
              (qualify, quiesce, intake_off, release, rebind, restart, resume); an open
-             ``factory`` issue without a task that the intake would admit and that differs from
-             the selector issue starts transition B (quiesce ... resume) on the installed release.
+             ``factory`` issue the owner labelled, without a task, that the intake would admit and
+             that differs from the selector issue starts transition B (quiesce ... resume) on the
+             installed release.
              A blocked document for the same tip is retried with attempt + 1; past MAX_ATTEMPTS
              the tip is refused with ``attempts_exhausted`` until the operator runs ``release``.
              Transition B is bounded the same way per release and issue.
@@ -698,8 +699,35 @@ def _bound_issues(commands):
     return bound
 
 
+def _label_events(commands, issue):
+    """The event records of one issue as the intake reads them; None when GitHub did not answer."""
+    code, out = _run(commands, ["gh", "api", f"repos/{REPOSITORY}/issues/{issue}/events?per_page=100"])
+    try:
+        events = json.loads(out) if code == 0 else None
+    except ValueError:
+        events = None
+    return events if isinstance(events, list) else None
+
+
+def _owner_labelled(commands, issue):
+    """True when the ``factory`` label of the issue is one the intake accepts: its latest label
+    event is a labeling by the owner (github_intake.owner_label). False when it is not, None when
+    GitHub did not answer. A label another actor applied is never refreshed into an owner label:
+    that would be an approval the owner did not give."""
+    events = _label_events(commands, issue)
+    if events is None:
+        return None
+    from getzilla_factory import github_intake
+    try:
+        github_intake.owner_label(events)
+    except (RuntimeError, ValueError, TypeError, KeyError, AttributeError, ImportError):
+        return False
+    return True
+
+
 def _next_issue(commands):
-    """The lowest open ``factory`` issue without a task that the intake would admit."""
+    """The lowest open ``factory`` issue without a task that the intake would admit, with a
+    ``factory`` label the owner applied."""
     code, out = _run(commands, ISSUE_LIST)
     if code != 0:
         return None
@@ -715,7 +743,9 @@ def _next_issue(commands):
     if bound is None:
         return None
     for number in numbers:
-        if number not in bound:
+        # The label history is read for the candidates in order, one GitHub call each: an issue
+        # whose label another actor applied is passed over, one GitHub did not answer about too.
+        if number not in bound and _owner_labelled(commands, number) is True:
             return number
     return None
 
@@ -736,7 +766,9 @@ def _issue_kept(commands, number):
     if item is None or not _admissible(item):
         return False
     bound = _bound_issues(commands)
-    return None if bound is None else number not in bound
+    if bound is None or number in bound:
+        return None if bound is None else False
+    return _owner_labelled(commands, number)
 
 
 def _cycle_units_disabled(commands):
@@ -953,14 +985,8 @@ def _timestamp(value):
 
 
 def _latest_label_event(commands, issue):
-    code, out = _run(commands, ["gh", "api", f"repos/{REPOSITORY}/issues/{issue}/events?per_page=100"])
-    if code != 0:
-        return None
-    try:
-        events = json.loads(out)
-    except ValueError:
-        return None
-    if not isinstance(events, list):
+    events = _label_events(commands, issue)
+    if events is None:
         return None
     for item in reversed(events):
         # The intake reads the latest labeled event of the factory label by the owner; another
@@ -983,9 +1009,13 @@ def _issue_updated(commands, issue):
 def _label_cycle(commands, issue, clock, sleep):
     """Cycle the factory label until its label event is not older than the issue, at most 6 cycles.
 
-    The update time is read again after every cycle: the cycle itself moves it, and the intake
-    compares the label event with the update time it reads at its own run.
+    Only an issue whose factory label the owner applied is cycled: the cycle re-applies the label
+    with the credentials of the operator, and that must not turn the label of another actor into
+    an approval of the owner. The update time is read again after every cycle: the cycle itself
+    moves it, and the intake compares the label event with the update time it reads at its own run.
     """
+    if _owner_labelled(commands, issue) is not True:
+        return False
     latest = _latest_label_event(commands, issue)
     for _ in range(LABEL_CYCLES):
         updated = _issue_updated(commands, issue)
@@ -1045,6 +1075,11 @@ def _perform_rollback(document, commands, paths, clock, sleep):
     if _installed_release(commands) != previous and not _release_action(previous, commands, paths):
         return False
     if not _build_toolkit(commands, paths, previous):
+        return False
+    # gf_deploy.sh refuses a change of the issue while the intake units exist or a service of the
+    # stand runs (packet cutover not quiescent): the rollback quiets the stand and removes the
+    # intake units before it restores the selector, as the forward transition does.
+    if not _perform_quiesce(commands) or not _deploy(commands, paths, previous, "intake-off", previous):
         return False
     worker = ("packet-worker", previous, BASE_REF, str(issue)) if issue is not None else ("packet-worker", previous)
     stages = (worker, ("intake", previous), ("restart",))
