@@ -168,6 +168,7 @@ class StepCase(unittest.TestCase):
         self.now = NOW
         self.sleeps = []
         self.installed(PREVIOUS)
+        self.remote_tip(PREVIOUS)
         self.paths.selector.write_text(
             "FACTORY_WORKER_PROFILE_FILE=/etc/getzilla-factory/worker-profile-packet-v2.json\n"
             "FACTORY_WORKER_REPOSITORY=Dimkox/Getzilla\n"
@@ -204,7 +205,10 @@ class StepCase(unittest.TestCase):
         self.memory.reset()
 
     def remote_tip(self, tip=TIP):
-        self.commands.answer(["git", "-C", SOURCE, "ls-remote"], stdout=f"{tip}\trefs/heads/{REF}\n")
+        """The tip of the base branch as git ls-remote answers it; this answer replaces an earlier one."""
+        prefix = ["git", "-C", SOURCE, "ls-remote"]
+        self.commands.rules = [rule for rule in self.commands.rules if rule[0] != tuple(prefix)]
+        self.commands.answer(prefix, stdout=f"{tip}\trefs/heads/{REF}\n")
 
     def installed(self, sha=PREVIOUS):
         # The newest answer wins: fresh() answers PREVIOUS by default.
@@ -833,6 +837,44 @@ class QuiesceTests(StepCase):
         self.assertEqual([call for call in self.commands.calls[before:] if "disable" in call or "stop" in call][-1],
                          disable)
 
+    def test_9c_a_unit_that_is_not_installed_is_not_running(self):
+        # The stand of 2026-12-31: the export path unit was not installed, is-active answered 4
+        # (not found) and the quiesce verification refused it on every step. Not installed and
+        # inactive both mean that nothing runs; any other answer still refuses.
+        self.active("quiesce", reason="publish_once")
+        self.tasks("")
+        self.inactive_units()
+        self.commands.answer([*NS, "systemctl", "is-active", "getzilla-factory-publish-export.path"], code=4)
+        result = self.step()
+        self.assertEqual((result.stage, result.result, result.reason), ("intake_off", "ok", "quiesced"))
+        self.fresh()
+        self.active("quiesce", reason="publish_once")
+        self.tasks("")
+        # The same unit still active (exit 0) is a failure: nothing is stopped after it.
+        self.commands.answer([*NS, "systemctl", "is-active", "getzilla-factory-publish-export.path"], code=0)
+        self.inactive_units()
+        result = self.step()
+        self.assertEqual((result.stage, result.result, result.reason), ("quiesce", "wait", "quiesce_failed"))
+        self.assertEqual(self.state()["stage"], "quiesce")
+
+    def test_9d_a_quiesce_tried_again_does_not_publish_a_second_time(self):
+        # The export and the publication run once before the stand is stopped; a quiesce that
+        # failed (and is tried again by the next step) does not run them again on every try.
+        self.active("quiesce", reason="qualified")
+        self.tasks("")
+        self.inactive_units()
+        disable = ["systemctl", "--user", "disable", "--now", "gz-automerge.timer"]
+        self.commands.answer(disable, code=1, once=True)
+        result = self.step()
+        self.assertEqual((result.stage, result.action, result.result, result.reason),
+                         ("quiesce", "publish_once", "ok", "publish_once"))
+        result = self.step()
+        self.assertEqual((result.stage, result.result, result.reason), ("quiesce", "wait", "quiesce_failed"))
+        self.assertEqual((self.state()["stage"], self.state()["reason"]), ("quiesce", "quiesce_failed"))
+        result = self.step()
+        self.assertEqual((result.stage, result.result, result.reason), ("intake_off", "ok", "quiesced"))
+        self.assertEqual((self.commands.count(EXPORT_START), self.commands.count(PUBLISH_START)), (1, 1))
+
 
 class TransitionTests(StepCase):
     def test_10_intake_off_failure_blocks_without_release(self):
@@ -1279,6 +1321,42 @@ class TransitionTests(StepCase):
         self.assertEqual((result.stage, result.result, result.reason), ("rebind", "wait", "label_unavailable"))
         self.assertEqual(self.commands.count(["gh", "issue", "edit"]), 0)
         self.assertEqual(self.deploy_calls("release"), [])
+
+    def test_12h_transition_b_binds_no_issue_to_a_release_the_base_has_left(self):
+        # The stand of 2026-12-31 19:39 UTC: transition B ran while a merge moved the base. The
+        # rebind reads the tip of the base first: a moved tip sends the document back to idle
+        # with one event, nothing is bound, and the idle rules qualify the new tip.
+        self.installed(PREVIOUS)
+        self.issues([101], bound=(100,))
+        self.issue_101_events("2026-12-30T11:00:00Z", "2026-12-30T12:00:00Z")
+        self.active("rebind", target=PREVIOUS, previous=PREVIOUS, issue=101, reason="intake_off")
+        self.remote_tip(TIP)
+        result = self.step()
+        self.assertEqual((result.stage, result.result, result.reason), ("idle", "ok", "tip_moved"))
+        self.assertEqual(self.state()["stage"], "idle")
+        self.assertEqual(self.deploy_calls("packet-worker"), [])
+        self.assertEqual(self.commands.count(["gh", "issue", "edit"]), 0)
+        self.assertEqual([(event["stage"], event["status"], event["reason_code"]) for event in self.journal()[-1:]],
+                         [("idle", "PASS", "tip_moved")])
+        # The idle rules then qualify the new tip; the issue stays open and labelled for later.
+        self.push_run(tip=TIP)
+        self.evidence(head=TIP)
+        self.tasks(STAND_INVENTORY)
+        result = self.step()
+        self.assertEqual((result.stage, result.result, result.reason), ("qualify", "ok", "base_moved"))
+        # A tip GitHub or git does not answer is a wait, never a bind and never a move.
+        self.fresh()
+        self.clear()
+        self.installed(PREVIOUS)
+        self.issues([101], bound=(100,))
+        self.issue_101_events("2026-12-30T11:00:00Z", "2026-12-30T12:00:00Z")
+        self.active("rebind", target=PREVIOUS, previous=PREVIOUS, issue=101, reason="intake_off")
+        prefix = ["git", "-C", SOURCE, "ls-remote"]
+        self.commands.rules = [rule for rule in self.commands.rules if rule[0] != tuple(prefix)]
+        self.commands.answer(prefix, code=1)
+        result = self.step()
+        self.assertEqual((result.stage, result.result, result.reason), ("rebind", "wait", "base_unavailable"))
+        self.assertEqual(self.deploy_calls("packet-worker"), [])
 
     def test_11h_the_rollback_restores_the_quiet_cutover_before_the_selector(self):
         # gf_deploy.sh refuses a change of the issue while the intake units exist (packet cutover
