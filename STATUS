@@ -2568,3 +2568,4 @@
 2026-12-31T00:35:00Z plan 0 GZDEV-426 P0 resumed on the owner word 00:33Z; branch p0/factory-cycle from 161bb0e6 = part A + part B; handoff review findings confirmed on the stand
 2026-12-31T01:25:00Z fitness 0 47b37edda4d947e43748c9d0977fa8173b0e46fb P0 integration head: RED 2dfcda96 (10 fail 10 error, 2 fail, 1 error), GREEN 47b37edd (31 8 10 3 tests); CI command 5 modules exit 0; factory suite 2485 OK; fitness pass
 2026-12-31T01:27:00Z review 0 PR#0 47b37edda4d947e43748c9d0977fa8173b0e46fb internal reviews round 1 started (code and security, free models, 8 requests by area); issue 1329 closed as superseded by 1331
+2026-12-31T05:02:00Z review 0 2d835e64e9b8d6334f4146975d9e76e469cc2a68 P0: contract in PostgreSQL (migration 037), coordinator service loop; rounds 2 and 3 fixed (13+7+6 requests, one real defect: NOINHERIT login); final head: core 128 OK, factory discovery 2493 OK, fitness pass, gate pass
