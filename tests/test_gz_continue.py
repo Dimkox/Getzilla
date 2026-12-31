@@ -745,6 +745,28 @@ class TransitionTests(StepCase):
         self.assertEqual(self.commands.count([*NS, "systemctl", "enable", "--now",
                                               "getzilla-factory-publish-export.timer"]), 1)
 
+    def test_11b_the_release_applies_the_migrations_before_the_restart(self):
+        # The server is ready only on a complete schema: the release applies the migrations of
+        # the tip after its units and before the restart verifies the worker.
+        self.active("release", reason="quiesced")
+        result = self.step()
+        self.assertEqual((result.stage, result.result, result.reason), ("rebind", "ok", "released"))
+        stages = [call[12:] for call in self.commands.calls
+                  if len(call) > 12 and call[10] == "bash" and call[11].endswith("gf_deploy.sh")]
+        self.assertEqual(stages, [["release", TIP], ["clone", TIP], ["units", TIP], ["bootstrap", "factory_lab"]])
+        self.assertEqual(self.state()["stage"], "rebind")
+
+    def test_11c_a_failed_bootstrap_blocks_the_release_like_a_failed_stage(self):
+        self.active("release", reason="quiesced")
+        self.installed(PREVIOUS)
+        self.commands.answer(self.deploy_prefix(TIP, "bootstrap", "factory_lab"), code=1)
+        self.rollback_answers()
+        result = self.step()
+        self.assertEqual((result.stage, result.result, result.reason), ("blocked", "blocked", "release_failed"))
+        self.assertEqual([(event["status"], event["reason_code"]) for event in self.journal()[-1:]],
+                         [("FAIL", "release_failed")])
+        self.assertEqual(self.deploy_calls("packet-worker")[-1][12:14], ["packet-worker", PREVIOUS])
+
     def test_12_rebind(self):
         self.active("rebind", issue=None, reason="released")
         self.installed(TIP)

@@ -150,7 +150,9 @@ GF_CONSTRAINTS=<constraints> GF_TOOL_DIR=<toolkit>/factory/runtime bash
   `gf_bootstrap.py` copied into `factory/runtime/`, `chmod -R a+rX`, constraints from
   `/home/pall/.local/bin/uv export --frozen --no-hashes --no-dev --no-emit-project --format
   requirements.txt` with the toolkit `factory` directory as the working directory), then the
-  deployed stages `release <sha>`, `clone <sha>`, `units <sha>`.
+  deployed stages `release <sha>`, `clone <sha>`, `units <sha>` and `bootstrap factory_lab`
+  (the migrations of the database of the stand: the server answers ready only on a complete
+  schema, so they are applied before `restart` verifies the worker).
 - `rebind` — the issue: the chosen one for transition B, otherwise the next open `factory`
   issue without a task that the intake would admit, or the previous issue. A new issue gets the
   label cycle: the latest `labeled` event **of the `factory` label** and the update time of the
@@ -221,7 +223,9 @@ failure (`release_failed`, `rebind_failed`, `restart_failed`) — status FAIL. W
 fails too, the document becomes `blocked` with `rollback_failed` and nothing else is started
 (fail-closed) — status BLOCKED. `no_issue` at `rebind` rolls back the same way. The attempt
 bound gives every tip three tries, reruns of its push run included; after that `idle` refuses
-the tip with `attempts_exhausted` until the operator runs `release`.
+the tip with `attempts_exhausted` until the operator runs `release`. Migrations are
+forward-only: after a release that carried one, a rollback runs the previous release on the
+newer schema (the migrations of this package only add tables).
 
 ## Reason codes
 

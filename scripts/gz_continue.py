@@ -36,7 +36,8 @@ factory.cycle_state and one structured event per step in factory.cycle_events.
              restart counter of the worker is cleared (systemd 255 flushes NRestarts of a loaded
              unit only in reset-failed).
   intake_off gf_deploy.sh intake-off of the previous release. The point of no return.
-  release    toolkit of the tip, then gf_deploy.sh release, clone, units of the tip.
+  release    toolkit of the tip, then gf_deploy.sh release, clone, units and bootstrap
+             factory_lab (the migrations of the database) of the tip.
   rebind     the issue for the new selector (the next open ``factory`` issue without a task that
              the intake would admit, else the previous one), the label cycle until the label event
              is fresh, then gf_deploy.sh packet-worker and intake with the toolkit of the
@@ -872,13 +873,19 @@ def _rerun_ci(commands, run_id, seen, sleep):
 
 
 def _release_action(sha, commands, paths):
-    """Toolkit of the commit, then the release, clone and units stages of the exact sha."""
+    """Toolkit of the commit, then release, clone, units and the migrations of the database.
+
+    The server answers ready only on a complete schema (its readiness compares the applied
+    migrations with the packaged ones), so the bootstrap stage runs before the restart verifies
+    the worker. Migrations are forward-only: a rollback after a release with a migration keeps
+    the newer schema.
+    """
     if not _build_toolkit(commands, paths, sha):
         return False
     for stage in ("release", "clone", "units"):
         if not _deploy(commands, paths, sha, stage, sha):
             return False
-    return True
+    return _deploy(commands, paths, sha, "bootstrap", "factory_lab")
 
 
 def _timestamp(value):
