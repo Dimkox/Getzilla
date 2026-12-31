@@ -21,7 +21,6 @@ STAGES = ("idle", "qualify", "quiesce", "intake_off", "release", "rebind", "rest
 ACTIVE_STAGES = frozenset(STAGES) - {"idle"}
 # Stages in which the publication is open: nothing of the stand is stopped or moved yet.
 PUBLICATION_OPEN_STAGES = frozenset({"idle", "qualify", "quiesce"})
-HOLD_KINDS = ("intake", "publication")
 SCHEMA_VERSION = 1
 MAX_ATTEMPTS = 3
 MAX_BYTES = 4096

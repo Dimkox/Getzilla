@@ -245,20 +245,22 @@ class IdleTests(StepCase):
         self.assertFalse(self.paths.journal.exists())
         self.assertTrue(all("stop" not in call and "disable" not in call and "enable" not in call
                             for call in self.commands.calls))
-        # Every installed cycle unit is read once; a unit that is not installed is not an error.
+        # Every installed cycle unit is read once without privilege; a unit that is not installed
+        # is not an error.
         for unit in ("getzilla-factory-publish-export.timer", "getzilla-factory-publish-export.path",
                      "getzilla-factory-intake.path"):
-            self.assertEqual(self.commands.count([*NS, "systemctl", "is-enabled", unit]), 1)
+            self.assertEqual(self.commands.count(["systemctl", "is-enabled", unit]), 1)
         for unit in ("gz-publish.timer", "gz-publish.path"):
             self.assertEqual(self.commands.count(["systemctl", "--user", "is-enabled", unit]), 1)
+        self.assertFalse(any("sudo" in call and "is-enabled" in call for call in self.commands.calls))
 
     def test_1b_idle_restores_disabled_cycle_units_after_a_killed_resume(self):
         self.remote_tip(TIP)
         self.installed(TIP)
         self.issues([], bound=(100,))
-        self.commands.answer([*NS, "systemctl", "is-enabled", "getzilla-factory-publish-export.timer"], code=1)
+        self.commands.answer(["systemctl", "is-enabled", "getzilla-factory-publish-export.timer"], code=1)
         self.commands.answer(["systemctl", "--user", "is-enabled", "gz-publish.path"], code=1)
-        self.commands.answer([*NS, "systemctl", "is-enabled", "getzilla-factory-intake.path"], code=4)
+        self.commands.answer(["systemctl", "is-enabled", "getzilla-factory-intake.path"], code=4)
         result = self.step()
         self.assertEqual((result.stage, result.action, result.result, result.reason), ("idle", "repair", "ok", "units_restored"))
         self.assertEqual(self.commands.count(INTAKE_START), 1)
@@ -416,7 +418,7 @@ class QualifyTests(StepCase):
         result = self.step()
         # The command was sent; the poll waits its bound, then the next observation decides.
         self.assertEqual((result.action, result.reason), ("rerun_ci", "ci_rerunning"))
-        self.assertEqual(self.sleeps, [5] * 12)
+        self.assertEqual(self.sleeps, [coordinator.RERUN_POLL] * (coordinator.RERUN_WAIT // coordinator.RERUN_POLL))
         self.assertEqual(self.state()["attempt"], 2)
         self.fresh()
         self.installed(PREVIOUS)
@@ -425,13 +427,13 @@ class QualifyTests(StepCase):
         result = self.step()
         self.assertEqual((result.stage, result.result, result.reason), ("blocked", "blocked", "ci_rerun_refused"))
         self.assertEqual(self.commands.count(RERUN), 0)
-        for attempt in (3,):
-            self.fresh()
-            self.remote_tip(TIP)
-            self.installed(PREVIOUS)
-            self.issues([], bound=(100,))
-            self.step()
-            self.assertEqual((self.state()["stage"], self.state()["attempt"]), ("qualify", attempt))
+        # The refused tip is retried like every blocked one: the next idle step gives it attempt 3.
+        self.fresh()
+        self.remote_tip(TIP)
+        self.installed(PREVIOUS)
+        self.issues([], bound=(100,))
+        self.step()
+        self.assertEqual((self.state()["stage"], self.state()["attempt"]), ("qualify", 3))
         self.fresh()
         self.installed(PREVIOUS)
         self.remote_tip(TIP)
@@ -556,9 +558,10 @@ class QuiesceTests(StepCase):
         self.assertEqual((result.stage, result.result, result.reason), ("quiesce", "wait", "publication_pending"))
         self.assertEqual(self.commands.count(EXPORT_START), 1)
         self.assertEqual(self.commands.count(PUBLISH_START), 1)
-        # The publisher opened the pull request: clean, the documented order runs.
+        # The publisher opened the pull request: clean, the documented order runs. The journal
+        # entry is named after the outbox folder (the run id); number is the pull request.
         self.inactive_units()
-        (self.paths.publish_state / "1331.json").write_text(json.dumps({"stage": "reviewed", "number": 1333}))
+        (self.paths.publish_state / "1331.json").write_text(json.dumps({"stage": "reviewed", "number": 1401}))
         result = self.step()
         self.assertEqual((result.stage, result.result, result.reason), ("intake_off", "ok", "quiesced"))
         start = self.commands.calls.index([*NS, "systemctl", "disable", "--now", "getzilla-factory-publish-export.timer"])
@@ -708,7 +711,7 @@ class RestartResumeTests(StepCase):
                 result = self.step()
                 self.assertEqual((result.stage, result.result, result.reason),
                                  ("blocked", "blocked", "restart_failed"), name)
-                self.assertEqual(len(self.sleeps), 12, name)
+                self.assertEqual(len(self.sleeps), coordinator.RESTART_BOUND // coordinator.RESTART_POLL, name)
                 worker = self.deploy_calls("packet-worker")[-1]
                 self.assertEqual(worker[12:16], ["packet-worker", PREVIOUS, REF, "100"], name)
                 state = self.state()
@@ -899,11 +902,14 @@ class StaticTests(StepCase):
     def test_22_hold_kinds_of_the_contract(self):
         self.assertIsNone(continuation.hold(self.paths.state, kind="publication"))
         self.assertEqual(continuation.hold(self.paths.state), None)
-        continuation.write_state(self.paths.state, dict(
-            schema_version=1, stage="quiesce", target=TIP, previous=PREVIOUS, previous_issue=100, issue=None,
-            attempt=1, since=0, reason=None), now=self.now)
-        self.assertEqual(continuation.hold(self.paths.state), "continuation_quiesce")
-        self.assertIsNone(continuation.hold(self.paths.state, kind="publication"))
+        # The publication is open while the base is qualified and while the stand waits for its work.
+        for stage in ("qualify", "quiesce"):
+            with self.subTest(stage=stage):
+                continuation.write_state(self.paths.state, dict(
+                    schema_version=1, stage=stage, target=TIP, previous=PREVIOUS, previous_issue=100, issue=None,
+                    attempt=1, since=0, reason=None), now=self.now)
+                self.assertEqual(continuation.hold(self.paths.state), "continuation_" + stage, stage)
+                self.assertIsNone(continuation.hold(self.paths.state, kind="publication"))
         for stage in ("intake_off", "release", "rebind", "restart", "resume", "blocked"):
             record = dict(schema_version=1, stage=stage, target=TIP, previous=PREVIOUS, previous_issue=100,
                           issue=None, attempt=1, since=0,
@@ -911,6 +917,23 @@ class StaticTests(StepCase):
             continuation.write_state(self.paths.state, record, now=self.now)
             self.assertEqual(continuation.hold(self.paths.state, kind="publication"), "continuation_" + stage, stage)
             self.assertEqual(continuation.hold(self.paths.state), "continuation_" + stage, stage)
+
+    def test_23_the_journal_command_reads_nothing_before_the_first_transition(self):
+        buffer = io.StringIO()
+        with contextlib.redirect_stdout(buffer):
+            self.assertEqual(coordinator.main(["gz_continue.py", "journal"], self.paths), 0)
+            self.assertEqual(coordinator.main(["gz_continue.py", "status"], self.paths), 0)
+        self.assertEqual(buffer.getvalue().splitlines(), ['{"stage": "idle"}'])
+        self.assertFalse(self.paths.journal.exists())
+        self.assertFalse(self.paths.state.exists())
+
+    def test_24_the_real_command_discards_stderr_and_keeps_stdout_for_parsing_only(self):
+        # A command may print a secret on either stream: stderr never reaches the coordinator, and
+        # stdout is parsed for facts only (test 19 proves that it never reaches a journal line).
+        code, out = coordinator.command(["sh", "-c", "echo err-secret 1>&2; echo out-secret"])
+        self.assertEqual((code, out), (0, "out-secret\n"))
+        self.assertEqual(coordinator.command(["sh", "-c", "exit 3"]), (3, ""))
+        self.assertEqual(coordinator.command(["/nonexistent/binary"]), (127, ""))
 
 
 if __name__ == "__main__":

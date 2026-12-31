@@ -17,6 +17,12 @@ most one stage transition of the state document and is safe to repeat.
 - `release` — remove the hold file and clear a `blocked` document back to `idle` (this is the
   operator acknowledgement after a blocked transition; the attempt bound restarts at 1).
 
+The service runs `/opt/getzilla-factory/current/venv/bin/python` on
+`/opt/getzilla-factory/current/repository/scripts/gz_continue.py`. The stage `release` moves
+`current` to the new release, so every later step of the same transition runs the code of the
+new release with the document of the old one: the document is validated against its
+`schema_version` at every read, and a document of another version is refused, never rewritten.
+
 ## State document
 
 Written only by this tool through `getzilla_factory.continuation` (`decode`, `read_state`,
@@ -28,6 +34,13 @@ transition), `previous_issue` (issue of the selector before the transition, or n
 the transition started), `reason` (a fixed lowercase code). An absent document is `idle`; an
 invalid document holds the intake and the publication and the coordinator refuses to overwrite
 it (`blocked`, reason `continuation_invalid`).
+
+Two kinds of hold read the same document (`continuation.hold`): the **intake** is held by every
+stage other than `idle`; the **publication** (the publish selector, the export and the
+publisher) is held by every stage outside `idle`, `qualify` and `quiesce`. A result that is
+ready therefore still leaves the stand while the base is qualified or the stand waits for its
+work, and nothing leaves it from `intake_off` on. `attempt` counts the tries a tip consumed:
+one per transition attempt and one per rerun of its push run that the coordinator asked for.
 
 Two transitions share the stages:
 
@@ -51,11 +64,27 @@ GF_CONSTRAINTS=<constraints> GF_TOOL_DIR=<toolkit>/factory/runtime bash
   (`/etc/systemd/system/getzilla-packet.conf`) and the next open `factory` issue without a task.
   Hold file present: nothing. Tip differs from the installed release: `qualify` (attempt 1, or
   attempt + 1 when a blocked document exists for the same tip; past 3 attempts the tip is
-  refused with `attempts_exhausted` until the operator runs `release`). Tip equal and a fresh
-  labelled issue exists: transition B.
+  refused with `attempts_exhausted` until the operator runs `release`). Tip equal and a next
+  issue exists: transition B. Tip equal, no next issue and an installed cycle unit (a timer or
+  a path unit of the five that `resume` enables; a unit that is not installed is not one) is
+  not enabled — read with `systemctl is-enabled`, which needs no privilege — the resume commands
+  run again with one intake (`units_restored`): a step that was killed after `resume` wrote
+  `idle` must not leave the stand without its timers.
+- The next issue is the lowest number among the open labelled issues that have no task in
+  `factory.tasks` **and that the intake itself would admit**: the REST list
+  `gh api repos/Dimkox/Getzilla/issues?labels=factory&state=open` is read with the projection
+  rule of the intake (`github_intake._project`: owner, open, not a pull request, a plan that
+  builds) and the packet checks of its plan (`packet_scope.checks`). An issue that does not
+  project (for example #831, #832 and #833 on the dev stand) is never bound. One API call per
+  step, as before.
 - `qualify` — the push run of the tip (`gh run list --event push`) must be `completed` with
-  conclusion `success`; otherwise wait (`ci_running`, `ci_failed`; three failed observations
-  block with `ci_failed`). The security evidence of the latest run attempt
+  conclusion `success`; while it runs the stage waits (`ci_running`). A completed run that did
+  not succeed is rerun by the coordinator (`gh run rerun RUN --failed`, one per attempt number,
+  so at most twice; the run is polled for sixty seconds after the command): the document gets
+  attempt = GitHub attempt + 1 and the stage waits (`ci_rerunning`). A rerun whose command
+  fails is recorded (`ci_rerun_failed`); a rerun that was asked for and did not start is refused
+  (`ci_rerun_refused`); a run that failed its third attempt blocks with `ci_failed`. The
+  security evidence of the latest run attempt
   (`gh run download RUN -n getzilla-security-expanded-evidence-RUN-ATTEMPT`, `manifest.json`)
   must have `source.head == tip`, `status == pass` and `checker.selected_ref == tip`. When the
   selected ref is stale: wait while the job of the rerun is pending (`security_rerunning`) or
@@ -66,24 +95,32 @@ GF_CONSTRAINTS=<constraints> GF_TOOL_DIR=<toolkit>/factory/runtime bash
   mid-qualification replaces the target (attempt 1, the older target is abandoned).
 - `quiesce` — active tasks wait (`tasks_active`): the inventory
   `SELECT state, count(*) FROM factory.tasks GROUP BY state` counts every state outside the
-  terminal set as active; the terminal set is `needs_human`, `dead`, `cancelled`, `superseded`
-  — the same closed set the packet admission uses in
-  `factory/src/getzilla_factory/store.py:2456`
-  (`state NOT IN ('needs_human','dead','cancelled','superseded')`), of the full `TaskStatus`
-  list in `factory/src/getzilla_factory/models.py:14`. Pending publications start the publisher
-  once (`systemctl --user start gz-publish.service`), then wait (`publication_pending`). Clean:
-  disable `getzilla-factory-publish-export.timer` (system), `gz-publish.timer` (user),
+  terminal set as active. The terminal set is every `TaskStatus` that is not active work:
+  `ready_for_human` (a result that waits for its human), `needs_human`, `dead`, `cancelled`,
+  `superseded`; `inbox`, `triaged`, `waiting_design_approval`, `queued`, `leased`, `analyzing`,
+  `implementing`, `verifying`, `reviewing` and `retry` are active, and a state outside the
+  terminal set is never assumed finished (a test pins the partition of `TaskStatus`). With no
+  active task, one export (`systemctl start getzilla-factory-publish-export.service`) and one
+  publication (`systemctl --user start gz-publish.service`) run, so a finished result reaches
+  its pull request before anything is stopped; the publication kind of the hold is open in this
+  stage. A failed publication run is repeated (`publish_failed`). Then the stand waits while the
+  Linux-only outbox has a folder that is not reviewed (`publication_pending`). Clean: disable
+  `getzilla-factory-publish-export.timer` (system), `gz-publish.timer` (user),
   `getzilla-factory-publish-export.path` and `getzilla-factory-intake.path` (system) and
   `gz-publish.path` (user; a missing path unit is tolerated, exit 5), stop
   `getzilla-factory-worker.service getzilla-factory.service getzilla-factory-intake.service
   getzilla-factory-intake-sync.service getzilla-factory-publish-select.service
-  getzilla-factory-publish-export.service` (system), `reset-failed` the intake and the user
-  publisher (errors ignored), then verify every unit reads inactive (`is-active`, exit 3).
-- `intake_off` — `sudo -n bash
+  getzilla-factory-publish-export.service` (system), `reset-failed` the worker and the server
+  (systemd 255 flushes `NRestarts` of a loaded unit only there: a stale count would refuse the
+  restart verification below and the early admission of the intake for a worker that runs), the
+  intake and the user publisher (errors ignored), then verify every unit reads inactive
+  (`is-active`, exit 3).
+- `intake_off` — `sudo -n nsenter -t 1 -n bash
   /opt/getzilla-factory/releases/<previous>/repository/factory/runtime/gf_deploy.sh intake-off
-  <previous>`. Exit 0: `release` (transition A) or `rebind` (transition B). This is the point
-  of no return; a failure blocks with `intake_off_failed` and the stand still runs the previous
-  release, so nothing is rolled back.
+  <previous>`: the installed script of the previous release, which needs no toolkit values.
+  Exit 0: `release` (transition A) or `rebind` (transition B). This is the point of no return;
+  a failure blocks with `intake_off_failed` and the stand still runs the previous release, so
+  nothing is rolled back.
 - `release` — toolkit of the tip in `~/.cache/gz-continue/toolkit-<sha>` (`git fetch`,
   `git cat-file -e <sha>^{commit}`, `git archive <sha> factory/runtime factory/uv.lock
   factory/pyproject.toml` to a temporary file and `tar -x -f` into the toolkit, the host
@@ -92,24 +129,31 @@ GF_CONSTRAINTS=<constraints> GF_TOOL_DIR=<toolkit>/factory/runtime bash
   requirements.txt` with the toolkit `factory` directory as the working directory), then the
   deployed stages `release <sha>`, `clone <sha>`, `units <sha>`.
 - `rebind` — the issue: the chosen one for transition B, otherwise the next open `factory`
-  issue without a task or the previous issue. A new issue gets the label cycle: read
-  `gh issue view N --json updatedAt` and the latest `labeled` event of
+  issue without a task that the intake would admit, or the previous issue. A new issue gets the
+  label cycle: read `gh issue view N --json updatedAt` and the latest `labeled` event of
   `gh api repos/Dimkox/Getzilla/issues/N/events?per_page=100`; while the event is older than
   the update time (at most 6 cycles) remove the `factory` label, wait 3 s, add it, wait 3 s
   (through the injected sleep). Then the deployed stages `packet-worker <tip>
   l5/linux-only-20261225 <issue>` and `intake <tip>` with the toolkit of the installed release.
 - `restart` — the deployed stage `restart` with the toolkit of the installed release; then
-  within 60 s the worker must be `active` with
-  `StatusText` exactly `Factory packet v2 <target> <invocation> l5/linux-only-20261225
-  issue=<issue>` (`systemctl show ... -p ActiveState -p StatusText -p NRestarts`,
-  `NRestarts=0`) and `curl --unix-socket /run/getzilla-factory/control.sock
-  http://localhost/health/ready` must answer `"status":"ready"`. Otherwise rollback.
+  within 60 s the worker must be `active` with `StatusText` exactly `Factory packet v2 <target>
+  <invocation> l5/linux-only-20261225 issue=<issue>` (systemctl show ... -p ActiveState -p
+  StatusText -p NRestarts, `NRestarts=0`) and `curl --unix-socket
+  /run/getzilla-factory/control.sock http://localhost/health/ready` must answer
+  `"status":"ready"`. Otherwise rollback.
 - `resume` — writes `idle` first (the intake and the publisher refuse while the document is
   active), then enables `getzilla-factory-publish-export.timer` (system), `gz-publish.timer`
   (user), the three path units (a missing unit is tolerated), and starts
   `getzilla-factory-intake.service` once (a non-zero exit is not a failure: the intake writes
   its own journal line). The journal line is the receipt and carries the `duration` since
   `since` and the bound `issue`.
+
+## Preconditions of the stand
+
+The Linux-only profile of `factory/README.md`: `gz-automerge.timer` and `gz-automerge.service`
+stay stopped and disabled (the stage `packet-worker` refuses a cutover while they are not), the
+intake timer is not enabled, and the operator holds the stand with the `hold` file, never by
+disabling units: `idle` enables a disabled cycle unit again.
 
 ## Rollback
 
@@ -120,8 +164,9 @@ previous issue is none), `intake`, `restart` (verified like the forward restart 
 is bound) and the `resume` commands. The document becomes `blocked` with the reason of the
 failure (`release_failed`, `rebind_failed`, `restart_failed`). When the rollback fails too, the
 document becomes `blocked` with `rollback_failed` and nothing else is started (fail-closed).
-`no_issue` at `rebind` rolls back the same way. The attempt bound gives every tip three tries;
-after that `idle` refuses the tip with `attempts_exhausted` until the operator runs `release`.
+`no_issue` at `rebind` rolls back the same way. The attempt bound gives every tip three tries,
+reruns of its push run included; after that `idle` refuses the tip with `attempts_exhausted`
+until the operator runs `release`.
 
 ## Journal and receipts
 
@@ -133,18 +178,21 @@ adds the `duration` of the whole transition and the bound `issue`. Nothing-to-do
 ## Reason codes
 
 `hold`, `up_to_date`, `base_unavailable`, `release_unavailable`, `base_moved`,
-`attempts_exhausted`, `tip_moved`, `ci_running`, `ci_failed`, `evidence_missing`,
-`evidence_stale`, `security_rerunning`, `pin_busy`, `security_failed`, `security_rerun_failed`,
-`qualified`, `tasks_active`, `publish_once`, `publish_failed`, `publication_pending`,
-`quiesce_failed`, `quiesced`, `intake_off`, `intake_off_failed`, `released`, `release_failed`,
-`rebound`, `rebind_failed`, `no_issue`, `restarted`, `restart_failed`, `resumed`,
-`resume_failed`, `rollback_failed`, `released_by_operator`, `continuation_invalid`,
-`step_failed`, `idle`.
+`attempts_exhausted`, `tip_moved`, `ci_running`, `ci_rerunning`, `ci_rerun_failed`,
+`ci_rerun_refused`, `ci_failed`, `evidence_missing`, `evidence_stale`, `security_rerunning`,
+`pin_busy`, `security_failed`, `security_rerun_failed`, `qualified`, `tasks_active`,
+`publish_once`, `publish_failed`, `publication_pending`, `quiesce_failed`, `quiesced`,
+`intake_off`, `intake_off_failed`, `released`, `release_failed`, `rebound`, `rebind_failed`,
+`no_issue`, `restarted`, `restart_failed`, `resumed`, `units_restored`, `resume_failed`,
+`rollback_failed`, `released_by_operator`, `continuation_invalid`, `step_failed`, `idle`.
 
 ## What the coordinator never does
 
 - It never interrupts an active task: the `quiesce` inventory waits while any task sits in a
   non-terminal state, and a state outside the terminal set is never assumed finished.
+- It never binds an issue that already has a task or that the intake would not admit, never
+  binds while the operator holds the stand, and never releases the hold itself: only `release`
+  clears a blocked document.
 - It never runs more than one stage transition per invocation and never repeats a failed stage
   inside one step; the timer provides the retry.
 - It never prints or logs a secret, a path with a secret, an external exception text or a
@@ -152,9 +200,8 @@ adds the `duration` of the whole transition and the bound `issue`. Nothing-to-do
   reason is always one of the fixed codes above.
 - It never writes the state document outside `getzilla_factory.continuation.write_state`, never
   edits the journal in place, and never deletes or overwrites an invalid document.
-- It never calls `gh` with side effects except the one documented rerun of the
-  `security-expanded` job and its pin variable, and never touches the GitHub API otherwise.
+- It never calls `gh` with side effects except the documented rerun of the push run, the one
+  documented rerun of the `security-expanded` job with its pin variable, and the label cycle of
+  the issue it binds; it never touches the GitHub API otherwise.
 - It never starts or stops a unit outside the documented `quiesce`, `resume`, rollback and
   stage commands, and it never changes `gf_deploy.sh` or calls an undocumented stage.
-- It never binds an issue that already has a task, never binds while the operator holds the
-  stand, and never releases the hold itself: only `release` clears a blocked document.

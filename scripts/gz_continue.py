@@ -626,10 +626,14 @@ def _next_issue(commands):
 
 
 def _cycle_units_disabled(commands):
-    """Installed cycle units that are not enabled; is-enabled answers 4 for a unit that is not installed."""
+    """Installed cycle units that are not enabled; is-enabled answers 4 for a unit that is not installed.
+
+    is-enabled reads unit files over the service manager: no privilege and no host namespace needed,
+    so the idle step of every 20 seconds leaves no line in the sudo log.
+    """
     disabled = []
     for manager, unit in CYCLE_UNITS:
-        code, _ = _run(commands, [*(SYSTEMCTL if manager == "system" else USERCTL), "is-enabled", unit])
+        code, _ = _run(commands, [*(("systemctl",) if manager == "system" else USERCTL), "is-enabled", unit])
         if code not in (0, 4):
             disabled.append(unit)
     return tuple(disabled)
