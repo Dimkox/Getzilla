@@ -8,6 +8,7 @@ import contextlib
 import io
 import json
 import re
+import shutil
 import sys
 import tempfile
 import unittest
@@ -862,6 +863,15 @@ class QuiesceTests(StepCase):
         # publisher again on the next step without a second export, and leaves when the pull request
         # is merged. Any other answer of a failed publisher is publish_failed.
         status = ["systemctl", "--user", "show", "gz-publish.service", "-p", "ExecMainStatus", "--value"]
+        stamp = ["systemctl", "--user", "show", "gz-publish.service", "-p", "ExecMainExitTimestampMonotonic",
+                 "--value"]
+
+        def ran(before="", after="999"):
+            # The exit of the publisher during this start: the stamps of the step before are replaced.
+            self.commands.rules = [rule for rule in self.commands.rules if rule[0] != tuple(stamp)]
+            self.commands.answer(stamp, stdout=before, once=True)
+            self.commands.answer(stamp, stdout=after)
+
         for code, answer, expected in ((1, "3\n", "previous_pr_open"), (1, "1\n", "publish_failed"),
                                        (1, "", "publish_failed"), (0, "", "publish_once")):
             with self.subTest(code=code, answer=answer):
@@ -870,6 +880,7 @@ class QuiesceTests(StepCase):
                 self.tasks("")
                 self.inactive_units()
                 (self.paths.outbox / "1331").mkdir(exist_ok=True)
+                ran()
                 self.commands.answer(PUBLISH_START, code=code)
                 self.commands.answer(status, stdout=answer)
                 result = self.step()
@@ -883,10 +894,26 @@ class QuiesceTests(StepCase):
         (self.paths.outbox / "1331").mkdir(exist_ok=True)
         self.commands.answer(PUBLISH_START, code=1, once=True)
         self.commands.answer(status, stdout="3\n")
+        for before, after in (("", "5"), ("5", "6")):
+            self.commands.answer(stamp, stdout=before, once=True)
+        ran("6", "9")
         result = self.step()
         self.assertEqual((result.stage, result.result, result.reason), ("quiesce", "wait", "previous_pr_open"))
         self.assertEqual(self.commands.count(EXPORT_START), 0)
         self.assertEqual(self.state()["reason"], "previous_pr_open")
+        # A start that did not run the publisher (the exit did not move) is a failure, not the wait.
+        ran("4", "4")
+        self.commands.answer(PUBLISH_START, code=1, once=True)
+        result = self.step()
+        self.assertEqual((result.stage, result.result, result.reason), ("quiesce", "wait", "publish_failed"))
+        self.active("quiesce", reason="previous_pr_open")
+        # The wait does not depend on a folder in the outbox: only the answer 0 of the publisher ends it.
+        shutil.rmtree(self.paths.outbox / "1331")
+        ran("9", "12")
+        self.commands.answer(PUBLISH_START, code=1, once=True)
+        result = self.step()
+        self.assertEqual((result.stage, result.result, result.reason), ("quiesce", "wait", "previous_pr_open"))
+        self.assertEqual(self.commands.count(EXPORT_START), 0)
         self.commands.answer(PUBLISH_START, code=0)
         result = self.step()
         self.assertEqual((result.stage, result.result, result.reason), ("quiesce", "ok", "publish_once"))

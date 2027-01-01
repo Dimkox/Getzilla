@@ -446,6 +446,24 @@ class PublicationTests(unittest.TestCase):
             publish.publish(self.outbox, self.state, self.remote, base_ref=branch, issue_number=964)
         api.assert_not_called()
 
+        # The files of the pull request come by pages: 100 on the first page, the rest on the second.
+        export.save(journal, dict(stage="reviewed", number=31, manifest=meta, base_ref=branch))
+        full = [dict(filename=f"m{i}.py", status="modified", patch=f"@@ -1 +1 @@\n-x\n+y{i}") for i in range(150)]
+        compare = dict(status="ahead", ahead_by=6, behind_by=0, files=full)
+        with answers(closed, compare, good_update, compare, compare, full[:100], full[100:], commit, compare) as api:
+            publish.publish(self.outbox, self.state, self.remote, base_ref=branch, issue_number=964)
+        self.assertEqual(api.call_count, 9)
+        self.assertIs(json.loads(journal.read_bytes())["retired"], True)
+
+        # The wait stops the publisher at once: a result after the previous mission is not published.
+        export.save(journal, dict(stage="reviewed", number=31, manifest=meta, base_ref=branch))
+        # A folder after the mission (an empty one: it must never be read).
+        (self.outbox / "ff99").mkdir()
+        with answers(opened, change), patch.object(publish, "deliver") as deliver:
+            with self.assertRaisesRegex(publish.PreviousPullRequestOpen, "previous pull request open"):
+                publish.publish(self.outbox, self.state, self.remote, base_ref=branch, issue_number=964)
+        deliver.assert_not_called()
+
         for name, replies in (
                 ("first parent is not the recorded head",
                  [closed, change, dict(sha=update, parents=[dict(sha=moved), dict(sha=recorded)]), change, change, files, commit, change]),
@@ -458,6 +476,9 @@ class PublicationTests(unittest.TestCase):
                 ("pull request change differs", [closed, change, good_update, change, change, other, commit]),
                 ("pull request change is a page", [closed, change, good_update, change, change, files * 300, commit]),
                 ("pull request change is not read", [closed, change, good_update, change, change, dict(files=files), commit]),
+                ("compare answer is not a dict", [closed, change, good_update, change, change, [], files, commit, change]),
+                ("files answer is not a list", [closed, change, good_update, change, change, change, dict(files=files), commit, change]),
+                ("files of the first page differ", [closed, change, good_update, change, change, other, files, commit, change]),
                 ("merge second parent is not the pull request head",
                  [closed, change, good_update, change, change, files, dict(commit, parents=[dict(sha=moved), dict(sha=recorded)]), change]),
                 ("merge has one parent", [closed, change, good_update, change, change, files, dict(commit, parents=[dict(sha=moved)]), change])):

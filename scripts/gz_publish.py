@@ -329,11 +329,19 @@ class Operator:
         moved = read(GITHUB + f"compare/{manifest['base']}...{parents[1]}")
         require(type(moved) is dict and moved.get("status") in ("ahead", "identical")
                 and moved.get("behind_by") == 0, "previous mission head changed")
-        expected = read(GITHUB + f"compare/{manifest['base']}...{recorded}").get("files")
-        actual = read(GITHUB + f"pulls/{number}/files")
-        # 300 files is one page: a longer answer is not read whole, so it proves nothing.
-        require(_change_of(expected) is not None and _change_of(actual) is not None
-                and _change_of(expected) == _change_of(actual), "previous mission head changed")
+        expected = read(GITHUB + f"compare/{manifest['base']}...{recorded}")
+        require(type(expected) is dict, "previous mission head changed")
+        # The files of the pull request come 100 on a page; three pages are the limit of the compare.
+        actual = []
+        for page in range(1, 4):
+            part = read(GITHUB + f"pulls/{number}/files?per_page=100&page={page}")
+            require(type(part) is list, "previous mission head changed")
+            actual.extend(part)
+            if len(part) < 100:
+                break
+        # 300 files or more are never read whole, so they prove nothing.
+        require(_change_of(expected.get("files")) is not None and _change_of(actual) is not None
+                and _change_of(expected.get("files")) == _change_of(actual), "previous mission head changed")
         return dict(head=head, updated_from=parents[1])
 
     def completed_pr(self, number, manifest):
@@ -731,7 +739,7 @@ def publish(outbox, state, remote, *, base_ref="main", issue_number=None):
     try:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         require(outbox.resolve() == outbox and outbox.stat().st_uid == WORKER_UID, "unexpected outbox")
-        refused = waiting = False
+        refused = False
         for folder in sorted(outbox.iterdir()):
             directory = os.open(folder, os.O_DIRECTORY | os.O_NOFOLLOW)
             try:
@@ -770,9 +778,9 @@ def publish(outbox, state, remote, *, base_ref="main", issue_number=None):
                         try:
                             reconciled = remote.completed_pr(entry["number"], meta)
                         except PreviousPullRequestOpen:
-                            # The previous pull request is not merged: nothing is written, the next tick asks again.
-                            waiting = True
-                            continue
+                            # The previous pull request is not merged: nothing is written and no result after it
+                            # is published (one open pull request per stand); the next tick asks again.
+                            raise
                         entry["retired"] = True
                         if reconciled:
                             # The head of the pull request moved by the base: the link of both heads stays in the journal.
@@ -818,8 +826,6 @@ def publish(outbox, state, remote, *, base_ref="main", issue_number=None):
                     refused = True
                     continue
                 deliver(repo, meta, journal, entry, remote, base_ref=base_ref)
-        if waiting:
-            raise PreviousPullRequestOpen("previous pull request open")
         require(not refused, "one or more issues refused")
     finally:
         os.close(lock)
