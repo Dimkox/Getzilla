@@ -2,6 +2,7 @@
 """Run one owner-labelled GitHub scan from the installed Factory release."""
 
 import json
+from types import SimpleNamespace
 import os
 import re
 import sys
@@ -215,12 +216,38 @@ def failed_packet_base():
         return row[1]
 
 
-def packet_row(db):
+def _LINUX_ONLY():
+    from getzilla_factory.github_intake_context import LINUX_ONLY_BRANCH
+    return LINUX_ONLY_BRANCH
+
+
+def failed_issue_base(number):
+    """The exact base of the newest generation of the selected issue, when its task stopped
+    in needs_human. A task in any other state is not retried by this path."""
+    ref = _LINUX_ONLY()
+    packet_scope.checked_issue(ref, number)
+    # The identity of a task of the profile carries its branch (packet_scope.source_id).
+    source = packet_scope.source_id(SimpleNamespace(repository="dimkox/getzilla", number=number), base_ref=ref)
+    with lab_transaction(consistent_read=True, connect_timeout=5, statement_timeout="5s") as cursor:
+        cursor.execute(
+            """SELECT t.state,i.exact_base_sha FROM factory.tasks t
+               JOIN factory.accepted_intents i ON i.intent_id=t.intent_id
+               WHERE current_database()='factory_lab' AND t.repository_id=%s
+                 AND t.source_type=%s AND t.source_id=%s
+               ORDER BY t.generation DESC LIMIT 1""",
+            (REPOSITORY, "github_issue_projection", source))
+        row = cursor.fetchone()
+        if not row or row[0] != "needs_human":
+            raise ValueError("task is not in needs_human")
+        return row[1]
+
+
+def packet_row(db, number=857):
     return db.execute("SELECT event_id,labeled_at,digest,context FROM issue_admission "
-                      "WHERE repository=? AND number=857", (REPOSITORY.lower(),)).fetchone()
+                      "WHERE repository=? AND number=?", (REPOSITORY.lower(), number)).fetchone()
 
 
-def backup_packet(path, original):
+def backup_packet(path, original, number=857):
     from contextlib import closing
     import tempfile
     from getzilla_factory.github_intake import _connect_admission_state, _open_admission_state
@@ -231,7 +258,7 @@ def backup_packet(path, original):
     with closing(_open_admission_state(path)) as reader, closing(_connect_admission_state(backup)) as copy:
         reader.backup(copy)
     with closing(_open_admission_state(backup)) as checked:
-        if checked.execute("PRAGMA quick_check").fetchall() != [("ok",)] or packet_row(checked) != original:
+        if checked.execute("PRAGMA quick_check").fetchall() != [("ok",)] or packet_row(checked, number) != original:
             raise ValueError("invalid backup")
     return backup
 
@@ -255,15 +282,44 @@ def retry_packet(path, check):
     return backup
 
 
-def operator_retry(action):
+def retry_issue(path, number, check):
+    """Release the admission of the selected issue so that it is admitted again on the current
+    release: a new task generation, a new run and a new fence. The ledger row is removed under
+    the scan lock after a verified backup, and only after the lab probe answered (``check``).
+    The task itself, its runs and the journals are not touched.
+    """
+    packet_scope.checked_issue(_LINUX_ONLY(), number)
+    with scan_lock(path) as db, db:
+        db.execute("BEGIN IMMEDIATE")
+        row = packet_row(db, number)
+        if not row or not row[3]:
+            raise ValueError("missing issue admission")
+        check()
+        backup = backup_packet(path, row, number)
+        if db.execute("DELETE FROM issue_admission WHERE repository=? AND number=?",
+                      (REPOSITORY.lower(), number)).rowcount != 1:
+            raise ValueError("unexpected admission count")
+    return backup
+
+
+def operator_retry(action, ref="main", number=None):
     import pwd
     import socket
     import struct
-    if (packet_scope.configured_base_ref() != "main" or os.geteuid() != 994
-            or pwd.getpwuid(994).pw_name != "getzilla-factory"):
+    if ((packet_scope.configured_base_ref() != "main"
+         and action not in ("--retry-issue", "--failed-issue-base"))
+            or os.geteuid() != 994 or pwd.getpwuid(994).pw_name != "getzilla-factory"):
         raise ValueError("unexpected retry account")
     if action == "--failed-packet-base":
         print(failed_packet_base())
+        return
+    if action not in ("--retry-packet", "--failed-packet-base"):
+        # The ledger and the probe are bound to the Linux-only profile, never to an argument.
+        if ref != _LINUX_ONLY():
+            raise ValueError("unexpected retry branch")
+        ref = _LINUX_ONLY()
+    if action == "--failed-issue-base":
+        print(failed_issue_base(number))
         return
 
     def check():
@@ -282,6 +338,9 @@ def operator_retry(action):
             return base
 
     # Commit is the last operation. Broken stdout must never report a failed deletion.
+    if action == "--retry-issue":
+        retry_issue(packet_scope.ledger_for(ref), number, check)
+        return
     retry_packet(Path("/var/lib/getzilla-factory-intake/admission.sqlite"), check)
 
 
@@ -478,6 +537,12 @@ def cli(args):
     if args in (["--retry-packet"], ["--failed-packet-base"]):
         try:
             operator_retry(args[0])
+            return 0
+        except Exception:
+            return 2
+    if len(args) == 3 and args[0] in ("--retry-issue", "--failed-issue-base"):
+        try:
+            operator_retry(args[0], args[1], int(args[2]))
             return 0
         except Exception:
             return 2

@@ -320,6 +320,42 @@ class IntakeTimerTests(unittest.TestCase):
             runner.retry_packet(self.ledger, lambda: "b" * 40)
         self.assertEqual(self.admissions(self.ledger), rows)
 
+    def test_retry_issue_releases_one_issue_once_after_the_proof_under_the_lock(self):
+        rows = self.seed_retry()
+
+        def verify():
+            with self.assertRaises(BlockingIOError), runner.scan_lock(self.ledger):
+                self.fail("unlocked during the proof")
+            return "b" * 40
+
+        with self.assertRaises(ValueError):
+            runner.retry_issue(self.ledger, 999, verify)
+        self.assertEqual(self.admissions(self.ledger), rows)
+        backup = runner.retry_issue(self.ledger, 858, verify)
+        self.assertEqual(self.admissions(backup), rows)
+        self.assertEqual(backup.stat().st_mode & 0o777, 0o600)
+        self.assertEqual(self.admissions(self.ledger), rows[:1])
+        with self.assertRaises(ValueError):
+            runner.retry_issue(self.ledger, 858, verify)
+        with patch.object(runner, "backup_packet", side_effect=OSError), self.assertRaises(OSError):
+            runner.retry_issue(self.ledger, 857, verify)
+        self.assertEqual(self.admissions(self.ledger), rows[:1])
+
+    def test_retry_issue_rolls_back_if_delete_fails(self):
+        rows = self.seed_retry()
+        scan = runner.scan_lock
+
+        @contextmanager
+        def refuse(path):
+            with scan(path) as db:
+                db.execute("""CREATE TEMP TRIGGER fail AFTER DELETE ON issue_admission
+                              BEGIN SELECT RAISE(FAIL, 'rollback required'); END""")
+                yield db
+
+        with patch.object(runner, "scan_lock", refuse), self.assertRaises(sqlite3.IntegrityError):
+            runner.retry_issue(self.ledger, 858, lambda: "b" * 40)
+        self.assertEqual(self.admissions(self.ledger), rows)
+
     def test_prepare_ledger_refuses_a_damaged_ledger_and_keeps_the_legacy_ledger(self):
         from getzilla_factory import github_intake
         from getzilla_factory.github_intake import initialize_admission_state
@@ -520,6 +556,124 @@ class IntakeTimerTests(unittest.TestCase):
                 self.assertTrue(any(x.startswith("--property=UnsetEnvironment=") for x in argv))
                 self.assertEqual(argv[-1], "--failed-packet-base")
                 self.assertTrue(query.call_args.kwargs["check"])
+
+    def test_issue_retry_reads_the_selector_and_needs_a_newer_release(self):
+        from factory.runtime import intake_units
+
+        release = self.root / ("a" * 40)
+        with (patch.object(os, "geteuid", return_value=0),
+              patch.object(intake_units.pwd, "getpwnam", return_value=Mock(pw_uid=994)),
+              patch.object(intake_units, "_selector", return_value=("main", None)) as selector,
+              patch.object(intake_units.subprocess, "Popen") as start,
+              patch.object(intake_units.subprocess, "run") as query):
+
+            def launch(argv, *, stdin, **kwargs):
+                self.assertEqual(argv[-3:], ["--retry-issue", intake_units.LINUX_BASE_REF, "858"])
+                query.assert_not_called()
+                self.channel = self.enterContext(stdin.dup())
+                self.channel.settimeout(1)
+                self.channel.sendall(b"locked")
+                return start.return_value
+
+            start.side_effect = launch
+            start.return_value.__enter__.return_value.wait.return_value = 0
+            with self.assertRaises(ValueError):
+                intake_units.retry_issue(release)
+            start.assert_not_called()
+            selector.return_value = (intake_units.LINUX_BASE_REF, None)
+            with self.assertRaises(ValueError):
+                intake_units.retry_issue(release)
+            start.assert_not_called()
+            selector.return_value = (intake_units.LINUX_BASE_REF, 858)
+            for output, accepted in ((b"b" * 40 + b"\n", True), (release.name.encode() + b"\n", False),
+                                     (b"", False), (b"prefix" + b"b" * 40 + b"\n", False)):
+                query.reset_mock()
+                query.return_value.stdout = output
+                if accepted:
+                    intake_units.retry_issue(release)
+                    self.assertEqual(self.channel.recv(41), output[:-1])
+                else:
+                    with self.assertRaises(ValueError):
+                        intake_units.retry_issue(release)
+                argv, = query.call_args.args
+                self.assertEqual(argv[-3:], ["--failed-issue-base", intake_units.LINUX_BASE_REF, "858"])
+                self.assertIn("--uid=getzilla-factory", argv)
+                self.assertIn("--property=EnvironmentFile=/etc/getzilla-factory/factory.env", argv)
+
+    def test_the_selector_is_one_read_of_branch_and_issue(self):
+        from factory.runtime import intake_units
+
+        units = self.root / "etc-systemd"
+        units.mkdir(mode=0o700)
+        self.assertEqual(intake_units._selector(units), ("main", None))
+        self.assertEqual(intake_units.selected_ref(units), "main")
+        conf = units / "getzilla-packet.conf"
+        good = (b"FACTORY_WORKER_PROFILE_FILE=/etc/getzilla-factory/worker-profile-packet-v2.json\n"
+                b"FACTORY_WORKER_REPOSITORY=Dimkox/Getzilla\nFACTORY_PACKET_BASE=" + b"a" * 40 + b"\n"
+                b"FACTORY_PACKET_BASE_REF=l5/linux-only-20261225\nFACTORY_LINUX_ONLY_ISSUE=1337\n")
+        for data, expected in ((good, 1337), (good.replace(b"=1337", b"=0"), ValueError),
+                               (good.replace(b"=1337", b"=x"), ValueError),
+                               (good.replace(b"l5/linux-only-20261225", b"main"), ValueError)):
+            with self.subTest(data=data[-40:]):
+                conf.write_bytes(data)
+                conf.chmod(0o644)
+                if expected is ValueError:
+                    with self.assertRaises(ValueError):
+                        intake_units._selector(units)
+                else:
+                    self.assertEqual(intake_units._selector(units), (intake_units.LINUX_BASE_REF, expected))
+                    self.assertEqual(intake_units.selected_ref(units), intake_units.LINUX_BASE_REF)
+                conf.write_bytes(b"FACTORY_PACKET_BASE_REF=main\n")
+                conf.chmod(0o644)
+                self.assertEqual(intake_units._selector(units), ("main", None))
+                self.assertEqual(intake_units.selected_ref(units), "main")
+        conf.unlink()
+
+    def test_failed_issue_base_requires_the_issue_in_needs_human(self):
+        with closing(sqlite3.connect(":memory:")) as db:
+            db.execute("ATTACH ':memory:' AS factory")
+            db.create_function("current_database", 0, lambda: "factory_lab")
+            db.execute("CREATE TABLE factory.tasks(repository_id,source_type,source_id,generation,state,intent_id)")
+            db.execute("CREATE TABLE factory.accepted_intents(intent_id,exact_base_sha,source_digest)")
+            db.execute("INSERT INTO factory.accepted_intents VALUES(1,?,?)", ("b" * 40, "digest"))
+
+            @contextmanager
+            def lab(**options):
+                self.assertTrue(options["consistent_read"])
+                cursor = Mock()
+
+                def execute(sql, args):
+                    self.assertTrue(sql.lstrip().startswith("SELECT"))
+                    cursor.fetchone.return_value = db.execute(sql.replace("%s", "?"), args).fetchone()
+                cursor.execute.side_effect = execute
+                yield cursor
+
+            with patch.object(runner, "lab_transaction", lab):
+                with self.assertRaises(ValueError):
+                    runner.failed_issue_base(858)
+                # A task of the main profile with the same number is not the task of the issue.
+                db.execute("INSERT INTO factory.tasks VALUES(?,?,?,?,?,1)", (
+                    "Dimkox/Getzilla", "github_issue_projection", "dimkox/getzilla/issues/858", 9, "needs_human"))
+                with self.assertRaises(ValueError):
+                    runner.failed_issue_base(858)
+                db.execute("UPDATE factory.tasks SET source_id='dimkox/getzilla/issues/999'")
+                for generation, state in enumerate(("needs_human", "dead", "queued")):
+                    db.execute("INSERT INTO factory.tasks VALUES(?,?,?,?,?,1)", (
+                        "Dimkox/Getzilla", "github_issue_projection",
+                        "dimkox/getzilla/refs/heads/l5/linux-only-20261225/issues/858", generation, state))
+                    with self.subTest(state=state):
+                        if state != "needs_human":
+                            with self.assertRaises(ValueError):
+                                runner.failed_issue_base(858)
+                        else:
+                            self.assertEqual(runner.failed_issue_base(858), "b" * 40)
+                for number in (None, 0, "858"):
+                    with self.subTest(number=number), self.assertRaises(ValueError):
+                        runner.failed_issue_base(number)
+                db.execute("UPDATE factory.tasks SET source_id=? WHERE source_id LIKE '%/refs/heads/%'",
+                           ("dimkox/getzilla/issues/858",))
+                with self.assertRaises(ValueError):
+                    runner.failed_issue_base(858)
 
     def test_retry_cli_requires_service_account_and_root_supervisor(self):
         import pwd

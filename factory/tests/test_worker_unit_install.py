@@ -96,6 +96,18 @@ class WorkerUnitInstallTests(unittest.TestCase):
         self.assertNotEqual(release().returncode, 0)
         self.assertEqual(current.resolve(), previous)
 
+    def test_issue_retry_uses_the_installed_release_only(self):
+        release = self.root / "releases" / self.sha
+        installer = release / "repository/factory/runtime/intake_units.py"
+        installer.write_text("import sys\nassert sys.argv[1:] == ['retry-issue']\n", encoding="utf-8")
+        (self.root / "current").symlink_to(release)
+        command = ["bash", str(self.script), "retry-issue", self.sha]
+        stamp = release / "RELEASE_SHA"
+        stamp.write_text("b" * 40, encoding="utf-8")
+        self.assertNotEqual(subprocess.run(command, cwd=self.root, timeout=5).returncode, 0)
+        stamp.write_text(self.sha, encoding="utf-8")
+        self.assertEqual(subprocess.run(command, cwd=self.root, timeout=5).returncode, 0)
+
     def test_retry_uses_the_installed_release_only(self):
         release = self.root / "releases" / self.sha
         installer = release / "repository/factory/runtime/intake_units.py"
