@@ -2602,3 +2602,4 @@
 2026-12-31T20:15Z ci 1 Actions answers again since 20:12 UTC (CodeQL dynamic run of 8dc59501 success, pull request run in progress); base tip 4ce93bdb push run 53026725621 cannot be rerun; PR#1340 run started again by close+reopen (same SHA 7143b225); the stand leaves blocked by the operator command release after a new base tip is qualified
 2027-01-01T14:50Z merge 0 PR#1341 8dc59501 -> 91ae216c3bec13221817a956a01d36acd2098911 (codex clean, internal 2x PASS, required CI green; Entire Gates fail = external, not required); pin = merge commit; base run 53154194408
 2027-01-01T15:20Z ci 0 base run 53154194408 of 91ae216c green (push + getzilla); coordinator release waits for the merge of PR#1340
+2027-01-01T15:37Z merge 0 PR#1340 a9453950 -> eeda46d37c7898e5dd5f9ec67fa3ebbdb934edf9 (Factory #1336; CI green on a9453950; pin = merge commit); next: base run green -> coordinator release
