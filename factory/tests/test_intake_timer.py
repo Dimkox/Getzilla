@@ -563,8 +563,7 @@ class IntakeTimerTests(unittest.TestCase):
         release = self.root / ("a" * 40)
         with (patch.object(os, "geteuid", return_value=0),
               patch.object(intake_units.pwd, "getpwnam", return_value=Mock(pw_uid=994)),
-              patch.object(intake_units, "selected_ref", return_value="main") as selected,
-              patch.object(intake_units, "selected_issue", return_value=858) as issue,
+              patch.object(intake_units, "_selector", return_value=("main", None)) as selector,
               patch.object(intake_units.subprocess, "Popen") as start,
               patch.object(intake_units.subprocess, "run") as query):
 
@@ -581,13 +580,11 @@ class IntakeTimerTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 intake_units.retry_issue(release)
             start.assert_not_called()
-            issue.assert_not_called()
-            selected.return_value = intake_units.LINUX_BASE_REF
-            issue.return_value = None
+            selector.return_value = (intake_units.LINUX_BASE_REF, None)
             with self.assertRaises(ValueError):
                 intake_units.retry_issue(release)
             start.assert_not_called()
-            issue.return_value = 858
+            selector.return_value = (intake_units.LINUX_BASE_REF, 858)
             for output, accepted in ((b"b" * 40 + b"\n", True), (release.name.encode() + b"\n", False),
                                      (b"", False), (b"prefix" + b"b" * 40 + b"\n", False)):
                 query.reset_mock()
@@ -603,28 +600,33 @@ class IntakeTimerTests(unittest.TestCase):
                 self.assertIn("--uid=getzilla-factory", argv)
                 self.assertIn("--property=EnvironmentFile=/etc/getzilla-factory/factory.env", argv)
 
-    def test_selected_issue_is_read_only_from_the_linux_selector(self):
+    def test_the_selector_is_one_read_of_branch_and_issue(self):
         from factory.runtime import intake_units
 
         units = self.root / "etc-systemd"
         units.mkdir(mode=0o700)
-        self.assertIsNone(intake_units.selected_issue(units))
+        self.assertEqual(intake_units._selector(units), ("main", None))
+        self.assertEqual(intake_units.selected_ref(units), "main")
         conf = units / "getzilla-packet.conf"
         good = (b"FACTORY_WORKER_PROFILE_FILE=/etc/getzilla-factory/worker-profile-packet-v2.json\n"
                 b"FACTORY_WORKER_REPOSITORY=Dimkox/Getzilla\nFACTORY_PACKET_BASE=" + b"a" * 40 + b"\n"
                 b"FACTORY_PACKET_BASE_REF=l5/linux-only-20261225\nFACTORY_LINUX_ONLY_ISSUE=1337\n")
         for data, expected in ((good, 1337), (good.replace(b"=1337", b"=0"), ValueError),
                                (good.replace(b"=1337", b"=x"), ValueError),
-                               (good.replace(b"l5/linux-only-20261225", b"main"), ValueError),
-                               (b"FACTORY_PACKET_BASE_REF=main\n", ValueError)):
+                               (good.replace(b"l5/linux-only-20261225", b"main"), ValueError)):
             with self.subTest(data=data[-40:]):
                 conf.write_bytes(data)
                 conf.chmod(0o644)
                 if expected is ValueError:
                     with self.assertRaises(ValueError):
-                        intake_units.selected_issue(units)
+                        intake_units._selector(units)
                 else:
-                    self.assertEqual(intake_units.selected_issue(units), expected)
+                    self.assertEqual(intake_units._selector(units), (intake_units.LINUX_BASE_REF, expected))
+                    self.assertEqual(intake_units.selected_ref(units), intake_units.LINUX_BASE_REF)
+                conf.write_bytes(b"FACTORY_PACKET_BASE_REF=main\n")
+                conf.chmod(0o644)
+                self.assertEqual(intake_units._selector(units), ("main", None))
+                self.assertEqual(intake_units.selected_ref(units), "main")
         conf.unlink()
 
     def test_failed_issue_base_requires_the_issue_in_needs_human(self):

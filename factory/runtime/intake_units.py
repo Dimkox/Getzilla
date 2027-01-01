@@ -20,8 +20,12 @@ def _directory(path):
 LINUX_BASE_REF = "l5/linux-only-20261225"
 
 
-def selected_ref(units):
-    """The root-owned, nonsecret packet selector is the only host branch authority."""
+def _selector(units):
+    """The root-owned, nonsecret packet selector is the only host branch authority.
+
+    The branch and, for the Linux-only profile, the selected issue come from one validated
+    read: ownership, mode, one link, an unchanged change time, the whole file.
+    """
     _directory(units)
     dropins = tuple(units / (name + ".d/99-packet-worker.conf") for name in
                     ("getzilla-factory.service", "getzilla-factory-worker.service"))
@@ -30,7 +34,7 @@ def selected_ref(units):
     except FileNotFoundError:
         if any(os.path.lexists(path) for path in dropins):
             raise ValueError("packet selector missing") from None
-        return "main"
+        return "main", None
     with os.fdopen(fd, "rb") as stream:
         info = os.fstat(stream.fileno())
         if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.geteuid()
@@ -43,35 +47,24 @@ def selected_ref(units):
     if data == b"FACTORY_PACKET_BASE_REF=main\n":
         if any(os.path.lexists(path) for path in dropins):
             raise ValueError("packet selector inconsistent")
-        return "main"
+        return "main", None
     if (re.fullmatch(prefix + rb"(?:FACTORY_WORKER_REPOSITORY=Dimkox/Getzilla\nFACTORY_PACKET_BASE=[0-9a-f]{40}\n)?", data)
             or re.fullmatch(rb"FACTORY_WORKER_PROFILE_FILE=/etc/getzilla-factory/worker-profile-packet-v2\.json\n"
                             rb"FACTORY_WORKER_REPOSITORY=Dimkox/Getzilla\nFACTORY_PACKET_BASE=[0-9a-f]{40}\n"
                             rb"FACTORY_PACKET_BASE_REF=main\n", data)):
-        return "main"
+        return "main", None
     linux = re.fullmatch(rb"FACTORY_WORKER_PROFILE_FILE=/etc/getzilla-factory/worker-profile-packet-v2\.json\n"
                          rb"FACTORY_WORKER_REPOSITORY=Dimkox/Getzilla\nFACTORY_PACKET_BASE=[0-9a-f]{40}\n"
                          rb"FACTORY_PACKET_BASE_REF=l5/linux-only-20261225\n"
                          rb"FACTORY_LINUX_ONLY_ISSUE=([1-9][0-9]{0,18})\n", data)
     if linux is not None and int(linux[1]) <= 2**63 - 1:
-        return LINUX_BASE_REF
+        return LINUX_BASE_REF, int(linux[1])
     raise ValueError("unknown packet selector")
 
 
-def selected_issue(units):
-    """The issue the root-owned selector names for the Linux-only profile (None on main)."""
-    _directory(units)
-    try:
-        fd = os.open(units / "getzilla-packet.conf", os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
-    except FileNotFoundError:
-        return None
-    with os.fdopen(fd, "rb") as stream:
-        data = stream.read(321)
-    linux = re.fullmatch(rb".*FACTORY_PACKET_BASE_REF=l5/linux-only-20261225\n"
-                         rb"FACTORY_LINUX_ONLY_ISSUE=([1-9][0-9]{0,18})\n", data, re.DOTALL)
-    if linux is None or int(linux[1]) > 2**63 - 1:
-        raise ValueError("no selected issue")
-    return int(linux[1])
+def selected_ref(units):
+    """The branch of the validated selector."""
+    return _selector(units)[0]
 
 
 def _targets(units, sync_uid):
@@ -345,19 +338,21 @@ def _retry(release, worker_args, probe_args, *, needs_new_release=True):
 
 
 def retry_packet(release):
+    if os.geteuid() != 0 or pwd.getpwnam("getzilla-factory").pw_uid != 994:
+        raise ValueError("unexpected retry account")
     if selected_ref(Path("/etc/systemd/system")) != "main":
-        raise ValueError("unexpected retry account or branch")
+        raise ValueError("unexpected retry branch")
     _retry(release, ["--retry-packet"], ["--failed-packet-base"])
 
 
 def retry_issue(release):
     """The Linux-only profile: the selected issue is admitted again after its task stopped."""
-    units = Path("/etc/systemd/system")
-    if selected_ref(units) != LINUX_BASE_REF:
+    if os.geteuid() != 0 or pwd.getpwnam("getzilla-factory").pw_uid != 994:
+        raise ValueError("unexpected retry account")
+    # One validated read of the selector: the branch and the issue cannot disagree.
+    ref, number = _selector(Path("/etc/systemd/system"))
+    if ref != LINUX_BASE_REF or number is None:
         raise ValueError("no selected issue on this branch")
-    number = selected_issue(units)
-    if number is None:
-        raise ValueError("no selected issue")
     scope = [LINUX_BASE_REF, str(number)]
     _retry(release, ["--retry-issue", *scope], ["--failed-issue-base", *scope])
 

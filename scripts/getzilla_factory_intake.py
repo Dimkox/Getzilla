@@ -309,8 +309,13 @@ def operator_retry(action, ref="main", number=None):
     if action == "--failed-packet-base":
         print(failed_packet_base())
         return
+    if action not in ("--retry-packet", "--failed-packet-base"):
+        # The ledger and the probe are bound to the Linux-only profile, never to an argument.
+        if ref != _LINUX_ONLY():
+            raise ValueError("unexpected retry branch")
+        ref = _LINUX_ONLY()
     if action == "--failed-issue-base":
-        print(failed_issue_base(packet_scope.checked_issue(ref, number)))
+        print(failed_issue_base(number))
         return
 
     def check():
@@ -330,7 +335,6 @@ def operator_retry(action, ref="main", number=None):
 
     # Commit is the last operation. Broken stdout must never report a failed deletion.
     if action == "--retry-issue":
-        packet_scope.checked_issue(ref, number)
         retry_issue(packet_scope.ledger_for(ref), number, check)
         return
     retry_packet(Path("/var/lib/getzilla-factory-intake/admission.sqlite"), check)
@@ -529,18 +533,6 @@ def cli(args):
     if args in (["--retry-packet"], ["--failed-packet-base"]):
         try:
             operator_retry(args[0])
-            return 0
-        except Exception:
-            return 2
-    if len(args) == 3 and args[0] in ("--retry-issue", "--failed-issue-base"):
-        try:
-            operator_retry(args[0], args[1], int(args[2]))
-            return 0
-        except Exception:
-            return 2
-    if len(args) == 3 and args[0] in ("--retry-issue", "--failed-issue-base"):
-        try:
-            operator_retry(args[0], args[1], int(args[2]))
             return 0
         except Exception:
             return 2
