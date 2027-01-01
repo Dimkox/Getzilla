@@ -248,6 +248,16 @@ class Probe:
         assert isinstance(checks, dict)
         checks[name] = value
 
+    def _check_handshake(self, ready_row: dict | None) -> None:
+        """Under Type=notify systemd reports "active" only after READY=1: a ready API in a unit that
+        is still "activating" means the server never reported itself."""
+        contract = self.evidence["unit_contract"]
+        assert isinstance(contract, dict)
+        if contract.get("Type") == "notify":
+            self._check("unit_is_active_when_the_api_is_ready",
+                        ready_row is not None and ready_row["ActiveState"] == "active"
+                        and ready_row["SubState"] == "running")
+
     # --- scenarios -------------------------------------------------------------------------------
     def delayed_database(self) -> None:
         container, owner_url = self._database()
@@ -298,6 +308,7 @@ class Probe:
                         latency is not None and latency <= _READY_LIMIT_SECONDS)
             self._check("typed_status_during_wait",
                         any(text.strip() for text in self.evidence["status_text_before_database_ready"]))
+            self._check_handshake(ready_row)
         self._finish()
 
     def schema_mismatch(self) -> None:
@@ -340,6 +351,8 @@ class Probe:
         if ready_row is not None:
             self.evidence["api_ready_seconds"] = ready_row["t"]
             self._check("api_ready_within_60_seconds", ready_row["t"] <= _READY_LIMIT_SECONDS)
+        if self.arguments.require_handshake:
+            self._check_handshake(ready_row)
         self._finish()
 
     def database_vanishes(self) -> None:
