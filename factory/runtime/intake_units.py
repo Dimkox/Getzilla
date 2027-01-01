@@ -58,6 +58,22 @@ def selected_ref(units):
     raise ValueError("unknown packet selector")
 
 
+def selected_issue(units):
+    """The issue the root-owned selector names for the Linux-only profile (None on main)."""
+    _directory(units)
+    try:
+        fd = os.open(units / "getzilla-packet.conf", os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    except FileNotFoundError:
+        return None
+    with os.fdopen(fd, "rb") as stream:
+        data = stream.read(321)
+    linux = re.fullmatch(rb".*FACTORY_PACKET_BASE_REF=l5/linux-only-20261225\n"
+                         rb"FACTORY_LINUX_ONLY_ISSUE=([1-9][0-9]{0,18})\n", data, re.DOTALL)
+    if linux is None or int(linux[1]) > 2**63 - 1:
+        raise ValueError("no selected issue")
+    return int(linux[1])
+
+
 def _targets(units, sync_uid):
     _directory(units)
     pending = {}
@@ -283,11 +299,16 @@ def checked_sync_uid():
     return account.pw_uid
 
 
-def retry_packet(release):
-    """Keep both the ledger and the service environment out of the root process."""
-    if (os.geteuid() != 0 or pwd.getpwnam("getzilla-factory").pw_uid != 994
-            or selected_ref(Path("/etc/systemd/system")) != "main"):
-        raise ValueError("unexpected retry account or branch")
+def _retry(release, worker_args, probe_args, *, needs_new_release=True):
+    """Keep both the ledger and the service environment out of the root process.
+
+    The service account runs the script without the service environment and holds the scan
+    lock; only the read-only lab probe gets the environment. The probe answers 40 hex digits
+    (the exact base of the failed generation); the retry is allowed only when a newer release
+    is installed than that base.
+    """
+    if os.geteuid() != 0 or pwd.getpwnam("getzilla-factory").pw_uid != 994:
+        raise ValueError("unexpected retry account")
     command = [str(release / "venv/bin/python"), "-IB",
                str(release / "repository/scripts/getzilla_factory_intake.py")]
     service = Path(__file__).with_name("getzilla-factory-intake.service.in")
@@ -295,7 +316,7 @@ def retry_packet(release):
                  if line.startswith("UnsetEnvironment="))
     parent, child = socket.socketpair(socket.AF_UNIX, socket.SOCK_SEQPACKET)
     with parent, child, subprocess.Popen(
-        ["/usr/sbin/runuser", "-u", "getzilla-factory", "--", *command, "--retry-packet"],
+        ["/usr/sbin/runuser", "-u", "getzilla-factory", "--", *command, *worker_args],
         stdin=child, stderr=subprocess.DEVNULL,
     ) as worker:
         child.close()
@@ -310,15 +331,35 @@ def retry_packet(release):
                 "--property=" + unset,
                 "--property=NoNewPrivileges=yes", "--property=ProtectHome=true",
                 "--property=ProtectSystem=strict", "--property=RuntimeMaxSec=15s",
-                *command, "--failed-packet-base",
+                *command, *probe_args,
             ], check=True, timeout=20, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
-            if not re.fullmatch(rb"[0-9a-f]{40}\n", result.stdout) or result.stdout[:-1] == release.name.encode():
+            if not re.fullmatch(rb"[0-9a-f]{40}\n", result.stdout):
+                raise ValueError("probe refused")
+            if needs_new_release and result.stdout[:-1] == release.name.encode():
                 raise ValueError("new release required")
             parent.sendall(result.stdout[:-1])
         finally:
             parent.close()
         if worker.wait(timeout=15):
             raise ValueError("retry refused")
+
+
+def retry_packet(release):
+    if selected_ref(Path("/etc/systemd/system")) != "main":
+        raise ValueError("unexpected retry account or branch")
+    _retry(release, ["--retry-packet"], ["--failed-packet-base"])
+
+
+def retry_issue(release):
+    """The Linux-only profile: the selected issue is admitted again after its task stopped."""
+    units = Path("/etc/systemd/system")
+    if selected_ref(units) != LINUX_BASE_REF:
+        raise ValueError("no selected issue on this branch")
+    number = selected_issue(units)
+    if number is None:
+        raise ValueError("no selected issue")
+    scope = [LINUX_BASE_REF, str(number)]
+    _retry(release, ["--retry-issue", *scope], ["--failed-issue-base", *scope])
 
 
 if __name__ == "__main__":
@@ -330,6 +371,11 @@ if __name__ == "__main__":
             retry_packet(Path(__file__).resolve().parents[3])
         except Exception:
             raise SystemExit("packet retry unavailable") from None
+    elif action == "retry-issue":
+        try:
+            retry_issue(Path(__file__).resolve().parents[3])
+        except Exception:
+            raise SystemExit("issue retry unavailable") from None
     elif action == "provision-linux-ledger":
         provision_linux_state(units, state)
     elif action in ("provision-linux", "check-linux"):

@@ -12,6 +12,8 @@
 #   intake SHA | intake-off SHA   install disabled intake units or remove them after stopping
 #   intake-linux-ledger SHA        provision the separate Linux-only intake ledger once, before installing intake
 #   retry-packet SHA   back up the intake ledger and release the failed #857 pin
+#   retry-issue SHA    back up the Linux-only ledger and release the selected issue whose
+#                      newest task stopped in needs_human, for a new admission on this release
 #   units SHA          system units of the server and the worker from the templates of release SHA
 #   packet-worker SHA [main | l5/linux-only-20261225 ISSUE]
 #   packet-worker-off SHA [main | l5/linux-only-20261225 ISSUE]
@@ -480,7 +482,7 @@ FACTORY_SEMANTIC_ADJUDICATOR_PASSWORD=$(cat "$etc/adjudicator.password")"
     systemctl daemon-reload
     ;;
 
-  intake|intake-off|intake-linux-ledger|retry-packet)
+  intake|intake-off|intake-linux-ledger|retry-packet|retry-issue)
     sha=${2:?exact commit}
     [[ "$sha" =~ ^[0-9a-f]{40}$ ]]
     target=$release_root/releases/$sha
@@ -489,8 +491,8 @@ FACTORY_SEMANTIC_ADJUDICATOR_PASSWORD=$(cat "$etc/adjudicator.password")"
     [[ -f $installer ]]
     created_sync=no
     action=remove
-    if [[ $1 == retry-packet ]]; then
-      action=retry-packet
+    if [[ $1 == retry-packet || $1 == retry-issue ]]; then
+      action=$1
     elif [[ $1 == intake-linux-ledger ]]; then
       action=provision-linux-ledger
     elif [[ $1 == intake ]]; then
