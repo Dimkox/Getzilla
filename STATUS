@@ -2606,3 +2606,5 @@
 2027-01-01T16:27Z blocked 0 GZDEV-427 ai-multi-search #1: no registry of projects, Factory bound to Dimkox/Getzilla by constants and grant; machine BLOCKED in GZDEV-427 14247; defect issue #1343; P0 GZDEV-425/426 first
 2027-01-01T16:30Z push 0 PR#1344 52dbd5bef974f8f5c64262312fc076b9fe046c3f fix/publish-reconcile-head (publisher: WAIT_PREVIOUS_PR exit 3, reconcile of a moved head by evidence; 218 tests OK, RED on base, fitness pass, gate pass; pin = head)
 2027-01-01T16:30Z review 0 PR#1344 52dbd5bef974f8f5c64262312fc076b9fe046c3f
+2027-01-01T17:43Z push 0 PR#1344 c7b95826f65aa831975e320bd6ffd2e3658d4e11 (round two fixes of the internal review: closed without merge is the refusal, no-patch files and renames refuse, parents checked, wait is not a ValueError; 218 tests OK, fitness pass, gate pass; pin = head)
+2027-01-01T17:43Z review 0 PR#1344 c7b95826f65aa831975e320bd6ffd2e3658d4e11
