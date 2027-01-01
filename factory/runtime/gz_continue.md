@@ -9,6 +9,26 @@ wait inside one step is longer than thirty minutes (`WAIT_MAX`): then the step e
 record and the loop reads the store again, so a `release` or a `hold` of the operator is seen
 during a long wait.
 
+## The pull request of the previous mission
+
+The publisher serves one mission at a time: the reviewed pull request of the previous mission
+must be merged before the next result gets its pull request. While that pull request is open
+(in review, in CI, or updated with the base) the publisher exits with code 3 and writes nothing;
+the coordinator records the step as the wait `previous_pr_open` (WAIT_PREVIOUS_PR), asks the
+publisher again on the next step without a second export, and stays in the quiesce. Any other
+failed answer of the publisher is `publish_failed` as before.
+
+A head that moved after the publication is retired only by evidence, read from GitHub when the
+pull request is merged: same number, branch, base branch and title; the recorded head is an
+ancestor of the head of the pull request; the head is one merge commit whose first parent is the
+recorded head and whose other parent is on the line of the recorded base; the change of the pull
+request (its files and patches) is the change of the recorded head against the recorded base; the
+merge commit of the pull request has the head as its second parent and a first parent that
+contains the recorded base; the Entire link in the body, when present, is verified against the
+base the update brought in. The journal then keeps `retired` and `reconciled` (the new head and
+that base), so both heads stay linked to the mission. Anything else is the refusal
+`previous mission head changed`: the journal is never edited by hand, the operator decides.
+
 ## Commands of the operator tool
 
 - `run` — the service loop (one JSON line per step on stdout, nothing else).

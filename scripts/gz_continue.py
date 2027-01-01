@@ -447,6 +447,10 @@ def _decide_qualify(document, facts, now):
 def _decide_quiesce(document, facts, now):
     if facts.tasks is None or _active_task_count(facts.tasks) > 0:
         return _wait(document, "tasks_active")
+    if document["reason"] == "previous_pr_open":
+        # The pull request of the previous mission is open: the publisher alone is asked again (the
+        # journal makes it idempotent), the export is not run a second time. Only its answer 0 ends the wait.
+        return Transition("quiesce", "publish_once", dict(document, reason="publish_once"), "publish_once", "wait")
     if document["reason"] not in ("publish_once", "publication_pending", "quiesce_failed"):
         # Finished work leaves the stand before anything is stopped: one export, one publication.
         # A quiesce that failed and is tried again does not publish a second time.
@@ -1336,13 +1340,38 @@ def _step_qualify(document, commands, paths, now, clock, sleep, store):
                         result(transition.stage, transition.action, transition.result, transition.reason), now, **event)
 
 
+PUBLISH_STATUS = [*USERCTL, "show", "gz-publish.service", "-p", "ExecMainStatus", "--value"]
+PUBLISH_STAMP = [*USERCTL, "show", "gz-publish.service", "-p", "ExecMainExitTimestampMonotonic", "--value"]
+
+
+def _publish_result(commands):
+    """'ok', 'open' (exit 3: the pull request of the previous mission is not merged) or 'failed'.
+
+    Exit 3 counts only when this start ran the publisher: the time of its last exit moved. A start
+    that did not run the unit leaves the status of the run before, which proves nothing.
+    """
+    before = _run(commands, PUBLISH_STAMP)[1]
+    if _run(commands, PUBLISH_START)[0] == 0:
+        return "ok"
+    code, out = _run(commands, PUBLISH_STATUS)
+    after = _run(commands, PUBLISH_STAMP)[1]
+    return "open" if code == 0 and out.strip() == "3" and after.strip() not in ("", before.strip()) else "failed"
+
+
 def _step_quiesce(document, commands, paths, now, clock, sleep, store):
     facts = Facts(tasks=_task_inventory(commands), pending_publications=_pending_publications(paths))
     transition = decide(document, facts, now)
     if transition.action == "publish_once":
         # The export moves a finished result into the outbox, the publisher opens its pull request.
-        published = _run(commands, EXPORT_START)[0] == 0 and _run(commands, PUBLISH_START)[0] == 0
-        if published:
+        if document["reason"] != "previous_pr_open" and _run(commands, EXPORT_START)[0] != 0:
+            published = "failed"
+        else:
+            published = _publish_result(commands)
+        if published == "open":
+            # WAIT_PREVIOUS_PR: one open pull request per stand; the next step asks the publisher again.
+            return store.finish(document, dict(document, reason="previous_pr_open"),
+                                Result("quiesce", "publish_once", "wait", "previous_pr_open"), now)
+        if published == "ok":
             return store.finish(document, transition.document,
                                 Result("quiesce", "publish_once", "ok", "publish_once"), now)
         return store.finish(document, dict(document, reason="publish_failed"),
@@ -1485,7 +1514,7 @@ _CI_WAITS = ("ci_running", "ci_rerunning")
 # Seconds between two looks at the event a waiting step waits for: the smallest intervals that
 # leave the stand and the GitHub API calm between two confirmations of one event.
 POLL = {"idle": 15, "hold": 15, "ci": 20, "tasks": 10, "publication": 5, "evidence_missing": 15,
-        "transient": 20, "blocked": 60}
+        "transient": 20, "blocked": 60, "previous_pr_open": 60}
 # Calm looks at the idle facts (one every POLL["idle"]) before the idle step runs again by itself.
 IDLE_LOOKS = 60
 # The longest wait inside one step. After it the step ends without a record and the loop reads the
