@@ -2617,3 +2617,5 @@
 2027-01-01T18:28Z review 0 PR#1344 152e9494ddeac9fabe663ddafbc3166e3b290cba
 2027-01-01T18:35:34Z review_result INCONCLUSIVE PR#1344 152e9494ddeac9fabe663ddafbc3166e3b290cba
 2027-01-01T19:03Z release 0 claw 26a98848059d729e6313069574cc54ae655d8afb by hand (p0_deploy.sh: release, clone, units, bootstrap 37, packet-worker 1337, restart; stage intake refused: cycle units enabled - left to the coordinator; ready), p0_install.sh done; coordinator blocked stage_untrusted (document previous bf53667f != installed 26a98848, fail-closed) -> operator release
+2027-01-01T19:42Z push 0 PR#1345 84f760dc0924f515e264decee5ff4ee33e253a3c fix/packet-writer-semantic-retry (semantic retry of one packet: pure validation, one extra call at most, fixed hint, exact request budget; RED on base, 197 tests OK, fitness pass, gate pass; pin = head)
+2027-01-01T19:42Z review 0 PR#1345 84f760dc0924f515e264decee5ff4ee33e253a3c
