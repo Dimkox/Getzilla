@@ -248,11 +248,21 @@ class PublicationTests(unittest.TestCase):
                     publish.publish(self.outbox, self.state, self.remote, base_ref=branch, issue_number=964)
         self.remote.completed_pr.assert_not_called()
         export.save(journal, entry)
-        for changes in (dict(state="open", merged=False), dict(merged=False), dict(head=dict(pr["head"], sha="e"*40))):
+        # An open pull request of the previous mission is a wait: nothing is written, the journal is not retired.
+        for changes in (dict(state="open", merged=False), dict(merged=False), dict(merged_at=None)):
             with self.subTest(changes=changes):
                 with patch.object(publish.api, "gh_api", return_value=dict(pr, **changes)):
-                    with self.assertRaisesRegex(ValueError, "previous mission"):
+                    with self.assertRaisesRegex(publish.PreviousPullRequestOpen, "previous pull request open"):
                         publish.publish(self.outbox, self.state, self.remote, base_ref=branch, issue_number=964)
+                self.assertEqual(json.loads(journal.read_bytes()), entry)
+        # A head that is not on the line of the recorded head is a refusal, open or merged.
+        for state in (dict(state="open", merged=False), dict(state="closed", merged=True)):
+            with self.subTest(state=state):
+                changed = dict(pr, **state, head=dict(pr["head"], sha="e" * 40))
+                with patch.object(publish.api, "gh_api", return_value=changed):
+                    with self.assertRaisesRegex(ValueError, "previous mission head changed"):
+                        publish.publish(self.outbox, self.state, self.remote, base_ref=branch, issue_number=964)
+                self.assertFalse(json.loads(journal.read_bytes()).get("retired"))
         with patch.object(publish.api, "gh_api", side_effect=[pr, dict(commit, parents=[dict(sha=self.base)])]):
             with self.assertRaisesRegex(ValueError, "previous mission"):
                 publish.publish(self.outbox, self.state, self.remote, base_ref=branch, issue_number=964)
@@ -375,6 +385,87 @@ class PublicationTests(unittest.TestCase):
             with self.subTest(parents=parents):
                 with self.assertRaisesRegex(ValueError, "merge changed"):
                     retire(parents)
+
+
+    def test_previous_mission_reconciled_only_by_evidence_when_its_head_moved(self):
+        meta = json.loads((self.export_linux() / "manifest.json").read_text())
+        branch = publish.api.LINUX_ONLY_BRANCH
+        self.state.mkdir(mode=0o700)
+        journal = self.state / (self.export_linux().name + ".json")
+        export.save(journal, dict(stage="reviewed", number=31, manifest=meta, base_ref=branch))
+        candidate = publish.candidate_branch(meta, branch)
+        title, body = publish.marker(meta)
+        recorded = meta["head"]
+        moved, merge, update = "c" * 40, "d" * 40, "e" * 40
+        self.remote.completed_pr.side_effect = publish.Operator(branch).completed_pr
+        closed = dict(number=31, state="closed", merged=True, merged_at="2027-01-01T15:36:00Z",
+                      merge_commit_sha=merge,
+                      base=dict(repo=dict(full_name=publish.REPOSITORY), ref=branch, sha=moved),
+                      head=dict(repo=dict(full_name=publish.REPOSITORY), ref=candidate, sha=update),
+                      title=title, body=body)
+        opened = dict(closed, state="open", merged=False, merged_at=None, merge_commit_sha=None)
+        files = [dict(filename="a.py", status="modified", patch="@@ -1 +1 @@\n-x\n+y")]
+        change = dict(status="ahead", ahead_by=6, behind_by=0, files=files)
+        other = [dict(filename="a.py", status="modified", patch="@@ -1 +1 @@\n-x\n+z")]
+        proof = dict(head=update, updated_from=moved)
+
+        def answers(*replies):
+            # The last answer repeats: the merge check reads the compare of the moved base again.
+            rest = list(replies)
+
+            def read(*arguments, **keywords):
+                return rest.pop(0) if len(rest) > 1 else rest[0]
+            return patch.object(publish.api, "gh_api", side_effect=read)
+
+        def unretired():
+            self.assertNotIn("retired", json.loads(journal.read_bytes()))
+
+        # Open with a moved head: a wait while the recorded head is an ancestor; the journal does not move.
+        with answers(opened, change):
+            with self.assertRaisesRegex(publish.PreviousPullRequestOpen, "previous pull request open"):
+                publish.publish(self.outbox, self.state, self.remote, base_ref=branch, issue_number=964)
+        unretired()
+        for compared in (dict(change, status="diverged"), dict(change, behind_by=1), {}, []):
+            with self.subTest(compared=compared), answers(opened, compared):
+                with self.assertRaisesRegex(ValueError, "previous mission head changed"):
+                    publish.publish(self.outbox, self.state, self.remote, base_ref=branch, issue_number=964)
+        unretired()
+
+        # Merged: the update is one merge of the base into the recorded head, the change is the same change.
+        commit = dict(sha=merge, parents=[dict(sha=moved), dict(sha=update)])
+        good_update = dict(sha=update, parents=[dict(sha=recorded), dict(sha=moved)])
+        with answers(closed, change, good_update, change, change, files, commit, change) as api:
+            publish.publish(self.outbox, self.state, self.remote, base_ref=branch, issue_number=964)
+        self.assertEqual(api.call_count, 8)
+        entry = json.loads(journal.read_bytes())
+        self.assertIs(entry["retired"], True)
+        self.assertEqual(entry["reconciled"], proof)
+        self.assertEqual(sorted(entry), ["base_ref", "manifest", "number", "reconciled", "retired", "stage"])
+        # Retired: never read again.
+        with answers() as api:
+            publish.publish(self.outbox, self.state, self.remote, base_ref=branch, issue_number=964)
+        api.assert_not_called()
+
+        for name, replies in (
+                ("first parent is not the recorded head",
+                 [closed, change, dict(sha=update, parents=[dict(sha=moved), dict(sha=recorded)]), change, change, files, commit, change]),
+                ("update is not a merge", [closed, change, dict(sha=update, parents=[dict(sha=recorded)]), change, change, files, commit, change]),
+                ("update sha differs", [closed, change, dict(good_update, sha="f" * 40), change, change, files, commit, change]),
+                ("other parent left the line of the base",
+                 [closed, change, good_update, dict(change, status="diverged"), change, files, commit, change]),
+                ("other parent is behind the base",
+                 [closed, change, good_update, dict(change, status="behind", behind_by=2), change, files, commit, change]),
+                ("pull request change differs", [closed, change, good_update, change, change, other, commit]),
+                ("pull request change is a page", [closed, change, good_update, change, change, files * 300, commit]),
+                ("pull request change is not read", [closed, change, good_update, change, change, dict(files=files), commit]),
+                ("merge second parent is not the pull request head",
+                 [closed, change, good_update, change, change, files, dict(commit, parents=[dict(sha=moved), dict(sha=recorded)]), change]),
+                ("merge has one parent", [closed, change, good_update, change, change, files, dict(commit, parents=[dict(sha=moved)]), change])):
+            with self.subTest(name=name):
+                export.save(journal, dict(stage="reviewed", number=31, manifest=meta, base_ref=branch))
+                with answers(*replies), self.assertRaisesRegex(ValueError, "previous mission"):
+                    publish.publish(self.outbox, self.state, self.remote, base_ref=branch, issue_number=964)
+                unretired()
 
     def test_a_finished_mission_folder_is_retired_once_and_never_read_again(self):
         branch = publish.api.LINUX_ONLY_BRANCH

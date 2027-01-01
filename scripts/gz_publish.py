@@ -48,6 +48,10 @@ def read_file(directory, name, maximum, *, uid=None, mode=0o644):
         return data
 
 
+class PreviousPullRequestOpen(ValueError):
+    """The pull request of the previous mission is open: a wait of the stand, not a refusal."""
+
+
 class TargetBaseChanged(ValueError):
     """Verified bundle whose exact Linux target tip has advanced."""
 
@@ -292,24 +296,79 @@ class Operator:
                 and (pr["body"] == body or verified_trail_link(api.gh_api, pr, body, manifest["base"])),
                 "pull request changed")
 
+    def _reconciled_head(self, number, manifest, pr, head, merged):
+        """The head of the pull request moved after the publication.
+
+        An open pull request is a wait only while the recorded head is an ancestor of its head.
+        A merged pull request is reconciled by evidence: its head is one merge of the base into
+        the recorded head (first parent the recorded head, the other parent on the line of the
+        base) and the change of the pull request is the change of the recorded head. Returns the
+        proof for the journal; anything else is the refusal ``previous mission head changed``.
+        """
+        read = api.gh_api
+        recorded = manifest["head"]
+        require(all(isinstance(sha, str) and re.fullmatch(r"[a-f0-9]{40}", sha)
+                    for sha in (recorded, manifest["base"], head)), "previous mission head changed")
+        compared = read(GITHUB + f"compare/{recorded}...{head}")
+        require(type(compared) is dict and compared.get("status") == "ahead" and compared.get("behind_by") == 0,
+                "previous mission head changed")
+        if not merged:
+            # Nothing is retired; the base of the pull request (its Entire link is bound to it) is on the line of the base.
+            base = pr["base"].get("sha")
+            require(isinstance(base, str) and re.fullmatch(r"[a-f0-9]{40}", base)
+                    and base != manifest["base"], "previous mission head changed")
+            moved = read(GITHUB + f"compare/{manifest['base']}...{base}")
+            require(type(moved) is dict and moved.get("status") in ("ahead", "identical")
+                    and moved.get("behind_by") == 0, "previous mission head changed")
+            return dict(head=head, updated_from=base)
+        update = read(GITHUB + "git/commits/" + head)
+        require(type(update) is dict and update.get("sha") == head and type(update.get("parents")) is list
+                and len(update["parents"]) == 2, "previous mission head changed")
+        parents = [parent.get("sha") for parent in update["parents"]]
+        require(parents[0] == recorded, "previous mission head changed")
+        moved = read(GITHUB + f"compare/{manifest['base']}...{parents[1]}")
+        require(type(moved) is dict and moved.get("status") in ("ahead", "identical")
+                and moved.get("behind_by") == 0, "previous mission head changed")
+        expected = read(GITHUB + f"compare/{manifest['base']}...{recorded}").get("files")
+        actual = read(GITHUB + f"pulls/{number}/files")
+        # 300 files is one page: a longer answer is not read whole, so it proves nothing.
+        require(_change_of(expected) is not None and _change_of(actual) is not None
+                and _change_of(expected) == _change_of(actual), "previous mission head changed")
+        return dict(head=head, updated_from=parents[1])
+
     def completed_pr(self, number, manifest):
-        """Only exact terminal merge readback can retire an older mission."""
+        """Only exact terminal merge readback can retire an older mission.
+
+        Returns None for the exact merge, or the proof of a reconciled head. A pull request that
+        is open raises ``PreviousPullRequestOpen``.
+        """
         branch = candidate_branch(manifest, self.base_ref)
         title, body = marker(manifest)
         pr = api.gh_api(GITHUB + f"pulls/{number}")
-        require(type(pr) is dict and pr.get("number") == number and pr.get("state") == "closed"
-                and pr.get("merged") is True and isinstance(pr.get("merged_at"), str) and pr["merged_at"]
+        read = api.gh_api
+        require(type(pr) is dict and pr.get("number") == number
                 and pr["base"]["ref"] == self.base_ref and pr["base"]["repo"]["full_name"] == REPOSITORY
                 and pr["head"]["repo"]["full_name"] == REPOSITORY and pr["head"]["ref"] == branch
-                and pr["head"]["sha"] == manifest["head"] and pr["title"] == title
-                and (pr["body"] == body or verified_trail_link(api.gh_api, pr, body, manifest["base"])),
-                "previous mission not terminal")
+                and pr["title"] == title, "previous mission not terminal")
+        merged = (pr.get("state") == "closed" and pr.get("merged") is True
+                  and isinstance(pr.get("merged_at"), str) and bool(pr["merged_at"]))
+        head = pr["head"]["sha"]
+        reconciled = None
+        same_body = pr["body"] == body or verified_trail_link(read, pr, body, manifest["base"])
+        if head != manifest["head"]:
+            reconciled = self._reconciled_head(number, manifest, pr, head, merged)
+        if not same_body and reconciled:
+            # The Entire link is bound to the base of the pull request: after the update that is the base it brought in.
+            same_body = verified_trail_link(read, pr, body, reconciled["updated_from"])
+        require(same_body, "previous mission not terminal")
+        if not merged:
+            raise PreviousPullRequestOpen("previous pull request open")
         merge = pr.get("merge_commit_sha")
         require(isinstance(merge, str) and re.fullmatch(r"[a-f0-9]{40}", merge),
                 "previous mission merge missing")
         commit = api.gh_api(GITHUB + "git/commits/" + merge)
         parents = [parent["sha"] for parent in commit["parents"]]
-        require(commit["sha"] == merge and len(parents) == 2 and parents[1] == manifest["head"],
+        require(commit["sha"] == merge and len(parents) == 2 and parents[1] == head,
                 "previous mission merge changed")
         if parents[0] != manifest["base"]:
             # The base moved between the publication and the merge: the first parent must
@@ -319,6 +378,7 @@ class Operator:
             compared = api.gh_api(GITHUB + "compare/" + manifest["base"] + "..." + parents[0])
             require(isinstance(compared, dict) and compared.get("status") in ("ahead", "identical")
                     and compared.get("behind_by") == 0, "previous mission merge changed")
+        return reconciled
 
     def requested(self, text):
         require(api.JIRA_BASE == JIRA, "unexpected Jira origin")
@@ -574,6 +634,18 @@ class NativeOwnerComments:
         api.jira_comment(text)
 
 
+def _change_of(files):
+    """The comparable change of a list of files of the compare or pull request API, or None."""
+    if type(files) is not list or not files or len(files) >= 300:
+        return None
+    change = []
+    for item in files:
+        if type(item) is not dict or not isinstance(item.get("filename"), str):
+            return None
+        change.append((item["filename"], item.get("status"), item.get("patch")))
+    return sorted(change, key=lambda entry: entry[0])
+
+
 def candidate_branch(manifest, base_ref):
     prefix = "factory/" if base_ref == "main" else "factory/linux-only/"
     return f"{prefix}{manifest['issue']}-" + manifest["run_id"][:8]
@@ -659,7 +731,7 @@ def publish(outbox, state, remote, *, base_ref="main", issue_number=None):
     try:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         require(outbox.resolve() == outbox and outbox.stat().st_uid == WORKER_UID, "unexpected outbox")
-        refused = False
+        refused = waiting = False
         for folder in sorted(outbox.iterdir()):
             directory = os.open(folder, os.O_DIRECTORY | os.O_NOFOLLOW)
             try:
@@ -687,15 +759,24 @@ def publish(outbox, state, remote, *, base_ref="main", issue_number=None):
                 export.identity(meta, **export.profile_args(base_ref))
                 if mission and meta["issue"] != issue_number:
                     keys = {"stage", "manifest", "number", "base_ref"}
-                    retired = entry.get("retired") is True and set(entry) == keys | {"retired"}
+                    retired = entry.get("retired") is True \
+                        and set(entry) in (keys | {"retired"}, keys | {"retired", "reconciled"})
                     require(started and entry["stage"] == "reviewed"
                             and (set(entry) == keys or retired)
                             and type(entry["number"]) is int and entry["number"] > 0
                             and "files" in meta, "wrong mission issue")
                     if not retired:
                         # One remote proof per finished mission: the next ticks do not read GitHub again.
-                        remote.completed_pr(entry["number"], meta)
+                        try:
+                            reconciled = remote.completed_pr(entry["number"], meta)
+                        except PreviousPullRequestOpen:
+                            # The previous pull request is not merged: nothing is written, the next tick asks again.
+                            waiting = True
+                            continue
                         entry["retired"] = True
+                        if reconciled:
+                            # The head of the pull request moved by the base: the link of both heads stays in the journal.
+                            entry["reconciled"] = reconciled
                         export.save(journal, entry)
                     continue
                 if entry["stage"] == "reviewed":
@@ -737,6 +818,8 @@ def publish(outbox, state, remote, *, base_ref="main", issue_number=None):
                     refused = True
                     continue
                 deliver(repo, meta, journal, entry, remote, base_ref=base_ref)
+        if waiting:
+            raise PreviousPullRequestOpen("previous pull request open")
         require(not refused, "one or more issues refused")
     finally:
         os.close(lock)
@@ -773,6 +856,10 @@ def main():
         _, outbox = export.paths_for(base)
         publish(outbox, export.journal_for(base), Operator(base), base_ref=base,
                 issue_number=export.packet_scope.configured_issue(base))
+    except PreviousPullRequestOpen:
+        # Exit 3 is the machine state WAIT_PREVIOUS_PR of the coordinator; nothing failed.
+        print("Factory publication waiting: previous pull request open", file=sys.stderr)
+        return 3
     except Exception as exc:
         print("Factory publication failed", type(exc).__name__, file=sys.stderr)
         return 1

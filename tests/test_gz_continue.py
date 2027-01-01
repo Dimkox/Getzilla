@@ -857,6 +857,42 @@ class QuiesceTests(StepCase):
         self.assertEqual((result.stage, result.result, result.reason), ("quiesce", "wait", "quiesce_failed"))
         self.assertEqual(self.state()["stage"], "quiesce")
 
+    def test_9f_an_open_pull_request_of_the_previous_mission_is_a_wait(self):
+        # Exit 3 of the publisher is WAIT_PREVIOUS_PR: the coordinator stays in the quiesce, asks the
+        # publisher again on the next step without a second export, and leaves when the pull request
+        # is merged. Any other answer of a failed publisher is publish_failed.
+        status = ["systemctl", "--user", "show", "gz-publish.service", "-p", "ExecMainStatus", "--value"]
+        for code, answer, expected in ((1, "3\n", "previous_pr_open"), (1, "1\n", "publish_failed"),
+                                       (1, "", "publish_failed"), (0, "", "publish_once")):
+            with self.subTest(code=code, answer=answer):
+                self.fresh()
+                self.active("quiesce", reason="qualified")
+                self.tasks("")
+                self.inactive_units()
+                (self.paths.outbox / "1331").mkdir(exist_ok=True)
+                self.commands.answer(PUBLISH_START, code=code)
+                self.commands.answer(status, stdout=answer)
+                result = self.step()
+                self.assertEqual((result.stage, result.result, result.reason),
+                                 ("quiesce", "ok" if code == 0 else "wait", expected))
+                self.assertEqual(self.state()["reason"], expected)
+        self.fresh()
+        self.active("quiesce", reason="previous_pr_open")
+        self.tasks("")
+        self.inactive_units()
+        (self.paths.outbox / "1331").mkdir(exist_ok=True)
+        self.commands.answer(PUBLISH_START, code=1, once=True)
+        self.commands.answer(status, stdout="3\n")
+        result = self.step()
+        self.assertEqual((result.stage, result.result, result.reason), ("quiesce", "wait", "previous_pr_open"))
+        self.assertEqual(self.commands.count(EXPORT_START), 0)
+        self.assertEqual(self.state()["reason"], "previous_pr_open")
+        self.commands.answer(PUBLISH_START, code=0)
+        result = self.step()
+        self.assertEqual((result.stage, result.result, result.reason), ("quiesce", "ok", "publish_once"))
+        self.assertEqual(self.commands.count(EXPORT_START), 0)
+        self.assertEqual(self.state()["reason"], "publish_once")
+
     def test_9e_the_user_publisher_is_treated_like_the_deployed_units(self):
         # The publisher unit of the user answers 4 when it is not installed and 1 when it failed:
         # the first is inactive, the second still refuses the quiesce.
@@ -2042,7 +2078,7 @@ class ServiceLoopTests(StepCase):
 
     def test_36_the_intervals_are_the_measured_minima(self):
         self.assertEqual(coordinator.POLL, {"idle": 15, "hold": 15, "ci": 20, "tasks": 10, "publication": 5,
-                                            "evidence_missing": 15, "transient": 20, "blocked": 60})
+                                            "evidence_missing": 15, "transient": 20, "blocked": 60, "previous_pr_open": 60})
         self.assertEqual(coordinator.RERUN_WAIT, 180)
         self.assertEqual(continuation.status_of("wait", "step_locked"), "RETRY")
         self.assertEqual(continuation.status_of("blocked", "step_lock_unavailable"), "BLOCKED")
