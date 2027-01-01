@@ -249,12 +249,20 @@ class PublicationTests(unittest.TestCase):
         self.remote.completed_pr.assert_not_called()
         export.save(journal, entry)
         # An open pull request of the previous mission is a wait: nothing is written, the journal is not retired.
-        for changes in (dict(state="open", merged=False), dict(merged=False), dict(merged_at=None)):
+        for changes in (dict(state="open", merged=False), dict(state="open", merged=False, merged_at=None)):
             with self.subTest(changes=changes):
                 with patch.object(publish.api, "gh_api", return_value=dict(pr, **changes)):
                     with self.assertRaisesRegex(publish.PreviousPullRequestOpen, "previous pull request open"):
                         publish.publish(self.outbox, self.state, self.remote, base_ref=branch, issue_number=964)
                 self.assertEqual(json.loads(journal.read_bytes()), entry)
+        # Closed without a merge never merges: the refusal, not a wait without an end.
+        for changes in (dict(merged=False), dict(merged=False, merged_at=None)):
+            with self.subTest(changes=changes):
+                with patch.object(publish.api, "gh_api", return_value=dict(pr, **changes)):
+                    with self.assertRaisesRegex(ValueError, "previous mission not terminal"):
+                        publish.publish(self.outbox, self.state, self.remote, base_ref=branch, issue_number=964)
+                self.assertEqual(json.loads(journal.read_bytes()), entry)
+        self.assertNotIsInstance(publish.PreviousPullRequestOpen("x"), ValueError)
         # A head that is not on the line of the recorded head is a refusal, open or merged.
         for state in (dict(state="open", merged=False), dict(state="closed", merged=True)):
             with self.subTest(state=state):
@@ -479,6 +487,17 @@ class PublicationTests(unittest.TestCase):
                 ("compare answer is not a dict", [closed, change, good_update, change, change, [], files, commit, change]),
                 ("files answer is not a list", [closed, change, good_update, change, change, change, dict(files=files), commit, change]),
                 ("files of the first page differ", [closed, change, good_update, change, change, other, files, commit, change]),
+                ("closed without a merge", [dict(closed, merged=False, merged_at=None), change, change, change, files, commit, change]),
+                ("a file without a patch", [closed, change, good_update, change,
+                                            dict(change, files=[dict(filename="a.py", status="modified")]),
+                                            [dict(filename="a.py", status="modified")], commit, change]),
+                ("a rename", [closed, change, good_update, change,
+                              dict(change, files=[dict(filename="b.py", status="renamed", patch="")]),
+                              [dict(filename="b.py", status="renamed", patch="")], commit, change]),
+                ("a parent of the update is not an object", [closed, change, dict(good_update, parents=["a", "b"]),
+                                                             change, change, files, commit, change]),
+                ("a parent of the merge is not an object", [closed, change, good_update, change, change, files,
+                                                            dict(commit, parents=["a", "b"]), change]),
                 ("merge second parent is not the pull request head",
                  [closed, change, good_update, change, change, files, dict(commit, parents=[dict(sha=moved), dict(sha=recorded)]), change]),
                 ("merge has one parent", [closed, change, good_update, change, change, files, dict(commit, parents=[dict(sha=moved)]), change])):

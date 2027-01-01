@@ -48,8 +48,11 @@ def read_file(directory, name, maximum, *, uid=None, mode=0o644):
         return data
 
 
-class PreviousPullRequestOpen(ValueError):
-    """The pull request of the previous mission is open: a wait of the stand, not a refusal."""
+class PreviousPullRequestOpen(Exception):
+    """The pull request of the previous mission is open: a wait of the stand, not a refusal.
+
+    Not a ValueError: no handler of a refusal may take the wait for one.
+    """
 
 
 class TargetBaseChanged(ValueError):
@@ -324,8 +327,11 @@ class Operator:
         update = read(GITHUB + "git/commits/" + head)
         require(type(update) is dict and update.get("sha") == head and type(update.get("parents")) is list
                 and len(update["parents"]) == 2, "previous mission head changed")
-        parents = [parent.get("sha") for parent in update["parents"]]
-        require(parents[0] == recorded, "previous mission head changed")
+        require(all(type(parent) is dict and isinstance(parent.get("sha"), str) for parent in update["parents"]),
+                "previous mission head changed")
+        parents = [parent["sha"] for parent in update["parents"]]
+        require(all(re.fullmatch(r"[a-f0-9]{40}", sha) for sha in parents)
+                and parents[0] == recorded, "previous mission head changed")
         moved = read(GITHUB + f"compare/{manifest['base']}...{parents[1]}")
         require(type(moved) is dict and moved.get("status") in ("ahead", "identical")
                 and moved.get("behind_by") == 0, "previous mission head changed")
@@ -370,14 +376,18 @@ class Operator:
             same_body = verified_trail_link(read, pr, body, reconciled["updated_from"])
         require(same_body, "previous mission not terminal")
         if not merged:
+            # Closed without a merge never merges: the refusal, not a wait without an end.
+            require(pr.get("state") == "open", "previous mission not terminal")
             raise PreviousPullRequestOpen("previous pull request open")
         merge = pr.get("merge_commit_sha")
         require(isinstance(merge, str) and re.fullmatch(r"[a-f0-9]{40}", merge),
                 "previous mission merge missing")
         commit = api.gh_api(GITHUB + "git/commits/" + merge)
-        parents = [parent["sha"] for parent in commit["parents"]]
-        require(commit["sha"] == merge and len(parents) == 2 and parents[1] == head,
+        require(type(commit) is dict and commit.get("sha") == merge and type(commit.get("parents")) is list
+                and all(type(parent) is dict and isinstance(parent.get("sha"), str) for parent in commit["parents"]),
                 "previous mission merge changed")
+        parents = [parent["sha"] for parent in commit["parents"]]
+        require(len(parents) == 2 and parents[1] == head, "previous mission merge changed")
         if parents[0] != manifest["base"]:
             # The base moved between the publication and the merge: the first parent must
             # contain the recorded base, so the merge still lands on the line of the packet.
@@ -650,7 +660,10 @@ def _change_of(files):
     for item in files:
         if type(item) is not dict or not isinstance(item.get("filename"), str):
             return None
-        change.append((item["filename"], item.get("status"), item.get("patch")))
+        # A file without a patch (binary, or too large for the API) and a rename cannot be compared.
+        if item.get("status") == "renamed" or not isinstance(item.get("patch"), str):
+            return None
+        change.append((item["filename"], item["status"], item["patch"]))
     return sorted(change, key=lambda entry: entry[0])
 
 
