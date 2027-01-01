@@ -2,6 +2,7 @@
 """Run one owner-labelled GitHub scan from the installed Factory release."""
 
 import json
+from types import SimpleNamespace
 import os
 import re
 import sys
@@ -223,7 +224,10 @@ def _LINUX_ONLY():
 def failed_issue_base(number):
     """The exact base of the newest generation of the selected issue, when its task stopped
     in needs_human. A task in any other state is not retried by this path."""
-    packet_scope.checked_issue(_LINUX_ONLY(), number)
+    ref = _LINUX_ONLY()
+    packet_scope.checked_issue(ref, number)
+    # The identity of a task of the profile carries its branch (packet_scope.source_id).
+    source = packet_scope.source_id(SimpleNamespace(repository="dimkox/getzilla", number=number), base_ref=ref)
     with lab_transaction(consistent_read=True, connect_timeout=5, statement_timeout="5s") as cursor:
         cursor.execute(
             """SELECT t.state,i.exact_base_sha FROM factory.tasks t
@@ -231,7 +235,7 @@ def failed_issue_base(number):
                WHERE current_database()='factory_lab' AND t.repository_id=%s
                  AND t.source_type=%s AND t.source_id=%s
                ORDER BY t.generation DESC LIMIT 1""",
-            (REPOSITORY, "github_issue_projection", f"dimkox/getzilla/issues/{number}"))
+            (REPOSITORY, "github_issue_projection", source))
         row = cursor.fetchone()
         if not row or row[0] != "needs_human":
             raise ValueError("task is not in needs_human")

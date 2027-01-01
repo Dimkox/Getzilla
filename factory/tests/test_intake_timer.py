@@ -651,9 +651,16 @@ class IntakeTimerTests(unittest.TestCase):
             with patch.object(runner, "lab_transaction", lab):
                 with self.assertRaises(ValueError):
                     runner.failed_issue_base(858)
+                # A task of the main profile with the same number is not the task of the issue.
+                db.execute("INSERT INTO factory.tasks VALUES(?,?,?,?,?,1)", (
+                    "Dimkox/Getzilla", "github_issue_projection", "dimkox/getzilla/issues/858", 9, "needs_human"))
+                with self.assertRaises(ValueError):
+                    runner.failed_issue_base(858)
+                db.execute("UPDATE factory.tasks SET source_id='dimkox/getzilla/issues/999'")
                 for generation, state in enumerate(("needs_human", "dead", "queued")):
                     db.execute("INSERT INTO factory.tasks VALUES(?,?,?,?,?,1)", (
-                        "Dimkox/Getzilla", "github_issue_projection", "dimkox/getzilla/issues/858", generation, state))
+                        "Dimkox/Getzilla", "github_issue_projection",
+                        "dimkox/getzilla/refs/heads/l5/linux-only-20261225/issues/858", generation, state))
                     with self.subTest(state=state):
                         if state != "needs_human":
                             with self.assertRaises(ValueError):
@@ -663,6 +670,10 @@ class IntakeTimerTests(unittest.TestCase):
                 for number in (None, 0, "858"):
                     with self.subTest(number=number), self.assertRaises(ValueError):
                         runner.failed_issue_base(number)
+                db.execute("UPDATE factory.tasks SET source_id=? WHERE source_id LIKE '%/refs/heads/%'",
+                           ("dimkox/getzilla/issues/858",))
+                with self.assertRaises(ValueError):
+                    runner.failed_issue_base(858)
 
     def test_retry_cli_requires_service_account_and_root_supervisor(self):
         import pwd
