@@ -447,8 +447,9 @@ def _decide_qualify(document, facts, now):
 def _decide_quiesce(document, facts, now):
     if facts.tasks is None or _active_task_count(facts.tasks) > 0:
         return _wait(document, "tasks_active")
-    if document["reason"] not in ("publish_once", "publication_pending"):
+    if document["reason"] not in ("publish_once", "publication_pending", "quiesce_failed"):
         # Finished work leaves the stand before anything is stopped: one export, one publication.
+        # A quiesce that failed and is tried again does not publish a second time.
         return Transition("quiesce", "publish_once", dict(document, reason="publish_once"), "publish_once", "wait")
     if facts.pending_publications > 0:
         return _wait(document, "publication_pending")
@@ -482,6 +483,13 @@ def _decide_release(document, facts, now):
 
 def _decide_rebind(document, facts, now):
     if document["target"] == document["previous"]:
+        if facts.base_tip is None:
+            return _wait(document, "base_unavailable")
+        if facts.base_tip != document["target"]:
+            # The base moved while transition B ran: a new issue is not bound to the release that
+            # the next transition leaves. The document goes back to idle and the idle rules
+            # qualify the new tip first (transition A); the stand stays quiesced until then.
+            return Transition("idle", None, _idle_document(now), "tip_moved", "ok")
         issue = document["issue"]
         # Transition B binds the issue of its document: only while the issue is still one the intake
         # would admit and that has no task (``issue_kept``; None when the answer is not available).
@@ -951,10 +959,12 @@ def _run_units(commands, plan):
 def _perform_quiesce(commands):
     if not _run_units(commands, _quiesce_commands()):
         return False
+    # is-active answers 3 for an inactive unit and 4 for a unit that is not installed (the export
+    # path unit is installed by the operator, not by the release): neither runs.
     for unit in deployed_units:
-        if _run(commands, [*SYSTEMCTL, "is-active", unit])[0] != 3:
+        if _run(commands, [*SYSTEMCTL, "is-active", unit])[0] not in (3, 4):
             return False
-    return _run(commands, [*USERCTL, "is-active", "gz-publish.service"])[0] == 3
+    return _run(commands, [*USERCTL, "is-active", "gz-publish.service"])[0] in (3, 4)
 
 
 def _perform_resume(commands):
@@ -1384,13 +1394,19 @@ def _step_release(document, commands, paths, now, clock, sleep, store):
 
 def _step_rebind(document, commands, paths, now, clock, sleep, store):
     kept = None
+    base_tip = None
     if document["target"] == document["previous"]:
         kept = _issue_kept(commands, document["issue"])
-    transition = decide(document, Facts(next_issue=_next_issue(commands), issue_kept=kept), now)
+        base_tip = _base_tip(commands)
+    transition = decide(document, Facts(next_issue=_next_issue(commands), issue_kept=kept, base_tip=base_tip), now)
     if transition.result == "wait":
         return store.finish(document, transition.document, Result("rebind", None, "wait", transition.reason), now)
     if transition.result == "blocked":
         return _fail_stage(document, transition.reason, commands, paths, clock, sleep, now, "rebind", store)
+    if transition.stage == "idle":
+        # The base moved during transition B: back to idle with one event, nothing is bound.
+        return store.finish(document, transition.document,
+                            Result("idle", None, transition.result, transition.reason), now)
     done = _rebind_action(document, transition.document["issue"], commands, paths, clock, sleep)
     if done is None:
         # GitHub did not answer the label history: an unknown is never a refusal that rolls back.
