@@ -424,5 +424,30 @@ class MediaTypeValueTests(unittest.TestCase):
                 raise AssertionError("accept did not raise")
 
 
+class SimpleLossyWebPTests(unittest.TestCase):
+    SAMPLE = bytes.fromhex("524946463a00000057454250565038202e000000d001009d012a0200030001402625a00274ba01f80003b000feead47ffd093f049f824fe133ff9b0206687ce80000")
+
+    def test_lossy_webp_dimensions_and_pixel_limit(self):
+        # A simple lossy VP8 key frame: the 14-bit fields of the frame header give the size.
+        try:
+            dimensions = PrivateLandingBlobStore._webp_dimensions(self.SAMPLE)
+            PrivateLandingBlobStore._validate_image("image/webp", self.SAMPLE)
+        except LandingContractError as error:
+            raise AssertionError(f"a simple lossy WebP was refused: {error}") from None
+        self.assertEqual(dimensions, (2, 3))
+        large = bytearray(self.SAMPLE)
+        struct.pack_into("<HH", large, 26, 8000, 8000)
+        with self.assertRaisesRegex(LandingContractError, "image_pixels"):
+            PrivateLandingBlobStore._validate_image("image/webp", bytes(large))
+
+    def test_malformed_lossy_webp_header_stays_refused(self):
+        broken_signature = self.SAMPLE[:23] + b"\x00" + self.SAMPLE[24:]
+        not_keyframe = self.SAMPLE[:20] + b"\x01" + self.SAMPLE[21:]
+        short_riff = self.SAMPLE[:4] + (57).to_bytes(4, "little") + self.SAMPLE[8:]
+        for data in (broken_signature, not_keyframe, self.SAMPLE[:30], short_riff):
+            with self.assertRaisesRegex(LandingContractError, "image_shape"):
+                PrivateLandingBlobStore._validate_image("image/webp", data)
+
+
 if __name__ == "__main__":
     unittest.main()

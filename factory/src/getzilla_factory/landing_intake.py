@@ -541,7 +541,17 @@ class PrivateLandingBlobStore:
             width = 1 + int.from_bytes(payload[24:27], "little")
             height = 1 + int.from_bytes(payload[27:30], "little")
             return width, height
-        raise LandingContractError("image_shape")
+        # A simple lossy file holds one VP8 chunk whose first frame is a key frame.
+        chunk = int.from_bytes(payload[16:20], "little")
+        riff = int.from_bytes(payload[4:8], "little")
+        if (payload[12:16] != b"VP8 " or riff + 8 != len(payload) or not 10 <= chunk <= riff - 12
+                or payload[20] & 1 or payload[23:26] != b"\x9d\x01\x2a"):
+            raise LandingContractError("image_shape")
+        width = int.from_bytes(payload[26:28], "little") & 0x3FFF
+        height = int.from_bytes(payload[28:30], "little") & 0x3FFF
+        if not width or not height:
+            raise LandingContractError("image_shape")
+        return width, height
 
     @staticmethod
     def _validate_pdf(payload: bytes) -> None:
