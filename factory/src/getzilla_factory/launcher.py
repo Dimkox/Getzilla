@@ -32,10 +32,11 @@ from .contracts import canonical_digest
 from .execution_contracts import (ExecutionContractError, ExecutionSelectionV1, NATIVE_WRITER_TEMPLATE_DIGEST,
                                   TaskPacketV1, native_model_window_is_exact, native_writer_scope, native_unittest_command)
 from .local_writer import IntegratedParentStart, LocalWriter, WriterStop, local_result_envelope
+from .model_attempts import AttemptStoreError, ModelAttemptStore
 from .model_writer import ModelProxyLock, ModelWriterError, ModelWriterProfile, local_model_writer
 from . import native_client, packet_client, packet_scope
-from .model_proxy import ModelProxyError, require_healthy_usage_journal, snapshot_usage_journal
-from .models import Actor, ExecutionGrant, ExecutionStage, FailureClass, LeaseGrant
+from .model_proxy import ModelProxyError, raw_spool_path, require_healthy_usage_journal, snapshot_usage_journal
+from .models import Actor, ExecutionGrant, ExecutionStage, FailureClass, LeaseGrant, TaskStatus
 from .pricing import PriceTableV1, price_table_digest
 from .protocol import PROTOCOL_VERSION_V2
 from .settings import FactorySettings, SettingsError, read_private_file, read_token_file
@@ -641,12 +642,49 @@ class LocalWriterDispatch:
     def __call__(self, grant: ExecutionGrant, packet: TaskPacketV1, renew: Callable[[], LeaseGrant],
                  stop_event: threading.Event | None = None) -> None:
         self.last_error = None
+        self._sweep_attempts()
         try:
             self._dispatch(grant, packet, renew, stop_event)
         except Exception as exc:
             # The run stays claimed: when the lease ends, recovery terminalizes it and removes the workspace.
             self.last_error = f"{type(exc).__name__}: {exc}"[:300]
             print(f"factory worker: dispatch failed: {self.last_error}", file=sys.stderr)
+
+    # --- the raw answers of the model (GZDEV-426) ---------------------------------------------------
+    def _task_status(self, task_id: str) -> str:
+        try:
+            return str(self.service.get_task(task_id, actor=self.actor).status)
+        except Exception as exc:
+            raise AttemptStoreError("task_status_unavailable") from exc
+
+    def _sweep_attempts(self) -> None:
+        """Apply the retention of the raw answers before the next run: expired payloads and the
+        payloads of every task in its terminal success go; a failure of the sweep keeps them."""
+        try:
+            ModelAttemptStore(self.profile.runtime_root).sweep(status_of=self._task_status)
+        except AttemptStoreError as exc:
+            print(f"factory worker: raw answers not swept: {exc}", file=sys.stderr)
+
+    def _archive_attempts(self, records, packet, *, spool) -> None:
+        """Keep the raw answers of this run in the protected store before its result is offered.
+
+        A record whose spooled file is gone, or a store that refuses the files, ends the run with
+        that reason: the result is not offered without the evidence of the answers it came from.
+        """
+        try:
+            ModelAttemptStore(self.profile.runtime_root).archive(
+                spool, records, task_id=packet.task_id, run_id=packet.run_id,
+                repository_id=packet.repository_id)
+        except AttemptStoreError as exc:
+            raise LauncherError(f"model_attempts_{exc}") from exc
+
+    def _forget_attempts(self, task_id: str) -> None:
+        """The task reached its terminal success: its raw answers are not kept any longer."""
+        try:
+            if self._task_status(task_id) == TaskStatus.READY_FOR_HUMAN:
+                ModelAttemptStore(self.profile.runtime_root).forget(task_id)
+        except AttemptStoreError as exc:
+            print(f"factory worker: raw answers not removed: {exc}", file=sys.stderr)
 
     @staticmethod
     def _follow(stop_event: threading.Event, stop: WriterStop, finished: threading.Event) -> None:
@@ -920,6 +958,9 @@ class LocalWriterDispatch:
                     # No response text or new report fields: count retry and result in the worker journal.
                     print(f"factory worker: run {packet.run_id} packet retry requests=2 result={result.status}",
                           file=sys.stderr)
+                # The raw answers of this run leave the spool of the proxy for the protected store
+                # before the result is anchored or offered; the store failure ends the run here.
+                self._archive_attempts(records, packet, spool=raw_spool_path(proxy_socket))
         # The result commit gets its ref before anything else can fail or end this process.
         anchored = None
         if result.status == "checks_passed" and result.result_head_sha != result.input_head_sha:
@@ -1032,6 +1073,8 @@ class LocalWriterDispatch:
             self.outcome = DispatchOutcome(
                 "completed" if passed else "rejected", envelope.record_digest, result.result_head_sha, anchored,
             )
+            if passed:
+                self._forget_attempts(packet.task_id)
         finally:
             self.janitor.release(handle, timeout_seconds=RELEASE_TIMEOUT_SECONDS)
 

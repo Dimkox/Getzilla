@@ -1,0 +1,302 @@
+"""The raw answers of the model calls of one packet: spool, store and retention (GZDEV-426 FR01/02).
+
+Every scenario is synthetic: a fake upstream, a socket pair, temporary directories. No model is
+called and no network is opened.
+"""
+
+import hashlib
+import json
+import os
+from pathlib import Path
+import tempfile
+import time
+import unittest
+from types import SimpleNamespace
+from unittest.mock import Mock, patch
+
+from factory.tests.test_model_proxy import TemporaryRoot
+from getzilla_factory import model_attempts, model_proxy
+from getzilla_factory.launcher import LocalWriterDispatch
+from getzilla_factory.model_attempts import AttemptStoreError, ModelAttemptStore
+from getzilla_factory.model_proxy import raw_spool_path, read_usage_records
+
+PAYLOAD = json.dumps({"model": "free/model:free", "choices": [{"message": {"content": "FIXTURE-PRIVATE-ANSWER"},
+                                                                "finish_reason": "stop"}],
+                      "usage": {"prompt_tokens": 3, "completion_tokens": 5}}).encode()
+
+
+def _answer(usage=True):
+    return json.dumps({"model": "free/model:free",
+                       "choices": [{"message": {"content": "FIXTURE-PRIVATE-ANSWER"}, "finish_reason": "stop"}],
+                       **({"usage": {"prompt_tokens": 3, "completion_tokens": 5}} if usage else {})}).encode()
+
+
+class RawSpoolTests(TemporaryRoot):
+    def proxy_for(self, path):
+        return self.proxy(socket_path=path, upstream="https://example.test/v1",
+                          allowed=("POST /chat/completions",))
+
+    def serve(self, proxy, payload):
+        connection, client = Mock(), Mock()
+        body = b"{}"
+        with patch.object(proxy, "_read_request", return_value=("POST", "/chat/completions",
+                                                                {"host": "example.test"}, body)), \
+                patch.object(proxy, "_forward", return_value=(200, "OK", {}, payload)), \
+                patch.object(proxy, "_reply") as reply, patch.object(proxy, "_reply_error") as error:
+            proxy._serve_connection(connection, client)
+        return reply, error
+
+    def spooled(self, path):
+        return sorted(os.listdir(raw_spool_path(path)))
+
+    def test_the_raw_answer_is_spooled_before_the_writer_receives_one_byte(self):
+        path = self.private_directory() / "model.sock"
+        proxy = self.proxy_for(path)
+        order = []
+        connection, client = Mock(), Mock()
+        with patch.object(proxy, "_read_request", return_value=("POST", "/chat/completions",
+                                                                {"host": "example.test"}, b"{}")), \
+                patch.object(proxy, "_forward", return_value=(200, "OK", {}, PAYLOAD)), \
+                patch.object(proxy, "_reply", side_effect=lambda *args: order.append("reply")), \
+                patch.object(proxy, "_reply_error") as error:
+            proxy._serve_connection(connection, client)
+        error.assert_not_called()
+        records = [record for record in read_usage_records(path)[0] if record.get("kind") != "proxy_start"]
+        self.assertEqual(len(records), 1)
+        raw = records[0]["raw"]
+        self.assertEqual(order, ["reply"])
+        self.assertEqual(self.spooled(path), [raw["name"]])
+        kept = (raw_spool_path(path) / raw["name"]).read_bytes()
+        self.assertEqual(kept, PAYLOAD)
+        self.assertEqual((raw["bytes"], raw["sha256"], raw["whole"]),
+                         (len(PAYLOAD), hashlib.sha256(PAYLOAD).hexdigest(), True))
+        self.assertEqual((records[0]["model"], records[0]["status"]), ("free/model:free", 200))
+        # The spool is private: the payload is readable by the service account only.
+        metadata = (raw_spool_path(path) / raw["name"]).lstat()
+        self.assertEqual(metadata.st_mode & 0o777, 0o600)
+        self.assertEqual(raw_spool_path(path).lstat().st_mode & 0o777, 0o700)
+        self.assertEqual(self.spooled(path), os.listdir(raw_spool_path(path)))
+
+    def test_two_answers_of_one_retry_are_two_spooled_files_in_order(self):
+        path = self.private_directory() / "model.sock"
+        proxy = self.proxy_for(path)
+        self.serve(proxy, b"FIXTURE-FIRST-REFUSED")
+        self.serve(proxy, PAYLOAD)
+        records = [record for record in read_usage_records(path)[0] if record.get("kind") != "proxy_start"]
+        self.assertEqual([record["raw"]["name"] for record in records], self.spooled(path))
+        self.assertNotEqual(records[0]["raw"]["sha256"], records[1]["raw"]["sha256"])
+        self.assertEqual((raw_spool_path(path) / records[0]["raw"]["name"]).read_bytes(),
+                         b"FIXTURE-FIRST-REFUSED")
+
+    def test_an_answer_whose_raw_copy_could_not_be_written_is_refused_and_not_recorded(self):
+        path = self.private_directory() / "model.sock"
+        proxy = self.proxy_for(path)
+        # A directory that is a file: the spool cannot be created below it.
+        raw_spool_path(path).write_bytes(b"not a directory")
+        reply, error = self.serve(proxy, PAYLOAD)
+        reply.assert_not_called()
+        error.assert_called_once()
+        self.assertEqual(error.call_args.args[1], 502)
+        # No record names an answer that was not delivered.
+        self.assertFalse(path.with_name(path.name + ".usage.jsonl").exists())
+
+    def test_a_transport_failure_records_no_raw_file_and_keeps_the_record(self):
+        path = self.private_directory() / "model.sock"
+        proxy = self.proxy_for(path)
+        connection, client = Mock(), Mock()
+        with patch.object(proxy, "_read_request", return_value=("POST", "/chat/completions",
+                                                                {"host": "example.test"}, b"{}")), \
+                patch.object(proxy, "_forward", side_effect=model_proxy.httpx.ReadTimeout("x")), \
+                patch.object(proxy, "_reply_error"):
+            proxy._serve_connection(connection, client)
+        records = [record for record in read_usage_records(path)[0] if record.get("kind") != "proxy_start"]
+        self.assertEqual(len(records), 1)
+        self.assertNotIn("raw", records[0])
+        self.assertEqual(raw_spool_path(path).is_dir(), False)
+
+    def test_the_journal_reader_refuses_a_malformed_raw_record(self):
+        bad = {"received_at": "2027-01-01T00:00:00+00:00", "method": "POST", "path": "/chat/completions",
+               "status": 200, "usage": None, "complete": False, "raw": {"name": "../x.raw", "bytes": 1,
+                                                                        "sha256": "a" * 64, "whole": True}}
+        with self.assertRaises(ValueError):
+            model_proxy._decode_usage_record(json.dumps(bad).encode())
+        bad["raw"]["name"] = "1" * 19 + ".raw"
+        self.assertEqual(model_proxy._decode_usage_record(json.dumps(bad).encode()), bad)
+
+    def test_the_sweep_removes_only_old_spooled_answers(self):
+        path = self.private_directory() / "model.sock"
+        proxy = self.proxy_for(path)
+        self.serve(proxy, PAYLOAD)
+        spool = raw_spool_path(path)
+        old, new = sorted(spool.iterdir())[0], None
+        os.utime(old, (time.time() - model_proxy.RAW_SPOOL_RETENTION_SECONDS - 60,) * 2)
+        self.serve(proxy, PAYLOAD)
+        new = [item for item in sorted(spool.iterdir()) if item != old]
+        proxy._sweep_raw_spool()
+        self.assertEqual(sorted(item.name for item in spool.iterdir()), [item.name for item in new])
+
+
+class StoreTests(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name).resolve()
+        self.runtime, self.spool = self.root / "runtime", self.root / "spool"
+        self.runtime.mkdir(mode=0o700)
+        self.spool.mkdir(mode=0o700)
+        self.clock = SimpleNamespace(now=1_800_000_000.0)
+        self.store = ModelAttemptStore(self.runtime, now=lambda:
+                                       model_attempts.datetime.fromtimestamp(self.clock.now, model_attempts.timezone.utc))
+        self.task, self.run = "11111111-1111-4111-8111-111111111111", "22222222-2222-4222-8222-222222222222"
+        self.other = "33333333-3333-4333-8333-333333333333"
+
+    def spool_answer(self, payload, name=None):
+        # Every answer has its own name and its own recording time on the clock of the store.
+        stamp = int(self.clock.now * 1_000_000_000)
+        self.clock.now += 1
+        name = name or str(stamp) + ".raw"
+        path = self.spool / name
+        path.write_bytes(payload)
+        os.utime(path, (self.clock.now - 1, self.clock.now - 1))
+        return {"received_at": "2027-01-01T00:00:00+00:00", "method": "POST", "path": "/chat/completions",
+                "status": 200, "usage": {"input_tokens": 1, "output_tokens": 2}, "complete": True,
+                "model": "free/model:free",
+                "raw": {"name": name, "bytes": len(payload), "sha256": hashlib.sha256(payload).hexdigest(),
+                        "whole": True}}
+
+    def archived(self, task=None):
+        return sorted(path.name for path in
+                      (self.store.root / (task or self.task) / self.run).iterdir())
+
+    def test_archive_moves_the_raw_answers_and_keeps_the_metadata_without_payload(self):
+        first, second = self.spool_answer(b"FIXTURE-REFUSED"), self.spool_answer(b"FIXTURE-ACCEPTED")
+        self.store.archive(self.spool, [first, second], task_id=self.task, run_id=self.run,
+                           repository_id="Dimkox/Getzilla")
+        self.assertEqual(self.archived(), ["attempt-1.raw", "attempt-2.raw", "attempts.json"])
+        self.assertEqual((self.store.root / self.task / self.run / "attempt-2.raw").read_bytes(),
+                         b"FIXTURE-ACCEPTED")
+        self.assertEqual(os.listdir(self.spool), [])
+        metadata = (self.store.root / self.task / self.run / "attempts.json").read_text()
+        self.assertNotIn("FIXTURE", metadata)
+        document = json.loads(metadata)
+        self.assertEqual([item["attempt"] for item in document["attempts"]], [1, 2])
+        self.assertEqual(document["attempts"][1]["model"], "free/model:free")
+        self.assertEqual(document["attempts"][1]["sha256"], second["raw"]["sha256"])
+        self.assertEqual(self.store.root.lstat().st_mode & 0o777, 0o700)
+        self.assertEqual((self.store.root / self.task / self.run).lstat().st_mode & 0o777, 0o700)
+
+    def test_archive_is_idempotent_and_refuses_a_lost_or_changed_answer(self):
+        record = self.spool_answer(b"FIXTURE")
+        self.store.archive(self.spool, [record], task_id=self.task, run_id=self.run, repository_id="r")
+        self.store.archive(self.spool, [record], task_id=self.task, run_id=self.run, repository_id="r")
+        self.assertEqual((self.store.root / self.task / self.run / "attempt-1.raw").read_bytes(), b"FIXTURE")
+        import shutil
+        shutil.rmtree(self.store.root / self.task / self.run)
+        lost = self.spool_answer(b"LOST")
+        (self.spool / lost["raw"]["name"]).unlink()
+        with self.assertRaisesRegex(AttemptStoreError, "^raw_answer_missing$"):
+            self.store.archive(self.spool, [lost], task_id=self.task, run_id=self.run, repository_id="r")
+        import shutil
+        shutil.rmtree(self.store.root / self.task / self.run)
+        changed = self.spool_answer(b"CHANGED")
+        (self.spool / changed["raw"]["name"]).write_bytes(b"OTHER")
+        with self.assertRaisesRegex(AttemptStoreError, "^raw_answer_conflict$"):
+            self.store.archive(self.spool, [changed], task_id=self.task, run_id=self.run, repository_id="r")
+
+    def test_a_symlink_in_the_spool_or_the_store_is_never_followed(self):
+        outside = self.root / "outside.raw"
+        outside.write_bytes(b"OUTSIDE")
+        record = self.spool_answer(b"X")
+        (self.spool / record["raw"]["name"]).unlink()
+        (self.spool / record["raw"]["name"]).symlink_to(outside)
+        with self.assertRaisesRegex(AttemptStoreError, "^raw_answer_missing$"):
+            self.store.archive(self.spool, [record], task_id=self.task, run_id=self.run, repository_id="r")
+        self.assertEqual(outside.read_bytes(), b"OUTSIDE")
+
+    def test_the_terminal_success_of_the_task_removes_every_answer_of_every_run(self):
+        self.store.archive(self.spool, [self.spool_answer(b"A")], task_id=self.task, run_id=self.run,
+                           repository_id="r")
+        self.store.archive(self.spool, [self.spool_answer(b"B")], task_id=self.other, run_id=self.run,
+                           repository_id="r")
+        self.assertTrue(self.store.forget(self.task))
+        self.assertFalse((self.store.root / self.task).exists())
+        self.assertTrue((self.store.root / self.other / self.run / "attempt-1.raw").exists())
+        self.assertFalse(self.store.forget(self.task))
+
+    def test_the_sweep_deletes_expired_payloads_keeps_metadata_and_honours_the_task_status(self):
+        old = self.spool_answer(b"OLD")
+        self.store.archive(self.spool, [old, self.spool_answer(b"NEW")], task_id=self.task, run_id=self.run,
+                           repository_id="r")
+        self.clock.now += model_attempts.RETENTION_SECONDS + 60
+        done = self.spool_answer(b"FRESH")
+        self.store.archive(self.spool, [done], task_id=self.other, run_id=self.run, repository_id="r")
+        removed = self.store.sweep(status_of=lambda task_id: "needs_human")
+        self.assertEqual(removed, {"tasks": 0, "expired": 2})
+        self.assertEqual(self.archived(), ["attempts.json"])
+        self.assertTrue((self.store.root / self.other / self.run / "attempt-1.raw").exists())
+        # Repeated sweeps are idempotent; a task in its terminal success loses its directory.
+        self.assertEqual(self.store.sweep(status_of=lambda task_id: "needs_human"),
+                         {"tasks": 0, "expired": 0})
+        removed = self.store.sweep(status_of=lambda task_id: "ready_for_human" if task_id == self.other
+                                   else "needs_human")
+        self.assertEqual(removed, {"tasks": 1, "expired": 0})
+        self.assertFalse((self.store.root / self.other).exists())
+        # A status that cannot be read keeps the answers (fail closed) and raises nothing.
+        def unknown(task_id):
+            raise AttemptStoreError("task_status_unavailable")
+        self.assertEqual(self.store.sweep(status_of=unknown), {"tasks": 0, "expired": 0})
+
+    def test_nothing_before_the_retention_is_touched_and_an_unreadable_status_keeps_all(self):
+        self.store.archive(self.spool, [self.spool_answer(b"FRESH")], task_id=self.task, run_id=self.run,
+                           repository_id="r")
+        self.clock.now += model_attempts.RETENTION_SECONDS - 60
+        self.assertEqual(self.store.sweep(status_of=lambda task_id: "needs_human"), {"tasks": 0, "expired": 0})
+        self.assertEqual(self.archived(), ["attempt-1.raw", "attempts.json"])
+
+    def test_the_store_refuses_a_root_that_is_not_private_and_foreign_identities(self):
+        self.store.archive(self.spool, [self.spool_answer(b"A")], task_id=self.task, run_id=self.run,
+                           repository_id="r")
+        self.store.root.chmod(0o755)
+        with self.assertRaisesRegex(AttemptStoreError, "^store_not_private$"):
+            self.store.sweep()
+        self.store.root.chmod(0o700)
+        with self.assertRaisesRegex(AttemptStoreError, "^identity_invalid$"):
+            self.store.archive(self.spool, [], task_id="../" + self.task, run_id=self.run, repository_id="r")
+
+
+class LauncherWiringTests(unittest.TestCase):
+    def dispatch(self, runtime_root, spool, records, statuses):
+        profile = SimpleNamespace(runtime_root=runtime_root, model=None, repository_root=runtime_root)
+        service = Mock()
+        service.get_task.return_value = SimpleNamespace(status=statuses)
+        dispatch = LocalWriterDispatch.__new__(LocalWriterDispatch)
+        dispatch.profile, dispatch.service, dispatch.actor = profile, service, "worker"
+        return dispatch
+
+    def test_a_lost_raw_answer_ends_the_run_with_its_typed_reason(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "runtime").mkdir(mode=0o700)
+            record = {"raw": {"name": "1" * 25 + ".raw", "bytes": 1, "sha256": "a" * 64, "whole": True}}
+            dispatch = self.dispatch(root / "runtime", root / "spool", [record], "needs_human")
+            packet = SimpleNamespace(task_id="11111111-1111-4111-8111-111111111111",
+                                     run_id="22222222-2222-4222-8222-222222222222", repository_id="r")
+            from getzilla_factory.launcher import LauncherError
+            with self.assertRaisesRegex(LauncherError, "^model_attempts_raw_answer_missing$"):
+                dispatch._archive_attempts([record], packet, spool=root / "spool")
+
+    def test_the_retention_runs_before_the_dispatch_with_the_status_of_the_task(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            store = ModelAttemptStore(root)
+            store.archive(root, [], task_id="11111111-1111-4111-8111-111111111111",
+                          run_id="22222222-2222-4222-8222-222222222222", repository_id="r")
+            dispatch = self.dispatch(root, root, [], "ready_for_human")
+            dispatch._sweep_attempts()
+            self.assertFalse((root / "model-attempts" / "11111111-1111-4111-8111-111111111111").exists())
+            dispatch._forget_attempts("11111111-1111-4111-8111-111111111111")
+            dispatch.service.get_task.assert_called_with("11111111-1111-4111-8111-111111111111", actor="worker")
+
+
+if __name__ == "__main__":
+    unittest.main()

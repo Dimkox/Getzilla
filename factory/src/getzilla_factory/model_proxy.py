@@ -53,6 +53,16 @@ JOURNAL_CHECK_SECONDS = 2.0
 _PROXY_START_RECORD = {"kind": "proxy_start"}
 _USAGE_RECORD_FIELDS = {"received_at", "method", "path", "status", "usage", "complete"}
 _USAGE_RECORD_MODEL_FIELDS = _USAGE_RECORD_FIELDS | {"model"}
+# The raw answer of every upstream answer is spooled before the record of its usage is written and
+# before one byte of it reaches the writer (GZDEV-426, FR01): what a refused answer contained stays
+# provable after the run. The spool is beside the journal, in the private directory of the proxy;
+# the dispatcher of the worker moves each file into its protected store (model_attempts.py).
+RAW_RECORD_FIELDS = {"name", "bytes", "sha256", "whole"}
+_USAGE_RECORD_RAW_FIELDS = _USAGE_RECORD_MODEL_FIELDS | {"raw"}
+RAW_MAX_BYTES = 4 * 1024 * 1024
+# A spooled answer that no dispatcher collected (a worker that died before its archive) does not
+# stay in the runtime directory of the proxy: the sweep of the proxy start removes it after a day.
+RAW_SPOOL_RETENTION_SECONDS = 24 * 60 * 60
 _MODEL_IDENTIFIER = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:/-]{0,255}")
 _USAGE_TOKEN_FIELDS = {"input_tokens", "output_tokens", "reasoning_tokens", "cached_input_tokens", "cache_write_tokens"}
 # One request of the writer becomes one request of the proxy: the proxy rewrites the identity of
@@ -198,6 +208,13 @@ def usage_journal_path(socket_path: Path) -> Path:
     return socket_path.parent / (socket_path.name + ".usage.jsonl")
 
 
+def raw_spool_path(socket_path: Path) -> Path:
+    """The directory of the spooled raw answers: beside the journal, with the same custody."""
+    socket_path = Path(socket_path)
+    return socket_path.parent / (socket_path.name + ".raw")
+    return socket_path.parent / (socket_path.name + ".usage.jsonl")
+
+
 def read_usage_records(socket_path: Path, offset: int = 0) -> tuple[tuple[dict, ...], int]:
     """Return records from the offset and the snapshot size in bytes."""
     records, size, _ = snapshot_usage_journal(socket_path, offset)
@@ -256,12 +273,23 @@ def _decode_usage_record(line: bytes) -> dict:
     record = json.loads(line.decode("utf-8"))
     if record == _PROXY_START_RECORD:
         return record
-    if (not isinstance(record, dict) or set(record) not in (_USAGE_RECORD_FIELDS, _USAGE_RECORD_MODEL_FIELDS)
+    if (not isinstance(record, dict)
+            or set(record) not in (_USAGE_RECORD_FIELDS, _USAGE_RECORD_MODEL_FIELDS,
+                                  _USAGE_RECORD_FIELDS | {"raw"}, _USAGE_RECORD_RAW_FIELDS)
             or type(record["complete"]) is not bool or type(record["status"]) is not int
             or any(not isinstance(record[field], str) for field in ("received_at", "method", "path"))):
         raise ValueError("invalid usage record")
     if "model" in record and _model_identifier(record["model"]) is None:
         raise ValueError("invalid usage model")
+    if "raw" in record:
+        raw = record["raw"]
+        if (not isinstance(raw, dict) or set(raw) != RAW_RECORD_FIELDS
+                or type(raw["bytes"]) is not int or raw["bytes"] < 0 or type(raw["whole"]) is not bool
+                or (raw["name"] is None) != (raw["sha256"] is None)
+                or (raw["name"] is not None and (
+                    not isinstance(raw["name"], str) or not re.fullmatch(r"[0-9]{19,30}\.raw", raw["name"])
+                    or not isinstance(raw["sha256"], str) or not re.fullmatch(r"[0-9a-f]{64}", raw["sha256"])))):
+            raise ValueError("invalid raw answer record")
     usage = record["usage"]
     if usage is None and record["complete"] is False:
         return record
@@ -340,6 +368,7 @@ class ModelProxy:
         self._allowed_host = parts.hostname
         self._allowed_port = parts.port or (443 if parts.scheme == "https" else 80)
         self._usage_path = usage_journal_path(self.socket_path)
+        self._raw_path = raw_spool_path(self.socket_path)
         self._usage_journal_failed = False
         # The unit may name the one Host of the client itself (the loopback redirector of the
         # sandbox); the match against it is exact, and without it the behavior is unchanged.
@@ -366,6 +395,7 @@ class ModelProxy:
                 self._local_model != (self.socket_path == LOCAL_MODEL_PROXY)):
             raise ModelProxyError("model_proxy_local_socket_mismatch")
         self._remove_stale_socket()
+        self._sweep_raw_spool()
         with contextlib.suppress(OSError):
             self.socket_path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
         # The lock file is created by the proxy, never by the worker: the worker unit runs under
@@ -549,18 +579,64 @@ class ModelProxy:
         fact, complete, model = self._usage_fact(payload)
         if fact is None and not 200 <= status < 300:
             return True
-        return self._record_usage_fact(method, target, status, fact, complete, model=model)
+        return self._record_usage_fact(method, target, status, fact, complete, model=model, payload=payload)
 
     def _record_usage_fact(self, method: str, target: str, status: int, fact: dict | None, complete: bool,
-                           *, model: str | None = None) -> bool:
-        record = {"received_at": datetime.now(timezone.utc).isoformat(), "method": method,
+                           *, model: str | None = None, payload: bytes | None = None) -> bool:
+        received = datetime.now(timezone.utc)
+        record = {"received_at": received.isoformat(), "method": method,
                   "path": target, "status": status, "usage": fact, "complete": complete}
         if model is not None:
             record["model"] = model
+        if payload is not None:
+            # The raw answer is durable before the record names it, and the record is written
+            # before the answer is delivered: an answer whose raw copy was not written is refused
+            # like one whose usage was not recorded.
+            raw = self._spool_raw(payload, received)
+            if raw is None:
+                return False
+            record["raw"] = raw
         if self._append_usage_record(record):
             return True
         self._usage_journal_failed = True
         return False
+
+    def _spool_raw(self, payload: bytes, received: datetime) -> dict | None:
+        """Write one raw answer below the spool; None when the directory or the file refused it."""
+        import hashlib
+
+        kept = payload[:RAW_MAX_BYTES]
+        name = f"{received.timestamp():.9f}".replace(".", "") + ".raw"
+        try:
+            self._raw_path.mkdir(mode=0o700, exist_ok=True)
+            if not stat.S_ISDIR(self._raw_path.lstat().st_mode):
+                return None
+            descriptor = os.open(self._raw_path / name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW,
+                                 0o600)
+            with os.fdopen(descriptor, "wb") as handle:
+                handle.write(kept)
+                handle.flush()
+                os.fsync(handle.fileno())
+            directory = os.open(self._raw_path, os.O_RDONLY | os.O_DIRECTORY)
+            try:
+                os.fsync(directory)
+            finally:
+                os.close(directory)
+        except OSError:
+            return None
+        return {"name": name, "bytes": len(kept), "sha256": hashlib.sha256(kept).hexdigest(),
+                "whole": len(kept) == len(payload)}
+
+    def _sweep_raw_spool(self) -> None:
+        """Remove spooled answers that no dispatcher collected; a failure here keeps them."""
+        deadline = time.time() - RAW_SPOOL_RETENTION_SECONDS
+        try:
+            entries = list(self._raw_path.iterdir()) if self._raw_path.is_dir() else []
+            for path in entries:
+                if not path.is_symlink() and path.is_file() and path.stat().st_mtime < deadline:
+                    path.unlink()
+        except OSError:
+            pass
 
     def _append_usage_record(self, record: dict) -> bool:
         try:
