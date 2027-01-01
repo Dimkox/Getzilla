@@ -2620,3 +2620,5 @@
 2027-01-01T19:42Z push 0 PR#1345 84f760dc0924f515e264decee5ff4ee33e253a3c fix/packet-writer-semantic-retry (semantic retry of one packet: pure validation, one extra call at most, fixed hint, exact request budget; RED on base, 197 tests OK, fitness pass, gate pass; pin = head)
 2027-01-01T19:42Z review 0 PR#1345 84f760dc0924f515e264decee5ff4ee33e253a3c
 2027-01-01T19:45:23Z review_result INCONCLUSIVE PR#1345 84f760dc0924f515e264decee5ff4ee33e253a3c
+2027-01-01T20:10Z push 0 PR#1346 2a0374eecdbd2d68174b57abbe337bee92da7b4a fix/retry-issue-admission (pin = head; fitness pass; gate pass)
+2027-01-01T20:10Z review 0 PR#1346 2a0374eecdbd2d68174b57abbe337bee92da7b4a
