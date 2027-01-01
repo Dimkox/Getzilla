@@ -188,7 +188,9 @@ GF_CONSTRAINTS=<constraints> GF_TOOL_DIR=<toolkit>/factory/runtime bash
   (systemd 255 flushes `NRestarts` of a loaded unit only there: a stale count would refuse the
   restart verification below and the early admission of the intake for a worker that runs), the
   intake and the user publisher (errors ignored), then verify every unit reads inactive
-  (`is-active`, exit 3).
+  (`is-active`: exit 3, or 4 for a unit that is not installed — the export path unit is one the
+  operator installs; neither runs; any other answer is `quiesce_failed`). A quiesce that failed
+  and is tried again does not run the export and the publication a second time.
 - `intake_off` — `sudo -n nsenter -t 1 -n bash
   /opt/getzilla-factory/releases/<previous>/repository/factory/runtime/gf_deploy.sh intake-off
   <previous>`: the installed script of the previous release, which needs no toolkit values.
@@ -211,7 +213,11 @@ GF_CONSTRAINTS=<constraints> GF_TOOL_DIR=<toolkit>/factory/runtime bash
   deployed stages `release <sha>`, `clone <sha>`, `units <sha>` and `bootstrap factory_lab`
   (the migrations of the database of the stand: the server answers ready only on a complete
   schema, so they are applied before `restart` verifies the worker).
-- `rebind` — the issue: the chosen one for transition B (read again at this stage: it must still
+- `rebind` — the issue: the chosen one for transition B (the tip of the base is read first: a
+  tip that moved while the transition ran sends the document back to idle with one PASS event
+  `tip_moved`, nothing is bound and the idle rules qualify the new tip — a new issue is never
+  bound to the release the next transition leaves; an answer git does not give is the wait
+  `base_unavailable`; read again at this stage: the issue must still
   be open, labelled, without a task and admitted by the intake rule; `issue_changed` rolls back
   to the previous issue, an answer GitHub does not give is the wait `issue_unavailable`),
   otherwise the next open `factory` issue without a task that the intake would admit, or the
@@ -269,6 +275,14 @@ unit again. The automerge (`gz-automerge.timer` with the reviewed Linux drop-in)
 cycle units: it merges a reviewed pull request into the base while the stand is idle and is
 stopped and disabled while the stand moves to a release (the stage `packet-worker` refuses a
 cutover otherwise).
+
+The system units of the publication are installed by the operator of the stand, not by a stage
+of `gf_deploy.sh` (its `units` stage installs the server and the worker only):
+`getzilla-factory-publish-export.path` comes from the template of the release
+(`factory/runtime/getzilla-factory-publish-export.path.in`, no placeholders) as
+`/etc/systemd/system/getzilla-factory-publish-export.path`; the service and the timer of the
+export exist from the Linux-only profile. A missing path unit is not a failure of `quiesce`; the
+export then runs by its timer only.
 
 The coordinator and the publisher are user units of the operator and read the store with the
 runtime role: `%h/.config/getzilla/factory-runtime.env` (mode 0600) holds the
