@@ -126,6 +126,37 @@ class IntegrityError(StoreError):
     pass
 
 
+# SQLSTATE values by which PostgreSQL itself says "later": no server answer at all (the sqlstate
+# is None: refused, timeout), the system is starting up, a connection failed, a slot or a statement
+# is busy. Every other answer of the server, and every fault that is not a database error, is a
+# state that no restart corrects.
+DATABASE_LATER_SQLSTATES = frozenset({"57P03", "08000", "08003", "08006", "08001", "08004", "53300", "57014"})
+
+
+def database_fault(cause: BaseException | None) -> tuple[BaseException | None, bool]:
+    """The database error below the wrappers of the store, and whether it says "later".
+
+    The store answers connection faults with StoreUnavailable; that wrapper alone does not tell
+    whether the environment becomes valid by itself. The decision reads the psycopg error below
+    the wrappers (``__cause__``, then ``__context__``). No database error, or one that is not an
+    OperationalError, means a permanent state. The text of the error is never returned.
+    """
+    import psycopg
+
+    error = None
+    seen: set[int] = set()
+    while cause is not None and id(cause) not in seen and len(seen) < 16:
+        seen.add(id(cause))
+        if isinstance(cause, psycopg.Error):
+            error = cause
+            break
+        cause = cause.__cause__ or cause.__context__
+    sqlstate = getattr(error, "sqlstate", None)
+    transient = isinstance(error, psycopg.OperationalError) and (
+        sqlstate is None or str(sqlstate) in DATABASE_LATER_SQLSTATES)
+    return error, transient
+
+
 @dataclass(frozen=True)
 class ResultAdmission:
     envelope_digest: str

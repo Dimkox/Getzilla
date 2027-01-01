@@ -4218,6 +4218,8 @@
         "factory/src/getzilla_factory/landing_backend_api.py",
         "factory/src/getzilla_factory/landing_host.py",
         "factory/src/getzilla_factory/landing_server.py",
+        "factory/src/getzilla_factory/notify.py",
+        "factory/src/getzilla_factory/readiness.py",
         "factory/src/getzilla_factory/server.py",
         "factory/src/getzilla_factory/settings.py",
         "factory/tests/test_runtime_installer.py",
