@@ -346,8 +346,10 @@ class Operator:
             if len(part) < 100:
                 break
         # 300 files or more are never read whole, so they prove nothing.
-        require(_change_of(expected.get("files")) is not None and _change_of(actual) is not None
-                and _change_of(expected.get("files")) == _change_of(actual), "previous mission head changed")
+        recorded_change = _change_of(expected.get("files"))
+        require(recorded_change is not None and _change_of(actual) is not None
+                and recorded_change == _change_of(actual), "previous mission head changed")
+        _same_modes(read, recorded, head, [name for name, _, _ in recorded_change])
         return dict(head=head, updated_from=parents[1])
 
     def completed_pr(self, number, manifest):
@@ -665,6 +667,44 @@ def _change_of(files):
             return None
         change.append((item["filename"], item["status"], item["patch"]))
     return sorted(change, key=lambda entry: entry[0])
+
+
+def _modes(read, sha):
+    """The mode of every blob of one commit, read from its recursive tree (never a truncated one)."""
+    tree = read(GITHUB + "git/trees/" + sha + "?recursive=1")
+    require(type(tree) is dict and tree.get("truncated") is False and type(tree.get("tree")) is list,
+            "previous mission head changed")
+    modes = {}
+    for item in tree["tree"]:
+        require(type(item) is dict and isinstance(item.get("path"), str), "previous mission head changed")
+        modes[item["path"]] = item.get("mode") if item.get("type") == "blob" else None
+    return modes
+
+
+def _modes(read, sha):
+    """The mode of every blob of one commit, read from its recursive tree (never a truncated one)."""
+    tree = read(GITHUB + "git/trees/" + sha + "?recursive=1")
+    require(type(tree) is dict and tree.get("truncated") is False and type(tree.get("tree")) is list,
+            "previous mission head changed")
+    modes = {}
+    for item in tree["tree"]:
+        require(type(item) is dict and isinstance(item.get("path"), str), "previous mission head changed")
+        modes[item["path"]] = item.get("mode") if item.get("type") == "blob" else None
+    return modes
+
+
+def _same_modes(read, recorded, head, names):
+    """The mode of every changed file is the same at the recorded head and at the new head.
+
+    The publication check permits changes of regular files only (mode 100644), and the files of
+    the compare and of the pull request carry no mode: a merge that changes the mode of a file
+    would pass the comparison of the patches. The recursive tree of both heads is the proof; a
+    file that is not a blob in both trees refuses.
+    """
+    before = _modes(read, recorded)
+    after = _modes(read, head)
+    for name in names:
+        require(before.get(name) is not None and before[name] == after.get(name), "previous mission head changed")
 
 
 def candidate_branch(manifest, base_ref):

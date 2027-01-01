@@ -413,6 +413,7 @@ class PublicationTests(unittest.TestCase):
                       title=title, body=body)
         opened = dict(closed, state="open", merged=False, merged_at=None, merge_commit_sha=None)
         files = [dict(filename="a.py", status="modified", patch="@@ -1 +1 @@\n-x\n+y")]
+        tree = dict(truncated=False, tree=[dict(path="a.py", mode="100644", type="blob")])
         change = dict(status="ahead", ahead_by=6, behind_by=0, files=files)
         other = [dict(filename="a.py", status="modified", patch="@@ -1 +1 @@\n-x\n+z")]
         proof = dict(head=update, updated_from=moved)
@@ -442,9 +443,9 @@ class PublicationTests(unittest.TestCase):
         # Merged: the update is one merge of the base into the recorded head, the change is the same change.
         commit = dict(sha=merge, parents=[dict(sha=moved), dict(sha=update)])
         good_update = dict(sha=update, parents=[dict(sha=recorded), dict(sha=moved)])
-        with answers(closed, change, good_update, change, change, files, commit, change) as api:
+        with answers(closed, change, good_update, change, change, files, tree, tree, commit, change) as api:
             publish.publish(self.outbox, self.state, self.remote, base_ref=branch, issue_number=964)
-        self.assertEqual(api.call_count, 8)
+        self.assertEqual(api.call_count, 10)
         entry = json.loads(journal.read_bytes())
         self.assertIs(entry["retired"], True)
         self.assertEqual(entry["reconciled"], proof)
@@ -458,9 +459,10 @@ class PublicationTests(unittest.TestCase):
         export.save(journal, dict(stage="reviewed", number=31, manifest=meta, base_ref=branch))
         full = [dict(filename=f"m{i}.py", status="modified", patch=f"@@ -1 +1 @@\n-x\n+y{i}") for i in range(150)]
         compare = dict(status="ahead", ahead_by=6, behind_by=0, files=full)
-        with answers(closed, compare, good_update, compare, compare, full[:100], full[100:], commit, compare) as api:
+        forest = dict(truncated=False, tree=[dict(path=f"m{i}.py", mode="100644", type="blob") for i in range(150)])
+        with answers(closed, compare, good_update, compare, compare, full[:100], full[100:], forest, forest, commit, compare) as api:
             publish.publish(self.outbox, self.state, self.remote, base_ref=branch, issue_number=964)
-        self.assertEqual(api.call_count, 9)
+        self.assertEqual(api.call_count, 11)
         self.assertIs(json.loads(journal.read_bytes())["retired"], True)
 
         # The wait stops the publisher at once: a result after the previous mission is not published.
@@ -474,20 +476,29 @@ class PublicationTests(unittest.TestCase):
 
         for name, replies in (
                 ("first parent is not the recorded head",
-                 [closed, change, dict(sha=update, parents=[dict(sha=moved), dict(sha=recorded)]), change, change, files, commit, change]),
-                ("update is not a merge", [closed, change, dict(sha=update, parents=[dict(sha=recorded)]), change, change, files, commit, change]),
-                ("update sha differs", [closed, change, dict(good_update, sha="f" * 40), change, change, files, commit, change]),
+                 [closed, change, dict(sha=update, parents=[dict(sha=moved), dict(sha=recorded)]), change, change, files, tree, tree, commit, change]),
+                ("update is not a merge", [closed, change, dict(sha=update, parents=[dict(sha=recorded)]), change, change, files, tree, tree, commit, change]),
+                ("update sha differs", [closed, change, dict(good_update, sha="f" * 40), change, change, files, tree, tree, commit, change]),
                 ("other parent left the line of the base",
-                 [closed, change, good_update, dict(change, status="diverged"), change, files, commit, change]),
+                 [closed, change, good_update, dict(change, status="diverged"), change, files, tree, tree, commit, change]),
                 ("other parent is behind the base",
-                 [closed, change, good_update, dict(change, status="behind", behind_by=2), change, files, commit, change]),
+                 [closed, change, good_update, dict(change, status="behind", behind_by=2), change, files, tree, tree, commit, change]),
                 ("pull request change differs", [closed, change, good_update, change, change, other, commit]),
                 ("pull request change is a page", [closed, change, good_update, change, change, files * 300, commit]),
                 ("pull request change is not read", [closed, change, good_update, change, change, dict(files=files), commit]),
-                ("compare answer is not a dict", [closed, change, good_update, change, change, [], files, commit, change]),
+                ("compare answer is not a dict", [closed, change, good_update, change, change, [], files, tree, tree, commit, change]),
                 ("files answer is not a list", [closed, change, good_update, change, change, change, dict(files=files), commit, change]),
-                ("files of the first page differ", [closed, change, good_update, change, change, other, files, commit, change]),
-                ("closed without a merge", [dict(closed, merged=False, merged_at=None), change, change, change, files, commit, change]),
+                ("files of the first page differ", [closed, change, good_update, change, change, other, files, tree, tree, commit, change]),
+                ("the mode of a file changed", [closed, change, good_update, change, change, files, tree,
+                                                  dict(truncated=False, tree=[dict(path="a.py", mode="100755", type="blob")]),
+                                                  commit, change]),
+                ("a file left the tree of the new head", [closed, change, good_update, change, change, files, tree,
+                                                          dict(truncated=False, tree=[]), commit, change]),
+                ("the tree of the new head is truncated", [closed, change, good_update, change, change, files, tree,
+                                                           dict(truncated=True, tree=[]), commit, change]),
+                ("the tree is not read", [closed, change, good_update, change, change, files, tree, dict(files=files),
+                                          commit, change]),
+                ("closed without a merge", [dict(closed, merged=False, merged_at=None), change, change, change, files, tree, tree, commit, change]),
                 ("a file without a patch", [closed, change, good_update, change,
                                             dict(change, files=[dict(filename="a.py", status="modified")]),
                                             [dict(filename="a.py", status="modified")], commit, change]),
@@ -495,7 +506,7 @@ class PublicationTests(unittest.TestCase):
                               dict(change, files=[dict(filename="b.py", status="renamed", patch="")]),
                               [dict(filename="b.py", status="renamed", patch="")], commit, change]),
                 ("a parent of the update is not an object", [closed, change, dict(good_update, parents=["a", "b"]),
-                                                             change, change, files, commit, change]),
+                                                             change, change, files, tree, tree, commit, change]),
                 ("a parent of the merge is not an object", [closed, change, good_update, change, change, files,
                                                             dict(commit, parents=["a", "b"]), change]),
                 ("merge second parent is not the pull request head",
