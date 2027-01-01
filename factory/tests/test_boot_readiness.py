@@ -125,12 +125,35 @@ class FailureReasonTests(unittest.TestCase):
             _sql_error(psycopg.OperationalError, "starting up", "57P03"),
             _sql_error(psycopg.OperationalError, "connection failure", "08006"),
             _sql_error(psycopg.OperationalError, "too many connections", "53300"),
-            _sql_error(psycopg.OperationalError, "canceling statement due to statement timeout", "57014"),
         ):
             with self.subTest(sqlstate=cause.sqlstate):
                 error = server._database_failure(cause)
                 self.assertIs(error.reason, DATABASE_UNAVAILABLE)
                 self.assertEqual(str(error), "database capabilities are not ready")
+
+    def test_a_canceled_statement_is_permanent(self):
+        # The readiness statements are short reads; their timeout is a fault that no restart corrects
+        # (security review of PR #1348).
+        canceled = _sql_error(psycopg.OperationalError, "canceling statement due to statement timeout",
+                              "57014")
+        self.assertIs(server._database_failure(canceled).reason, DATABASE_STATE_INVALID)
+        self.assertNotIn("57014", store.DATABASE_LATER_SQLSTATES)
+
+    def test_both_the_cause_and_the_context_of_a_wrapper_are_followed(self):
+        # A wrapper raised inside an except block of a non-database error keeps that error as its
+        # context and the database error as its cause (security review of PR #1348).
+        try:
+            raise _sql_error(psycopg.OperationalError, "connection refused")
+        except psycopg.Error as refused:
+            try:
+                raise ValueError("not a database error")
+            except ValueError as foreign:
+                try:
+                    raise store.StoreUnavailable("database unavailable") from refused
+                except store.StoreError as unavailable:
+                    unavailable.__context__ = foreign
+                    failure = server._database_failure(unavailable)
+        self.assertIs(failure.reason, DATABASE_UNAVAILABLE)
 
     def test_a_refused_login_a_missing_schema_and_a_foreign_fault_are_permanent(self):
         for cause in (

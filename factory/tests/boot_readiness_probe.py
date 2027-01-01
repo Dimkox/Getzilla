@@ -235,10 +235,18 @@ class Probe:
                         timeout=20)
         return [line[:240] for line in read.stdout.splitlines()[-limit:] if line.strip()]
 
+    def _serving(self, row: dict) -> bool:
+        """The API answers and, under Type=notify, systemd has released the units ordered after it.
+        uvicorn accepts connections while the startup of the application still runs: a 200 alone
+        says nothing about READY=1."""
+        contract = self.evidence["unit_contract"]
+        assert isinstance(contract, dict)
+        return row["ready"] == 200 and (contract.get("Type") != "notify" or row["ActiveState"] == "active")
+
     def _wait_ready(self, deadline: float, **fields: object) -> dict | None:
         while time.monotonic() < deadline:
             row = self._sample(**fields)
-            if row["ready"] == 200:
+            if self._serving(row):
                 return row
             time.sleep(0.25)
         return None
@@ -282,7 +290,7 @@ class Probe:
             row = self._sample(database_ready=_database_ready(container["id"]))
             if row["database_ready"] and database_ready_at is None:
                 database_ready_at = row["t"]
-            if row["ready"] == 200:
+            if self._serving(row):
                 ready_row = row
                 break
             time.sleep(0.5)

@@ -29,8 +29,9 @@ def probe(socket_path: Path) -> tuple[int, str]:
     if not socket_path.is_absolute():
         return 2, "socket_path_must_be_absolute"
     try:
+        # No proxy from the environment: the API is reached through its socket only.
         with httpx.Client(transport=httpx.HTTPTransport(uds=str(socket_path)), timeout=_PROBE_SECONDS,
-                          base_url="http://factory.local") as client:
+                          base_url="http://factory.local", trust_env=False) as client:
             response = client.get("/health/ready")
     except httpx.ConnectError:
         return 1, SOCKET_NOT_SERVING
