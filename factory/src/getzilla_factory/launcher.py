@@ -907,7 +907,8 @@ class LocalWriterDispatch:
                 self._quarantine_unknown_usage(handle, pulse.lease or lease,
                                                "model_writer_usage_unavailable: no completed model call")
                 raise LauncherError("model_writer_usage_unavailable")
-            # The packet client sends one request, or exactly one retry after invalid JSON.
+            # The packet client sends one request, or exactly one retry (an answer that is not JSON,
+            # or an edit that does not apply to the files).
             # The locked journal is ordered; the final complete answer supplies the outcome model.
             if model.client_id == packet_client.CLIENT and len(records) in (1, 2):
                 actual = records[-1].get("model")

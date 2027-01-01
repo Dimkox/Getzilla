@@ -61,7 +61,7 @@ class PacketClientTests(unittest.TestCase):
         self.assertEqual(call.call_count, 2)
         self.assertEqual(call.call_args_list[0].args, call.call_args_list[1].args)
         self.assertEqual(call.call_args_list[0].kwargs, {})
-        self.assertEqual(call.call_args_list[1].kwargs, {"retry": True})
+        self.assertEqual(call.call_args_list[1].kwargs, {"retry": "json"})
         self.assertNotIn("INCORRECT RESPONSE", str(call.call_args_list))
         self.assertEqual((self.tree / "answer.py").read_text(), "value = 2\n")
 
@@ -84,6 +84,111 @@ class PacketClientTests(unittest.TestCase):
                 packet_client.apply(self.task, self.paths, root=self.tree)
         self.assertEqual(call.call_count, 2)
         self.assertEqual((self.tree / "answer.py").read_text(), "value = 1\n")
+
+    def semantic_reply(self, old=" ", new="number"):
+        return dict(self.reply, choices=[dict(finish_reason="stop", message=dict(content=json.dumps(
+            {"edits": [{"path": "answer.py", "old": old, "new": new}]})))])
+
+    def test_an_edit_that_does_not_apply_is_asked_once_again_and_then_applied(self):
+        # The first answer is valid JSON, but its old text occurs twice (the file is "value = 1"):
+        # the model is asked once more with the fixed hint, the second answer is applied in full.
+        self.retry_task()
+        with patch.object(packet_client, "request", side_effect=[self.semantic_reply(), self.reply]) as call:
+            packet_client.apply(self.task, self.paths, root=self.tree)
+        self.assertEqual(call.call_count, 2)
+        self.assertEqual(call.call_args_list[1].kwargs, {"retry": "semantic"})
+        self.assertEqual((self.tree / "answer.py").read_text(), "value = 2\n")
+
+    def test_a_missing_old_text_is_asked_once_again_too(self):
+        self.retry_task()
+        with patch.object(packet_client, "request", side_effect=[self.semantic_reply(old="absent"), self.reply]) as call:
+            packet_client.apply(self.task, self.paths, root=self.tree)
+        self.assertEqual(call.call_count, 2)
+        self.assertEqual((self.tree / "answer.py").read_text(), "value = 2\n")
+
+    def test_two_answers_whose_edits_do_not_apply_refuse_without_a_write(self):
+        self.retry_task()
+        with patch.object(packet_client, "request", side_effect=[self.semantic_reply(), self.semantic_reply("no")]) as call:
+            with self.assertRaisesRegex(packet_client.Refusal, "^non_unique_edit$"):
+                packet_client.apply(self.task, self.paths, root=self.tree)
+        self.assertEqual(call.call_count, 2)
+        self.assertEqual((self.tree / "answer.py").read_text(), "value = 1\n")
+
+    def test_json_and_semantic_failures_share_one_retry(self):
+        self.retry_task()
+        bad = self.bad_json_reply()
+        for first, second, expected in ((bad, self.semantic_reply(), "non_unique_edit"),
+                                        (self.semantic_reply(), bad, "non_unique_edit"),
+                                        (self.semantic_reply(), dict(self.reply, model="vendor/other:free"),
+                                         "model_id_mismatch")):
+            with self.subTest(expected=expected), patch.object(packet_client, "request",
+                                                               side_effect=[first, second]) as call:
+                with self.assertRaisesRegex(packet_client.Refusal, "^" + expected + "$"):
+                    packet_client.apply(self.task, self.paths, root=self.tree)
+                self.assertEqual(call.call_count, 2)
+                self.assertEqual((self.tree / "answer.py").read_text(), "value = 1\n")
+
+    def test_a_valid_first_answer_is_one_call(self):
+        self.retry_task()
+        self.assertEqual(len(self.run_client().call_args_list), 1)
+
+    def test_the_semantic_retry_needs_the_time_of_its_own_request(self):
+        self.retry_task(seconds=359)
+        with patch.object(packet_client, "request", side_effect=[self.semantic_reply()]) as call:
+            with self.assertRaisesRegex(packet_client.Refusal, "^non_unique_edit$"):
+                packet_client.apply(self.task, self.paths, root=self.tree)
+        call.assert_called_once()
+        sources = {"answer.py": "a" * 70000}
+        self.retry_task(seconds=599)
+        with patch.object(packet_client, "request", side_effect=[self.semantic_reply()]) as call:
+            with self.assertRaisesRegex(packet_client.Refusal, "^non_unique_edit$"):
+                packet_client._request_edits(self.task, sources)
+        self.assertEqual(call.call_count, 1)
+
+    def test_the_semantic_hint_is_one_fixed_sentence_and_nothing_of_the_answer(self):
+        import socket
+
+        raw = json.dumps(self.reply).encode()
+        response = b"HTTP/1.1 200 OK\r\nContent-Length: " + str(len(raw)).encode() + b"\r\n\r\n" + raw
+        with patch.object(socket, "socket") as sock:
+            client = sock.return_value.__enter__.return_value
+            client.makefile.return_value.__enter__.return_value.read.return_value = response
+            packet_client.request("same task", {"answer.py": "value = 1"})
+            packet_client.request("same task", {"answer.py": "value = 1"}, retry="semantic")
+            sent = [json.loads(c.args[0].split(b"\r\n\r\n", 1)[1]) for c in client.sendall.call_args_list]
+        self.assertEqual(sent[0]["model"], sent[1]["model"])
+        self.assertEqual(sent[0]["messages"][1], sent[1]["messages"][1])
+        hint = sent[1]["messages"][0]["content"]
+        self.assertEqual(hint, sent[0]["messages"][0]["content"] + packet_client.RETRY_HINTS["semantic"])
+        self.assertNotIn("value", hint.split("listed files.")[1])
+
+    def test_one_bad_edit_among_several_refuses_the_whole_answer_until_it_applies(self):
+        (self.tree / "other.py").write_text("alpha\n")
+        self.paths = ["answer.py", "other.py"]
+        self.task["packet"]["capability_policy"]["allowed_paths"] = self.paths
+        both = dict(self.reply, choices=[dict(finish_reason="stop", message=dict(content=json.dumps({"edits": [
+            {"path": "answer.py", "old": "value = 1", "new": "value = 2"},
+            {"path": "other.py", "old": "omega", "new": "beta"}]})))])
+
+        def good(new):
+            return dict(both, choices=[dict(finish_reason="stop", message=dict(content=json.dumps({"edits": [
+                {"path": "answer.py", "old": "value = 1", "new": new},
+                {"path": "other.py", "old": "alpha", "new": "beta"}]})))])
+        self.retry_task()
+        with patch.object(packet_client, "request", side_effect=[both, good("value = 3")]) as call:
+            packet_client.apply(self.task, self.paths, root=self.tree)
+        self.assertEqual(call.call_count, 2)
+        self.assertEqual(((self.tree / "answer.py").read_text(), (self.tree / "other.py").read_text()),
+                         ("value = 3\n", "beta\n"))
+        (self.tree / "answer.py").write_text("value = 1\n")
+        (self.tree / "other.py").write_text("alpha\n")
+        for second in (both, good("x" * 5000)):
+            with self.subTest(second=second), patch.object(packet_client, "request", side_effect=[both, second]) as call:
+                with self.assertRaisesRegex(packet_client.Refusal, "^non_unique_edit$|^output_too_large$"):
+                    packet_client.apply(self.task, self.paths, root=self.tree)
+                self.assertEqual(call.call_count, 2)
+                self.assertEqual(((self.tree / "answer.py").read_text(), (self.tree / "other.py").read_text()),
+                                 ("value = 1\n", "alpha\n"))
 
     def test_retry_transport_failure_preserves_first_refusal(self):
         self.retry_task()
@@ -192,7 +297,12 @@ class PacketClientTests(unittest.TestCase):
         self.retry_task(seconds=631)
         self.task["packet"]["limits"]["wall_seconds"] = 700
         self.task["packet"]["plan"]["stages"][1]["wall_seconds"] = 610
-        with patch.object(packet_client, "request", side_effect=[self.bad_json_reply(), self.reply]) as call:
+        # The second answer must apply to these sources: "ba" occurs once in the file of 70 000 letters.
+        sources = {"answer.py": "b" + "a" * 69999}
+        self.task["packet"]["limits"]["max_output_bytes"] = 100000
+        fitting = dict(self.reply, choices=[dict(finish_reason="stop", message=dict(content=json.dumps({"edits": [
+            {"path": "answer.py", "old": "ba", "new": "ca"}]})))])
+        with patch.object(packet_client, "request", side_effect=[self.bad_json_reply(), fitting]) as call:
             self.assertEqual(len(packet_client._request_edits(self.task, sources)), 1)
         self.assertEqual(call.call_count, 2)
 
@@ -232,7 +342,7 @@ class PacketClientTests(unittest.TestCase):
             ("model_id_mismatch", dict(self.reply, model="vendor/model")),
             ("finish_reason_not_stop", dict(self.reply, choices=choices("{}", "length"))),
             ("invalid_edits", dict(self.reply, choices=choices('{"edits":[]}'))),
-            ("non_unique_edit", dict(self.reply, choices=choices('{"edits":[{"path":"answer.py","old":"not found","new":"x"}]}'))),
+            ("edit_target_invalid", dict(self.reply, choices=choices('{"edits":[{"path":"private","old":"x","new":"y"}]}'))),
             ("model_response_unavailable", OSError("transport")),
         ):
             with self.subTest(expected=expected), patch.object(packet_client, "request", side_effect=[response]) as call:
