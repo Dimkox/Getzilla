@@ -681,18 +681,6 @@ def _modes(read, sha):
     return modes
 
 
-def _modes(read, sha):
-    """The mode of every blob of one commit, read from its recursive tree (never a truncated one)."""
-    tree = read(GITHUB + "git/trees/" + sha + "?recursive=1")
-    require(type(tree) is dict and tree.get("truncated") is False and type(tree.get("tree")) is list,
-            "previous mission head changed")
-    modes = {}
-    for item in tree["tree"]:
-        require(type(item) is dict and isinstance(item.get("path"), str), "previous mission head changed")
-        modes[item["path"]] = item.get("mode") if item.get("type") == "blob" else None
-    return modes
-
-
 def _same_modes(read, recorded, head, names):
     """The mode of every changed file is the same at the recorded head and at the new head.
 
