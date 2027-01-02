@@ -3,7 +3,12 @@ Description=Getzilla Factory server
 After=network.target
 
 [Service]
-Type=simple
+# The server sends READY=1 to systemd after its startup checks (runtime role, schema version,
+# capacity and accounting consistency, attestor) and after the application is initialized. The
+# worker and the reconcile unit are ordered After= this unit and so start against an API that
+# answers; before the first READY the unit is "activating", never "active".
+Type=notify
+NotifyAccess=main
 User=getzilla-factory
 Group=getzilla-factory
 UMask=0077
@@ -25,6 +30,10 @@ Environment=PYTHONUNBUFFERED=1
 EnvironmentFile=/etc/getzilla-factory/factory.env
 Restart=on-failure
 RestartSec=5
+# A transient refusal (the database is not up yet, it recovers, it answers again) leaves status 1
+# and is retried. A permanent one (schema, role, consistency, configuration) leaves 78: the unit
+# stays failed with its typed reason in the status; no restart can correct it.
+RestartPreventExitStatus=78
 TimeoutStopSec=60
 KillMode=control-group
 NoNewPrivileges=true
