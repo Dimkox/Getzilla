@@ -177,7 +177,10 @@ GF_CONSTRAINTS=<constraints> GF_TOOL_DIR=<toolkit>/factory/runtime bash
   and its diagnostic carries a reason of `RECOVERABLE_FAILURES` (today `non_unique_edit`, the
   edit of the writer that named a file twice). The generations are read
   (`NEWEST_TASK_QUERY`: newest generation, state, repairs, limit, failure class, diagnostic
-  of every issue task) only when no fresh issue is next; a line that is not seven fields
+  of every issue task of the base branch — the identity of a task carries its branch, a refusal
+  of another branch is not its evidence; a generation that still runs has no terminal proposal
+  and keeps its line, which is the proof of a started intake) only when no fresh issue is
+  next; a line that is not seven fields
   with digits in its numbers is no answer and nothing is admitted. A fresh issue comes
   first. The chosen issue is released through the deployed stage `retry-issue <installed
   release>` of the toolkit of the installed release (it proves the refusal and that the

@@ -2186,7 +2186,7 @@ class ReissueTests(StepCase):
                   "-d", "factory_lab", "-At", "-c", coordinator.NEWEST_TASK_QUERY]
         self.commands.rules = [rule for rule in self.commands.rules if rule[0] != tuple(prefix)]
         self.commands.answer(prefix, code=code, stdout="".join(
-            f"Dimkox/Getzilla/issues/{issue}|{generation}|{state}|{repairs}|{limit}|{failure}|{diagnostic}\n"
+            f"dimkox/getzilla/refs/heads/l5/linux-only-20261225/issues/{issue}|{generation}|{state}|{repairs}|{limit}|{failure}|{diagnostic}\n"
             for issue, generation, state, repairs, limit, failure, diagnostic in rows))
 
     def ready(self, rows, deploy=True):
@@ -2274,14 +2274,31 @@ class ReissueTests(StepCase):
     def test_24g_a_damaged_line_of_the_generations_is_no_answer(self):
         prefix = [*NS, "docker", "exec", "getzilla-factory-postgres", "psql", "-U", "postgres",
                   "-d", "factory_lab", "-At", "-c", coordinator.NEWEST_TASK_QUERY]
-        for stdout in ("Dimkox/Getzilla/issues/101|2\n", "x|a|needs_human|0|3||\n",
-                       "Dimkox/Getzilla/issues/101|two|needs_human|0|3||\n"):
+        base = "dimkox/getzilla/refs/heads/l5/linux-only-20261225/issues/"
+        for stdout in (base + "101|2\n", "x|a|needs_human|0|3||\n", base + "101|two|needs_human|0|3||\n"):
             with self.subTest(stdout=stdout):
                 self.commands.answer(prefix, stdout=stdout)
                 self.assertIsNone(coordinator._newest_tasks(self.commands))
                 self.commands.rules.clear()
-        self.commands.answer(prefix, stdout="Dimkox/Getzilla/issues/101|2|needs_human|0|3||\n")
+        self.commands.answer(prefix, stdout=base + "101|2|needs_human|0|3||\n")
         self.assertEqual(coordinator._newest_tasks(self.commands), {101: (2, "needs_human", 0, 3, "", "")})
+
+    def test_24h_the_refusal_of_another_branch_of_the_repository_is_not_its_evidence(self):
+        # The identity of a task carries its branch: a recoverable refusal of the main branch of
+        # the same issue number does not make the Linux-only task reissuable.
+        self.ready([], deploy=False)
+        prefix = [*NS, "docker", "exec", "getzilla-factory-postgres", "psql", "-U", "postgres",
+                  "-d", "factory_lab", "-At", "-c", coordinator.NEWEST_TASK_QUERY]
+        self.commands.rules = [rule for rule in self.commands.rules if rule[0] != tuple(prefix)]
+        self.commands.answer(prefix, stdout=(
+            "dimkox/getzilla/refs/heads/main/issues/101|2|needs_human|0|3|validation|" + NON_UNIQUE + "\n"
+            "dimkox/getzilla/refs/heads/l5/linux-only-20261225/issues/101|2|needs_human|0|3|security|refused\n"))
+        self.assertEqual(coordinator._newest_tasks(self.commands), {101: (2, "needs_human", 0, 3, "security",
+                                                                          "refused")})
+        self.assertEqual(coordinator._reissuable(coordinator._newest_tasks(self.commands)), {})
+        result = self.step()
+        self.assertEqual((result.stage, result.result, result.reason), ("idle", "nothing", "up_to_date"))
+        self.deploy.assert_not_called()
 
 
 if __name__ == "__main__":

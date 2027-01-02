@@ -149,17 +149,22 @@ PSQL = NSENTER + ("docker", "exec", "getzilla-factory-postgres", "psql", "-U", "
                   "-d", "factory_lab", "-At", "-c")
 STATUS_QUERY = "SELECT state, count(*) FROM factory.tasks GROUP BY state"
 SOURCE_QUERY = "SELECT DISTINCT source_id FROM factory.tasks WHERE source_type='github_issue_projection'"
-# The newest generation of every issue task with the terminal proposal of that generation: source id,
-# generation, state, repair count, repair limit, failure class and diagnostic, one line per issue.
+# The newest generation of every issue task with the terminal proposal of that generation (a
+# generation that still runs or waits has none: the left join keeps its line, the proof of a
+# started intake): source id, generation, state, repair count, repair limit, failure class and
+# diagnostic, one line per issue.
 NEWEST_TASK_QUERY = (
     "SELECT t.source_id || '|' || t.generation || '|' || t.state || '|' || t.repair_count || '|' || "
     "t.repair_limit || '|' || coalesce(p.body->>'failure_class', '') || '|' || "
     "coalesce(p.body->>'diagnostic', '') "
-    "FROM factory.tasks t JOIN LATERAL (SELECT q.body FROM factory.execution_proposals q "
+    "FROM factory.tasks t LEFT JOIN LATERAL (SELECT q.body FROM factory.execution_proposals q "
     "WHERE q.task_id = t.task_id AND q.proposal_kind = 'terminal' "
     "ORDER BY q.producer_sequence DESC LIMIT 1) p ON true "
     "WHERE t.source_type = 'github_issue_projection' AND t.generation = "
     "(SELECT max(s.generation) FROM factory.tasks s WHERE s.source_id = t.source_id)")
+# The identity of a task carries its branch (packet_scope.source_id); the coordinator reads the
+# tasks of the base branch it deploys only.
+SOURCE_PREFIX = f"{REPOSITORY.lower()}/refs/heads/{BASE_REF}/issues/"
 # A stopped generation is admitted again without an operator only for a typed refusal of the model
 # output that the writer already retried once inside its packet, below the generation bound and
 # inside the repair budget of the task. Any other needs_human stays where it is (GZDEV-426, FR03).
@@ -807,11 +812,18 @@ def _newest_tasks(commands):
         fields = line.split(FIELD_SEPARATOR)
         if len(fields) != 7:
             return None
-        match = re.search(r"/issues/([0-9]+)$", fields[0].strip())
-        if match is None or not all(field.isdigit() for field in (fields[1], fields[3], fields[4])):
+        source = fields[0].strip()
+        if not all(field.isdigit() for field in (fields[1], fields[3], fields[4])):
             return None
-        tasks[int(match.group(1))] = (int(fields[1]), fields[2], int(fields[3]), int(fields[4]),
-                                      fields[5], fields[6])
+        # A task of another branch of the repository is another task: its refusal never authorizes
+        # a retry here.
+        if not source.startswith(SOURCE_PREFIX):
+            continue
+        number = source[len(SOURCE_PREFIX):]
+        if not number.isdigit():
+            return None
+        tasks[int(number)] = (int(fields[1]), fields[2], int(fields[3]), int(fields[4]),
+                              fields[5], fields[6])
     return tasks
 
 
