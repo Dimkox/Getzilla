@@ -892,7 +892,10 @@ def _issue_kept(commands, number):
     bound = _bound_issues(commands)
     if bound is None:
         return None
-    if number in bound and number not in _reissuable(_newest_tasks(commands)):
+    tasks = _newest_tasks(commands) if number in bound else {}
+    if tasks is None:
+        return None
+    if number in bound and number not in _reissuable(tasks):
         return False
     return _owner_labelled(commands, number)
 

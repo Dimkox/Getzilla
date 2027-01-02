@@ -6,6 +6,7 @@ import stat
 import tempfile
 import threading
 import time
+from types import SimpleNamespace
 import unittest
 from unittest.mock import Mock, patch
 from uuid import uuid4
@@ -326,7 +327,9 @@ class ServerTests(unittest.TestCase):
             self.assertRaises(ServerError) as error,
         ):
             build_app(settings, t03_pdf_bytes=b"%PDF-1.7", t03_session_id=uuid4())
-        self.assertIn("dedicated Claw runtime login", str(error.exception.__cause__))
+        # A refusal of the configuration keeps its own text and reason; it is not a database failure.
+        self.assertIn("dedicated Claw runtime login", str(error.exception))
+        self.assertIsNone(error.exception.__cause__)
         load.assert_not_called()
 
     def test_build_app_has_no_fallback_for_trusted_execution_dependencies(self):
@@ -383,13 +386,15 @@ class ServerTests(unittest.TestCase):
         order = []
         listener = Mock()
         listener.close = Mock(side_effect=lambda: order.append("close"))
-        application = object()
+        # The application of the unit carries the lifespan that reports READY to systemd.
+        application = SimpleNamespace(router=SimpleNamespace(lifespan_context=None))
         with (
             patch.object(
                 server.FactorySettings,
                 "from_environment",
                 return_value=settings,
             ),
+            patch.object(server.notify, "ready") as report_ready,
             patch.object(
                 server,
                 "build_app",
@@ -419,6 +424,9 @@ class ServerTests(unittest.TestCase):
                 0,
             )
         self.assertEqual(order[:2], ["build", "socket"])
+        # uvicorn is a double here: the lifespan of the application never started, so the unit was
+        # not told that the server is ready.
+        report_ready.assert_not_called()
         build.assert_called_once_with(
             settings,
             execution_registry=registry,

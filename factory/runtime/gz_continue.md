@@ -193,9 +193,11 @@ GF_CONSTRAINTS=<constraints> GF_TOOL_DIR=<toolkit>/factory/runtime bash
   like any start: a generation above the stopped one is the proof. A refusal of the stage is
   `blocked` / `reissue_refused` and counts an attempt like a failed start (at most three per
   release, then `attempts_exhausted` until the operator runs `release` or the release moves).
-  Any other stopped task — another class, a repair count at its limit, a generation above
+  Any other stopped task — another class, a repair count at its limit, a generation at or above
   `REISSUE_GENERATIONS`, accounting that is not settled, a state other than `needs_human` —
-  stays where it is.
+  stays where it is. The bound is decided before the intake step: a blocked document of the same
+  release and issue (`intake_failed` or `reissue_refused`) counts, and past three attempts the
+  step is `attempts_exhausted` without a call.
 - `qualify` — the push run of the tip (`gh run list --event push`) must be `completed` with
   conclusion `success`; while it runs the stage waits (`ci_running`). A completed run that did
   not succeed is rerun by the coordinator (`gh run rerun RUN --failed`, one per attempt number,

@@ -7,9 +7,11 @@ from uuid import UUID
 from pathlib import Path
 import socket
 import stat
+import sys
 
 import uvicorn
 
+from . import notify
 from .api import TEXT_ID, Authenticator, create_app
 from .access_authority import AccessAuthority
 from .access_release import AccessReleaseService
@@ -25,18 +27,43 @@ from .store import (
     PostgresSemanticAdjudicatorStore,
     PostgresSemanticCoordinatorStore,
     PostgresSemanticValidatorStore,
+    database_fault,
 )
 
 
+# Typed reasons of a server that does not start. A TRANSIENT reason means the environment becomes
+# valid by itself (the database starts, ends its recovery, answers again): the process leaves with
+# status 1 and systemd starts it again. Any other reason needs a change of the provisioning; no
+# restart corrects it, so the process leaves with BLOCKED_EXIT and the unit (RestartPreventExitStatus)
+# stays failed with the reason in its status instead of a restart loop. The text of a reason is the
+# contract with the operator and with the readiness probe (factory/tests/boot_readiness_probe.py).
+# Whether a database fault says "later" is read from the error below the wrappers of the store
+# (store.database_fault); the class of the wrapper alone says nothing.
+DATABASE_UNAVAILABLE = "database_unavailable"
+DATABASE_STATE_INVALID = "database_state_invalid"
+CONFIGURATION_INVALID = "configuration_invalid"
+TRANSIENT_REASONS = frozenset({DATABASE_UNAVAILABLE})
+BLOCKED_EXIT = 78  # sysexits EX_CONFIG
+
+
 class ServerError(RuntimeError):
-    pass
+    def __init__(self, message: str, *, reason: str = CONFIGURATION_INVALID) -> None:
+        super().__init__(message)
+        self.reason = reason
+
+
+def _database_failure(cause: BaseException) -> ServerError:
+    """Classify one exception of the readiness checks: transient, or an invalid database state."""
+    _, transient = database_fault(cause)
+    return ServerError("database capabilities are not ready",
+                       reason=DATABASE_UNAVAILABLE if transient else DATABASE_STATE_INVALID)
 
 
 def _runtime_readiness(store: PostgresFactoryStore) -> dict[str, object]:
     try:
         readiness = store.readiness()
     except Exception as exc:
-        raise ServerError("database capabilities are not ready") from exc
+        raise _database_failure(exc) from exc
     session = readiness.get("session_user")
     if (
         readiness.get("status") != "ready"
@@ -48,7 +75,7 @@ def _runtime_readiness(store: PostgresFactoryStore) -> dict[str, object]:
         or not session
         or len(session) > 63
     ):
-        raise ServerError("database capabilities are not ready")
+        raise ServerError("database capabilities are not ready", reason=DATABASE_STATE_INVALID)
     return readiness
 
 
@@ -214,8 +241,10 @@ def build_app(
         runtime_readiness = _runtime_readiness(store)
         if t03_session_id is not None and runtime_readiness["session_user"] != "t03_runtime":
             raise ServerError("T03 bootstrap requires the dedicated Claw runtime login")
+    except ServerError:
+        raise
     except Exception as exc:
-        raise ServerError("database capabilities are not ready") from exc
+        raise _database_failure(exc) from exc
 
     semantic_store = (
         PostgresSemanticCoordinatorStore(settings.semantic_coordinator_database_url)
@@ -238,7 +267,7 @@ def build_app(
             )
             attestor_readiness = attestation_store.readiness()
         except Exception as exc:
-            raise ServerError("database capabilities are not ready") from exc
+            raise _database_failure(exc) from exc
         runtime_session = runtime_readiness.get("session_user")
         attestor_session = attestor_readiness.get("session_user")
         if (
@@ -393,6 +422,10 @@ def main(
     try:
         if worker_factory is not None:
             return run_worker_foreground(app.state.worker_process)
+        # The unit is Type=notify: systemd reports the server as started only when this process
+        # sends READY=1, which happens after the startup of the application. A unit that is
+        # "active" is then a server that answers, and the units ordered After= it wait for that.
+        _ready_after_startup(app)
         listener = prepare_unix_socket(settings.socket_path)
         config = uvicorn.Config(app, access_log=False, log_config=None, server_header=False)
         uvicorn.Server(config).run(sockets=[listener])
@@ -420,5 +453,48 @@ def main(
     return 0
 
 
+def _ready_after_startup(app) -> None:
+    """Report the application to systemd once, after its startup hooks have completed.
+
+    uvicorn accepts connections on the prepared listener before it starts the lifespan of the
+    application; the end of that startup is the first moment at which the listener is served by
+    a completely initialized application. Without NOTIFY_SOCKET (a test, a shell) nothing is sent.
+    """
+    previous = app.router.lifespan_context
+    reported = False
+
+    @asynccontextmanager
+    async def lifespan(application):
+        nonlocal reported
+        async with previous(application) as state:
+            if not reported:
+                reported = True
+                notify.ready()
+                notify.status("ready")
+            yield state
+
+    app.router.lifespan_context = lifespan
+
+
+def run() -> int:
+    """Entry of the systemd unit: a typed reason in the unit status and the journal, then the exit status."""
+    try:
+        return main()
+    except (ServerError, SettingsError) as exc:
+        reason = exc.reason if isinstance(exc, ServerError) else CONFIGURATION_INVALID
+        state = "waiting" if reason in TRANSIENT_REASONS else "blocked"
+        cause = exc.__cause__
+        # The class and the SQLSTATE of the database error, or of the wrapper without one, locate
+        # the fault; no message text is printed.
+        error, _ = database_fault(cause)
+        located = error or cause or exc
+        detail = type(located).__name__
+        sqlstate = getattr(located, "sqlstate", None)
+        notify.status(f"{state}: {reason}")
+        print(f"factory server: {state} reason={reason} cause={detail}"
+              + (f" sqlstate={sqlstate}" if sqlstate else ""), file=sys.stderr)
+        return 1 if state == "waiting" else BLOCKED_EXIT
+
+
 if __name__ == "__main__":
-    raise SystemExit(main())
+    raise SystemExit(run())
