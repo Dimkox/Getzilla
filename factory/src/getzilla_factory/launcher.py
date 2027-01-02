@@ -924,6 +924,11 @@ class LocalWriterDispatch:
             except (ModelProxyError, ModelWriterError) as exc:
                 self._quarantine_unknown_usage(handle, pulse.lease or lease, str(exc))
                 raise LauncherError(str(exc)) from exc
+            # The raw answers of every model writer of this run (the packet client and the native
+            # client) leave the spool of the proxy for the protected store before anything judges
+            # them: an answer whose usage is unknown is refused below, but its evidence is kept
+            # under the retention of the store. The store failure ends the run here.
+            self._archive_attempts(records, packet, spool=raw_spool_path(proxy_socket))
             if native_prompt is not None and not native_model_window_is_exact(records, model.model_id):
                 diagnostic = 'native-writer-usage-unqualified'
                 if result.status == 'writer_failed' and result.failure_detail in packet_client.RESPONSE_DIAGNOSTIC_CODES:
@@ -962,10 +967,6 @@ class LocalWriterDispatch:
                     # No response text or new report fields: count retry and result in the worker journal.
                     print(f"factory worker: run {packet.run_id} packet retry requests=2 result={result.status}",
                           file=sys.stderr)
-            # The raw answers of every model writer of this run (the packet client and the native
-            # client) leave the spool of the proxy for the protected store before the result is
-            # anchored or offered; the store failure ends the run here.
-            self._archive_attempts(records, packet, spool=raw_spool_path(proxy_socket))
         # The result commit gets its ref before anything else can fail or end this process.
         anchored = None
         if result.status == "checks_passed" and result.result_head_sha != result.input_head_sha:
