@@ -14,5 +14,8 @@ PrivateTmp=true
 TimeoutStartSec=30s
 IPAddressDeny=any
 RestrictAddressFamilies=AF_UNIX
-ExecCondition=/usr/bin/test -S /run/getzilla-factory/control.sock
+# The socket file alone proves nothing: an abandoned socket of a killed server still exists. The
+# reconcile starts only when the API on that socket answers /health/ready with 200; otherwise the
+# condition skips this run (the unit is not failed) and the next timer run asks again.
+ExecCondition=/opt/getzilla-factory/current/venv/bin/python -IB -m getzilla_factory.readiness /run/getzilla-factory/control.sock
 ExecStart=/opt/getzilla-factory/current/venv/bin/python -IB -m getzilla_factory.cli --socket /run/getzilla-factory/control.sock --token-file /etc/getzilla-factory/tokens/recovery.token reconcile --limit 100

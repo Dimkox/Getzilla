@@ -16,8 +16,11 @@ class FactoryReconcileUnitsTests(unittest.TestCase):
                 "ProtectHome=true", "NoNewPrivileges=true", "PrivateTmp=true", "TimeoutStartSec=30s",
                 "IPAddressDeny=any", "RestrictAddressFamilies=AF_UNIX",
                 "After=getzilla-factory.service", "ConditionPathExists=/run/getzilla-factory/control.sock",
-                "ExecCondition=/usr/bin/test -S /run/getzilla-factory/control.sock"):
+                "ExecCondition=/opt/getzilla-factory/current/venv/bin/python -IB "
+                "-m getzilla_factory.readiness /run/getzilla-factory/control.sock"):
             self.assertIn(line, service)
+        # A socket file that exists and serves nothing must not start the reconcile.
+        self.assertFalse(any("test -S" in x for x in service))
         self.assertEqual([x for x in service if x.startswith("ExecStart=")], [
             "ExecStart=/opt/getzilla-factory/current/venv/bin/python -IB -m getzilla_factory.cli "
             "--socket /run/getzilla-factory/control.sock --token-file "
