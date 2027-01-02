@@ -195,7 +195,11 @@ GF_CONSTRAINTS=<constraints> GF_TOOL_DIR=<toolkit>/factory/runtime bash
   release, then `attempts_exhausted` until the operator runs `release` or the release moves).
   Any other stopped task — another class, a repair count at its limit, a generation at or above
   `REISSUE_GENERATIONS`, accounting that is not settled, a state other than `needs_human` —
-  stays where it is. The bound is decided before the intake step: a blocked document of the same
+  stays where it is. Past the generation bound the typed refusal is admitted again in one case:
+  the owner changed the issue after that generation ended (`updated_at` of the issue later than
+  the last update of the task; an issue GitHub does not answer about never counts as changed):
+  new input is not a blind retry, and the deployed stage still proves the newer release.
+  The bound is decided before the intake step: a blocked document of the same
   release and issue (`intake_failed` or `reissue_refused`) counts, and past three attempts the
   step is `attempts_exhausted` without a call.
 - `qualify` — the push run of the tip (`gh run list --event push`) must be `completed` with
