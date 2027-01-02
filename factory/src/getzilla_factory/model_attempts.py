@@ -216,6 +216,10 @@ class ModelAttemptStore:
         directory = self._root(create=False) / _component(task_id)
         if directory.is_symlink() or not directory.is_dir():
             return False
+        info = directory.lstat()
+        # Only a private real directory of this account is removed as a whole.
+        if info.st_uid != os.geteuid() or stat.S_IMODE(info.st_mode) != 0o700:
+            raise AttemptStoreError("store_not_private")
         try:
             shutil.rmtree(directory)
         except OSError as exc:

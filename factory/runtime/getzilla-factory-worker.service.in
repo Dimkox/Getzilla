@@ -38,11 +38,14 @@ NoNewPrivileges=true
 PrivateTmp=true
 ProtectSystem=strict
 ProtectHome=true
-# The raw answers of the model are spooled by the proxy in its runtime directory (GZDEV-426). The
-# dispatcher of this unit moves each spooled answer into the protected store of the worker after
-# the run; the removal of the spooled copy needs write access to that one directory. The writer
+# The raw answers of the model (GZDEV-426) are spooled by the proxy before the writer receives a
+# byte and moved by the dispatcher of this unit into its protected store after the run. Both units
+# declare the one spool directory as their cache directory: systemd creates it private (0700) for
+# whichever unit starts first, and each unit reaches it without any other write path. The writer
 # sandbox never sees it.
-ReadWritePaths=/run/getzilla-factory-model-proxy
+CacheDirectory=getzilla-factory-raw-spool
+CacheDirectoryMode=0700
+Environment=GETZILLA_MODEL_SPOOL_DIR=/var/cache/getzilla-factory-raw-spool
 # PostgreSQL through a unix socket, or through TCP to localhost only. AF_NETLINK is required by the
 # isolated writer: bwrap asks NETLINK_ROUTE while it sets up its sandbox, and without this family
 # the unit fails every confined writer with "Failed to create NETLINK_ROUTE socket".

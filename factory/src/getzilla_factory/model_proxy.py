@@ -61,8 +61,7 @@ RAW_RECORD_FIELDS = {"name", "bytes", "sha256", "whole"}
 _USAGE_RECORD_RAW_FIELDS = _USAGE_RECORD_MODEL_FIELDS | {"raw"}
 RAW_MAX_BYTES = 4 * 1024 * 1024
 # A spooled answer that no dispatcher collected (a worker that died before its archive) does not
-# stay in the runtime directory of the proxy: the sweep (proxy start, then hourly) removes it
-# after a day.
+# stay in the spool: the sweep (proxy start, then hourly) removes it after a day.
 RAW_SPOOL_RETENTION_SECONDS = 24 * 60 * 60
 # The sweep also runs between two connections of a proxy that never restarts.
 RAW_SWEEP_INTERVAL_SECONDS = 60 * 60
@@ -212,7 +211,18 @@ def usage_journal_path(socket_path: Path) -> Path:
 
 
 def raw_spool_path(socket_path: Path) -> Path:
-    """The directory of the spooled raw answers: beside the journal, with the same custody."""
+    """The directory of the spooled raw answers.
+
+    The units name it once (GETZILLA_MODEL_SPOOL_DIR: the cache directory that the proxy and the
+    worker share, so the dispatcher can remove the spooled copy after its archive). Without the
+    variable it is beside the journal, with the same custody.
+    """
+    configured = os.environ.get("GETZILLA_MODEL_SPOOL_DIR")
+    if configured:
+        path = Path(configured)
+        if not path.is_absolute() or len(path.parts) < 3 or ".." in path.parts:
+            raise ModelProxyError("model_proxy_raw_spool_invalid")
+        return path
     socket_path = Path(socket_path)
     return socket_path.parent / (socket_path.name + ".raw")
 

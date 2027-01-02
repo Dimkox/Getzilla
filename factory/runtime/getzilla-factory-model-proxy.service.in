@@ -17,6 +17,11 @@ UMask=0077
 RuntimeDirectory=getzilla-factory-model-proxy
 RuntimeDirectoryPreserve=yes
 RuntimeDirectoryMode=0700
+# The spool of the raw answers (GZDEV-426), shared with the worker unit that archives them: see
+# the worker unit. Durable on disk, private to the service account, never inside the writer sandbox.
+CacheDirectory=getzilla-factory-raw-spool
+CacheDirectoryMode=0700
+Environment=GETZILLA_MODEL_SPOOL_DIR=/var/cache/getzilla-factory-raw-spool
 ExecStart=/opt/getzilla-factory/current/venv/bin/python -m getzilla_factory.model_proxy --socket-path /run/getzilla-factory-model-proxy/model.sock --key-file /etc/getzilla-factory/model-proxy.key --upstream-url https://model-api.example.invalid --allow 'POST /chat/completions'
 Environment=PYTHONDONTWRITEBYTECODE=1
 Environment=PYTHONUNBUFFERED=1

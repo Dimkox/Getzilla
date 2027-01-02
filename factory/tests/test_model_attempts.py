@@ -150,6 +150,17 @@ class RawSpoolTests(TemporaryRoot):
             proxy._serve_connection(Mock(), Mock())
         self.assertEqual(list(spool.iterdir()), [])
 
+    def test_the_spool_is_the_directory_the_units_name_or_beside_the_journal(self):
+        path = Path(tempfile.gettempdir()) / "model.sock"
+        with patch.dict(model_proxy.os.environ, {"GETZILLA_MODEL_SPOOL_DIR": ""}):
+            self.assertEqual(raw_spool_path(path), path.with_name("model.sock.raw"))
+        with patch.dict(model_proxy.os.environ, {"GETZILLA_MODEL_SPOOL_DIR": "/var/cache/getzilla-factory-raw-spool"}):
+            self.assertEqual(raw_spool_path(path), Path("/var/cache/getzilla-factory-raw-spool"))
+        for bad in ("relative/dir", "/only", "/var/../etc"):
+            with self.subTest(bad=bad), patch.dict(model_proxy.os.environ, {"GETZILLA_MODEL_SPOOL_DIR": bad}):
+                with self.assertRaises(model_proxy.ModelProxyError):
+                    raw_spool_path(path)
+
     def test_a_transport_failure_records_no_raw_file_and_keeps_the_record(self):
         path = self.private_directory() / "model.sock"
         proxy = self.proxy_for(path)
