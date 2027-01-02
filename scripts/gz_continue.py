@@ -169,8 +169,10 @@ NEWEST_TASK_QUERY = (
 SOURCE_PREFIX = f"{REPOSITORY.lower()}/refs/heads/{BASE_REF}/issues/"
 # A stopped generation is admitted again without an operator only for a typed refusal of the model
 # output that the writer already retried once inside its packet, inside the repair budget of the
-# task, and below the generation bound — or past the bound when the owner changed the issue after
-# that generation ended: new input is not a blind retry. Any other needs_human stays where it is
+# task, and below the generation bound — or past the bound when the input changed after that
+# generation ended: the owner changed the issue, or another release became current (a qualified
+# code change that names the refusal; the stage proves the newer release and asks once per
+# release). New input is not a blind retry. Any other needs_human stays where it is
 # (GZDEV-426, FR03).
 REISSUE_GENERATIONS = 3
 RECOVERABLE_FAILURES = (("validation", " non_unique_edit ("),)
@@ -846,16 +848,31 @@ def _typed_refusal(facts):
             and any(failure_class == kind and marker in diagnostic for kind, marker in RECOVERABLE_FAILURES))
 
 
-def _reissuable(tasks, updated=None):
+def _release_installed_at():
+    """Epoch seconds at which the installed release became current (the modification time of the
+    ``current`` link, moved by every release and rebind); None when it cannot be read. A stopped
+    generation ended after its own release became current (the release waits for no active task),
+    so a generation that ended before this time stopped on another release."""
+    try:
+        return int(os.lstat(RELEASE_ROOT + "/current").st_mtime)
+    except (OSError, ValueError):
+        return None
+
+
+def _reissuable(tasks, updated=None, release_at=None):
     """The issue tasks that are admitted again through the retry-issue stage: a typed recoverable
-    refusal below the generation bound, or past the bound when the issue changed after that
-    generation ended (``updated``: ``{issue: epoch seconds of the issue update}``; an issue GitHub
-    did not answer about never counts as changed); ``{issue: generation}``."""
+    refusal below the generation bound, or past the bound when the input changed after that
+    generation ended — the owner changed the issue (``updated``: ``{issue: epoch seconds of the
+    issue update}``; an issue GitHub did not answer about never counts as changed), or another
+    release became current after it ended (``release_at``: epoch seconds, None when unknown). The
+    stage retry-issue keeps its own proof of the newer release and refuses the same release;
+    the record of the stage asks once per release and issue. ``{issue: generation}``."""
     issues = {}
     for issue, facts in (tasks or {}).items():
         generation, ended = facts[0], facts[9]
         changed = (updated is not None and type(updated.get(issue)) is int and updated[issue] > ended)
-        if _typed_refusal(facts) and (generation < REISSUE_GENERATIONS or changed):
+        released = type(release_at) is int and release_at > ended
+        if _typed_refusal(facts) and (generation < REISSUE_GENERATIONS or changed or released):
             issues[issue] = generation
     return issues
 
@@ -1430,7 +1447,8 @@ def _idle_facts(commands, paths):
     # and the question is whether that task is a typed recoverable refusal.
     reissuable = {}
     if bound and selector["issue"] in bound:
-        reissuable = _reissuable(_newest_tasks(commands), _issue_updates(_listed_issues(commands)))
+        reissuable = _reissuable(_newest_tasks(commands), _issue_updates(_listed_issues(commands)),
+                                 _release_installed_at())
     return Facts(hold=paths.hold.exists(), base_tip=_base_tip(commands),
                  installed_release=installed, selector_issue=selector["issue"],
                  next_issue=_next_issue(commands, reissuable), reissuable=reissuable,

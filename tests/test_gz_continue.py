@@ -2241,6 +2241,32 @@ class ReissueTests(StepCase):
         patcher = unittest.mock.patch.object(coordinator, "_label_cycle", return_value=True)
         self.label_cycle = patcher.start()
         self.addCleanup(patcher.stop)
+        # The installed release became current before the stopped generation of the fixture, unless
+        # a test says that another release became current after it ended.
+        patcher = unittest.mock.patch.object(coordinator, "_release_installed_at", return_value=None)
+        self.release_at = patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def test_24m_a_release_that_became_current_after_the_generation_ended_is_new_input(self):
+        # The live case of 2027-01-02: the refusal repeated past the bound, its cause was fixed in
+        # a new release, and the issue itself did not change. The release is new input: the stage
+        # retry-issue runs (it proves the newer release), then the intake.
+        self.ready([(101, 5, "needs_human", 0, 3, "validation", NON_UNIQUE)])
+        result = self.step()
+        self.assertEqual((result.reason,), ("up_to_date",))
+        self.deploy.assert_not_called()
+        self.release_at.return_value = ENDED - 1
+        result = self.step()
+        self.assertEqual((result.reason,), ("up_to_date",))
+        self.deploy.assert_not_called()
+        self.release_at.return_value = ENDED + 60
+        self.commands.on(INTAKE_START, lambda argv: self.newest([(101, 6, "queued", 0, 3, "", "")]))
+        result = self.step()
+        self.assertEqual((result.action, result.reason), ("intake", "intake_started"))
+        self.assertEqual(self.deploy.call_args.args[3:], ("retry-issue", TIP))
+        self.release_at.return_value = ENDED
+        self.assertEqual(coordinator._reissuable({101: (5, "needs_human", 0, 3, "validation", NON_UNIQUE,
+                                                           False, 0, 0, ENDED)}, {}, ENDED), {})
 
     def test_24l_an_issue_whose_label_is_not_fresh_is_cycled_before_the_stage_and_the_intake(self):
         # The intake refuses an issue that changed after its owner label: the cycle runs first.

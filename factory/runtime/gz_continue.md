@@ -183,7 +183,14 @@ GF_CONSTRAINTS=<constraints> GF_TOOL_DIR=<toolkit>/factory/runtime bash
   no terminal proposal and keeps its line, which is the proof of a started intake) only when no
   fresh issue is next; a line that is not eleven fields
   with digits in its numbers is no answer and nothing is admitted. A fresh issue comes
-  first. The label of the chosen issue is cycled when the owner changed the issue after its
+  first. Past the bound the input must have changed after that generation ended: the owner
+  changed the issue, or another release became current after it ended (the modification time of
+  the `current` link; a generation ends after its own release became current, because the
+  release waits for no active task). A release is a qualified code change: the stage
+  `retry-issue` still proves that the release is newer than the base of the failed generation
+  and refuses the same release, and its record asks once per release and issue, so one release
+  admits one new generation. An unknown time of the release never counts as changed.
+  The label of the chosen issue is cycled when the owner changed the issue after its
   label (the cycle of the rebind: GitHub silent is the wait `label_unavailable`, a refused
   cycle is `blocked` / `label_refused`; the stage and the intake do not run without a fresh
   label). The ledger row of the chosen issue is released through the deployed stage `retry-issue
