@@ -38,6 +38,11 @@ NoNewPrivileges=true
 PrivateTmp=true
 ProtectSystem=strict
 ProtectHome=true
+# The raw answers of the model are spooled by the proxy in its runtime directory (GZDEV-426). The
+# dispatcher of this unit moves each spooled answer into the protected store of the worker after
+# the run; the removal of the spooled copy needs write access to that one directory. The writer
+# sandbox never sees it.
+ReadWritePaths=/run/getzilla-factory-model-proxy
 # PostgreSQL through a unix socket, or through TCP to localhost only. AF_NETLINK is required by the
 # isolated writer: bwrap asks NETLINK_ROUTE while it sets up its sandbox, and without this family
 # the unit fails every confined writer with "Failed to create NETLINK_ROUTE socket".

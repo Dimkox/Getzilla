@@ -35,6 +35,8 @@ import stat
 STORE_DIRECTORY = "model-attempts"
 TERMINAL_SUCCESS = "ready_for_human"
 RETENTION_SECONDS = 14 * 24 * 60 * 60
+# A temporary copy of an archive that was killed before its publish goes after this time.
+TEMPORARY_SECONDS = 60 * 60
 # A task id and a run id are UUID strings; nothing else becomes a path component here.
 _COMPONENT = re.compile(r"[A-Za-z0-9_-]{1,64}")
 _RAW_NAME = re.compile(r"[0-9]{19,30}\.raw")
@@ -84,11 +86,30 @@ class ModelAttemptStore:
         the spool no longer holds is an incomplete attempt: it is refused, so the dispatcher can end
         the run with that reason instead of offering a result without its evidence.
         """
-        directory = self._root(create=True) / _component(task_id) / _component(run_id)
+        task_directory = self._root(create=True) / _component(task_id)
+        directory = task_directory / _component(run_id)
         try:
-            directory.mkdir(mode=0o700, parents=True, exist_ok=True)
+            for level in (task_directory, directory):
+                # One level at a time: mkdir(parents=True) would give an intermediate level the
+                # default mode of the process, not the private one.
+                level.mkdir(mode=0o700, exist_ok=True)
+                # Every level below the root is a private real directory of this account: a
+                # symlink put there by anything else is never followed.
+                info = level.lstat()
+                if (not stat.S_ISDIR(info.st_mode) or info.st_uid != os.geteuid()
+                        or stat.S_IMODE(info.st_mode) != 0o700):
+                    raise AttemptStoreError("store_not_private")
+            metadata_path = directory / "attempts.json"
+            if metadata_path.exists():
+                # The task and the run of one repository: a directory that already belongs to
+                # another repository is never written.
+                kept = json.loads(metadata_path.read_text(encoding="utf-8"))
+                if not isinstance(kept, dict) or kept.get("repository_id") != repository_id:
+                    raise AttemptStoreError("identity_invalid")
         except OSError as exc:
             raise AttemptStoreError("store_unavailable") from exc
+        except ValueError as exc:
+            raise AttemptStoreError("identity_invalid") from exc
         archived = []
         for index, record in enumerate(records):
             # The number of an attempt is its position among all answers of the run; a transport
@@ -168,6 +189,9 @@ class ModelAttemptStore:
                         handle.write(chunk)
                     handle.flush()
                     os.fsync(handle.fileno())
+                    # The recording time is the clock of the retention: the copy keeps it.
+                    info = os.fstat(origin.fileno())
+                    os.utime(temporary, ns=(info.st_atime_ns, info.st_mtime_ns))
                 os.link(temporary, target)
             finally:
                 temporary.unlink(missing_ok=True)
@@ -200,11 +224,12 @@ class ModelAttemptStore:
 
     def sweep(self, status_of=None) -> dict[str, int]:
         """Delete what the retention rule forbids to keep; safe to repeat at any time."""
-        removed = {"tasks": 0, "expired": 0}
+        removed = {"tasks": 0, "expired": 0, "temporary": 0}
         root = self._root(create=False)
         if not root.is_dir():
             return removed
-        deadline = self._now().timestamp() - RETENTION_SECONDS
+        now = self._now().timestamp()
+        deadline = now - RETENTION_SECONDS
         for task_directory in _directories(root):
             task_id = task_directory.name
             if status_of is not None:
@@ -220,7 +245,11 @@ class ModelAttemptStore:
             for run_directory in _directories(task_directory):
                 # The metadata of an answer stays; only its payload is bound by the retention.
                 for path in _files(run_directory):
-                    if path.name.endswith(".raw") and path.stat().st_mtime < deadline:
+                    if path.name.endswith(".copy") and path.stat().st_mtime < now - TEMPORARY_SECONDS:
+                        # The copy of an archive that was killed between its write and its publish.
+                        path.unlink()
+                        removed["temporary"] += 1
+                    elif path.name.endswith(".raw") and path.stat().st_mtime < deadline:
                         path.unlink()
                         removed["expired"] += 1
         return removed

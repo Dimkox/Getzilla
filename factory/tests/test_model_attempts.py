@@ -251,8 +251,11 @@ class StoreTests(unittest.TestCase):
 
     def test_archive_copies_the_answer_when_the_spool_is_on_another_filesystem(self):
         record = self.spool_answer(b"FIXTURE-OTHER-FS")
+        recorded = (self.spool / record["raw"]["name"]).stat().st_mtime_ns
         with self.cross_device():
             self.store.archive(self.spool, [record], task_id=self.task, run_id=self.run, repository_id="r")
+        # The copy keeps the recording time: it is the clock of the retention.
+        self.assertEqual((self.store.root / self.task / self.run / "attempt-1.raw").stat().st_mtime_ns, recorded)
         self.assertEqual((self.store.root / self.task / self.run / "attempt-1.raw").read_bytes(),
                          b"FIXTURE-OTHER-FS")
         self.assertEqual(os.listdir(self.spool), [])
@@ -303,6 +306,45 @@ class StoreTests(unittest.TestCase):
         self.assertEqual((self.spool / record["raw"]["name"]).read_bytes(), b"CHANGED")
         self.assertEqual(self.archived(), [])
 
+    def test_a_symlink_in_the_store_is_never_followed(self):
+        record = self.spool_answer(b"FIXTURE")
+        outside = self.root / "outside"
+        outside.mkdir(mode=0o700)
+        self.store._root(create=True)
+        (self.store.root / self.task).symlink_to(outside, target_is_directory=True)
+        with self.assertRaisesRegex(AttemptStoreError, "^store_not_private$"):
+            self.store.archive(self.spool, [record], task_id=self.task, run_id=self.run, repository_id="r")
+        self.assertEqual(os.listdir(outside), [])
+        self.assertEqual(sorted(os.listdir(self.spool)), [record["raw"]["name"]])
+        self.assertFalse(self.store.forget(self.task))
+
+    def test_nothing_but_an_identifier_becomes_a_path_component(self):
+        for value in ("../" + self.task, "/etc", "a/../../x", "%2e%2e%2f" + self.task, self.task + "\x00",
+                      self.task + "/../" + self.other, "x" * 65, "", None, 7):
+            with self.subTest(value=value):
+                with self.assertRaisesRegex(AttemptStoreError, "^identity_invalid$"):
+                    self.store.archive(self.spool, [], task_id=self.task, run_id=value, repository_id="r")
+                self.assertFalse((self.store.root / self.task).exists())
+
+    def test_a_run_that_belongs_to_another_repository_is_never_written_again(self):
+        record = self.spool_answer(b"FIXTURE")
+        self.store.archive(self.spool, [record], task_id=self.task, run_id=self.run, repository_id="owner/one")
+        other = self.spool_answer(b"OTHER-REPOSITORY")
+        with self.assertRaisesRegex(AttemptStoreError, "^identity_invalid$"):
+            self.store.archive(self.spool, [other], task_id=self.task, run_id=self.run, repository_id="owner/two")
+        self.assertEqual(self.archived(), ["attempt-1.raw", "attempts.json"])
+        self.assertEqual((self.store.root / self.task / self.run / "attempt-1.raw").read_bytes(), b"FIXTURE")
+
+    def test_the_sweep_removes_a_temporary_copy_of_a_killed_archive(self):
+        record = self.spool_answer(b"FIXTURE")
+        self.store.archive(self.spool, [record], task_id=self.task, run_id=self.run, repository_id="r")
+        run_directory = self.store.root / self.task / self.run
+        (run_directory / "attempt-2.raw.copy").write_bytes(b"PARTIAL")
+        os.utime(run_directory / "attempt-2.raw.copy", (self.clock.now - model_attempts.TEMPORARY_SECONDS - 60,) * 2)
+        removed = self.store.sweep()
+        self.assertEqual(removed["temporary"], 1)
+        self.assertEqual(self.archived(), ["attempt-1.raw", "attempts.json"])
+
     def test_archive_is_idempotent_and_refuses_a_lost_or_changed_answer(self):
         record = self.spool_answer(b"FIXTURE")
         self.store.archive(self.spool, [record], task_id=self.task, run_id=self.run, repository_id="r")
@@ -349,26 +391,26 @@ class StoreTests(unittest.TestCase):
         done = self.spool_answer(b"FRESH")
         self.store.archive(self.spool, [done], task_id=self.other, run_id=self.run, repository_id="r")
         removed = self.store.sweep(status_of=lambda task_id: "needs_human")
-        self.assertEqual(removed, {"tasks": 0, "expired": 2})
+        self.assertEqual(removed, {"tasks": 0, "expired": 2, "temporary": 0})
         self.assertEqual(self.archived(), ["attempts.json"])
         self.assertTrue((self.store.root / self.other / self.run / "attempt-1.raw").exists())
         # Repeated sweeps are idempotent; a task in its terminal success loses its directory.
         self.assertEqual(self.store.sweep(status_of=lambda task_id: "needs_human"),
-                         {"tasks": 0, "expired": 0})
+                         {"tasks": 0, "expired": 0, "temporary": 0})
         removed = self.store.sweep(status_of=lambda task_id: "ready_for_human" if task_id == self.other
                                    else "needs_human")
-        self.assertEqual(removed, {"tasks": 1, "expired": 0})
+        self.assertEqual(removed, {"tasks": 1, "expired": 0, "temporary": 0})
         self.assertFalse((self.store.root / self.other).exists())
         # A status that cannot be read keeps the answers (fail closed) and raises nothing.
         def unknown(task_id):
             raise AttemptStoreError("task_status_unavailable")
-        self.assertEqual(self.store.sweep(status_of=unknown), {"tasks": 0, "expired": 0})
+        self.assertEqual(self.store.sweep(status_of=unknown), {"tasks": 0, "expired": 0, "temporary": 0})
 
     def test_nothing_before_the_retention_is_touched_and_an_unreadable_status_keeps_all(self):
         self.store.archive(self.spool, [self.spool_answer(b"FRESH")], task_id=self.task, run_id=self.run,
                            repository_id="r")
         self.clock.now += model_attempts.RETENTION_SECONDS - 60
-        self.assertEqual(self.store.sweep(status_of=lambda task_id: "needs_human"), {"tasks": 0, "expired": 0})
+        self.assertEqual(self.store.sweep(status_of=lambda task_id: "needs_human"), {"tasks": 0, "expired": 0, "temporary": 0})
         self.assertEqual(self.archived(), ["attempt-1.raw", "attempts.json"])
 
     def test_the_store_refuses_a_root_that_is_not_private_and_foreign_identities(self):

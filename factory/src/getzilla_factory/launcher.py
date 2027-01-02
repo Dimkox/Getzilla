@@ -962,9 +962,10 @@ class LocalWriterDispatch:
                     # No response text or new report fields: count retry and result in the worker journal.
                     print(f"factory worker: run {packet.run_id} packet retry requests=2 result={result.status}",
                           file=sys.stderr)
-                # The raw answers of this run leave the spool of the proxy for the protected store
-                # before the result is anchored or offered; the store failure ends the run here.
-                self._archive_attempts(records, packet, spool=raw_spool_path(proxy_socket))
+            # The raw answers of every model writer of this run (the packet client and the native
+            # client) leave the spool of the proxy for the protected store before the result is
+            # anchored or offered; the store failure ends the run here.
+            self._archive_attempts(records, packet, spool=raw_spool_path(proxy_socket))
         # The result commit gets its ref before anything else can fail or end this process.
         anchored = None
         if result.status == "checks_passed" and result.result_head_sha != result.input_head_sha:
