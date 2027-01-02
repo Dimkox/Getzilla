@@ -311,12 +311,16 @@ GF_CONSTRAINTS=<constraints> GF_TOOL_DIR=<toolkit>/factory/runtime bash
 
 ## What the loop waits for
 
-A step that moved the machine is followed by the next step at once. A step that waits is
+A step that moved the machine is followed by the next step at once. After the restart of a
+release (`resume` / `restarted`) the loop ends: the process keeps the code it loaded when the
+unit started it, so the unit (`Restart=always`) starts the loop again, and that process reads
+the script of the installed release. A step that waits is
 followed by a look at exactly its event, then the next step: the CI run every 20 s until GitHub
 says it is over (`ci_running`, `ci_rerunning`); the task inventory every 10 s until no task is
 active (`tasks_active`); the outbox every 5 s until nothing is pending (`publication_pending`);
-the base tip and the open labelled issues every 15 s until they move (idle with nothing to do;
-after 60 calm looks the idle step runs again by itself). What has no event of its own is looked
+the base tip and the open labelled issues every 15 s until the tip moves or an issue appears,
+disappears or changes (its update time; idle with nothing to do; after 60 calm looks the idle
+step runs again by itself). What has no event of its own is looked
 at again after 15–20 s (the hold file, the security evidence that is not yet visible, the issue
 read that GitHub did not answer), a blocked stand after 60 s, a store that cannot be reached
 after 20 s.

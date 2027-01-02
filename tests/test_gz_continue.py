@@ -2048,6 +2048,40 @@ class ServiceLoopTests(StepCase):
         self.assertEqual(self.sleeps, [coordinator.POLL["idle"]])
         self.assertEqual(len(looks), 6)
 
+    def test_41_the_loop_ends_after_the_restart_of_a_release_so_the_unit_starts_the_new_code(self):
+        # The process of the service keeps the code it loaded; the unit (Restart=always) starts the
+        # loop again, and that process reads the script of the installed release.
+        restarted = coordinator.Result("resume", "restart", "ok", "restarted")
+        with unittest.mock.patch.object(coordinator, "run_step", return_value=restarted) as step:
+            lines = self.loop(5)
+        self.assertEqual(lines, [{"stage": "resume", "action": "restart", "result": "ok", "reason": "restarted"}])
+        self.assertEqual(step.call_count, 1)
+        self.assertEqual(self.sleeps, [])
+
+    def test_42_an_issue_that_changed_wakes_the_idle_wait(self):
+        self.installed(TIP)
+        self.remote_tip(TIP)
+        self.issues([101], bound=(100,), not_projecting=(101,))
+        reads = []
+
+        def edit_issue(argv):
+            # The owner changes the body of the issue inside the idle wait of the loop.
+            reads.append(argv)
+            if self.sleeps and "changed" not in reads:
+                self.commands.rules = [rule for rule in self.commands.rules if rule[0] != tuple(ISSUE_LIST)]
+                self.commands.answer(ISSUE_LIST, stdout=json.dumps([{
+                    "number": 101, "title": "Factory: packet", "state": "open",
+                    "user": {"login": "Dimkox", "id": 4_751_099}, "labels": [{"name": "factory"}],
+                    "updated_at": "2026-12-30T10:00:05Z"}]))
+                reads.append("changed")
+
+        self.commands.on(ISSUE_LIST, edit_issue)
+        lines = self.loop(2)
+        self.assertEqual([(line["stage"], line["result"], line["reason"]) for line in lines],
+                         [("idle", "nothing", "up_to_date"), ("idle", "nothing", "up_to_date")])
+        self.assertEqual(self.sleeps, [coordinator.POLL["idle"]])
+        self.assertIn("changed", reads)
+
     def test_35_the_automerge_timer_is_a_cycle_unit(self):
         self.assertIn(("user", "gz-automerge.timer"), coordinator.CYCLE_UNITS)
         self.assertIn(("systemctl", "--user", "enable", "--now", "gz-automerge.timer"),
