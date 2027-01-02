@@ -23,6 +23,7 @@ no other path exposes them.
 from __future__ import annotations
 
 from datetime import datetime, timezone
+import errno
 import hashlib
 import json
 import os
@@ -89,11 +90,14 @@ class ModelAttemptStore:
         except OSError as exc:
             raise AttemptStoreError("store_unavailable") from exc
         archived = []
-        for index, record in enumerate(record for record in records if "raw" in record):
-            name = record["raw"]["name"]
-            if name is None:
-                archived.append({"attempt": index + 1, **record["raw"], "record": _public(record)})
+        for index, record in enumerate(records):
+            # The number of an attempt is its position among all answers of the run; a transport
+            # failure names no file and keeps its number in the metadata alone.
+            raw = record.get("raw")
+            if not isinstance(raw, dict) or raw.get("name") is None:
+                archived.append({"attempt": index + 1, "record": _public(record)})
                 continue
+            name = raw["name"]
             if not isinstance(name, str) or not _RAW_NAME.fullmatch(name):
                 raise AttemptStoreError("raw_name_invalid")
             source = Path(spool) / name
@@ -101,21 +105,29 @@ class ModelAttemptStore:
             try:
                 if source.is_symlink() or not (source.is_file() or target.exists()):
                     raise AttemptStoreError("raw_answer_missing")
-                if target.exists():
+                if not source.exists():
                     # The same run archived twice (a repeated dispatch): the first copy stays.
-                    if hashlib.sha256(target.read_bytes()).hexdigest() != record["raw"]["sha256"]:
+                    if _digest(target) != raw["sha256"]:
                         raise AttemptStoreError("raw_answer_conflict")
-                    source.unlink(missing_ok=True)
                 else:
-                    os.rename(source, target)
-                    if hashlib.sha256(target.read_bytes()).hexdigest() != record["raw"]["sha256"]:
-                        target.unlink()
+                    # The answer is verified where it lies before anything moves: a changed answer
+                    # is refused and stays in the spool as it is.
+                    if _digest(source) != raw["sha256"]:
                         raise AttemptStoreError("raw_answer_conflict")
+                    if target.exists():
+                        if _digest(target) != raw["sha256"]:
+                            raise AttemptStoreError("raw_answer_conflict")
+                        source.unlink()
+                    else:
+                        self._move(source, target)
+                        # A mismatch here is refused and nothing is deleted: the evidence stays.
+                        if _digest(target) != raw["sha256"]:
+                            raise AttemptStoreError("raw_answer_conflict")
             except OSError as exc:
                 raise AttemptStoreError("store_unavailable") from exc
             metadata = target.lstat()
             archived.append({"attempt": index + 1, "bytes": metadata.st_size,
-                             "sha256": record["raw"]["sha256"], "whole": record["raw"]["whole"],
+                             "sha256": raw["sha256"], "whole": raw["whole"],
                              "recorded_at": metadata.st_mtime, "record": _public(record)})
         self._write(directory, "attempts.json", {"task_id": task_id, "run_id": run_id,
                                                  "repository_id": repository_id,
@@ -123,6 +135,45 @@ class ModelAttemptStore:
                                                  "attempts": [{"attempt": item["attempt"], **item["record"]}
                                                               for item in archived]})
         return archived
+
+    @classmethod
+    def _move(cls, source: Path, target: Path) -> None:
+        """Put the answer into the store without ever replacing an earlier one.
+
+        A hard link is exclusive: when the target exists the call refuses instead of overwriting
+        the copy of a concurrent archive. When the spool is another filesystem than the store the
+        answer is copied under a temporary name, fsynced and published by a link of that copy;
+        the source stays until the copy is complete.
+        """
+        try:
+            os.link(source, target)
+        except FileExistsError as exc:
+            raise AttemptStoreError("raw_answer_conflict") from exc
+        except OSError as exc:
+            if exc.errno != errno.EXDEV:
+                raise
+            cls._copy(source, target)
+            return
+        source.unlink()
+
+    @classmethod
+    def _copy(cls, source: Path, target: Path) -> None:
+        temporary = target.with_name(target.name + ".copy")
+        try:
+            descriptor = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+            try:
+                with os.fdopen(descriptor, "wb") as handle, open(source, "rb") as origin:
+                    # The source was checked by the caller: a regular file of the spool, not a symlink.
+                    while chunk := origin.read(1 << 20):
+                        handle.write(chunk)
+                    handle.flush()
+                    os.fsync(handle.fileno())
+                os.link(temporary, target)
+            finally:
+                temporary.unlink(missing_ok=True)
+        except FileExistsError as exc:
+            raise AttemptStoreError("raw_answer_conflict") from exc
+        source.unlink()
 
     def _write(self, directory: Path, name: str, document: dict) -> None:
         temporary = directory / (name + ".tmp")
@@ -163,6 +214,8 @@ class ModelAttemptStore:
                         removed["tasks"] += 1
                         continue
                 except (AttemptStoreError, OSError):
+                    # The status is unknown: the task is not removed as a whole; the retention of
+                    # the payloads below does not depend on the status.
                     pass
             for run_directory in _directories(task_directory):
                 # The metadata of an answer stays; only its payload is bound by the retention.
@@ -171,6 +224,10 @@ class ModelAttemptStore:
                         path.unlink()
                         removed["expired"] += 1
         return removed
+
+
+def _digest(path: Path) -> str:
+    return hashlib.sha256(path.read_bytes()).hexdigest()
 
 
 def _public(record: dict) -> dict:

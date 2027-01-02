@@ -36,7 +36,7 @@ from .model_attempts import AttemptStoreError, ModelAttemptStore
 from .model_writer import ModelProxyLock, ModelWriterError, ModelWriterProfile, local_model_writer
 from . import native_client, packet_client, packet_scope
 from .model_proxy import ModelProxyError, raw_spool_path, require_healthy_usage_journal, snapshot_usage_journal
-from .models import Actor, ExecutionGrant, ExecutionStage, FailureClass, LeaseGrant, TaskStatus
+from .models import Actor, ExecutionGrant, ExecutionStage, FailureClass, LeaseGrant
 from .pricing import PriceTableV1, price_table_digest
 from .protocol import PROTOCOL_VERSION_V2
 from .settings import FactorySettings, SettingsError, read_private_file, read_token_file
@@ -679,10 +679,14 @@ class LocalWriterDispatch:
             raise LauncherError(f"model_attempts_{exc}") from exc
 
     def _forget_attempts(self, task_id: str) -> None:
-        """The task reached its terminal success: its raw answers are not kept any longer."""
+        """The result of the task was accepted: its raw answers are not kept any longer.
+
+        The accepted result is the terminal success of the packet, so the removal does not wait
+        for the status the service writes afterwards; a worker that stops between the two leaves
+        the files to the sweep of the next dispatch, which reads the status again.
+        """
         try:
-            if self._task_status(task_id) == TaskStatus.READY_FOR_HUMAN:
-                ModelAttemptStore(self.profile.runtime_root).forget(task_id)
+            ModelAttemptStore(self.profile.runtime_root).forget(task_id)
         except AttemptStoreError as exc:
             print(f"factory worker: raw answers not removed: {exc}", file=sys.stderr)
 

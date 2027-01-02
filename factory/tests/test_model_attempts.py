@@ -4,6 +4,7 @@ Every scenario is synthetic: a fake upstream, a socket pair, temporary directori
 called and no network is opened.
 """
 
+import errno
 import hashlib
 import json
 import os
@@ -97,8 +98,57 @@ class RawSpoolTests(TemporaryRoot):
         reply.assert_not_called()
         error.assert_called_once()
         self.assertEqual(error.call_args.args[1], 502)
-        # No record names an answer that was not delivered.
-        self.assertFalse(path.with_name(path.name + ".usage.jsonl").exists())
+        # No record names an answer that was not delivered; the spend is kept, and the proxy takes
+        # no further request until a restart.
+        records = [record for record in read_usage_records(path)[0] if record.get("kind") != "proxy_start"]
+        self.assertEqual(len(records), 1)
+        self.assertNotIn("raw", records[0])
+        self.assertTrue(proxy._usage_journal_failed)
+        connection = Mock()
+        with patch.object(proxy, "_reply_error") as refused:
+            proxy._serve_connection(connection, Mock())
+        refused.assert_called_once()
+        self.assertEqual(refused.call_args.args[1:], (503, "model_proxy_usage_journal_failed"))
+
+    def test_a_refused_upstream_answer_is_spooled_and_recorded_like_any_answer(self):
+        path = self.private_directory() / "model.sock"
+        proxy = self.proxy_for(path)
+        connection, client = Mock(), Mock()
+        body = b'{"error": {"message": "rate limited", "code": 429}}'
+        with patch.object(proxy, "_read_request", return_value=("POST", "/chat/completions",
+                                                                {"host": "example.test"}, b"{}")), \
+                patch.object(proxy, "_forward", return_value=(429, "Too Many Requests", {}, body)), \
+                patch.object(proxy, "_reply"):
+            proxy._serve_connection(connection, client)
+        records = [record for record in read_usage_records(path)[0] if record.get("kind") != "proxy_start"]
+        self.assertEqual(len(records), 1)
+        self.assertEqual(records[0]["status"], 429)
+        self.assertIsNone(records[0]["usage"])
+        self.assertEqual((raw_spool_path(path) / records[0]["raw"]["name"]).read_bytes(), body)
+
+    def test_a_spool_directory_that_is_not_private_refuses_the_answer(self):
+        path = self.private_directory() / "model.sock"
+        proxy = self.proxy_for(path)
+        raw_spool_path(path).mkdir(mode=0o755)
+        reply, error = self.serve(proxy, PAYLOAD)
+        reply.assert_not_called()
+        error.assert_called_once()
+        self.assertEqual(error.call_args.args[1], 502)
+        self.assertEqual(list(raw_spool_path(path).iterdir()), [])
+        self.assertTrue(proxy._usage_journal_failed)
+
+    def test_a_sweep_runs_again_between_two_connections_of_a_running_proxy(self):
+        path = self.private_directory() / "model.sock"
+        proxy = self.proxy_for(path)
+        self.serve(proxy, PAYLOAD)
+        spool = raw_spool_path(path)
+        old = sorted(spool.iterdir())[0]
+        os.utime(old, (time.time() - model_proxy.RAW_SPOOL_RETENTION_SECONDS - 60,) * 2)
+        proxy._last_sweep -= model_proxy.RAW_SWEEP_INTERVAL_SECONDS
+        with patch.object(proxy, "_read_request", side_effect=model_proxy._BadRequest(400, "x")), \
+                patch.object(proxy, "_reply_error"):
+            proxy._serve_connection(Mock(), Mock())
+        self.assertEqual(list(spool.iterdir()), [])
 
     def test_a_transport_failure_records_no_raw_file_and_keeps_the_record(self):
         path = self.private_directory() / "model.sock"
@@ -184,6 +234,74 @@ class StoreTests(unittest.TestCase):
         self.assertEqual(document["attempts"][1]["sha256"], second["raw"]["sha256"])
         self.assertEqual(self.store.root.lstat().st_mode & 0o777, 0o700)
         self.assertEqual((self.store.root / self.task / self.run).lstat().st_mode & 0o777, 0o700)
+
+    def cross_device(self, failure=None):
+        """The proxy spool (/run) and the store (/var/lib) of the deployment are distinct
+        filesystems: the kernel refuses a hard link between them (EXDEV)."""
+        link = model_attempts.os.link
+
+        def refused(source, target):
+            if Path(source).parent == self.spool and str(target).endswith(".raw"):
+                raise OSError(errno.EXDEV, "Invalid cross-device link")
+            if failure is not None and str(source).endswith(".copy"):
+                raise OSError(failure, "copy refused")
+            return link(source, target)
+
+        return patch.object(model_attempts.os, "link", refused)
+
+    def test_archive_copies_the_answer_when_the_spool_is_on_another_filesystem(self):
+        record = self.spool_answer(b"FIXTURE-OTHER-FS")
+        with self.cross_device():
+            self.store.archive(self.spool, [record], task_id=self.task, run_id=self.run, repository_id="r")
+        self.assertEqual((self.store.root / self.task / self.run / "attempt-1.raw").read_bytes(),
+                         b"FIXTURE-OTHER-FS")
+        self.assertEqual(os.listdir(self.spool), [])
+        self.assertEqual(self.archived(), ["attempt-1.raw", "attempts.json"])
+        self.assertEqual((self.store.root / self.task / self.run / "attempt-1.raw").lstat().st_mode & 0o777,
+                         0o600)
+
+    def test_a_copy_across_filesystems_that_fails_leaves_no_target_and_no_temporary(self):
+        record = self.spool_answer(b"FIXTURE-OTHER-FS")
+        with self.cross_device(errno.ENOSPC):
+            with self.assertRaisesRegex(AttemptStoreError, "^store_unavailable$"):
+                self.store.archive(self.spool, [record], task_id=self.task, run_id=self.run, repository_id="r")
+        self.assertEqual(sorted(path.name for path in (self.spool).iterdir()), [record["raw"]["name"]])
+        self.assertEqual(sorted(path.name for path in (self.store.root / self.task / self.run).iterdir()), [])
+
+    def test_an_earlier_copy_of_the_same_attempt_is_never_replaced(self):
+        record = self.spool_answer(b"FIXTURE")
+        link = model_attempts.os.link
+
+        def racing(source, target):
+            # A concurrent archive of the same run published its copy between the check of the
+            # target and this call.
+            Path(target).write_bytes(b"EARLIER")
+            return link(source, target)
+
+        with patch.object(model_attempts.os, "link", racing):
+            with self.assertRaisesRegex(AttemptStoreError, "^raw_answer_conflict$"):
+                self.store.archive(self.spool, [record], task_id=self.task, run_id=self.run, repository_id="r")
+        self.assertEqual((self.store.root / self.task / self.run / "attempt-1.raw").read_bytes(), b"EARLIER")
+        self.assertEqual(sorted(os.listdir(self.spool)), [record["raw"]["name"]])
+
+    def test_a_transport_failure_keeps_the_number_of_its_attempt_and_no_file(self):
+        failure = {"received_at": "2027-01-01T00:00:00+00:00", "method": "POST", "path": "/chat/completions",
+                   "status": 502, "usage": None, "complete": False}
+        answer = self.spool_answer(b"FIXTURE-SECOND")
+        self.store.archive(self.spool, [failure, answer], task_id=self.task, run_id=self.run, repository_id="r")
+        self.assertEqual(self.archived(), ["attempt-2.raw", "attempts.json"])
+        document = json.loads((self.store.root / self.task / self.run / "attempts.json").read_text())
+        self.assertEqual([item["attempt"] for item in document["attempts"]], [1, 2])
+        self.assertEqual(document["attempts"][0]["http_status"], 502)
+        self.assertNotIn("raw", document["attempts"][0])
+
+    def test_a_changed_answer_stays_in_the_spool_when_it_is_refused(self):
+        record = self.spool_answer(b"FIXTURE")
+        (self.spool / record["raw"]["name"]).write_bytes(b"CHANGED")
+        with self.assertRaisesRegex(AttemptStoreError, "^raw_answer_conflict$"):
+            self.store.archive(self.spool, [record], task_id=self.task, run_id=self.run, repository_id="r")
+        self.assertEqual((self.spool / record["raw"]["name"]).read_bytes(), b"CHANGED")
+        self.assertEqual(self.archived(), [])
 
     def test_archive_is_idempotent_and_refuses_a_lost_or_changed_answer(self):
         record = self.spool_answer(b"FIXTURE")
@@ -294,8 +412,14 @@ class LauncherWiringTests(unittest.TestCase):
             dispatch = self.dispatch(root, root, [], "ready_for_human")
             dispatch._sweep_attempts()
             self.assertFalse((root / "model-attempts" / "11111111-1111-4111-8111-111111111111").exists())
+            # An accepted result removes the answers of its task at once, whatever the service
+            # answers about the status afterwards.
+            store.archive(root, [], task_id="11111111-1111-4111-8111-111111111111",
+                          run_id="22222222-2222-4222-8222-222222222222", repository_id="r")
+            dispatch.service.get_task.reset_mock()
             dispatch._forget_attempts("11111111-1111-4111-8111-111111111111")
-            dispatch.service.get_task.assert_called_with("11111111-1111-4111-8111-111111111111", actor="worker")
+            self.assertFalse((root / "model-attempts" / "11111111-1111-4111-8111-111111111111").exists())
+            dispatch.service.get_task.assert_not_called()
 
 
 if __name__ == "__main__":

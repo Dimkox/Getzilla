@@ -61,8 +61,11 @@ RAW_RECORD_FIELDS = {"name", "bytes", "sha256", "whole"}
 _USAGE_RECORD_RAW_FIELDS = _USAGE_RECORD_MODEL_FIELDS | {"raw"}
 RAW_MAX_BYTES = 4 * 1024 * 1024
 # A spooled answer that no dispatcher collected (a worker that died before its archive) does not
-# stay in the runtime directory of the proxy: the sweep of the proxy start removes it after a day.
+# stay in the runtime directory of the proxy: the sweep (proxy start, then hourly) removes it
+# after a day.
 RAW_SPOOL_RETENTION_SECONDS = 24 * 60 * 60
+# The sweep also runs between two connections of a proxy that never restarts.
+RAW_SWEEP_INTERVAL_SECONDS = 60 * 60
 _MODEL_IDENTIFIER = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:/-]{0,255}")
 _USAGE_TOKEN_FIELDS = {"input_tokens", "output_tokens", "reasoning_tokens", "cached_input_tokens", "cache_write_tokens"}
 # One request of the writer becomes one request of the proxy: the proxy rewrites the identity of
@@ -212,7 +215,6 @@ def raw_spool_path(socket_path: Path) -> Path:
     """The directory of the spooled raw answers: beside the journal, with the same custody."""
     socket_path = Path(socket_path)
     return socket_path.parent / (socket_path.name + ".raw")
-    return socket_path.parent / (socket_path.name + ".usage.jsonl")
 
 
 def read_usage_records(socket_path: Path, offset: int = 0) -> tuple[tuple[dict, ...], int]:
@@ -370,6 +372,7 @@ class ModelProxy:
         self._usage_path = usage_journal_path(self.socket_path)
         self._raw_path = raw_spool_path(self.socket_path)
         self._usage_journal_failed = False
+        self._last_sweep = time.monotonic()
         # The unit may name the one Host of the client itself (the loopback redirector of the
         # sandbox); the match against it is exact, and without it the behavior is unchanged.
         self._client_host = None if client_host is None else parse_client_host(client_host)
@@ -474,6 +477,10 @@ class ModelProxy:
             self.socket_path.unlink()
 
     def _serve_connection(self, connection: socket.socket, client: httpx.Client) -> None:
+        if time.monotonic() - self._last_sweep >= RAW_SWEEP_INTERVAL_SECONDS:
+            # A proxy that runs for weeks sweeps the answers a stopped dispatcher left behind.
+            self._last_sweep = time.monotonic()
+            self._sweep_raw_spool()
         if self._usage_journal_failed:
             self._reject_unread_request(connection, 503, "model_proxy_usage_journal_failed")
             return
@@ -577,7 +584,7 @@ class ModelProxy:
         a lost record is never replaced by a fabricated zero at the dispatch.
         """
         fact, complete, model = self._usage_fact(payload)
-        if fact is None and not 200 <= status < 300:
+        if fact is None and not 200 <= status < 300 and payload is None:
             return True
         return self._record_usage_fact(method, target, status, fact, complete, model=model, payload=payload)
 
@@ -594,6 +601,11 @@ class ModelProxy:
             # like one whose usage was not recorded.
             raw = self._spool_raw(payload, received)
             if raw is None:
+                # The spend of the answer is kept, the answer itself is refused, and the proxy stops
+                # taking requests until a restart: a further call could repeat this one without its
+                # evidence. The record without ``raw`` names no file.
+                self._append_usage_record(record)
+                self._usage_journal_failed = True
                 return False
             record["raw"] = raw
         if self._append_usage_record(record):
@@ -607,16 +619,26 @@ class ModelProxy:
 
         kept = payload[:RAW_MAX_BYTES]
         name = f"{received.timestamp():.9f}".replace(".", "") + ".raw"
+        target = self._raw_path / name
         try:
             self._raw_path.mkdir(mode=0o700, exist_ok=True)
-            if not stat.S_ISDIR(self._raw_path.lstat().st_mode):
+            # The spool has the custody of the journal: a private directory of this account.
+            metadata = self._raw_path.lstat()
+            if (not stat.S_ISDIR(metadata.st_mode) or metadata.st_uid != os.geteuid()
+                    or stat.S_IMODE(metadata.st_mode) != 0o700):
                 return None
-            descriptor = os.open(self._raw_path / name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW,
+            descriptor = os.open(target, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW,
                                  0o600)
-            with os.fdopen(descriptor, "wb") as handle:
-                handle.write(kept)
-                handle.flush()
-                os.fsync(handle.fileno())
+            try:
+                with os.fdopen(descriptor, "wb") as handle:
+                    handle.write(kept)
+                    handle.flush()
+                    os.fsync(handle.fileno())
+            except OSError:
+                # A partial file is no answer: it is removed before the failure is reported.
+                with contextlib.suppress(OSError):
+                    target.unlink()
+                raise
             directory = os.open(self._raw_path, os.O_RDONLY | os.O_DIRECTORY)
             try:
                 os.fsync(directory)
