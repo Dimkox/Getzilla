@@ -2168,6 +2168,9 @@ class ServiceLoopTests(StepCase):
 
 NON_UNIQUE = "local writer result writer_failed: non_unique_edit (model=nvidia/nemotron-3.5-super-vl:free)"
 BASE = "dimkox/getzilla/refs/heads/l5/linux-only-20261225/issues/"
+# The end of a stopped generation (epoch seconds); the issues of the fixture were updated before it.
+ENDED = 1_798_760_000
+ISSUE_UPDATED = 1_798_624_800
 
 
 class ReissueTests(StepCase):
@@ -2183,9 +2186,10 @@ class ReissueTests(StepCase):
         lines = []
         for row in rows:
             issue, generation, state, repairs, limit, failure, diagnostic = row[:7]
-            blocked, cost, tokens = row[7:] if len(row) == 10 else ("false", 0, 0)
+            blocked, cost, tokens = row[7:10] if len(row) >= 10 else ("false", 0, 0)
+            ended = row[10] if len(row) == 11 else ENDED
             lines.append(f"{BASE}{issue}|{generation}|{state}|{repairs}|{limit}|{failure}|{diagnostic}"
-                         f"|{blocked}|{cost}|{tokens}\n")
+                         f"|{blocked}|{cost}|{tokens}|{ended}\n")
         self.commands.answer(prefix, code=code, stdout="".join(lines))
 
     def ready(self, rows, deploy=True):
@@ -2199,6 +2203,31 @@ class ReissueTests(StepCase):
         patcher = unittest.mock.patch.object(coordinator, "_deploy", return_value=deploy)
         self.deploy = patcher.start()
         self.addCleanup(patcher.stop)
+        # The label of the selected issue is fresh (its cycle answers True) unless a test says so.
+        patcher = unittest.mock.patch.object(coordinator, "_label_cycle", return_value=True)
+        self.label_cycle = patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def test_24l_an_issue_whose_label_is_not_fresh_is_cycled_before_the_stage_and_the_intake(self):
+        # The intake refuses an issue that changed after its owner label: the cycle runs first.
+        self.ready([(101, 2, "needs_human", 0, 3, "validation", NON_UNIQUE)])
+        self.label_cycle.return_value = None
+        result = self.step()
+        self.assertEqual((result.stage, result.action, result.result, result.reason),
+                         ("idle", "intake", "wait", "label_unavailable"))
+        self.deploy.assert_not_called()
+        self.assertEqual(self.commands.count(INTAKE_START), 0)
+        self.label_cycle.return_value = False
+        result = self.step()
+        self.assertEqual((result.stage, result.result, result.reason), ("blocked", "blocked", "label_refused"))
+        self.deploy.assert_not_called()
+        self.assertEqual(self.commands.count(INTAKE_START), 0)
+        self.label_cycle.return_value = True
+        self.label_cycle.reset_mock()
+        self.commands.on(INTAKE_START, lambda argv: self.newest([(101, 3, "queued", 0, 3, "", "")]))
+        result = self.step()
+        self.assertEqual((result.action, result.reason), ("intake", "intake_started"))
+        self.label_cycle.assert_called_once()
 
     def test_24a_a_typed_refusal_is_admitted_again_through_the_regular_retry_issue_stage(self):
         # Generation 2 of the selected issue stopped in non_unique_edit with its accounting settled:
@@ -2282,28 +2311,60 @@ class ReissueTests(StepCase):
         self.deploy.assert_called_once()
 
     def test_24f_the_rule_reads_the_typed_refusal_only(self):
-        clean = (False, 0, 0)
+        clean = (False, 0, 0, ENDED)
         tasks = {101: (2, "needs_human", 0, 3, "validation", NON_UNIQUE, *clean),
                  102: (1, "needs_human", 0, 3, "validation", NON_UNIQUE, *clean),
                  103: (1, "needs_human", 0, 3, "validation", "answer_not_json", *clean),
                  104: (1, "needs_human", 0, 3, "infrastructure", NON_UNIQUE, *clean),
-                 105: (2, "needs_human", 0, 3, "validation", NON_UNIQUE, True, 0, 0),
-                 106: (2, "needs_human", 0, 3, "validation", NON_UNIQUE, "f", 1, 0)}
+                 105: (2, "needs_human", 0, 3, "validation", NON_UNIQUE, True, 0, 0, ENDED),
+                 106: (2, "needs_human", 0, 3, "validation", NON_UNIQUE, False, 1, 0, ENDED)}
         self.assertEqual(coordinator._reissuable(tasks), {101: 2, 102: 1})
         self.assertEqual(coordinator._reissuable(None), {})
 
     def test_24g_a_damaged_line_of_the_generations_is_no_answer(self):
         prefix = [*NS, "docker", "exec", "getzilla-factory-postgres", "psql", "-U", "postgres",
                   "-d", "factory_lab", "-At", "-c", coordinator.NEWEST_TASK_QUERY]
-        for stdout in (BASE + "101|2\n", "x|a|needs_human|0|3||\n", BASE + "101|two|needs_human|0|3|||false|0|0\n",
-                       BASE + "101|2|needs_human|0|3|||maybe|0|0\n", BASE + "101|2|needs_human|0|3|||false|x|0\n",
+        for stdout in (BASE + "101|2\n", "x|a|needs_human|0|3||\n", BASE + "101|two|needs_human|0|3|||false|0|0|1\n",
+                       BASE + "101|2|needs_human|0|3|||maybe|0|0|1\n", BASE + "101|2|needs_human|0|3|||false|x|0|1\n",
+                       BASE + "101|2|needs_human|0|3|||false|0|0|later\n",
                        BASE + "101|2|needs_human|0|3|||false|0|0|extra\n"):
             with self.subTest(stdout=stdout):
                 self.commands.answer(prefix, stdout=stdout)
                 self.assertIsNone(coordinator._newest_tasks(self.commands))
                 self.commands.rules.clear()
-        self.commands.answer(prefix, stdout=BASE + "101|2|needs_human|0|3|||false|0|0\n")
-        self.assertEqual(coordinator._newest_tasks(self.commands), {101: (2, "needs_human", 0, 3, "", "", False, 0, 0)})
+        self.commands.answer(prefix, stdout=BASE + "101|2|needs_human|0|3|||false|0|0|" + str(ENDED) + "\n")
+        self.assertEqual(coordinator._newest_tasks(self.commands), {101: (2, "needs_human", 0, 3, "", "", False, 0, 0, ENDED)})
+
+    def test_24j_an_issue_the_owner_changed_after_its_generation_ended_is_admitted_again_past_the_bound(self):
+        # Five generations ended in the typed refusal; the owner rewrote the issue afterwards: new
+        # input, not a blind retry. The regular stage still proves the newer release by itself.
+        stopped = [(101, 5, "needs_human", 0, 3, "validation", NON_UNIQUE, "false", 0, 0, ISSUE_UPDATED - 600)]
+        self.ready(stopped)
+        self.commands.on(INTAKE_START, lambda argv: self.newest(
+            [(101, 6, "queued", 0, 3, "", "", "false", 500, 900, ISSUE_UPDATED + 60)]))
+        result = self.step()
+        self.assertEqual((result.action, result.reason), ("intake", "intake_started"))
+        self.deploy.assert_called_once()
+        self.assertEqual(self.deploy.call_args.args[3], "retry-issue")
+        # The same refusal of an issue nobody changed stays where it is.
+        self.fresh()
+        self.clear()
+        self.ready([(101, 5, "needs_human", 0, 3, "validation", NON_UNIQUE, "false", 0, 0, ENDED)])
+        result = self.step()
+        self.assertEqual((result.stage, result.result, result.reason), ("idle", "nothing", "up_to_date"))
+        self.deploy.assert_not_called()
+
+    def test_24k_an_issue_github_does_not_answer_about_never_counts_as_changed(self):
+        ended = ENDED + 10_000
+        tasks = {101: (5, "needs_human", 0, 3, "validation", NON_UNIQUE, False, 0, 0, ended)}
+        self.assertEqual(coordinator._reissuable(tasks), {})
+        self.assertEqual(coordinator._reissuable(tasks, {}), {})
+        self.assertEqual(coordinator._reissuable(tasks, {101: "later"}), {})
+        self.assertEqual(coordinator._reissuable(tasks, {101: ended}), {})
+        self.assertEqual(coordinator._reissuable(tasks, {101: ended + 1}), {101: 5})
+        self.assertEqual(coordinator._issue_updates([
+            {"number": 101, "updated_at": "2026-12-30T10:00:00Z"}, {"number": 102}, {"number": "103"},
+            {"updated_at": "x"}, None, "x"]), {101: ISSUE_UPDATED})
 
     def test_24h_the_refusal_of_another_branch_of_the_repository_is_not_its_evidence(self):
         # The identity of a task carries its branch: a recoverable refusal of the main branch of
@@ -2313,10 +2374,10 @@ class ReissueTests(StepCase):
                   "-d", "factory_lab", "-At", "-c", coordinator.NEWEST_TASK_QUERY]
         self.commands.rules = [rule for rule in self.commands.rules if rule[0] != tuple(prefix)]
         self.commands.answer(prefix, stdout=(
-            "dimkox/getzilla/refs/heads/main/issues/101|2|needs_human|0|3|validation|" + NON_UNIQUE + "|false|0|0\n"
-            + BASE + "101|2|needs_human|0|3|security|refused|false|0|0\n"))
+            "dimkox/getzilla/refs/heads/main/issues/101|2|needs_human|0|3|validation|" + NON_UNIQUE + "|false|0|0|" + str(ENDED) + "\n"
+            + BASE + "101|2|needs_human|0|3|security|refused|false|0|0|" + str(ENDED) + "\n"))
         self.assertEqual(coordinator._newest_tasks(self.commands),
-                         {101: (2, "needs_human", 0, 3, "security", "refused", False, 0, 0)})
+                         {101: (2, "needs_human", 0, 3, "security", "refused", False, 0, 0, ENDED)})
         self.assertEqual(coordinator._reissuable(coordinator._newest_tasks(self.commands)), {})
         result = self.step()
         self.assertEqual((result.stage, result.result, result.reason), ("idle", "nothing", "up_to_date"))

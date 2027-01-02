@@ -157,7 +157,8 @@ NEWEST_TASK_QUERY = (
     "SELECT t.source_id || '|' || t.generation || '|' || t.state || '|' || t.repair_count || '|' || "
     "t.repair_limit || '|' || coalesce(p.body->>'failure_class', '') || '|' || "
     "coalesce(p.body->>'diagnostic', '') || '|' || t.accounting_blocked || '|' || "
-    "t.cost_reserved_micros || '|' || t.tokens_reserved "
+    "t.cost_reserved_micros || '|' || t.tokens_reserved || '|' || "
+    "coalesce(extract(epoch from t.updated_at)::bigint, 0) "
     "FROM factory.tasks t LEFT JOIN LATERAL (SELECT q.body FROM factory.execution_proposals q "
     "WHERE q.task_id = t.task_id AND q.proposal_kind = 'terminal' "
     "ORDER BY q.producer_sequence DESC LIMIT 1) p ON true "
@@ -167,8 +168,10 @@ NEWEST_TASK_QUERY = (
 # tasks of the base branch it deploys only.
 SOURCE_PREFIX = f"{REPOSITORY.lower()}/refs/heads/{BASE_REF}/issues/"
 # A stopped generation is admitted again without an operator only for a typed refusal of the model
-# output that the writer already retried once inside its packet, below the generation bound and
-# inside the repair budget of the task. Any other needs_human stays where it is (GZDEV-426, FR03).
+# output that the writer already retried once inside its packet, inside the repair budget of the
+# task, and below the generation bound — or past the bound when the owner changed the issue after
+# that generation ended: new input is not a blind retry. Any other needs_human stays where it is
+# (GZDEV-426, FR03).
 REISSUE_GENERATIONS = 3
 RECOVERABLE_FAILURES = (("validation", " non_unique_edit ("),)
 FIELD_SEPARATOR = "|"
@@ -412,7 +415,7 @@ def _intake_attempt(document, facts):
     document that records a failed start for the same release and issue."""
     if (document is not None and document["stage"] == "blocked"
             and document["target"] == facts.installed_release and document["issue"] == facts.selector_issue
-            and document["reason"] in ("intake_failed", "attempts_exhausted", "reissue_refused")):
+            and document["reason"] in ("intake_failed", "attempts_exhausted", "reissue_refused", "label_refused")):
         return document["attempt"] + 1
     return 1
 
@@ -812,10 +815,11 @@ def _newest_tasks(commands):
     tasks = {}
     for line in out.splitlines():
         fields = line.split(FIELD_SEPARATOR)
-        if len(fields) != 10:
+        if len(fields) != 11:
             return None
         source = fields[0].strip()
-        if not all(field.isdigit() for field in (fields[1], fields[3], fields[4], fields[8], fields[9])):
+        if not all(field.isdigit() for field in (fields[1], fields[3], fields[4], fields[8], fields[9],
+                                                  fields[10])):
             return None
         if fields[7] not in ("true", "false"):
             return None
@@ -827,22 +831,46 @@ def _newest_tasks(commands):
         if not number.isdigit():
             return None
         tasks[int(number)] = (int(fields[1]), fields[2], int(fields[3]), int(fields[4]),
-                              fields[5], fields[6], fields[7] == "true", int(fields[8]), int(fields[9]))
+                              fields[5], fields[6], fields[7] == "true", int(fields[8]), int(fields[9]),
+                              int(fields[10]))
     return tasks
 
 
-def _reissuable(tasks):
-    """The issue tasks that stopped in a typed recoverable refusal inside every bound: accounting
-    settled, nothing reserved; ``{issue: generation}``."""
+def _typed_refusal(facts):
+    """Whether the newest generation of an issue stopped in a typed recoverable refusal inside the
+    repair budget, with its accounting settled."""
+    (generation, state, repairs, limit, failure_class, diagnostic,
+     accounting_blocked, cost_reserved, tokens_reserved, ended) = facts
+    return (state == TaskStatus.NEEDS_HUMAN.value and repairs < limit
+            and not accounting_blocked and cost_reserved == 0 and tokens_reserved == 0
+            and any(failure_class == kind and marker in diagnostic for kind, marker in RECOVERABLE_FAILURES))
+
+
+def _reissuable(tasks, updated=None):
+    """The issue tasks that are admitted again through the retry-issue stage: a typed recoverable
+    refusal below the generation bound, or past the bound when the issue changed after that
+    generation ended (``updated``: ``{issue: epoch seconds of the issue update}``; an issue GitHub
+    did not answer about never counts as changed); ``{issue: generation}``."""
     issues = {}
     for issue, facts in (tasks or {}).items():
-        (generation, state, repairs, limit, failure_class, diagnostic,
-         accounting_blocked, cost_reserved, tokens_reserved) = facts
-        if (state == TaskStatus.NEEDS_HUMAN.value and generation < REISSUE_GENERATIONS and repairs < limit
-                and not accounting_blocked and cost_reserved == 0 and tokens_reserved == 0
-                and any(failure_class == kind and marker in diagnostic for kind, marker in RECOVERABLE_FAILURES)):
+        generation, ended = facts[0], facts[9]
+        changed = (updated is not None and type(updated.get(issue)) is int and updated[issue] > ended)
+        if _typed_refusal(facts) and (generation < REISSUE_GENERATIONS or changed):
             issues[issue] = generation
     return issues
+
+
+def _issue_updates(issues):
+    """``{number: epoch seconds}`` of the update time of every listed issue; an issue without a
+    readable time is absent (it never counts as changed)."""
+    updates = {}
+    for item in issues if isinstance(issues, list) else ():
+        if not isinstance(item, dict) or type(item.get("number")) is not int:
+            continue
+        moment = _timestamp(item.get("updated_at"))
+        if moment is not None:
+            updates[item["number"]] = int(moment.timestamp())
+    return updates
 
 
 def _next_issue(commands, reissuable=None):
@@ -863,7 +891,7 @@ def _next_issue(commands, reissuable=None):
     bound = _bound_issues(commands)
     if bound is None:
         return None
-    reissuable = _reissuable(_newest_tasks(commands)) if reissuable is None else reissuable
+    reissuable = _reissuable(_newest_tasks(commands), _issue_updates(issues)) if reissuable is None else reissuable
     for candidates in (lambda number: number not in bound, lambda number: number in reissuable):
         for number in numbers:
             # The label history is read for the candidates in order, one GitHub call each: an issue
@@ -895,9 +923,19 @@ def _issue_kept(commands, number):
     tasks = _newest_tasks(commands) if number in bound else {}
     if tasks is None:
         return None
-    if number in bound and number not in _reissuable(tasks):
+    if number in bound and number not in _reissuable(tasks, _issue_updates(items)):
         return False
     return _owner_labelled(commands, number)
+
+
+def _listed_issues(commands):
+    """The open labelled issues as the REST list answers them; None when GitHub did not answer."""
+    code, out = _run(commands, ISSUE_LIST)
+    try:
+        issues = json.loads(out) if code == 0 else None
+    except ValueError:
+        issues = None
+    return issues if isinstance(issues, list) else None
 
 
 def _cycle_units_disabled(commands):
@@ -1392,7 +1430,7 @@ def _idle_facts(commands, paths):
     # and the question is whether that task is a typed recoverable refusal.
     reissuable = {}
     if bound and selector["issue"] in bound:
-        reissuable = _reissuable(_newest_tasks(commands))
+        reissuable = _reissuable(_newest_tasks(commands), _issue_updates(_listed_issues(commands)))
     return Facts(hold=paths.hold.exists(), base_tip=_base_tip(commands),
                  installed_release=installed, selector_issue=selector["issue"],
                  next_issue=_next_issue(commands, reissuable), reissuable=reissuable,
@@ -1419,7 +1457,7 @@ def _step_idle(document, commands, paths, now, clock, sleep, store):
                             reason="resume_failed")
         return store.finish(document, blocked, failed, now)
     if transition.action == "intake":
-        return _step_intake(document, transition, facts, commands, now, store, paths)
+        return _step_intake(document, transition, facts, commands, now, store, paths, sleep)
     return store.finish(document, transition.document,
                         Result(transition.stage, None, transition.result, transition.reason), now)
 
@@ -1594,7 +1632,7 @@ def _step_resume(document, commands, paths, now, clock, sleep, store):
     return Result("idle", "resume", "ok", "resumed")
 
 
-def _step_intake(document, transition, facts, commands, now, store, paths):
+def _step_intake(document, transition, facts, commands, now, store, paths, sleep):
     """Start the intake for the bound issue, which has no task, and verify the outcome.
 
     The intake refuses while a document is active: the record of a failed start (a blocked
@@ -1609,6 +1647,20 @@ def _step_intake(document, transition, facts, commands, now, store, paths):
     issue = facts.selector_issue
     stopped = facts.reissuable.get(issue) if facts.reissuable else None
     if stopped is not None:
+        # The intake refuses an issue that changed after its owner label (issue updated after
+        # owner label): the label is cycled first, as for a new issue. An unknown waits; a label
+        # that is not the owner's, or a failed label command, blocks with its reason.
+        fresh = _label_cycle(commands, issue, None, sleep, paths)
+        if fresh is None:
+            return Result("idle", "intake", "wait", "label_unavailable")
+        if not fresh:
+            refused = _document("blocked", target=facts.installed_release,
+                                previous=document["previous"] if document is not None and document["stage"] == "blocked"
+                                else facts.installed_release,
+                                previous_issue=issue, issue=issue, attempt=_intake_attempt(document, facts),
+                                since=document["since"] if document is not None and document["stage"] == "blocked" else now,
+                                reason="label_refused")
+            return store.finish(idle, refused, Result("blocked", "intake", "blocked", "label_refused"), now)
         # The issue keeps its stopped task: the regular retry-issue stage of the toolkit proves the
         # refusal and the newer release, backs the ledger up and releases the issue; it refuses
         # without an intake start, and that refusal blocks with its reason (no blind retry).

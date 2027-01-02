@@ -181,9 +181,12 @@ GF_CONSTRAINTS=<constraints> GF_TOOL_DIR=<toolkit>/factory/runtime bash
   and accounting facts of every issue task of the base branch — the identity of a task carries
   its branch, a refusal of another branch is not its evidence; a generation that still runs has
   no terminal proposal and keeps its line, which is the proof of a started intake) only when no
-  fresh issue is next; a line that is not ten fields
+  fresh issue is next; a line that is not eleven fields
   with digits in its numbers is no answer and nothing is admitted. A fresh issue comes
-  first. The ledger row of the chosen issue is released through the deployed stage `retry-issue
+  first. The label of the chosen issue is cycled when the owner changed the issue after its
+  label (the cycle of the rebind: GitHub silent is the wait `label_unavailable`, a refused
+  cycle is `blocked` / `label_refused`; the stage and the intake do not run without a fresh
+  label). The ledger row of the chosen issue is released through the deployed stage `retry-issue
   <installed release>` of the toolkit of the installed release (it proves the refusal and that
   the release is newer than the failed generation, backs up the ledger row and releases the
   issue); the release is recorded before the intake starts
@@ -195,7 +198,11 @@ GF_CONSTRAINTS=<constraints> GF_TOOL_DIR=<toolkit>/factory/runtime bash
   release, then `attempts_exhausted` until the operator runs `release` or the release moves).
   Any other stopped task — another class, a repair count at its limit, a generation at or above
   `REISSUE_GENERATIONS`, accounting that is not settled, a state other than `needs_human` —
-  stays where it is. The bound is decided before the intake step: a blocked document of the same
+  stays where it is. Past the generation bound the typed refusal is admitted again in one case:
+  the owner changed the issue after that generation ended (`updated_at` of the issue later than
+  the last update of the task; an issue GitHub does not answer about never counts as changed):
+  new input is not a blind retry, and the deployed stage still proves the newer release.
+  The bound is decided before the intake step: a blocked document of the same
   release and issue (`intake_failed` or `reissue_refused`) counts, and past three attempts the
   step is `attempts_exhausted` without a call.
 - `qualify` — the push run of the tip (`gh run list --event push`) must be `completed` with
