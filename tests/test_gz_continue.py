@@ -2166,5 +2166,174 @@ class ServiceLoopTests(StepCase):
         self.assertEqual(self.commands.calls, [])
 
 
+NON_UNIQUE = "local writer result writer_failed: non_unique_edit (model=nvidia/nemotron-3.5-super-vl:free)"
+BASE = "dimkox/getzilla/refs/heads/l5/linux-only-20261225/issues/"
+
+
+class ReissueTests(StepCase):
+    """A stopped task is admitted again without an operator only for a typed recoverable refusal."""
+
+    def newest(self, rows, code=0):
+        """The newest generation of every issue task; rows are (issue, generation, state, repairs,
+        limit, failure class, diagnostic[, accounting blocked, cost reserved, tokens reserved]).
+        code 1: the database does not answer."""
+        prefix = [*NS, "docker", "exec", "getzilla-factory-postgres", "psql", "-U", "postgres",
+                  "-d", "factory_lab", "-At", "-c", coordinator.NEWEST_TASK_QUERY]
+        self.commands.rules = [rule for rule in self.commands.rules if rule[0] != tuple(prefix)]
+        lines = []
+        for row in rows:
+            issue, generation, state, repairs, limit, failure, diagnostic = row[:7]
+            blocked, cost, tokens = row[7:] if len(row) == 10 else ("false", 0, 0)
+            lines.append(f"{BASE}{issue}|{generation}|{state}|{repairs}|{limit}|{failure}|{diagnostic}"
+                         f"|{blocked}|{cost}|{tokens}\n")
+        self.commands.answer(prefix, code=code, stdout="".join(lines))
+
+    def ready(self, rows, deploy=True):
+        self.fresh()
+        self.clear()
+        self.remote_tip(TIP)
+        self.installed(TIP)
+        self.selector_issue(101)
+        self.issues([101], bound=(101,))
+        self.newest(rows)
+        patcher = unittest.mock.patch.object(coordinator, "_deploy", return_value=deploy)
+        self.deploy = patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def test_24a_a_typed_refusal_is_admitted_again_through_the_regular_retry_issue_stage(self):
+        # Generation 2 of the selected issue stopped in non_unique_edit with its accounting settled:
+        # the ledger row is released by the toolkit stage (it proves the refusal and the newer
+        # release), then the intake runs and the new generation is the proof of the start.
+        self.ready([(101, 2, "needs_human", 0, 3, "validation", NON_UNIQUE)])
+        self.commands.on(INTAKE_START, lambda argv: self.newest(
+            [(101, 3, "queued", 0, 3, "", "", "false", 500, 900)]))
+        result = self.step()
+        self.assertEqual((result.action, result.reason), ("intake", "intake_started"))
+        self.deploy.assert_called_once()
+        self.assertEqual(self.deploy.call_args.args[3:], ("retry-issue", TIP))
+        self.assertEqual(self.commands.count(INTAKE_START), 1)
+        self.assertEqual(coordinator._read_reissue(self.paths), None)
+
+    def test_24b_a_refused_retry_issue_stage_blocks_without_an_intake_start(self):
+        # The stage refuses (the release is not newer than the failed generation, or the task moved):
+        # a blocked document with its reason, no intake, the calls of the stage bounded.
+        self.ready([(101, 2, "needs_human", 0, 3, "validation", NON_UNIQUE)], deploy=False)
+        result = self.step()
+        self.assertEqual((result.stage, result.action, result.result, result.reason),
+                         ("blocked", "intake", "blocked", "reissue_refused"))
+        self.assertEqual(self.commands.count(INTAKE_START), 0)
+        # The refusal is bounded like a failed start: every further step asks the stage once more
+        # until the attempts are exhausted, then the bound stays without another call.
+        for attempt in range(2, continuation.MAX_ATTEMPTS + 1):
+            result = self.step()
+            self.assertEqual((result.reason, self.deploy.call_count), ("reissue_refused", attempt))
+        result = self.step()
+        self.assertEqual((result.stage, result.result, result.reason), ("blocked", "blocked", "attempts_exhausted"))
+        self.assertEqual(self.deploy.call_count, continuation.MAX_ATTEMPTS)
+        self.assertEqual(self.commands.count(INTAKE_START), 0)
+        self.assertEqual(coordinator._read_reissue(self.paths), None)
+
+    def test_24c_any_other_stopped_task_stays_where_it_is(self):
+        for rows in (
+            [(101, 2, "needs_human", 0, 3, "security", "policy refused")],
+            [(101, 2, "needs_human", 0, 3, "validation", "writer_failed: output_too_large")],
+            [(101, 3, "needs_human", 0, 3, "validation", NON_UNIQUE)],
+            [(101, 2, "needs_human", 3, 3, "validation", NON_UNIQUE)],
+            [(101, 2, "ready_for_human", 0, 3, "", "")],
+            # Accounting not settled: a blocked accounting or a reservation that stays is not a
+            # typed refusal of the model output alone.
+            [(101, 2, "needs_human", 0, 3, "validation", NON_UNIQUE, "true", 0, 0)],
+            [(101, 2, "needs_human", 0, 3, "validation", NON_UNIQUE, "false", 1200, 0)],
+            [(101, 2, "needs_human", 0, 3, "validation", NON_UNIQUE, "false", 0, 40)],
+            [],
+        ):
+            with self.subTest(rows=rows):
+                self.fresh()
+                self.clear()
+                self.ready(rows)
+                result = self.step()
+                self.assertEqual((result.stage, result.result, result.reason), ("idle", "nothing", "up_to_date"))
+                self.deploy.assert_not_called()
+                self.assertEqual(self.commands.count(INTAKE_START), 0)
+
+    def test_24d_a_database_that_does_not_answer_admits_nothing(self):
+        self.ready([], deploy=False)
+        self.newest([], code=1)
+        result = self.step()
+        self.assertEqual((result.stage, result.result, result.reason), ("idle", "nothing", "up_to_date"))
+        self.assertEqual(self.commands.count(INTAKE_START), 0)
+
+    def test_24e_a_start_without_a_new_generation_is_one_failed_attempt_and_no_second_release(self):
+        # The stage released the ledger row and the intake created nothing (a scan deferred under
+        # a rate limit): the next attempt starts the intake again without the stage, which would
+        # refuse the released row; the attempts stay bounded.
+        self.ready([(101, 2, "needs_human", 0, 3, "validation", NON_UNIQUE)])
+        result = self.step()
+        self.assertEqual((result.stage, result.result, result.reason), ("blocked", "blocked", "intake_failed"))
+        self.assertEqual(self.commands.count(INTAKE_START), 1)
+        self.assertEqual(coordinator._read_reissue(self.paths), {"issue": 101, "release": TIP})
+        for attempt in range(2, continuation.MAX_ATTEMPTS + 1):
+            result = self.step()
+            self.assertEqual((result.reason, self.commands.count(INTAKE_START)), ("intake_failed", attempt))
+        self.deploy.assert_called_once()
+        result = self.step()
+        self.assertEqual((result.stage, result.result, result.reason), ("blocked", "blocked", "attempts_exhausted"))
+        self.assertEqual(self.commands.count(INTAKE_START), continuation.MAX_ATTEMPTS)
+        self.deploy.assert_called_once()
+
+    def test_24f_the_rule_reads_the_typed_refusal_only(self):
+        clean = (False, 0, 0)
+        tasks = {101: (2, "needs_human", 0, 3, "validation", NON_UNIQUE, *clean),
+                 102: (1, "needs_human", 0, 3, "validation", NON_UNIQUE, *clean),
+                 103: (1, "needs_human", 0, 3, "validation", "answer_not_json", *clean),
+                 104: (1, "needs_human", 0, 3, "infrastructure", NON_UNIQUE, *clean),
+                 105: (2, "needs_human", 0, 3, "validation", NON_UNIQUE, True, 0, 0),
+                 106: (2, "needs_human", 0, 3, "validation", NON_UNIQUE, "f", 1, 0)}
+        self.assertEqual(coordinator._reissuable(tasks), {101: 2, 102: 1})
+        self.assertEqual(coordinator._reissuable(None), {})
+
+    def test_24g_a_damaged_line_of_the_generations_is_no_answer(self):
+        prefix = [*NS, "docker", "exec", "getzilla-factory-postgres", "psql", "-U", "postgres",
+                  "-d", "factory_lab", "-At", "-c", coordinator.NEWEST_TASK_QUERY]
+        for stdout in (BASE + "101|2\n", "x|a|needs_human|0|3||\n", BASE + "101|two|needs_human|0|3|||false|0|0\n",
+                       BASE + "101|2|needs_human|0|3|||maybe|0|0\n", BASE + "101|2|needs_human|0|3|||false|x|0\n",
+                       BASE + "101|2|needs_human|0|3|||false|0|0|extra\n"):
+            with self.subTest(stdout=stdout):
+                self.commands.answer(prefix, stdout=stdout)
+                self.assertIsNone(coordinator._newest_tasks(self.commands))
+                self.commands.rules.clear()
+        self.commands.answer(prefix, stdout=BASE + "101|2|needs_human|0|3|||false|0|0\n")
+        self.assertEqual(coordinator._newest_tasks(self.commands), {101: (2, "needs_human", 0, 3, "", "", False, 0, 0)})
+
+    def test_24h_the_refusal_of_another_branch_of_the_repository_is_not_its_evidence(self):
+        # The identity of a task carries its branch: a recoverable refusal of the main branch of
+        # the same issue number does not make the Linux-only task reissuable.
+        self.ready([], deploy=False)
+        prefix = [*NS, "docker", "exec", "getzilla-factory-postgres", "psql", "-U", "postgres",
+                  "-d", "factory_lab", "-At", "-c", coordinator.NEWEST_TASK_QUERY]
+        self.commands.rules = [rule for rule in self.commands.rules if rule[0] != tuple(prefix)]
+        self.commands.answer(prefix, stdout=(
+            "dimkox/getzilla/refs/heads/main/issues/101|2|needs_human|0|3|validation|" + NON_UNIQUE + "|false|0|0\n"
+            + BASE + "101|2|needs_human|0|3|security|refused|false|0|0\n"))
+        self.assertEqual(coordinator._newest_tasks(self.commands),
+                         {101: (2, "needs_human", 0, 3, "security", "refused", False, 0, 0)})
+        self.assertEqual(coordinator._reissuable(coordinator._newest_tasks(self.commands)), {})
+        result = self.step()
+        self.assertEqual((result.stage, result.result, result.reason), ("idle", "nothing", "up_to_date"))
+        self.deploy.assert_not_called()
+
+    def test_24i_the_record_of_the_release_binds_the_issue_and_the_release_only(self):
+        self.assertIsNone(coordinator._read_reissue(self.paths))
+        coordinator._write_reissue(self.paths, 101, TIP)
+        self.assertEqual(coordinator._read_reissue(self.paths), {"issue": 101, "release": TIP})
+        self.assertNotEqual(coordinator._read_reissue(self.paths), {"issue": 102, "release": TIP})
+        self.assertNotEqual(coordinator._read_reissue(self.paths), {"issue": 101, "release": PREVIOUS})
+        coordinator._clear_reissue(self.paths)
+        self.assertIsNone(coordinator._read_reissue(self.paths))
+        coordinator._clear_reissue(self.paths)
+        coordinator._reissue_path(self.paths).write_text(json.dumps({"issue": "101", "release": TIP}), encoding="utf-8")
+        self.assertIsNone(coordinator._read_reissue(self.paths))
+
+
 if __name__ == "__main__":
     unittest.main()
