@@ -2203,6 +2203,31 @@ class ReissueTests(StepCase):
         patcher = unittest.mock.patch.object(coordinator, "_deploy", return_value=deploy)
         self.deploy = patcher.start()
         self.addCleanup(patcher.stop)
+        # The label of the selected issue is fresh (its cycle answers True) unless a test says so.
+        patcher = unittest.mock.patch.object(coordinator, "_label_cycle", return_value=True)
+        self.label_cycle = patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def test_24l_an_issue_whose_label_is_not_fresh_is_cycled_before_the_stage_and_the_intake(self):
+        # The intake refuses an issue that changed after its owner label: the cycle runs first.
+        self.ready([(101, 2, "needs_human", 0, 3, "validation", NON_UNIQUE)])
+        self.label_cycle.return_value = None
+        result = self.step()
+        self.assertEqual((result.stage, result.action, result.result, result.reason),
+                         ("idle", "intake", "wait", "label_unavailable"))
+        self.deploy.assert_not_called()
+        self.assertEqual(self.commands.count(INTAKE_START), 0)
+        self.label_cycle.return_value = False
+        result = self.step()
+        self.assertEqual((result.stage, result.result, result.reason), ("blocked", "blocked", "label_refused"))
+        self.deploy.assert_not_called()
+        self.assertEqual(self.commands.count(INTAKE_START), 0)
+        self.label_cycle.return_value = True
+        self.label_cycle.reset_mock()
+        self.commands.on(INTAKE_START, lambda argv: self.newest([(101, 3, "queued", 0, 3, "", "")]))
+        result = self.step()
+        self.assertEqual((result.action, result.reason), ("intake", "intake_started"))
+        self.label_cycle.assert_called_once()
 
     def test_24a_a_typed_refusal_is_admitted_again_through_the_regular_retry_issue_stage(self):
         # Generation 2 of the selected issue stopped in non_unique_edit with its accounting settled:

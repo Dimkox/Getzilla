@@ -181,9 +181,12 @@ GF_CONSTRAINTS=<constraints> GF_TOOL_DIR=<toolkit>/factory/runtime bash
   and accounting facts of every issue task of the base branch — the identity of a task carries
   its branch, a refusal of another branch is not its evidence; a generation that still runs has
   no terminal proposal and keeps its line, which is the proof of a started intake) only when no
-  fresh issue is next; a line that is not ten fields
+  fresh issue is next; a line that is not eleven fields
   with digits in its numbers is no answer and nothing is admitted. A fresh issue comes
-  first. The ledger row of the chosen issue is released through the deployed stage `retry-issue
+  first. The label of the chosen issue is cycled when the owner changed the issue after its
+  label (the cycle of the rebind: GitHub silent is the wait `label_unavailable`, a refused
+  cycle is `blocked` / `label_refused`; the stage and the intake do not run without a fresh
+  label). The ledger row of the chosen issue is released through the deployed stage `retry-issue
   <installed release>` of the toolkit of the installed release (it proves the refusal and that
   the release is newer than the failed generation, backs up the ledger row and releases the
   issue); the release is recorded before the intake starts

@@ -415,7 +415,7 @@ def _intake_attempt(document, facts):
     document that records a failed start for the same release and issue."""
     if (document is not None and document["stage"] == "blocked"
             and document["target"] == facts.installed_release and document["issue"] == facts.selector_issue
-            and document["reason"] in ("intake_failed", "attempts_exhausted", "reissue_refused")):
+            and document["reason"] in ("intake_failed", "attempts_exhausted", "reissue_refused", "label_refused")):
         return document["attempt"] + 1
     return 1
 
@@ -1457,7 +1457,7 @@ def _step_idle(document, commands, paths, now, clock, sleep, store):
                             reason="resume_failed")
         return store.finish(document, blocked, failed, now)
     if transition.action == "intake":
-        return _step_intake(document, transition, facts, commands, now, store, paths)
+        return _step_intake(document, transition, facts, commands, now, store, paths, sleep)
     return store.finish(document, transition.document,
                         Result(transition.stage, None, transition.result, transition.reason), now)
 
@@ -1632,7 +1632,7 @@ def _step_resume(document, commands, paths, now, clock, sleep, store):
     return Result("idle", "resume", "ok", "resumed")
 
 
-def _step_intake(document, transition, facts, commands, now, store, paths):
+def _step_intake(document, transition, facts, commands, now, store, paths, sleep):
     """Start the intake for the bound issue, which has no task, and verify the outcome.
 
     The intake refuses while a document is active: the record of a failed start (a blocked
@@ -1647,6 +1647,20 @@ def _step_intake(document, transition, facts, commands, now, store, paths):
     issue = facts.selector_issue
     stopped = facts.reissuable.get(issue) if facts.reissuable else None
     if stopped is not None:
+        # The intake refuses an issue that changed after its owner label (issue updated after
+        # owner label): the label is cycled first, as for a new issue. An unknown waits; a label
+        # that is not the owner's, or a failed label command, blocks with its reason.
+        fresh = _label_cycle(commands, issue, None, sleep, paths)
+        if fresh is None:
+            return Result("idle", "intake", "wait", "label_unavailable")
+        if not fresh:
+            refused = _document("blocked", target=facts.installed_release,
+                                previous=document["previous"] if document is not None and document["stage"] == "blocked"
+                                else facts.installed_release,
+                                previous_issue=issue, issue=issue, attempt=_intake_attempt(document, facts),
+                                since=document["since"] if document is not None and document["stage"] == "blocked" else now,
+                                reason="label_refused")
+            return store.finish(idle, refused, Result("blocked", "intake", "blocked", "label_refused"), now)
         # The issue keeps its stopped task: the regular retry-issue stage of the toolkit proves the
         # refusal and the newer release, backs the ledger up and releases the issue; it refuses
         # without an intake start, and that refusal blocks with its reason (no blind retry).
