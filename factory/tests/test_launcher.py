@@ -1308,6 +1308,12 @@ class ModelUsageTests(TemporaryRoot):
         self.assertEqual(dispatch.last_error, "LauncherError: model_writer_usage_unavailable")
         self.assertEqual(self.usage_commits(), [])
         self.assertEqual(self.admit.call_args_list, [])
+        # The refused answers are archived before the usage judges them: their evidence stays in
+        # the protected store of the run (here the metadata of the two answers, no spooled file).
+        kept = self.profile.runtime_root / "model-attempts" / TASK / RUN / "attempts.json"
+        document = json.loads(kept.read_text(encoding="utf-8"))
+        self.assertEqual([item["attempt"] for item in document["attempts"]], [1, 2])
+        self.assertEqual(document["attempts"][1]["complete"], False)
 
     def test_a_complete_answer_and_an_answer_without_usage_refuse_the_run(self):
         complete = self.record(input_tokens=11, output_tokens=7)

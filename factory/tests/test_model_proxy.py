@@ -15,6 +15,7 @@ from unittest.mock import Mock, call, patch as mock_patch
 from getzilla_factory.model_proxy import (
     ModelProxy,
     ModelProxyError,
+    raw_spool_path,
     read_usage_records,
     require_healthy_usage_journal,
     trusted_proxy_socket,
@@ -647,7 +648,9 @@ class ProxyServeTests(TemporaryRoot):
         self.assertFalse(thread.is_alive(), "the proxy did not stop")
         # Keep the lock and usage journal. Remove both socket names on shutdown.
         self.assertCountEqual([entry.name for entry in self.directory.iterdir()],
-                              [self.socket_path.name + ".lock", usage_journal_path(self.socket_path).name])
+                              [self.socket_path.name + ".lock", usage_journal_path(self.socket_path).name,
+                              # The spool of the raw answers stays beside the journal (GZDEV-426).
+                              raw_spool_path(self.socket_path).name])
 
     def test_the_named_client_host_is_accepted_and_the_upstream_host_is_forwarded(self):
         client_host = "127.0.0.1:8123"
