@@ -1731,7 +1731,7 @@ def _run_status(commands, run_id):
 
 
 def _idle_watch(commands, seen, sleep):
-    """Wait for the base tip or the open labelled issues to move; returns the seen facts.
+    """Wait for the base tip or the open labelled issues to move or to change; returns the seen facts.
 
     Nothing is decided here: the next step reads and judges the facts. This only saves the step
     while nothing moved; after IDLE_LOOKS calm looks the step runs again on its own.
@@ -1743,7 +1743,7 @@ def _idle_watch(commands, seen, sleep):
             items = json.loads(out) if code == 0 else None
         except ValueError:
             items = None
-        numbers = sorted(item["number"] for item in items
+        numbers = sorted((item["number"], str(item.get("updated_at", ""))) for item in items
                          if isinstance(item, dict) and type(item.get("number")) is int) if isinstance(items, list) else None
         facts = (tip, numbers)
         if facts != seen:
@@ -1812,6 +1812,11 @@ def run(commands, paths, *, clock=time.time, sleep=time.sleep, connect=None, lim
             print("step raised " + type(error).__name__, file=sys.stderr, flush=True)
             result = Result(None, None, "blocked", "step_failed")
         print(json.dumps(_line(result)), flush=True)
+        if result.result == "ok" and result.stage == "resume" and result.reason == "restarted":
+            # The restart installed the code of a release; this process still decides with the code
+            # it loaded when it started. The unit starts the loop again (Restart=always), and that
+            # process reads the script of the installed release.
+            return 0
         seen = _await_event(result, commands, paths, seen, sleep=sleep)
     return 0
 
