@@ -167,6 +167,12 @@ class PacketClientTests(unittest.TestCase):
         for content in (sent[0]["messages"][0]["content"], hint):
             self.assertIn("extra indentation", content)
             self.assertIn("listed file contents", content)
+        # The live refusal of generation 6 of #1337 (2027-01-02, read from the archived raw answer):
+        # the model wrote every newline of an old text as the two characters backslash and n, so
+        # the old text did not occur in the file. The first request names the JSON escape.
+        first = sent[0]["messages"][0]["content"]
+        self.assertIn("A newline inside old or new is the JSON escape \\n (one backslash, then n)", first)
+        self.assertIn("Do not write backslash backslash n for a newline", first)
 
     def test_one_bad_edit_among_several_refuses_the_whole_answer_until_it_applies(self):
         (self.tree / "other.py").write_text("alpha\n")
