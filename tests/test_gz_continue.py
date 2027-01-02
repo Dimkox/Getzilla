@@ -2264,7 +2264,15 @@ class ReissueTests(StepCase):
         result = self.step()
         self.assertEqual((result.action, result.reason), ("intake", "intake_started"))
         self.assertEqual(self.deploy.call_args.args[3:], ("retry-issue", TIP))
+        # The same rule decides the next issue of a rebind and whether the bound issue is kept
+        # (the stopped generation is the newest again).
+        self.newest([(101, 5, "needs_human", 0, 3, "validation", NON_UNIQUE)])
+        self.release_at.return_value = ENDED + 60
+        self.assertEqual(coordinator._next_issue(self.commands), 101)
+        self.assertIs(coordinator._issue_kept(self.commands, 101), True)
         self.release_at.return_value = ENDED
+        self.assertIsNone(coordinator._next_issue(self.commands))
+        self.assertIs(coordinator._issue_kept(self.commands, 101), False)
         self.assertEqual(coordinator._reissuable({101: (5, "needs_human", 0, 3, "validation", NON_UNIQUE,
                                                            False, 0, 0, ENDED)}, {}, ENDED), {})
 

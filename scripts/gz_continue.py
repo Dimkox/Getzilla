@@ -908,7 +908,8 @@ def _next_issue(commands, reissuable=None):
     bound = _bound_issues(commands)
     if bound is None:
         return None
-    reissuable = _reissuable(_newest_tasks(commands), _issue_updates(issues)) if reissuable is None else reissuable
+    reissuable = (_reissuable(_newest_tasks(commands), _issue_updates(issues), _release_installed_at())
+                  if reissuable is None else reissuable)
     for candidates in (lambda number: number not in bound, lambda number: number in reissuable):
         for number in numbers:
             # The label history is read for the candidates in order, one GitHub call each: an issue
@@ -940,7 +941,8 @@ def _issue_kept(commands, number):
     tasks = _newest_tasks(commands) if number in bound else {}
     if tasks is None:
         return None
-    if number in bound and number not in _reissuable(tasks, _issue_updates(items)):
+    # The rule is the one of the idle step: a newer release is new input here too.
+    if number in bound and number not in _reissuable(tasks, _issue_updates(items), _release_installed_at()):
         return False
     return _owner_labelled(commands, number)
 
