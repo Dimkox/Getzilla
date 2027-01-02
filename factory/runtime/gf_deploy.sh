@@ -514,21 +514,34 @@ FACTORY_SEMANTIC_ADJUDICATOR_PASSWORD=$(cat "$etc/adjudicator.password")"
     sha=${2:?exact commit}
     [[ "$sha" =~ ^[0-9a-f]{40}$ ]]
     templates=$release_root/releases/$sha/repository/factory/runtime
-    [[ -f $templates/getzilla-factory.service.in && -f $templates/getzilla-factory-worker.service.in ]]
+    [[ -f $templates/getzilla-factory.service.in && -f $templates/getzilla-factory-worker.service.in
+       && -f $templates/getzilla-factory-model-proxy.service.in ]]
     install_worker_boundary
     install -m 0644 "$templates/getzilla-factory.service.in" /etc/systemd/system/getzilla-factory.service
     install -m 0644 "$templates/getzilla-factory-worker.service.in" /etc/systemd/system/getzilla-factory-worker.service
+    # The model proxy carries code of the release too (the spool of the raw answers, GZDEV-426);
+    # its template is installed only where the unit already exists: a stand without a model
+    # writer gets no proxy from a release.
+    if [[ -f /etc/systemd/system/getzilla-factory-model-proxy.service ]]; then
+      install -m 0644 "$templates/getzilla-factory-model-proxy.service.in" /etc/systemd/system/getzilla-factory-model-proxy.service
+    fi
     systemctl daemon-reload
     systemctl list-unit-files "getzilla-factory*" --no-legend | cut -c1-80
     ;;
 
   start|stop|status|restart)
     # The worker restarts beside the server: without it a release leaves the worker on the previous
-    # code. The units of the T03 graph (getzilla-factory-t03*) are never touched here.
+    # code. The model proxy restarts with them when its unit exists: it runs code of the release
+    # (the raw answers of the model are spooled by the proxy, GZDEV-426). The units of the T03
+    # graph (getzilla-factory-t03*) are never touched here.
     systemctl "$1" getzilla-factory.service || true
     systemctl "$1" getzilla-factory-worker.service 2>/dev/null || true
+    if [[ -f /etc/systemd/system/getzilla-factory-model-proxy.service ]]; then
+      systemctl "$1" getzilla-factory-model-proxy.service 2>/dev/null || true
+    fi
     sleep 4
-    systemctl --no-pager --lines=0 status getzilla-factory.service getzilla-factory-worker.service 2>&1 \
+    systemctl --no-pager --lines=0 status getzilla-factory.service getzilla-factory-worker.service \
+      getzilla-factory-model-proxy.service 2>&1 \
       | grep -E "^(●|     Active)| Process" | cut -c1-120 || true
     # A diagnostic only: an absent directory must not hide the state of the units or end the stage.
     ls -l "$run_dir" 2>&1 | tail -n +2 || true

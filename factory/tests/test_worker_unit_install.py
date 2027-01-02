@@ -182,7 +182,7 @@ class WorkerUnitInstallTests(unittest.TestCase):
         self.sha = "a" * 40
         templates = self.root / "releases" / self.sha / "repository/factory/runtime"
         templates.mkdir(parents=True)
-        for unit in ("getzilla-factory", "getzilla-factory-worker"):
+        for unit in ("getzilla-factory", "getzilla-factory-worker", "getzilla-factory-model-proxy"):
             shutil.copy(runtime / f"{unit}.service.in", templates)
         self.units = self.root / "units"
         self.units.mkdir()
