@@ -161,6 +161,12 @@ class PacketClientTests(unittest.TestCase):
         hint = sent[1]["messages"][0]["content"]
         self.assertEqual(hint, sent[0]["messages"][0]["content"] + packet_client.RETRY_HINTS["semantic"])
         self.assertNotIn("value", hint.split("listed files.")[1])
+        # The live refusal of #1337 (2027-01-02): the task showed its code with four extra leading
+        # spaces and the model copied that indentation into its old texts. Both the first request
+        # and the retry name the rule: the indentation of the listed file contents decides.
+        for content in (sent[0]["messages"][0]["content"], hint):
+            self.assertIn("extra indentation", content)
+            self.assertIn("listed file contents", content)
 
     def test_one_bad_edit_among_several_refuses_the_whole_answer_until_it_applies(self):
         (self.tree / "other.py").write_text("alpha\n")
