@@ -149,6 +149,23 @@ PSQL = NSENTER + ("docker", "exec", "getzilla-factory-postgres", "psql", "-U", "
                   "-d", "factory_lab", "-At", "-c")
 STATUS_QUERY = "SELECT state, count(*) FROM factory.tasks GROUP BY state"
 SOURCE_QUERY = "SELECT DISTINCT source_id FROM factory.tasks WHERE source_type='github_issue_projection'"
+# The newest generation of every issue task with the terminal proposal of that generation: source id,
+# generation, state, repair count, repair limit, failure class and diagnostic, one line per issue.
+NEWEST_TASK_QUERY = (
+    "SELECT t.source_id || '|' || t.generation || '|' || t.state || '|' || t.repair_count || '|' || "
+    "t.repair_limit || '|' || coalesce(p.body->>'failure_class', '') || '|' || "
+    "coalesce(p.body->>'diagnostic', '') "
+    "FROM factory.tasks t JOIN LATERAL (SELECT q.body FROM factory.execution_proposals q "
+    "WHERE q.task_id = t.task_id AND q.proposal_kind = 'terminal' "
+    "ORDER BY q.producer_sequence DESC LIMIT 1) p ON true "
+    "WHERE t.source_type = 'github_issue_projection' AND t.generation = "
+    "(SELECT max(s.generation) FROM factory.tasks s WHERE s.source_id = t.source_id)")
+# A stopped generation is admitted again without an operator only for a typed refusal of the model
+# output that the writer already retried once inside its packet, below the generation bound and
+# inside the repair budget of the task. Any other needs_human stays where it is (GZDEV-426, FR03).
+REISSUE_GENERATIONS = 3
+RECOVERABLE_FAILURES = (("validation", " non_unique_edit ("),)
+FIELD_SEPARATOR = "|"
 ISSUE_LIST = ["gh", "api", f"repos/{REPOSITORY}/issues?labels=factory&state=open&per_page=100"]
 INTAKE_START = SYSTEMCTL + ("start", "getzilla-factory-intake.service")
 EXPORT_START = SYSTEMCTL + ("start", "getzilla-factory-publish-export.service")
@@ -214,6 +231,7 @@ class Facts:
     push_run: dict | None = None
     security: dict | None = None
     tasks: dict | None = None
+    reissuable: dict | None = None
     pending_publications: int = 0
     worker_active: bool = False
     worker_text: str | None = None
@@ -388,7 +406,7 @@ def _intake_attempt(document, facts):
     document that records a failed start for the same release and issue."""
     if (document is not None and document["stage"] == "blocked"
             and document["target"] == facts.installed_release and document["issue"] == facts.selector_issue
-            and document["reason"] in ("intake_failed", "attempts_exhausted")):
+            and document["reason"] in ("intake_failed", "attempts_exhausted", "reissue_refused")):
         return document["attempt"] + 1
     return 1
 
@@ -778,9 +796,40 @@ def _owner_labelled(commands, issue):
     return _owner_label(commands, issue)[0]
 
 
-def _next_issue(commands):
+def _newest_tasks(commands):
+    """The newest generation of every issue task: ``{issue: (generation, state, repairs, limit,
+    failure_class, diagnostic)}``; None when the database did not answer or a line is damaged."""
+    code, out = _run(commands, [*PSQL, NEWEST_TASK_QUERY])
+    if code != 0:
+        return None
+    tasks = {}
+    for line in out.splitlines():
+        fields = line.split(FIELD_SEPARATOR)
+        if len(fields) != 7:
+            return None
+        match = re.search(r"/issues/([0-9]+)$", fields[0].strip())
+        if match is None or not all(field.isdigit() for field in (fields[1], fields[3], fields[4])):
+            return None
+        tasks[int(match.group(1))] = (int(fields[1]), fields[2], int(fields[3]), int(fields[4]),
+                                      fields[5], fields[6])
+    return tasks
+
+
+def _reissuable(tasks):
+    """The issue tasks that stopped in a typed recoverable refusal inside every bound:
+    ``{issue: generation}``."""
+    issues = {}
+    for issue, (generation, state, repairs, limit, failure_class, diagnostic) in (tasks or {}).items():
+        if (state == TaskStatus.NEEDS_HUMAN.value and generation < REISSUE_GENERATIONS and repairs < limit
+                and any(failure_class == kind and marker in diagnostic for kind, marker in RECOVERABLE_FAILURES)):
+            issues[issue] = generation
+    return issues
+
+
+def _next_issue(commands, reissuable=None):
     """The lowest open ``factory`` issue without a task that the intake would admit, with a
-    ``factory`` label the owner applied."""
+    ``factory`` label the owner applied; after every such issue, the lowest one whose stopped task
+    is a typed recoverable refusal (it is admitted again through the retry-issue stage)."""
     code, out = _run(commands, ISSUE_LIST)
     if code != 0:
         return None
@@ -795,19 +844,22 @@ def _next_issue(commands):
     bound = _bound_issues(commands)
     if bound is None:
         return None
-    for number in numbers:
-        # The label history is read for the candidates in order, one GitHub call each: an issue
-        # whose label another actor applied is passed over, one GitHub did not answer about too.
-        if number not in bound and _owner_labelled(commands, number) is True:
-            return number
+    reissuable = _reissuable(_newest_tasks(commands)) if reissuable is None else reissuable
+    for candidates in (lambda number: number not in bound, lambda number: number in reissuable):
+        for number in numbers:
+            # The label history is read for the candidates in order, one GitHub call each: an issue
+            # whose label another actor applied is passed over, one GitHub did not answer about too.
+            if candidates(number) and _owner_labelled(commands, number) is True:
+                return number
     return None
 
 
 def _issue_kept(commands, number):
-    """Whether one issue is still one the intake would admit and that has no task: the issue of
-    transition B at its rebind. False when it is no longer among the open labelled issues (closed,
-    deleted or unlabelled), when the intake would not admit it any more or when it has a task;
-    None when GitHub or the database did not answer."""
+    """Whether one issue is still one the intake would admit and that has no task (or whose task is
+    a typed recoverable refusal): the issue of transition B at its rebind. False when it is no
+    longer among the open labelled issues (closed, deleted or unlabelled), when the intake would
+    not admit it any more or when it has a task that stays; None when GitHub or the database did
+    not answer."""
     code, out = _run(commands, ISSUE_LIST)
     try:
         items = json.loads(out) if code == 0 else None
@@ -819,8 +871,10 @@ def _issue_kept(commands, number):
     if item is None or not _admissible(item):
         return False
     bound = _bound_issues(commands)
-    if bound is None or number in bound:
-        return None if bound is None else False
+    if bound is None:
+        return None
+    if number in bound and number not in _reissuable(_newest_tasks(commands)):
+        return False
     return _owner_labelled(commands, number)
 
 
@@ -1275,9 +1329,17 @@ def _fail_stage(document, reason, commands, paths, clock, sleep, now, action, st
 
 def _idle_facts(commands, paths):
     selector = _selector(paths)
+    installed = _installed_release(commands)
+    bound = _bound_issues(commands)
+    # The generations are read only while the selected issue keeps a task: the stand is idle then,
+    # and the question is whether that task is a typed recoverable refusal.
+    reissuable = {}
+    if bound and selector["issue"] in bound:
+        reissuable = _reissuable(_newest_tasks(commands))
     return Facts(hold=paths.hold.exists(), base_tip=_base_tip(commands),
-                 installed_release=_installed_release(commands), selector_issue=selector["issue"],
-                 next_issue=_next_issue(commands), disabled_units=_cycle_units_disabled(commands))
+                 installed_release=installed, selector_issue=selector["issue"],
+                 next_issue=_next_issue(commands, reissuable), reissuable=reissuable,
+                 disabled_units=_cycle_units_disabled(commands))
 
 
 def _step_idle(document, commands, paths, now, clock, sleep, store):
@@ -1300,7 +1362,7 @@ def _step_idle(document, commands, paths, now, clock, sleep, store):
                             reason="resume_failed")
         return store.finish(document, blocked, failed, now)
     if transition.action == "intake":
-        return _step_intake(document, transition, facts, commands, now, store)
+        return _step_intake(document, transition, facts, commands, now, store, paths)
     return store.finish(document, transition.document,
                         Result(transition.stage, None, transition.result, transition.reason), now)
 
@@ -1475,7 +1537,7 @@ def _step_resume(document, commands, paths, now, clock, sleep, store):
     return Result("idle", "resume", "ok", "resumed")
 
 
-def _step_intake(document, transition, facts, commands, now, store):
+def _step_intake(document, transition, facts, commands, now, store, paths):
     """Start the intake for the bound issue, which has no task, and verify the outcome.
 
     The intake refuses while a document is active: the record of a failed start (a blocked
@@ -1488,13 +1550,34 @@ def _step_intake(document, transition, facts, commands, now, store):
     if document is not None and document["stage"] == "blocked":
         store.finish(document, idle, Result("idle", "intake", "ok", "intake_retry"), now)
     issue = facts.selector_issue
+    stopped = facts.reissuable.get(issue) if facts.reissuable else None
+    if stopped is not None:
+        # The issue keeps its stopped task: the regular retry-issue stage of the toolkit proves the
+        # refusal and the newer release, backs the ledger up and releases the issue; it refuses
+        # without an intake start, and that refusal blocks with its reason (no blind retry).
+        if not _deploy(commands, paths, facts.installed_release, "retry-issue", facts.installed_release):
+            # Bounded like a failed start: a blocked document for the same release and issue counts
+            # the attempt, and the bound ends in attempts_exhausted.
+            refused = _document("blocked", target=facts.installed_release,
+                                previous=document["previous"] if document is not None and document["stage"] == "blocked"
+                                else facts.installed_release,
+                                previous_issue=issue, issue=issue, attempt=_intake_attempt(document, facts),
+                                since=document["since"] if document is not None and document["stage"] == "blocked" else now,
+                                reason="reissue_refused")
+            return store.finish(idle, refused, Result("blocked", "intake", "blocked", "reissue_refused"), now)
     _run(commands, INTAKE_START)
-    bound = _bound_issues(commands)
-    if bound is None:
+    if stopped is None:
+        bound = _bound_issues(commands)
+        started = None if bound is None else issue in bound
+    else:
+        # The new generation is the proof: the issue had its task before the start.
+        tasks = _newest_tasks(commands)
+        started = None if tasks is None else issue in tasks and tasks[issue][0] > stopped
+    if started is None:
         # The database did not answer: the outcome is unknown, so nothing is counted and the next
         # step reads it again.
         return Result("idle", "intake", "wait", "intake_unverified")
-    if issue in bound:
+    if started:
         return store.record(idle, Result("idle", "intake", "ok", "intake_started"), now,
                             evidence_ref=f"github.com/{REPOSITORY}/issues/{issue}")
     failed = _document("blocked", target=facts.installed_release,
