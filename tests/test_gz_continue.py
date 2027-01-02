@@ -2166,28 +2166,27 @@ class ServiceLoopTests(StepCase):
         self.assertEqual(self.commands.calls, [])
 
 
-NEWEST_SQL = ("SELECT t.source_id || '|' || t.generation || '|' || t.state || '|' || t.repair_count || '|' || "
-              "t.repair_limit || '|' || coalesce(p.body->>'failure_class', '') || '|' || "
-              "coalesce(p.body->>'diagnostic', '') FROM factory.tasks t JOIN LATERAL (SELECT q.body FROM "
-              "factory.execution_proposals q WHERE q.task_id = t.task_id AND q.proposal_kind = 'terminal' "
-              "ORDER BY q.producer_sequence DESC LIMIT 1) p ON true WHERE "
-              "t.source_type = 'github_issue_projection' AND t.generation = "
-              "(SELECT max(s.generation) FROM factory.tasks s WHERE s.source_id = t.source_id)")
 NON_UNIQUE = "local writer result writer_failed: non_unique_edit (model=nvidia/nemotron-3.5-super-vl:free)"
+BASE = "dimkox/getzilla/refs/heads/l5/linux-only-20261225/issues/"
 
 
 class ReissueTests(StepCase):
     """A stopped task is admitted again without an operator only for a typed recoverable refusal."""
 
     def newest(self, rows, code=0):
-        """The newest generation of every issue task; rows are (issue, generation, state, repairs, limit,
-        failure class, diagnostic). code 1: the database does not answer."""
+        """The newest generation of every issue task; rows are (issue, generation, state, repairs,
+        limit, failure class, diagnostic[, accounting blocked, cost reserved, tokens reserved]).
+        code 1: the database does not answer."""
         prefix = [*NS, "docker", "exec", "getzilla-factory-postgres", "psql", "-U", "postgres",
                   "-d", "factory_lab", "-At", "-c", coordinator.NEWEST_TASK_QUERY]
         self.commands.rules = [rule for rule in self.commands.rules if rule[0] != tuple(prefix)]
-        self.commands.answer(prefix, code=code, stdout="".join(
-            f"dimkox/getzilla/refs/heads/l5/linux-only-20261225/issues/{issue}|{generation}|{state}|{repairs}|{limit}|{failure}|{diagnostic}\n"
-            for issue, generation, state, repairs, limit, failure, diagnostic in rows))
+        lines = []
+        for row in rows:
+            issue, generation, state, repairs, limit, failure, diagnostic = row[:7]
+            blocked, cost, tokens = row[7:] if len(row) == 10 else ("false", 0, 0)
+            lines.append(f"{BASE}{issue}|{generation}|{state}|{repairs}|{limit}|{failure}|{diagnostic}"
+                         f"|{blocked}|{cost}|{tokens}\n")
+        self.commands.answer(prefix, code=code, stdout="".join(lines))
 
     def ready(self, rows, deploy=True):
         self.fresh()
@@ -2202,17 +2201,18 @@ class ReissueTests(StepCase):
         self.addCleanup(patcher.stop)
 
     def test_24a_a_typed_refusal_is_admitted_again_through_the_regular_retry_issue_stage(self):
-        # Generation 2 of the selected issue stopped in non_unique_edit: the ledger row is released by
-        # the toolkit stage (it proves the refusal and the newer release), then the intake runs and the
-        # new generation is the proof of the start.
+        # Generation 2 of the selected issue stopped in non_unique_edit with its accounting settled:
+        # the ledger row is released by the toolkit stage (it proves the refusal and the newer
+        # release), then the intake runs and the new generation is the proof of the start.
         self.ready([(101, 2, "needs_human", 0, 3, "validation", NON_UNIQUE)])
         self.commands.on(INTAKE_START, lambda argv: self.newest(
-            [(101, 3, "queued", 0, 3, "", "")]))
+            [(101, 3, "queued", 0, 3, "", "", "false", 500, 900)]))
         result = self.step()
         self.assertEqual((result.action, result.reason), ("intake", "intake_started"))
         self.deploy.assert_called_once()
         self.assertEqual(self.deploy.call_args.args[3:], ("retry-issue", TIP))
         self.assertEqual(self.commands.count(INTAKE_START), 1)
+        self.assertEqual(coordinator._read_reissue(self.paths), None)
 
     def test_24b_a_refused_retry_issue_stage_blocks_without_an_intake_start(self):
         # The stage refuses (the release is not newer than the failed generation, or the task moved):
@@ -2224,13 +2224,14 @@ class ReissueTests(StepCase):
         self.assertEqual(self.commands.count(INTAKE_START), 0)
         # The refusal is bounded like a failed start: every further step asks the stage once more
         # until the attempts are exhausted, then the bound stays without another call.
-        for _ in range(continuation.MAX_ATTEMPTS - 1):
-            self.assertEqual(self.step().reason, "reissue_refused")
-        self.assertEqual(self.deploy.call_count, continuation.MAX_ATTEMPTS)
+        for attempt in range(2, continuation.MAX_ATTEMPTS + 1):
+            result = self.step()
+            self.assertEqual((result.reason, self.deploy.call_count), ("reissue_refused", attempt))
         result = self.step()
         self.assertEqual((result.stage, result.result, result.reason), ("blocked", "blocked", "attempts_exhausted"))
         self.assertEqual(self.deploy.call_count, continuation.MAX_ATTEMPTS)
         self.assertEqual(self.commands.count(INTAKE_START), 0)
+        self.assertEqual(coordinator._read_reissue(self.paths), None)
 
     def test_24c_any_other_stopped_task_stays_where_it_is(self):
         for rows in (
@@ -2239,6 +2240,11 @@ class ReissueTests(StepCase):
             [(101, 3, "needs_human", 0, 3, "validation", NON_UNIQUE)],
             [(101, 2, "needs_human", 3, 3, "validation", NON_UNIQUE)],
             [(101, 2, "ready_for_human", 0, 3, "", "")],
+            # Accounting not settled: a blocked accounting or a reservation that stays is not a
+            # typed refusal of the model output alone.
+            [(101, 2, "needs_human", 0, 3, "validation", NON_UNIQUE, "true", 0, 0)],
+            [(101, 2, "needs_human", 0, 3, "validation", NON_UNIQUE, "false", 1200, 0)],
+            [(101, 2, "needs_human", 0, 3, "validation", NON_UNIQUE, "false", 0, 40)],
             [],
         ):
             with self.subTest(rows=rows):
@@ -2257,31 +2263,47 @@ class ReissueTests(StepCase):
         self.assertEqual((result.stage, result.result, result.reason), ("idle", "nothing", "up_to_date"))
         self.assertEqual(self.commands.count(INTAKE_START), 0)
 
-    def test_24e_a_start_without_a_new_generation_is_one_failed_attempt(self):
+    def test_24e_a_start_without_a_new_generation_is_one_failed_attempt_and_no_second_release(self):
+        # The stage released the ledger row and the intake created nothing (a scan deferred under
+        # a rate limit): the next attempt starts the intake again without the stage, which would
+        # refuse the released row; the attempts stay bounded.
         self.ready([(101, 2, "needs_human", 0, 3, "validation", NON_UNIQUE)])
         result = self.step()
         self.assertEqual((result.stage, result.result, result.reason), ("blocked", "blocked", "intake_failed"))
         self.assertEqual(self.commands.count(INTAKE_START), 1)
+        self.assertEqual(coordinator._read_reissue(self.paths), {"issue": 101, "release": TIP})
+        for attempt in range(2, continuation.MAX_ATTEMPTS + 1):
+            result = self.step()
+            self.assertEqual((result.reason, self.commands.count(INTAKE_START)), ("intake_failed", attempt))
+        self.deploy.assert_called_once()
+        result = self.step()
+        self.assertEqual((result.stage, result.result, result.reason), ("blocked", "blocked", "attempts_exhausted"))
+        self.assertEqual(self.commands.count(INTAKE_START), continuation.MAX_ATTEMPTS)
+        self.deploy.assert_called_once()
 
     def test_24f_the_rule_reads_the_typed_refusal_only(self):
-        tasks = {101: (2, "needs_human", 0, 3, "validation", NON_UNIQUE),
-                 102: (1, "needs_human", 0, 3, "validation", NON_UNIQUE),
-                 103: (1, "needs_human", 0, 3, "validation", "answer_not_json"),
-                 104: (1, "needs_human", 0, 3, "infrastructure", NON_UNIQUE)}
+        clean = (False, 0, 0)
+        tasks = {101: (2, "needs_human", 0, 3, "validation", NON_UNIQUE, *clean),
+                 102: (1, "needs_human", 0, 3, "validation", NON_UNIQUE, *clean),
+                 103: (1, "needs_human", 0, 3, "validation", "answer_not_json", *clean),
+                 104: (1, "needs_human", 0, 3, "infrastructure", NON_UNIQUE, *clean),
+                 105: (2, "needs_human", 0, 3, "validation", NON_UNIQUE, True, 0, 0),
+                 106: (2, "needs_human", 0, 3, "validation", NON_UNIQUE, "f", 1, 0)}
         self.assertEqual(coordinator._reissuable(tasks), {101: 2, 102: 1})
         self.assertEqual(coordinator._reissuable(None), {})
 
     def test_24g_a_damaged_line_of_the_generations_is_no_answer(self):
         prefix = [*NS, "docker", "exec", "getzilla-factory-postgres", "psql", "-U", "postgres",
                   "-d", "factory_lab", "-At", "-c", coordinator.NEWEST_TASK_QUERY]
-        base = "dimkox/getzilla/refs/heads/l5/linux-only-20261225/issues/"
-        for stdout in (base + "101|2\n", "x|a|needs_human|0|3||\n", base + "101|two|needs_human|0|3||\n"):
+        for stdout in (BASE + "101|2\n", "x|a|needs_human|0|3||\n", BASE + "101|two|needs_human|0|3|||false|0|0\n",
+                       BASE + "101|2|needs_human|0|3|||maybe|0|0\n", BASE + "101|2|needs_human|0|3|||false|x|0\n",
+                       BASE + "101|2|needs_human|0|3|||false|0|0|extra\n"):
             with self.subTest(stdout=stdout):
                 self.commands.answer(prefix, stdout=stdout)
                 self.assertIsNone(coordinator._newest_tasks(self.commands))
                 self.commands.rules.clear()
-        self.commands.answer(prefix, stdout=base + "101|2|needs_human|0|3||\n")
-        self.assertEqual(coordinator._newest_tasks(self.commands), {101: (2, "needs_human", 0, 3, "", "")})
+        self.commands.answer(prefix, stdout=BASE + "101|2|needs_human|0|3|||false|0|0\n")
+        self.assertEqual(coordinator._newest_tasks(self.commands), {101: (2, "needs_human", 0, 3, "", "", False, 0, 0)})
 
     def test_24h_the_refusal_of_another_branch_of_the_repository_is_not_its_evidence(self):
         # The identity of a task carries its branch: a recoverable refusal of the main branch of
@@ -2291,14 +2313,26 @@ class ReissueTests(StepCase):
                   "-d", "factory_lab", "-At", "-c", coordinator.NEWEST_TASK_QUERY]
         self.commands.rules = [rule for rule in self.commands.rules if rule[0] != tuple(prefix)]
         self.commands.answer(prefix, stdout=(
-            "dimkox/getzilla/refs/heads/main/issues/101|2|needs_human|0|3|validation|" + NON_UNIQUE + "\n"
-            "dimkox/getzilla/refs/heads/l5/linux-only-20261225/issues/101|2|needs_human|0|3|security|refused\n"))
-        self.assertEqual(coordinator._newest_tasks(self.commands), {101: (2, "needs_human", 0, 3, "security",
-                                                                          "refused")})
+            "dimkox/getzilla/refs/heads/main/issues/101|2|needs_human|0|3|validation|" + NON_UNIQUE + "|false|0|0\n"
+            + BASE + "101|2|needs_human|0|3|security|refused|false|0|0\n"))
+        self.assertEqual(coordinator._newest_tasks(self.commands),
+                         {101: (2, "needs_human", 0, 3, "security", "refused", False, 0, 0)})
         self.assertEqual(coordinator._reissuable(coordinator._newest_tasks(self.commands)), {})
         result = self.step()
         self.assertEqual((result.stage, result.result, result.reason), ("idle", "nothing", "up_to_date"))
         self.deploy.assert_not_called()
+
+    def test_24i_the_record_of_the_release_binds_the_issue_and_the_release_only(self):
+        self.assertIsNone(coordinator._read_reissue(self.paths))
+        coordinator._write_reissue(self.paths, 101, TIP)
+        self.assertEqual(coordinator._read_reissue(self.paths), {"issue": 101, "release": TIP})
+        self.assertNotEqual(coordinator._read_reissue(self.paths), {"issue": 102, "release": TIP})
+        self.assertNotEqual(coordinator._read_reissue(self.paths), {"issue": 101, "release": PREVIOUS})
+        coordinator._clear_reissue(self.paths)
+        self.assertIsNone(coordinator._read_reissue(self.paths))
+        coordinator._clear_reissue(self.paths)
+        coordinator._reissue_path(self.paths).write_text(json.dumps({"issue": "101", "release": TIP}), encoding="utf-8")
+        self.assertIsNone(coordinator._read_reissue(self.paths))
 
 
 if __name__ == "__main__":

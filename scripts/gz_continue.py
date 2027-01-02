@@ -156,7 +156,8 @@ SOURCE_QUERY = "SELECT DISTINCT source_id FROM factory.tasks WHERE source_type='
 NEWEST_TASK_QUERY = (
     "SELECT t.source_id || '|' || t.generation || '|' || t.state || '|' || t.repair_count || '|' || "
     "t.repair_limit || '|' || coalesce(p.body->>'failure_class', '') || '|' || "
-    "coalesce(p.body->>'diagnostic', '') "
+    "coalesce(p.body->>'diagnostic', '') || '|' || t.accounting_blocked || '|' || "
+    "t.cost_reserved_micros || '|' || t.tokens_reserved "
     "FROM factory.tasks t LEFT JOIN LATERAL (SELECT q.body FROM factory.execution_proposals q "
     "WHERE q.task_id = t.task_id AND q.proposal_kind = 'terminal' "
     "ORDER BY q.producer_sequence DESC LIMIT 1) p ON true "
@@ -803,17 +804,20 @@ def _owner_labelled(commands, issue):
 
 def _newest_tasks(commands):
     """The newest generation of every issue task: ``{issue: (generation, state, repairs, limit,
-    failure_class, diagnostic)}``; None when the database did not answer or a line is damaged."""
+    failure_class, diagnostic, accounting_blocked, cost_reserved, tokens_reserved)}``; None when
+    the database did not answer or a line is damaged."""
     code, out = _run(commands, [*PSQL, NEWEST_TASK_QUERY])
     if code != 0:
         return None
     tasks = {}
     for line in out.splitlines():
         fields = line.split(FIELD_SEPARATOR)
-        if len(fields) != 7:
+        if len(fields) != 10:
             return None
         source = fields[0].strip()
-        if not all(field.isdigit() for field in (fields[1], fields[3], fields[4])):
+        if not all(field.isdigit() for field in (fields[1], fields[3], fields[4], fields[8], fields[9])):
+            return None
+        if fields[7] not in ("true", "false"):
             return None
         # A task of another branch of the repository is another task: its refusal never authorizes
         # a retry here.
@@ -823,16 +827,19 @@ def _newest_tasks(commands):
         if not number.isdigit():
             return None
         tasks[int(number)] = (int(fields[1]), fields[2], int(fields[3]), int(fields[4]),
-                              fields[5], fields[6])
+                              fields[5], fields[6], fields[7] == "true", int(fields[8]), int(fields[9]))
     return tasks
 
 
 def _reissuable(tasks):
-    """The issue tasks that stopped in a typed recoverable refusal inside every bound:
-    ``{issue: generation}``."""
+    """The issue tasks that stopped in a typed recoverable refusal inside every bound: accounting
+    settled, nothing reserved; ``{issue: generation}``."""
     issues = {}
-    for issue, (generation, state, repairs, limit, failure_class, diagnostic) in (tasks or {}).items():
+    for issue, facts in (tasks or {}).items():
+        (generation, state, repairs, limit, failure_class, diagnostic,
+         accounting_blocked, cost_reserved, tokens_reserved) = facts
         if (state == TaskStatus.NEEDS_HUMAN.value and generation < REISSUE_GENERATIONS and repairs < limit
+                and not accounting_blocked and cost_reserved == 0 and tokens_reserved == 0
                 and any(failure_class == kind and marker in diagnostic for kind, marker in RECOVERABLE_FAILURES)):
             issues[issue] = generation
     return issues
@@ -1142,6 +1149,41 @@ def _write_refresh(paths, issue, event):
 def _clear_refresh(paths):
     try:
         _refresh_path(paths).unlink()
+    except FileNotFoundError:
+        pass
+
+
+REISSUE_NAME = "reissue.json"
+
+
+def _reissue_path(paths):
+    return paths.hold.parent / REISSUE_NAME
+
+
+def _write_reissue(paths, issue, release):
+    """The record that the retry-issue stage released the ledger row of ``issue`` for ``release``:
+    written after the stage answered 0 and before the intake starts. A reader sees either the whole
+    record or none; a record of another release or issue never matches."""
+    path = _reissue_path(paths)
+    temporary = path.with_name(path.name + ".new")
+    temporary.write_text(json.dumps({"issue": issue, "release": release}), encoding="utf-8", newline="\n")
+    os.replace(temporary, path)
+
+
+def _read_reissue(paths):
+    try:
+        record = json.loads(_reissue_path(paths).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    if (not isinstance(record, dict) or type(record.get("issue")) is not int
+            or not isinstance(record.get("release"), str)):
+        return None
+    return {"issue": record["issue"], "release": record["release"]}
+
+
+def _clear_reissue(paths):
+    try:
+        _reissue_path(paths).unlink()
     except FileNotFoundError:
         pass
 
@@ -1567,16 +1609,22 @@ def _step_intake(document, transition, facts, commands, now, store, paths):
         # The issue keeps its stopped task: the regular retry-issue stage of the toolkit proves the
         # refusal and the newer release, backs the ledger up and releases the issue; it refuses
         # without an intake start, and that refusal blocks with its reason (no blind retry).
-        if not _deploy(commands, paths, facts.installed_release, "retry-issue", facts.installed_release):
-            # Bounded like a failed start: a blocked document for the same release and issue counts
-            # the attempt, and the bound ends in attempts_exhausted.
-            refused = _document("blocked", target=facts.installed_release,
-                                previous=document["previous"] if document is not None and document["stage"] == "blocked"
-                                else facts.installed_release,
-                                previous_issue=issue, issue=issue, attempt=_intake_attempt(document, facts),
-                                since=document["since"] if document is not None and document["stage"] == "blocked" else now,
-                                reason="reissue_refused")
-            return store.finish(idle, refused, Result("blocked", "intake", "blocked", "reissue_refused"), now)
+        # The ledger is released once per release and issue: the fact is recorded before the intake
+        # starts, so a start that failed (intake_failed) or whose outcome is unknown
+        # (intake_unverified) runs the intake again without the stage, which refuses a released row.
+        released = _read_reissue(paths) == {"issue": issue, "release": facts.installed_release}
+        if not released:
+            if not _deploy(commands, paths, facts.installed_release, "retry-issue", facts.installed_release):
+                # Bounded like a failed start: a blocked document for the same release and issue
+                # counts the attempt, and the bound ends in attempts_exhausted.
+                refused = _document("blocked", target=facts.installed_release,
+                                    previous=document["previous"] if document is not None and document["stage"] == "blocked"
+                                    else facts.installed_release,
+                                    previous_issue=issue, issue=issue, attempt=_intake_attempt(document, facts),
+                                    since=document["since"] if document is not None and document["stage"] == "blocked" else now,
+                                    reason="reissue_refused")
+                return store.finish(idle, refused, Result("blocked", "intake", "blocked", "reissue_refused"), now)
+            _write_reissue(paths, issue, facts.installed_release)
     _run(commands, INTAKE_START)
     if stopped is None:
         bound = _bound_issues(commands)
@@ -1590,6 +1638,8 @@ def _step_intake(document, transition, facts, commands, now, store, paths):
         # step reads it again.
         return Result("idle", "intake", "wait", "intake_unverified")
     if started:
+        if stopped is not None:
+            _clear_reissue(paths)
         return store.record(idle, Result("idle", "intake", "ok", "intake_started"), now,
                             evidence_ref=f"github.com/{REPOSITORY}/issues/{issue}")
     failed = _document("blocked", target=facts.installed_release,

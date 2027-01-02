@@ -173,24 +173,29 @@ GF_CONSTRAINTS=<constraints> GF_TOOL_DIR=<toolkit>/factory/runtime bash
   is passed over too. Transition B reads the same rule again at its rebind (`issue_kept`).
 - A task that stopped is admitted again by the coordinator, without an operator, only for a
   **typed recoverable refusal**: the newest generation of the issue is `needs_human`, its repair
-  count is below its limit, the terminal proposal of the run says failure class `validation`
+  count is below its limit, its accounting is settled (`accounting_blocked` false, no cost or
+  token reservation left), the terminal proposal of the run says failure class `validation`
   and its diagnostic carries a reason of `RECOVERABLE_FAILURES` (today `non_unique_edit`, the
   edit of the writer that named a file twice). The generations are read
   (`NEWEST_TASK_QUERY`: newest generation, state, repairs, limit, failure class, diagnostic
-  of every issue task of the base branch — the identity of a task carries its branch, a refusal
-  of another branch is not its evidence; a generation that still runs has no terminal proposal
-  and keeps its line, which is the proof of a started intake) only when no fresh issue is
-  next; a line that is not seven fields
+  and accounting facts of every issue task of the base branch — the identity of a task carries
+  its branch, a refusal of another branch is not its evidence; a generation that still runs has
+  no terminal proposal and keeps its line, which is the proof of a started intake) only when no
+  fresh issue is next; a line that is not ten fields
   with digits in its numbers is no answer and nothing is admitted. A fresh issue comes
-  first. The chosen issue is released through the deployed stage `retry-issue <installed
-  release>` of the toolkit of the installed release (it proves the refusal and that the
-  release is newer than the failed generation, backs up the ledger row and releases the
-  issue); then the intake is started and verified like any start: a generation above the
-  stopped one is the proof. A refusal of the stage is `blocked` / `reissue_refused` and
-  counts an attempt like a failed start (at most three per release, then `attempts_exhausted`
-  until the operator runs `release` or the release moves). Any other stopped task — another
-  class, a repair count at its limit, a generation above `REISSUE_GENERATIONS`, a state
-  other than `needs_human` — stays where it is.
+  first. The ledger row of the chosen issue is released through the deployed stage `retry-issue
+  <installed release>` of the toolkit of the installed release (it proves the refusal and that
+  the release is newer than the failed generation, backs up the ledger row and releases the
+  issue); the release is recorded before the intake starts
+  (`~/.local/state/gz-continue/reissue.json`: issue and release) and is asked once per release
+  and issue — a start that failed or whose outcome is unknown runs the intake again without the
+  stage; the record goes when the new generation is seen. The intake is started and verified
+  like any start: a generation above the stopped one is the proof. A refusal of the stage is
+  `blocked` / `reissue_refused` and counts an attempt like a failed start (at most three per
+  release, then `attempts_exhausted` until the operator runs `release` or the release moves).
+  Any other stopped task — another class, a repair count at its limit, a generation above
+  `REISSUE_GENERATIONS`, accounting that is not settled, a state other than `needs_human` —
+  stays where it is.
 - `qualify` — the push run of the tip (`gh run list --event push`) must be `completed` with
   conclusion `success`; while it runs the stage waits (`ci_running`). A completed run that did
   not succeed is rerun by the coordinator (`gh run rerun RUN --failed`, one per attempt number,
